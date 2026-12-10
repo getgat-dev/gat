@@ -103,8 +103,10 @@ pub fn move_path(
     repo.worktree_client().move_path(src, dst)
 }
 
-/// Removes `paths` from the working tree, ignoring already absent files, then
-/// prunes directories emptied by those removals.
+/// Removes `paths` from the working tree, then prunes directories emptied by
+/// those removals. A file that is already gone (absent, replaced by a
+/// directory, or beneath a non-directory ancestor) is skipped, and whatever
+/// replaced it is left untouched.
 ///
 /// # Errors
 ///

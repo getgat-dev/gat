@@ -92,36 +92,138 @@ pub fn remove_stale(dir: &Path, keep: &HashSet<PathBuf>) -> Result<()> {
     walk(dir, dir, keep)
 }
 
-/// Remove `dir` if it is empty; `false` when it still has entries.
+/// Remove `dir` if it is empty; `false` when it still has entries or is
+/// already gone (pruned along with an earlier sibling).
 fn remove_dir_if_empty(dir: &Path) -> Result<bool> {
     match std::fs::remove_dir(dir) {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
         Err(source) => Err(LockError::io("removing", dir, source)),
     }
 }
 
-/// Delete one known shard file (relative to the `gat.lock/` directory) if
-/// it exists, then prune any now-empty parent directories back up toward
-/// `base`. This is the sparse-write counterpart of [`remove_stale`]:
-/// sparse publication already knows exactly which touched shard emptied
-/// out, so it should remove only that one file instead of rescanning the
-/// whole shard tree to rediscover it.
-pub fn remove_file_and_empty_parents(base: &Path, rel: &Path) -> Result<()> {
-    let file = base.join(rel);
-    match std::fs::remove_file(&file) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(LockError::io("removing", file, e)),
+/// The `gat.lock/` directory and the fan-out directories beneath it, each
+/// confirmed to be a real directory without following links, so no shard
+/// file is ever written or deleted through a symlinked component.
+///
+/// Callers confirm every parent a publication touches before changing any
+/// shard file, so a symlink or special file fails as
+/// [`LockError::UnsupportedOnDiskKind`] with the tree unchanged.
+/// Confirmations are cached, so shards sharing a fan-out directory probe it
+/// once.
+pub struct FanOut {
+    base: PathBuf,
+    confirmed: HashSet<PathBuf>,
+}
+
+impl FanOut {
+    /// Confirm `base` is a real directory, creating it when missing.
+    pub fn open(base: &Path) -> Result<Self> {
+        confirm_directory(base, true)?;
+        Ok(Self {
+            base: base.to_path_buf(),
+            confirmed: HashSet::new(),
+        })
     }
-    let mut cur = file.parent();
-    while let Some(dir) = cur
-        && dir != base
-        && remove_dir_if_empty(dir)?
-    {
-        cur = dir.parent();
+
+    /// Confirm every fan-out directory above the shard file `rel`,
+    /// creating missing ones, and return the shard file's path.
+    pub fn create_parents(&mut self, rel: &Path) -> Result<PathBuf> {
+        self.confirm_parents(rel, true)?;
+        Ok(self.base.join(rel))
     }
-    Ok(())
+
+    /// Confirm every fan-out directory above the shard file `rel` without
+    /// creating any, and return the shard file's path; `None` when a
+    /// directory is missing, so the shard file cannot exist either.
+    pub fn existing_parents(&mut self, rel: &Path) -> Result<Option<PathBuf>> {
+        Ok(self
+            .confirm_parents(rel, false)?
+            .then(|| self.base.join(rel)))
+    }
+
+    fn confirm_parents(&mut self, rel: &Path, create: bool) -> Result<bool> {
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(true);
+        };
+        if self.confirmed.contains(parent) {
+            return Ok(true);
+        }
+        let mut prefix = PathBuf::new();
+        for component in parent.components() {
+            prefix.push(component);
+            if self.confirmed.contains(&prefix) {
+                continue;
+            }
+            if !confirm_directory(&self.base.join(&prefix), create)? {
+                return Ok(false);
+            }
+            self.confirmed.insert(prefix.clone());
+        }
+        Ok(true)
+    }
+
+    /// Prune the fan-out directories above `file` (a path returned by this
+    /// fan-out) that are empty, back up toward the base. Pair with
+    /// [`remove_file`] for sparse removal: sparse publication already knows
+    /// exactly which touched shard emptied out, so it removes only that file
+    /// instead of rescanning the whole tree like [`remove_stale`].
+    pub fn prune_empty_parents(&mut self, file: &Path) -> Result<()> {
+        let mut cur = file.parent();
+        while let Some(dir) = cur
+            && dir != self.base
+            && remove_dir_if_empty(dir)?
+        {
+            self.confirmed
+                .remove(dir.strip_prefix(&self.base).expect("pruned under base"));
+            cur = dir.parent();
+        }
+        Ok(())
+    }
+}
+
+/// Delete the shard file at `file` (whose parents a [`FanOut`] confirmed)
+/// if it exists. A symlinked leaf is unlinked, never followed.
+pub fn remove_file(file: &Path) -> Result<()> {
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LockError::io("removing", file, e)),
+    }
+}
+
+/// Confirm `dir` is a real directory without following links; `false` when
+/// it is missing and not `create`d. Creates only `dir` itself, never a
+/// parent. A symlink, special file, or regular file there fails as
+/// [`LockError::UnsupportedOnDiskKind`].
+fn confirm_directory(dir: &Path, create: bool) -> Result<bool> {
+    match super::no_follow_leaf_kind(dir)? {
+        Some(LeafKind::Directory) => Ok(true),
+        Some(LeafKind::File) => Err(LockError::UnsupportedOnDiskKind {
+            path: dir.to_path_buf(),
+            kind: super::OnDiskKind::NotDirectory,
+        }),
+        None if !create => Ok(false),
+        None => match std::fs::create_dir(dir) {
+            Ok(()) => Ok(true),
+            // Lost a creation race: classify whatever won it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if confirm_directory(dir, false)? {
+                    Ok(true)
+                } else {
+                    Err(LockError::io("creating", dir, e))
+                }
+            }
+            Err(e) => Err(LockError::io("creating", dir, e)),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -139,12 +241,83 @@ mod tests {
         std::fs::create_dir_all(base.join("aa/bb")).unwrap();
         std::fs::write(base.join("aa/bb/removed.tsv"), b"shard").unwrap();
         std::fs::write(base.join("aa/kept.tsv"), b"sibling").unwrap();
-        remove_file_and_empty_parents(base, Path::new("aa/bb/removed.tsv")).unwrap();
-        assert!(!base.join("aa/bb").exists());
-        assert!(base.join("aa/kept.tsv").is_file());
-        remove_file_and_empty_parents(base, Path::new("aa/kept.tsv")).unwrap();
+        let mut fan_out = FanOut::open(base).unwrap();
+        for rel in ["aa/bb/removed.tsv", "aa/kept.tsv"] {
+            let file = fan_out.existing_parents(Path::new(rel)).unwrap().unwrap();
+            remove_file(&file).unwrap();
+            fan_out.prune_empty_parents(&file).unwrap();
+            if rel == "aa/bb/removed.tsv" {
+                assert!(!base.join("aa/bb").exists());
+                assert!(base.join("aa/kept.tsv").is_file());
+            }
+        }
         assert!(!base.join("aa").exists());
         assert!(base.is_dir());
+    }
+
+    #[test]
+    fn existing_parents_reports_a_missing_fan_out_directory_without_creating_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut fan_out = FanOut::open(temp.path()).unwrap();
+        assert_eq!(
+            fan_out.existing_parents(Path::new("aa/bb.tsv")).unwrap(),
+            None
+        );
+        assert!(!temp.path().join("aa").exists());
+    }
+
+    #[test]
+    fn a_regular_file_where_a_fan_out_directory_belongs_is_unsupported() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("aa"), b"not a directory").unwrap();
+        let mut fan_out = FanOut::open(temp.path()).unwrap();
+        for result in [
+            fan_out.create_parents(Path::new("aa/bb.tsv")),
+            fan_out
+                .existing_parents(Path::new("aa/bb.tsv"))
+                .map(Option::unwrap_or_default),
+        ] {
+            assert!(matches!(
+                result,
+                Err(LockError::UnsupportedOnDiskKind {
+                    kind: super::super::OnDiskKind::NotDirectory,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fan_out_never_creates_or_confirms_through_a_symlinked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(external.path(), temp.path().join("aa")).unwrap();
+        let mut fan_out = FanOut::open(temp.path()).unwrap();
+        for result in [
+            fan_out.create_parents(Path::new("aa/bb/cc.tsv")),
+            fan_out
+                .existing_parents(Path::new("aa/bb/cc.tsv"))
+                .map(Option::unwrap_or_default),
+        ] {
+            assert!(matches!(
+                result,
+                Err(LockError::UnsupportedOnDiskKind {
+                    kind: super::super::OnDiskKind::Symlink,
+                    ..
+                })
+            ));
+        }
+        assert!(!external.path().join("bb").exists());
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(external.path(), &link).unwrap();
+        assert!(matches!(
+            FanOut::open(&link),
+            Err(LockError::UnsupportedOnDiskKind {
+                kind: super::super::OnDiskKind::Symlink,
+                ..
+            })
+        ));
     }
 
     #[test]

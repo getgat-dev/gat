@@ -222,7 +222,8 @@ fn diff_compares_two_explicit_revisions() {
     commit_all(temp.path(), "v1");
     git(temp.path(), &["tag", "v1"]);
     std::fs::write(temp.path().join("a.bin"), b"v2-longer").unwrap();
-    add_paths(&repo, &[PathBuf::from("a.bin")]);
+    std::fs::write(temp.path().join("b.bin"), b"brand new").unwrap();
+    add_paths(&repo, &[PathBuf::from("a.bin"), PathBuf::from("b.bin")]);
     commit_all(temp.path(), "v2");
     git(temp.path(), &["tag", "v2"]);
 
@@ -239,9 +240,14 @@ fn diff_compares_two_explicit_revisions() {
     };
     assert_eq!(from.as_str(), "v1");
     assert_eq!(to, DiffTarget::Revision(revision("v2")));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].path.as_str(), "a.bin");
-    assert!(matches!(rows[0].change, DiffChange::Modified { .. }));
+    let rows = rows
+        .iter()
+        .map(|row| (row.path.as_str(), row_status(&row.change)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [("a.bin", RowStatus::Modified), ("b.bin", RowStatus::Added)]
+    );
 }
 
 #[test]

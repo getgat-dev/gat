@@ -316,10 +316,11 @@ pub(crate) fn persist_finalized_with_proof(
 /// loss, not just an ordinary process kill (which a completed `rename(2)`
 /// already survives on its own). Silently a no-op wherever directory
 /// `fsync` either isn't meaningful (Windows) or fails (e.g. `dir` no
-/// longer exists) -- callers rely on the transaction record plus an intact
-/// backup for recoverability, not on this being infallible.
+/// longer exists or cannot be opened) -- callers rely on the transaction
+/// record plus an intact backup for recoverability, not on this being
+/// infallible.
 pub(crate) fn sync_dir(dir: &Path) {
-    let _ = crate::directory_sync::sync_directory(dir);
+    let _ = crate::directory_sync::DirectorySync::Required.sync(dir);
 }
 
 /// How long to wait for another process's advisory lock before giving up.

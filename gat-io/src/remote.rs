@@ -26,7 +26,8 @@ mod interpolate;
 mod transfer;
 mod tuning;
 pub use transfer::{
-    AsyncRemoteWriter, DOWNLOAD_BUFFER_BYTES, PreparedRemoteWrite, RemoteRead, TRANSFER_CHUNK_SIZE,
+    AsyncRemoteWriter, DOWNLOAD_BUFFER_BYTES, PreparedObjectRead, PreparedObjectWrite,
+    PreparedRemoteRead, PreparedRemoteWrite, RemoteRead, TRANSFER_CHUNK_SIZE,
 };
 
 pub use file::{
@@ -291,7 +292,7 @@ pub enum InvalidFileRemoteReason {
     /// `dir_sync` appears more than once.
     #[error("repeated dir_sync option")]
     RepeatedDirectorySync,
-    /// `dir_sync` has a value other than `required` or `best-effort`.
+    /// `dir_sync` has a value other than `required` or `disabled`.
     #[error("invalid dir_sync value")]
     InvalidDirectorySync,
     /// The URL carries a query option other than `root` or `dir_sync`.
@@ -324,10 +325,6 @@ pub enum RemoteCapability {
     /// Multipart writes with a non-empty range of positive chunk sizes.
     #[error("consistent multipart chunk bounds")]
     MultipartChunkBounds,
-    /// Unadmitted async object I/O, which file remotes replace with
-    /// admitted file transfers.
-    #[error("async object I/O")]
-    AsyncObjectIo,
 }
 
 /// Typed remote/operator-construction failures, without URL display strings.
@@ -544,7 +541,7 @@ fn operator_uri(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError>
             "dir_sync" => {
                 directory_sync = Some(match value.as_ref() {
                     "required" => DirectorySync::Required,
-                    "best-effort" => DirectorySync::BestEffort,
+                    "disabled" => DirectorySync::Disabled,
                     _ => {
                         return Err(RemoteError::InvalidFileRemote {
                             reason: InvalidFileRemoteReason::InvalidDirectorySync,
@@ -1163,8 +1160,8 @@ mod tests {
     fn drive_remote_preserves_percent_encoded_names_and_ignores_fragment() {
         // hygiene-ok: parser-only fixture; no Windows path is opened.
         let (uri, mode) =
-            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=best-effort#fragment").unwrap();
-        assert_eq!(mode, DirectorySync::BestEffort);
+            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=disabled#fragment").unwrap();
+        assert_eq!(mode, DirectorySync::Disabled);
         let parsed = url::Url::parse(&uri).unwrap();
         assert_eq!(parsed.query_pairs().next().unwrap().1, "C:/models/a b+c#d");
     }
@@ -1177,10 +1174,10 @@ mod tests {
         assert_eq!(uri, network);
         assert_eq!(mode, DirectorySync::Required);
         for file_only in [
-            "s3://bucket?dir_sync=best-effort",
-            "s3://bucket?dir%5Fsync=best-effort",
+            "s3://bucket?dir_sync=disabled",
+            "s3://bucket?dir%5Fsync=disabled",
             // OpenDAL lowercases option names, so case variants reach it too.
-            "s3://bucket?DIR_SYNC=best-effort",
+            "s3://bucket?DIR_SYNC=disabled",
         ] {
             assert!(matches!(
                 operator_uri(file_only),
@@ -1189,11 +1186,19 @@ mod tests {
         }
         for (invalid, expected) in [
             (
-                "file:///srv/gat?dir_sync=best-effort&dir_sync=best-effort",
+                "file:///srv/gat?dir_sync=disabled&dir_sync=disabled",
                 InvalidFileRemoteReason::RepeatedDirectorySync,
             ),
             (
                 "file:///srv/gat?dir_sync=maybe",
+                InvalidFileRemoteReason::InvalidDirectorySync,
+            ),
+            (
+                "file:///srv/gat?dir_sync=best-effort",
+                InvalidFileRemoteReason::InvalidDirectorySync,
+            ),
+            (
+                "file:///srv/gat?dir_sync=Disabled",
                 InvalidFileRemoteReason::InvalidDirectorySync,
             ),
             (
@@ -1209,10 +1214,7 @@ mod tests {
         for (url, expected) in [
             ("file:///srv/gat", DirectorySync::Required),
             ("file:///srv/gat?dir_sync=required", DirectorySync::Required),
-            (
-                "file:///srv/gat?dir_sync=best-effort",
-                DirectorySync::BestEffort,
-            ),
+            ("file:///srv/gat?dir_sync=disabled", DirectorySync::Disabled),
         ] {
             let (uri, mode) = operator_uri(url).unwrap();
             assert_eq!(uri, "file:///srv/gat");
@@ -1232,7 +1234,7 @@ mod tests {
         url.query_pairs_mut()
             .append_pair("root", "/first")
             .append_pair("root", root)
-            .append_pair("dir_sync", "best-effort");
+            .append_pair("dir_sync", "disabled");
         let (uri, mode) = operator_uri(url.as_str()).unwrap();
         let parsed = url::Url::parse(&uri).unwrap();
         assert_eq!(parsed.path(), "/");
@@ -1240,13 +1242,13 @@ mod tests {
             parsed.query_pairs().collect::<Vec<_>>(),
             [("root".into(), root.into())]
         );
-        assert_eq!(mode, DirectorySync::BestEffort);
+        assert_eq!(mode, DirectorySync::Disabled);
     }
 
     #[test]
     fn relative_file_root_is_rejected_before_backend_construction() {
         assert!(matches!(
-            operator_uri("file:///?root=relative&dir_sync=best-effort"),
+            operator_uri("file:///?root=relative&dir_sync=disabled"),
             Err(RemoteError::InvalidFileRemote {
                 reason: InvalidFileRemoteReason::RelativeRoot
             })

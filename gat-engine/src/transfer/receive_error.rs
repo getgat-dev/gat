@@ -1,12 +1,12 @@
 //! The one failure type for receiving a route-resolved object into the cache,
 //! shared by the fail-fast download and best-effort repair coordinators.
 
-use super::receive::WorkerError;
+use super::receive::{ReceiveObject, WorkerError};
 use super::{
     ReceiveCacheFailureKind, ReceiveRemoteFailureKind, TransferCacheSource, TransferRoute,
     diagnostic_remote,
 };
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
+use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
@@ -51,18 +51,18 @@ pub enum ReceiveError {
 }
 
 impl ReceiveError {
+    /// A failure to open the remote `object` is routed to.
     pub(super) fn remote_open(
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
-        remote: &ResolvedRemote,
-        path: &GatPath,
+        object: &ReceiveObject,
         source: Arc<RemoteSessionError>,
     ) -> Self {
-        let (remote_name, route) = diagnostic_remote(catalog, policy, remote);
+        let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
         Self::RemoteOpen {
             remote_name,
             route,
-            path: path.clone(),
+            path: object.representative_path.clone(),
             source,
         }
     }
@@ -75,16 +75,18 @@ impl ReceiveError {
         }
     }
 
-    /// Classifies a receive worker's failure for the object `oid` that `path`
-    /// selected through `remote`.
+    /// Classifies a receive worker's failure for `object`.
     pub(super) fn from_worker(
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
-        remote: &ResolvedRemote,
-        path: &GatPath,
-        oid: Oid,
+        object: &ReceiveObject,
         source: WorkerError,
     ) -> Self {
+        let ReceiveObject {
+            oid,
+            representative_path: path,
+            remote,
+        } = object;
         let remote_read = |kind, source: Box<dyn Error + Send + Sync>| {
             let (remote_name, route) = diagnostic_remote(catalog, policy, remote);
             Self::RemoteRead {
@@ -110,7 +112,7 @@ impl ReceiveError {
             WorkerError::Cache(source) => Self::cache(path, source),
             WorkerError::HashMismatch { actual } => Self::HashMismatch {
                 path: path.clone(),
-                expected: oid,
+                expected: *oid,
                 actual,
             },
             WorkerError::Task(source) => Self::TaskFailed {

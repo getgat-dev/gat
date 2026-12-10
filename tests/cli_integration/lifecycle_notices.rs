@@ -36,91 +36,35 @@ fn experimental_commands_emit_one_stderr_notice_with_unchanged_success_semantics
     }
 }
 
-/// `cache.ingest_strategy=hybrid` prints an Experimental notice naming
-/// the value; `=safe` (the stable default) prints no lifecycle notice at
-/// all.
+/// A config notice lands on stderr, never in the stdout a script parses,
+/// both when writing through a deprecated alias and when a later process
+/// reads the persisted value back through it. Which values and aliases
+/// produce which notices is covered in-process in `app_dispatch`.
 #[test]
-fn config_ingest_strategy_hybrid_notice_and_safe_no_notice() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-
-    let hybrid = gat(dir, &["config", "cache.ingest_strategy", "hybrid"]);
-    assert_ok(&hybrid, "gat config cache.ingest_strategy hybrid");
-    let hybrid_err = stderr(&hybrid);
-    assert!(
-        hybrid_err.contains("Experimental") && hybrid_err.contains("hybrid"),
-        "expected an Experimental notice naming hybrid, got: {hybrid_err}"
-    );
-
-    let safe = gat(dir, &["config", "cache.ingest_strategy", "safe"]);
-    assert_ok(&safe, "gat config cache.ingest_strategy safe");
-    let safe_err = stderr(&safe);
-    assert!(
-        !safe_err.contains("Experimental") && !safe_err.contains("Deprecated"),
-        "expected no lifecycle notice for the stable `safe` value, got: {safe_err}"
-    );
-}
-
-/// `cache.ingest_strategy=mmap` parses and persists, and prints a factual
-/// Deprecated notice that does not claim `safe` is a
-/// direct replacement.
-#[test]
-fn config_ingest_strategy_mmap_persists_and_emits_deprecation_notice() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-
-    let out = gat(dir, &["config", "cache.ingest_strategy", "mmap"]);
-    assert_ok(&out, "gat config cache.ingest_strategy mmap");
-    let err = stderr(&out);
-    assert!(
-        err.contains("Deprecated"),
-        "expected a Deprecated notice, got: {err}"
-    );
-    assert!(
-        !err.contains("Use `"),
-        "mmap must not claim a direct replacement, got: {err}"
-    );
-    assert!(
-        err.contains("stable default"),
-        "expected factual wording naming the stable default, got: {err}"
-    );
-
-    let get = gat(dir, &["config", "cache.ingest_strategy"]);
-    assert_ok(&get, "gat config cache.ingest_strategy (read)");
-    assert!(stdout(&get).contains("mmap"));
-}
-
-/// `gat config git.exclude_patterns <value>` (write) and a bare read both
-/// work and emit a Deprecated notice naming `git.ignore_patterns`;
-/// the write persists under the canonical key.
-#[test]
-fn config_git_exclude_patterns_alias_read_and_write_emit_deprecation_notice() {
+fn config_notices_go_to_stderr_on_write_and_on_read_back() {
     let tmp = init_repo();
     let dir = tmp.path();
 
     let write = gat(dir, &["config", "git.exclude_patterns", "/data/"]);
     assert_ok(&write, "gat config git.exclude_patterns /data/");
-    let write_err = stderr(&write);
-    assert!(
-        write_err.contains("Deprecated") && write_err.contains("git.ignore_patterns"),
-        "expected a Deprecated notice naming git.ignore_patterns, got: {write_err}"
-    );
-
-    // Persists under the canonical key, not the deprecated one.
-    let yaml = std::fs::read_to_string(dir.join("gat.yaml")).unwrap();
-    assert!(yaml.contains("ignore_patterns"));
-    assert!(!yaml.contains("exclude_patterns"));
-
     let read = gat(dir, &["config", "git.exclude_patterns"]);
     assert_ok(&read, "gat config git.exclude_patterns (read)");
     assert!(
         stdout(&read).contains("/data/"),
-        "expected the read to still return the persisted value: {}",
+        "expected the read to return the persisted value: {}",
         stdout(&read)
     );
-    let read_err = stderr(&read);
-    assert!(
-        read_err.contains("Deprecated") && read_err.contains("git.ignore_patterns"),
-        "expected a Deprecated notice on read too, got: {read_err}"
-    );
+
+    for (label, out) in [("write", &write), ("read", &read)] {
+        let err = stderr(out);
+        assert!(
+            err.contains("Deprecated") && err.contains("git.ignore_patterns"),
+            "{label}: expected a Deprecated notice naming git.ignore_patterns, got: {err}"
+        );
+        assert!(
+            !stdout(out).contains("Deprecated"),
+            "{label}: notice must never appear on stdout, got: {}",
+            stdout(out)
+        );
+    }
 }

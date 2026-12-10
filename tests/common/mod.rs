@@ -399,16 +399,6 @@ pub fn assert_failure_code(dir: &Path, args: &[&str], out: &Output, code: i32) {
     );
 }
 
-/// Asserts `out`'s stdout contains `needle`, with full diagnostics on
-/// mismatch.
-pub fn assert_stdout_contains(dir: &Path, args: &[&str], out: &Output, needle: &str) {
-    assert!(
-        stdout(out).contains(needle),
-        "expected stdout to contain {needle:?}\n{}",
-        full_diagnostics(dir, args, out)
-    );
-}
-
 /// Asserts `out`'s stderr contains `needle`, with full diagnostics on
 /// mismatch.
 pub fn assert_stderr_contains(dir: &Path, args: &[&str], out: &Output, needle: &str) {

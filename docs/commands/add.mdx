@@ -11,6 +11,8 @@ for how this becomes a shared Git version.
 Ignore rules from `.gatignore` and Git apply during expansion. `--force` bypasses
 ignore filtering only for the requested paths. It still rejects Git-tracked files,
 mount-owned paths, unsupported file types, and Gat or Git infrastructure paths.
+As in Git, a `!` pattern cannot re-include a file beneath an ignored directory:
+ignore the directory's contents (`data/*`) instead of the directory (`data/`).
 See [ignore rules](/guides/improving-performance#combine-file-exclusions) for the
 difference between filtering ingest and keeping managed files out of Git.
 

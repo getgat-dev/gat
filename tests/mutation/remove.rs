@@ -28,22 +28,27 @@ fn rm_with_progress(
 }
 
 #[test]
+#[cfg(unix)]
 fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !crate::common::permission_denial_is_enforced() {
+        return;
+    }
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let path = tmp.path().join("a.bin");
+    let dir = tmp.path().join("dir");
+    let path = dir.join("a.bin");
+    std::fs::create_dir(&dir).unwrap();
     std::fs::write(&path, b"tracked").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    add(&repo, &[PathBuf::from("dir/a.bin")], &NoopProgress).unwrap();
     let materialized = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
     let exclude_path = tmp.path().join(".git/info/exclude");
     let excludes = std::fs::read(&exclude_path).unwrap();
-    // A directory at the tracked file path deterministically rejects remove_file,
-    // including when the test runs with elevated filesystem permissions.
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("untracked"), b"keep").unwrap();
+    // A read-only parent directory rejects unlinking the tracked file.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    let error = rm(&repo, &[PathBuf::from("a.bin")], false).unwrap_err();
+    let error = rm(&repo, &[PathBuf::from("dir/a.bin")], false).unwrap_err();
     assert!(matches!(error, RemoveError::Cleanup(source)
         if matches!(*source, gat_engine::WorktreeRemoveError::Delete { .. })));
     assert!(
@@ -60,13 +65,10 @@ fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
     );
     assert_eq!(std::fs::read(&exclude_path).unwrap(), excludes);
 
-    assert!(
-        rm(&repo, &[PathBuf::from("a.bin")], false)
-            .unwrap()
-            .paths
-            .is_empty()
-    );
-    assert_eq!(std::fs::read(path.join("untracked")).unwrap(), b"keep");
+    let retry = rm(&repo, &[PathBuf::from("dir/a.bin")], false);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(retry.unwrap().paths.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"tracked");
     assert_eq!(std::fs::read(&exclude_path).unwrap(), excludes);
     assert_eq!(
         gat_engine::test_support::load_materialized_for_test(&repo)
@@ -74,6 +76,43 @@ fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
             .entries,
         materialized.entries
     );
+}
+
+/// A tracked file the user replaced with a directory, or whose parent the
+/// user replaced with a file, is already gone: `rm` untracks it exactly as
+/// when the file is missing and never deletes what replaced it.
+#[test]
+fn rm_untracks_a_file_replaced_by_user_data_and_keeps_that_data() {
+    for cached in [false, true] {
+        for replaced in ["directory", "parent"] {
+            let tmp = test_repo();
+            let repo = ::test_support::repository(tmp.path());
+            std::fs::create_dir(tmp.path().join("data")).unwrap();
+            std::fs::write(tmp.path().join("data/a.bin"), b"tracked").unwrap();
+            add(&repo, &[PathBuf::from("data/a.bin")], &NoopProgress).unwrap();
+            std::fs::remove_dir_all(tmp.path().join("data")).unwrap();
+            let user = if replaced == "directory" {
+                std::fs::create_dir_all(tmp.path().join("data/a.bin")).unwrap();
+                tmp.path().join("data/a.bin/user")
+            } else {
+                tmp.path().join("data")
+            };
+            std::fs::write(&user, b"user data").unwrap();
+
+            let outcome = rm(&repo, &[PathBuf::from("data/a.bin")], cached).unwrap();
+
+            let context = format!("cached={cached} replaced={replaced}");
+            assert_eq!(outcome.paths, [gp("data/a.bin")], "{context}");
+            assert!(
+                gat_io::LockStore::load_repository(&layout(tmp.path()))
+                    .unwrap()
+                    .entries
+                    .is_empty(),
+                "{context}"
+            );
+            assert_eq!(std::fs::read(&user).unwrap(), b"user data", "{context}");
+        }
+    }
 }
 
 #[test]

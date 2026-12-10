@@ -90,9 +90,11 @@ impl<'root> WorktreeClient<'root> {
         move_path(self.root, src, dst)
     }
 
-    /// Remove files concurrently, then prune empty touched ancestors. All file
-    /// removals finish before returning the first input-order error, if any;
-    /// a failure skips pruning and may leave a partially removed worktree.
+    /// Remove files concurrently, then prune empty touched ancestors. A file
+    /// that is already gone is skipped exactly as by [`Self::remove`],
+    /// leaving whatever replaced it untouched. All file removals finish
+    /// before returning the first input-order error, if any; a failure skips
+    /// pruning and may leave a partially removed worktree.
     pub fn remove_and_prune(&self, paths: &[GatPath]) -> Result<(), RemovePathError> {
         remove_and_prune(self.root, paths)
     }
@@ -577,16 +579,13 @@ fn remove_and_prune(root: &Path, paths: &[GatPath]) -> Result<(), RemovePathErro
     // Complete physical work before pruning; retain input-order error selection.
     let results: Vec<_> = paths
         .par_iter()
-        .map(|path| {
-            let full = confine_mutation(root, path)?;
-            match std::fs::remove_file(&full) {
-                Ok(()) => Ok(Some(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(source) => Err(RemovePathError::Delete {
-                    path: path.clone(),
-                    source,
-                }),
-            }
+        .map(|path| match remove_managed_file(root, path) {
+            Ok(removed) => Ok(removed.then_some(path)),
+            Err(RemoveFileError::Path(error)) => Err(RemovePathError::Path(error)),
+            Err(RemoveFileError::Unlink(source)) => Err(RemovePathError::Delete {
+                path: path.clone(),
+                source,
+            }),
         })
         .collect();
     let mut deleted = Vec::new();
@@ -918,45 +917,68 @@ fn materialize(
         path: path.to_string(),
         source,
     })?;
-    let preparation_error = |source| WorktreeMutationError::Io {
-        operation: "preparing materialization for",
-        path: path.to_string(),
-        source,
-    };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".gat-materialize-");
-    // Copy can fill a reserved file. Link strategies need an absent path, so
-    // reserve their namespace with a private directory instead.
-    let staging = if strategy.modes() == [MaterializationMode::Copy] {
-        None
-    } else {
-        Some(builder.tempdir_in(parent).map_err(preparation_error)?)
-    };
-    let staged = match &staging {
-        Some(directory) => tempfile::TempPath::try_from_path(directory.path().join("object"))
-            .map_err(preparation_error)?,
-        None => builder
-            .tempfile_in(parent)
-            .map_err(preparation_error)?
-            .into_temp_path(),
-    };
+    let staging =
+        Staging::reserve(parent, strategy).map_err(|source| WorktreeMutationError::Io {
+            operation: "preparing materialization for",
+            path: path.to_string(),
+            source,
+        })?;
     let object = cache::object::cache_path_oid(objects_dir, oid);
-    cache::object::materialize(&object, &staged, strategy)?;
-    staged
-        .persist(&dest)
-        .map_err(|error| WorktreeMutationError::Io {
+    cache::object::materialize(&object, &staging.staged, strategy)?;
+    staging
+        .publish(&dest)
+        .map_err(|source| WorktreeMutationError::Io {
             operation: "publishing",
             path: path.to_string(),
-            source: error.error,
+            source,
         })?;
-    // Publication leaves the private directory empty. Remove it directly rather
-    // than recursively inspecting it; retain TempDir's cleanup if that fails.
-    if let Some(staging) = staging
-        && std::fs::remove_dir(staging.path()).is_ok()
-    {
-        let _ = staging.keep();
-    }
     Ok(Ok(observe_regular_file_no_follow(&dest)))
+}
+
+/// A private, uniquely named staging path beside a destination. Dropping it
+/// removes everything staged, so a failure never leaves staged content behind.
+struct Staging {
+    /// Reserves the staging namespace for link strategies.
+    directory: Option<tempfile::TempDir>,
+    staged: tempfile::TempPath,
+}
+
+impl Staging {
+    fn reserve(parent: &Path, strategy: &MaterializationStrategy) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".gat-materialize-");
+        // Copy can fill a reserved file. Link strategies need an absent path,
+        // so reserve their namespace with a private directory instead.
+        if strategy.modes() == [MaterializationMode::Copy] {
+            let staged = builder.tempfile_in(parent)?.into_temp_path();
+            return Ok(Self {
+                directory: None,
+                staged,
+            });
+        }
+        let directory = builder.tempdir_in(parent)?;
+        let staged = tempfile::TempPath::try_from_path(directory.path().join("object"))?;
+        Ok(Self {
+            directory: Some(directory),
+            staged,
+        })
+    }
+
+    /// Publishes the staged file at `dest` with one rename. On failure the
+    /// staged file and any staging directory are removed.
+    fn publish(self, dest: &Path) -> std::io::Result<()> {
+        let Self { directory, staged } = self;
+        staged.persist(dest).map_err(|error| error.error)?;
+        // Publication leaves the private directory empty. Remove it directly
+        // rather than recursively inspecting it; retain TempDir's cleanup if
+        // that fails.
+        if let Some(directory) = directory
+            && std::fs::remove_dir(directory.path()).is_ok()
+        {
+            let _ = directory.keep();
+        }
+        Ok(())
+    }
 }
 
 /// What [`materialize`] would find in the way, without its symlink rejection.
@@ -1036,12 +1058,31 @@ fn directory_clears(dir: &Path, rel: &str, removed: &HashSet<&str>) -> PathResul
     Ok(touched)
 }
 
+fn remove(root: &Path, path: &GatPath) -> Result<bool, WorktreeMutationError> {
+    remove_managed_file(root, path).map_err(|error| match error {
+        RemoveFileError::Path(error) => error.into(),
+        RemoveFileError::Unlink(source) => WorktreeMutationError::Io {
+            operation: "removing",
+            path: path.to_string(),
+            source,
+        },
+    })
+}
+
+enum RemoveFileError {
+    Path(WorktreePathError),
+    Unlink(std::io::Error),
+}
+
 /// Whether `path` was removed. Nothing is removed, and nothing fails, when
 /// the managed file is already gone: the path is absent, a directory now
-/// occupies it, or an ancestor is no longer a directory.
-fn remove(root: &Path, path: &GatPath) -> Result<bool, WorktreeMutationError> {
-    let dest = resolve_worktree_path(root, path)?;
-    if ancestor_symlink_check(root, &dest, "mutate")? == Ancestry::Obstructed {
+/// occupies it, or an ancestor is no longer a directory. Whatever occupies
+/// the location instead is left untouched.
+fn remove_managed_file(root: &Path, path: &GatPath) -> Result<bool, RemoveFileError> {
+    let dest = resolve_worktree_path(root, path).map_err(RemoveFileError::Path)?;
+    if ancestor_symlink_check(root, &dest, "mutate").map_err(RemoveFileError::Path)?
+        == Ancestry::Obstructed
+    {
         return Ok(false);
     }
     match std::fs::remove_file(&dest) {
@@ -1051,11 +1092,7 @@ fn remove(root: &Path, path: &GatPath) -> Result<bool, WorktreeMutationError> {
         Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
             Ok(false)
         }
-        Err(source) => Err(WorktreeMutationError::Io {
-            operation: "removing",
-            path: path.to_string(),
-            source,
-        }),
+        Err(source) => Err(RemoveFileError::Unlink(source)),
     }
 }
 
@@ -1457,6 +1494,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_publication_removes_staged_content_and_keeps_the_destination() {
+        for modes in [
+            vec![MaterializationMode::Copy],
+            vec![MaterializationMode::Hardlink],
+        ] {
+            let strategy = MaterializationStrategy::try_from(modes).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            // A directory that appears after the obstruction check makes the
+            // publishing rename fail.
+            let destination = root.path().join("file.bin");
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(destination.join("child"), b"user data").unwrap();
+            let staging = Staging::reserve(root.path(), &strategy).unwrap();
+            std::fs::write(&staging.staged, b"new content").unwrap();
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+
+            assert!(staging.publish(&destination).is_err());
+
+            assert_eq!(
+                std::fs::read(destination.join("child")).unwrap(),
+                b"user data"
+            );
+            let entries: Vec<_> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, ["file.bin"]);
+        }
+    }
+
+    #[test]
     fn a_non_directory_ancestor_is_an_obstruction_that_stays_intact() {
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -1562,6 +1630,38 @@ mod tests {
         );
         assert!(client.remove(&path("file")).unwrap().is_some());
         assert!(!root.path().join("file").exists());
+    }
+
+    #[test]
+    fn batch_removal_leaves_whatever_replaced_a_managed_file_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let client = WorktreeClient::new(root.path());
+        std::fs::create_dir_all(root.path().join("directory/nested")).unwrap();
+        std::fs::write(root.path().join("directory/user"), b"user data").unwrap();
+        std::fs::write(root.path().join("blocker"), b"user data").unwrap();
+        std::fs::create_dir(root.path().join("vacated")).unwrap();
+        std::fs::write(root.path().join("vacated/file"), b"managed").unwrap();
+
+        client
+            .remove_and_prune(&[
+                path("directory"),
+                path("directory/nested"),
+                path("blocker/nested"),
+                path("missing"),
+                path("vacated/file"),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(root.path().join("directory/user")).unwrap(),
+            b"user data"
+        );
+        assert!(root.path().join("directory/nested").is_dir());
+        assert_eq!(
+            std::fs::read(root.path().join("blocker")).unwrap(),
+            b"user data"
+        );
+        assert!(!root.path().join("vacated").exists());
     }
 
     #[test]

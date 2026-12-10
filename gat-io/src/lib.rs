@@ -501,9 +501,10 @@ pub use remote::{
     AsyncRemoteWriter, DOWNLOAD_BUFFER_BYTES, FileDeleteBatch, FileDeleteOutcome, FileGc,
     FileObjectScan, FileObjectWriter, FileReceiveError, FileUploadError, FileWriteError,
     FileWritePhase, InterpolateError, InvalidFileRemoteReason, OpenRemoteError,
-    PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedRemoteWrite,
-    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteObject,
-    RemoteObjectLister, RemoteRead, RemoteRequestBudget, TRANSFER_CHUNK_SIZE, initialize_backends,
+    PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedObjectRead,
+    PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteBackendError,
+    RemoteCapability, RemoteClient, RemoteError, RemoteObject, RemoteObjectLister, RemoteRead,
+    RemoteRequestBudget, TRANSFER_CHUNK_SIZE, initialize_backends,
 };
 pub use repository_layout::{LayoutError, RepositoryLayout};
 

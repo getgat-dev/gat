@@ -162,6 +162,55 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_git_config_access_keeps_the_git_operation_code() {
+        let tmp = test_support::git_repo_with_initial_commit();
+        let config = tmp.path().join(".git/config");
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let integration = gat_io::GitIntegration::open(&layout).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let error = InitializationError::from(integration.install_merge_driver().unwrap_err());
+        assert!(matches!(
+            error.kind(),
+            gat_engine::InitializationErrorKind::GitConfig
+        ));
+        assert_eq!(
+            error.filesystem_failure(),
+            Some(gat_engine::FilesystemFailureKind::Unavailable)
+        );
+        let failure: Failure = InitError::Engine(error).into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_git_config_access_is_a_permission_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = test_support::git_repo_with_initial_commit();
+        let git_dir = tmp.path().join(".git");
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let integration = gat_io::GitIntegration::open(&layout).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o555);
+        // Permissions are not enforced for privileged users.
+        let enforced = std::fs::write(git_dir.join("probe"), b"").is_err();
+        let result = integration.install_merge_driver();
+        mode(0o755);
+        if !enforced {
+            return;
+        }
+        let error = InitializationError::from(result.unwrap_err());
+        assert!(matches!(
+            error.kind(),
+            gat_engine::InitializationErrorKind::GitConfig
+        ));
+        let failure: Failure = InitError::Engine(error).into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+    }
+
+    #[test]
     fn hook_write_failure_is_a_filesystem_failure() {
         let tmp = test_support::git_repo_with_initial_commit();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());

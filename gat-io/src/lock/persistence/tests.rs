@@ -1887,6 +1887,45 @@ fn save_sparse_shards_skips_an_unchanged_rewrite_but_still_reports_identity_and_
 }
 
 #[test]
+fn save_sparse_shards_removes_sibling_shards_and_prunes_their_shared_directory_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let levels = LockShardLevels::new(2).unwrap();
+    let first = "file-0.bin".to_owned();
+    let first_dir = shard::rel_path(&gp(&first), levels)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let second = (1..4096)
+        .map(|i| format!("file-{i}.bin"))
+        .find(|path| {
+            let rel = shard::rel_path(&gp(path), levels);
+            rel.parent().unwrap() == first_dir && rel != shard::rel_path(&gp(&first), levels)
+        })
+        .unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, &first, "a".repeat(64));
+    insert(&mut lock, &second, "b".repeat(64));
+    save(&lock, tmp.path(), levels).unwrap();
+    let ids = BTreeSet::from([
+        LockShardId::for_path(&gp(&first), levels),
+        LockShardId::for_path(&gp(&second), levels),
+    ]);
+
+    let SparseShardPublish { published, removed } = save_sparse_shards(
+        &layout(tmp.path()),
+        &ids,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    assert!(published.is_empty());
+    assert_eq!(removed.len(), 2);
+    assert!(!tmp.path().join("gat.lock").join(first_dir).exists());
+    assert!(tmp.path().join("gat.lock").is_dir());
+}
+
+#[test]
 fn save_sparse_shards_prunes_empty_parent_directories_when_a_shard_becomes_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let mut lock = Lock::default();
@@ -2805,6 +2844,150 @@ fn sharded_save_never_follows_a_symlinked_directory_while_pruning_stale_shards()
         ));
         assert_eq!(std::fs::read(&victim).unwrap(), b"outside the repository");
     }
+}
+
+/// A depth-2 tree holding `kept.bin`, plus a path `victim` whose fan-out
+/// directory differs from `kept.bin`'s and is replaced by a symlink to
+/// `external`. Returns the victim path, its shard file name inside the
+/// symlinked directory, and `kept.bin`'s shard file.
+#[cfg(unix)]
+fn depth_two_tree_with_symlinked_fan_out(
+    root: &Path,
+    external: &Path,
+) -> (String, PathBuf, PathBuf) {
+    let levels = LockShardLevels::new(2).unwrap();
+    let kept_rel = shard::rel_path(&gp("kept.bin"), levels);
+    let kept_dir = kept_rel.parent().unwrap().to_path_buf();
+    let (victim, victim_rel) = (0..4096)
+        .map(|i| format!("victim-{i}.bin"))
+        .map(|path| {
+            let rel = shard::rel_path(&gp(&path), levels);
+            (path, rel)
+        })
+        .find(|(_, rel)| rel.parent().unwrap() != kept_dir)
+        .unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "kept.bin", "a".repeat(64));
+    save(&lock, root, levels).unwrap();
+    std::os::unix::fs::symlink(
+        external,
+        root.join("gat.lock").join(victim_rel.parent().unwrap()),
+    )
+    .unwrap();
+    (
+        victim,
+        PathBuf::from(victim_rel.file_name().unwrap()),
+        root.join("gat.lock").join(kept_rel),
+    )
+}
+
+#[cfg(unix)]
+fn assert_symlink_rejected<T>(result: Result<T>) {
+    let error = result.err();
+    assert!(
+        matches!(
+            error,
+            Some(LockError::UnsupportedOnDiskKind {
+                kind: OnDiskKind::Symlink,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sharded_save_never_writes_through_a_symlinked_fan_out_directory() {
+    let levels = LockShardLevels::new(2).unwrap();
+    for incremental in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let (victim, _, kept_shard) =
+            depth_two_tree_with_symlinked_fan_out(tmp.path(), external.path());
+        let kept_before = std::fs::read(&kept_shard).unwrap();
+        let mut lock = Lock::default();
+        insert(&mut lock, "kept.bin", "b".repeat(64));
+        insert(&mut lock, &victim, "c".repeat(64));
+
+        assert_symlink_rejected(if incremental {
+            save_for_shape(&lock, tmp.path(), OnDiskShape::Sharded(levels))
+        } else {
+            save(&lock, tmp.path(), levels)
+        });
+        assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&kept_shard).unwrap(), kept_before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sparse_save_never_writes_through_a_symlinked_fan_out_directory() {
+    let levels = LockShardLevels::new(2).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let (victim, _, kept_shard) =
+        depth_two_tree_with_symlinked_fan_out(tmp.path(), external.path());
+    let kept_before = std::fs::read(&kept_shard).unwrap();
+    let kept_id = LockShardId::for_path(&gp("kept.bin"), levels);
+    let victim_id = LockShardId::for_path(&gp(&victim), levels);
+
+    assert_symlink_rejected(save_sparse_shards(
+        &layout(tmp.path()),
+        &BTreeSet::from([kept_id, victim_id]),
+        &BTreeMap::from([
+            (kept_id, vec![entry("kept.bin", &"b".repeat(64))]),
+            (victim_id, vec![entry(&victim, &"c".repeat(64))]),
+        ]),
+        &BTreeMap::new(),
+    ));
+    assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read(&kept_shard).unwrap(), kept_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn sparse_removal_never_deletes_through_a_symlinked_fan_out_directory() {
+    let levels = LockShardLevels::new(2).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let (victim, victim_leaf, kept_shard) =
+        depth_two_tree_with_symlinked_fan_out(tmp.path(), external.path());
+    let outside = external.path().join(victim_leaf);
+    std::fs::write(&outside, b"outside the repository").unwrap();
+    let kept_id = LockShardId::for_path(&gp("kept.bin"), levels);
+    let victim_id = LockShardId::for_path(&gp(&victim), levels);
+
+    // The kept shard empties too, but nothing may be deleted once any
+    // touched shard's fan-out directory is a symlink.
+    assert_symlink_rejected(save_sparse_shards(
+        &layout(tmp.path()),
+        &BTreeSet::from([kept_id, victim_id]),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    ));
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside the repository");
+    assert!(kept_shard.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn sparse_save_never_writes_through_a_symlinked_lock_directory() {
+    let levels = LockShardLevels::new(2).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("gat.lock");
+    std::os::unix::fs::symlink(external.path(), &link).unwrap();
+    let id = LockShardId::for_path(&gp("a.bin"), levels);
+
+    assert_symlink_rejected(save_sparse_shards(
+        &layout(tmp.path()),
+        &BTreeSet::from([id]),
+        &BTreeMap::from([(id, vec![entry("a.bin", &"a".repeat(64))])]),
+        &BTreeMap::new(),
+    ));
+    assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
 }
 
 #[cfg(unix)]

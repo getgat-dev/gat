@@ -239,10 +239,9 @@ pub use repository_mutation::{
 };
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
-pub use snapshot::SnapshotError;
 pub use transfer::{
-    DownloadObject, DownloadOutcome, FileUploadFailure, PublishError, PublishObject,
-    PublishOutcome, PublishStatus, ReceiveCacheFailureKind, ReceiveError, ReceiveRemoteFailureKind,
+    DownloadOutcome, FileUploadFailure, PublishError, PublishObject, PublishOutcome, PublishStatus,
+    ReceiveCacheFailureKind, ReceiveError, ReceiveObject, ReceiveRemoteFailureKind,
     RemotePresenceError, RemotePresenceObligation, RemotePresenceResult, RepairObject,
     RepairResult, SelectedObject, StreamingWindow, TransferCacheSource, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind,
@@ -255,8 +254,8 @@ pub use workspace::sync::{
     FilesystemFailureKind as SyncFilesystemFailureKind, LockFailureKind as SyncLockFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, StateFailureKind as SyncStateFailureKind,
-    SyncAction, SyncError, SyncErrorKind, SyncOptions, SyncOutcome, SyncPlan, Validation,
-    WorktreePathFailureKind as SyncWorktreePathFailureKind, plan as plan_sync, sync_from_snapshot,
+    SyncError, SyncErrorKind, SyncOptions, SyncOutcome, Validation,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,

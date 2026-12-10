@@ -1,11 +1,46 @@
 //! Shared remote-to-cache byte movement; coordinators own failure policy.
 
+use crate::operation::Operation;
+use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteExecutor;
+use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{
     CacheError, CacheIngest, CachePublication, CacheWriter, ExpectedIngest, RemoteClient,
     RemoteError, RemoteRead,
 };
+
+/// One route-resolved object to receive into the cache, identified for
+/// diagnostics by a path that selects it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveObject {
+    pub(super) oid: Oid,
+    pub(super) representative_path: GatPath,
+    pub(super) remote: ResolvedRemote,
+}
+
+impl ReceiveObject {
+    #[must_use]
+    pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {
+        Self {
+            oid,
+            representative_path,
+            remote,
+        }
+    }
+
+    /// Checks the object's remote against the operation's catalog and path
+    /// policy without network I/O.
+    pub(super) fn validate_remote(
+        &self,
+        operation: &Operation<'_>,
+    ) -> Result<(), crate::RemoteIdentityError> {
+        operation
+            .remotes_catalog()
+            .validate_id(self.remote.id())
+            .and_then(|()| operation.policy().validate_remote(&self.remote))
+    }
+}
 
 /// A receive worker's raw failure; coordinators classify it as a
 /// [`super::ReceiveError`] for the object it was receiving.
@@ -66,22 +101,25 @@ pub(super) async fn receive(
     cache: CacheWriter,
     oid: Oid,
 ) -> Result<CachePublication, WorkerError> {
-    if let Some(prepared) = client.prepare_file_read(oid) {
-        let cancellation = executor.cancellation();
-        let result = executor
-            .local_transfer(move || prepared.receive(cache, || cancellation.is_cancelled()))
-            .await
-            .map_err(WorkerError::from)?
-            .map_err(|error| match error {
-                gat_io::FileReceiveError::Cancelled => WorkerError::Cancelled,
-                gat_io::FileReceiveError::Remote(source) => WorkerError::Remote(source),
-                gat_io::FileReceiveError::Cache(source) => WorkerError::Cache(source),
-            })?;
-        return received_result(result);
-    }
-    // Box the network state machine once per object, rather than its overlap
-    // future once per chunk. The file fast path needs neither allocation.
-    Box::pin(receive_network(executor, client, cache, oid)).await
+    let prepared = match client.prepare_read(oid) {
+        gat_io::PreparedObjectRead::File(prepared) => prepared,
+        // Box the network state machine once per object, rather than its
+        // overlap future once per chunk. The file path needs neither allocation.
+        gat_io::PreparedObjectRead::Network(read) => {
+            return Box::pin(receive_network(executor, client, cache, read, oid)).await;
+        }
+    };
+    let cancellation = executor.cancellation();
+    let result = executor
+        .local_transfer(move || prepared.receive(cache, || cancellation.is_cancelled()))
+        .await
+        .map_err(WorkerError::from)?
+        .map_err(|error| match error {
+            gat_io::FileReceiveError::Cancelled => WorkerError::Cancelled,
+            gat_io::FileReceiveError::Remote(source) => WorkerError::Remote(source),
+            gat_io::FileReceiveError::Cache(source) => WorkerError::Cache(source),
+        })?;
+    received_result(result)
 }
 
 #[allow(
@@ -92,10 +130,11 @@ async fn receive_network(
     executor: &RemoteExecutor,
     client: RemoteClient,
     cache: CacheWriter,
+    read: gat_io::PreparedRemoteRead,
     oid: Oid,
 ) -> Result<CachePublication, WorkerError> {
     let mut reader = executor
-        .cancellable(client.open_read(&oid))
+        .cancellable(client.open_read(read))
         .await
         .map_err(|()| WorkerError::Cancelled)?
         .map_err(WorkerError::Remote)?;

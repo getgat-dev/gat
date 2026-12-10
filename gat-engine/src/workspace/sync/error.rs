@@ -75,7 +75,6 @@ pub enum SyncErrorKind {
     Filesystem(FilesystemFailureKind),
     Lock(LockFailureKind),
     State(StateFailureKind),
-    InvalidObjectId,
     Cache(CacheFailureKind),
     WorktreePath {
         kind: WorktreePathFailureKind,
@@ -146,7 +145,6 @@ impl std::fmt::Display for SyncError {
             | SyncErrorKind::Prune(_) => "synchronize the working tree",
             SyncErrorKind::Lock(_) => "read or write gat.lock",
             SyncErrorKind::State(_) => "read or write local state",
-            SyncErrorKind::InvalidObjectId => "validate an object identifier",
             SyncErrorKind::Cache(_) => "access the local object cache",
             SyncErrorKind::Excludes(_) => "regenerate .git/info/exclude",
             SyncErrorKind::MutationAuthority(_) => "confirm synchronization authority",
@@ -388,12 +386,6 @@ impl From<DesiredRefreshError> for SyncError {
 impl From<StateStoreError> for SyncError {
     fn from(source: StateStoreError) -> Self {
         Self::new(SyncErrorKind::State(classify_state(&source)), source)
-    }
-}
-
-impl From<gat_core::oid::OidFormatError> for SyncError {
-    fn from(source: gat_core::oid::OidFormatError) -> Self {
-        Self::new(SyncErrorKind::InvalidObjectId, source)
     }
 }
 

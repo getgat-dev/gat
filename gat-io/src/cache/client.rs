@@ -1097,7 +1097,11 @@ mod tests {
                     assert!(cache.remove_proofs(&[oid]).is_err());
                 } else {
                     std::fs::write(&object, b"broken").unwrap();
-                    cache.record_publications(&[CachePublication::remove(oid)]);
+                    let receipts = [CachePublication::remove(oid)];
+                    // The proof write that publication attempts fails here.
+                    assert!(cache.persist_proofs(&receipts).is_err());
+                    assert_eq!(cache.object(&oid).verified_size(), Some(7));
+                    cache.record_publications(&receipts);
                 }
                 assert_eq!(cache.object(&oid).verified_size(), None);
                 assert_eq!(

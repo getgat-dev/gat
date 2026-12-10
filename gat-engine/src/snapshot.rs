@@ -23,7 +23,7 @@ use gat_core::config::{Config, MaterializationStrategy};
 /// [`RemoteCatalog`] out of effective config, or compiling the
 /// [`EffectivePathPolicy`] out of that config and catalog.
 #[derive(Debug, thiserror::Error)]
-pub enum SnapshotError {
+pub(crate) enum SnapshotError {
     #[error(transparent)]
     RemoteCatalog(#[from] crate::remote_catalog::RemoteCatalogError),
     #[error(transparent)]

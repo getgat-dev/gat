@@ -150,7 +150,8 @@ fn render_shallow_caution(output: &mut Output<'_>, shallow: bool) -> Result<(), 
         ui::caution(
             output,
             &UserLine::authored(
-                "this repository is a shallow clone: history beyond the shallow boundary is                  unavailable, so the selected history may be incomplete",
+                "this repository is a shallow clone: history beyond the shallow boundary is \
+                 unavailable, so the selected history may be incomplete",
             ),
         )?;
     }

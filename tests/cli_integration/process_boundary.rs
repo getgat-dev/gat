@@ -1,12 +1,10 @@
 //! Process-boundary behavior: exit codes, stdout/stderr stream
 //! separation, running outside a Git repo, worktree `.git` files,
-//! Unicode/space arguments, `gat diff` against Git revisions, and Clap
-//! usage failures -- behavior that can only be characterized at the real
-//! process boundary.
+//! Unicode/space arguments, and Clap usage failures -- behavior that can
+//! only be characterized at the real process boundary.
 
 use crate::common::{
-    assert_failure_code, assert_ok, assert_stdout_contains, assert_success, commit_all, gat, git,
-    init_repo, stderr, stdout,
+    assert_failure_code, assert_ok, assert_success, commit_all, gat, git, init_repo, stderr, stdout,
 };
 
 #[test]
@@ -110,46 +108,6 @@ fn tracks_files_with_unicode_and_space_in_path() {
 
     let out = gat(dir, &["status"]);
     assert_ok(&out, "gat status");
-}
-
-#[test]
-fn diff_shows_a_semantic_summary_between_two_revisions() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-
-    std::fs::write(dir.join("a.bin"), b"v1").unwrap();
-    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin");
-    commit_all(dir, "v1");
-    assert_ok(&git(dir, &["tag", "v1"]), "git tag v1");
-
-    std::fs::write(dir.join("a.bin"), b"v2-longer-payload").unwrap();
-    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin v2");
-    std::fs::write(dir.join("b.bin"), b"brand new").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    commit_all(dir, "v2");
-    assert_ok(&git(dir, &["tag", "v2"]), "git tag v2");
-
-    let out = gat(dir, &["diff", "v1", "v2"]);
-    assert_success(dir, &["diff", "v1", "v2"], &out);
-    assert_stdout_contains(dir, &["diff", "v1", "v2"], &out, "a.bin");
-    assert_stdout_contains(dir, &["diff", "v1", "v2"], &out, "b.bin");
-}
-
-#[test]
-fn diff_with_no_revisions_reports_no_changes_when_head_matches_the_working_tree() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    std::fs::write(dir.join("a.bin"), b"payload").unwrap();
-    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add");
-    commit_all(dir, "add a.bin");
-
-    let out = gat(dir, &["diff"]);
-    assert_success(dir, &["diff"], &out);
-    assert!(
-        stdout(&out).to_lowercase().contains("no changes"),
-        "expected no changes: {}",
-        stdout(&out)
-    );
 }
 
 #[test]

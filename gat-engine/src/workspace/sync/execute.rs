@@ -67,6 +67,11 @@ impl PendingBatch {
         self.len() >= BATCH_SIZE
     }
 
+    /// Whether a flush would prune after an unlinked file.
+    const fn has_removals(&self) -> bool {
+        !self.removals.is_empty()
+    }
+
     fn push_mutation(&mut self, mutation: StateMutation) {
         self.ops.push(mutation);
     }
@@ -131,7 +136,7 @@ fn record_action(outcome: &mut SyncOutcome, action: &SyncAction) {
         SyncAction::Materialize(_) => outcome.materialized += 1,
         SyncAction::Replace(_) => outcome.replaced += 1,
         SyncAction::Rematerialize(_) => outcome.rematerialized += 1,
-        SyncAction::Remove(_) => outcome.removed += 1,
+        SyncAction::Remove(_) | SyncAction::Forget(_) => outcome.removed += 1,
         SyncAction::MissingObject { path, oid } => outcome.missing.push((path.clone(), *oid)),
         SyncAction::Corrupted { path, oid } => outcome.corrupted.push((path.clone(), *oid)),
         SyncAction::Conflict(resolution) => outcome.conflicts.push(resolution.path().clone()),
@@ -143,9 +148,9 @@ fn record_obstruction(outcome: &mut SyncOutcome, path: &GatPath, obstruction: Ob
     outcome.obstructed.push((path.clone(), obstruction));
 }
 
-/// Report obstructions in path order. Execution retries directory obstructions
-/// after the stream and preview decides them as their subtree ends, so neither
-/// discovery order is meaningful.
+/// Report obstructions in path order. Both sinks decide a directory
+/// obstruction only once the stream leaves its subtree, after obstructions
+/// found at later paths, so discovery order is not meaningful.
 fn finish_outcome(mut outcome: SyncOutcome) -> SyncOutcome {
     outcome
         .obstructed
@@ -183,29 +188,28 @@ struct BlockedPreview {
 ///
 /// - Nothing in the way, or a non-directory ancestor that a planned removal
 ///   deletes first (a file giving way to a directory), counts as published.
+///   The removal is checked on disk because `--trust-state` plans it without
+///   looking: a directory, or a file beneath a non-directory, is not deleted.
+///   A [`SyncAction::Forget`] deletes nothing and is not consulted.
 /// - Any other non-directory ancestor is reported as obstructed.
-/// - A directory at the path is decided once the stream leaves its subtree:
-///   it clears, and the path counts as published, only when every entry
-///   beneath it is a file this plan removes and pruning then reaches every
-///   directory level (see [`WorktreeClient::directory_clears`]).
+/// - A directory at the path is decided once the stream leaves its subtree,
+///   as execution retries it: it clears, and the path counts as published,
+///   only when every entry beneath it is a file this plan removes and pruning
+///   then reaches every directory level (see
+///   [`WorktreeClient::directory_clears`]).
 ///
 /// Only planned removals and blocked publications that can still relate to a
-/// later path are retained, so memory is bounded by path depth rather than by
-/// the number of removals.
-///
-/// Limitation: preview assumes every planned removal unlinks the file on disk.
-/// An ancestor or directory whose clearing depends on a removal that execution
-/// finds already gone (possible only under `--trust-state`, which plans
-/// removals without inspecting the working tree) previews as published, while
-/// execution may report it as obstructed.
+/// later path are retained, so memory is bounded by path length rather than
+/// by the number of removals.
 pub(crate) struct DryRunPlanSink<'a> {
     worktree: WorktreeClient<'a>,
     force: bool,
     /// Planned removals that may still be an ancestor of a later path. Each
-    /// remains a prefix of the latest path, so these are at most its depth.
+    /// remains a prefix of the latest path, so these are bounded by its
+    /// length.
     removed: Vec<GatPath>,
     /// Directory-obstructed publications whose subtree has not yet streamed
-    /// past; bounded by path depth for the same reason.
+    /// past; bounded by path length for the same reason.
     blocked: Vec<BlockedPreview>,
     outcome: SyncOutcome,
 }
@@ -263,9 +267,19 @@ impl<'a> DryRunPlanSink<'a> {
 
     fn preview_publication(&mut self, action: SyncAction) -> Result<()> {
         let path = action.path();
-        if self.removed.iter().any(|removed| is_beneath(path, removed)) {
-            record_action(&mut self.outcome, &action);
-            return Ok(());
+        // A planned ancestor removal with nothing in its way is a file that
+        // execution unlinks first, or already absent; either way nothing
+        // remains beneath it. One that is a directory or lies beneath a
+        // non-directory is a no-op, leaving the path's obstruction as it is.
+        for removed in self
+            .removed
+            .iter()
+            .filter(|removed| is_beneath(path, removed))
+        {
+            if self.worktree.obstruction(removed)?.is_none() {
+                record_action(&mut self.outcome, &action);
+                return Ok(());
+            }
         }
         match self.worktree.obstruction(path)? {
             None => record_action(&mut self.outcome, &action),
@@ -321,10 +335,12 @@ pub(crate) struct ExecutePlanSink<'a> {
     store: &'a mut StateStore,
     pending: PendingBatch,
     flush_failed: bool,
-    /// Publications a directory obstructed. Path order streams a file before
-    /// the removals of what its directory contains, so they are retried once
-    /// the producer finishes (see [`Self::publish_obstructed`]).
-    obstructed: Vec<SyncAction>,
+    /// Publications a directory obstructed whose subtree has not yet streamed
+    /// past. Path order streams a file before the removals of what its
+    /// directory contains, so each is retried once a later path proves those
+    /// removals were all applied (see [`Self::release_held`]). Each remains a
+    /// prefix of the latest path, so these are bounded by its length.
+    held: Vec<SyncAction>,
     outcome: SyncOutcome,
 }
 
@@ -344,7 +360,7 @@ impl<'a> ExecutePlanSink<'a> {
             store,
             pending: PendingBatch::default(),
             flush_failed: false,
-            obstructed: Vec::new(),
+            held: Vec::new(),
             outcome: SyncOutcome::default(),
         }
     }
@@ -360,7 +376,7 @@ impl<'a> ExecutePlanSink<'a> {
     }
 
     fn finish(mut self, result: Result<()>) -> Result<SyncOutcome> {
-        match result.and_then(|()| self.publish_obstructed()) {
+        match result.and_then(|()| self.release_held(None)) {
             Ok(()) => {
                 self.pending.flush(self.store, self.worktree)?;
                 Ok(finish_outcome(self.outcome))
@@ -378,31 +394,20 @@ impl ExecutePlanSink<'_> {
     fn apply_action(&mut self, action: SyncAction) -> Result<()> {
         let action = resolve_action(action, self.force);
         match &action {
-            SyncAction::Materialize(entry)
-            | SyncAction::Replace(entry)
-            | SyncAction::Rematerialize(entry) => {
-                #[cfg(any(test, feature = "test-support"))]
-                if matches!(&action, SyncAction::Rematerialize(_)) {
-                    test_support::record_do_rematerialize_call();
-                }
-                match self.worktree.materialize(self.cache, entry, self.mode)? {
-                    Materialization::Published(mutation) => self.pending.push_mutation(mutation),
+            SyncAction::Materialize(_) | SyncAction::Replace(_) | SyncAction::Rematerialize(_) => {
+                match self.publish(&action)? {
+                    None => {}
                     // Removals streaming later may still empty the directory.
-                    Materialization::Obstructed(WorktreeObstruction::Directory) => {
-                        self.obstructed.push(action);
-                        return Ok(());
-                    }
+                    Some(WorktreeObstruction::Directory) => self.held.push(action),
                     // An ancestor's removal streams before its descendants, so
                     // a non-directory still in the way is not gat's to remove.
-                    Materialization::Obstructed(obstruction @ WorktreeObstruction::Ancestor) => {
-                        record_obstruction(
-                            &mut self.outcome,
-                            &entry.path,
-                            Obstruction::from_worktree(obstruction),
-                        );
-                        return Ok(());
-                    }
+                    Some(obstruction @ WorktreeObstruction::Ancestor) => record_obstruction(
+                        &mut self.outcome,
+                        action.path(),
+                        Obstruction::from_worktree(obstruction),
+                    ),
                 }
+                return Ok(());
             }
             SyncAction::Remove(path) => {
                 // A file already gone, or replaced by a directory, yields no
@@ -410,6 +415,7 @@ impl ExecutePlanSink<'_> {
                 let receipt = self.worktree.remove(path)?;
                 self.pending.push_remove(path.clone(), receipt);
             }
+            SyncAction::Forget(path) => self.pending.push_remove(path.clone(), None),
             SyncAction::MissingObject { .. }
             | SyncAction::Corrupted { .. }
             | SyncAction::Conflict(_) => {}
@@ -418,21 +424,60 @@ impl ExecutePlanSink<'_> {
         Ok(())
     }
 
-    /// Retry obstructed publications once every pending removal is committed
-    /// and the directories it emptied are pruned. A directory that remains
-    /// holds data gat does not manage, so its path is reported as obstructed
-    /// even under `--force`.
-    fn publish_obstructed(&mut self) -> Result<()> {
-        if self.obstructed.is_empty() {
+    /// Publish a resolved publication, recording it once published. Returns
+    /// what left its destination in place instead.
+    fn publish(&mut self, action: &SyncAction) -> Result<Option<WorktreeObstruction>> {
+        let (SyncAction::Materialize(entry)
+        | SyncAction::Replace(entry)
+        | SyncAction::Rematerialize(entry)) = action
+        else {
+            unreachable!("only resolved publications are published");
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(action, SyncAction::Rematerialize(_)) {
+            test_support::record_do_rematerialize_call();
+        }
+        let published = self.worktree.materialize(self.cache, entry, self.mode)?;
+        Ok(match published {
+            Materialization::Published(mutation) => {
+                self.pending.push_mutation(mutation);
+                record_action(&mut self.outcome, action);
+                None
+            }
+            Materialization::Obstructed(obstruction) => Some(obstruction),
+        })
+    }
+
+    /// Retry held publications whose subtree the stream has left: no path at
+    /// or after `next`, or none at all once the producer finished, can lie
+    /// beneath them, so every removal that could clear their directory has
+    /// been applied. Pending removals are committed, and the directories they
+    /// emptied pruned, before the retry. A directory that remains holds data
+    /// gat does not manage, so its path is reported as obstructed even under
+    /// `--force`.
+    fn release_held(&mut self, next: Option<&GatPath>) -> Result<()> {
+        let open =
+            |held: &SyncAction| next.is_some_and(|next| may_contain_later(held.path(), next));
+        if self.held.iter().all(open) {
             return Ok(());
         }
-        self.flush_pending()?;
-        for action in std::mem::take(&mut self.obstructed) {
-            self.apply_action(action)?;
-            self.flush_if_full()?;
+        let (still_open, released): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held).into_iter().partition(open);
+        self.held = still_open;
+        // Only an unlinked file's pruning can clear a directory; without one
+        // pending, committing early would change nothing on disk.
+        if self.pending.has_removals() {
+            self.flush_pending()?;
         }
-        for action in std::mem::take(&mut self.obstructed) {
-            record_obstruction(&mut self.outcome, action.path(), Obstruction::Directory);
+        for action in released {
+            if let Some(obstruction) = self.publish(&action)? {
+                record_obstruction(
+                    &mut self.outcome,
+                    action.path(),
+                    Obstruction::from_worktree(obstruction),
+                );
+            }
+            self.flush_if_full()?;
         }
         Ok(())
     }
@@ -453,6 +498,7 @@ impl ExecutePlanSink<'_> {
 
 impl super::PlanSink for ExecutePlanSink<'_> {
     fn action(&mut self, action: SyncAction) -> Result<()> {
+        self.release_held(Some(action.path()))?;
         self.apply_action(action)?;
         self.flush_if_full()
     }
@@ -1777,6 +1823,58 @@ mod tests {
         }
     }
 
+    /// A planned removal of an ancestor that is already gone deletes nothing,
+    /// so preview checks it on disk: `--trust-state` plans the removal
+    /// without looking, and user data that replaced the file still obstructs.
+    #[test]
+    fn preview_checks_that_an_ancestor_removal_deletes_a_file() {
+        let cases: [(&[&str], &str, Option<Obstruction>); 3] = [
+            (&[], "a/b", None),
+            (&["a/b/user"], "a/b", Some(Obstruction::Directory)),
+            (&["a/b"], "a/b/c", Some(Obstruction::Ancestor)),
+        ];
+        for (policy, limits) in transition_cases() {
+            for (user_files, desired, expected) in cases {
+                let tmp = git_repo();
+                let repo = repo_at(&tmp);
+                track(&repo, "a", b"file");
+                sync(&repo, &SyncOptions::default()).unwrap();
+                std::fs::remove_file(tmp.path().join("a")).unwrap();
+                for user_file in user_files {
+                    let user_file = tmp.path().join(user_file);
+                    std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+                    std::fs::write(user_file, b"user data").unwrap();
+                }
+
+                untrack(&repo, "a");
+                track(&repo, desired, b"nested");
+                let opts = SyncOptions {
+                    policy,
+                    ..Default::default()
+                };
+                let context = format!("{policy:?}/{:?}/{desired}/{user_files:?}", limits.sync);
+                let outcome = previewed_sync(&repo, &opts, limits, &context);
+
+                let expected_obstructed = expected
+                    .map(|obstruction| obstructed(&[(desired, obstruction)]))
+                    .unwrap_or_default();
+                assert_eq!(outcome.obstructed, expected_obstructed, "{context}");
+                assert_eq!(
+                    outcome.materialized,
+                    usize::from(expected.is_none()),
+                    "{context}"
+                );
+                for user_file in user_files {
+                    assert_eq!(
+                        std::fs::read(tmp.path().join(user_file)).unwrap(),
+                        b"user data",
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A managed file under the directory that stays as a conflict obstructs
     /// the desired file; force removes it, which then clears the directory.
     #[test]
@@ -1974,6 +2072,151 @@ mod tests {
             assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"user data");
             assert!(materialized_paths(&repo).is_empty(), "{context}");
         }
+    }
+
+    /// A dropped managed path beneath what is now an unmanaged file, while the
+    /// new lock wants a path beneath the dropped one: the dropped row is
+    /// reconciled away, the new path is obstructed by the file, and preview
+    /// predicts exactly that, with or without force.
+    #[test]
+    fn a_desired_path_beneath_a_dropped_path_under_an_unmanaged_file_is_obstructed() {
+        for (policy, limits) in transition_cases() {
+            for force in [false, true] {
+                let tmp = git_repo();
+                let repo = repo_at(&tmp);
+                track(&repo, "x/a", b"managed");
+                sync(&repo, &SyncOptions::default()).unwrap();
+                std::fs::remove_dir_all(tmp.path().join("x")).unwrap();
+                std::fs::write(tmp.path().join("x"), b"user data").unwrap();
+
+                untrack(&repo, "x/a");
+                track(&repo, "x/a/b", b"nested");
+                let opts = SyncOptions {
+                    force,
+                    policy,
+                    ..Default::default()
+                };
+                let context = format!("{policy:?}/{:?}/force={force}", limits.sync);
+                let outcome = previewed_sync(&repo, &opts, limits, &context);
+
+                assert!(outcome.conflicts.is_empty(), "{context}");
+                assert_eq!(
+                    outcome.obstructed,
+                    obstructed(&[("x/a/b", Obstruction::Ancestor)]),
+                    "{context}"
+                );
+                assert_eq!((outcome.removed, outcome.materialized), (1, 0), "{context}");
+                assert_eq!(
+                    std::fs::read(tmp.path().join("x")).unwrap(),
+                    b"user data",
+                    "{context}"
+                );
+                assert!(materialized_paths(&repo).is_empty(), "{context}");
+            }
+        }
+    }
+
+    /// Validation plans a dropped path whose file is already gone as
+    /// `Forget`, so a file created there between planning and execution is
+    /// never unlinked; only the stale row is dropped.
+    #[test]
+    fn a_file_created_after_planning_a_forgotten_path_survives_execution() {
+        let tmp = git_repo();
+        let repo = repo_at(&tmp);
+        track(&repo, "a.bin", b"managed");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
+        untrack(&repo, "a.bin");
+
+        let planned = super::super::plan::plan(
+            &repo,
+            &gat_core::selection::Selection::root(),
+            Validation::Validate,
+        )
+        .unwrap();
+        assert_eq!(
+            planned.actions,
+            [SyncAction::Forget(
+                GatPath::parse_canonical("a.bin").unwrap()
+            )]
+        );
+        std::fs::write(tmp.path().join("a.bin"), b"created after planning").unwrap();
+
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let outcome = apply_actions(
+            &repo,
+            &repo.resolved_cache_root().unwrap().open_client(),
+            &"copy".parse().unwrap(),
+            &mut store,
+            planned.actions,
+            false,
+        )
+        .unwrap();
+        drop(store);
+
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(
+            std::fs::read(tmp.path().join("a.bin")).unwrap(),
+            b"created after planning"
+        );
+        assert!(materialized_row(&repo, "a.bin").is_none());
+    }
+
+    /// Execution retries a directory-obstructed publication as soon as the
+    /// stream leaves its directory's subtree, after committing the removals
+    /// beneath it, so no more than one is held however many siblings a
+    /// directory obstructs.
+    #[test]
+    fn directory_obstructed_publications_are_held_only_while_their_subtree_streams() {
+        let tmp = git_repo();
+        let repo = repo_at(&tmp);
+        let entry = |path: &str| Entry {
+            path: GatPath::parse_canonical(path).unwrap(),
+            oid: ingest(&repo, b"data".as_slice()).oid,
+        };
+        std::fs::create_dir(tmp.path().join("a")).unwrap();
+        std::fs::write(tmp.path().join("a/b"), b"managed").unwrap();
+        record_materialized(&repo, &[entry("a/b")]).unwrap();
+        let siblings = 64;
+        for i in 0..siblings {
+            let dir = tmp.path().join(format!("d{i:03}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("user"), b"user data").unwrap();
+        }
+        let cache = repo.resolved_cache_root().unwrap().open_client();
+        let mode = "copy".parse().unwrap();
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false);
+
+        sink.action(SyncAction::Materialize(entry("a"))).unwrap();
+        sink.action(SyncAction::Remove(GatPath::parse_canonical("a/b").unwrap()))
+            .unwrap();
+        assert_eq!(sink.held.len(), 1, "removals beneath `a` may still stream");
+        sink.action(SyncAction::Materialize(entry("b"))).unwrap();
+        assert!(sink.held.is_empty());
+        assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"data");
+        assert!(
+            materialized_row(&repo, "a/b").is_none(),
+            "the removal is committed before the retry publishes over it"
+        );
+        for i in 0..siblings {
+            sink.action(SyncAction::Materialize(entry(&format!("d{i:03}"))))
+                .unwrap();
+            assert_eq!(sink.held.len(), 1);
+        }
+
+        let outcome = sink.finish(Ok(())).unwrap();
+        assert_eq!((outcome.materialized, outcome.removed), (2, 1));
+        let expected: Vec<_> = (0..siblings)
+            .map(|i| {
+                (
+                    GatPath::parse_canonical(&format!("d{i:03}")).unwrap(),
+                    Obstruction::Directory,
+                )
+            })
+            .collect();
+        assert_eq!(outcome.obstructed, expected);
+        assert_eq!(materialized_paths(&repo), ["a", "b"]);
     }
 
     #[test]

@@ -1,33 +1,12 @@
 use super::ReceiveError;
-use super::receive::{WorkerError, receive};
+use super::receive::{ReceiveObject, WorkerError, receive};
 use crate::ProgressUpdates;
 use crate::operation::Operation;
-use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteJob;
-use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
 use gat_io::{CacheError, CachePublication, ObjectVerification};
 use std::sync::Arc;
-
-/// One route-resolved object in an already-bounded download window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadObject {
-    oid: Oid,
-    representative_path: GatPath,
-    remote: ResolvedRemote,
-}
-
-impl DownloadObject {
-    #[must_use]
-    pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {
-        Self {
-            oid,
-            representative_path,
-            remote,
-        }
-    }
-}
 
 /// The number of objects actually downloaded by one bounded window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,17 +40,15 @@ impl From<ReceiveError> for WindowError {
 /// failure is attributed to the window's first object.
 pub fn download_window(
     operation: &mut Operation<'_>,
-    objects: &[DownloadObject],
+    objects: &[ReceiveObject],
     progress: &mut ProgressUpdates,
 ) -> Result<DownloadOutcome, ReceiveError> {
     if objects.is_empty() {
         return Ok(DownloadOutcome::default());
     }
     for object in objects {
-        operation
-            .remotes_catalog()
-            .validate_id(object.remote.id())
-            .and_then(|()| operation.policy().validate_remote(&object.remote))
+        object
+            .validate_remote(operation)
             .map_err(ReceiveError::Identity)?;
     }
     progress.set_activity(ProgressActivity::Working);
@@ -113,8 +90,7 @@ pub fn download_window(
                         ReceiveError::remote_open(
                             services.remotes_catalog,
                             services.policy,
-                            &object.remote,
-                            &object.representative_path,
+                            object,
                             Arc::new(source),
                         )
                     })?;
@@ -151,9 +127,7 @@ pub fn download_window(
                         return Err(ReceiveError::from_worker(
                             services.remotes_catalog,
                             services.policy,
-                            &object.remote,
-                            &object.representative_path,
-                            object.oid,
+                            object,
                             source,
                         )
                         .into());

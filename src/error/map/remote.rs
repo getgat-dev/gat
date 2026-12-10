@@ -144,7 +144,7 @@ const fn invalid_file_remote_wording(
         ),
         InvalidFileRemoteReason::InvalidDirectorySync => (
             "Invalid remote option",
-            "`dir_sync` must be `required` or `best-effort`.",
+            "`dir_sync` must be `required` or `disabled`.",
         ),
         InvalidFileRemoteReason::UnsupportedOption => (
             "Unsupported remote option",
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn file_only_option_on_a_network_remote_is_an_invalid_remote() {
         let template = gat_core::endpoint::RemoteUrlTemplate::from_string(
-            "s3://bucket/root?dir_sync=best-effort&access_key_id=SYNTHETIC-SECRET".to_owned(),
+            "s3://bucket/root?dir_sync=disabled&access_key_id=SYNTHETIC-SECRET".to_owned(),
         );
         let kind = gat_engine::RemoteOpenFailureKind::FileOnlyOption;
         let diagnostic = remote_open_diagnostic(&kind, &template);
@@ -281,7 +281,7 @@ mod tests {
             (
                 InvalidFileRemoteReason::InvalidDirectorySync,
                 "Invalid remote option",
-                "`best-effort`",
+                "`required` or `disabled`",
             ),
             (
                 InvalidFileRemoteReason::UnsupportedOption,

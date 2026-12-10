@@ -4,8 +4,7 @@
 //! working tree. A Git hook, `gat sync`, and `gat pull` all run the same
 //! algorithm, so hooks need no diffing logic of their own.
 //!
-//! [`plan()`] is the read-only planning API. The mutating entry point,
-//! [`sync_from_snapshot`], consumes an already-acquired
+//! The entry point, [`sync_from_snapshot`], consumes an already-acquired
 //! [`crate::operation::Operation`] and never acquires repository authority
 //! itself.
 //!
@@ -207,6 +206,12 @@ pub enum SyncAction {
     /// Path is materialized but absent from `gat.lock`; remove
     /// the working-tree file.
     Remove(gat_core::lexical_path::GatPath),
+    /// Path is materialized but absent from `gat.lock`, and validation found
+    /// its managed file already gone: absent, replaced by a directory, or
+    /// beneath a non-directory. Only the materialized-state row is dropped;
+    /// the working tree is never touched, so a file created after planning
+    /// survives. Counted as removed.
+    Forget(gat_core::lexical_path::GatPath),
     /// The desired object is already what was last materialized at this
     /// path, but the reconciliation policy asked to recreate it anyway
     /// using the current `cache.materialization_strategy`. Never emitted
@@ -244,6 +249,7 @@ impl SyncAction {
                 &entry.path
             }
             Self::Remove(path)
+            | Self::Forget(path)
             | Self::MissingObject { path, .. }
             | Self::Corrupted { path, .. } => path,
             Self::Conflict(resolution) => resolution.path(),
@@ -251,20 +257,13 @@ impl SyncAction {
     }
 }
 
-/// Ordered actions needed to reconcile the working tree with `gat.lock`.
-#[derive(Debug, Clone, Default)]
-pub struct SyncPlan {
-    pub actions: Vec<SyncAction>,
-}
-
 /// Receives one classified reconciliation decision at a time, in the
 /// desired/materialized merge's deterministic path order. The merge
 /// itself (`plan::plan_into_sink`) never has to know whether its output is
-/// being collected into a complete [`SyncPlan`] or applied immediately --
-/// only which [`PlanSink`] implementation it was handed.
+/// being collected or applied immediately -- only which [`PlanSink`]
+/// implementation it was handed.
 ///
-/// - `plan::CollectPlanSink` collects a complete [`SyncPlan`] for the
-///   read-only planning API.
+/// - `plan::CollectPlanSink` collects the actions of one bounded dirty chunk.
 /// - [`execute::ExecutePlanSink`] applies each action (and persists each
 ///   stat refresh) as it arrives, in bounded batches, for mutating sync.
 /// - [`execute::DryRunPlanSink`] tallies a preview outcome.
@@ -351,21 +350,6 @@ impl SyncOutcome {
             && self.missing.is_empty()
             && self.corrupted.is_empty()
     }
-}
-
-/// Read-only sync planning: compares `gat.lock`, the materialized state,
-/// and the working tree and returns the resulting [`SyncPlan`] without
-/// touching disk beyond read-only stats/hashes. Used directly by
-/// `--dry-run` and by any caller that needs to inspect a plan before
-/// deciding whether to apply it; the mutating path
-/// ([`sync_from_snapshot`]) drives the same underlying merge/decision
-/// procedure through a bounded execution sink instead of collecting it.
-pub fn plan(
-    repo: &Repo,
-    selection: &gat_core::selection::Selection,
-    validation: Validation,
-) -> Result<SyncPlan> {
-    plan::plan(repo, selection, validation)
 }
 
 /// Reconcile a fixture repository using a fresh operation snapshot.
@@ -638,6 +622,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::plan::plan;
     use super::test_fixtures::{repo_at, track};
     use super::*;
     use crate::repository_mutation::load_materialized_for_test;

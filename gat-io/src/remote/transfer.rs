@@ -13,6 +13,8 @@ pub const DOWNLOAD_BUFFER_BYTES: usize = 4 * TRANSFER_CHUNK_SIZE;
 const COMPLETED_PART_PREFETCH: usize = 8192;
 
 /// Backend options are opaque; the coordinator only sees retained payload cost.
+/// Only [`RemoteClient::prepare_write`] creates one, and only for a network
+/// remote.
 #[derive(Clone)]
 pub struct PreparedRemoteWrite {
     options: opendal::options::WriteOptions,
@@ -184,30 +186,61 @@ const fn check_transfer_buffer(capacity: usize) -> Result<(), RemoteError> {
     Ok(())
 }
 
+/// A network-remote object read. Only [`RemoteClient::prepare_read`] creates
+/// one, and only for a network remote, so async reads never bypass a file
+/// remote's admitted file transfer.
+pub struct PreparedRemoteRead(Oid);
+
+/// How one object is read: file remotes through an admitted local transfer,
+/// network remotes through async object I/O.
+pub enum PreparedObjectRead {
+    File(super::PreparedFileRead),
+    Network(PreparedRemoteRead),
+}
+
+/// How one object is written: file remotes through an admitted local
+/// transfer, network remotes through async object I/O.
+pub enum PreparedObjectWrite {
+    File(super::PreparedFileWrite),
+    Network(PreparedRemoteWrite),
+}
+
 impl RemoteClient {
-    /// File remotes move objects only through admitted file transfers
-    /// (`prepare_file_read`/`prepare_file_write`); reaching the async path
-    /// with one is a caller defect.
-    fn require_async_object_io(&self) -> Result<(), RemoteError> {
-        let file_remote = self.backend.file_root.is_some();
-        debug_assert!(
-            !file_remote,
-            "file remotes must use admitted file transfers, not async object I/O"
-        );
-        if file_remote {
-            return Err(RemoteError::UnsupportedCapability {
-                capability: super::RemoteCapability::AsyncObjectIo,
-            });
-        }
-        Ok(())
+    /// Pure preparation; physical work starts only after local admission.
+    #[must_use]
+    pub fn prepare_read(&self, oid: Oid) -> PreparedObjectRead {
+        self.prepare_file_read(oid).map_or(
+            PreparedObjectRead::Network(PreparedRemoteRead(oid)),
+            PreparedObjectRead::File,
+        )
     }
 
+    /// Pure preparation; physical work starts only after local admission.
+    ///
+    /// # Errors
+    ///
+    /// For a network remote, any error choosing write options, or
+    /// [`RemoteError::PayloadLimitExceeded`] when the write cannot fit
+    /// `buffer_limit_bytes`.
     pub fn prepare_write(
+        &self,
+        oid: &Oid,
+        size: u64,
+        buffer_limit_bytes: usize,
+    ) -> Result<PreparedObjectWrite, RemoteError> {
+        match self.prepare_file_write(oid, size) {
+            Some(write) => Ok(PreparedObjectWrite::File(write)),
+            None => self
+                .prepare_network_write(size, buffer_limit_bytes)
+                .map(PreparedObjectWrite::Network),
+        }
+    }
+
+    fn prepare_network_write(
         &self,
         size: u64,
         buffer_limit_bytes: usize,
     ) -> Result<PreparedRemoteWrite, RemoteError> {
-        self.require_async_object_io()?;
         let cap = self.backend.capability;
         let whole = size <= TRANSFER_CHUNK_SIZE as u64;
         let mut options = tuning::upload_write_options(size, cap)?;
@@ -243,13 +276,13 @@ impl RemoteClient {
         })
     }
 
-    pub async fn open_read(&self, oid: &Oid) -> Result<RemoteRead, RemoteError> {
-        self.require_async_object_io()?;
+    pub async fn open_read(&self, read: PreparedRemoteRead) -> Result<RemoteRead, RemoteError> {
+        let PreparedRemoteRead(oid) = read;
         let reader = self
             .backend
             .operator
             .reader_options(
-                &crate::cache::object_key_oid(oid),
+                &crate::cache::object_key_oid(&oid),
                 opendal::options::ReaderOptions {
                     concurrent: 1,
                     prefetch: 0,
@@ -276,7 +309,6 @@ impl RemoteClient {
         bytes: Vec<u8>,
         prepared: PreparedRemoteWrite,
     ) -> Result<(), RemoteError> {
-        self.require_async_object_io()?;
         check_transfer_buffer(bytes.capacity())?;
         let conditional = prepared.options.if_not_exists;
         match self
@@ -296,7 +328,6 @@ impl RemoteClient {
         oid: &Oid,
         prepared: PreparedRemoteWrite,
     ) -> Result<AsyncRemoteWriter, RemoteError> {
-        self.require_async_object_io()?;
         let conditional = prepared.options.if_not_exists;
         let inner = self
             .backend
@@ -333,7 +364,10 @@ mod tests {
         let fixture = HttpFixture::new(payload.clone(), "200 OK");
         let client = fixture.client(&runtime);
         runtime.block_on(async {
-            let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+            let mut reader = client
+                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                .await
+                .unwrap();
             reader.pending = vec![
                 bytes::Bytes::from_static(b"first"),
                 bytes::Bytes::from_static(b"second"),
@@ -378,7 +412,10 @@ mod tests {
                     bytes: vec![42; TRANSFER_CHUNK_SIZE],
                     dropped: Arc::clone(&dropped),
                 });
-                let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+                let mut reader = client
+                    .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                    .await
+                    .unwrap();
                 reader.pending = if segmented {
                     vec![backing.slice(..17), backing.slice(17..)].into()
                 } else {
@@ -637,7 +674,8 @@ mod tests {
                 if phase == "read" {
                     {
                         let read = async {
-                            let mut reader = client.open_read(&oid).await.unwrap();
+                            let mut reader =
+                                client.open_read(PreparedRemoteRead(oid)).await.unwrap();
                             reader.next().await.unwrap()
                         };
                         tokio::pin!(read);
@@ -650,7 +688,10 @@ mod tests {
                     release.send(()).unwrap();
                 } else {
                     let prepared = client
-                        .prepare_write(64 * TRANSFER_CHUNK_SIZE as u64, 128 * TRANSFER_CHUNK_SIZE)
+                        .prepare_network_write(
+                            64 * TRANSFER_CHUNK_SIZE as u64,
+                            128 * TRANSFER_CHUNK_SIZE,
+                        )
                         .unwrap();
                     let mut writer = client.open_writer(&oid, prepared).await.unwrap();
                     if phase == "close" {
@@ -702,7 +743,10 @@ mod tests {
                 HttpFixture::with_responses(vec![42; actual], "200 OK", false, 0, Some(reported));
             let client = fixture.client(&runtime);
             runtime.block_on(async {
-                let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+                let mut reader = client
+                    .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                    .await
+                    .unwrap();
                 let mut received = 0;
                 let failed = loop {
                     match reader.next().await {
@@ -892,13 +936,19 @@ mod tests {
             .with_test_layer(|op| op.layer(budget.layer));
         runtime.block_on(async {
             let oid = Oid::from_bytes([1; 32]);
-            let mut first_reader = first_client.open_read(&oid).await.unwrap();
+            let mut first_reader = first_client
+                .open_read(PreparedRemoteRead(oid))
+                .await
+                .unwrap();
             assert_eq!(
                 first_reader.next().await.unwrap().unwrap().len(),
                 TRANSFER_CHUNK_SIZE
             );
             assert_eq!(occupancy.active.load(Ordering::Acquire), 1);
-            let mut cancelled_reader = second_client.open_read(&oid).await.unwrap();
+            let mut cancelled_reader = second_client
+                .open_read(PreparedRemoteRead(oid))
+                .await
+                .unwrap();
             {
                 let waiting = cancelled_reader.next();
                 tokio::pin!(waiting);
@@ -906,7 +956,10 @@ mod tests {
             }
             drop(cancelled_reader);
             assert!(second.requests.lock().unwrap().is_empty());
-            let mut second_reader = second_client.open_read(&oid).await.unwrap();
+            let mut second_reader = second_client
+                .open_read(PreparedRemoteRead(oid))
+                .await
+                .unwrap();
             {
                 let next = second_reader.next();
                 tokio::pin!(next);
@@ -938,7 +991,10 @@ mod tests {
             .with_test_layer(|op| op.layer(budget.layer));
         runtime.block_on(async {
             for _ in 0..2 {
-                let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+                let mut reader = client
+                    .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                    .await
+                    .unwrap();
                 assert!(reader.next().await.is_err());
                 drop(reader);
                 assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
@@ -954,7 +1010,10 @@ mod tests {
         let fixture = HttpFixture::new(b"payload".to_vec(), "200 OK");
         let client = fixture.client(&runtime);
         runtime.block_on(async {
-            let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+            let mut reader = client
+                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                .await
+                .unwrap();
             let bytes = reader.next_into(Vec::new()).await.unwrap().unwrap();
             assert_eq!(bytes, b"payload");
             assert!(bytes.capacity() < 2 * bytes.len());
@@ -973,7 +1032,10 @@ mod tests {
         let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
         let client = fixture.client(&runtime);
         runtime.block_on(async {
-            let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+            let mut reader = client
+                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                .await
+                .unwrap();
             let oversized = Vec::with_capacity(TRANSFER_CHUNK_SIZE + 1);
             assert!(matches!(
                 reader.next_into(oversized).await,
@@ -1002,7 +1064,10 @@ mod tests {
             let fixture = HttpFixture::with_chunked_response(payload.clone(), "200 OK", true);
             let client = fixture.client(&runtime);
             runtime.block_on(async {
-                let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+                let mut reader = client
+                    .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                    .await
+                    .unwrap();
                 let mut received = Vec::new();
                 while let Some(chunk) = reader.next().await.unwrap() {
                     assert!(chunk.len() <= TRANSFER_CHUNK_SIZE);
@@ -1023,7 +1088,10 @@ mod tests {
         let fixture = HttpFixture::new(payload.clone(), "200 OK");
         let client = fixture.client(&runtime);
         runtime.block_on(async {
-            let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+            let mut reader = client
+                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                .await
+                .unwrap();
             let mut received = Vec::new();
             while let Some(chunk) = reader.next().await.unwrap() {
                 assert!(chunk.len() <= TRANSFER_CHUNK_SIZE);
@@ -1044,7 +1112,10 @@ mod tests {
             let client = fixture.client(&runtime);
             runtime.block_on(async {
                 let prepared = client
-                    .prepare_write(10 * TRANSFER_CHUNK_SIZE as u64, 128 * TRANSFER_CHUNK_SIZE)
+                    .prepare_network_write(
+                        10 * TRANSFER_CHUNK_SIZE as u64,
+                        128 * TRANSFER_CHUNK_SIZE,
+                    )
                     .unwrap();
                 let mut writer = client
                     .open_writer(&Oid::from_bytes([1; 32]), prepared)
@@ -1078,7 +1149,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "412 Precondition Failed");
         let client = fixture.client(&runtime);
-        let prepared = client.prepare_write(7, TRANSFER_CHUNK_SIZE).unwrap();
+        let prepared = client
+            .prepare_network_write(7, TRANSFER_CHUNK_SIZE)
+            .unwrap();
         runtime
             .block_on(client.write_object(&Oid::from_bytes([1; 32]), b"payload".to_vec(), prepared))
             .unwrap();
@@ -1097,7 +1170,7 @@ mod tests {
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client(&runtime);
         let parallel = client
-            .prepare_write(64 * 1024 * 1024, 128 * 1024 * 1024)
+            .prepare_network_write(64 * 1024 * 1024, 128 * 1024 * 1024)
             .unwrap();
         assert_eq!(parallel.options.concurrent, 4);
         assert_eq!(
@@ -1105,19 +1178,19 @@ mod tests {
             10 * parallel.options.chunk.unwrap() + 2 * TRANSFER_CHUNK_SIZE
         );
         let large = client
-            .prepare_write(1024 * 1024 * 1024, 128 * 1024 * 1024)
+            .prepare_network_write(1024 * 1024 * 1024, 128 * 1024 * 1024)
             .unwrap();
         assert_eq!(
             large.options.concurrent, 1,
             "completed multipart payloads must fit too"
         );
         let sequential = client
-            .prepare_write(64 * 1024 * 1024, 32 * 1024 * 1024)
+            .prepare_network_write(64 * 1024 * 1024, 32 * 1024 * 1024)
             .unwrap();
         assert_eq!(sequential.options.concurrent, 1);
         assert!(sequential.buffer_bytes() <= 32 * 1024 * 1024);
         assert!(matches!(
-            client.prepare_write(64 * 1024 * 1024, 1),
+            client.prepare_network_write(64 * 1024 * 1024, 1),
             Err(RemoteError::PayloadLimitExceeded { required_bytes, limit_bytes: 1, .. })
                 if required_bytes == sequential.buffer_bytes()
         ));
@@ -1131,7 +1204,7 @@ mod tests {
         let client = fixture.client(&runtime);
         runtime.block_on(async {
             let prepared = client
-                .prepare_write(2 * TRANSFER_CHUNK_SIZE as u64, 128 * 1024 * 1024)
+                .prepare_network_write(2 * TRANSFER_CHUNK_SIZE as u64, 128 * 1024 * 1024)
                 .unwrap();
             let mut writer = client
                 .open_writer(&Oid::from_bytes([1; 32]), prepared)
@@ -1157,7 +1230,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client(&runtime);
-        let prepared = client.prepare_write(7, TRANSFER_CHUNK_SIZE).unwrap();
+        let prepared = client
+            .prepare_network_write(7, TRANSFER_CHUNK_SIZE)
+            .unwrap();
         let error = runtime
             .block_on(client.write_object(
                 &Oid::from_bytes([1; 32]),
@@ -1184,7 +1259,7 @@ mod tests {
                     bytes.resize(length, 42);
                     let capacity = bytes.capacity();
                     let prepared = client
-                        .prepare_write(
+                        .prepare_network_write(
                             if streaming {
                                 64 * TRANSFER_CHUNK_SIZE as u64
                             } else {

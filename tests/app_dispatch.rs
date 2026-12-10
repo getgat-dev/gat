@@ -551,25 +551,37 @@ fn status_dispatch_returns_no_notices() {
 }
 
 /// Setting `cache.ingest_strategy` to the experimental `hybrid` value
-/// produces exactly one experimental notice naming the value; setting it
-/// to the stable default `safe` produces none.
+/// produces exactly one experimental notice naming the value, the
+/// deprecated `mmap` value one deprecation notice without a replacement,
+/// and the stable default `safe` none.
 #[test]
-fn config_ingest_strategy_hybrid_and_safe_notices() {
+fn config_ingest_strategy_value_notices() {
     use gat::lifecycle::NoticeKind;
 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
-    let result = app::run(
-        parse(&["config", "cache.ingest_strategy", "hybrid"]),
-        &context,
-        &NoopProgress,
-    );
-    result.unwrap();
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    for (value, kind) in [
+        ("hybrid", NoticeKind::Experimental),
+        ("mmap", NoticeKind::Deprecated),
+    ] {
+        let result = app::run(
+            parse(&["config", "cache.ingest_strategy", value]),
+            &context,
+            &NoopProgress,
+        );
+        result.unwrap();
+        let notices = context.lifecycle.take_notices();
+        assert_eq!(notices.len(), 1, "{value}");
+        assert_eq!(notices[0].kind, kind, "{value}");
+        assert_eq!(
+            notices[0].subject,
+            format!("`cache.ingest_strategy={value}`"),
+            "{value}"
+        );
+        assert_eq!(notices[0].replacement, None, "{value}");
+    }
 
     let result = app::run(
         parse(&["config", "cache.ingest_strategy", "safe"]),
@@ -580,26 +592,31 @@ fn config_ingest_strategy_hybrid_and_safe_notices() {
     assert!(context.lifecycle.take_notices().is_empty());
 }
 
-/// `gat config git.exclude_patterns <value>` produces a deprecation
-/// notice naming the canonical `git.ignore_patterns` replacement.
+/// Writing and reading `gat config git.exclude_patterns` each produce a
+/// deprecation notice naming the canonical `git.ignore_patterns`
+/// replacement.
 #[test]
 fn config_git_exclude_patterns_alias_produces_deprecation_notice() {
     use gat::lifecycle::NoticeKind;
 
     let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["config", "git.exclude_patterns", "/data/"]),
-        &context,
-        &NoopProgress,
-    );
-    result.unwrap();
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Deprecated);
-    assert_eq!(notices[0].replacement, Some("git.ignore_patterns"));
+    for args in [
+        &["config", "git.exclude_patterns", "/data/"][..],
+        &["config", "git.exclude_patterns"],
+    ] {
+        // One context per invocation: a context reports each notice once.
+        let context = Context::new(::test_support::repository(tmp.path()));
+        let result = app::run(parse(args), &context, &NoopProgress);
+        result.unwrap();
+        let notices = context.lifecycle.take_notices();
+        assert_eq!(notices.len(), 1, "{args:?}");
+        assert_eq!(notices[0].kind, NoticeKind::Deprecated, "{args:?}");
+        assert_eq!(
+            notices[0].replacement,
+            Some("git.ignore_patterns"),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

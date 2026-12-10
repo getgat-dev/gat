@@ -199,7 +199,6 @@ const fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
     };
 
     match source.kind() {
-        SyncErrorKind::InvalidObjectId => RepoSnapshotErrorKind::Internal,
         SyncErrorKind::Filesystem(kind)
         | SyncErrorKind::WorktreeMutation { kind, .. }
         | SyncErrorKind::Prune(kind) => RepoSnapshotErrorKind::Filesystem(*kind),

@@ -1,49 +1,53 @@
 //! Directory metadata durability, independently of mandatory file-content sync.
+//! [`DirectorySync::sync`] is the crate's only way to sync a directory.
 
 use std::{io, path::Path};
 
-/// Opens `path` as a directory and syncs its metadata, so that entries
-/// created or renamed in it survive a crash or power loss.
-///
-/// # Errors
-///
-/// Returns any error opening `path` as a directory, or a sync failure other
-/// than the filesystem not implementing directory sync (`EINVAL`/
-/// unsupported). Always succeeds on platforms without directory sync.
-pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
-    tolerate_unsupported(sync_opened(&open_directory(path)?))
-}
-
-/// How a failed directory sync is treated. File remotes select it with their
-/// `dir_sync` URL option. Both modes tolerate filesystems that do not
-/// implement directory sync, and opening the directory must succeed in both.
+/// Whether directory metadata is synced. File remotes select it with their
+/// `dir_sync` URL option; file contents are synced in both modes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DirectorySync {
-    /// A failed sync fails the write.
+    /// Directories are synced with [`sync_directory`]; a failure fails the
+    /// write.
     Required,
-    /// A failed sync is ignored: published entries may be lost on a crash or
-    /// power loss.
-    BestEffort,
+    /// Directories are neither opened nor synced: entries created or renamed
+    /// shortly before a crash or power loss may be lost.
+    Disabled,
 }
 
 impl DirectorySync {
-    /// [`sync_directory`] under this mode.
+    /// Syncs `path` under this mode with [`sync_directory`].
     ///
     /// # Errors
     ///
-    /// Returns any error opening `path` as a directory, and in
-    /// [`Self::Required`] mode any error [`sync_directory`] returns.
+    /// In [`Self::Required`] mode, any error of [`sync_directory`].
     pub(crate) fn sync(self, path: &Path) -> io::Result<()> {
-        self.apply(sync_opened(&open_directory(path)?))
+        self.sync_with(path, sync_directory)
     }
 
-    /// Applies this mode to the result of syncing an opened directory.
-    pub(crate) fn apply(self, synced: io::Result<()>) -> io::Result<()> {
+    /// Runs `sync` on `path` in [`Self::Required`] mode and does nothing in
+    /// [`Self::Disabled`] mode. `sync` is the directory-sync operation, which
+    /// tests replace to inject failures.
+    fn sync_with(self, path: &Path, sync: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
         match self {
-            Self::Required => tolerate_unsupported(synced),
-            Self::BestEffort => Ok(()),
+            Self::Required => sync(path),
+            Self::Disabled => Ok(()),
         }
     }
+}
+
+/// Opens `path` as a directory and syncs its metadata, so that entries
+/// created or renamed in it survive a crash or power loss. Treats filesystems
+/// that do not implement directory sync as synced, and always succeeds on
+/// platforms without directory sync.
+///
+/// # Errors
+///
+/// Returns any error opening `path` as a directory, and any sync failure
+/// other than the filesystem not implementing directory sync
+/// (`EINVAL`/unsupported).
+fn sync_directory(path: &Path) -> io::Result<()> {
+    tolerate_unsupported(sync_opened(&open_directory(path)?))
 }
 
 #[cfg(unix)]
@@ -127,20 +131,18 @@ mod tests {
     }
 
     #[test]
-    fn required_propagates_and_best_effort_ignores_sync_failures() {
-        for kind in UNSUPPORTED {
-            DirectorySync::Required.apply(Err(kind.into())).unwrap();
-            DirectorySync::BestEffort.apply(Err(kind.into())).unwrap();
-        }
+    fn required_propagates_sync_failures_and_disabled_never_syncs() {
         for kind in FAILURES {
-            assert_eq!(
-                DirectorySync::Required
-                    .apply(Err(kind.into()))
-                    .unwrap_err()
-                    .kind(),
-                kind
-            );
-            DirectorySync::BestEffort.apply(Err(kind.into())).unwrap();
+            let error = DirectorySync::Required
+                .sync_with(Path::new("dir"), |path| {
+                    assert_eq!(path, Path::new("dir"));
+                    Err(kind.into())
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            DirectorySync::Disabled
+                .sync_with(Path::new("dir"), |_| panic!("disabled mode must not sync"))
+                .unwrap();
         }
     }
 
@@ -153,23 +155,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn every_entry_point_rejects_missing_paths_and_regular_files() {
+    fn required_rejects_missing_paths_and_regular_files_and_disabled_opens_nothing() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("file");
         std::fs::write(&file, b"data").unwrap();
         let missing = root.path().join("missing");
-        let entry_points: [fn(&Path) -> io::Result<()>; 3] = [
-            sync_directory,
-            |path| DirectorySync::Required.sync(path),
-            |path| DirectorySync::BestEffort.sync(path),
-        ];
-        for sync in entry_points {
-            assert_eq!(sync(&missing).unwrap_err().kind(), io::ErrorKind::NotFound);
-            assert_eq!(
-                sync(&file).unwrap_err().kind(),
-                io::ErrorKind::NotADirectory
-            );
-            sync(root.path()).unwrap();
+        assert_eq!(
+            DirectorySync::Required.sync(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            DirectorySync::Required.sync(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        DirectorySync::Required.sync(root.path()).unwrap();
+        for path in [missing.as_path(), file.as_path(), root.path()] {
+            DirectorySync::Disabled.sync(path).unwrap();
         }
     }
 }

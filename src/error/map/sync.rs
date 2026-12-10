@@ -46,7 +46,6 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
         SyncErrorKind::State(kind) => state_diagnostic(*kind),
-        SyncErrorKind::InvalidObjectId => malformed_object_id(),
         SyncErrorKind::Cache(kind) => classify_cache(kind),
         SyncErrorKind::WorktreePath { kind, path } => {
             let diagnostic = match kind {
@@ -101,10 +100,6 @@ fn with_optional_path(diagnostic: Diagnostic, path: Option<&str>) -> Diagnostic 
         Some(path) => diagnostic.with_subject(UserLine::path_text(path)),
         None => diagnostic,
     }
-}
-
-fn malformed_object_id() -> Diagnostic {
-    Diagnostic::new(ErrorCode::Internal, "An object identifier was malformed")
 }
 
 fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {

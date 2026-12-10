@@ -12,12 +12,13 @@ mod selection;
 mod upload;
 
 pub use cache_source::TransferCacheSource;
-pub use download::{DownloadObject, DownloadOutcome, download_window};
+pub use download::{DownloadOutcome, download_window};
 #[doc(hidden)]
 pub use planner::{StreamingWindow, WindowBatch};
 pub(crate) use presence::check_remote_presence_streaming;
 pub use presence::{RemotePresenceError, RemotePresenceObligation, RemotePresenceResult};
 pub use publish::{PublishError, PublishObject, PublishOutcome, PublishStatus, publish_window};
+pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
 pub use repair::{RepairObject, RepairResult, repair_window};
 #[doc(hidden)]
@@ -261,7 +262,7 @@ mod tests {
         let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
         let progress = task.handle();
         let opens = crate::remote_session::test_support::remote_opens();
-        let downloads = [DownloadObject::new(oid, path.clone(), remote)];
+        let downloads = [ReceiveObject::new(oid, path.clone(), remote)];
         assert!(matches!(
             download_window(
                 &mut operation,

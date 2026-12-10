@@ -719,6 +719,10 @@ mod tests {
                 !shown.chars().any(char::is_control),
                 "input `{input:?}`: rendered output `{shown:?}` contains a raw control byte"
             );
+            assert!(
+                shown.contains("github.com:acme/models"),
+                "input `{input:?}`: rendered output `{shown:?}` lost the location"
+            );
         }
 
         // An scp-like path that merely *looks* percent-encoded is left

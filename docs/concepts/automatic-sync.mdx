@@ -94,7 +94,8 @@ such data occupies a desired file's path, or a file occupies a path that a
 desired file needs as a parent directory, sync reports the path as obstructed.
 `--force` does not change this: move or remove what is in the way, then sync
 again. Sync and pull exit with an error while paths remain obstructed or in
-conflict; Git hooks report them without failing.
+conflict, or while desired objects are missing or corrupted; Git hooks report
+these paths without failing.
 
 ## Working-tree validation
 

@@ -375,11 +375,12 @@ mod tests {
         )
         .unwrap();
         let cache = gat_io::RepositoryLayout::at(local.path().to_owned()).resolve_cache_root(None);
-        let error = client
-            .prepare_file_read(gat_core::oid::Oid::from_bytes([0; 32]))
-            .unwrap()
-            .receive(cache.writer(), || false)
-            .unwrap_err();
+        let gat_io::PreparedObjectRead::File(read) =
+            client.prepare_read(gat_core::oid::Oid::from_bytes([0; 32]))
+        else {
+            panic!("file remotes read through admitted file transfers")
+        };
+        let error = read.receive(cache.writer(), || false).unwrap_err();
         let gat_io::FileReceiveError::Remote(source) = error else {
             panic!("expected remote source failure")
         };
@@ -521,51 +522,79 @@ mod tests {
     #[test]
     fn download_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-DOWNLOAD-SENTINEL";
-        let err = gat_engine::ReceiveError::RemoteRead {
-            kind: gat_engine::ReceiveRemoteFailureKind::OperationFailed,
-            remote_name: "origin".into(),
-            route: Some(gat_engine::TransferRoute {
-                name: gat_core::name::RouteName::from_string("assets".to_string()),
-                path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets").unwrap(),
-            }),
-            path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets/a.bin").unwrap(),
-            source: Box::new(std::io::Error::other(SENTINEL)),
-        };
+        for (kind, code) in [
+            (
+                gat_engine::ReceiveRemoteFailureKind::OperationFailed,
+                ErrorCode::RemoteOperationFailed,
+            ),
+            (
+                gat_engine::ReceiveRemoteFailureKind::PermissionDenied,
+                ErrorCode::RemotePermissionDenied,
+            ),
+        ] {
+            let err = gat_engine::ReceiveError::RemoteRead {
+                kind,
+                remote_name: "origin".into(),
+                route: Some(gat_engine::TransferRoute {
+                    name: gat_core::name::RouteName::from_string("assets".to_string()),
+                    path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets")
+                        .unwrap(),
+                }),
+                path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets/a.bin")
+                    .unwrap(),
+                source: Box::new(std::io::Error::other(SENTINEL)),
+            };
 
-        let failure: Failure = err.into();
-        let diagnostic = failure.diagnostic();
-        assert!(diagnostic.summary().contains("origin"));
-        assert!(diagnostic.summary().contains("assets"));
-        assert!(diagnostic.summary().contains("vendor/assets"));
-        assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
-        assert!(!diagnostic.summary().contains(SENTINEL));
-        assert!(!diagnostic.subject().unwrap().contains(SENTINEL));
+            let failure: Failure = err.into();
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), code);
+            assert!(diagnostic.summary().contains("origin"));
+            assert!(diagnostic.summary().contains("assets"));
+            assert!(diagnostic.summary().contains("vendor/assets"));
+            assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
+            assert!(!diagnostic.summary().contains(SENTINEL));
+            assert!(!diagnostic.subject().unwrap().contains(SENTINEL));
+        }
     }
 
     #[test]
     fn upload_writer_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-UPLOAD-SENTINEL";
-        let err = gat_engine::UploadError::WriterWrite {
-            kind: gat_engine::UploadWriteFailureKind::OperationFailed,
-            remote_name: "origin".into(),
-            route: Some(gat_engine::TransferRoute {
-                name: gat_core::name::RouteName::from_string("assets".to_string()),
-                path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets").unwrap(),
-            }),
-            path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets/a.bin").unwrap(),
-            source: std::io::Error::other(SENTINEL),
-        };
-        let failure: Failure = err.into();
-        let diagnostic = failure.diagnostic();
-        assert!(diagnostic.summary().contains("origin"));
-        assert!(diagnostic.summary().contains("assets"));
-        assert!(diagnostic.summary().contains("vendor/assets"));
-        assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
-        assert!(!diagnostic.summary().contains(SENTINEL));
-        let source = failure
-            .technical_source()
-            .expect("with_source() must retain a technical source");
-        assert!(source.downcast_ref::<gat_engine::UploadError>().is_some());
+        for (kind, code) in [
+            (
+                gat_engine::UploadWriteFailureKind::OperationFailed,
+                ErrorCode::RemoteOperationFailed,
+            ),
+            (
+                gat_engine::UploadWriteFailureKind::PermissionDenied,
+                ErrorCode::RemotePermissionDenied,
+            ),
+        ] {
+            let err = gat_engine::UploadError::WriterWrite {
+                kind,
+                remote_name: "origin".into(),
+                route: Some(gat_engine::TransferRoute {
+                    name: gat_core::name::RouteName::from_string("assets".to_string()),
+                    path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets")
+                        .unwrap(),
+                }),
+                path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets/a.bin")
+                    .unwrap(),
+                source: std::io::Error::other(SENTINEL),
+            };
+            let failure: Failure = err.into();
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), code);
+            assert!(diagnostic.summary().contains("origin"));
+            assert!(diagnostic.summary().contains("assets"));
+            assert!(diagnostic.summary().contains("vendor/assets"));
+            assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
+            assert!(!diagnostic.summary().contains(SENTINEL));
+            let source = failure
+                .technical_source()
+                .expect("with_source() must retain a technical source");
+            assert!(source.downcast_ref::<gat_engine::UploadError>().is_some());
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadObject, HistoryError, ProgressUpdates, ReceiveError,
+    DesiredOperation, HistoryError, ProgressUpdates, ReceiveError, ReceiveObject,
     RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, StreamingWindow,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
@@ -112,7 +112,7 @@ pub fn fetch_with_desired_operation(
             for object in batch.drain() {
                 let remote =
                     routes.resolve::<FetchError>(policy, catalog, &object.representative_path)?;
-                downloads.push(DownloadObject::new(
+                downloads.push(ReceiveObject::new(
                     object.oid,
                     object.representative_path,
                     remote,

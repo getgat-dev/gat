@@ -307,12 +307,18 @@ fn push_then_fetch_roundtrips_through_file_remote() {
 }
 
 /// Both `dir_sync` modes publish through the full push stack on a healthy file
-/// remote; an unknown mode is rejected before anything is written.
+/// remote; any other value, including `best-effort`, is rejected before
+/// anything is written.
 /// Behaviour under a failing directory sync is covered beside the file writer.
 #[test]
 fn push_accepts_each_dir_sync_mode_and_rejects_unknown_modes() {
     common::enter_remote_runtime!();
-    for (mode, accepted) in [("required", true), ("best-effort", true), ("warn", false)] {
+    for (mode, accepted) in [
+        ("required", true),
+        ("disabled", true),
+        ("best-effort", false),
+        ("warn", false),
+    ] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
         std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
@@ -1394,6 +1400,56 @@ fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
             .join(storage::object_key_oid(&oid))
             .exists()
     );
+}
+
+/// One object routed to two remotes is one unique object but two remote
+/// publication obligations, and push progress counts obligations.
+#[test]
+fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+
+    std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
+    std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
+    add(
+        &repo,
+        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
+        &NoopProgress,
+    )
+    .unwrap();
+
+    let origin_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(origin_dir.path()),
+    )
+    .unwrap();
+    remote_add_with_default(
+        &repo,
+        "backup",
+        gat_io::remote_file_url_for_test(backup_dir.path()),
+    )
+    .unwrap();
+    let mut cfg = repo.load_config().unwrap();
+    cfg.routes.by_name.insert(
+        gat_core::name::RouteName::from_string("b.bin".to_string()),
+        RouteConfig {
+            path: gp("b.bin"),
+            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
+        },
+    );
+    repo.write_config_fixture(&cfg).unwrap();
+
+    let progress = RecordingProgress::new();
+    let outcome = push(&repo, None, None, &progress).unwrap();
+
+    assert_eq!(outcome.total, 1, "one unique object");
+    let task = progress.only(ProgressOperation::Pushing);
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
+    assert_eq!(task.position, 2, "one step per remote obligation");
 }
 
 /// Push must only open a remote operator for
@@ -3528,7 +3584,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
         .unwrap();
     let outcome = gat_engine::download_window(
         &mut operation,
-        &[gat_engine::DownloadObject::new(oid, path, remote)],
+        &[gat_engine::ReceiveObject::new(oid, path, remote)],
         &mut gat_engine::ProgressUpdates::new(repair_task.handle()),
     )
     .unwrap();

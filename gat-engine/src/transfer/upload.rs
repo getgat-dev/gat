@@ -407,18 +407,18 @@ impl PreparedUpload {
         result_index: usize,
     ) -> Self {
         let size = source.size();
-        let prepared = match client.prepare_file_write(&oid, size) {
-            Some(write) => Ok(PreparedWrite::File(write)),
-            None => client
-                .prepare_write(size, RemoteExecutor::transfer_buffer_limit())
-                .map(|options| {
+        let prepared = client
+            .prepare_write(&oid, size, RemoteExecutor::transfer_buffer_limit())
+            .map(|write| match write {
+                gat_io::PreparedObjectWrite::File(write) => PreparedWrite::File(write),
+                gat_io::PreparedObjectWrite::Network(options) => {
                     PreparedWrite::Network(Box::new(PreparedNetworkWrite {
                         oid,
                         client: client.clone(),
                         options,
                     }))
-                }),
-        };
+                }
+            });
         Self {
             source: source.into_object(),
             result_index,

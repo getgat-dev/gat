@@ -10,13 +10,12 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
-use super::{ConflictResolution, PlanSink, Result, SyncAction, SyncError, SyncPlan, Validation};
+use super::{ConflictResolution, PlanSink, Result, SyncAction, SyncError, Validation};
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
-use gat_io::LockStore;
 use gat_io::{
     CacheClient, ObjectVerification, VERIFY_WINDOW, WorktreeClient, WorktreeFileStatus,
     WorktreeStatusKind as FileStatus,
@@ -152,9 +151,9 @@ struct MergeBuffer<'a> {
     sink: &'a mut dyn PlanSink,
     rows: Vec<BufferedRow>,
     pending_oids: Vec<Oid>,
-    /// Maps each distinct OID to its position in `pending_oids` and `statuses`.
+    /// Maps each distinct OID to its position in `pending_oids`, and so in
+    /// the aligned verification statuses of the next flush.
     pending_slots: std::collections::HashMap<Oid, usize>,
-    statuses: Vec<ObjectVerification>,
     /// Verification memo retention. Ordinary sync uses
     /// [`CacheClient::verify_windows`], memoizing every verified OID so later
     /// windows sharing an object skip the filesystem. `--rematerialize`
@@ -178,7 +177,6 @@ impl<'a> MergeBuffer<'a> {
             rows: Vec::new(),
             pending_oids: Vec::new(),
             pending_slots: std::collections::HashMap::new(),
-            statuses: Vec::new(),
             rematerialize,
         }
     }
@@ -231,11 +229,11 @@ impl<'a> MergeBuffer<'a> {
         }
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_merge_buffer_flush(self.rows.len());
-        self.statuses.clear();
+        let mut statuses = Vec::with_capacity(self.pending_oids.len());
         if !self.pending_oids.is_empty() {
             let on_window = |window: &[Oid], window_statuses: &[ObjectVerification]| {
                 assert_eq!(window.len(), window_statuses.len());
-                self.statuses.extend_from_slice(window_statuses);
+                statuses.extend_from_slice(window_statuses);
                 Ok(())
             };
             if self.rematerialize {
@@ -245,7 +243,7 @@ impl<'a> MergeBuffer<'a> {
                 self.cache
                     .verify_windows::<SyncError>(&self.pending_oids, on_window)?;
             }
-            assert_eq!(self.statuses.len(), self.pending_oids.len());
+            assert_eq!(statuses.len(), self.pending_oids.len());
             self.pending_oids.clear();
             self.pending_slots.clear();
         }
@@ -253,7 +251,7 @@ impl<'a> MergeBuffer<'a> {
             let action = match row {
                 BufferedRow::Ready(action) => action,
                 BufferedRow::Pending { kind, slot } => {
-                    classify_object(self.statuses[slot], kind.entry, kind.intent)
+                    classify_object(statuses[slot], kind.entry, kind.intent)
                 }
             };
             self.sink.action(action)?;
@@ -293,9 +291,10 @@ fn desired_only_intent(
 /// dropped from `gat.lock` since the last sync) as a plain `Remove`, or a
 /// `Conflict` wrapping `Remove` if a file that differs from what was
 /// materialized occupies the path. A path without a file (absent, now a
-/// directory, or beneath a non-directory) still yields `Remove`, exactly as
-/// `Validation::TrustState` does: the managed file is gone, so its row is
-/// reconciled away while execution leaves whatever replaced it untouched.
+/// directory, or beneath a non-directory) yields `Forget`: the managed file
+/// is gone, so only its row is reconciled away, and execution never unlinks
+/// a file created there after planning. `Validation::TrustState` does not
+/// look, so it plans `Remove`.
 fn prior_only_action(
     worktree: WorktreeClient<'_>,
     cache: &CacheClient,
@@ -308,7 +307,8 @@ fn prior_only_action(
     }
     let status = file_status(worktree, cache, prior, validation)?;
     Ok(match status.kind() {
-        FileStatus::Absent | FileStatus::Matches => SyncAction::Remove(path),
+        FileStatus::Absent => SyncAction::Forget(path),
+        FileStatus::Matches => SyncAction::Remove(path),
         FileStatus::Differs => SyncAction::Conflict(ConflictResolution::Remove(path)),
     })
 }
@@ -326,22 +326,19 @@ fn next_matching_prior(
     }
 }
 
-/// Build the exact set of actions needed to reconcile the working tree
-/// with the currently checked-out `gat.lock`, comparing against the last
-/// materialized state. Read-only: touches nothing but file metadata/hashes
-/// and the local object cache's directory listing.
-pub fn plan(repo: &Repo, selection: &Selection, validation: Validation) -> Result<SyncPlan> {
+/// Plans the whole repository from the on-disk `gat.lock` and collects the
+/// actions, for tests that inspect a plan without applying it.
+#[cfg(test)]
+pub(crate) fn plan(
+    repo: &Repo,
+    selection: &Selection,
+    validation: Validation,
+) -> Result<CollectPlanSink> {
     let merge_window = crate::limits::ExecutionLimits::default().sync.merge_window;
     let store = StateStore::open_if_exists(repo.layout())?;
     let policy = crate::ReconciliationPolicy::from(validation)
         .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
-    // Justified full materialization: this entry point makes no
-    // desired-index freshness guarantee, so the authoritative on-disk
-    // `gat.lock` -- not the SQLite mirror -- is the only correct source
-    // here. Callers that already refreshed the mirror plan through
-    // `DesiredSource::Store` instead, which streams.
-    let desired_lock = LockStore::load_repository(repo.layout())?;
-    // Standalone planning has no operation to share a cache client with.
+    let desired_lock = gat_io::LockStore::load_repository(repo.layout())?;
     let cache_root = repo.resolved_cache_root()?;
     let cache = cache_root.open_client();
     let mut sink = CollectPlanSink::default();
@@ -357,16 +354,13 @@ pub fn plan(repo: &Repo, selection: &Selection, validation: Validation) -> Resul
         merge_window,
         &mut sink,
     )?;
-    Ok(SyncPlan {
-        actions: sink.actions,
-    })
+    Ok(sink)
 }
 
-/// Collects a complete plan for callers that inspect its actions. Read-only
-/// planning does not persist stat-proof refreshes, so they are dropped.
+/// Collects classified actions. Stat-proof refreshes are dropped.
 #[derive(Default)]
-struct CollectPlanSink {
-    actions: Vec<SyncAction>,
+pub(crate) struct CollectPlanSink {
+    pub(crate) actions: Vec<SyncAction>,
 }
 
 impl super::PlanSink for CollectPlanSink {
@@ -690,6 +684,9 @@ mod tests {
         assert_eq!(path.as_str().as_ptr(), allocation);
     }
 
+    /// One buffer drains two merge windows, each verified across several
+    /// verification windows with repeated OIDs; every row resolves from its
+    /// own deduplicated slot, in merge order, memoized or not.
     #[test]
     fn verification_slots_preserve_mixed_results_across_reused_windows() {
         let tmp = git_repo();
@@ -1241,7 +1238,7 @@ mod tests {
 
     /// A malformed row discovered part-way through the streaming
     /// materialized-state cursor must fail the whole `plan()` call rather
-    /// than silently returning whatever partial `SyncPlan` had been built
+    /// than silently returning whatever partial plan had been built
     /// up to that point -- planning stays read-only and all-or-nothing.
     #[test]
     fn malformed_row_mid_scan_fails_the_whole_plan_instead_of_a_partial_result() {
@@ -1524,15 +1521,7 @@ mod tests {
         let paths: Vec<&str> = planned
             .actions
             .iter()
-            .map(|a| match a {
-                SyncAction::Materialize(entry)
-                | SyncAction::Replace(entry)
-                | SyncAction::Rematerialize(entry) => entry.path.as_str(),
-                SyncAction::Remove(path)
-                | SyncAction::MissingObject { path, .. }
-                | SyncAction::Corrupted { path, .. } => path.as_str(),
-                SyncAction::Conflict(resolution) => resolution.path().as_str(),
-            })
+            .map(|action| action.path().as_str())
             .collect();
         assert!(
             paths.contains(&"b.bin"),
@@ -1914,7 +1903,7 @@ mod tests {
     /// bounded exactly like a real `--rematerialize` run -- `plan_dry_run`
     /// drives the same bounded `MergeBuffer`/`verify_windows_unmemoized`
     /// machinery through `DryRunPlanSink` instead of first collecting a
-    /// complete `SyncPlan` (`plan::CollectPlanSink`) that would retain one
+    /// complete plan (`plan::CollectPlanSink`) that would retain one
     /// `SyncAction::Rematerialize` per selected clean path. Proves the
     /// merge-buffer high-water stays bounded near one `merge_window` even
     /// though every one of `count` selected paths classifies as

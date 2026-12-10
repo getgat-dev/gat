@@ -1,5 +1,5 @@
 use super::ReceiveError;
-use super::receive::{WorkerError, receive};
+use super::receive::{ReceiveObject, WorkerError, receive};
 use crate::operation::Operation;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteJob;
@@ -12,9 +12,8 @@ use std::sync::Arc;
 /// One route-resolved object in an already-bounded repair window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepairObject {
-    oid: Oid,
-    representative_path: GatPath,
-    remote: ResolvedRemote,
+    object: ReceiveObject,
+    /// Desired entries referencing the object, counted as progress.
     entries: u64,
 }
 
@@ -27,9 +26,7 @@ impl RepairObject {
         entries: u64,
     ) -> Self {
         Self {
-            oid,
-            representative_path,
-            remote,
+            object: ReceiveObject::new(oid, representative_path, remote),
             entries,
         }
     }
@@ -64,28 +61,28 @@ pub fn repair_window(
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_window_size(objects.len());
 
-    if let Some(error) = objects.iter().find_map(|object| {
-        operation
-            .remotes_catalog()
-            .validate_id(object.remote.id())
-            .and_then(|()| operation.policy().validate_remote(&object.remote))
-            .err()
-    }) {
-        for object in objects {
-            progress.inc(object.entries);
+    if let Some(error) = objects
+        .iter()
+        .find_map(|repair| repair.object.validate_remote(operation).err())
+    {
+        for repair in objects {
+            progress.inc(repair.entries);
         }
         progress.flush();
         return objects
             .iter()
-            .map(|object| RepairResult {
-                oid: object.oid,
+            .map(|repair| RepairResult {
+                oid: repair.object.oid,
                 result: Err(ReceiveError::Identity(error)),
             })
             .collect();
     }
     let services = operation.window_services();
     let cache_writer = services.cache_root.writer();
-    let distinct_ids: BTreeSet<_> = objects.iter().map(|object| object.remote.id()).collect();
+    let distinct_ids: BTreeSet<_> = objects
+        .iter()
+        .map(|repair| repair.object.remote.id())
+        .collect();
     let remotes: BTreeMap<_, _> = distinct_ids
         .into_iter()
         .map(|id| {
@@ -96,12 +93,12 @@ pub fn repair_window(
             (id, opened)
         })
         .collect();
-    let remote_for = |object: &RepairObject| &remotes[&object.remote.id()];
+    let remote_for = |object: &ReceiveObject| &remotes[&object.remote.id()];
     let mut jobs = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        match remote_for(object) {
+    for (index, repair) in objects.iter().enumerate() {
+        match remote_for(&repair.object) {
             Ok(handle) => jobs.push(RemoteJob::new(handle.clone(), index)),
-            Err(_) => progress.inc(object.entries),
+            Err(_) => progress.inc(repair.entries),
         }
     }
 
@@ -112,7 +109,7 @@ pub fn repair_window(
     let worker_results = services.remote_executor.run_repair_window(
         &jobs,
         |handle, index| {
-            let oid = objects[*index].oid;
+            let oid = objects[*index].object.oid;
             let client = handle.client().clone();
             let cache_writer = cache_writer.clone();
             async move { receive(services.remote_executor, client, cache_writer, oid).await }
@@ -126,7 +123,7 @@ pub fn repair_window(
     let mut publications = Vec::<CachePublication>::new();
     let results = objects
         .iter()
-        .map(|object| {
+        .map(|RepairObject { object, .. }| {
             let result = match remote_for(object) {
                 Ok(_) => match worker_results
                     .next()
@@ -140,17 +137,14 @@ pub fn repair_window(
                     Err(source) => Err(ReceiveError::from_worker(
                         services.remotes_catalog,
                         services.policy,
-                        &object.remote,
-                        &object.representative_path,
-                        object.oid,
+                        object,
                         source,
                     )),
                 },
                 Err(source) => Err(ReceiveError::remote_open(
                     services.remotes_catalog,
                     services.policy,
-                    &object.remote,
-                    &object.representative_path,
+                    object,
                     Arc::clone(source),
                 )),
             };

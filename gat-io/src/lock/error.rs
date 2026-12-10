@@ -25,6 +25,9 @@ pub enum OnDiskKind {
     /// Anything other than the regular file required there.
     #[error("not a regular file")]
     NotRegularFile,
+    /// A regular file where a shard fan-out directory is required.
+    #[error("not a directory")]
+    NotDirectory,
 }
 
 /// Lock validation and persistence failures, with structured row, path, and
@@ -60,8 +63,8 @@ pub enum LockError {
     )]
     MixedShardTopology { first_levels: u8, second_levels: u8 },
 
-    /// `gat.lock`, a shard leaf, or a reshape record exists but is not the
-    /// kind of filesystem object expected there.
+    /// `gat.lock`, a shard leaf or fan-out directory, or a reshape record
+    /// exists but is not the kind of filesystem object expected there.
     #[error("`{}` is {kind}", path.display())]
     UnsupportedOnDiskKind { path: PathBuf, kind: OnDiskKind },
 

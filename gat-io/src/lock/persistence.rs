@@ -141,10 +141,11 @@ fn coherent_read_to_string(
     crate::file_state::coherent_observation(path, |_| op())
 }
 
-/// Shard rows grouped by shard id, plus the shard-relative paths that must
+/// Shard rows grouped by shard id with each shard's file path (its fan-out
+/// directories already confirmed), plus the shard-relative paths that must
 /// exist after publication.
 type ShardBuckets<'a> = (
-    BTreeMap<LockShardId, Vec<&'a Entry>>,
+    Vec<(LockShardId, PathBuf, Vec<&'a Entry>)>,
     std::collections::HashSet<std::path::PathBuf>,
 );
 
@@ -1200,14 +1201,7 @@ fn publish_shard_buckets<'lock, T: Send>(
     let (buckets, kept) = prepare_sharded_buckets(lock, path, shard_levels)?;
     let published = buckets
         .into_par_iter()
-        .map_init(String::new, |rendered, (shard_id, entries)| {
-            let rel = relative_shard_path(&shard_id)
-                .expect("sharded bucket keys are never the flat sentinel");
-            let file_path = path.join(rel);
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|source| LockError::io("creating", parent, source))?;
-            }
+        .map_init(String::new, |rendered, (shard_id, file_path, entries)| {
             publish(&file_path, shard_id, entries, rendered)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1343,6 +1337,8 @@ fn persist_streamed(
 }
 
 /// Prepare the shard directory and group entries by shard in path order.
+/// Every fan-out directory the buckets publish into is confirmed (or
+/// created) without following links before any shard file changes.
 /// Return the buckets and the relative paths to keep after publication.
 fn prepare_sharded_buckets<'a>(
     lock: &'a Lock,
@@ -1350,7 +1346,7 @@ fn prepare_sharded_buckets<'a>(
     shard_levels: LockShardLevels,
 ) -> Result<ShardBuckets<'a>> {
     remove_other_representation(path, LeafKind::Directory)?;
-    std::fs::create_dir_all(path).map_err(|source| LockError::io("creating", path, source))?;
+    let mut fan_out = shard::FanOut::open(path)?;
 
     let mut buckets: std::collections::BTreeMap<LockShardId, Vec<&Entry>> =
         std::collections::BTreeMap::new();
@@ -1365,13 +1361,15 @@ fn prepare_sharded_buckets<'a>(
             bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         }
     }
-    let kept: std::collections::HashSet<_> = buckets
-        .keys()
-        .map(|shard_id| {
-            relative_shard_path(shard_id).expect("sharded bucket keys are never the flat sentinel")
-        })
-        .collect();
-    Ok((buckets, kept))
+    let mut kept = std::collections::HashSet::with_capacity(buckets.len());
+    let mut targets = Vec::with_capacity(buckets.len());
+    for (shard_id, entries) in buckets {
+        let rel = relative_shard_path(&shard_id)
+            .expect("sharded bucket keys are never the flat sentinel");
+        targets.push((shard_id, fan_out.create_parents(&rel)?, entries));
+        kept.insert(rel);
+    }
+    Ok((targets, kept))
 }
 
 /// Publish each shard and retain its identity, proof and ordered rows.
@@ -1490,8 +1488,11 @@ pub fn save_sparse_shards(
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     let base = root.join("gat.lock");
-    std::fs::create_dir_all(&base).map_err(|source| LockError::io("creating", &base, source))?;
+    // Confirm every touched shard's fan-out directories before changing any
+    // shard file, so a symlinked component fails with the tree unchanged.
+    let mut fan_out = shard::FanOut::open(&base)?;
     let mut removed = Vec::new();
+    let mut doomed = Vec::new();
     let mut non_empty = Vec::new();
     for shard_id in touched_shard_ids {
         let rel = relative_shard_path(shard_id).ok_or_else(|| {
@@ -1504,30 +1505,30 @@ pub fn save_sparse_shards(
             )
         })?;
         match rows_by_shard.get(shard_id) {
-            Some(entries) if !entries.is_empty() => non_empty.push((*shard_id, rel)),
+            Some(entries) if !entries.is_empty() => {
+                non_empty.push((*shard_id, fan_out.create_parents(&rel)?));
+            }
             _ => {
-                shard::remove_file_and_empty_parents(&base, &rel)?;
+                doomed.extend(fan_out.existing_parents(&rel)?);
                 removed.push(*shard_id);
             }
         }
+    }
+    for file in &doomed {
+        shard::remove_file(file)?;
     }
     let published: Vec<Result<ShardEvidence>> = non_empty
         .par_iter()
         .map_init(
             String::new,
-            |rendered, (shard_id, rel)| -> Result<ShardEvidence> {
-                let file_path = base.join(rel);
+            |rendered, (shard_id, file_path)| -> Result<ShardEvidence> {
                 let entries = rows_by_shard
                     .get(shard_id)
                     .expect("non-empty shard ids always have rows");
                 render_entries_into(entries, rendered);
                 let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
-                if let Some(parent) = file_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|source| LockError::io("creating", parent, source))?;
-                }
                 publish_rendered_shard(
-                    &file_path,
+                    file_path,
                     *shard_id,
                     rendered,
                     identity,
@@ -1538,10 +1539,13 @@ pub fn save_sparse_shards(
             },
         )
         .collect();
-    Ok(SparseShardPublish {
-        published: published.into_iter().collect::<Result<_>>()?,
-        removed,
-    })
+    let published = published.into_iter().collect::<Result<_>>()?;
+    // Pruned only after publication, so a directory a removed shard
+    // emptied but a published shard needs is never removed and recreated.
+    for file in &doomed {
+        fan_out.prune_empty_parents(file)?;
+    }
+    Ok(SparseShardPublish { published, removed })
 }
 
 /// Remove an emptied lock in either shape, without following links.
