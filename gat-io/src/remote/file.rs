@@ -1,41 +1,39 @@
 //! Synchronous file publication capabilities. Call only from admitted local work.
 //!
 //! Staging owns a separate copy, atomically renamed over a regular destination.
-//! Success includes syncing the published file's parent directory where supported.
+//! Parent-directory sync after mkdir and rename uses the remote’s configured policy.
 //! Parent directories must be trusted; checking a leaf does not prevent concurrent
 //! parent substitution.
 
 use super::RemoteClient;
+use crate::directory_sync::DirectorySyncPolicy;
 use gat_core::oid::Oid;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-fn sync_directory(path: &Path) -> io::Result<()> {
-    crate::directory_sync::sync(path).map(|_| ())
-}
-
-fn ensure_directory(path: &Path) -> io::Result<()> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "object parent",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+/// Called after staging reports a missing parent. Try mkdir directly so a
+/// fresh shard needs no separate existence check. Other workers can race it.
+fn create_missing_directory(
+    path: &Path,
+    sync_parent: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing root"))?;
-    ensure_directory(parent)?;
-    match std::fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
-        Err(error) => return Err(error),
+    let created = match std::fs::create_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_missing_directory(parent, sync_parent)?;
+            std::fs::create_dir(path)
+        }
+        result => result,
+    };
+    match created {
+        Ok(()) => sync_parent(parent),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
+            sync_parent(parent)
+        }
+        Err(error) => Err(error),
     }
-    sync_directory(parent)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +76,7 @@ impl FileWriteError {
 
 /// No I/O or payload allocation occurs during preparation.
 pub struct PreparedFileWrite {
+    directory_sync: DirectorySyncPolicy,
     destination: PathBuf,
     size: u64,
 }
@@ -245,7 +244,7 @@ impl RemoteClient {
     /// Physical presence grouping, without changing logical per-object admission.
     #[must_use]
     pub fn presence_batch_limit(&self) -> usize {
-        if self.operator.info().scheme() == "fs" {
+        if self.backend.file_root.is_some() {
             128
         } else {
             1
@@ -254,7 +253,7 @@ impl RemoteClient {
 
     #[must_use]
     pub fn download_buffer_bytes(&self) -> usize {
-        if self.operator.info().scheme() == "fs" {
+        if self.backend.file_root.is_some() {
             RECEIVE_BUFFER_BYTES
         } else {
             super::DOWNLOAD_BUFFER_BYTES
@@ -278,13 +277,18 @@ impl RemoteClient {
     #[must_use]
     pub fn prepare_file_write(&self, oid: &Oid, size: u64) -> Option<PreparedFileWrite> {
         self.file_object_path(oid)
-            .map(|destination| PreparedFileWrite { destination, size })
+            .map(|destination| PreparedFileWrite {
+                destination,
+                size,
+                directory_sync: self.backend.directory_sync.clone(),
+            })
     }
 
     fn file_object_path(&self, oid: &Oid) -> Option<PathBuf> {
-        let info = self.operator.info();
-        (info.scheme() == "fs")
-            .then(|| crate::cache::layout::object_path(Path::new(&info.root()), oid))
+        self.backend
+            .file_root
+            .as_deref()
+            .map(|root| crate::cache::layout::object_path(root, oid))
     }
 }
 
@@ -369,21 +373,38 @@ impl PreparedFileWrite {
         reason = "Object destinations are constructed with a parent directory"
     )]
     pub fn begin(self) -> Result<FileObjectWriter, FileWriteError> {
+        self.begin_with(DirectorySyncPolicy::sync)
+    }
+
+    fn begin_with(
+        self,
+        sync_parent: impl Fn(&DirectorySyncPolicy, &Path) -> io::Result<()>,
+    ) -> Result<FileObjectWriter, FileWriteError> {
         let parent = self.destination.parent().expect("object key has a parent");
         let stage = || {
-            ensure_directory(parent)?;
             #[cfg(test)]
             tests::record(|counts| counts.staging_opens += 1);
             tempfile::Builder::new()
                 .prefix(".gat-upload-")
                 .tempfile_in(parent)
         };
-        let temporary = stage().map_err(|source| FileWriteError {
-            phase: FileWritePhase::Stage,
-            source,
-            cleanup: None,
-        })?;
+        // Existing object directories need only the staging open. Create and
+        // sync missing parents before retrying ENOENT once.
+        let temporary = stage()
+            .or_else(|error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+                create_missing_directory(parent, &|dir| sync_parent(&self.directory_sync, dir))?;
+                stage()
+            })
+            .map_err(|source| FileWriteError {
+                phase: FileWritePhase::Stage,
+                source,
+                cleanup: None,
+            })?;
         Ok(FileObjectWriter {
+            directory_sync: self.directory_sync,
             temporary,
             destination: self.destination,
             state: CopyState::Copying(self.size),
@@ -394,6 +415,7 @@ impl PreparedFileWrite {
 /// Owns a private staging file. Explicit abort reports cleanup
 /// errors; Drop is a best-effort fallback, not the normal cancellation path.
 pub struct FileObjectWriter {
+    directory_sync: DirectorySyncPolicy,
     temporary: tempfile::NamedTempFile,
     destination: PathBuf,
     state: CopyState,
@@ -449,7 +471,11 @@ impl FileObjectWriter {
     }
 
     fn finish_checked(self, cancelled: impl Fn() -> bool) -> Result<(), FileWriteError> {
-        self.finish_with(cancelled, std::fs::File::sync_all, sync_directory)
+        self.finish_with(
+            cancelled,
+            std::fs::File::sync_all,
+            DirectorySyncPolicy::sync,
+        )
     }
 
     // Narrow operation seams keep durability/cleanup faults fixture-owned.
@@ -457,7 +483,7 @@ impl FileObjectWriter {
         self,
         cancelled: impl Fn() -> bool,
         sync_file: impl FnOnce(&std::fs::File) -> io::Result<()>,
-        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+        sync_parent: impl FnOnce(&DirectorySyncPolicy, &Path) -> io::Result<()>,
     ) -> Result<(), FileWriteError> {
         if cancelled() {
             return Err(self.fail(
@@ -506,7 +532,14 @@ impl FileObjectWriter {
             Err(source) => return Err(self.fail(FileWritePhase::Publish, source)),
         }
         match crate::atomic::persist_with_retry(self.temporary, &self.destination) {
-            Ok(_) => sync_parent_after_publish(&self.destination, sync_parent),
+            Ok(_) => {
+                let parent = self.destination.parent().expect("object parent");
+                sync_parent(&self.directory_sync, parent).map_err(|source| FileWriteError {
+                    phase: FileWritePhase::DirectorySync,
+                    source,
+                    cleanup: None,
+                })
+            }
             Err(error) => {
                 let cleanup = error.file.close().err();
                 Err(FileWriteError {
@@ -517,18 +550,6 @@ impl FileObjectWriter {
             }
         }
     }
-}
-
-fn sync_parent_after_publish(
-    destination: &Path,
-    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), FileWriteError> {
-    sync_parent(destination.parent().expect("object parent")).map_err(|source| FileWriteError {
-        phase: FileWritePhase::DirectorySync,
-        source,
-        cleanup: None,
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -979,14 +1000,15 @@ mod tests {
     }
 
     #[test]
-    fn query_root_is_shared_and_other_file_options_are_explicitly_rejected() {
+    fn query_root_is_shared_and_unknown_file_options_are_rejected() {
         super::super::initialize_backends();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let mut url = url::Url::parse(&super::super::file_url(first.path())).unwrap();
         url.query_pairs_mut()
-            .append_pair("root", second.path().to_str().unwrap());
+            .append_pair("root", second.path().to_str().unwrap())
+            .append_pair("dir_sync", "warn");
         runtime.block_on(async {
             let client = RemoteClient::open_for_test(url.as_str()).unwrap();
             assert!(
@@ -1012,7 +1034,25 @@ mod tests {
             assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
             assert!(client.contains_object(&oid).await.unwrap());
             assert!(client.prepare_file_presence(&oid).unwrap().check().unwrap());
-            for option in ["atomic_write_dir", "unknown"] {
+            client
+                .backend
+                .directory_sync
+                .handle_error(first.path(), io::Error::other("sync"))
+                .unwrap();
+            assert!(client.directory_sync_warning().is_some());
+            let base = super::super::file_url(first.path());
+            for suffix in ["", "?dir_sync=error"] {
+                let strict = RemoteClient::open_for_test(&format!("{base}{suffix}")).unwrap();
+                assert!(
+                    strict
+                        .backend
+                        .directory_sync
+                        .handle_error(first.path(), io::Error::other("sync"))
+                        .is_err()
+                );
+            }
+            assert!(RemoteClient::open_for_test(&format!("{base}?dir_sync=bad")).is_err());
+            for option in ["atomic_write_dir", "unknown", "dir_sync"] {
                 let mut invalid = url.clone();
                 invalid
                     .query_pairs_mut()
@@ -1021,15 +1061,12 @@ mod tests {
                 assert!(!error.to_string().contains("SECRET-OPTION"));
             }
         });
-        assert!(
-            // hygiene-ok: parser-only Windows URI fixture; never opened.
-            super::super::windows_file_root_uri("file:///C:/ignored?root=D%3A%2Fobjects").is_none()
-        );
     }
 
     fn prepare(root: &std::path::Path, size: u64) -> PreparedFileWrite {
         PreparedFileWrite {
             destination: root.join("object"),
+            directory_sync: DirectorySyncPolicy::default(),
             size,
         }
     }
@@ -1133,7 +1170,7 @@ mod tests {
             .finish_with(
                 || false,
                 |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                |_| panic!("directory sync must not start after failed sync"),
+                |_, _| panic!("directory sync must not start after failed sync"),
             )
             .unwrap_err();
         assert_eq!(error.phase, FileWritePhase::Sync);
@@ -1153,7 +1190,7 @@ mod tests {
                 .finish_with(
                     || false,
                     std::fs::File::sync_all,
-                    |_| crate::directory_sync::classify(Err(kind.into())).map(|_| ()),
+                    |policy, path| policy.handle_error(path, kind.into()),
                 )
                 .unwrap();
             assert_eq!(std::fs::read(root.path().join("object")).unwrap(), b"new");
@@ -1171,7 +1208,7 @@ mod tests {
                 .finish_with(
                     || false,
                     |_| Err(kind.into()),
-                    |_| panic!("directory sync must not follow failed file sync"),
+                    |_, _| panic!("directory sync must not follow failed file sync"),
                 )
                 .unwrap_err();
             assert_eq!(error.phase, FileWritePhase::Sync);
@@ -1190,10 +1227,7 @@ mod tests {
             .finish_with(
                 || false,
                 std::fs::File::sync_all,
-                |_| {
-                    crate::directory_sync::classify(Err(io::Error::from_raw_os_error(5)))
-                        .map(|_| ())
-                },
+                |policy, path| policy.handle_error(path, io::Error::from_raw_os_error(5)),
             )
             .unwrap_err();
         assert_eq!(error.phase, FileWritePhase::DirectorySync);
@@ -1203,20 +1237,53 @@ mod tests {
     }
 
     #[test]
-    fn directory_sync_failure_reports_completed_publication() {
+    fn warn_policy_tolerates_every_directory_sync_on_a_fresh_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("first").join("second");
+        let destination = directory.join("object");
+        let policy = DirectorySyncPolicy::new(true);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let fail_sync = |policy: &DirectorySyncPolicy, path: &Path| {
+            attempts.borrow_mut().push(path.to_owned());
+            policy.handle_error(path, io::Error::from_raw_os_error(5))
+        };
+        let write = PreparedFileWrite {
+            directory_sync: policy.clone(),
+            destination: destination.clone(),
+            size: 3,
+        };
+        let mut writer = write.begin_with(fail_sync).unwrap();
+        writer.append(b"new").unwrap();
+        writer
+            .finish_with(|| false, std::fs::File::sync_all, fail_sync)
+            .unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"new");
+        assert_eq!(
+            attempts.into_inner(),
+            [root.path().to_owned(), root.path().join("first"), directory]
+        );
+        let warning = policy.warning().unwrap();
+        assert_eq!(warning.directory, root.path());
+        assert_eq!(warning.errno, Some(5));
+    }
+
+    #[test]
+    fn directory_open_failure_reports_completed_publication() {
         for existing in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let destination = root.path().join("object");
             if existing {
                 std::fs::write(&destination, b"old").unwrap();
             }
-            let mut writer = prepare(root.path(), 3).begin().unwrap();
+            let mut write = prepare(root.path(), 3);
+            write.directory_sync = DirectorySyncPolicy::new(true);
+            let mut writer = write.begin().unwrap();
             writer.append(b"new").unwrap();
             let error = writer
                 .finish_with(
                     || false,
                     std::fs::File::sync_all,
-                    |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    |_, _| Err(io::ErrorKind::PermissionDenied.into()),
                 )
                 .unwrap_err();
             assert_eq!(error.phase, FileWritePhase::DirectorySync);
@@ -1293,7 +1360,13 @@ mod tests {
             let mut objects = client.enumerate_objects().await.unwrap();
             assert_eq!(objects.next().await.unwrap().unwrap().oid, oid);
             assert!(objects.next().await.is_none());
-            client.delete_objects(&[oid], |_| {}).await.unwrap();
+            assert_eq!(
+                client
+                    .delete_batch(&mut std::iter::once(oid))
+                    .await
+                    .unwrap(),
+                1
+            );
             assert!(!client.contains_object(&oid).await.unwrap());
         });
     }

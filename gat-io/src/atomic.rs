@@ -172,14 +172,8 @@ pub fn persist_with_retry(
     unreachable!()
 }
 
-/// Create a same-directory, collision-safe temp file next to `path` and
-/// write `contents` into it -- the shared first step of both
-/// [`write_atomic`] and `write_atomic_with_proof`. Performs neither a
-/// durability `sync_all` nor any proof collection nor the publishing
-/// rename itself; callers own exactly one of those next, depending on
-/// whether they need a `crate::file_state::StatProof` describing the
-/// bytes just written.
-fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile> {
+/// Create a collision-safe temp file beside the eventual destination.
+pub(crate) fn create_atomic_tmp(path: &Path) -> Result<tempfile::NamedTempFile> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             std::fs::create_dir_all(parent).map_err(|source| {
@@ -192,13 +186,17 @@ fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTemp
         }
         _ => Path::new("."),
     };
-    let mut tmp = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix(".tmp-")
         .tempfile_in(dir)
         .map_err(|source| AtomicError::TempFileUnavailable {
             dir: dir.to_path_buf(),
             source,
-        })?;
+        })
+}
+
+fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile> {
+    let mut tmp = create_atomic_tmp(path)?;
     tmp.write_all(contents.as_bytes())
         .map_err(|source| AtomicError::WriteFailed {
             path: tmp.path().to_path_buf(),
@@ -215,16 +213,24 @@ fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTemp
 /// `write_atomic_with_proof` instead rather than discard this one's
 /// result -- this path never stats the published file at all.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let mut tmp = prepare_atomic_tmp(path, contents)?;
-    tmp.as_file_mut()
+    let tmp = prepare_atomic_tmp(path, contents)?;
+    sync_atomic_tmp(&tmp, path)?;
+    persist_finalized(tmp, path)
+}
+
+pub(crate) fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    tmp.as_file()
         .sync_all()
         .map_err(|source| AtomicError::SyncFailed {
             path: path.to_path_buf(),
             source,
-        })?;
-    persist_with_retry(tmp, path).map_err(|e| AtomicError::PublishFailed {
+        })
+}
+
+pub(crate) fn persist_finalized(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    persist_with_retry(tmp, path).map_err(|error| AtomicError::PublishFailed {
         path: path.to_path_buf(),
-        source: e.error,
+        source: error.error,
     })?;
     Ok(())
 }
@@ -247,12 +253,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 /// keeps the published bytes alive independently of it.
 pub fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
     let tmp = prepare_atomic_tmp(path, contents)?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| AtomicError::SyncFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    sync_atomic_tmp(&tmp, path)?;
     match std::fs::hard_link(tmp.path(), path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -279,13 +280,8 @@ pub struct PublishedFile {
 /// proof of the bytes just written -- the atomic-publish counterpart of
 /// [`crate::file_state::coherent_observation`] on the read side.
 pub fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<PublishedFile> {
-    let mut tmp = prepare_atomic_tmp(path, contents)?;
-    tmp.as_file_mut()
-        .sync_all()
-        .map_err(|source| AtomicError::SyncFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let tmp = prepare_atomic_tmp(path, contents)?;
+    sync_atomic_tmp(&tmp, path)?;
     persist_finalized_with_proof(tmp, path)
 }
 
@@ -327,10 +323,7 @@ pub fn persist_finalized_with_proof(
             source: std::io::Error::other("temp file metadata does not describe a regular file"),
         }
     })?;
-    persist_with_retry(tmp, path).map_err(|e| AtomicError::PublishFailed {
-        path: path.to_path_buf(),
-        source: e.error,
-    })?;
+    persist_finalized(tmp, path)?;
     #[cfg(test)]
     tests::after_publish(path);
     Ok(PublishedFile { proof })
@@ -346,7 +339,7 @@ pub fn persist_finalized_with_proof(
 /// longer exists) -- callers rely on the transaction record plus an intact
 /// backup for recoverability, not on this being infallible.
 pub fn sync_dir(dir: &Path) {
-    let _ = crate::directory_sync::sync(dir);
+    let _ = crate::directory_sync::DirectorySyncPolicy::default().sync(dir);
 }
 
 /// How long to wait for another process's advisory lock before giving up.

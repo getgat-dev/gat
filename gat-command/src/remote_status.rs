@@ -1,6 +1,7 @@
 //! History-aware remote-presence status orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
@@ -111,38 +112,35 @@ pub fn remote_status_with_desired_operation(
     let mut window: StreamingWindow<(RemoteId, Oid), StatusObligation> =
         StreamingWindow::new(operation.limits().transfer.window);
     let mut present = Vec::new();
-    let mut checked = 0usize;
     let mut missing = Vec::new();
     task.set_activity(ProgressActivity::selection_or_state(
         request.history.is_some(),
     ));
 
     let mut reporting = gat_engine::ProgressUpdates::new(task);
+    let mut routes = TransferRoutes::new(request.remote);
+    let mut run_window =
+        |operation: &mut gat_engine::SelectionOperation<'_, '_>,
+         batch: gat_engine::WindowBatch<'_, StatusObligation>| {
+            run_status_window(operation, batch, &mut present, &mut missing, &mut reporting)
+        };
     let mut visit = |object: SelectedObject| -> Result<(), RemoteStatusError> {
-        let remote = operation
-            .policy()
-            .resolved_remote_for_path(
-                operation.remotes_catalog(),
-                request.remote,
-                &object.representative_path,
-            )?
-            .ok_or_else(|| MissingRemoteConfigError {
-                path: object.representative_path.clone(),
-            })?;
+        let Some(remote) = routes.resolve(
+            operation.policy(),
+            operation.remotes_catalog(),
+            &object.representative_path,
+        )?
+        else {
+            return Err(MissingRemoteConfigError {
+                path: object.representative_path,
+            }
+            .into());
+        };
         let key = (remote.id(), object.oid);
         window.record(
             key,
             || StatusObligation { object, remote },
-            |batch| {
-                run_status_window(
-                    &mut operation,
-                    batch,
-                    &mut present,
-                    &mut checked,
-                    &mut missing,
-                    &mut reporting,
-                )
-            },
+            |batch| run_window(&mut operation, batch),
         )
     };
 
@@ -153,16 +151,8 @@ pub fn remote_status_with_desired_operation(
         false
     };
 
-    window.finish(|batch| {
-        run_status_window(
-            &mut operation,
-            batch,
-            &mut present,
-            &mut checked,
-            &mut missing,
-            &mut reporting,
-        )
-    })?;
+    let checked = window.unique_count();
+    window.finish(|batch| run_window(&mut operation, batch))?;
     checking.finish();
 
     Ok(RemoteStatusOutcome {
@@ -197,24 +187,17 @@ fn run_status_window(
     operation: &mut gat_engine::SelectionOperation<'_, '_>,
     batch: gat_engine::WindowBatch<'_, StatusObligation>,
     present: &mut Vec<bool>,
-    checked: &mut usize,
     missing: &mut Vec<MissingRemoteObject>,
     reporting: &mut gat_engine::ProgressUpdates,
 ) -> Result<(), RemoteStatusError> {
-    // Each result slot is filled in as soon as its own check completes
-    // (`checked` and progress advance immediately, not after the whole window), but
-    // `missing` below is always built by walking `obligations` in their
-    // original order afterwards, so the reported output never depends on
-    // completion order.
+    // Checks complete in executor order and report progress as they complete.
+    // Walk the filled slots in obligation order for stable output.
     let obligations = batch.as_slice();
     present.clear();
     present.resize(obligations.len(), false);
     operation.check_remote_presence_streaming(
         obligations,
-        |result| {
-            *checked += 1;
-            present[result.request_index] = result.present;
-        },
+        |result| present[result.request_index] = result.present,
         reporting,
     )?;
 

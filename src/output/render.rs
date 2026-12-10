@@ -5,7 +5,7 @@
 
 use super::layout::DetailMode;
 use super::list::{
-    begin_row_section, render_projected_rows, render_rows, render_selected_items,
+    begin_row_section, render_paths, render_projected_rows, render_selected_items,
     render_selected_rows,
 };
 use crate::app::Outcome;
@@ -136,15 +136,116 @@ fn config_scalar_line(value: &gat_command::ConfigScalarValue) -> UserLine {
     }
 }
 
+fn render_config_outcome(
+    output: &mut Output<'_>,
+    outcome: &gat_command::ConfigOutcome,
+) -> Result<(), WriteFailure> {
+    match outcome {
+        gat_command::ConfigOutcome::Masked { change, source } => {
+            render_config_outcome(output, change)?;
+            let source = match source {
+                gat_command::ConfigSource::Environment(key) => {
+                    UserLine::identifier(&key.environment_name())
+                }
+                gat_command::ConfigSource::Scope(scope) => scope_line(*scope),
+                gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
+            };
+            ui::paragraph(
+                output,
+                Stream::Stderr,
+                &UserLine::compose([
+                    UserLine::authored("Saved configuration is currently overridden by "),
+                    source,
+                ]),
+                0,
+                ui::Emphasis::Normal,
+            )?;
+        }
+
+        gat_command::ConfigOutcome::Value { key, value, source } => {
+            render_config_values(
+                output,
+                *key,
+                std::iter::once(config_scalar_line(value)),
+                *source,
+            )?;
+        }
+        gat_command::ConfigOutcome::Values {
+            key,
+            values,
+            source,
+        } => {
+            render_config_values(
+                output,
+                *key,
+                values.iter().map(|value| UserLine::identifier(value)),
+                *source,
+            )?;
+        }
+        gat_command::ConfigOutcome::Set { key, value } => {
+            render_message(
+                output,
+                &rows::Message::new(
+                    rows::MessageKind::Success,
+                    UserLine::compose([
+                        UserLine::identifier(key.as_str()),
+                        UserLine::authored(" set to "),
+                        config_scalar_line(value),
+                    ]),
+                ),
+            )?;
+        }
+        gat_command::ConfigOutcome::SetList { key, values } => {
+            ui::success_heading(
+                output,
+                Stream::Stderr,
+                &UserLine::authored("Config updated"),
+                &UserLine::authored(key.as_str()),
+            )?;
+            ui::section(output, Stream::Stderr)?;
+            for value in values {
+                ui::paragraph(
+                    output,
+                    Stream::Stderr,
+                    &UserLine::identifier(value),
+                    2,
+                    ui::Emphasis::Normal,
+                )?;
+            }
+        }
+        gat_command::ConfigOutcome::Cleared { key } => render_message(
+            output,
+            &rows::Message::new(
+                rows::MessageKind::Success,
+                UserLine::compose([
+                    UserLine::identifier(key.as_str()),
+                    UserLine::authored(" cleared (explicit empty list)"),
+                ]),
+            ),
+        )?,
+        gat_command::ConfigOutcome::Unset { key } => render_message(
+            output,
+            &rows::Message::new(
+                rows::MessageKind::Success,
+                UserLine::compose([
+                    UserLine::identifier(key.as_str()),
+                    UserLine::authored(" unset"),
+                ]),
+            ),
+        )?,
+    }
+    Ok(())
+}
+
 fn render_config_values(
     output: &mut Output<'_>,
     key: gat_core::config_keys::SettingKey,
-    values: &[UserLine],
+    values: impl ExactSizeIterator<Item = UserLine>,
     source: gat_command::ConfigSource,
 ) -> Result<(), WriteFailure> {
     resource_heading(output, "Config", UserLine::authored(key.as_str()))?;
     ui::section(output, Stream::Stdout)?;
-    if values.is_empty() {
+    if values.len() == 0 {
         ui::paragraph(
             output,
             Stream::Stdout,
@@ -154,7 +255,7 @@ fn render_config_values(
         )?;
     } else {
         for value in values {
-            ui::paragraph(output, Stream::Stdout, value, 2, ui::Emphasis::Normal)?;
+            ui::paragraph(output, Stream::Stdout, &value, 2, ui::Emphasis::Normal)?;
         }
     }
     let source = match source {
@@ -214,10 +315,12 @@ fn resource_details(
 fn resource_list(
     output: &mut Output<'_>,
     label: &'static str,
-    configured: usize,
     empty_command: &'static str,
-    rows: &[rows::ListRow],
+    rows: impl ExactSizeIterator<Item = rows::ListRow>,
+    fallback: Option<rows::ListRow>,
 ) -> Result<(), WriteFailure> {
+    let configured = rows.len();
+    let total = configured + usize::from(fallback.is_some());
     resource_heading(
         output,
         label,
@@ -227,9 +330,10 @@ fn resource_list(
             count_line(configured as i64, " configured")
         },
     )?;
-    if !rows.is_empty() {
+    if total > 0 {
         ui::section(output, Stream::Stdout)?;
-        render_rows(output, rows, Stream::Stdout)?;
+        let selection = output.layout(Stream::Stdout).budget(total).take(total);
+        render_selected_rows(output, rows.chain(fallback), Stream::Stdout, selection)?;
     }
     if configured == 0 {
         ui::section(output, Stream::Stdout)?;
@@ -323,26 +427,23 @@ fn render_saved_selection(
     use gat_command::SelectionOutcome as O;
     match outcome {
         O::List(records) => {
-            let rows: Vec<_> = records
-                .iter()
-                .map(|record| {
-                    rows::ListRow::with_metadata(
-                        rows::ListStatus::Success,
-                        resource_label(record.name.as_str(), record.is_default),
-                        RowDetail::message(if record.definition.is_unrestricted() {
-                            UserLine::authored("All tracked paths")
-                        } else {
-                            UserLine::gat_subpath(&record.definition.path)
-                        }),
-                    )
-                })
-                .collect();
+            let rows = records.iter().map(|record| {
+                rows::ListRow::with_metadata(
+                    rows::ListStatus::Success,
+                    resource_label(record.name.as_str(), record.is_default),
+                    RowDetail::message(if record.definition.is_unrestricted() {
+                        UserLine::authored("All tracked paths")
+                    } else {
+                        UserLine::gat_subpath(&record.definition.path)
+                    }),
+                )
+            });
             resource_list(
                 output,
                 "Selections",
-                records.len(),
                 "gat selection add <name> --path <path>",
-                &rows,
+                rows,
+                None,
             )?;
         }
         O::Show(record) => resource_details(
@@ -573,15 +674,6 @@ fn status_row_to_list_row(row: &gat_command::StatusRow) -> rows::ListRow {
     )
 }
 
-/// Separate the hint block from the preceding output on the same stream.
-fn render_hints(
-    output: &mut Output<'_>,
-    hints: &[UserLine],
-    stream: Stream,
-) -> Result<(), WriteFailure> {
-    ui::hints(output, stream, hints)
-}
-
 fn render_system(
     output: &mut Output<'_>,
     outcome: gat_command::SystemOutcome,
@@ -634,7 +726,7 @@ fn render_system(
                 ui::Emphasis::Normal,
             )?;
         }
-        render_hints(output, &group.hints, Stream::Stdout)?;
+        ui::hints(output, Stream::Stdout, &group.hints)?;
     }
     if !outcome.footer.is_empty() {
         ui::section(output, Stream::Stdout)?;
@@ -860,7 +952,7 @@ fn render_sync(
             "Use --full-output to inspect individual repair failures.",
         ));
     }
-    render_hints(output, &hints, Stream::Stderr)?;
+    ui::hints(output, Stream::Stderr, &hints)?;
     if preceding_output {
         ui::section(output, Stream::Stderr)?;
     }
@@ -928,10 +1020,10 @@ fn render_sync(
             ]),
         ),
     )?;
-    render_hints(
+    ui::hints(
         output,
-        selection_scope_note(outcome.scope).as_slice(),
         Stream::Stderr,
+        selection_scope_note(outcome.scope).as_slice(),
     )?;
     render_shallow_caution(output, outcome.shallow)?;
     Ok(())
@@ -974,7 +1066,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         Outcome::Diff(
             DiffOutcome::Changes { scope, .. } | DiffOutcome::NoChanges { scope, .. },
         ) => *scope,
-        Outcome::ListedFiles(result) => result.scope,
+        Outcome::ListedFiles { scope, .. } => *scope,
         Outcome::Pushed(result) => result.scope,
         Outcome::RemoteStatus(result) => result.scope,
         Outcome::Fetched { scope, .. } => *scope,
@@ -1118,7 +1210,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 }
             })?;
             let hints = add_hints(outcome);
-            render_hints(output, &hints, Stream::Stdout)?;
+            ui::hints(output, Stream::Stdout, &hints)?;
             ui::section(output, Stream::Stdout)?;
             ui::list_footer(
                 output,
@@ -1135,9 +1227,13 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
             )?;
             if !outcome.paths.is_empty() {
                 ui::section(output, Stream::Stdout)?;
-                render_projected_rows(output, outcome.paths.iter(), Stream::Stdout, |path| {
-                    rows::ListRow::new(rows::ListStatus::Deleted, UserLine::gat_path(path))
-                })?;
+                render_paths(
+                    output,
+                    &outcome.paths,
+                    outcome.paths.len(),
+                    Stream::Stdout,
+                    rows::ListStatus::Deleted,
+                )?;
             }
             ui::section(output, Stream::Stdout)?;
             ui::list_footer(
@@ -1180,24 +1276,15 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 )?;
             }
             gat_command::RemoteOutcome::List(records) => {
-                let rows: Vec<rows::ListRow> = records
-                    .iter()
-                    .map(|record| {
-                        let display_url = crate::redaction::render_remote_template(&record.url);
-                        rows::ListRow::with_metadata(
-                            rows::ListStatus::Success,
-                            resource_label(record.name.as_str(), record.is_default),
-                            RowDetail::message(UserLine::redacted_url(&display_url)),
-                        )
-                    })
-                    .collect();
-                resource_list(
-                    output,
-                    "Remotes",
-                    records.len(),
-                    "gat remote add <name> <url>",
-                    &rows,
-                )?;
+                let rows = records.iter().map(|record| {
+                    let display_url = crate::redaction::render_remote_template(&record.url);
+                    rows::ListRow::with_metadata(
+                        rows::ListStatus::Success,
+                        resource_label(record.name.as_str(), record.is_default),
+                        RowDetail::message(UserLine::redacted_url(&display_url)),
+                    )
+                });
+                resource_list(output, "Remotes", "gat remote add <name> <url>", rows, None)?;
             }
             gat_command::RemoteOutcome::Added { name, url }
             | gat_command::RemoteOutcome::Updated { name, url } => {
@@ -1232,104 +1319,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 }
             }
         },
-        Outcome::Configured(outcome) => match outcome {
-            gat_command::ConfigOutcome::Masked { change, source } => {
-                render(output, Outcome::Configured((**change).clone()))?;
-                let source = match source {
-                    gat_command::ConfigSource::Environment(key) => {
-                        UserLine::identifier(&key.environment_name())
-                    }
-                    gat_command::ConfigSource::Scope(scope) => scope_line(*scope),
-                    gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
-                };
-                ui::paragraph(
-                    output,
-                    Stream::Stderr,
-                    &UserLine::compose([
-                        UserLine::authored("Saved configuration is currently overridden by "),
-                        source,
-                    ]),
-                    0,
-                    ui::Emphasis::Normal,
-                )?;
-            }
-
-            gat_command::ConfigOutcome::Value { key, value, source } => {
-                render_config_values(output, *key, &[config_scalar_line(value)], *source)?;
-            }
-            gat_command::ConfigOutcome::Values {
-                key,
-                values,
-                source,
-            } => {
-                let values: Vec<_> = values
-                    .iter()
-                    .map(|value| UserLine::identifier(value))
-                    .collect();
-                render_config_values(output, *key, &values, *source)?;
-            }
-            gat_command::ConfigOutcome::Set { key, value } => {
-                let value = match value {
-                    gat_command::ConfigScalarValue::CacheLocation(value) => {
-                        value.as_path().display().to_string()
-                    }
-                    gat_command::ConfigScalarValue::Path(value) => value.display().to_string(),
-                    gat_command::ConfigScalarValue::IngestStrategy(value) => value.to_string(),
-                    gat_command::ConfigScalarValue::Boolean(value) => value.to_string(),
-                    gat_command::ConfigScalarValue::Unsigned(value) => value.to_string(),
-                    gat_command::ConfigScalarValue::ShardLevels(value) => value.get().to_string(),
-                };
-                render_message(
-                    output,
-                    &rows::Message::new(
-                        rows::MessageKind::Success,
-                        UserLine::compose([
-                            UserLine::identifier(key.as_str()),
-                            UserLine::authored(" set to "),
-                            UserLine::identifier(&value),
-                        ]),
-                    ),
-                )?;
-            }
-            gat_command::ConfigOutcome::SetList { key, values } => {
-                ui::success_heading(
-                    output,
-                    Stream::Stderr,
-                    &UserLine::authored("Config updated"),
-                    &UserLine::authored(key.as_str()),
-                )?;
-                ui::section(output, Stream::Stderr)?;
-                for value in values {
-                    ui::paragraph(
-                        output,
-                        Stream::Stderr,
-                        &UserLine::identifier(value),
-                        2,
-                        ui::Emphasis::Normal,
-                    )?;
-                }
-            }
-            gat_command::ConfigOutcome::Cleared { key } => render_message(
-                output,
-                &rows::Message::new(
-                    rows::MessageKind::Success,
-                    UserLine::compose([
-                        UserLine::identifier(key.as_str()),
-                        UserLine::authored(" cleared (explicit empty list)"),
-                    ]),
-                ),
-            )?,
-            gat_command::ConfigOutcome::Unset { key } => render_message(
-                output,
-                &rows::Message::new(
-                    rows::MessageKind::Success,
-                    UserLine::compose([
-                        UserLine::identifier(key.as_str()),
-                        UserLine::authored(" unset"),
-                    ]),
-                ),
-            )?,
-        },
+        Outcome::Configured(outcome) => render_config_outcome(output, outcome)?,
         Outcome::Status(outcome) => match outcome {
             gat_command::StatusOutcome::NoMatchingFiles { .. } => ui::success_heading(
                 output,
@@ -1379,7 +1369,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                         UserLine::authored(" to retrieve missing cache objects."),
                     ]));
                 }
-                render_hints(output, &hints, Stream::Stdout)?;
+                ui::hints(output, Stream::Stdout, &hints)?;
                 ui::section(output, Stream::Stdout)?;
                 ui::list_footer(
                     output,
@@ -1441,10 +1431,10 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                         RowDetail::message(metadata),
                     )
                 })?;
-                render_hints(
+                ui::hints(
                     output,
-                    selection_scope_note(scope).as_slice(),
                     Stream::Stdout,
+                    selection_scope_note(scope).as_slice(),
                 )?;
                 ui::section(output, Stream::Stdout)?;
                 ui::list_footer(
@@ -1492,10 +1482,10 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                         )),
                     )
                 })?;
-                render_hints(
+                ui::hints(
                     output,
-                    selection_scope_note(scope).as_slice(),
                     Stream::Stdout,
+                    selection_scope_note(scope).as_slice(),
                 )?;
                 ui::section(output, Stream::Stdout)?;
                 ui::list_footer(
@@ -1510,41 +1500,63 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 )?;
             }
         },
-        Outcome::ListedFiles(outcome) => {
-            resource_heading(
-                output,
-                "Tracked files",
-                UserLine::number(outcome.paths.len() as i64),
-            )?;
-            if !outcome.paths.is_empty() {
+        Outcome::ListedFiles { paths, total, .. } => {
+            resource_heading(output, "Tracked files", UserLine::number(*total as i64))?;
+            if *total > 0 {
                 ui::section(output, Stream::Stdout)?;
-                render_projected_rows(output, outcome.paths.iter(), Stream::Stdout, |path| {
-                    rows::ListRow::new(rows::ListStatus::Success, UserLine::gat_path(path))
-                })?;
+                render_paths(
+                    output,
+                    paths,
+                    *total,
+                    Stream::Stdout,
+                    rows::ListStatus::Success,
+                )?;
             }
             let mut hints = Vec::new();
-            if outcome.paths.is_empty() && scope != gat_command::SelectionScope::Unrestricted {
+            if *total == 0 && scope != gat_command::SelectionScope::Unrestricted {
                 hints.push(UserLine::authored(
                     "No tracked files match the current selection.",
                 ));
             }
             hints.extend(selection_scope_note(scope));
-            render_hints(output, &hints, Stream::Stdout)?;
+            ui::hints(output, Stream::Stdout, &hints)?;
             ui::section(output, Stream::Stdout)?;
             ui::list_footer(
                 output,
                 Stream::Stdout,
-                &count_line(outcome.paths.len() as i64, " file(s)"),
+                &count_line(*total as i64, " file(s)"),
             )?;
         }
         Outcome::Pushed(outcome) => {
-            if !outcome.skipped.is_empty() {
-                let rows: Vec<rows::ListRow> =
-                    outcome.skipped.iter().filter_map(push_skip_row).collect();
-                render_rows(output, &rows, Stream::Stderr)?;
-                if !rows.is_empty() {
-                    ui::section(output, Stream::Stderr)?;
+            for (remote, warning) in &outcome.directory_sync_warnings {
+                ui::caution(output, &UserLine::directory_sync_warning(remote, warning))?;
+            }
+            let mut mounts = std::collections::BTreeMap::new();
+            let mut missing = 0usize;
+            let mut corrupt = 0usize;
+            for skip in &outcome.skipped {
+                match &skip.reason {
+                    gat_command::PushSkipReason::MountOwned {
+                        owner_name,
+                        owner_target,
+                    } => *mounts.entry((owner_name, owner_target)).or_insert(0usize) += 1,
+                    gat_command::PushSkipReason::CacheMissing => missing += 1,
+                    gat_command::PushSkipReason::CacheCorrupt => corrupt += 1,
                 }
+            }
+            let cache_skips = missing + corrupt;
+            if cache_skips > 0 {
+                let selection = output
+                    .layout(Stream::Stderr)
+                    .budget(cache_skips)
+                    .take(cache_skips);
+                render_selected_rows(
+                    output,
+                    outcome.skipped.iter().filter_map(push_skip_row),
+                    Stream::Stderr,
+                    selection,
+                )?;
+                ui::section(output, Stream::Stderr)?;
             }
             let completion =
                 UserLine::authored(if scope == gat_command::SelectionScope::Unrestricted {
@@ -1578,16 +1590,6 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 )
             };
             render_message(output, &message)?;
-            let mut mounts = std::collections::BTreeMap::new();
-            for skip in &outcome.skipped {
-                if let gat_command::PushSkipReason::MountOwned {
-                    owner_name,
-                    owner_target,
-                } = &skip.reason
-                {
-                    *mounts.entry((owner_name, owner_target)).or_insert(0usize) += 1;
-                }
-            }
             let mut hints: Vec<_> = mounts
                 .into_iter()
                 .map(|((name, target), count)| {
@@ -1600,11 +1602,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                     ])
                 })
                 .collect();
-            if outcome
-                .skipped
-                .iter()
-                .any(|skip| matches!(skip.reason, gat_command::PushSkipReason::CacheMissing))
-            {
+            if missing > 0 {
                 hints.push(UserLine::compose([
                     UserLine::authored("Objects not in cache; run "),
                     UserLine::authored("`gat add`").unbroken(),
@@ -1615,17 +1613,13 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                     ),
                 ]));
             }
-            if outcome
-                .skipped
-                .iter()
-                .any(|skip| matches!(skip.reason, gat_command::PushSkipReason::CacheCorrupt))
-            {
+            if corrupt > 0 {
                 hints.push(UserLine::authored(
                     "Cached objects are corrupt; re-add or re-fetch them before pushing.",
                 ));
             }
             hints.extend(selection_scope_note(scope));
-            render_hints(output, &hints, Stream::Stderr)?;
+            ui::hints(output, Stream::Stderr, &hints)?;
             render_shallow_caution(output, outcome.shallow)?;
         }
         Outcome::Fetched { count, shallow, .. } => {
@@ -1719,33 +1713,30 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         )?,
         Outcome::Mount(outcome) => match outcome {
             gat_command::MountOutcome::List(records) => {
-                let rows: Vec<rows::ListRow> = records
-                    .iter()
-                    .map(|record| {
-                        let mut parts = vec![
-                            UserLine::identifier(record.target.as_str()),
-                            UserLine::authored(" ← "),
-                            UserLine::redacted_url(&crate::redaction::RedactedUrl::render(
-                                record.location.as_location_str(),
-                            )),
-                        ];
-                        if let Some(rev) = &record.revision {
-                            parts.push(UserLine::authored(" @ "));
-                            parts.push(UserLine::identifier(rev.as_str()));
-                        }
-                        rows::ListRow::with_metadata(
-                            rows::ListStatus::Success,
-                            UserLine::identifier(record.name.as_str()),
-                            RowDetail::message(UserLine::compose(parts)),
-                        )
-                    })
-                    .collect();
+                let rows = records.iter().map(|record| {
+                    let mut parts = vec![
+                        UserLine::identifier(record.target.as_str()),
+                        UserLine::authored(" ← "),
+                        UserLine::redacted_url(&crate::redaction::RedactedUrl::render(
+                            record.location.as_location_str(),
+                        )),
+                    ];
+                    if let Some(rev) = &record.revision {
+                        parts.push(UserLine::authored(" @ "));
+                        parts.push(UserLine::identifier(rev.as_str()));
+                    }
+                    rows::ListRow::with_metadata(
+                        rows::ListStatus::Success,
+                        UserLine::identifier(record.name.as_str()),
+                        RowDetail::message(UserLine::compose(parts)),
+                    )
+                });
                 resource_list(
                     output,
                     "Mounts",
-                    records.len(),
                     "gat mount add <name> <url> <target>",
-                    &rows,
+                    rows,
+                    None,
                 )?;
             }
             gat_command::MountOutcome::Added {
@@ -1862,20 +1853,17 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                 routes,
                 default_remote,
             } => {
-                let mut rows: Vec<rows::ListRow> = routes
-                    .iter()
-                    .map(|route| {
-                        rows::ListRow::with_metadata(
-                            rows::ListStatus::Success,
-                            UserLine::identifier(route.name.as_str()),
-                            RowDetail::message(UserLine::compose([
-                                UserLine::gat_path(&route.path),
-                                UserLine::authored(" → "),
-                                UserLine::identifier(route.remote.as_str()),
-                            ])),
-                        )
-                    })
-                    .collect();
+                let rows = routes.iter().map(|route| {
+                    rows::ListRow::with_metadata(
+                        rows::ListStatus::Success,
+                        UserLine::identifier(route.name.as_str()),
+                        RowDetail::message(UserLine::compose([
+                            UserLine::gat_path(&route.path),
+                            UserLine::authored(" → "),
+                            UserLine::identifier(route.remote.as_str()),
+                        ])),
+                    )
+                });
                 let default_label = match default_remote {
                     gat_command::DefaultRemoteRoute::Configured { remote } => UserLine::compose([
                         UserLine::identifier(remote.as_str()),
@@ -1885,7 +1873,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                         UserLine::authored("(no default remote configured)")
                     }
                 };
-                rows.push(rows::ListRow::with_metadata(
+                let fallback = rows::ListRow::with_metadata(
                     if matches!(default_remote, gat_command::DefaultRemoteRoute::Missing) {
                         rows::ListStatus::Skipped
                     } else {
@@ -1893,13 +1881,13 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
                     },
                     UserLine::authored("*"),
                     RowDetail::message(default_label),
-                ));
+                );
                 resource_list(
                     output,
                     "Routes",
-                    routes.len(),
                     "gat route add <name> <remote> <path>",
-                    &rows,
+                    rows,
+                    Some(fallback),
                 )?;
             }
             gat_command::RouteOutcome::Added { name, path, remote } => {
@@ -1953,7 +1941,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         Outcome::Synced(_)
         | Outcome::Pushed(_)
         | Outcome::Pulled(_)
-        | Outcome::ListedFiles(_)
+        | Outcome::ListedFiles { .. }
         | Outcome::Status(gat_command::StatusOutcome::WorkingTree { .. })
         | Outcome::Diff(DiffOutcome::Changes { .. }) => true,
         Outcome::RemoteStatus(result) => !result.missing.is_empty(),
@@ -1965,7 +1953,7 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         } else {
             Stream::Stdout
         };
-        render_hints(output, &[note], stream)?;
+        ui::hints(output, stream, &[note])?;
     }
     Ok(())
 }
@@ -2163,9 +2151,9 @@ mod resource_hint_tests {
         resource_list(
             &mut output,
             "Routes",
-            0,
             "gat route add <name> <remote> <path>",
-            &[],
+            std::iter::empty(),
+            None,
         )
         .unwrap();
         let rendered = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
@@ -2178,10 +2166,11 @@ mod resource_hint_tests {
         render_config_values(
             &mut Output::new(&mut stdout, &mut Vec::new()),
             gat_core::config_keys::SettingKey::GitIgnorePatterns,
-            &[
+            [
                 UserLine::identifier("a,b"),
                 UserLine::identifier("data\nfiles"),
-            ],
+            ]
+            .into_iter(),
             gat_command::ConfigSource::Scope(gat_core::config::ConfigScope::Global),
         )
         .unwrap();
@@ -2239,9 +2228,9 @@ mod resource_hint_tests {
             resource_list(
                 &mut Output::new(&mut stdout, &mut Vec::new()),
                 "Routes",
-                configured,
                 "gat route add <name> <remote> <path>",
-                &rows,
+                rows.iter().take(configured).cloned(),
+                Some(rows[0].clone()),
             )
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();
@@ -2254,6 +2243,31 @@ mod resource_hint_tests {
             } else {
                 assert!(!styled.contains("hint:"));
             }
+        }
+    }
+
+    #[test]
+    fn resource_lists_project_only_visible_rows() {
+        for (full, expected) in [(false, 19), (true, 25)] {
+            let mut projected = 0;
+            let rows = (0..25).map(|index| {
+                projected += 1;
+                rows::ListRow::new(
+                    rows::ListStatus::Success,
+                    UserLine::number(i64::from(index)),
+                )
+            });
+            let fallback = rows::ListRow::new(rows::ListStatus::Skipped, UserLine::authored("*"));
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            resource_list(&mut output, "Routes", "gat route add", rows, Some(fallback)).unwrap();
+            assert_eq!(projected, expected);
+            let rendered = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            assert!(rendered.contains("25 configured"));
+            assert_eq!(rendered.contains("(... 7 more rows)"), !full);
+            assert_eq!(rendered.contains(".  *"), full);
         }
     }
 }
@@ -2403,6 +2417,7 @@ mod add_output_tests {
 #[cfg(test)]
 mod outcome_tests {
     use super::*;
+    use crate::output::list::render_rows;
     use gat_core::config::ConfigScope;
     use gat_core::lexical_path::{GatPath, GatSubpath};
 
@@ -2795,6 +2810,7 @@ mod outcome_tests {
             render(
                 &mut Output::new(&mut stdout, &mut stderr),
                 Outcome::Pushed(PushOutcome {
+                    directory_sync_warnings: Default::default(),
                     scope: gat_command::SelectionScope::Unrestricted,
                     total,
                     skipped,
@@ -3074,10 +3090,11 @@ mod outcome_tests {
                     Stream::Stdout,
                 ),
                 (
-                    Outcome::ListedFiles(gat_command::LsFilesOutcome {
+                    Outcome::ListedFiles {
                         scope,
                         paths: vec![GatPath::parse_canonical("data.bin").unwrap()],
-                    }),
+                        total: 1,
+                    },
                     Stream::Stdout,
                 ),
                 (
@@ -3091,6 +3108,7 @@ mod outcome_tests {
                 ),
                 (
                     Outcome::Pushed(gat_command::PushOutcome {
+                        directory_sync_warnings: Default::default(),
                         scope,
                         total: 1,
                         skipped: Vec::new(),
@@ -3110,7 +3128,7 @@ mod outcome_tests {
                 let has_footer = matches!(
                     &outcome,
                     Outcome::Status(gat_command::StatusOutcome::WorkingTree { .. })
-                        | Outcome::ListedFiles(_)
+                        | Outcome::ListedFiles { .. }
                         | Outcome::Diff(DiffOutcome::Changes { .. })
                 );
                 let mut stdout = Vec::new();

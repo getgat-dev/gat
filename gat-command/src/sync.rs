@@ -311,7 +311,7 @@ fn sync_with_operation_impl(
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     operation.check_cancelled()?;
-    let options = EngineSyncOptions {
+    let mut options = EngineSyncOptions {
         selection: request.selection,
         force: request.force,
         dry_run: request.mode.is_preview(),
@@ -332,63 +332,46 @@ fn sync_with_operation_impl(
         request.mode,
         ReconciliationMode::Execute { repair: true, .. }
     ) && options.policy.rematerialize();
-    let first_pass_options = if repair_then_rematerialize {
-        EngineSyncOptions {
-            dry_run: true,
-            ..options.clone()
-        }
-    } else {
-        options.clone()
-    };
-    let mut outcome =
-        sync_from_snapshot(operation, &first_pass_options, Some(&sync_task.handle()))?;
+    options.dry_run |= repair_then_rematerialize;
+    let mut outcome = sync_from_snapshot(operation, &options, Some(&sync_task.handle()))?;
+    options.dry_run = request.mode.is_preview();
     sync_task.finish();
     operation.check_cancelled()?;
 
-    let mut repaired = 0;
-    let mut repair_failures = Vec::new();
-    if let ReconciliationMode::Execute {
+    let repair = if let ReconciliationMode::Execute {
         repair: true,
         remote,
         ..
     } = &request.mode
         && !outcome.corrupted.is_empty()
     {
-        with_progress_typed(
-            progress,
-            ProgressSpec::items(
-                ProgressOperation::Repairing,
-                ProgressUnit::Entries,
-                Some(outcome.corrupted.len() as u64),
-            ),
-            |task| -> Result<(), SyncError> {
-                let repair = super::repair_with_operation(
-                    operation,
-                    super::RepairRequest {
-                        corrupted: &outcome.corrupted,
-                        remote: remote.as_ref(),
-                    },
-                    &task.handle(),
-                );
-                repaired = repair.repaired;
-                repair_failures = repair.failures;
-                Ok(())
+        let task = progress.begin(ProgressSpec::items(
+            ProgressOperation::Repairing,
+            ProgressUnit::Entries,
+            Some(outcome.corrupted.len() as u64),
+        ));
+        Some(super::repair_with_operation(
+            operation,
+            super::RepairRequest {
+                corrupted: &outcome.corrupted,
+                remote: remote.as_ref(),
             },
-        )?;
-        if !repair_then_rematerialize {
-            outcome = run_sync_pass(operation, &options, progress)?;
-        }
-    }
-    if repair_then_rematerialize {
+            &task.handle(),
+        ))
+    } else {
+        None
+    };
+    if repair_then_rematerialize || repair.is_some() {
         outcome = run_sync_pass(operation, &options, progress)?;
     }
+    let repair = repair.unwrap_or_default();
 
     Ok(SyncOutcome {
         scope: request.scope,
         outcome,
         fetched: request.fetched,
-        repaired,
-        repair_failures,
+        repaired: repair.repaired,
+        repair_failures: repair.failures,
         reshaped,
         shallow: request.shallow,
     })

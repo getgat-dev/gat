@@ -150,9 +150,8 @@ pub(crate) fn activity_line(activity: &ProgressActivity) -> UserLine {
 /// function performs no sanitization of its own and cannot accept a raw
 /// string; that guarantee comes entirely from [`operation_line`]/
 /// [`activity_line`] having already produced a [`UserLine`] before this
-/// is ever called. The conversion to `String` happens only at the
-/// `indicatif::ProgressBar::set_message`/`set_prefix` boundary, which is
-/// the one place `indicatif`'s API requires an owned string.
+/// is ever called. Indicatif receives the approved text without its wrapping
+/// metadata because it controls progress layout.
 fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> UserLine {
     let operation_line = operation_line(operation);
     match activity {
@@ -190,11 +189,11 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 /// to fit -- this module performs no terminal-width math of its own.
 fn style_for(class: RenderClass) -> ProgressStyle {
     let template = match class {
-        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}".to_string(),
-        RenderClass::OpenEndedItems(_) => "{spinner:.cyan} {pos} {prefix} · {wide_msg}".to_string(),
-        RenderClass::DeterminateItems(_) => "{pos}/{len} {prefix} · {wide_msg}".to_string(),
+        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}",
+        RenderClass::OpenEndedItems(_) => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
+        RenderClass::DeterminateItems(_) => "{pos}/{len} {prefix} · {wide_msg}",
     };
-    ProgressStyle::with_template(&template).unwrap_or_else(|_| ProgressStyle::default_spinner())
+    ProgressStyle::with_template(template).unwrap_or_else(|_| ProgressStyle::default_spinner())
 }
 
 /// Whether `class` renders as a bar with a known length (true
@@ -228,9 +227,9 @@ impl TerminalTask {
         let class = classify(spec.unit(), spec.total());
         bar.set_style(style_for(class));
         if let Some(unit) = spec.unit() {
-            bar.set_prefix(unit_line(unit).as_str().to_string());
+            bar.set_prefix(unit_line(unit).into_text());
         }
-        bar.set_message(compose_message(spec.operation(), None).as_str().to_owned());
+        bar.set_message(compose_message(spec.operation(), None).into_text());
         if let Some(total) = spec.total() {
             bar.set_length(total);
         }
@@ -256,7 +255,7 @@ impl ActivityBackend for TerminalTask {
     /// tickers.
     fn set_activity(&self, activity: &ProgressActivity) {
         let message = compose_message(self.operation, Some(activity_line(activity)));
-        self.bar.set_message(message.as_str().to_owned());
+        self.bar.set_message(message.into_text());
     }
 
     fn finish(&self) {

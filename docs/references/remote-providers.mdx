@@ -203,7 +203,7 @@ In cloud URLs, `/gat` is an optional <Tooltip tip="A shared beginning for object
     </Steps>
 
     <Accordion title="Path overrides and filesystem behavior">
-      The only supported query option is `root`, which overrides the URL path:
+      The `root` query option overrides the URL path:
 
       <CodeGroup>
         ```text macOS / Linux
@@ -215,8 +215,22 @@ In cloud URLs, `/gat` is an optional <Tooltip tip="A shared beginning for object
         ```
       </CodeGroup>
 
-      On Windows, use this form instead of appending query options to a
-      drive-letter URL. `atomic_write_dir` and other options are rejected.
+      For a share that reports errors when syncing directories, configure
+      `dir_sync=warn` on that remote:
+
+      ```sh
+      gat remote add --local nas 'file:///mnt/nas/gat?dir_sync=warn'
+      ```
+
+      Gat syncs the parent after creating each missing directory and after
+      publishing each object. In `warn` mode it continues after a directory
+      sync failure and reports the first affected directory per remote. New
+      entries may be lost after a crash. The default, `error`, fails the push.
+      Both modes tolerate unsupported directory sync and require successful
+      directory open, file sync, and rename.
+
+      On Windows, you can append `?dir_sync=warn` to a drive-letter URL. An
+      explicit `root` must be an absolute path on the machine running gat.
 
       Gat stages writes beside the destination and publishes by atomic rename,
       which may replace an existing object at the same key. Presence checks do not verify or repair existing content. Windows

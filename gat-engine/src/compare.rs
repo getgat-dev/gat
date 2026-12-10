@@ -374,8 +374,18 @@ fn compare_snapshots(
         for pair in merge_shards_by_id(from.shards(), to.shards()) {
             if let OrderedPair::Both(left, right) = &pair
                 && left.has_same_blob(right)
-                && !unchanged.keeps()
             {
+                if unchanged.keeps() {
+                    from.with_shard_rows_pull(left, selection, |pull| {
+                        while let Some(Entry { path, oid }) = pull()? {
+                            out.push(ChangedRow {
+                                path,
+                                change: RowChange::Unchanged { oid },
+                            });
+                        }
+                        Ok::<_, CompareError>(())
+                    })?;
+                }
                 continue;
             }
             stream_shards(from, to, pair, selection, unchanged, &mut out)?;
@@ -428,17 +438,14 @@ fn merge_persisted_shards_with_current_groups(
     while let Some(pair) = take_ordered(&mut left, &mut right, |shard, (id, _)| shard.id.cmp(id)) {
         match pair {
             OrderedPair::Left(shard) => {
-                merge_ordered(
-                    entry_source(from.shard_rows_selected(shard, selection)?),
-                    entry_source(Vec::new()),
-                    unchanged,
-                    out,
-                )?;
+                from.with_shard_rows_pull(shard, selection, |rows| {
+                    merge_ordered(rows, || Ok(None), unchanged, out)
+                })?;
                 left = persisted.next();
             }
             OrderedPair::Right((_, rows)) => {
                 merge_ordered(
-                    entry_source(Vec::new()),
+                    || Ok(None),
                     entry_source(rows.into_iter().map(DesiredRow::into_entry)),
                     unchanged,
                     out,
@@ -446,12 +453,14 @@ fn merge_persisted_shards_with_current_groups(
                 right = next_current_group()?;
             }
             OrderedPair::Both(shard, (_, rows)) => {
-                merge_ordered(
-                    entry_source(from.shard_rows_selected(shard, selection)?),
-                    entry_source(rows.into_iter().map(DesiredRow::into_entry)),
-                    unchanged,
-                    out,
-                )?;
+                from.with_shard_rows_pull(shard, selection, |left| {
+                    merge_ordered(
+                        left,
+                        entry_source(rows.into_iter().map(DesiredRow::into_entry)),
+                        unchanged,
+                        out,
+                    )
+                })?;
                 left = persisted.next();
                 right = next_current_group()?;
             }
@@ -659,6 +668,8 @@ fn compare_snapshot_with_current(
                 &mut out,
             )?;
         }
+        // Hash-based shard order does not preserve global path order.
+        out.sort_by(|a, b| a.path.cmp(&b.path));
     } else {
         // Shapes differ (or nothing is persisted yet): the persisted side
         // is materialized as one ordered logical state -- the explicit
@@ -674,7 +685,6 @@ fn compare_snapshot_with_current(
             )
         })?;
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
@@ -1057,6 +1067,11 @@ mod tests {
                     compare_snapshots(&snapshot, &snapshot, &selection, Unchanged::Keep).unwrap(),
                     expected
                 );
+                assert_eq!(
+                    gat_io::git_lock_snapshot_test_support::shard_blob_reads() - before,
+                    snapshot.shards().len(),
+                    "keep mode reads each identical shard once"
+                );
             }
         }
     }
@@ -1373,6 +1388,18 @@ mod tests {
         )
         .unwrap();
         assert!(committed.shard_levels().is_flat());
+        let invalid = compare_snapshots(
+            &committed,
+            &committed,
+            &scoped_selection(std::path::Path::new("absent")),
+            Unchanged::Keep,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid.kind(),
+            CompareErrorKind::InvalidSnapshot { .. }
+        ));
+        assert!(invalid.source().is_some());
 
         // Persisted-vs-persisted: another (also unsorted) revision that
         // changes "z.bin"'s oid and leaves "a.bin" alone.

@@ -134,13 +134,16 @@ impl<'a> ValidatedLockFile<'a> {
                     }
                     std::cmp::Ordering::Less => {}
                 }
-                let lcp = previous
-                    .bytes()
-                    .zip(path.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                while stack.last().is_some_and(|&i| result.rows[i].len > lcp) {
+                // Retain possible ancestors across intervening siblings such
+                // as `a`, `a-`, `a/b`. Most rows never enter the stack.
+                while stack
+                    .last()
+                    .is_some_and(|&i| !path.starts_with(result.path(&result.rows[i])))
+                {
                     stack.pop();
+                }
+                if previous.len() < path.len() && path.starts_with(previous) {
+                    stack.push(result.rows.len() - 1);
                 }
                 if let Some(&i) = stack.last()
                     && path.as_bytes().get(result.rows[i].len) == Some(&b'/')
@@ -158,7 +161,6 @@ impl<'a> ValidatedLockFile<'a> {
                 arena,
                 oid: Oid::from_bytes(oid),
             };
-            stack.push(result.rows.len());
             result.rows.push(row);
             pos = start + len + 1;
         }

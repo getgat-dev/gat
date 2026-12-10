@@ -27,6 +27,15 @@ fn remote_resolution_context_for(
 impl From<gat_command::PushError> for Failure {
     fn from(err: gat_command::PushError) -> Self {
         match err {
+            gat_command::PushError::WithDirectorySyncWarnings { source, warnings } => {
+                let mut failure = Self::from(*source);
+                failure.diagnostic.details.extend(
+                    warnings
+                        .iter()
+                        .map(|(remote, warning)| UserLine::directory_sync_warning(remote, warning)),
+                );
+                failure
+            }
             gat_command::PushError::Repository(source) => (*source).into(),
             gat_command::PushError::Acquisition(source) => (*source).into(),
             gat_command::PushError::DesiredState(source) => source.into(),

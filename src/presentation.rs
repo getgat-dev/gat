@@ -28,8 +28,8 @@
 use std::fmt;
 use std::path::Path;
 
-/// Escapes every ASCII control character (anything below `0x20`, plus
-/// `DEL`) in `text`, replacing it with its Rust `\u{..}`/`\r`/`\n`/
+/// Escapes every Unicode control character in `text`, replacing it
+/// with its Rust `\u{..}`/`\r`/`\n`/
 /// `\t`-style escape sequence so it can never reach a terminal as a raw
 /// control byte -- including `\n`, so only the renderer can introduce physical line breaks into an approved
 /// logical line.
@@ -37,7 +37,7 @@ fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
-            out.push_str(&c.escape_default().collect::<String>());
+            out.extend(c.escape_default());
         } else {
             out.push(c);
         }
@@ -93,10 +93,39 @@ struct LineContent {
 }
 
 impl UserLine {
+    pub(crate) fn directory_sync_warning(
+        remote: &str,
+        warning: &gat_engine::DirectorySyncWarning,
+    ) -> Self {
+        let mut line = vec![
+            Self::authored("On remote '"),
+            Self::identifier(remote),
+            Self::authored("', syncing directory '"),
+            Self::path(&warning.directory),
+            Self::authored("' failed"),
+        ];
+        if let Some(errno) = warning.errno {
+            line.extend([
+                Self::authored(" (OS error "),
+                Self::number(i64::from(errno)),
+                Self::authored(")"),
+            ]);
+        }
+        line.push(Self::authored(
+            ". New directory entries may be lost after a crash.",
+        ));
+        Self::compose(line)
+    }
+
     /// Sanitizes a dynamic value and protects it from prose wrapping.
     /// Authored prose is sanitized separately and allows whitespace breaks.
-    fn raw(text: impl AsRef<str>) -> Self {
-        Self(LineStorage::Identity(sanitize_line(text.as_ref()).into()))
+    fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+        let text = text.into();
+        let text = match text {
+            std::borrow::Cow::Owned(text) if !text.chars().any(char::is_control) => text,
+            text => sanitize_line(&text),
+        };
+        Self(LineStorage::Identity(text.into()))
     }
 
     /// Approved static product prose; borrows literals that need no sanitization.
@@ -115,11 +144,7 @@ impl UserLine {
     /// This changes layout metadata only; it cannot approve new text.
     #[must_use]
     pub(crate) fn unbroken(self) -> Self {
-        let text = match self.0 {
-            LineStorage::Prose(text) | LineStorage::Identity(text) => text,
-            LineStorage::Mixed(content) => content.text.into(),
-        };
-        Self(LineStorage::Identity(text))
+        Self(LineStorage::Identity(self.into_text()))
     }
 
     /// Composes approved prose by concatenating already-approved
@@ -186,7 +211,7 @@ impl UserLine {
     /// domain value.
     #[must_use]
     pub fn path(path: &Path) -> Self {
-        Self::raw(path.display().to_string())
+        Self::raw(path.to_string_lossy())
     }
 
     /// A path-shaped value that is currently represented as `String`
@@ -219,7 +244,7 @@ impl UserLine {
     pub(crate) fn gat_subpath(path: &gat_core::lexical_path::GatSubpath) -> Self {
         match path.as_path() {
             Some(path) => Self::raw(path.as_str()),
-            None => Self::raw("."),
+            None => Self(LineStorage::Identity(".".into())),
         }
     }
 
@@ -282,6 +307,13 @@ impl UserLine {
             LineStorage::Prose(std::borrow::Cow::Owned(text))
             | LineStorage::Identity(std::borrow::Cow::Owned(text)) => text.as_str(),
             LineStorage::Mixed(content) => content.text.as_str(),
+        }
+    }
+
+    pub(crate) fn into_text(self) -> std::borrow::Cow<'static, str> {
+        match self.0 {
+            LineStorage::Prose(text) | LineStorage::Identity(text) => text,
+            LineStorage::Mixed(content) => content.text.into(),
         }
     }
 

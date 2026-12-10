@@ -230,5 +230,7 @@ mod tests {
     }
 }
 
-persistent_name!(/// A reusable path selection name.
-SelectionName);
+persistent_name!(
+    /// A reusable path selection name.
+    SelectionName
+);

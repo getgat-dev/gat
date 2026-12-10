@@ -1,4 +1,4 @@
-use super::{cache_io_kind, diagnostic_remote};
+use super::{ReceiveCacheFailureKind, ReceiveRemoteFailureKind, diagnostic_remote};
 use crate::ProgressUpdates;
 use crate::operation::Operation;
 use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
@@ -8,7 +8,6 @@ use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
-use gat_io::RemoteError;
 use gat_io::{CacheError, CachePublication, ObjectVerification};
 use std::error::Error;
 use std::sync::Arc;
@@ -38,22 +37,6 @@ pub struct DownloadOutcome {
     pub downloaded: usize,
 }
 
-/// User-relevant classification of a remote object-read failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownloadRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
-}
-
-/// User-relevant classification of a local cache failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownloadCacheFailureKind {
-    PermissionDenied,
-    Unavailable,
-}
-
 /// Everything one bounded download window can fail with.
 #[derive(Debug)]
 pub enum DownloadError {
@@ -66,14 +49,14 @@ pub enum DownloadError {
         source: Box<RemoteSessionError>,
     },
     RemoteRead {
-        kind: DownloadRemoteFailureKind,
+        kind: ReceiveRemoteFailureKind,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
     Cache {
-        kind: DownloadCacheFailureKind,
+        kind: ReceiveCacheFailureKind,
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
@@ -166,32 +149,6 @@ impl From<DownloadError> for WindowError {
     }
 }
 
-const fn remote_kind(source: &RemoteError) -> DownloadRemoteFailureKind {
-    match source {
-        RemoteError::PermissionDenied { .. } => DownloadRemoteFailureKind::PermissionDenied,
-        RemoteError::NotFound { .. } => DownloadRemoteFailureKind::NotFound,
-        RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
-            DownloadRemoteFailureKind::Unavailable
-        }
-        RemoteError::MalformedUrl { .. }
-        | RemoteError::UnsupportedScheme { .. }
-        | RemoteError::InvalidFileRemotePath { .. }
-        | RemoteError::DisallowedScheme
-        | RemoteError::UnsupportedCapability { .. }
-        | RemoteError::PayloadLimitExceeded { .. }
-        | RemoteError::CleanupTimedOut
-        | RemoteError::OperationFailed { .. } => DownloadRemoteFailureKind::OperationFailed,
-    }
-}
-
-fn cache_kind(source: &CacheError) -> DownloadCacheFailureKind {
-    if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
-        DownloadCacheFailureKind::PermissionDenied
-    } else {
-        DownloadCacheFailureKind::Unavailable
-    }
-}
-
 fn remote_open(
     catalog: &RemoteCatalog,
     policy: &EffectivePathPolicy,
@@ -216,7 +173,7 @@ fn worker_error(
     match source {
         WorkerError::Cancelled => DownloadError::Cancelled,
         WorkerError::Remote(source) => {
-            let kind = remote_kind(&source);
+            let kind = ReceiveRemoteFailureKind::from_remote(&source);
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             DownloadError::RemoteRead {
                 kind,
@@ -227,17 +184,7 @@ fn worker_error(
             }
         }
         WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = match source.kind() {
-                std::io::ErrorKind::PermissionDenied => DownloadRemoteFailureKind::PermissionDenied,
-                std::io::ErrorKind::NotFound => DownloadRemoteFailureKind::NotFound,
-                std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::UnexpectedEof => DownloadRemoteFailureKind::Unavailable,
-                _ => DownloadRemoteFailureKind::OperationFailed,
-            };
+            let kind = ReceiveRemoteFailureKind::from_io(source.kind());
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             DownloadError::RemoteRead {
                 kind,
@@ -248,7 +195,7 @@ fn worker_error(
             }
         }
         WorkerError::Cache(source) => DownloadError::Cache {
-            kind: cache_kind(&source),
+            kind: ReceiveCacheFailureKind::classify(&source),
             path: object.representative_path.clone(),
             source: Box::new(source),
         },
@@ -268,13 +215,13 @@ fn worker_error(
 /// remote session, and remote executor.
 pub fn download_window(
     operation: &mut Operation<'_>,
-    objects: Vec<DownloadObject>,
+    objects: &[DownloadObject],
     progress: &mut ProgressUpdates,
 ) -> Result<DownloadOutcome, DownloadError> {
     if objects.is_empty() {
         return Ok(DownloadOutcome::default());
     }
-    for object in &objects {
+    for object in objects {
         operation
             .remotes_catalog()
             .validate_id(object.remote.id())
@@ -300,6 +247,9 @@ pub fn download_window(
                 .iter()
                 .filter(|status| **status != ObjectVerification::Valid)
                 .count();
+            if missing == 0 {
+                return Ok(Vec::new());
+            }
             let mut jobs = Vec::with_capacity(missing);
             for (index, status) in status_window.iter().enumerate() {
                 if *status == ObjectVerification::Valid {
@@ -336,7 +286,7 @@ pub fn download_window(
                 &mut observer,
             );
 
-            let mut publications = Vec::<CachePublication>::new();
+            let mut publications = Vec::<CachePublication>::with_capacity(jobs.len());
             for (job, result) in jobs.iter().zip(results) {
                 let Some(result) = result else { continue };
                 match result {
@@ -364,7 +314,7 @@ pub fn download_window(
         Ok(()) => Ok(DownloadOutcome { downloaded }),
         Err(WindowError::Download(source)) => Err(source),
         Err(WindowError::Cache(source)) => Err(DownloadError::Cache {
-            kind: cache_kind(&source),
+            kind: ReceiveCacheFailureKind::classify(&source),
             path: objects[0].representative_path.clone(),
             source: Box::new(source),
         }),

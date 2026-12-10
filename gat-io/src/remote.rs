@@ -8,11 +8,11 @@
 //! expand it before validation or use; read-only display does not resolve
 //! environment variables. [`build_remote`] receives the expanded URL.
 
+use crate::directory_sync::{DirectorySyncPolicy, DirectorySyncWarning};
 use mea::semaphore::{OwnedSemaphorePermit, Semaphore};
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Operator};
 use std::num::NonZeroUsize;
-#[cfg(any(test, feature = "test-support"))]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -253,12 +253,9 @@ const _: () = assert!(
 /// HTTP semaphore is held through the response body lifetime, including
 /// multipart/range requests created by `OpenDAL`.
 ///
-/// Gat deliberately does not install a custom HTTP client/transport here:
-/// opendal's own default reqwest-based transport already pools
-/// connections per operator, so a gat-owned client would only add
-/// dependency weight for settings (a separate connect timeout, DNS
-/// caching, a forced HTTP version) with no demonstrated benefit over
-/// the invocation-resolved operation and I/O timeouts.
+/// Operators built here share the default `OpenDAL` reqwest transport and
+/// its connection pool. Each operator still has its own provider configuration
+/// and uses the invocation's operation and I/O timeouts.
 fn with_gat_defaults(
     op: Operator,
     scheme: &str,
@@ -444,27 +441,88 @@ fn scheme_of(url: &str) -> Option<&str> {
     url.split_once(':').map(|(scheme, _)| scheme)
 }
 
-/// Rewrites a Windows drive-letter `file:///C:/...` URL into the query-root
-/// form `OpenDAL` accepts without prepending an invalid leading slash.
-fn windows_file_root_uri(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("file:///")?;
-    // A root query already overrides the URI path. Do not encode it into a
-    // drive-path filename while applying the no-query Windows workaround.
-    if rest.contains('?') {
-        return None;
+/// Extract gat's file-only policy and translate drive-letter paths into
+/// the backend's root override. Most URLs pass through without allocating.
+fn operator_uri(url: &str) -> Result<(std::borrow::Cow<'_, str>, bool), RemoteError> {
+    let file = url.starts_with("file:");
+    let drive_path = url.strip_prefix("file:///").is_some_and(
+        |path| matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()),
+    );
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    if !drive_path
+        && (query.is_empty() || (!file && !query.contains("dir_sync") && !query.contains('%')))
+    {
+        return Ok((url.into(), false));
     }
-    let [drive, b':', ..] = rest.as_bytes() else {
-        return None;
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok((url.into(), false)); // OpenDAL reports malformed URLs.
     };
-    if !drive.is_ascii_alphabetic() {
-        return None;
+    let mut warn = None;
+    let mut root = None;
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "dir_sync" if file && warn.is_none() => {
+                warn = Some(match value.as_ref() {
+                    "error" => false,
+                    "warn" => true,
+                    _ => {
+                        return Err(RemoteError::InvalidFileRemotePath {
+                            hint: "dir_sync must be error or warn.",
+                        });
+                    }
+                });
+            }
+            "dir_sync" => {
+                return Err(RemoteError::InvalidFileRemotePath {
+                    hint: "dir_sync is supported once per file remote URL.",
+                });
+            }
+            "root" if file => root = Some(value),
+            _ if file => {
+                return Err(RemoteError::InvalidFileRemotePath {
+                    hint: "file remote URLs support only root and dir_sync.",
+                });
+            }
+            _ => (),
+        }
     }
 
-    let root = rest.replace('\\', "/");
-    Some(format!(
-        "file:///?root={}",
-        url::form_urlencoded::byte_serialize(root.as_bytes()).collect::<String>()
-    ))
+    // OpenDAL gives the last explicit root precedence over the path.
+    let root = match root {
+        Some(root) => {
+            if !Path::new(root.as_ref()).is_absolute() {
+                return Err(RemoteError::InvalidFileRemotePath {
+                    hint: "the file remote root must be an absolute path.",
+                });
+            }
+            if warn.is_none() {
+                return Ok((url.into(), false));
+            }
+            root
+        }
+        None if drive_path => {
+            // URL path decoding preserves literal '+' and excludes fragments.
+            let path = parsed
+                .to_file_path()
+                .map_err(|()| RemoteError::InvalidFileRemotePath {
+                    hint: "invalid file remote drive path.",
+                })?;
+            path.to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+                .into()
+        }
+        None => {
+            return Ok((
+                if warn.is_some() { base } else { url }.into(),
+                warn.unwrap_or(false),
+            ));
+        }
+    };
+    let mut uri = String::from("file:///?");
+    url::form_urlencoded::Serializer::for_suffix(&mut uri, "file:///?".len())
+        .append_pair("root", &root);
+    Ok((uri.into(), warn.unwrap_or(false)))
 }
 
 /// Resolve a remote URL into an opendal `Operator` via opendal's own scheme
@@ -472,25 +530,14 @@ fn windows_file_root_uri(url: &str) -> Option<String> {
 /// so gat never has to know a given backend's config fields.
 fn build_remote(url: &str) -> std::result::Result<Operator, RemoteError> {
     build_remote_with_request_budget(url, None, gat_core::settings::NetworkOptions::default())
+        .map(|(op, _)| op)
 }
 
 fn build_remote_with_request_budget(
     url: &str,
     request_budget: Option<&RemoteRequestBudget>,
     options: gat_core::settings::NetworkOptions,
-) -> std::result::Result<Operator, RemoteError> {
-    // Object uploads must stage beside the destination. A second staging root
-    // can select another filesystem and cannot preserve that contract. Reject
-    // unsupported options explicitly instead of silently changing their meaning.
-    if url.starts_with("file:")
-        && let Ok(parsed) = url::Url::parse(url)
-        && parsed.query_pairs().any(|(key, _)| key != "root")
-    {
-        return Err(RemoteError::InvalidFileRemotePath {
-            hint: "file remote URLs support only the root query option; object uploads stage beside their destination.",
-        });
-    }
-
+) -> std::result::Result<(Operator, bool), RemoteError> {
     // Gat's own allowlist, checked before the url ever reaches opendal:
     // an opendal Cargo feature being enabled (e.g. for a service another
     // opendal consumer needs) must never silently make that scheme a
@@ -516,19 +563,13 @@ fn build_remote_with_request_budget(
                    `file:///absolute/path`.",
         });
     }
-    // A Windows drive-letter path in the three-slash form (`file:///C:/...`)
-    // parses fine, but opendal always re-prepends a leading `/` to whatever
-    // root it extracts from the URL *path*, turning `C:/...` into the
-    // uncanonicalizable `/C:/...`. Rewrite to a `?root=` query param, which
-    // opendal passes through untouched, instead of making every Windows
-    // user hit that error.
-    let rewritten = windows_file_root_uri(url);
-    let operator_url = rewritten.as_deref().unwrap_or(url);
+    let (operator_url, warn) = operator_uri(url)?;
     let scheme = scheme_of(url).unwrap_or("");
-    Operator::from_uri(operator_url)
+    Operator::from_uri(operator_url.as_ref())
         .map(|op| with_gat_defaults(op, scheme, request_budget, options))
         .map_err(classify_opendal_error)
         .and_then(|op| check_capability_contract(op, scheme))
+        .map(|op| (op, warn))
 }
 
 /// Gat's minimum remote capability contract, verified against the
@@ -575,12 +616,34 @@ fn check_capability_contract(
     }
 }
 
+/// Shared by client clones. File paths always use the root resolved by the
+/// final, layered operator, including any query override.
+struct RemoteBackend {
+    operator: Operator,
+    capability: opendal::Capability,
+    file_root: Option<std::path::PathBuf>,
+    directory_sync: DirectorySyncPolicy,
+}
+
+impl RemoteBackend {
+    fn new(operator: Operator, warn: bool) -> Self {
+        let info = operator.info();
+        let file_root = (info.scheme() == "fs").then(|| info.root().into());
+        Self {
+            operator,
+            capability: info.capability(),
+            file_root,
+            directory_sync: DirectorySyncPolicy::new(warn),
+        }
+    }
+}
+
 /// Cloneable remote capability. `OpenDAL` and backend-specific values never
 /// cross this boundary.
 #[derive(Clone)]
 pub struct RemoteClient {
     io_timeout: std::time::Duration,
-    operator: Arc<Operator>,
+    backend: Arc<RemoteBackend>,
     #[cfg(any(test, feature = "test-support"))]
     runtime: tokio::runtime::Handle,
 }
@@ -592,6 +655,20 @@ impl std::fmt::Debug for RemoteClient {
 }
 
 impl RemoteClient {
+    #[must_use]
+    pub fn directory_sync_warning(&self) -> Option<&DirectorySyncWarning> {
+        self.backend.directory_sync.warning()
+    }
+
+    #[cfg(test)]
+    fn with_test_layer(mut self, layer: impl FnOnce(Operator) -> Operator) -> Self {
+        let backend =
+            Arc::get_mut(&mut self.backend).expect("fixture has not shared its client yet");
+        backend.operator = layer(backend.operator.clone());
+        backend.capability = backend.operator.info().capability();
+        self
+    }
+
     pub fn validate(
         template: &str,
         resolver: &crate::TemplateResolver,
@@ -616,16 +693,12 @@ impl RemoteClient {
         options: gat_core::settings::NetworkOptions,
     ) -> Result<Self, OpenRemoteError> {
         let url = resolver.expand(template)?;
-        let operator = Arc::new(build_remote_with_request_budget(
-            &url,
-            request_budget,
-            options,
-        )?);
+        let (operator, warn) = build_remote_with_request_budget(&url, request_budget, options)?;
         #[cfg(any(test, feature = "test-support"))]
         let runtime = tokio::runtime::Handle::current();
         Ok(Self {
             io_timeout: options.io_timeout.duration(),
-            operator,
+            backend: Arc::new(RemoteBackend::new(operator, warn)),
             #[cfg(any(test, feature = "test-support"))]
             runtime,
         })
@@ -634,20 +707,21 @@ impl RemoteClient {
     /// Whether this client needs network readiness before use.
     #[must_use]
     pub fn requires_readiness(&self) -> bool {
-        self.operator.info().scheme() != "fs"
+        self.backend.file_root.is_none()
     }
 
     /// Runs `OpenDAL`'s root listing check within one total budget, including
     /// request admission and retries. Cancellation discards the entire lister.
     pub async fn check(&self, budget: std::time::Duration) -> Result<(), RemoteError> {
-        match tokio::time::timeout(budget, self.operator.check()).await {
+        match tokio::time::timeout(budget, self.backend.operator.check()).await {
             Ok(result) => result.map_err(classify_opendal_error),
             Err(_) => Err(RemoteError::ReadinessTimedOut { budget }),
         }
     }
 
     pub async fn contains_object(&self, oid: &gat_core::oid::Oid) -> Result<bool, RemoteError> {
-        self.operator
+        self.backend
+            .operator
             .exists(&crate::cache::object_key_oid(oid))
             .await
             .map_err(classify_opendal_error)
@@ -655,6 +729,7 @@ impl RemoteClient {
 
     pub async fn enumerate_objects(&self) -> Result<RemoteObjectLister, RemoteError> {
         let lister = self
+            .backend
             .operator
             .lister_options(
                 &format!("{}/", crate::cache::OBJECT_HASH_NAMESPACE),
@@ -668,42 +743,40 @@ impl RemoteClient {
         Ok(RemoteObjectLister { lister })
     }
 
-    /// Delete one already-validated semantic window using native batching.
-    /// Calls `confirmed` only after closing each native-sized batch. A failed
-    /// batch may be partly deleted but is never counted; prior confirmations
-    /// remain valid. Backends without batch support confirm one object at a time.
-    pub async fn delete_objects(
+    /// Submit up to one native batch of already-validated object IDs.
+    /// Returns zero at EOF. A batch is confirmed only after it closes
+    /// successfully. On failure, some objects in the batch may be gone.
+    pub async fn delete_batch(
         &self,
-        oids: &[gat_core::oid::Oid],
-        mut confirmed: impl FnMut(usize),
-    ) -> Result<(), RemoteError> {
-        let batch_size = self
-            .operator
-            .info()
-            .capability()
-            .delete_max_size
-            .unwrap_or(1)
-            .max(1);
-        for batch in oids.chunks(batch_size) {
-            let mut deleter = self
-                .operator
-                .deleter()
-                .await
-                .map_err(classify_opendal_error)?;
-            deleter
-                .delete_iter(batch.iter().map(crate::cache::object_key_oid))
-                .await
-                .map_err(classify_opendal_error)?;
-            deleter.close().await.map_err(classify_opendal_error)?;
-            confirmed(batch.len());
+        oids: &mut impl Iterator<Item = gat_core::oid::Oid>,
+    ) -> Result<usize, RemoteError> {
+        let batch_size = self.backend.capability.delete_max_size.unwrap_or(1).max(1);
+        let mut batch = oids.take(batch_size).peekable();
+        if batch.peek().is_none() {
+            return Ok(0);
         }
-        Ok(())
+        let mut deleter = self
+            .backend
+            .operator
+            .deleter()
+            .await
+            .map_err(classify_opendal_error)?;
+        let mut submitted = 0;
+        deleter
+            .delete_iter(batch.map(|oid| {
+                submitted += 1;
+                crate::cache::object_key_oid(&oid)
+            }))
+            .await
+            .map_err(classify_opendal_error)?;
+        deleter.close().await.map_err(classify_opendal_error)?;
+        Ok(submitted)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn write(&self, key: &str, bytes: Vec<u8>) -> Result<(), RemoteError> {
         self.runtime
-            .block_on(self.operator.write(key, bytes))
+            .block_on(self.backend.operator.write(key, bytes))
             .map(|_| ())
             .map_err(classify_opendal_error)
     }
@@ -711,7 +784,7 @@ impl RemoteClient {
     #[cfg(any(test, feature = "test-support"))]
     pub fn exists(&self, key: &str) -> Result<bool, RemoteError> {
         self.runtime
-            .block_on(self.operator.exists(key))
+            .block_on(self.backend.operator.exists(key))
             .map_err(classify_opendal_error)
     }
 }
@@ -1058,9 +1131,27 @@ mod tests {
         // hygiene-ok: pure Windows file-URL rewrite input; never opened or written.
         let url = "file:///C:/Users/example/cache";
         assert_eq!(
-            windows_file_root_uri(url).as_deref(),
-            Some("file:///?root=C%3A%2FUsers%2Fexample%2Fcache")
+            operator_uri(url).unwrap().0.as_ref(),
+            "file:///?root=C%3A%2FUsers%2Fexample%2Fcache"
         );
+    }
+
+    #[test]
+    fn drive_remote_preserves_percent_encoded_names_and_ignores_fragment() {
+        // hygiene-ok: parser-only fixture; no Windows path is opened.
+        let (uri, warn) =
+            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=warn#fragment").unwrap();
+        assert!(warn);
+        let parsed = url::Url::parse(&uri).unwrap();
+        assert_eq!(parsed.query_pairs().next().unwrap().1, "C:/models/a b+c#d");
+    }
+
+    #[test]
+    fn relative_file_root_is_rejected_before_backend_construction() {
+        assert!(matches!(
+            operator_uri("file:///?root=relative&dir_sync=warn"),
+            Err(RemoteError::InvalidFileRemotePath { .. })
+        ));
     }
 
     // `classify_opendal_error` tests: exercise every major `ErrorKind`

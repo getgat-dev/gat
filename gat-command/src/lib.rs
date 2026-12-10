@@ -23,6 +23,7 @@ mod selection;
 mod status;
 mod sync;
 mod system;
+mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add, add_with_lifecycle_observer};
 pub use config::{
@@ -71,7 +72,7 @@ pub use repair::{RepairError, RepairFailure, RepairOutcome, RepairRequest, repai
 pub use selection::SelectionScope;
 pub use status::{
     CachePresence, LsFilesError, LsFilesOutcome, LsFilesRequest, StatusChange, StatusError,
-    StatusOutcome, StatusRequest, StatusRow, ls_files, status,
+    StatusOutcome, StatusRequest, StatusRow, ls_files, status, visit_ls_files,
 };
 pub use sync::{
     HookRequest, PullRequest, SyncError, SyncOutcome, SyncRequest, hook, pull,

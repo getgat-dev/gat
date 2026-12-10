@@ -541,7 +541,7 @@ mod tests {
                 preview.action(action.clone()).unwrap();
             }
             preview
-                .state_mutation(StateMutation::remove_exact(remove.path.clone()))
+                .state_mutation(StateMutation::remove_exact(remove.path))
                 .unwrap();
             let preview = preview.finish();
             assert!(preview.dry_run);

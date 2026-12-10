@@ -219,7 +219,7 @@ impl PreparedMountSource {
     #[must_use]
     pub const fn rows(&self, selection: Selection) -> MountRowSource<'_> {
         MountRowSource {
-            source: MountRowSourceKind::Prepared(&self.worktree),
+            worktree: &self.worktree,
             selection,
         }
     }
@@ -360,12 +360,8 @@ impl MountWorkflowError {
 ///
 /// The source repository's physical root remains private to engine/I/O.
 pub struct MountRowSource<'source> {
-    source: MountRowSourceKind<'source>,
+    worktree: &'source gat_io::PreparedGitWorktree,
     selection: Selection,
-}
-
-enum MountRowSourceKind<'source> {
-    Prepared(&'source gat_io::PreparedGitWorktree),
 }
 
 impl MountRowSource<'_> {
@@ -374,11 +370,7 @@ impl MountRowSource<'_> {
         journal: &MountJournal,
         target: &GatPath,
     ) -> Result<usize, MountJournalError> {
-        match self.source {
-            MountRowSourceKind::Prepared(worktree) => {
-                journal.stage_selected(worktree, &self.selection, target, MOUNT_IMPORT_WINDOW)
-            }
-        }
+        journal.stage_selected(self.worktree, &self.selection, target, MOUNT_IMPORT_WINDOW)
     }
 }
 

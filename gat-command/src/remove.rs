@@ -1,4 +1,4 @@
-use crate::ownership::{OwnershipError, assert_no_first_owned_match, assert_root_owned};
+use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
 use gat_core::lexical_path::{GatPath, LexicalPathError};
 use gat_core::path_scope::{self, PathScope};
@@ -102,30 +102,36 @@ pub fn remove_with_progress(
 
                 task.set_activity(ProgressActivity::ScanningDesiredState);
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
-                let mut first_owned_match = vec![None; selectors.len()];
+                let mut first_owned_match: Option<(usize, OwnershipError)> = None;
                 let scopes = selectors
                     .iter()
                     .map(RemoveSelector::desired_scope)
                     .collect::<Vec<_>>();
                 desired
                     .resolve_removals(scopes, |path| {
-                        let Some(index) =
-                            selectors.iter().position(|selector| selector.matches(path))
+                        // Rows arrive in path order, but errors use selector
+                        // order first. Only earlier selectors can replace it.
+                        let end = first_owned_match
+                            .as_ref()
+                            .map_or(selectors.len(), |(first, _)| *first);
+                        let Some(index) = selectors[..end]
+                            .iter()
+                            .position(|selector| selector.matches(path))
                         else {
                             return false;
                         };
-                        if first_owned_match[index].is_none()
-                            && policy.owner_for_path(path).is_some()
-                        {
-                            first_owned_match[index] = Some(path.clone());
+                        if let Err(error) = assert_root_owned(&policy, path) {
+                            first_owned_match = Some((index, error));
                             return false;
                         }
                         removed_by_arg[index].push(path.clone());
                         true
                     })
                     .map_err(Box::new)?;
-                assert_no_first_owned_match(&policy, first_owned_match)?;
-                let plan = RemovalPlan::new(&selectors, removed_by_arg);
+                if let Some((_, error)) = first_owned_match {
+                    return Err(error.into());
+                }
+                let plan = RemovalPlan::new(selectors, removed_by_arg);
                 if !request.cached {
                     validate_deletion_paths(repo, &plan.paths)?;
                 }
@@ -146,7 +152,14 @@ pub fn remove_with_progress(
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| -> Result<()> {
                 desired
-                    .publish_removals(&exact, &prefixes)
+                    .publish_removals(
+                        if prefixes.is_empty() {
+                            &removed
+                        } else {
+                            &exact
+                        },
+                        &prefixes,
+                    )
                     .map_err(Box::new)?;
                 if !request.cached {
                     remove_and_prune(repo, &removed)
@@ -179,23 +192,35 @@ struct RemovalPlan {
 }
 
 impl RemovalPlan {
-    fn new(selectors: &[RemoveSelector], selected: Vec<Vec<GatPath>>) -> Self {
+    fn new(selectors: Vec<RemoveSelector>, selected: Vec<Vec<GatPath>>) -> Self {
+        let is_prefix_removal = |selector: &RemoveSelector, paths: &[GatPath]| {
+            matches!(selector, RemoveSelector::Prefix(_)) && paths.len() > 1
+        };
+        let has_prefix_removal = selectors
+            .iter()
+            .zip(&selected)
+            .any(|(selector, paths)| is_prefix_removal(selector, paths));
         let mut plan = Self {
             paths: Vec::new(),
             exact: Vec::new(),
             prefixes: Vec::new(),
         };
-        for (selector, paths) in selectors.iter().zip(selected) {
+        for (selector, paths) in selectors.into_iter().zip(selected) {
             if paths.is_empty() {
                 continue;
             }
             match selector {
                 RemoveSelector::Prefix(prefix) if paths.len() > 1 => {
-                    plan.prefixes.push(prefix.clone());
+                    plan.prefixes.push(prefix);
                 }
-                _ => plan.exact.extend(paths.iter().cloned()),
+                _ if has_prefix_removal => plan.exact.extend(paths.iter().cloned()),
+                _ => {}
             }
-            plan.paths.extend(paths);
+            if plan.paths.is_empty() {
+                plan.paths = paths;
+            } else {
+                plan.paths.extend(paths);
+            }
         }
         plan
     }

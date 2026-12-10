@@ -35,14 +35,26 @@ impl PreparedRemoteWrite {
 pub struct RemoteRead {
     stream: opendal::BufferStream,
     pending: opendal::Buffer,
+    emitted_full_chunk: bool,
+    eof: bool,
 }
 
 impl RemoteRead {
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, RemoteError> {
-        let mut bytes = Vec::new();
-        while bytes.len() < TRANSFER_CHUNK_SIZE {
+        self.next_into(Vec::new()).await
+    }
+
+    /// Read one chunk, reusing a bounded buffer returned by the previous
+    /// downstream write. An empty buffer grows only as bytes arrive. A
+    /// shorter chunk means EOF was reached, and the next call returns `None`.
+    pub async fn next_into(&mut self, mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, RemoteError> {
+        check_transfer_buffer(bytes.capacity())?;
+        bytes.clear();
+        while !self.eof && bytes.len() < TRANSFER_CHUNK_SIZE {
             if self.pending.is_empty() {
                 let Some(buffer) = self.stream.next().await else {
+                    self.eof = true;
                     break;
                 };
                 let buffer = buffer.map_err(classify_opendal_error)?;
@@ -54,16 +66,25 @@ impl RemoteRead {
                     continue;
                 }
             }
-            // Defer allocation until data arrives: EOF needs no output buffer.
-            // Copy initialized segments directly instead of zero-filling first.
-            if bytes.capacity() == 0 {
-                bytes.reserve_exact(TRANSFER_CHUNK_SIZE);
-            }
             let length = self
                 .pending
                 .chunk()
                 .len()
                 .min(TRANSFER_CHUNK_SIZE - bytes.len());
+            let needed = bytes.len() + length;
+            if needed > bytes.capacity() {
+                // Start with the bytes received, since most small objects
+                // finish in the first chunk and need no megabyte reservation.
+                // Grow geometrically for fragmented input, capped to the
+                // admitted chunk size. After one full chunk, allocate the
+                // whole capacity once per chunk for the streaming path.
+                let capacity = if self.emitted_full_chunk {
+                    TRANSFER_CHUNK_SIZE
+                } else {
+                    needed.max((bytes.capacity() * 2).min(TRANSFER_CHUNK_SIZE))
+                };
+                bytes.reserve_exact(capacity - bytes.len());
+            }
             bytes.extend_from_slice(&self.pending.chunk()[..length]);
             self.pending.advance(length);
             // Advancing OpenDAL's segmented buffer to zero leaves its backing
@@ -72,6 +93,7 @@ impl RemoteRead {
                 self.pending = opendal::Buffer::new();
             }
         }
+        self.emitted_full_chunk = bytes.len() == TRANSFER_CHUNK_SIZE;
         retain_download_remainder(&mut self.pending);
         Ok((!bytes.is_empty()).then_some(bytes))
     }
@@ -96,7 +118,7 @@ pub struct AsyncRemoteWriter {
 impl AsyncRemoteWriter {
     /// Accept one bounded local chunk, including its retained allocation.
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RemoteError> {
-        check_upload_buffer(bytes.capacity())?;
+        check_transfer_buffer(bytes.capacity())?;
         // The multipart envelope uses the prepared part count. A source that
         // grows after verification must not create unreserved retained parts.
         if bytes.len() as u64 > self.remaining {
@@ -153,9 +175,9 @@ const fn buffer_limit(required_bytes: usize, limit_bytes: usize) -> RemoteError 
     }
 }
 
-const fn check_upload_buffer(capacity: usize) -> Result<(), RemoteError> {
-    // OpenDAL takes ownership of the Vec. A short payload can still retain a
-    // large allocation, so checking length alone does not protect the envelope.
+const fn check_transfer_buffer(capacity: usize) -> Result<(), RemoteError> {
+    // A short payload can retain a large allocation across asynchronous
+    // boundaries, so checking length alone would not protect the envelope.
     if capacity > TRANSFER_CHUNK_SIZE {
         return Err(buffer_limit(capacity, TRANSFER_CHUNK_SIZE));
     }
@@ -164,7 +186,7 @@ const fn check_upload_buffer(capacity: usize) -> Result<(), RemoteError> {
 
 impl RemoteClient {
     fn require_async_object_io(&self) -> Result<(), RemoteError> {
-        if self.operator.info().scheme() == "fs" {
+        if self.backend.file_root.is_some() {
             return Err(RemoteError::UnsupportedCapability {
                 missing: "async object I/O; use admitted file transfers".to_owned(),
             });
@@ -178,8 +200,7 @@ impl RemoteClient {
         buffer_limit_bytes: usize,
     ) -> Result<PreparedRemoteWrite, RemoteError> {
         self.require_async_object_io()?;
-        let info = self.operator.info();
-        let cap = info.capability();
+        let cap = self.backend.capability;
         let whole = size <= TRANSFER_CHUNK_SIZE as u64;
         let mut options = tuning::upload_write_options(size, cap)?;
         options.if_not_exists = cap.write_with_if_not_exists;
@@ -218,6 +239,7 @@ impl RemoteClient {
     pub async fn open_read(&self, oid: &Oid) -> Result<RemoteRead, RemoteError> {
         self.require_async_object_io()?;
         let reader = self
+            .backend
             .operator
             .reader_options(
                 &crate::cache::object_key_oid(oid),
@@ -236,6 +258,8 @@ impl RemoteClient {
         Ok(RemoteRead {
             stream,
             pending: opendal::Buffer::new(),
+            emitted_full_chunk: false,
+            eof: false,
         })
     }
 
@@ -246,9 +270,10 @@ impl RemoteClient {
         prepared: PreparedRemoteWrite,
     ) -> Result<(), RemoteError> {
         self.require_async_object_io()?;
-        check_upload_buffer(bytes.capacity())?;
+        check_transfer_buffer(bytes.capacity())?;
         let conditional = prepared.options.if_not_exists;
         match self
+            .backend
             .operator
             .write_options(&crate::cache::object_key_oid(oid), bytes, prepared.options)
             .await
@@ -267,6 +292,7 @@ impl RemoteClient {
         self.require_async_object_io()?;
         let conditional = prepared.options.if_not_exists;
         let inner = self
+            .backend
             .operator
             .writer_options(&crate::cache::object_key_oid(oid), prepared.options)
             .await
@@ -550,7 +576,10 @@ mod tests {
                 io_timeout: gat_core::settings::NetworkOptions::default()
                     .io_timeout
                     .duration(),
-                operator: Arc::new(opendal::Operator::new(builder).unwrap()),
+                backend: Arc::new(crate::remote::RemoteBackend::new(
+                    opendal::Operator::new(builder).unwrap(),
+                    false,
+                )),
                 runtime: runtime.handle().clone(),
             }
         }
@@ -591,9 +620,9 @@ mod tests {
                 std::num::NonZeroUsize::new(2).unwrap(),
                 std::num::NonZeroUsize::new(1).unwrap(),
             );
-            let mut client = fixture.client(&runtime);
-            client.operator =
-                Arc::new(client.operator.as_ref().clone().layer(budget.layer.clone()));
+            let client = fixture
+                .client(&runtime)
+                .with_test_layer(|op| op.layer(budget.layer));
             // The future owns the release sender so panic/drop also unblocks
             // the fixture before its thread is joined.
             runtime.block_on(async move {
@@ -703,20 +732,18 @@ mod tests {
             })
             .collect();
         runtime.block_on(async {
-            client
-                .delete_objects(&[], |_| panic!("empty input cannot confirm deletions"))
-                .await
-                .unwrap();
+            assert_eq!(
+                client.delete_batch(&mut std::iter::empty()).await.unwrap(),
+                0
+            );
             assert!(fixture.requests.lock().unwrap().is_empty());
-            let mut confirmed = Vec::new();
-            client
-                .delete_objects(&oids, |count| {
-                    confirmed.push(count);
-                    assert_eq!(fixture.requests.lock().unwrap().len(), confirmed.len());
-                })
-                .await
-                .unwrap();
-            assert_eq!(confirmed, [1000, 1000, 1]);
+            let mut input = oids.iter().copied();
+            for expected in [1000, 1000, 1] {
+                let remaining = input.len() - expected;
+                assert_eq!(client.delete_batch(&mut input).await.unwrap(), expected);
+                assert_eq!(input.len(), remaining);
+            }
+            assert_eq!(client.delete_batch(&mut input).await.unwrap(), 0);
         });
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -743,11 +770,7 @@ mod tests {
         let client = fixture.client(&runtime);
         assert!(
             runtime
-                .block_on(
-                    client.delete_objects(&oids, |_| panic!(
-                        "a partially failed batch is unconfirmed"
-                    ))
-                )
+                .block_on(client.delete_batch(&mut oids.into_iter()))
                 .is_err()
         );
         let requests = fixture.requests.lock().unwrap();
@@ -771,13 +794,13 @@ mod tests {
         );
         let fixture = HttpFixture::with_responses(response.into_bytes(), "200 OK", false, 1, None);
         let client = fixture.client(&runtime);
-        let mut confirmed = Vec::new();
-        assert!(
-            runtime
-                .block_on(client.delete_objects(&oids, |count| confirmed.push(count)))
-                .is_err()
+        let mut input = oids.iter().copied();
+        assert_eq!(
+            runtime.block_on(client.delete_batch(&mut input)).unwrap(),
+            1000
         );
-        assert_eq!(confirmed, [1000]);
+        assert!(runtime.block_on(client.delete_batch(&mut input)).is_err());
+        assert_eq!(input.next(), Some(oids[2000]));
         assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     }
 
@@ -854,17 +877,12 @@ mod tests {
             std::num::NonZeroUsize::new(2).unwrap(),
             std::num::NonZeroUsize::new(1).unwrap(),
         );
-        let mut first_client = first.client(&runtime);
-        first_client.operator = Arc::new(
-            first_client
-                .operator
-                .as_ref()
-                .clone()
-                .layer(budget.layer.clone()),
-        );
-        let mut second_client = second.client(&runtime);
-        second_client.operator =
-            Arc::new(second_client.operator.as_ref().clone().layer(budget.layer));
+        let first_client = first
+            .client(&runtime)
+            .with_test_layer(|op| op.layer(budget.layer.clone()));
+        let second_client = second
+            .client(&runtime)
+            .with_test_layer(|op| op.layer(budget.layer));
         runtime.block_on(async {
             let oid = Oid::from_bytes([1; 32]);
             let mut first_reader = first_client.open_read(&oid).await.unwrap();
@@ -908,8 +926,9 @@ mod tests {
             std::num::NonZeroUsize::new(1).unwrap(),
             std::num::NonZeroUsize::new(1).unwrap(),
         );
-        let mut client = fixture.client(&runtime);
-        client.operator = Arc::new(client.operator.as_ref().clone().layer(budget.layer));
+        let client = fixture
+            .client(&runtime)
+            .with_test_layer(|op| op.layer(budget.layer));
         runtime.block_on(async {
             for _ in 0..2 {
                 let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
@@ -929,11 +948,39 @@ mod tests {
         let client = fixture.client(&runtime);
         runtime.block_on(async {
             let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = reader.next().await.unwrap() {
-                bytes.extend(chunk);
-            }
+            let bytes = reader.next_into(Vec::new()).await.unwrap().unwrap();
             assert_eq!(bytes, b"payload");
+            assert!(bytes.capacity() < 2 * bytes.len());
+            assert!(reader.next_into(bytes).await.unwrap().is_none());
+            assert!(reader.eof);
+        });
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET "));
+    }
+
+    #[test]
+    fn download_reuses_the_supplied_buffer_and_rejects_oversized_capacity() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let size = 2 * TRANSFER_CHUNK_SIZE + 17;
+        let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
+        let client = fixture.client(&runtime);
+        runtime.block_on(async {
+            let mut reader = client.open_read(&Oid::from_bytes([1; 32])).await.unwrap();
+            let oversized = Vec::with_capacity(TRANSFER_CHUNK_SIZE + 1);
+            assert!(matches!(
+                reader.next_into(oversized).await,
+                Err(RemoteError::PayloadLimitExceeded { .. })
+            ));
+            let mut buffer = vec![0; TRANSFER_CHUNK_SIZE];
+            let allocation = buffer.as_ptr();
+            for expected in [TRANSFER_CHUNK_SIZE, TRANSFER_CHUNK_SIZE, 17] {
+                buffer = reader.next_into(buffer).await.unwrap().unwrap();
+                assert_eq!(buffer.len(), expected);
+                assert_eq!(buffer.as_ptr(), allocation);
+                assert!(buffer.iter().all(|&byte| byte == 42));
+            }
+            assert!(reader.next_into(buffer).await.unwrap().is_none());
         });
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);

@@ -7,7 +7,7 @@
 //! file metadata/content and the local object cache's directory listing.
 //! Only `super::execute` is allowed to write.
 
-use std::borrow::Borrow;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
 use super::{ConflictResolution, PlanSink, Result, SyncAction, SyncError, SyncPlan, Validation};
@@ -21,9 +21,7 @@ use gat_io::{
     CacheClient, ObjectVerification, VERIFY_WINDOW, WorktreeClient, WorktreeFileStatus,
     WorktreeStatusKind as FileStatus,
 };
-use gat_io::{
-    DesiredQuery, DesiredRow, DirtyRow, MaterializedRow, StateMutation, StateStore, StateStoreError,
-};
+use gat_io::{DesiredQuery, DirtyRow, MaterializedRow, StateMutation, StateStore, StateStoreError};
 
 /// Whether a working-tree file at `path` currently matches a known `oid`,
 /// using the shared [`check_known_oid`] resolver: a matching prior stat
@@ -315,69 +313,21 @@ impl<'a> MergeBuffer<'a> {
 /// file at this path that already matches the desired content is adopted
 /// via `classify_object` rather than blindly overwritten, and one that
 /// differs is reported as a conflict rather than silently clobbered.
-///
-/// Returns a [`PendingCache`] rather than resolving it immediately: the
-/// caller enqueues it into the current bounded verification window
-/// instead of this function calling into the cache one oid at a time.
-fn desired_only_pending(
+fn desired_only_intent(
     worktree: WorktreeClient<'_>,
     cache: &CacheClient,
-    d: &Entry,
+    entry: &Entry,
     validation: Validation,
-) -> Result<PendingCache> {
+) -> Result<MaterializationIntent> {
     if validation == Validation::TrustState {
-        // Under Validation::TrustState the planner intentionally skips all
-        // working-tree access, so we do not know whether the destination
-        // exists. Materialization prepares the new representation privately
-        // before publishing it, so failed strategies leave existing data intact.
-        return Ok(PendingCache::new(
-            d.clone(),
-            MaterializationIntent::Materialize,
-        ));
+        return Ok(MaterializationIntent::Materialize);
     }
-    // Route through the cheap, filesystem-free `resolve_worktree_path`
-    // rather than a bare `root.join`: a canonical Gat path is
-    // host-independent lexical identity only, and must never regain
-    // native drive/root semantics (e.g. `C:/foo` on Windows) merely by
-    // being passed to a platform path API. This is deliberately not
-    // `confine_read`: adding its ancestor-symlink filesystem walk here
-    // would cost an extra `symlink_metadata` pass per validated sync
-    // candidate; no separate materialized row is added.
-    // With no prior stat proof, compare directly against the native OID.
-    let status = file_status_without_prior(worktree, cache, &d.path, &d.oid, validation)?;
+    let status = file_status_without_prior(worktree, cache, &entry.path, &entry.oid, validation)?;
     Ok(match status.kind() {
-        FileStatus::Absent => PendingCache::new(d.clone(), MaterializationIntent::Materialize),
-        FileStatus::Matches => PendingCache::new(d.clone(), MaterializationIntent::Replace),
-        FileStatus::Differs => {
-            PendingCache::new(d.clone(), MaterializationIntent::ConflictOrReplace)
-        }
+        FileStatus::Absent => MaterializationIntent::Materialize,
+        FileStatus::Matches => MaterializationIntent::Replace,
+        FileStatus::Differs => MaterializationIntent::ConflictOrReplace,
     })
-}
-
-fn filter_desired_entries<'a>(entries: &'a [Entry], selection: &Selection) -> Vec<&'a Entry> {
-    let mut filtered = entries
-        .iter()
-        .filter(|entry| selection.matches(&entry.path))
-        .collect::<Vec<_>>();
-    // Sort borrowed entries: the loaded lock owns their paths, and clean rows
-    // never need an owned action. Avoid cloning the entire selection first.
-    // `gat_io::LockStore::load_repository()` does not guarantee global path ordering: a sharded
-    // lock concatenates shard-local sorted entries in shard-filename
-    // order, which is deterministic but not globally sorted by path. The
-    // merge below requires both sides sorted by path, so sort explicitly
-    // rather than trusting on-disk order. Stability is not semantically
-    // required here (paths are unique), so this can use the typically
-    // faster unstable sort.
-    filtered.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    filtered
-}
-
-fn debug_assert_sorted_entries(entries: &[&Entry]) {
-    debug_assert!(
-        entries
-            .windows(2)
-            .all(|window| window[0].path < window[1].path)
-    );
 }
 
 /// Classify a materialized-only row (no corresponding desired entry, i.e.
@@ -398,14 +348,7 @@ fn prior_only_action(
         // work whose only possible result is known in advance.
         return Ok(Some(SyncAction::Remove(path.clone())));
     }
-    // See `desired_only_action`: route through the cheap, filesystem-free
-    // `resolve_worktree_path` so a canonical Gat path can never regain
-    // native drive/root semantics, without adding an ancestor-symlink
-    // filesystem walk to every validated sync candidate.
-    // No trusted expected oid ever changes here since a materialized-only
-    // row has no desired counterpart -- pass the native `Oid` straight
-    // through so an absent/gone-already file (the common case for a
-    // dropped path) never gets hex-encoded at all.
+    // Use the materialized row's native OID to inspect dropped paths.
     let status = file_status(worktree, cache, prior, validation)?;
     Ok(match status.kind() {
         FileStatus::Absent => None,
@@ -416,10 +359,7 @@ fn prior_only_action(
     })
 }
 
-/// Advances `materialized` to the next row selected by `glob_filter`,
-/// silently skipping over any that aren't -- filtering the materialized
-/// side the same way [`filter_desired_entries`] filters the desired side,
-/// without collecting the cursor into a `Vec` first.
+/// Advances the materialized cursor to the next row matching the selection.
 fn next_matching_prior(
     next: &mut impl FnMut() -> std::result::Result<Option<MaterializedRow>, StateStoreError>,
     selection: &Selection,
@@ -519,9 +459,27 @@ pub(crate) fn plan_into_sink(
 
     match desired {
         DesiredSource::Lock { lock, store } => {
-            let desired = filter_desired_entries(&lock.entries, selection);
-            debug_assert_sorted_entries(&desired);
-            let mut desired_iter = desired.into_iter();
+            let mut filtered = lock
+                .entries
+                .iter()
+                .filter(|entry| selection.matches(&entry.path));
+            // A sharded lock can be loaded in shard order. Buffer selected
+            // entries only when the loaded lock needs reordering.
+            let mut sorted = (!lock
+                .entries
+                .is_sorted_by(|left, right| left.path < right.path))
+            .then(|| {
+                let mut entries = filtered.by_ref().collect::<Vec<_>>();
+                entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+                entries.into_iter()
+            });
+            let mut next_desired = || {
+                let row = match &mut sorted {
+                    Some(entries) => entries.next(),
+                    None => filtered.next(),
+                };
+                Ok(row.map(Cow::Borrowed))
+            };
             match store {
                 Some(store) => store.with_rows_in_scope(scope, |mut materialized| {
                     let mut next_prior = || materialized.next();
@@ -529,7 +487,7 @@ pub(crate) fn plan_into_sink(
                         repo,
                         cache,
                         policy,
-                        &mut || Ok(desired_iter.next()),
+                        &mut next_desired,
                         &mut || next_matching_prior(&mut next_prior, selection),
                         merge_window,
                         sink,
@@ -539,7 +497,7 @@ pub(crate) fn plan_into_sink(
                     repo,
                     cache,
                     policy,
-                    &mut || Ok(desired_iter.next()),
+                    &mut next_desired,
                     &mut || Ok(None),
                     merge_window,
                     sink,
@@ -557,7 +515,7 @@ pub(crate) fn plan_into_sink(
                         repo,
                         cache,
                         policy,
-                        &mut || Ok(desired.next()?.map(DesiredRow::into_entry)),
+                        &mut || Ok(desired.next()?.map(|row| Cow::Owned(row.into_entry()))),
                         &mut || next_matching_prior(&mut next_prior, selection),
                         merge_window,
                         sink,
@@ -596,35 +554,26 @@ pub(crate) fn plan_with_store(
 /// The streaming desired/materialized merge shared by [`plan_into_sink`]'s
 /// `Some`/`None`-store branches: `next_prior` yields the next materialized
 /// row in `path` order (or `None` once exhausted, including when there was
-/// never a materialized-state database to begin with). Generic over
-/// [`Borrow<Entry>`] so the same merge drives both the `Lock`-based
-/// (`&Entry`) and SQLite-streamed native
-/// desired sources without cloning unchanged borrowed entries.
+/// never a materialized-state database to begin with). Borrowed lock entries
+/// are cloned only for actions that retain them. SQLite rows transfer ownership
+/// to those actions.
 ///
 /// Every classification is delivered to `sink` -- a bounded
 /// [`MergeBuffer`] window at a time (see [`MergeBuffer::flush`]) -- rather
 /// than collected into a whole-operation `Vec<SyncAction>` here: the merge
 /// itself never has to know (or care) whether its caller wants a complete
 /// [`SyncPlan`] or an immediately-applied bounded action batch.
-fn merge_desired_with_prior<D: Borrow<Entry>>(
+fn merge_desired_with_prior<'a>(
     repo: &Repo,
     cache: &CacheClient,
     policy: crate::ReconciliationPolicy,
-    next_desired: &mut dyn FnMut() -> Result<Option<D>>,
+    next_desired: &mut dyn FnMut() -> Result<Option<Cow<'a, Entry>>>,
     next_prior: &mut dyn FnMut() -> Result<Option<MaterializedRow>>,
     merge_window: NonZeroUsize,
     sink: &mut dyn super::PlanSink,
 ) -> Result<()> {
     let validation = policy.validation();
     let worktree = repo.worktree_client();
-    // Cache-dependent classifications (anything that needs
-    // `CacheClient::verify`) are not resolved as soon as they're seen:
-    // each reserves a placeholder slot in `actions` and is queued into
-    // `pending`/`pending_oids`, so a bounded window's worth of distinct
-    // oids can be verified in one `verify_many` batch (`flush_pending`)
-    // instead of the merge falling back to one point lookup per row.
-    // Cache-free rows (`Remove`, or a `Matches` with no action)
-    // are still pushed directly.
     let mut buffer = MergeBuffer::new(cache, merge_window, sink, policy.rematerialize());
 
     #[cfg(debug_assertions)]
@@ -638,11 +587,11 @@ fn merge_desired_with_prior<D: Borrow<Entry>>(
             if let Some(r) = &row {
                 if let Some(last) = &last_desired_path {
                     debug_assert!(
-                        last < &r.borrow().path,
+                        last < &r.path,
                         "desired rows must be strictly ordered by path"
                     );
                 }
-                last_desired_path = Some(r.borrow().path.clone());
+                last_desired_path = Some(r.path.clone());
             }
             row
         }};
@@ -671,140 +620,57 @@ fn merge_desired_with_prior<D: Borrow<Entry>>(
             row
         }};
     }
-    macro_rules! enqueue {
-        ($kind:expr) => {{ buffer.push_pending($kind)? }};
-    }
-
     let mut current_desired = next_desired_checked!();
     let mut current_prior = next_prior_checked!();
 
     loop {
-        match (
-            current_desired.as_ref().map(Borrow::borrow),
-            current_prior.as_ref(),
-        ) {
-            (Some(d), Some(prior)) if &d.path == prior.path() => {
-                let path = &d.path;
-                // Reconciliation identity is OID-only: size is never part
-                // of the semantic comparison here. Comparing via the
-                // native `Oid` (rather than hex) means a desired row
-                // whose oid matches its prior materialized row never
-                // gets hex-encoded just to make that determination.
-                let target_matches_prior = d.oid == prior.oid();
-                if validation == Validation::TrustState {
-                    // `file_status` under `TrustState` always reports
-                    // `Matches { proof_refresh: None }` without touching
-                    // the working tree or its `oid` argument at all, so
-                    // the only thing that can still happen here is the
-                    // mismatched-oid `replace` action below -- skip
-                    // building `dest`/hex-encoding anything else.
-                    if !target_matches_prior {
-                        enqueue!(PendingCache::new(d.clone(), MaterializationIntent::Replace));
-                    }
+        match (current_desired.take(), current_prior.as_ref()) {
+            (Some(desired), Some(prior)) if &desired.path == prior.path() => {
+                let target_matches_prior = desired.oid == prior.oid();
+                let rematerialize = target_matches_prior && policy.rematerialize();
+                let intent = if validation == Validation::TrustState {
+                    (!target_matches_prior).then_some(MaterializationIntent::Replace)
                 } else {
-                    // The stat proof recorded alongside `prior.oid` is
-                    // only valid evidence for `prior.oid` itself (see
-                    // `check_known_oid`'s doc comment), and when
-                    // `target_matches_prior` is true `d`'s oid and
-                    // `prior.oid` are the same value anyway -- so
-                    // comparing against the native `prior.oid` covers
-                    // both branches without ever hex-encoding anything
-                    // up front. Only a genuine mismatch (rare) falls
-                    // through to a branch below that needs textual
-                    // identity for a conflict/corruption report.
                     let status = file_status(worktree, cache, prior, validation)?;
-                    if target_matches_prior {
-                        match status.kind() {
-                            FileStatus::Absent => {
-                                enqueue!(PendingCache::new(
-                                    d.clone(),
-                                    MaterializationIntent::Materialize
-                                ));
-                            }
-                            FileStatus::Matches => {
-                                if policy.rematerialize() {
-                                    // Recreate this already-correct path
-                                    // using the current materialization
-                                    // strategy. Skip persisting
-                                    // `proof_refresh` here: materialization
-                                    // records a fresh stat proof off the
-                                    // representation it's about to write,
-                                    // making any proof observed here
-                                    // immediately stale.
-                                    enqueue!(PendingCache::new(
-                                        d.clone(),
-                                        MaterializationIntent::Rematerialize
-                                    ));
-                                } else if let Some(mutation) =
-                                    status.into_state_refresh(path.clone())
-                                {
-                                    buffer.state_mutation(mutation)?;
-                                }
-                            }
-                            FileStatus::Differs => {
-                                let entry = d.clone();
-                                enqueue!(if policy.rematerialize() {
-                                    PendingCache::new(
-                                        entry,
-                                        MaterializationIntent::ConflictOrRematerialize,
-                                    )
-                                } else {
-                                    PendingCache::new(
-                                        entry,
-                                        MaterializationIntent::ConflictOrReplace,
-                                    )
-                                });
-                            }
+                    match status.kind() {
+                        FileStatus::Absent => Some(MaterializationIntent::Materialize),
+                        FileStatus::Matches if rematerialize => {
+                            Some(MaterializationIntent::Rematerialize)
                         }
-                    } else {
-                        match status.kind() {
-                            FileStatus::Absent => {
-                                enqueue!(PendingCache::new(
-                                    d.clone(),
-                                    MaterializationIntent::Materialize
-                                ));
-                            }
-                            FileStatus::Matches => {
-                                enqueue!(PendingCache::new(
-                                    d.clone(),
-                                    MaterializationIntent::Replace
-                                ));
-                            }
-                            FileStatus::Differs => {
-                                enqueue!(PendingCache::new(
-                                    d.clone(),
-                                    MaterializationIntent::ConflictOrReplace
-                                ));
-                            }
+                        FileStatus::Matches if !target_matches_prior => {
+                            Some(MaterializationIntent::Replace)
                         }
+                        FileStatus::Matches => {
+                            if let Some(mutation) = status.into_state_refresh(&desired.path) {
+                                buffer.state_mutation(mutation)?;
+                            }
+                            None
+                        }
+                        FileStatus::Differs if rematerialize => {
+                            Some(MaterializationIntent::ConflictOrRematerialize)
+                        }
+                        FileStatus::Differs => Some(MaterializationIntent::ConflictOrReplace),
                     }
+                };
+                if let Some(intent) = intent {
+                    buffer.push_pending(PendingCache::new(desired.into_owned(), intent))?;
                 }
                 current_desired = next_desired_checked!();
                 current_prior = next_prior_checked!();
             }
-            (Some(d), Some(prior)) if &d.path < prior.path() => {
-                let kind = desired_only_pending(worktree, cache, d, validation)?;
-                enqueue!(kind);
+            (Some(desired), prior) if prior.is_none_or(|prior| &desired.path < prior.path()) => {
+                let intent = desired_only_intent(worktree, cache, &desired, validation)?;
+                buffer.push_pending(PendingCache::new(desired.into_owned(), intent))?;
                 current_desired = next_desired_checked!();
             }
-            (Some(_), Some(prior)) => {
+            (desired, Some(prior)) => {
+                current_desired = desired;
                 if let Some(action) = prior_only_action(worktree, cache, prior, validation)? {
                     buffer.push_ready(action)?;
                 }
                 current_prior = next_prior_checked!();
             }
-            (Some(d), None) => {
-                let kind = desired_only_pending(worktree, cache, d, validation)?;
-                enqueue!(kind);
-                current_desired = next_desired_checked!();
-            }
-            (None, Some(prior)) => {
-                if let Some(action) = prior_only_action(worktree, cache, prior, validation)? {
-                    buffer.push_ready(action)?;
-                }
-                current_prior = next_prior_checked!();
-            }
-            (None, None) => break,
+            (_, None) => break,
         }
     }
     buffer.flush()
@@ -906,6 +772,37 @@ mod tests {
             .ingest(content)
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn owned_desired_path_moves_into_the_planned_action() {
+        let tmp = git_repo();
+        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
+            .unwrap()
+            .repository_at(tmp.path().to_path_buf());
+        let cache = repo.resolved_cache_root().unwrap().open_client();
+        let path = GatPath::parse_canonical("data/file.bin").unwrap();
+        let allocation = path.as_str().as_ptr();
+        let oid = Oid::from_bytes([42; 32]);
+        let mut desired = Some(Cow::Owned(Entry { path, oid }));
+        let mut sink = CollectPlanSink::default();
+
+        merge_desired_with_prior(
+            &repo,
+            &cache,
+            Validation::TrustState.into(),
+            &mut || Ok(desired.take()),
+            &mut || Ok(None),
+            NonZeroUsize::new(1).unwrap(),
+            &mut sink,
+        )
+        .unwrap();
+
+        let [SyncAction::MissingObject { path, oid: actual }] = sink.actions.as_slice() else {
+            panic!("expected one missing object, got {:?}", sink.actions);
+        };
+        assert_eq!(*actual, oid);
+        assert_eq!(path.as_str().as_ptr(), allocation);
     }
 
     #[test]
@@ -1156,9 +1053,7 @@ mod tests {
             gat_io::LockStore::publish_repository(repo.layout(), &lock, levels).unwrap();
 
             let mut store = StateStore::open(repo.layout()).unwrap();
-            store
-                .upsert_many(&[entry_a.clone(), entry_b.clone()])
-                .unwrap();
+            store.upsert_many(&[entry_a, entry_b]).unwrap();
             std::fs::write(tmp.path().join(&path_a), b"content-a").unwrap();
             std::fs::write(tmp.path().join(&path_b), b"content-b").unwrap();
 

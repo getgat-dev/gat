@@ -1,4 +1,4 @@
-//! Per-stream durable output policy; command outcomes remain complete.
+//! Per-stream durable output policy and report row budgets.
 
 /// Below this width, omit the secondary column to preserve readable labels.
 pub(crate) const MIN_TWO_COLUMN_WIDTH: usize = 40;
@@ -65,11 +65,17 @@ impl OutputLayout {
         self.columns.min(FALLBACK_COLUMNS)
     }
 
+    pub(crate) const fn row_limit(self) -> Option<usize> {
+        match self.mode {
+            DetailMode::Compact => Some(MAX_ROW_LINES),
+            DetailMode::Full => None,
+        }
+    }
+
     pub(crate) const fn budget(self, total: usize) -> RowBudget {
-        let visible = if matches!(self.mode, DetailMode::Compact) && total > MAX_ROW_LINES {
-            MAX_ROW_LINES - 1
-        } else {
-            total
+        let visible = match self.row_limit() {
+            Some(limit) if total > limit => limit - 1,
+            _ => total,
         };
         RowBudget {
             remaining: visible,

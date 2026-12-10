@@ -661,9 +661,9 @@ impl WorktreeFileStatus {
     }
 
     #[must_use]
-    pub fn into_state_refresh(self, path: GatPath) -> Option<crate::StateMutation> {
+    pub fn into_state_refresh(self, path: &GatPath) -> Option<crate::StateMutation> {
         self.proof_refresh
-            .map(|proof| crate::StateMutation::refresh_stat(path, proof))
+            .map(|proof| crate::StateMutation::refresh_stat(path.clone(), proof))
     }
 
     const fn absent() -> Self {

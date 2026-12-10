@@ -18,9 +18,7 @@
 //!
 //! ```compile_fail
 //! use gat_core::lexical_path::{
-//!     LexicalPath, NormalizedGlobPattern, normalize_glob_pattern,
-//!     normalize_glob_pattern_with_meta, normalize_relative_path,
-//!     validate_canonical_str,
+//!     LexicalPath, normalize_lexical, normalize_relative_path, validate_canonical_str,
 //! };
 //! ```
 //!

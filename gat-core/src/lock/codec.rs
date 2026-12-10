@@ -105,8 +105,7 @@ pub struct FilteredRowCursor<'a, F> {
 
 /// Whether `ancestor` is a directory prefix of `path`, i.e. `path` is
 /// exactly `ancestor` followed by `/` and at least one more character --
-/// the same relationship [`validate_no_path_directory_conflicts`]'s range
-/// query and the cross-file ordered merge's upper bound both encode.
+/// the same relationship the ordered conflict validators check.
 #[must_use]
 pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
     path.len() > ancestor.len()
@@ -118,30 +117,17 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
 /// passed `ancestor`'s exclusive directory-descendant upper bound (see
 /// [`validate_no_path_directory_conflicts`]) -- computed by comparing
 /// bytes directly instead of allocating that bound as an owned `String`
-/// just to compare against it once. Used by the cross-file ordered merge
-/// and `gat_io::StateStore`'s bulk
-/// directory-conflict merge-walk to retire an open candidate without a
-/// per-candidate allocation.
+/// just to compare against it once. The state store uses this to retire
+/// candidates during ordered directory-conflict checks.
 #[must_use]
 pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
     let a = ancestor.as_bytes();
     let p = path.as_bytes();
     let common = a.len().min(p.len());
-    for i in 0..common {
-        match p[i].cmp(&a[i]) {
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Greater => return true,
-            std::cmp::Ordering::Equal => {}
-        }
-    }
-    match p.len().cmp(&a.len()) {
-        // `path` is a strict prefix of (i.e. shorter than) `ancestor`, or
-        // exactly equal to it: either way it's below `ancestor + "0"`.
-        std::cmp::Ordering::Less | std::cmp::Ordering::Equal => false,
-        // `path` extends past `ancestor`; whether it's still below the
-        // bound depends only on the very next byte, since `ancestor`'s
-        // own bytes already matched in full above.
-        std::cmp::Ordering::Greater => p[a.len()] >= b'0',
+    match p[..common].cmp(&a[..common]) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => p.get(a.len()).is_some_and(|&next| next >= b'0'),
     }
 }
 
@@ -280,19 +266,34 @@ impl Lock {
         }
     }
 
-    /// Insert or update rows for many `(path, oid)` pairs at once.
-    /// Same result as calling [`Self::upsert`] in a loop, but O(1) amortized
-    /// per entry instead of O(n) (`upsert` re-scans the whole vec every
-    /// call, making a loop of it O(n²) — the entire vec is only worth
-    /// re-scanning once, not once per new entry).
+    /// Insert or update rows in input order. Index existing paths for batches
+    /// so each update takes amortized constant time after the initial scan.
     pub fn upsert_many(&mut self, new_entries: impl IntoIterator<Item = Entry>) {
+        let mut new_entries = new_entries.into_iter().peekable();
+        let Some(first) = new_entries.next() else {
+            return;
+        };
+        if new_entries.peek().is_none() {
+            // A scan avoids hashing and cloning every path for a single edit.
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .rfind(|entry| entry.path == first.path)
+            {
+                entry.oid = first.oid;
+            } else {
+                self.entries.push(first);
+            }
+            return;
+        }
+
         let mut index: std::collections::HashMap<crate::lexical_path::GatPath, usize> = self
             .entries
             .iter()
             .enumerate()
             .map(|(i, e)| (e.path.clone(), i))
             .collect();
-        for e in new_entries {
+        for e in std::iter::once(first).chain(new_entries) {
             if let Some(&i) = index.get(&e.path) {
                 self.entries[i] = e;
             } else {
@@ -322,11 +323,17 @@ impl Lock {
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        let mut entries: Vec<_> = self.entries.iter().collect();
-        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        for entry in entries {
-            writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path))?;
+        let mut write_entry =
+            |entry: &Entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path));
+        if self
+            .entries
+            .is_sorted_by(|left, right| left.path <= right.path)
+        {
+            self.entries.iter().try_for_each(&mut write_entry)
+        } else {
+            let mut entries: Vec<_> = self.entries.iter().collect();
+            entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            entries.into_iter().try_for_each(write_entry)
         }
-        Ok(())
     }
 }

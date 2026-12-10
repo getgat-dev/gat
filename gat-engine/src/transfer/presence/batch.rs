@@ -1,24 +1,78 @@
 //! Bounded physical grouping underneath per-object semantic admission/results.
 
 use super::PresenceProbeError;
+use crate::remote_catalog::RemoteId;
 use crate::remote_executor::{LocalTransferError, PresenceLease, RemoteExecutor};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use gat_core::oid::Oid;
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 pub(super) type ProbeResult = (usize, Result<bool, PresenceProbeError>);
 pub(crate) type AdmittedPresence = (usize, Oid, PresenceLease);
+
+pub(crate) enum PresenceGroup {
+    Single(AdmittedPresence),
+    Batch(Vec<AdmittedPresence>),
+}
+
+impl PresenceGroup {
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Batch(entries) => entries.len(),
+        }
+    }
+
+    pub(super) fn into_entries(self) -> impl Iterator<Item = AdmittedPresence> {
+        let (single, batch) = match self {
+            Self::Single(entry) => (Some(entry), Vec::new()),
+            Self::Batch(entries) => (None, entries),
+        };
+        single.into_iter().chain(batch)
+    }
+}
+
+/// Groups admitted entries without allocating for the single-request path.
+#[derive(Default)]
+pub(crate) struct PresenceGroups(BTreeMap<RemoteId, Vec<AdmittedPresence>>);
+
+impl PresenceGroups {
+    pub(crate) fn push(
+        &mut self,
+        id: RemoteId,
+        limit: usize,
+        entry: AdmittedPresence,
+    ) -> Option<PresenceGroup> {
+        if limit == 1 {
+            return Some(PresenceGroup::Single(entry));
+        }
+        let entries = self.0.entry(id).or_default();
+        entries.push(entry);
+        (entries.len() == limit).then(|| PresenceGroup::Batch(self.0.remove(&id).unwrap()))
+    }
+
+    pub(crate) fn remaining(self) -> impl Iterator<Item = (RemoteId, PresenceGroup)> {
+        self.0
+            .into_iter()
+            .map(|(id, entries)| (id, PresenceGroup::Batch(entries)))
+    }
+}
 
 /// Callers acquire one logical presence lease per entry before grouping. Only
 /// metadata capabilities and bounded typed sends run on the admitted worker.
 pub fn presence_stream(
     executor: &RemoteExecutor,
     client: gat_io::RemoteClient,
-    entries: Vec<AdmittedPresence>,
+    entries: PresenceGroup,
 ) -> BoxStream<'_, ProbeResult> {
-    assert!(!entries.is_empty() && entries.len() <= client.presence_batch_limit());
-    if client.presence_batch_limit() == 1 {
-        let (index, oid, lease) = entries.into_iter().next().unwrap();
+    let count = entries.len();
+    let limit = client.presence_batch_limit();
+    assert!(count > 0 && count <= limit);
+    if limit == 1 {
+        let (index, oid, lease) = entries.into_entries().next().unwrap();
         return async move {
             let _lease = lease;
             (
@@ -32,15 +86,18 @@ pub fn presence_stream(
         .into_stream()
         .boxed();
     }
-    let prepared = PreparedBatch::new(entries.into_iter().map(|(index, oid, lease)| {
-        (
-            index,
-            client
-                .prepare_file_presence(&oid)
-                .expect("file batch capability"),
-            lease,
-        )
-    }));
+    let prepared = PreparedBatch::new(
+        count,
+        entries.into_entries().map(|(index, oid, lease)| {
+            (
+                index,
+                client
+                    .prepare_file_presence(&oid)
+                    .expect("file batch capability"),
+                lease,
+            )
+        }),
+    );
     file_stream(executor, prepared, gat_io::PreparedFilePresence::check)
 }
 
@@ -52,12 +109,13 @@ struct PreparedBatch {
 
 impl PreparedBatch {
     fn new(
-        entries: impl ExactSizeIterator<Item = (usize, gat_io::PreparedFilePresence, PresenceLease)>,
+        count: usize,
+        entries: impl Iterator<Item = (usize, gat_io::PreparedFilePresence, PresenceLease)>,
     ) -> Self {
         let mut batch = Self {
-            indices: VecDeque::with_capacity(entries.len()),
-            checks: Vec::with_capacity(entries.len()),
-            leases: Vec::with_capacity(entries.len()),
+            indices: VecDeque::with_capacity(count),
+            checks: Vec::with_capacity(count),
+            leases: Vec::with_capacity(count),
         };
         for (index, check, lease) in entries {
             batch.indices.push_back(index);
@@ -191,16 +249,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn prepared(executor: &RemoteExecutor, handle: &RemoteHandle, count: usize) -> PreparedBatch {
-        PreparedBatch::new((0..count).map(|index| {
-            (
-                index * 3 + 1,
-                handle
-                    .client()
-                    .prepare_file_presence(&Oid::from_bytes([u8::try_from(index).unwrap(); 32]))
-                    .unwrap(),
-                executor.try_presence(handle.id()).unwrap(),
-            )
-        }))
+        PreparedBatch::new(
+            count,
+            (0..count).map(|index| {
+                (
+                    index * 3 + 1,
+                    handle
+                        .client()
+                        .prepare_file_presence(&Oid::from_bytes([u8::try_from(index).unwrap(); 32]))
+                        .unwrap(),
+                    executor.try_presence(handle.id()).unwrap(),
+                )
+            }),
+        )
     }
 
     #[test]
@@ -222,8 +283,12 @@ mod tests {
                 .collect();
             let before = executor.local_submissions();
             let results = runtime.block_on(
-                presence_stream(&executor, handles[0].client().clone(), entries)
-                    .collect::<Vec<_>>(),
+                presence_stream(
+                    &executor,
+                    handles[0].client().clone(),
+                    PresenceGroup::Batch(entries),
+                )
+                .collect::<Vec<_>>(),
             );
             assert_eq!(results.len(), count);
             for (index, (actual, result)) in results.into_iter().enumerate() {

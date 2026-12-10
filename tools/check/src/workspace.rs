@@ -74,7 +74,9 @@ fn inspect(metadata: &Value, findings: &mut Vec<Finding>) -> Result<()> {
         if package["rust_version"].as_str() != Some(root_msrv) {
             report(
                 "workspace/msrv",
-                format!("declare rust-version = {root_msrv:?} to match the application MSRV"),
+                format!(
+                    "inherit the workspace rust-version ({root_msrv}) with rust-version.workspace = true"
+                ),
             );
         }
         for dependency in package["dependencies"]

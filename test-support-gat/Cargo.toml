@@ -1,7 +1,7 @@
 [package]
 name = "test-support-gat"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Dev-only test fixtures shared by gat's unit and integration tests."
 
@@ -10,13 +10,13 @@ name = "test_support"
 path = "src/lib.rs"
 
 [dependencies]
-tempfile = "3"
-clap = { version = "4", features = ["derive", "wrap_help"] }
-test-support-git = { path = "../test-support-git" }
-gat = { path = ".." }
-gat-core = { path = "../gat-core" }
-gat-command = { path = "../gat-command", features = ["test-support"] }
-gat-engine = { path = "../gat-engine" }
+tempfile.workspace = true
+clap = { workspace = true, features = ["derive", "wrap_help"] }
+test-support-git.workspace = true
+gat.workspace = true
+gat-core.workspace = true
+gat-command = { workspace = true, features = ["test-support"] }
+gat-engine.workspace = true
 
 [lints]
 workspace = true

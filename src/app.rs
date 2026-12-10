@@ -516,7 +516,13 @@ pub enum Outcome {
     Status(gat_command::StatusOutcome),
     RemoteStatus(gat_command::RemoteStatusOutcome),
     Diff(gat_command::DiffOutcome),
-    ListedFiles(gat_command::LsFilesOutcome),
+    ListedFiles {
+        scope: gat_command::SelectionScope,
+        /// Paths retained in repository order for the selected output mode.
+        paths: Vec<gat_core::lexical_path::GatPath>,
+        /// Full count before the output limit is applied.
+        total: usize,
+    },
     Pushed(gat_command::PushOutcome),
     /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
     /// `count` objects; rendered as the "sync complete" summary line.
@@ -733,9 +739,22 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
                 let request = LsFilesRequest {
                     selection: resolve_default_selection(repo, &selection)?,
                 };
-                Ok(Outcome::ListedFiles(gat_command::ls_files(
-                    repo, request, progress,
-                )?))
+                let limit = crate::output::OutputLayout::default()
+                    .with_full_output(cli.full_output)
+                    .row_limit();
+                let mut paths = Vec::new();
+                let mut total = 0;
+                let scope = gat_command::visit_ls_files(repo, request, progress, |path| {
+                    if limit.is_none_or(|limit| total < limit) {
+                        paths.push(path);
+                    }
+                    total += 1;
+                })?;
+                Ok(Outcome::ListedFiles {
+                    scope,
+                    paths,
+                    total,
+                })
             }
             Command::Push {
                 selection,
@@ -835,8 +854,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             )),
             Command::Hook { name, args: _ } => {
                 if name == "post-rewrite" {
-                    let mut discard = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut discard);
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
                 }
                 Ok(Outcome::Hooked(gat_command::hook(
                     repo,
@@ -1464,6 +1482,48 @@ mod tests {
         let mut full = vec!["gat"];
         full.extend_from_slice(args);
         Cli::parse_from(full)
+    }
+
+    #[test]
+    fn ls_files_dispatch_retains_only_the_compact_prefix_and_counts_every_path() {
+        let tmp = test_repo();
+        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
+            .unwrap()
+            .repository_at(tmp.path().to_path_buf());
+        for index in 0..25 {
+            std::fs::write(tmp.path().join(format!("data-{index:02}.bin")), b"data").unwrap();
+        }
+        ::test_support::add(&repo, &[".".into()], &NoopProgress).unwrap();
+        let context = Context::new(repo);
+
+        for (args, retained, omitted) in [
+            (&["ls-files"][..], 20, true),
+            (&["--full-output", "ls-files"][..], 25, false),
+        ] {
+            let cli = parse(args);
+            let full = cli.full_output;
+            let outcome = run(cli, &context, &NoopProgress).unwrap();
+            let Outcome::ListedFiles { paths, total, .. } = &outcome else {
+                panic!("expected listed files");
+            };
+            assert_eq!((*total, paths.len()), (25, retained));
+            assert_eq!(paths[0].as_str(), "data-00.bin");
+            assert_eq!(
+                paths[retained - 1].as_str(),
+                format!("data-{:02}.bin", retained - 1)
+            );
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = crate::output::Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            crate::output::render::render(&mut output, outcome).unwrap();
+            let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            assert_eq!(text.contains("(... 6 more rows)"), omitted);
+            assert_eq!(text.contains("data-24.bin"), full);
+            assert!(text.contains("25 file(s)"));
+            assert!(stderr.is_empty());
+        }
     }
 
     /// The real top-level `gat pull` dispatch (`app::run`)

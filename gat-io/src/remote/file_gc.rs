@@ -1,9 +1,14 @@
 //! Bounded synchronous file inventory/deletion, driven by admitted GC workers.
 
 use super::{RemoteClient, RemoteError, classify_opendal_error};
-use crate::cache::layout::{ObjectFanout, parse_fanout_segment};
+use crate::cache::layout::{ObjectFanout, parse_fanout_segment, set_object_path};
 use gat_core::oid::Oid;
-use std::{fs::ReadDir, io, path::PathBuf};
+use std::sync::Arc;
+use std::{
+    fs::ReadDir,
+    io,
+    path::{Path, PathBuf},
+};
 
 const FILE_GC_BATCH_SIZE: usize = 128;
 
@@ -25,7 +30,10 @@ enum ScanLevel {
     Objects(ObjectFanout),
 }
 
-pub struct FileDeleteBatch(Vec<PathBuf>);
+pub struct FileDeleteBatch {
+    root: Arc<Path>,
+    oids: Vec<Oid>,
+}
 
 pub struct FileDeleteOutcome {
     pub confirmed: usize,
@@ -44,15 +52,14 @@ fn remote_error(error: io::Error) -> RemoteError {
 /// File-backed inventory and deletion authority, resolved once from a remote.
 /// Constructing it performs no filesystem work.
 pub struct FileGc {
-    root: PathBuf,
+    root: Arc<Path>,
 }
 
 impl RemoteClient {
     #[must_use]
     pub fn file_gc(&self) -> Option<FileGc> {
-        let info = self.operator.info();
-        (info.scheme() == "fs").then(|| FileGc {
-            root: PathBuf::from(info.root()),
+        self.backend.file_root.as_ref().map(|root| FileGc {
+            root: Arc::from(root.as_path()),
         })
     }
 }
@@ -65,19 +72,16 @@ impl FileGc {
         }
     }
 
-    /// Prepare bounded owned batches lazily, without touching the filesystem.
-    /// Every batch contains at most the internal file-GC work limit.
-    pub fn deletion_batches<'a>(
-        &'a self,
-        oids: &'a [Oid],
-    ) -> impl ExactSizeIterator<Item = FileDeleteBatch> + 'a {
-        oids.chunks(FILE_GC_BATCH_SIZE).map(|batch| {
-            FileDeleteBatch(
-                batch
-                    .iter()
-                    .map(|oid| crate::cache::layout::object_path(&self.root, oid))
-                    .collect(),
-            )
+    /// Prepare one bounded owned batch without touching the filesystem.
+    /// An exhausted input produces no batch.
+    pub fn prepare_delete_batch(
+        &self,
+        oids: &mut impl Iterator<Item = Oid>,
+    ) -> Option<FileDeleteBatch> {
+        let oids: Vec<_> = oids.take(FILE_GC_BATCH_SIZE).collect();
+        (!oids.is_empty()).then(|| FileDeleteBatch {
+            root: Arc::clone(&self.root),
+            oids,
         })
     }
 }
@@ -162,8 +166,10 @@ impl FileDeleteBatch {
     #[must_use]
     pub fn delete(self) -> FileDeleteOutcome {
         let mut confirmed = 0;
-        for path in self.0 {
-            match std::fs::remove_file(path) {
+        let mut path = PathBuf::new();
+        for oid in self.oids {
+            set_object_path(&mut path, &self.root, &oid);
+            match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -223,24 +229,15 @@ mod tests {
             let oids: Vec<_> = (0..size)
                 .map(|index| oid(u16::try_from(index).unwrap()))
                 .collect();
-            let mut batches = gc.deletion_batches(&oids);
-            assert_eq!(batches.len(), size.div_ceil(FILE_GC_BATCH_SIZE));
+            let mut input = oids.iter().copied();
             let mut observed = Vec::new();
-            while let Some(batch) = batches.next() {
-                assert!(!batch.0.is_empty());
-                assert!(batch.0.len() <= FILE_GC_BATCH_SIZE);
-                observed.extend(batch.0);
-                assert_eq!(
-                    batches.len(),
-                    (size - observed.len()).div_ceil(FILE_GC_BATCH_SIZE)
-                );
+            while let Some(batch) = gc.prepare_delete_batch(&mut input) {
+                assert!(!batch.oids.is_empty());
+                assert!(batch.oids.len() <= FILE_GC_BATCH_SIZE);
+                observed.extend(batch.oids);
+                assert_eq!(input.len(), size - observed.len());
             }
-            assert_eq!(
-                observed,
-                oids.iter()
-                    .map(|oid| gc.root.join(crate::cache::object_key_oid(oid)))
-                    .collect::<Vec<_>>(),
-            );
+            assert_eq!(observed, oids);
         }
     }
 
@@ -362,8 +359,7 @@ mod tests {
         let result = client
             .file_gc()
             .unwrap()
-            .deletion_batches(&[oid(0), oid(1), oid(2), oid(3)])
-            .next()
+            .prepare_delete_batch(&mut [oid(0), oid(1), oid(2), oid(3)].into_iter())
             .unwrap()
             .delete();
         assert_eq!(result.confirmed, 2);
@@ -395,8 +391,7 @@ mod tests {
         let result = client
             .file_gc()
             .unwrap()
-            .deletion_batches(&[oid(1)])
-            .next()
+            .prepare_delete_batch(&mut std::iter::once(oid(1)))
             .unwrap()
             .delete();
         assert_eq!(result.confirmed, 1);

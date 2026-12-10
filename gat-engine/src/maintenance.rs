@@ -418,22 +418,22 @@ impl MaintenanceService<'_> {
             ));
         }
 
-        let temporary = cache
-            .count_temporary_objects()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
-        let temporary = if !purge_temporary {
-            if temporary == 0 {
-                TemporaryCleanOutcome::NonePresent
-            } else {
-                TemporaryCleanOutcome::Preserved { count: temporary }
-            }
-        } else if temporary == 0 {
-            TemporaryCleanOutcome::NoneToPurge
-        } else {
-            let count = cache
+        let temporary = if purge_temporary {
+            match cache
                 .purge_temporary_objects()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
-            TemporaryCleanOutcome::Purged { count }
+                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?
+            {
+                0 => TemporaryCleanOutcome::NoneToPurge,
+                count => TemporaryCleanOutcome::Purged { count },
+            }
+        } else {
+            match cache
+                .count_temporary_objects()
+                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?
+            {
+                0 => TemporaryCleanOutcome::NonePresent,
+                count => TemporaryCleanOutcome::Preserved { count },
+            }
         };
         let objects_purged = if purge_objects {
             let count = cache

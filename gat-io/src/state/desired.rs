@@ -357,24 +357,38 @@ fn upsert_desired_entries_tx(
     Ok(())
 }
 
-/// Every path currently desired under `shard_id`, for finding rows whose
-/// desired half needs clearing when a shard is reparsed or disappears.
-fn desired_shard_paths_tx(
+/// Collect only stale paths when a shard is reparsed or disappears. The
+/// replacement-path set is built lazily so importing a new shard skips it.
+fn stale_shard_paths_tx<'rows>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
+    paths: impl Iterator<Item = &'rows str>,
 ) -> Result<Vec<GatPath>> {
     let shard_id = CanonicalShardIdBuf::encode(shard_id);
-    tx.prepare("SELECT path FROM state WHERE desired_shard_id = ?1")
-        .state_context("preparing desired-shard path query")?
-        .query_map([shard_id.as_str()], |row| row.get::<_, String>(0))
-        .state_context("querying desired-shard paths")?
-        .map(|row| {
-            super::decode_path(
-                row.state_context("reading desired-shard paths")?,
-                "desired-shard row",
-            )
-        })
-        .collect()
+    let mut statement = tx
+        .prepare_cached("SELECT path FROM state WHERE desired_shard_id = ?1")
+        .state_context("preparing desired-shard path query")?;
+    let mut rows = statement
+        .query([shard_id.as_str()])
+        .state_context("querying desired-shard paths")?;
+    let mut paths = paths.fuse();
+    let mut new_paths = None;
+    let mut stale = Vec::new();
+    while let Some(row) = rows.next().state_context("reading desired-shard paths")? {
+        let path = row
+            .get_ref(0)
+            .state_context("reading desired-shard paths")?
+            .as_str()
+            .map_err(rusqlite::Error::from)
+            .state_context("reading desired-shard paths")?;
+        let new_paths: &std::collections::HashSet<&str> =
+            new_paths.get_or_insert_with(|| paths.by_ref().collect());
+        // A matching path was already validated by the replacement shard.
+        if !new_paths.contains(path) {
+            stale.push(super::decode_path(path.to_owned(), "desired-shard row")?);
+        }
+    }
+    Ok(stale)
 }
 
 /// Clear the desired half of each exact path, preserving materialized state.
@@ -449,7 +463,7 @@ fn desired_shard_ids_for_paths_inner<'a>(
 ) -> Result<std::collections::BTreeSet<LockShardId>> {
     let mut paths = paths.into_iter();
     let chunk_size = sql_chunk_size(1);
-    let mut chunk = Vec::with_capacity(chunk_size);
+    let mut chunk = Vec::with_capacity(paths.size_hint().0.min(chunk_size));
     let mut shard_ids = std::collections::BTreeSet::new();
     loop {
         chunk.clear();
@@ -459,7 +473,7 @@ fn desired_shard_ids_for_paths_inner<'a>(
         }
         let placeholders = sql_placeholders("?", chunk.len());
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT DISTINCT desired_shard_id FROM state
                  WHERE path IN ({placeholders}) AND desired_shard_id IS NOT NULL"
             ))
@@ -518,7 +532,7 @@ fn desired_rows_by_shard_ids_inner(
     // chunk at a time, without first collecting the whole set into a
     // `Vec<&LockShardId>`.
     let chunk_size = sql_chunk_size(1);
-    let mut bufs: Vec<CanonicalShardIdBuf> = Vec::with_capacity(chunk_size);
+    let mut bufs: Vec<CanonicalShardIdBuf> = Vec::with_capacity(shard_ids.len().min(chunk_size));
     let mut ids = shard_ids.iter();
     loop {
         bufs.clear();
@@ -538,7 +552,7 @@ fn desired_rows_by_shard_ids_inner(
              ORDER BY desired_shard_id, path"
         );
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare_cached(&sql)
             .state_context("preparing desired-shard row query")?;
         let mut rows = stmt
             .query(params_from_iter(
@@ -585,44 +599,49 @@ pub(super) fn clear_shard_desired_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
 ) -> Result<()> {
-    let paths = desired_shard_paths_tx(tx, shard_id)?;
+    let paths = stale_shard_paths_tx(tx, shard_id, std::iter::empty())?;
     clear_desired_exact_tx(tx, &paths)
 }
 
 /// Reconcile one shard's desired rows in `state` against `entries` (that
 /// shard's freshly reparsed content): clear the desired half of any path
 /// attributed to `shard_id` but absent from the new set, then
-/// upsert the desired half (`oid/shard_id`) for every entry. A path's
-/// materialized half (if any) is never touched by this -- only
-/// `desired_*` columns are written -- and `desired_shard_id` is rewritten
-/// unconditionally even when `desired_oid` doesn't change, so pure
-/// resharding (same `(path, oid)`, different shard provenance) never flips
-/// `dirty` (a `GENERATED` column derived only from oid, never `shard_id`).
+/// upsert the desired half (`oid/shard_id`) when either value changed.
+/// Only `desired_*` columns are written. Resharding updates shard provenance
+/// even for an unchanged OID and leaves the OID-derived `dirty` flag intact.
 pub(super) fn apply_shard_entries_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
     entries: &[Entry],
 ) -> Result<()> {
-    let previous_paths = desired_shard_paths_tx(tx, shard_id)?;
-    if !previous_paths.is_empty() {
-        let new_paths: std::collections::HashSet<&str> =
-            entries.iter().map(|entry| entry.path.as_str()).collect();
-        let stale: Vec<GatPath> = previous_paths
-            .into_iter()
-            .filter(|path| !new_paths.contains(path.as_str()))
-            .collect();
-        if !stale.is_empty() {
-            clear_desired_exact_tx(tx, &stale)?;
-        }
+    apply_shard_rows_tx(tx, shard_id, || {
+        entries.iter().map(|entry| (entry.path.as_str(), entry.oid))
+    })
+}
+
+pub(super) fn apply_shard_rows_tx<'rows, I>(
+    tx: &rusqlite::Transaction<'_>,
+    shard_id: LockShardId,
+    rows: impl Fn() -> I,
+) -> Result<()>
+where
+    I: Iterator<Item = (&'rows str, super::Oid)>,
+{
+    let stale = stale_shard_paths_tx(tx, shard_id, rows().map(|(path, _)| path))?;
+    if !stale.is_empty() {
+        clear_desired_exact_tx(tx, &stale)?;
     }
 
-    // `shard_id` is identical for every row this call writes -- encode it
-    // once into a fixed-capacity buffer and bind it through a single
-    // shared numbered SQL parameter per statement, instead of re-encoding
-    // and binding the same canonical string once per row.
     let shard_buf = CanonicalShardIdBuf::encode(shard_id);
     let chunk_size = sql_chunk_size_with_shared_binds(2, 1);
-    for chunk in entries.chunks(chunk_size) {
+    let mut rows = rows();
+    let mut chunk = Vec::new();
+    loop {
+        chunk.clear();
+        chunk.extend(rows.by_ref().take(chunk_size));
+        if chunk.is_empty() {
+            return Ok(());
+        }
         // Bind the shared value first. A high-numbered parameter in the first
         // tuple makes SQLite search its growing variable list for subsequent
         // lower-numbered parameters, causing quadratic statement preparation.
@@ -634,20 +653,23 @@ pub(super) fn apply_shard_entries_tx(
              VALUES {placeholders}
              ON CONFLICT(path) DO UPDATE SET
                  desired_oid = excluded.desired_oid,
-                 desired_shard_id = excluded.desired_shard_id"
+                 desired_shard_id = excluded.desired_shard_id
+             WHERE state.desired_oid IS NOT excluded.desired_oid
+                OR state.desired_shard_id IS NOT excluded.desired_shard_id"
         );
         let params = std::iter::once(rusqlite::types::ToSqlOutput::from(shard_buf.as_str())).chain(
-            chunk.iter().flat_map(|entry| {
+            chunk.iter().flat_map(|(path, oid)| {
                 [
-                    rusqlite::types::ToSqlOutput::from(entry.path.as_str()),
-                    rusqlite::types::ToSqlOutput::from(entry.oid.as_bytes().as_slice()),
+                    rusqlite::types::ToSqlOutput::from(*path),
+                    rusqlite::types::ToSqlOutput::from(oid.as_bytes().as_slice()),
                 ]
             }),
         );
-        tx.execute(&sql, params_from_iter(params))
+        tx.prepare_cached(&sql)
+            .state_context("preparing desired-state shard upsert")?
+            .execute(params_from_iter(params))
             .with_state_context(|| format!("upserting {} desired-state row(s)", chunk.len()))?;
     }
-    Ok(())
 }
 
 impl StateStore {
@@ -1073,6 +1095,9 @@ mod tests {
         for expected in [entries.as_slice(), &entries[..3], &entries[..0]] {
             let tx = store.conn.transaction().unwrap();
             apply_shard_entries_tx(&tx, shard, expected).unwrap();
+            let changes = tx.total_changes();
+            apply_shard_entries_tx(&tx, shard, expected).unwrap();
+            assert_eq!(tx.total_changes(), changes);
             tx.commit().unwrap();
             assert_eq!(store.load_desired_as_lock().unwrap().entries, expected);
         }

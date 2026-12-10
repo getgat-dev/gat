@@ -644,3 +644,67 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         assert_eq!(remaining.paths, vec![GatPath::normalize("keep").unwrap()]);
     }
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
+    let (tmp, repo) = repository();
+    let paths = ["mounted/a.bin", "mounted/b.log", "mounted/c.log"];
+    std::fs::create_dir(tmp.path().join("mounted")).unwrap();
+    for path in paths {
+        std::fs::write(tmp.path().join(path), path).unwrap();
+    }
+    gat_command::add(
+        &repo,
+        AddRequest {
+            paths: vec![normalize_path_scope("mounted").unwrap()],
+            force: false,
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+    let mut config = repo.load_config().unwrap();
+    config.mounts.by_name.insert(
+        "mounted".into(),
+        gat_core::config::MountConfig {
+            url: "unused".to_string().into(),
+            target: GatPath::parse_canonical("mounted").unwrap(),
+            path: gat_core::lexical_path::GatSubpath::Root,
+            rev: None,
+            rev_lock: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+        },
+    );
+    repo.write_config_fixture(&config).unwrap();
+
+    let error = gat_command::remove(
+        &repo,
+        RemoveRequest {
+            paths: ["**/*.log", "**/*.bin"]
+                .into_iter()
+                .map(|path| normalize_path_scope(path).unwrap())
+                .collect(),
+            cached: true,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        gat_command::RemoveError::MountOwned(error) if error.path.as_str() == "mounted/b.log"
+    ));
+    let remaining = gat_command::ls_files(
+        &repo,
+        gat_command::LsFilesRequest { selection: None },
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(
+        remaining
+            .paths
+            .iter()
+            .map(GatPath::as_str)
+            .collect::<Vec<_>>(),
+        paths
+    );
+}

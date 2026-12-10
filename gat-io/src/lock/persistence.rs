@@ -189,8 +189,8 @@ pub(crate) fn begin_reshape(
     }
 }
 
-/// Publish the complete logical lock at `target`, transactionally reshaping
-/// an existing mismatched representation before writing the final bytes.
+/// Publish the complete logical lock at `target`. When the shape changes,
+/// the reshape transaction publishes the final bytes itself.
 pub(crate) fn publish_complete(
     layout: &crate::RepositoryLayout,
     lock: &Lock,
@@ -199,21 +199,18 @@ pub(crate) fn publish_complete(
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
-        Some(shape) if shape.shard_levels() != target => {
-            reshape_transactional(root, lock, target)?;
-            save_for_shape(lock, root, OnDiskShape::for_levels(target))
-        }
+        Some(shape) if shape.shard_levels() != target => reshape_transactional(root, lock, target),
         Some(shape) => save_for_shape(lock, root, shape),
         None => save(lock, root, target),
     }
 }
 
 /// Evidence-returning sibling of [`publish_complete`].
-pub(crate) fn publish_complete_with_evidence(
+pub(crate) fn publish_complete_with_evidence<'lock>(
     layout: &crate::RepositoryLayout,
-    lock: &Lock,
+    lock: &'lock Lock,
     target: LockShardLevels,
-) -> Result<FullLockEvidence> {
+) -> Result<FullLockEvidence<'lock>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
@@ -280,18 +277,19 @@ impl ShardEvidence {
 ///
 /// Opaque outside `gat-io`: read only through
 /// [`Self::shard_id`], [`Self::identity`], [`Self::proof`], and
-/// [`Self::into_entries`].
-pub(crate) struct FullShardEvidence {
+/// [`Self::rows`].
+pub(crate) struct FullShardEvidence<'lock> {
     evidence: ShardEvidence,
-    entries: EvidenceRows,
+    entries: EvidenceRows<'lock>,
 }
 
-enum EvidenceRows {
-    Owned(Vec<Entry>),
+enum EvidenceRows<'lock> {
+    Flat(&'lock [Entry]),
+    Sorted(Vec<&'lock Entry>),
     Validated(gat_core::lock::validated::ValidatedLockFile<'static>),
 }
 
-impl FullShardEvidence {
+impl FullShardEvidence<'_> {
     /// The logical shard this evidence describes.
     pub(crate) const fn shard_id(&self) -> LockShardId {
         self.evidence.shard_id()
@@ -308,15 +306,22 @@ impl FullShardEvidence {
         self.evidence.proof()
     }
 
-    /// Take ownership of the exact rows rendered into this shard.
-    pub(crate) fn into_entries(self) -> Vec<Entry> {
-        match self.entries {
-            EvidenceRows::Owned(entries) => entries,
-            EvidenceRows::Validated(view) => view
-                .rows()
-                .map(|(path, oid)| super::entry_from_validated_parts(path, oid))
-                .collect(),
-        }
+    /// Borrow the certified rows represented by the publication or observation.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, gat_core::oid::Oid)> {
+        let (flat, sorted, validated) = match &self.entries {
+            EvidenceRows::Flat(entries) => (*entries, &[][..], None),
+            EvidenceRows::Sorted(entries) => (&[][..], entries.as_slice(), None),
+            EvidenceRows::Validated(view) => (&[][..], &[][..], Some(view)),
+        };
+        flat.iter()
+            .chain(sorted.iter().copied())
+            .map(|entry| (entry.path.as_str(), entry.oid))
+            .chain(
+                validated
+                    .into_iter()
+                    .flat_map(gat_core::lock::validated::ValidatedLockFile::rows)
+                    .map(|(path, oid)| (path.as_str(), oid)),
+            )
     }
 }
 
@@ -328,13 +333,13 @@ impl FullShardEvidence {
 /// performed, instead of re-reading/re-hashing/re-stat'ing `gat.lock`
 /// (or asking [`on_disk_shape`] again) afterward.
 ///
-pub struct FullLockEvidence {
-    shards: Vec<FullShardEvidence>,
+pub(crate) struct FullLockEvidence<'lock> {
+    shards: Vec<FullShardEvidence<'lock>>,
 }
 
-impl FullLockEvidence {
+impl<'lock> FullLockEvidence<'lock> {
     /// Take ownership of every shard this save published or confirmed.
-    pub(crate) fn into_shards(self) -> Vec<FullShardEvidence> {
+    pub(crate) fn into_shards(self) -> Vec<FullShardEvidence<'lock>> {
         self.shards
     }
 }
@@ -702,10 +707,13 @@ fn list_shard_files_at(root: &Path, path: &Path) -> Result<Option<Vec<ShardFile>
                 .to_str()
                 .ok_or_else(|| LockError::NonUtf8Path {
                     path: full_path.clone(),
-                })?
-                .replace(std::path::MAIN_SEPARATOR, "/");
+                })?;
+            #[cfg(windows)]
+            let normalized = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            #[cfg(windows)]
+            let rel = normalized.as_str();
             Ok(ShardFile {
-                shard_id: LockShardId::parse_canonical(&rel)
+                shard_id: LockShardId::parse_canonical(rel)
                     .map_err(|err| wrap_shard_id_error(&full_path, err))?,
                 full_path,
             })
@@ -739,7 +747,7 @@ fn list_shard_files_at(root: &Path, path: &Path) -> Result<Option<Vec<ShardFile>
 /// representation that validation guards -- a corrupt/hand-edited shard
 /// tree is rejected here exactly as it would be by a normal `load`.
 ///
-pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence> {
+pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence<'static>> {
     let mut files = list_shard_files(root)?;
     files.sort_by_key(|file| file.shard_id);
     let mut shards = read_resident_shards(&files, true)?;
@@ -1378,11 +1386,11 @@ pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> R
 /// shard file now on disk), so a caller can update a desired-state
 /// mirror directly from this write instead of re-reading/re-hashing
 /// `gat.lock` (or asking [`on_disk_shape`] again) afterward.
-pub fn save_with_publication(
-    lock: &Lock,
+fn save_with_publication<'lock>(
+    lock: &'lock Lock,
     root: &Path,
     shard_levels: LockShardLevels,
-) -> Result<FullLockEvidence> {
+) -> Result<FullLockEvidence<'lock>> {
     let path = root.join("gat.lock");
     if shard_levels.is_flat() {
         if path.is_dir() {
@@ -1456,11 +1464,11 @@ pub(crate) fn save_for_shape(lock: &Lock, root: &Path, shape: OnDiskShape) -> Re
 /// proof-agnostic per-shape dispatch [`save_matching_disk_shape`]
 /// performs directly. Every caller needs the evidence this returns,
 /// so there is no separate discard-the-evidence wrapper here.
-pub(crate) fn save_for_shape_with_publication(
-    lock: &Lock,
+pub(crate) fn save_for_shape_with_publication<'lock>(
+    lock: &'lock Lock,
     root: &Path,
     shape: OnDiskShape,
-) -> Result<FullLockEvidence> {
+) -> Result<FullLockEvidence<'lock>> {
     match shape {
         OnDiskShape::Flat => Ok(FullLockEvidence {
             shards: vec![save_file_atomic_with_publication(
@@ -1583,32 +1591,66 @@ fn save_sharded(
     shard_levels: LockShardLevels,
     incremental: bool,
 ) -> Result<()> {
+    publish_shard_buckets(lock, path, shard_levels, |file, _, entries, rendered| {
+        publish_ordered_shard(file, entries.iter().copied(), rendered, incremental, None)
+            .map(|_| ())
+    })?;
+    Ok(())
+}
+
+fn publish_shard_buckets<'lock, T: Send>(
+    lock: &'lock Lock,
+    path: &Path,
+    shard_levels: LockShardLevels,
+    publish: impl Fn(&Path, LockShardId, Vec<&'lock Entry>, &mut String) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
     let (buckets, kept) = prepare_sharded_buckets(lock, path, shard_levels)?;
-    buckets
+    let published = buckets
         .into_par_iter()
-        .map_init(String::new, |rendered, (shard_id, entries)| -> Result<()> {
+        .map_init(String::new, |rendered, (shard_id, entries)| {
             let rel = relative_shard_path(&shard_id)
                 .expect("sharded bucket keys are never the flat sentinel");
-            let file_path = path.join(&rel);
+            let file_path = path.join(rel);
             if let Some(parent) = file_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|source| LockError::io("creating", parent, source))?;
             }
-            if !incremental && large_shard(&entries) {
-                stream_ordered_shard(&file_path, &entries, None).map(|_| ())
-            } else {
-                render_ordered_entries(entries.iter().copied(), rendered);
-                publish_rendered_shard_content(&file_path, rendered, !incremental)
-            }
+            publish(&file_path, shard_id, entries, rendered)
         })
         .collect::<Result<Vec<_>>>()?;
     shard::remove_stale(path, &kept)?;
-    Ok(())
+    Ok(published)
+}
+
+fn publish_ordered_shard<'rows>(
+    path: &Path,
+    entries: impl Iterator<Item = &'rows Entry> + Clone,
+    rendered: &mut String,
+    incremental: bool,
+    shard_id: Option<LockShardId>,
+) -> Result<Option<ShardEvidence>> {
+    if !incremental && large_shard(entries.clone()) {
+        return stream_ordered_shard(path, entries, shard_id);
+    }
+
+    render_ordered_entries(entries, rendered);
+    if let Some(shard_id) = shard_id {
+        let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
+        let policy = if incremental {
+            ShardPublishPolicy::SkipIfUnchanged { prior: None }
+        } else {
+            ShardPublishPolicy::AlwaysWrite
+        };
+        publish_rendered_shard(path, shard_id, rendered, identity, policy).map(Some)
+    } else {
+        publish_rendered_shard_content(path, rendered, !incremental)?;
+        Ok(None)
+    }
 }
 
 /// Only unconditional replacement may stream before content identity is known.
 /// Incremental publication retains resident comparison and its no-write path.
-fn large_shard(entries: &[&Entry]) -> bool {
+fn large_shard<'rows>(entries: impl Iterator<Item = &'rows Entry>) -> bool {
     let mut bytes = 0usize;
     for entry in entries {
         bytes = bytes
@@ -1621,22 +1663,18 @@ fn large_shard(entries: &[&Entry]) -> bool {
     false
 }
 
-fn stream_ordered_shard(
+fn stream_ordered_shard<'rows>(
     path: &Path,
-    entries: &[&Entry],
+    entries: impl Iterator<Item = &'rows Entry>,
     shard_id: Option<LockShardId>,
 ) -> Result<Option<ShardEvidence>> {
     use crate::atomic::AtomicError;
     use std::io::{BufWriter, Write};
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempfile_in(parent)
-        .map_err(|source| AtomicError::TempFileUnavailable {
-            dir: parent.to_path_buf(),
-            source,
-        })?;
-    fn encode(out: &mut impl Write, entries: &[&Entry]) -> std::io::Result<()> {
+    let mut tmp = crate::atomic::create_atomic_tmp(path)?;
+    fn encode<'rows>(
+        out: &mut impl Write,
+        entries: impl Iterator<Item = &'rows Entry>,
+    ) -> std::io::Result<()> {
         gat_core::lock::encoding::write_header(out)?;
         for entry in entries {
             gat_core::lock::encoding::write_row(out, entry)?;
@@ -1670,12 +1708,7 @@ fn stream_ordered_shard(
         })?;
         None
     };
-    tmp.as_file_mut()
-        .sync_all()
-        .map_err(|source| AtomicError::SyncFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    crate::atomic::sync_atomic_tmp(&tmp, path)?;
     if let Some(shard_id) = shard_id {
         let published = crate::atomic::persist_finalized_with_proof(tmp, path)?;
         Ok(Some(ShardEvidence {
@@ -1684,24 +1717,13 @@ fn stream_ordered_shard(
             proof: published.proof,
         }))
     } else {
-        crate::atomic::persist_with_retry(tmp, path).map_err(|error| {
-            AtomicError::PublishFailed {
-                path: path.to_path_buf(),
-                source: error.error,
-            }
-        })?;
+        crate::atomic::persist_finalized(tmp, path)?;
         Ok(None)
     }
 }
 
-/// Shared bucket-construction step of [`save_sharded`] and
-/// [`save_sharded_with_publication`]: validate paths, clear a
-/// conflicting flat file (the flat->sharded shape transition),
-/// (re)create the shard directory, and fan the current entries out
-/// into their target shard-file buckets. Returns the buckets to
-/// publish plus the full set of shard-relative paths that should
-/// still exist afterward, for [`shard::remove_stale`] to reconcile
-/// against.
+/// Prepare the shard directory and group entries by shard in path order.
+/// Return the buckets and the relative paths to keep after publication.
 fn prepare_sharded_buckets<'a>(
     lock: &'a Lock,
     path: &Path,
@@ -1735,58 +1757,32 @@ fn prepare_sharded_buckets<'a>(
     Ok((buckets, kept))
 }
 
-/// The evidence-returning sibling of [`save_sharded`]: same
-/// parallel bucket-write/stale-removal shape, but each bucket's body
-/// goes through the shared [`publish_rendered_shard`] primitive
-/// instead of its own inline read-compare-then-write, and the
-/// resulting per-shard [`ShardEvidence`] (identity + proof)
-/// is collected and returned instead of discarded.
-fn save_sharded_with_publication(
-    lock: &Lock,
+/// Publish each shard and retain its identity, proof and ordered rows.
+fn save_sharded_with_publication<'lock>(
+    lock: &'lock Lock,
     path: &Path,
     shard_levels: LockShardLevels,
     incremental: bool,
-) -> Result<Vec<FullShardEvidence>> {
-    let (buckets, kept) = prepare_sharded_buckets(lock, path, shard_levels)?;
-
-    let published = buckets
-        .into_par_iter()
-        .map_init(
-            String::new,
-            |rendered, (shard_id, entries)| -> Result<FullShardEvidence> {
-                let rel = relative_shard_path(&shard_id)
-                    .expect("sharded bucket keys are never the flat sentinel");
-                let file_path = path.join(&rel);
-                if let Some(parent) = file_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|source| LockError::io("creating", parent, source))?;
-                }
-                if !incremental && large_shard(&entries) {
-                    let evidence = stream_ordered_shard(&file_path, &entries, Some(shard_id))?
-                        .expect("evidence requested");
-                    return Ok(FullShardEvidence {
-                        evidence,
-                        entries: EvidenceRows::Owned(entries.into_iter().cloned().collect()),
-                    });
-                }
-                render_ordered_entries(entries.iter().copied(), rendered);
-                let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
-                let policy = if incremental {
-                    ShardPublishPolicy::SkipIfUnchanged { prior: None }
-                } else {
-                    ShardPublishPolicy::AlwaysWrite
-                };
-                let evidence =
-                    publish_rendered_shard(&file_path, shard_id, rendered, identity, policy)?;
-                Ok(FullShardEvidence {
-                    evidence,
-                    entries: EvidenceRows::Owned(entries.into_iter().cloned().collect()),
-                })
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
-    shard::remove_stale(path, &kept)?;
-    Ok(published)
+) -> Result<Vec<FullShardEvidence<'lock>>> {
+    publish_shard_buckets(
+        lock,
+        path,
+        shard_levels,
+        |file, shard_id, entries, rendered| {
+            let evidence = publish_ordered_shard(
+                file,
+                entries.iter().copied(),
+                rendered,
+                incremental,
+                Some(shard_id),
+            )?
+            .expect("evidence requested");
+            Ok(FullShardEvidence {
+                evidence,
+                entries: EvidenceRows::Sorted(entries),
+            })
+        },
+    )
 }
 
 /// Read an arbitrary lock-format file (used for `gat.lock` itself via
@@ -1819,37 +1815,67 @@ pub(super) fn read_file_if_present(path: &Path) -> Result<Option<String>> {
 ///
 /// Paths are validated by `GatPath` and escaped by the shared control-escape writer.
 ///
-/// Genuinely proof-agnostic: goes through
-/// [`publish_rendered_shard_content`] rather than
-/// [`publish_rendered_shard`], so this never computes a
-/// [`super::ShardContentIdentity`] BLAKE3 hash purely to discard it.
+/// The caller receives no proof, so publication skips hashing the encoded
+/// bytes and collecting a stat proof.
 pub(super) fn save_file_atomic(lock: &Lock, path: &Path) -> Result<()> {
-    let rendered = render_entries(&lock.entries);
-    publish_rendered_shard_content(path, &rendered, true)
+    write_flat_lock(lock, path, None).map(|_| ())
 }
 
-/// The evidence-returning sibling of [`save_file_atomic`]: same
-/// unconditional atomic write, but goes through the shared
-/// [`publish_rendered_shard`] primitive (`AlwaysWrite`, mirroring the
-/// always-write behavior [`save_file_atomic`] already had) so
-/// the flat-file case returns the same [`ShardEvidence`]
-/// shape the sharded path does.
-fn save_file_atomic_with_publication(lock: &Lock, path: &Path) -> Result<FullShardEvidence> {
-    let mut entries = lock.entries.clone();
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let rendered = render_entries(&entries);
-    let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
-    let evidence = publish_rendered_shard(
-        path,
-        LockShardId::flat(),
-        &rendered,
-        identity,
-        ShardPublishPolicy::AlwaysWrite,
-    )?;
+/// Publish a flat file and retain the exact ordered rows as borrowed evidence.
+fn save_file_atomic_with_publication<'lock>(
+    lock: &'lock Lock,
+    path: &Path,
+) -> Result<FullShardEvidence<'lock>> {
+    let (evidence, entries) = write_flat_lock(lock, path, Some(LockShardId::flat()))?;
     Ok(FullShardEvidence {
-        evidence,
-        entries: EvidenceRows::Owned(entries),
+        evidence: evidence.expect("evidence requested"),
+        entries,
     })
+}
+
+fn write_flat_lock<'lock>(
+    lock: &'lock Lock,
+    path: &Path,
+    shard_id: Option<LockShardId>,
+) -> Result<(Option<ShardEvidence>, EvidenceRows<'lock>)> {
+    fn write_rows<'rows>(
+        path: &Path,
+        entries: impl Iterator<Item = &'rows Entry> + Clone,
+        shard_id: Option<LockShardId>,
+    ) -> Result<Option<ShardEvidence>> {
+        if large_shard(entries.clone()) {
+            return stream_ordered_shard(path, entries, shard_id);
+        }
+        let mut rendered = String::new();
+        render_ordered_entries(entries, &mut rendered);
+        if let Some(shard_id) = shard_id {
+            let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
+            publish_rendered_shard(
+                path,
+                shard_id,
+                &rendered,
+                identity,
+                ShardPublishPolicy::AlwaysWrite,
+            )
+            .map(Some)
+        } else {
+            publish_rendered_shard_content(path, &rendered, true)?;
+            Ok(None)
+        }
+    }
+
+    if lock
+        .entries
+        .is_sorted_by(|left, right| left.path <= right.path)
+    {
+        let evidence = write_rows(path, lock.entries.iter(), shard_id)?;
+        Ok((evidence, EvidenceRows::Flat(&lock.entries)))
+    } else {
+        let mut sorted: Vec<_> = lock.entries.iter().collect();
+        sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        let evidence = write_rows(path, sorted.iter().copied(), shard_id)?;
+        Ok((evidence, EvidenceRows::Sorted(sorted)))
+    }
 }
 
 /// Compute the shard file identifier the desired-state mirror stores for one
@@ -2255,11 +2281,8 @@ mod shard {
                             .map_err(|source| LockError::io("removing", &path, source))?;
                     }
                 } else {
-                    let rel = path
-                        .strip_prefix(base)
-                        .expect("walked path is under base")
-                        .to_path_buf();
-                    if !keep.contains(&rel) {
+                    let rel = path.strip_prefix(base).expect("walked path is under base");
+                    if !keep.contains(rel) {
                         std::fs::remove_file(&path)
                             .map_err(|source| LockError::io("removing", &path, source))?;
                     }
@@ -2392,14 +2415,21 @@ mod reshape {
         transaction_directories,
     };
 
-    /// Read every entry's `(path, oid)` pair to prove a staged
-    /// reshape is semantically equivalent to the lock it was built from
-    /// before it's ever allowed to become the live representation.
-    fn oid_map(lock: &Lock) -> std::collections::BTreeMap<&str, gat_core::oid::Oid> {
-        lock.entries
+    /// Both locks have unique paths, but their entry order may differ
+    /// because a sharded load groups entries by shard.
+    fn same_entries(staged: &Lock, expected: &Lock) -> bool {
+        if staged.entries.len() != expected.entries.len() {
+            return false;
+        }
+        let expected_oids: std::collections::HashMap<_, _> = expected
+            .entries
             .iter()
-            .map(|e| (e.path.as_str(), e.oid))
-            .collect()
+            .map(|entry| (entry.path.as_str(), entry.oid))
+            .collect();
+        staged
+            .entries
+            .iter()
+            .all(|entry| expected_oids.get(entry.path.as_str()) == Some(&entry.oid))
     }
 
     /// Stage `lock` under a fresh transaction directory in the shape
@@ -2502,7 +2532,7 @@ mod reshape {
                 source: Box::new(err),
             })
         })?;
-        if oid_map(&staged_lock) != oid_map(lock) {
+        if !same_entries(&staged_lock, lock) {
             return Err(LockError::Persistence(
                 PersistenceError::StagedOidMapMismatch { staging_path },
             ));
@@ -4145,26 +4175,55 @@ mod tests {
     }
 
     #[test]
-    fn large_shard_streaming_preserves_bytes_and_evidence() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn large_flat_and_sharded_writes_stream_canonical_bytes_and_borrow_rows() {
         let path = format!("data/{}é\r\n", "x".repeat(1024 * 1024));
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let entry = entry(&path, &"ab".repeat(32));
+            let lock = Lock {
+                entries: vec![entry],
+            };
+            save(&lock, tmp.path(), levels).unwrap();
+            let files = list_shard_files(tmp.path()).unwrap();
+            assert_eq!(files.len(), 1);
+            let canonical = lock.to_string();
+            assert_eq!(
+                std::fs::read_to_string(&files[0].full_path).unwrap(),
+                canonical,
+            );
+            let result = save_with_publication(&lock, tmp.path(), levels).unwrap();
+            let shard = result.into_shards().pop().unwrap();
+            let bytes = std::fs::read(&files[0].full_path).unwrap();
+            assert_eq!(bytes, canonical.as_bytes());
+            assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
+            let mut rows = shard.rows();
+            let (borrowed, oid) = rows.next().unwrap();
+            assert_eq!(borrowed, path);
+            assert_eq!(oid, lock.entries[0].oid);
+            assert_eq!(borrowed.as_ptr(), lock.entries[0].path.as_str().as_ptr());
+            assert!(rows.next().is_none());
+        }
+    }
+
+    #[test]
+    fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
+        let root = tempfile::tempdir().unwrap();
         let lock = Lock {
-            entries: vec![entry(&path, &"ab".repeat(32))],
+            entries: vec![entry("z", &"ab".repeat(32)), entry("a", &"cd".repeat(32))],
         };
-        let levels = LockShardLevels::new(1).unwrap();
-        save(&lock, tmp.path(), levels).unwrap();
-        let files = list_shard_files(tmp.path()).unwrap();
-        assert_eq!(files.len(), 1);
+        let evidence = save_with_publication(&lock, root.path(), LockShardLevels::FLAT).unwrap();
+        let shard = evidence.into_shards().pop().unwrap();
+        let mut rows = shard.rows();
+        for entry in lock.entries.iter().rev() {
+            let (path, oid) = rows.next().unwrap();
+            assert_eq!((path, oid), (entry.path.as_str(), entry.oid));
+            assert_eq!(path.as_ptr(), entry.path.as_str().as_ptr());
+        }
+        assert!(rows.next().is_none());
         assert_eq!(
-            std::fs::read_to_string(&files[0].full_path).unwrap(),
+            std::fs::read_to_string(root.path().join("gat.lock")).unwrap(),
             lock.to_string()
         );
-        let result = save_with_publication(&lock, tmp.path(), levels).unwrap();
-        let mut shards = result.into_shards();
-        let shard = shards.pop().unwrap();
-        let bytes = std::fs::read(&files[0].full_path).unwrap();
-        assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
-        assert_eq!(shard.into_entries(), lock.entries);
     }
 
     #[test]
@@ -6065,6 +6124,27 @@ mod tests {
 
         assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(tmp.path().join("gat.lock").is_file());
+    }
+
+    #[test]
+    fn complete_reshape_publishes_flat_destination_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let mut old = Lock::default();
+        insert(&mut old, "old.bin", "a".repeat(64));
+        save(&old, temp.path(), LockShardLevels::new(1).unwrap()).unwrap();
+        let mut replacement = Lock::default();
+        insert(&mut replacement, "new.bin", "b".repeat(64));
+
+        let renders = super::super::test_support::render_entries_calls();
+        publish_complete(&layout, &replacement, LockShardLevels::FLAT).unwrap();
+
+        assert_eq!(
+            super::super::test_support::render_entries_calls() - renders,
+            1
+        );
+        assert!(temp.path().join("gat.lock").is_file());
+        assert_eq!(load(temp.path()).unwrap().entries, replacement.entries);
     }
 
     /// Ordinary [`save`]/[`save_matching_disk_shape`]

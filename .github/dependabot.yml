@@ -36,7 +36,7 @@ updates:
       prefix: ":arrow_up:"
 
   - package-ecosystem: "rust-toolchain"
-    directory: "/.github/release-toolchain"
+    directory: "/"
     cooldown:
       default-days: 7
     schedule:

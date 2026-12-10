@@ -3,9 +3,9 @@ use rusqlite::types::{ToSqlOutput, ValueRef};
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
 use super::{
-    GatPath, Lock, MaterializedRow, MaterializedRows, Result, StatProof, StateMutation,
-    StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
-    encode_stat_proof, load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
+    GatPath, Lock, MaterializedRow, MaterializedRows, Result, StateMutation, StateMutationKind,
+    StateResultExt, StateStore, StateStoreError, descendant_range, encode_stat_proof,
+    load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 
 /// Insert or update the *materialized* half of `rows` inside `tx`
@@ -13,9 +13,10 @@ use super::{
 /// instead of one prepared-statement `execute()` per row. Never touches
 /// `desired_oid`/`desired_shard_id` -- a fresh row gets them as `NULL`, an
 /// existing row keeps whatever it already had.
-fn bulk_upsert_materialized(
+fn bulk_upsert_materialized<T>(
     tx: &rusqlite::Transaction<'_>,
-    rows: &[MaterializedRow],
+    rows: &[T],
+    row: impl Fn(&T) -> &MaterializedRow,
 ) -> Result<()> {
     for chunk in rows.chunks(sql_chunk_size(3)) {
         let placeholders = sql_placeholders("(?, ?, ?)", chunk.len());
@@ -33,11 +34,12 @@ fn bulk_upsert_materialized(
         );
         // Borrow paths and OIDs; only encoded proofs need temporary storage.
         // Keep those fixed-size values together instead of allocating per row.
-        let proofs: Vec<_> = chunk
-            .iter()
+        let rows = chunk.iter().map(&row);
+        let proofs: Vec<_> = rows
+            .clone()
             .map(|row| row.proof.as_ref().map(encode_stat_proof))
             .collect();
-        let params = chunk.iter().zip(&proofs).flat_map(|(row, proof)| {
+        let params = rows.zip(&proofs).flat_map(|(row, proof)| {
             [
                 ValueRef::Text(row.path.as_str().as_bytes()),
                 ValueRef::Blob(row.oid.as_bytes()),
@@ -59,7 +61,7 @@ fn bulk_upsert_materialized(
 /// whose `materialized_oid` is `NULL` remain untouched.
 fn bulk_refresh_materialized_proofs(
     tx: &rusqlite::Transaction<'_>,
-    proofs: &[(&GatPath, StatProof)],
+    proofs: &[StateMutation],
 ) -> Result<()> {
     for chunk in proofs.chunks(sql_chunk_size(2)) {
         let values = sql_placeholders("(?, ?)", chunk.len());
@@ -76,11 +78,17 @@ fn bulk_refresh_materialized_proofs(
              FROM v
              WHERE state.path = v.path AND state.materialized_oid IS NOT NULL"
         );
-        let encoded: Vec<_> = chunk
-            .iter()
+        let rows = chunk.iter().map(|op| {
+            let StateMutationKind::RefreshStat { path, proof } = &op.0 else {
+                unreachable!("run contains only proof refreshes");
+            };
+            (path, proof)
+        });
+        let encoded: Vec<_> = rows
+            .clone()
             .map(|(_, proof)| encode_stat_proof(proof))
             .collect();
-        let params = chunk.iter().zip(&encoded).flat_map(|((path, _), proof)| {
+        let params = rows.zip(&encoded).flat_map(|((path, _), proof)| {
             [
                 ValueRef::Text(path.as_str().as_bytes()),
                 ValueRef::Blob(proof),
@@ -339,7 +347,7 @@ impl StateStore {
             .conn
             .transaction()
             .state_context("beginning materialized-state transaction")?;
-        bulk_upsert_materialized(&tx, rows)?;
+        bulk_upsert_materialized(&tx, rows, |row| row)?;
         tx.commit()
             .state_context("committing materialized-state upsert")
     }
@@ -410,10 +418,7 @@ impl StateStore {
     /// (e.g. `Remove("a")` then `Upsert("a/b")`). Applying every upsert
     /// before every removal (or vice versa) can make a later
     /// prefix-removal clear the state just written by an earlier upsert.
-    /// Contiguous runs of the same variant are still coalesced into one
-    /// bulk statement each, so large materialization workloads remain
-    /// batched efficiently -- only the relative order between an upsert
-    /// run and a removal run is preserved, not per-row batching.
+    /// Each contiguous run of the same variant is batched independently.
     pub fn apply_batch(&mut self, ops: &[StateMutation]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
@@ -422,53 +427,26 @@ impl StateStore {
             .conn
             .transaction()
             .state_context("beginning batched materialized-state transaction")?;
-        let mut i = 0;
-        while i < ops.len() {
-            match &ops[i].0 {
-                StateMutationKind::Upsert(_) => {
-                    let start = i;
-                    while i < ops.len() && matches!(ops[i].0, StateMutationKind::Upsert(_)) {
-                        i += 1;
-                    }
-                    let rows: Vec<MaterializedRow> = ops[start..i]
-                        .iter()
-                        .map(|op| match &op.0 {
-                            StateMutationKind::Upsert(row) => row.clone(),
-                            StateMutationKind::RefreshStat { .. } => unreachable!(),
-                            StateMutationKind::RemoveExact(_) => {
-                                unreachable!()
-                            }
-                        })
-                        .collect();
-                    bulk_upsert_materialized(&tx, &rows)?;
-                }
+        let runs = ops.chunk_by(|left, right| {
+            std::mem::discriminant(&left.0) == std::mem::discriminant(&right.0)
+        });
+        for run in runs {
+            match &run[0].0 {
+                StateMutationKind::Upsert(_) => bulk_upsert_materialized(&tx, run, |op| {
+                    let StateMutationKind::Upsert(row) = &op.0 else {
+                        unreachable!("run contains only upserts");
+                    };
+                    row
+                })?,
                 StateMutationKind::RefreshStat { .. } => {
-                    let start = i;
-                    while i < ops.len() && matches!(ops[i].0, StateMutationKind::RefreshStat { .. })
-                    {
-                        i += 1;
-                    }
-                    let proofs: Vec<(&GatPath, StatProof)> = ops[start..i]
-                        .iter()
-                        .map(|op| match &op.0 {
-                            StateMutationKind::RefreshStat { path, proof } => (path, *proof),
-                            StateMutationKind::Upsert(_) | StateMutationKind::RemoveExact(_) => {
-                                unreachable!()
-                            }
-                        })
-                        .collect();
-                    bulk_refresh_materialized_proofs(&tx, &proofs)?;
+                    bulk_refresh_materialized_proofs(&tx, run)?;
                 }
                 StateMutationKind::RemoveExact(_) => {
-                    let start = i;
-                    while i < ops.len() && matches!(ops[i].0, StateMutationKind::RemoveExact(_)) {
-                        i += 1;
-                    }
-                    let paths = ops[start..i].iter().map(|op| match &op.0 {
-                        StateMutationKind::RemoveExact(path) => path,
-                        StateMutationKind::Upsert(_) | StateMutationKind::RefreshStat { .. } => {
-                            unreachable!()
-                        }
+                    let paths = run.iter().map(|op| {
+                        let StateMutationKind::RemoveExact(path) = &op.0 else {
+                            unreachable!("run contains only removals");
+                        };
+                        path
                     });
                     clear_materialized_exact_tx(&tx, paths)?;
                 }
@@ -481,6 +459,7 @@ impl StateStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::StatProof;
     use super::*;
 
     #[test]
@@ -511,5 +490,38 @@ mod tests {
                 row.proof = row.proof.is_none().then_some(proof);
             }
         }
+    }
+
+    #[test]
+    fn materialized_batch_applies_runs_in_input_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let path = GatPath::parse_canonical("file").unwrap();
+        let initial_proof = StatProof::for_test(10, 0, 0);
+        let final_proof = StatProof::for_test(20, 1, 0);
+        let first = MaterializedRow {
+            path: path.clone(),
+            oid: gat_core::oid::Oid::from_bytes([1; 32]),
+            proof: None,
+        };
+        let final_row = MaterializedRow {
+            path: path.clone(),
+            oid: gat_core::oid::Oid::from_bytes([2; 32]),
+            proof: Some(final_proof),
+        };
+        store
+            .apply_batch(&[
+                StateMutation::upsert(first),
+                StateMutation::refresh_stat(path.clone(), initial_proof),
+                StateMutation::remove_exact(path.clone()),
+                StateMutation::upsert(MaterializedRow {
+                    proof: None,
+                    ..final_row.clone()
+                }),
+                StateMutation::refresh_stat(path, final_proof),
+            ])
+            .unwrap();
+        assert_eq!(store.load_all_raw().unwrap(), vec![final_row]);
     }
 }

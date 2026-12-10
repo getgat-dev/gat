@@ -90,13 +90,27 @@ pub(crate) fn sync_from_lock_with_config(
     cfg: &gat_core::config::Config,
 ) -> Result<SyncStatus> {
     let plan = compact::IgnoreCoveragePlan::new(cfg.git.effective_ignore_patterns());
-    let exact: Vec<_> = lock
+    let exact = lock
         .entries
         .iter()
         .filter(|entry| !plan.covers(&entry.path))
-        .map(|entry| entry.path.as_str())
-        .collect();
-    render(repo, cfg, exact, dry_run)
+        .map(|entry| entry.path.as_str());
+    if lock
+        .entries
+        .is_sorted_by(|left, right| left.path <= right.path)
+    {
+        let mut body = ExcludeBody::new(cfg);
+        let mut previous = None;
+        for path in exact {
+            if previous != Some(path) {
+                body.push_path(path);
+                previous = Some(path);
+            }
+        }
+        Ok(render_with_proof(repo, body, dry_run)?.0)
+    } else {
+        render(repo, cfg, exact.collect(), dry_run)
+    }
 }
 
 /// Regenerate the gat-managed block in `.git/info/exclude` straight from

@@ -69,7 +69,7 @@
 use crate::cache::object::{cache_path_oid, hash_file_oid};
 use crate::file_state::{StatProof, coherent_observation, decode_stat_proof, encode_stat_proof};
 use gat_core::oid::Oid;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -537,9 +537,9 @@ impl CacheState {
                     operation: "preparing set-based cache proof lookup",
                     source,
                 })?;
-            let params: Vec<Value> = chunk.iter().map(|o| o.as_bytes().to_vec().into()).collect();
+            let params = params_from_iter(chunk.iter().map(|oid| oid.as_bytes().as_slice()));
             let rows = stmt
-                .query_map(params_from_iter(params.iter()), |row| {
+                .query_map(params, |row| {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })
                 .map_err(|source| CacheStateError::QueryFailed {
@@ -638,24 +638,24 @@ impl CacheState {
         // delta for the same oid still resolves deterministically to the
         // logically-last write, not to whichever chunk happens to commit
         // last.
-        let mut coalesced: HashMap<Oid, CachePublication> = HashMap::with_capacity(deltas.len());
+        let mut coalesced = HashMap::with_capacity(deltas.len());
         for delta in deltas {
-            coalesced.insert(delta.oid(), delta.clone());
+            coalesced.insert(delta.oid(), delta);
         }
-        let deltas: Vec<CachePublication> = coalesced.into_values().collect();
-        // Bound each mutation to at most `TRANSACTION_CHUNK` deltas so a
-        // single transaction/commit never spans an entire unwindowed
-        // `deltas` slice -- a caller that already passes one
-        // bounded window (the common case) still commits in exactly one
-        // transaction, unchanged from before.
-        for group in deltas.chunks(TRANSACTION_CHUNK) {
-            let mut removes: Vec<&Oid> = Vec::new();
-            let mut upserts: Vec<(&Oid, &StatProof)> = Vec::new();
-            for delta in group {
+        let mut deltas = coalesced.into_values();
+        let mut removes: Vec<&Oid> = Vec::new();
+        let mut upserts: Vec<(&Oid, &StatProof)> = Vec::new();
+        loop {
+            removes.clear();
+            upserts.clear();
+            for delta in deltas.by_ref().take(TRANSACTION_CHUNK) {
                 match &delta.0 {
                     ProofMutation::Remove(oid) => removes.push(oid),
                     ProofMutation::Upsert(oid, proof) => upserts.push((oid, proof)),
                 }
+            }
+            if removes.is_empty() && upserts.is_empty() {
+                return Ok(());
             }
             let tx =
                 conn.unchecked_transaction()
@@ -669,12 +669,11 @@ impl CacheState {
                 let placeholders = sql_placeholders("?", chunk.len());
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_proof_mutation_statement();
-                let params: Vec<Value> =
-                    chunk.iter().map(|o| o.as_bytes().to_vec().into()).collect();
+                let params = params_from_iter(chunk.iter().map(|oid| oid.as_bytes().as_slice()));
                 let affected = tx
                     .execute(
                         &format!("DELETE FROM objects WHERE oid IN ({placeholders})"),
-                        params_from_iter(params.iter()),
+                        params,
                     )
                     .map_err(|source| CacheStateError::QueryFailed {
                         operation: "removing cache proofs",
@@ -688,18 +687,21 @@ impl CacheState {
                 let values = sql_placeholders("(?, ?)", chunk.len());
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_proof_mutation_statement();
-                let mut params: Vec<Value> = Vec::with_capacity(chunk.len() * 2);
-                for (oid, proof) in chunk {
-                    params.push(oid.as_bytes().to_vec().into());
-                    params.push(encode_stat_proof(proof).to_vec().into());
-                }
+                let encoded_proofs: Vec<_> = chunk
+                    .iter()
+                    .map(|(_, proof)| encode_stat_proof(proof))
+                    .collect();
+                let params =
+                    params_from_iter(chunk.iter().zip(&encoded_proofs).flat_map(
+                        |((oid, _), proof)| [oid.as_bytes().as_slice(), proof.as_slice()],
+                    ));
                 let affected = tx
                     .execute(
                         &format!(
                             "INSERT INTO objects (oid, proof) VALUES {values}
                              ON CONFLICT (oid) DO UPDATE SET proof = excluded.proof"
                         ),
-                        params_from_iter(params.iter()),
+                        params,
                     )
                     .map_err(|source| CacheStateError::QueryFailed {
                         operation: "upserting cache proofs",
@@ -714,7 +716,6 @@ impl CacheState {
                 source,
             })?;
         }
-        Ok(())
     }
 }
 

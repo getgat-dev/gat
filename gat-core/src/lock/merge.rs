@@ -29,7 +29,6 @@
 use super::{Entry, Lock};
 use crate::lexical_path::GatPath;
 use crate::oid::Oid;
-use std::collections::BTreeMap;
 
 /// A same-path change that can't be resolved automatically: both sides
 /// changed `path` relative to the ancestor, to different values (including
@@ -64,19 +63,19 @@ pub enum MergeConflict {
 /// Inputs must have unique canonical paths; their entry order is immaterial.
 /// This does not validate shard placement or conflicts with other files.
 pub fn merge_three_way(ancestor: &Lock, ours: &Lock, theirs: &Lock) -> Result<Lock, MergeConflict> {
-    // Resolve all three versions through one ordered union. Inputs need not
-    // already be path-sorted.
-    let mut paths: BTreeMap<&GatPath, [Option<Oid>; 3]> = BTreeMap::new();
-    for (side, lock) in [ancestor, ours, theirs].into_iter().enumerate() {
-        for entry in &lock.entries {
-            paths.entry(&entry.path).or_default()[side] = Some(entry.oid);
-        }
-    }
-
-    let mut entries = Vec::with_capacity(paths.len());
+    let mut sides = [ancestor, ours, theirs].map(|lock| ordered_entries(lock).peekable());
+    let mut entries = Vec::new();
     let mut conflicts = Vec::new();
 
-    for (path, [av, ov, tv]) in paths {
+    while let Some(path) = sides
+        .iter_mut()
+        .filter_map(|side| side.peek().map(|&entry| &entry.path))
+        .min()
+    {
+        let [av, ov, tv] = sides.each_mut().map(|side| {
+            side.next_if(|entry| &entry.path == path)
+                .map(|entry| entry.oid)
+        });
         let resolved = if ov == tv {
             ov
         } else if ov == av {
@@ -111,6 +110,24 @@ pub fn merge_three_way(ancestor: &Lock, ours: &Lock, theirs: &Lock) -> Result<Lo
         });
     }
     Ok(Lock { entries })
+}
+
+/// Parsed stages are already ordered. Only unordered callers need an index.
+fn ordered_entries(lock: &Lock) -> impl Iterator<Item = &Entry> {
+    let order = if lock
+        .entries
+        .is_sorted_by(|left, right| left.path <= right.path)
+    {
+        None
+    } else {
+        let mut order: Vec<_> = lock.entries.iter().collect();
+        order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        Some(order)
+    };
+    lock.entries
+        .iter()
+        .enumerate()
+        .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
 }
 
 /// Search the sorted result without an auxiliary index or allocated bound strings.

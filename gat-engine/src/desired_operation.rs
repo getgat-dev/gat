@@ -115,14 +115,23 @@ impl<'repo> SelectionOperation<'_, 'repo> {
     }
     pub fn download_window(
         &mut self,
-        objects: Vec<crate::DownloadObject>,
+        objects: &[crate::DownloadObject],
         progress: &mut crate::ProgressUpdates,
     ) -> std::result::Result<crate::DownloadOutcome, crate::DownloadError> {
         crate::download_window(self.operation, objects, progress)
     }
+    pub fn directory_sync_warnings(
+        &mut self,
+    ) -> std::collections::BTreeMap<std::sync::Arc<str>, gat_io::DirectorySyncWarning> {
+        let services = self.operation.window_services();
+        services
+            .remotes
+            .directory_sync_warnings(services.remotes_catalog)
+    }
+
     pub fn publish_window(
         &mut self,
-        objects: Vec<crate::PublishObject>,
+        objects: &[impl crate::RemotePresenceObligation + Sync],
         progress: &mut crate::ProgressUpdates,
     ) -> std::result::Result<crate::PublishOutcome, crate::PublishError> {
         crate::publish_window(self.operation, objects, progress)

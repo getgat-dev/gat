@@ -1,12 +1,11 @@
-use super::{cache_io_kind, diagnostic_remote};
+use super::{ReceiveCacheFailureKind, ReceiveRemoteFailureKind, diagnostic_remote};
 use crate::operation::Operation;
 use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
-use crate::remote_catalog::{RemoteCatalog, RemoteId};
+use crate::remote_catalog::RemoteCatalog;
 use crate::remote_executor::RemoteJob;
 use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::RemoteError;
 use gat_io::{CacheError, CachePublication};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -38,20 +37,6 @@ impl RepairObject {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RepairRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RepairCacheFailureKind {
-    PermissionDenied,
-    Unavailable,
-}
-
 /// One best-effort repair attempt's terminal failure.
 #[derive(Debug)]
 pub enum RepairError {
@@ -64,14 +49,14 @@ pub enum RepairError {
         source: Arc<RemoteSessionError>,
     },
     RemoteRead {
-        kind: RepairRemoteFailureKind,
+        kind: ReceiveRemoteFailureKind,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
     Cache {
-        kind: RepairCacheFailureKind,
+        kind: ReceiveCacheFailureKind,
         path: GatPath,
         source: super::TransferCacheSource,
     },
@@ -138,32 +123,6 @@ pub struct RepairResult {
 
 use super::receive::{ReceiveError as WorkerError, receive};
 
-const fn remote_kind(source: &RemoteError) -> RepairRemoteFailureKind {
-    match source {
-        RemoteError::PermissionDenied { .. } => RepairRemoteFailureKind::PermissionDenied,
-        RemoteError::NotFound { .. } => RepairRemoteFailureKind::NotFound,
-        RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
-            RepairRemoteFailureKind::Unavailable
-        }
-        RemoteError::MalformedUrl { .. }
-        | RemoteError::UnsupportedScheme { .. }
-        | RemoteError::InvalidFileRemotePath { .. }
-        | RemoteError::DisallowedScheme
-        | RemoteError::UnsupportedCapability { .. }
-        | RemoteError::PayloadLimitExceeded { .. }
-        | RemoteError::CleanupTimedOut
-        | RemoteError::OperationFailed { .. } => RepairRemoteFailureKind::OperationFailed,
-    }
-}
-
-fn cache_kind(source: &CacheError) -> RepairCacheFailureKind {
-    if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
-        RepairCacheFailureKind::PermissionDenied
-    } else {
-        RepairCacheFailureKind::Unavailable
-    }
-}
-
 fn worker_error(
     catalog: &RemoteCatalog,
     policy: &EffectivePathPolicy,
@@ -173,7 +132,7 @@ fn worker_error(
     match source {
         WorkerError::Cancelled => RepairError::Cancelled,
         WorkerError::Remote(source) => {
-            let kind = remote_kind(&source);
+            let kind = ReceiveRemoteFailureKind::from_remote(&source);
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             RepairError::RemoteRead {
                 kind,
@@ -184,17 +143,7 @@ fn worker_error(
             }
         }
         WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = match source.kind() {
-                std::io::ErrorKind::PermissionDenied => RepairRemoteFailureKind::PermissionDenied,
-                std::io::ErrorKind::NotFound => RepairRemoteFailureKind::NotFound,
-                std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::UnexpectedEof => RepairRemoteFailureKind::Unavailable,
-                _ => RepairRemoteFailureKind::OperationFailed,
-            };
+            let kind = ReceiveRemoteFailureKind::from_io(source.kind());
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             RepairError::RemoteRead {
                 kind,
@@ -205,7 +154,7 @@ fn worker_error(
             }
         }
         WorkerError::Cache(source) => RepairError::Cache {
-            kind: cache_kind(&source),
+            kind: ReceiveCacheFailureKind::classify(&source),
             path: object.representative_path.clone(),
             source: super::TransferCacheSource::new(source),
         },
@@ -264,41 +213,23 @@ pub fn repair_window(
     }
     let services = operation.window_services();
     let cache_writer = services.cache_root.writer();
-    let distinct_ids: BTreeSet<RemoteId> =
-        objects.iter().map(|object| object.remote.id()).collect();
-    let mut handles = BTreeMap::new();
-    let mut unavailable = BTreeMap::new();
-    for id in distinct_ids {
-        match services
-            .remotes
-            .open_handle(services.remotes_catalog, id, Some(progress.task()))
-        {
-            Ok(handle) => {
-                handles.insert(id, handle);
-            }
-            Err(source) => {
-                unavailable.insert(id, Arc::new(source));
-            }
-        }
-    }
-
-    let mut results: Vec<Option<Result<(), RepairError>>> = std::iter::repeat_with(|| None)
-        .take(objects.len())
+    let distinct_ids: BTreeSet<_> = objects.iter().map(|object| object.remote.id()).collect();
+    let remotes: BTreeMap<_, _> = distinct_ids
+        .into_iter()
+        .map(|id| {
+            let opened = services
+                .remotes
+                .open_handle(services.remotes_catalog, id, Some(progress.task()))
+                .map_err(Arc::new);
+            (id, opened)
+        })
         .collect();
+    let remote_for = |object: &RepairObject| &remotes[&object.remote.id()];
     let mut jobs = Vec::new();
     for (index, object) in objects.iter().enumerate() {
-        if let Some(source) = unavailable.get(&object.remote.id()) {
-            let (remote_name, route) =
-                diagnostic_remote(services.remotes_catalog, services.policy, &object.remote);
-            progress.inc(object.entries);
-            results[index] = Some(Err(RepairError::RemoteOpen {
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Arc::clone(source),
-            }));
-        } else {
-            jobs.push(RemoteJob::new(handles[&object.remote.id()].clone(), index));
+        match remote_for(object) {
+            Ok(handle) => jobs.push(RemoteJob::new(handle.clone(), index)),
+            Err(_) => progress.inc(object.entries),
         }
     }
 
@@ -318,22 +249,49 @@ pub fn repair_window(
         &mut progress
             .observe(|index, _: &Result<_, WorkerError>| objects[jobs[index].payload].entries),
     );
+    let mut worker_results = worker_results.into_iter();
 
     let mut publications = Vec::<CachePublication>::new();
-    for (job, result) in jobs.iter().zip(worker_results) {
-        results[job.payload] = Some(match result {
-            Ok(publication) => {
-                publications.push(publication);
-                Ok(())
+    let results = objects
+        .iter()
+        .map(|object| {
+            let result = match remote_for(object) {
+                Ok(_) => match worker_results
+                    .next()
+                    .flatten()
+                    .expect("every repair job completes or is cancelled")
+                {
+                    Ok(publication) => {
+                        publications.push(publication);
+                        Ok(())
+                    }
+                    Err(source) => Err(worker_error(
+                        services.remotes_catalog,
+                        services.policy,
+                        object,
+                        source,
+                    )),
+                },
+                Err(source) => {
+                    let (remote_name, route) = diagnostic_remote(
+                        services.remotes_catalog,
+                        services.policy,
+                        &object.remote,
+                    );
+                    Err(RepairError::RemoteOpen {
+                        remote_name,
+                        route,
+                        path: object.representative_path.clone(),
+                        source: Arc::clone(source),
+                    })
+                }
+            };
+            RepairResult {
+                oid: object.oid,
+                result,
             }
-            Err(source) => Err(worker_error(
-                services.remotes_catalog,
-                services.policy,
-                &objects[job.payload],
-                source,
-            )),
-        });
-    }
+        })
+        .collect();
     if !publications.is_empty() {
         let _ = services
             .cache_session
@@ -341,14 +299,7 @@ pub fn repair_window(
     }
 
     progress.flush();
-    objects
-        .iter()
-        .zip(results)
-        .map(|(object, result)| RepairResult {
-            oid: object.oid,
-            result: result.expect("every repair object reaches a terminal result"),
-        })
-        .collect()
+    results
 }
 
 #[cfg(any(test, feature = "test-support"))]

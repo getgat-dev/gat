@@ -171,6 +171,21 @@ impl RemoteSession {
         }
     }
 
+    pub(crate) fn directory_sync_warnings(
+        &self,
+        catalog: &RemoteCatalog,
+    ) -> std::collections::BTreeMap<Arc<str>, gat_io::DirectorySyncWarning> {
+        self.first
+            .iter()
+            .map(|(id, client)| (id, client))
+            .chain(&self.additional)
+            .filter_map(|(id, client)| {
+                let warning = client.as_ref().ok()?.directory_sync_warning()?;
+                Some((catalog.name(*id), warning.clone()))
+            })
+            .collect()
+    }
+
     /// Opens (or reuses) the operator for the already-resolved remote
     /// `id` (e.g. one a caller already holds after routing through
     /// [`RemoteCatalog::resolve`]). Only callable through `&mut self`, so

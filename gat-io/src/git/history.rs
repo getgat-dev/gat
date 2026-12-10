@@ -4,7 +4,7 @@
 //! private. Callers provide core-owned selection values and receive only
 //! semantic commit IDs, lock entries, and traversal statistics.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -247,7 +247,7 @@ impl ResolvedHistory<'_> {
     ) -> Result<(), GitHistoryError> {
         let mut platform = self.repo.rev_walk(tips);
         if !self.hidden.is_empty() {
-            platform = platform.with_hidden(self.hidden.clone());
+            platform = platform.with_hidden(self.hidden.iter().copied());
         }
         if matches!(self.parents, ParentMode::First) {
             platform = platform.first_parent_only();
@@ -504,7 +504,10 @@ where
     E: From<GitHistoryError> + From<gat_core::lock::LockError>,
 {
     let resolved = resolve_selection(repo, selection).map_err(E::from)?;
-    let mut seen_lock_content = HashSet::new();
+    let mut seen_trees = HashSet::new();
+    let mut seen_blobs = HashSet::new();
+    let mut pending_trees = VecDeque::new();
+    let mut shard_blobs = Vec::new();
     resolved.visit_object_ids(|commit_id| {
         let commit = repo
             .find_commit(commit_id)
@@ -516,28 +519,58 @@ where
             return Ok(());
         };
         let entry_oid = entry.object_id();
-        if !seen_lock_content.insert(entry_oid) {
-            return Ok(());
-        }
-        if entry.mode().is_blob() {
+        if entry.mode().is_blob() && seen_blobs.insert(entry_oid) {
             visit_lock_blob(repo, entry_oid, &keep, &mut visit)?;
-        } else if entry.mode().is_tree() {
-            let shard_tree = repo
-                .find_tree(entry_oid)
-                .map_err(|source| E::from(traversal("reading sharded gat.lock tree", source)))?;
-            for file in shard_tree
-                .traverse()
-                .breadthfirst
-                .files()
-                .map_err(|source| E::from(traversal("traversing sharded gat.lock tree", source)))?
-            {
-                if file.mode.is_blob() && seen_lock_content.insert(file.oid) {
-                    visit_lock_blob(repo, file.oid, &keep, &mut visit)?;
-                }
+        } else if entry.mode().is_tree() && seen_trees.insert(entry_oid) {
+            pending_trees.push_back(entry_oid);
+            collect_shard_blobs(
+                repo,
+                &mut pending_trees,
+                &mut seen_trees,
+                &mut seen_blobs,
+                &mut shard_blobs,
+            )
+            .map_err(E::from)?;
+            for &oid in &shard_blobs {
+                visit_lock_blob(repo, oid, &keep, &mut visit)?;
             }
+            shard_blobs.clear();
         }
         Ok(())
     })
+}
+
+/// Keep the breadth-first visitation order and finish validating the tree
+/// before reading its lock blobs. Subtrees are content-addressed, so an
+/// unchanged fan-out directory has no new blobs to visit.
+fn collect_shard_blobs(
+    repo: &gix::Repository,
+    pending_trees: &mut VecDeque<gix::ObjectId>,
+    seen_trees: &mut HashSet<gix::ObjectId>,
+    seen_blobs: &mut HashSet<gix::ObjectId>,
+    blobs: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let mut operation = "reading sharded gat.lock tree";
+    while let Some(oid) = pending_trees.pop_front() {
+        #[cfg(test)]
+        test_support::record_lock_tree_read();
+        let tree = repo
+            .find_tree(oid)
+            .map_err(|source| traversal(operation, source))?;
+        operation = "traversing sharded gat.lock tree";
+        for entry in tree.iter() {
+            let entry = entry.map_err(|source| traversal(operation, source.into_error()))?;
+            let oid = entry.object_id();
+            if entry.mode().is_tree() {
+                if seen_trees.insert(oid) {
+                    pending_trees.push_back(oid);
+                }
+            } else if entry.mode().is_blob() && seen_blobs.insert(oid) {
+                blobs.push(oid);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn visit_lock_blob<E>(
@@ -585,10 +618,19 @@ mod test_support {
 
     thread_local! {
         static LOCK_BLOB_READS: Cell<usize> = const { Cell::new(0) };
+        static LOCK_TREE_READS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record_lock_blob_read() {
         LOCK_BLOB_READS.with(|counter| counter.set(counter.get() + 1));
+    }
+
+    pub(super) fn record_lock_tree_read() {
+        LOCK_TREE_READS.with(|counter| counter.set(counter.get() + 1));
+    }
+
+    pub(super) fn lock_tree_reads() -> usize {
+        LOCK_TREE_READS.with(Cell::get)
     }
 
     pub(super) fn lock_blob_reads() -> usize {
@@ -2057,7 +2099,7 @@ mod ownership_tests {
     }
 
     #[test]
-    fn historical_lock_blobs_are_read_once_per_distinct_object_id() {
+    fn historical_lock_content_is_read_once_per_distinct_object_id() {
         let tmp = test_repo();
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("data/a.bin"), lock_oid('a'));
@@ -2091,7 +2133,8 @@ mod ownership_tests {
             traversal: HistoryTraversal::Ancestors { per_root: None },
             ..Default::default()
         };
-        let before = super::test_support::lock_blob_reads();
+        let blobs_before = super::test_support::lock_blob_reads();
+        let trees_before = super::test_support::lock_tree_reads();
         visit_history_lock_entries::<Box<dyn std::error::Error>>(
             tmp.path(),
             &selection,
@@ -2101,9 +2144,14 @@ mod ownership_tests {
         .unwrap();
 
         assert_eq!(
-            super::test_support::lock_blob_reads() - before,
+            super::test_support::lock_blob_reads() - blobs_before,
             initial_shards + 1,
             "unchanged shard blobs must be reused across commits"
+        );
+        assert_eq!(
+            super::test_support::lock_tree_reads() - trees_before,
+            5,
+            "two lock roots, two versions of the changed subtree and one shared subtree"
         );
     }
 }

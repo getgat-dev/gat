@@ -110,6 +110,9 @@ const TEMPLATE_SHIELD_MARKER: &str = "gat-template-shield-";
 
 fn with_templates_shielded(raw: &str, render: impl FnOnce(&str, &[String]) -> String) -> String {
     use gat_core::endpoint::{TemplateToken, tokenize_template};
+    if !raw.contains('$') {
+        return render(raw, &[]);
+    }
     let Ok(tokens) = tokenize_template(raw) else {
         return UNPARSEABLE_URL_PLACEHOLDER.to_string();
     };
@@ -158,10 +161,10 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
     if raw.chars().any(char::is_control) {
         return UNPARSEABLE_URL_PLACEHOLDER.to_string();
     }
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return display_url_impl(raw);
+    let alternate = redacted_scp_like(raw);
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return alternate.unwrap_or_else(|| unparsed_url(raw));
     };
-    let mut shown = display_url_impl(raw);
     let pairs: Vec<_> = parsed
         .query()
         .unwrap_or_default()
@@ -218,19 +221,27 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
             format!("{key}={}", safe.replace('&', "%26").replace('#', "%23"))
         })
         .collect();
-    if !pairs.is_empty()
-        && let Some(query) = shown.find('?')
-    {
-        let fragment = if parsed.fragment().is_some() {
-            "#REDACTED"
-        } else {
-            ""
-        };
-        shown.truncate(query);
-        shown.push('?');
-        shown.push_str(&pairs.join("&"));
-        shown.push_str(fragment);
+    if pairs.is_empty() {
+        return alternate.unwrap_or_else(|| sanitize_url(parsed));
     }
+    let fragment = if parsed.fragment().is_some() {
+        "#REDACTED"
+    } else {
+        ""
+    };
+    let mut shown = if let Some(mut alternate) = alternate {
+        let Some(query) = alternate.find('?') else {
+            return alternate;
+        };
+        alternate.truncate(query);
+        alternate
+    } else {
+        strip_userinfo(&mut parsed);
+        parsed[..url::Position::AfterPath].to_string()
+    };
+    shown.push('?');
+    shown.push_str(&pairs.join("&"));
+    shown.push_str(fragment);
     shown
 }
 
@@ -264,7 +275,7 @@ fn display_url_impl(raw: &str) -> String {
     if let Some(redacted) = redacted_scp_like(raw) {
         return redacted;
     }
-    let Ok(mut parsed) = url::Url::parse(raw) else {
+    let Ok(parsed) = url::Url::parse(raw) else {
         // Not a parseable URL. Failing to parse is not proof the input is
         // *safe* -- a credential-bearing URL with a stray space, bad port,
         // control character, or unsupported escaping can fail `Url::parse`
@@ -272,30 +283,40 @@ fn display_url_impl(raw: &str) -> String {
         // back when it's clearly free of URL-shaped, secret-carrying
         // structure; otherwise fail closed with a placeholder rather than
         // risk leaking a credential or query value.
-        return if looks_safe_to_display_raw(raw) {
-            raw.to_string()
-        } else {
-            UNPARSEABLE_URL_PLACEHOLDER.to_string()
-        };
+        return unparsed_url(raw);
     };
+    sanitize_url(parsed)
+}
 
+fn unparsed_url(raw: &str) -> String {
+    if looks_safe_to_display_raw(raw) {
+        raw.to_string()
+    } else {
+        UNPARSEABLE_URL_PLACEHOLDER.to_string()
+    }
+}
+
+fn strip_userinfo(parsed: &mut url::Url) {
     // Userinfo (user:pass@host) is never useful for diagnostics and often
     // *is* the secret, so drop it unconditionally.
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
+}
 
-    let redacted_pairs: Vec<(String, String)> = parsed
+fn sanitize_url(mut parsed: url::Url) -> String {
+    strip_userinfo(&mut parsed);
+    let query_keys: Vec<String> = parsed
         .query_pairs()
-        .map(|(k, _v)| (k.into_owned(), "REDACTED".to_string()))
+        .map(|(key, _)| key.into_owned())
         .collect();
 
-    if redacted_pairs.is_empty() {
+    if query_keys.is_empty() {
         parsed.set_query(None);
     } else {
         parsed
             .query_pairs_mut()
             .clear()
-            .extend_pairs(redacted_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            .extend_pairs(query_keys.iter().map(|key| (key.as_str(), "REDACTED")));
     }
 
     // A URL fragment (`#...`) is exactly as capable of carrying a secret
@@ -349,6 +370,11 @@ mod tests {
                 "s3://bucket/path?sas_token=${SAS_TOKEN}&other=${OTHER}",
                 "s3://bucket/path?sas_token=${SAS_TOKEN}&other=${OTHER}",
             ),
+            (
+                "s3://user:secret@bucket/path?&&flag&x%20y=literal&x%20y=${VALUE}&&#secret",
+                "s3://bucket/path?flag=REDACTED&x%20y=REDACTED&x%20y=${VALUE}#REDACTED",
+            ),
+            ("s3://bucket/path?&&#secret", "s3://bucket/path#REDACTED"),
             (
                 "s3://bucket/path?token=${TOKEN}-literal-secret&x=$${TOKEN}&y=%24%7BTOKEN%7D&z=${A}${B}",
                 "s3://bucket/path?token=REDACTED&x=REDACTED&y=REDACTED&z=REDACTED",

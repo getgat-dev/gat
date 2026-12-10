@@ -1,7 +1,7 @@
 [package]
 name = "gat-io"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Physical I/O capabilities for gat: filesystem access, atomic publication, repository discovery/layout, and (over time) config/lock/state persistence, Git, content-addressed storage, and remote transfer. Depends only on gat-core among workspace crates."
 
@@ -21,25 +21,25 @@ default = []
 test-support = ["gat-core/test-support"]
 
 [dependencies]
-gat-core = { path = "../gat-core" }
-thiserror = "2"
-tempfile = "3"
-fs2 = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-yaml_serde = "0.10"
-rayon = "1"
-blake3 = { version = "1", features = ["mmap", "rayon"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+gat-core.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true
+rayon.workspace = true
+blake3 = { workspace = true, features = ["mmap", "rayon"] }
+rusqlite.workspace = true
 memmap2 = "0.9"
 reflink-copy = "0.1"
 mea = "0.6"
 bytes = "1"
-futures = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-opendal = { version = "0.58", features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "layers-concurrent-limit"] }
-url = "2"
-gix = { version = "0.88", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
+futures.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "layers-concurrent-limit"] }
+url.workspace = true
+gix.workspace = true
 gix-config = "0.61"
 gix-lock = "25"
 
@@ -48,10 +48,10 @@ libc = "0.2"
 
 [dev-dependencies]
 # Standalone gat-io tests need core probes without workspace feature unification.
-gat-core = { path = "../gat-core", features = ["test-support"] }
+gat-core = { workspace = true, features = ["test-support"] }
 http = "1"
-tokio = { version = "1", features = ["test-util"] }
-test-support-git = { path = "../test-support-git" }
+tokio = { workspace = true, features = ["test-util"] }
+test-support-git.workspace = true
 
 [lints]
 workspace = true

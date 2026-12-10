@@ -24,7 +24,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 mod batch;
-pub(crate) use batch::presence_stream;
+pub(crate) use batch::{PresenceGroup, PresenceGroups, presence_stream};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PresenceProbeError {
@@ -289,7 +289,7 @@ async fn drive_presence_groups<'a, T, F, E>(
 ) -> Result<(), (usize, PresenceProbeError)>
 where
     T: RemotePresenceObligation,
-    F: Fn(&RemoteHandle, Vec<batch::AdmittedPresence>) -> BoxStream<'a, (usize, Result<bool, E>)>,
+    F: Fn(&RemoteHandle, PresenceGroup) -> BoxStream<'a, (usize, Result<bool, E>)>,
     E: Into<PresenceProbeError> + Send + 'static,
 {
     let PresenceObserver {
@@ -308,7 +308,7 @@ where
             pending.clear();
         }
         if first_error.is_none() {
-            let mut groups = BTreeMap::<RemoteId, Vec<batch::AdmittedPresence>>::new();
+            let mut groups = PresenceGroups::default();
             // Preserve fair request order when reserving logical entries. Group
             // only what fits now; no waits to fill a batch, no tasks for pending OIDs.
             for _ in 0..pending.len() {
@@ -319,17 +319,18 @@ where
                 let id = obligations[index].resolved_remote().id();
                 if let Some(lease) = executor.try_presence(id) {
                     active_entries += 1;
-                    let entries = groups.entry(id).or_default();
-                    entries.push((index, obligations[index].oid(), lease));
-                    if entries.len() == handles[&id].client().presence_batch_limit() {
-                        active.push(launch(&handles[&id], groups.remove(&id).unwrap()));
+                    let handle = &handles[&id];
+                    let entry = (index, obligations[index].oid(), lease);
+                    let limit = handle.client().presence_batch_limit();
+                    if let Some(group) = groups.push(id, limit, entry) {
+                        active.push(launch(handle, group));
                     }
                 } else {
                     pending.push_back(index);
                 }
             }
-            for (id, entries) in groups {
-                active.push(launch(&handles[&id], entries));
+            for (id, group) in groups.remaining() {
+                active.push(launch(&handles[&id], group));
             }
             // Another window may own all available permits. Await one logical
             // slot instead of spinning when this window has no active work.
@@ -342,7 +343,7 @@ where
                         active_entries = 1;
                         active.push(launch(
                             &handles[&id],
-                            vec![(index, obligations[index].oid(), lease)],
+                            PresenceGroup::Single((index, obligations[index].oid(), lease)),
                         ));
                     }
                     Err(()) => {
@@ -422,7 +423,7 @@ where
         capacity,
         |handle, entries| {
             entries
-                .into_iter()
+                .into_entries()
                 .map(|(index, _, lease)| {
                     let result = check(handle, &obligations[index]);
                     async move {
@@ -537,7 +538,7 @@ mod tests {
                 vec![0, 1],
                 2,
                 |_, entries| {
-                    futures::stream::iter(entries.into_iter().map(|(index, _, lease)| {
+                    futures::stream::iter(entries.into_entries().map(|(index, _, lease)| {
                         drop(lease);
                         (index, Ok::<_, PresenceProbeError>(true))
                     }))

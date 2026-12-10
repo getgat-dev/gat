@@ -2,6 +2,9 @@ use gat_core::progress::NoopProgress;
 use gat_core::progress::ProgressSpec;
 mod common;
 
+#[path = "transfer/network.rs"]
+mod network;
+
 use common::RecordingProgress;
 use gat_core::config::{MountConfig, RouteConfig};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
@@ -2889,6 +2892,59 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
     );
 }
 
+#[test]
+fn push_reports_one_cache_skip_per_object_across_remote_windows() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    opendal::init_default_registry();
+    let temp = test_repo();
+    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
+        .unwrap()
+        .repository_at(temp.path().to_path_buf());
+    let origin = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    for (name, remote) in [("origin", &origin), ("backup", &backup)] {
+        remote_add_with_default(&repo, name, gat_io::remote_file_url_for_test(remote.path()))
+            .unwrap();
+    }
+
+    let paths = ["first.bin", "second.bin"].map(PathBuf::from);
+    for path in &paths {
+        std::fs::write(temp.path().join(path), b"shared bytes").unwrap();
+    }
+    add(&repo, &paths, &NoopProgress).unwrap();
+    let mut config = repo.load_config().unwrap();
+    config.routes.by_name.insert(
+        "backup".into(),
+        RouteConfig {
+            path: gp("second.bin"),
+            remote: "backup".into(),
+        },
+    );
+    repo.write_config_fixture(&config).unwrap();
+
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared bytes").as_bytes());
+    let cache = cache_root(&repo);
+    cache.make_object_writable_for_test(&oid).unwrap();
+    std::fs::remove_file(cache.object_path_for_test(&oid)).unwrap();
+
+    for window in [1, 2] {
+        let progress = RecordingProgress::new();
+        let limits = ExecutionLimits::for_test(window, 10_000, 4096, 8, 4);
+        let desired = DesiredOperation::acquire_with_limits(&repo, &progress, limits).unwrap();
+        let outcome = push_selected(desired, None, &progress).unwrap();
+        assert_eq!(outcome.total, 1);
+        assert_eq!(
+            outcome.skipped,
+            [gat_command::PushSkip {
+                path: gp("first.bin"),
+                reason: gat_command::PushSkipReason::CacheMissing,
+            }]
+        );
+        assert_eq!(progress.only(ProgressOperation::Pushing).position, 2);
+    }
+}
+
 /// The same oid, selected through enough
 /// distinct routed paths that its `(remote, oid)` publication obligations
 /// land in different bounded transfer windows, must still verify local
@@ -3370,9 +3426,6 @@ fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
 /// `Valid` before any operator would be opened.
 #[test]
 fn warm_fetch_opens_zero_remote_operators() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
     let tmp = test_repo();
     let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
         .unwrap()
@@ -3387,8 +3440,8 @@ fn warm_fetch_opens_zero_remote_operators() {
 
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    // Objects are already cached locally and proof-verified from `add`;
-    // fetching now must find everything `Valid` without downloading.
+    // Objects are already cached locally and proof-verified from `add`.
+    // Fetching them requires neither remote initialization nor a Tokio runtime.
     let remote_opens_before = gat_engine::test_support::remote_opens();
     let outcome = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
 
@@ -3801,7 +3854,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
         .unwrap();
     let outcome = gat_engine::download_window(
         &mut operation,
-        vec![gat_engine::DownloadObject::new(oid, path, remote)],
+        &[gat_engine::DownloadObject::new(oid, path, remote)],
         &mut gat_engine::ProgressUpdates::new(repair_task.handle()),
     )
     .unwrap();

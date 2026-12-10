@@ -446,7 +446,7 @@ pub mod test_support {
     }
 }
 
-pub use gat_io::{AddExclusion, AddExclusionReason};
+pub use gat_io::{AddExclusion, AddExclusionReason, DirectorySyncWarning};
 
 mod invocation;
 pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};

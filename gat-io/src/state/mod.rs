@@ -1469,15 +1469,12 @@ mod tests {
             let orphan = entry("a", 1, 1);
             let shared = entry("b", 2, 1);
             let opposite = entry("c", 3, 1);
-            let desired = if clear_desired {
-                vec![orphan.clone(), shared.clone()]
+            let orphan_rows = [orphan, shared.clone()];
+            let opposite_rows = [shared, opposite];
+            let (desired, materialized) = if clear_desired {
+                (orphan_rows, opposite_rows)
             } else {
-                vec![shared.clone(), opposite.clone()]
-            };
-            let materialized = if clear_desired {
-                vec![shared.clone(), opposite.clone()]
-            } else {
-                vec![orphan, shared.clone()]
+                (opposite_rows, orphan_rows)
             };
             store
                 .upsert_desired_for_test(&desired, crate::lock::LockShardLevels::FLAT)

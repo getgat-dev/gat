@@ -56,6 +56,24 @@ fn bulk_upsert_preserves_last_write_semantics_without_repeated_scans() {
 }
 
 #[test]
+fn bulk_upsert_handles_empty_and_single_entry_batches() {
+    let mut lock = Lock {
+        entries: vec![entry("first.bin", 'a'), entry("second.bin", 'b')],
+    };
+    lock.upsert_many([]);
+    lock.upsert_many([entry("first.bin", 'c')]);
+    lock.upsert_many([entry("added.bin", 'd')]);
+    assert_eq!(
+        lock.entries,
+        vec![
+            entry("first.bin", 'c'),
+            entry("second.bin", 'b'),
+            entry("added.bin", 'd'),
+        ]
+    );
+}
+
+#[test]
 fn prefix_removal_keeps_sibling_prefixes_distinct() {
     let mut lock = Lock {
         entries: vec![

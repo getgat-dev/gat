@@ -76,7 +76,7 @@ fn client(mode: Mode) -> (RemoteClient, Arc<AtomicUsize>, RemoteRequestBudget) {
             io_timeout: gat_core::settings::NetworkOptions::default()
                 .io_timeout
                 .duration(),
-            operator: Arc::new(operator),
+            backend: Arc::new(RemoteBackend::new(operator, false)),
             runtime: tokio::runtime::Handle::current(),
         },
         calls,
@@ -128,9 +128,9 @@ async fn readiness_permission_denied_is_immediate_and_opaque() {
 #[tokio::test(start_paused = true)]
 async fn readiness_accepts_empty_listing_on_the_transfer_operator() {
     let (client, calls, _) = client(Mode::Empty);
-    let operator = client.operator.clone();
+    let operator = client.backend.clone();
     client.check(Duration::from_secs(10)).await.unwrap();
-    assert!(Arc::ptr_eq(&operator, &client.operator));
+    assert!(Arc::ptr_eq(&operator, &client.backend));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -164,13 +164,15 @@ async fn cancelling_internal_lister_releases_http_body_permit() {
 
 #[tokio::test(start_paused = true)]
 async fn readiness_budget_does_not_apply_to_subsequent_io() {
-    let (mut client, calls, _) = client(Mode::SlowAfterReady);
-    client.operator = Arc::new(with_gat_defaults(
-        (*client.operator).clone(),
-        "s3",
-        None,
-        gat_core::settings::NetworkOptions::default(),
-    ));
+    let (client, calls, _) = client(Mode::SlowAfterReady);
+    let client = client.with_test_layer(|op| {
+        with_gat_defaults(
+            op,
+            "s3",
+            None,
+            gat_core::settings::NetworkOptions::default(),
+        )
+    });
     client.check(Duration::from_secs(10)).await.unwrap();
     let started = tokio::time::Instant::now();
     let mut objects = client.enumerate_objects().await.unwrap();

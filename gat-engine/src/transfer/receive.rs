@@ -4,7 +4,7 @@ use crate::remote_executor::RemoteExecutor;
 use gat_core::oid::Oid;
 use gat_io::{
     CacheError, CacheIngest, CachePublication, CacheWriter, ExpectedIngest, RemoteClient,
-    RemoteError,
+    RemoteError, RemoteRead,
 };
 
 #[derive(Debug)]
@@ -31,47 +31,30 @@ impl From<crate::remote_executor::LocalTransferError> for ReceiveError {
     reason = "One body moves through the already-boxed network future; boxing the ingest adds a per-object allocation"
 )]
 enum ReceiveBody {
-    Buffered(Vec<u8>),
+    Buffered { cache: CacheWriter, prefix: Vec<u8> },
     Streaming(CacheIngest),
 }
 
 impl ReceiveBody {
-    fn try_buffer(&mut self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+    fn into_ingest(self) -> Result<CacheIngest, CacheError> {
         match self {
-            Self::Buffered(tiny)
-                if bytes.len() <= gat_io::TRANSFER_CHUNK_SIZE.saturating_sub(tiny.len()) =>
-            {
-                if tiny.is_empty() {
-                    *tiny = bytes;
-                } else {
-                    tiny.extend_from_slice(&bytes);
-                }
-                Ok(())
+            Self::Buffered { cache, prefix } => {
+                let mut ingest = cache.begin_ingest()?;
+                ingest.append(&prefix)?;
+                Ok(ingest)
             }
-            _ => Err(bytes),
+            Self::Streaming(ingest) => Ok(ingest),
         }
     }
 
-    // Called on the local worker: crossing the threshold transfers the prefix
-    // into the ingest once, and later chunks reuse the same ingest.
-    fn append(self, cache: &CacheWriter, bytes: &[u8]) -> Result<Self, CacheError> {
-        let mut ingest = match self {
-            Self::Buffered(prefix) => {
-                let mut ingest = cache.begin_ingest()?;
-                ingest.append(&prefix)?;
-                ingest
-            }
-            Self::Streaming(ingest) => ingest,
-        };
+    fn append(self, bytes: &[u8]) -> Result<Self, CacheError> {
+        let mut ingest = self.into_ingest()?;
         ingest.append(bytes)?;
         Ok(Self::Streaming(ingest))
     }
 
-    fn finish(self, cache: &CacheWriter, oid: Oid) -> Result<ExpectedIngest, CacheError> {
-        match self {
-            Self::Buffered(bytes) => cache.ingest_expected(oid, std::io::Cursor::new(bytes)),
-            Self::Streaming(ingest) => ingest.finish(oid),
-        }
+    fn finish(self, oid: Oid) -> Result<ExpectedIngest, CacheError> {
+        self.into_ingest()?.finish(oid)
     }
 }
 
@@ -114,60 +97,86 @@ async fn receive_network(
         .await
         .map_err(|()| ReceiveError::Cancelled)?
         .map_err(ReceiveError::Remote)?;
-    // Select the tiny path from actual bytes, without metadata discovery.
-    let mut body = ReceiveBody::Buffered(Vec::new());
-    let mut next = executor
-        .cancellable(reader.next())
-        .await
-        .map_err(|()| ReceiveError::Cancelled)?
-        .map_err(ReceiveError::Remote)?;
+    // A short first chunk already reached EOF. Otherwise keep the first
+    // chunk in memory until a second chunk proves staging is needed.
+    let first = read_chunk(executor, &mut reader, Vec::new())
+        .await?
+        .unwrap_or_default();
+    let mut next = if first.len() == gat_io::TRANSFER_CHUNK_SIZE {
+        read_chunk(executor, &mut reader, Vec::new()).await?
+    } else {
+        None
+    };
+    let mut body = ReceiveBody::Buffered {
+        cache,
+        prefix: first,
+    };
+    let mut spare = Vec::new();
+    let mut tail = None;
     while let Some(bytes) = next {
-        let bytes = match body.try_buffer(bytes) {
-            Ok(()) => {
-                next = executor
-                    .cancellable(reader.next())
-                    .await
-                    .map_err(|()| ReceiveError::Cancelled)?
-                    .map_err(ReceiveError::Remote)?;
-                continue;
-            }
-            Err(bytes) => bytes,
-        };
-        let writer = cache.clone();
-        let (read, appended) = RemoteExecutor::overlap_transfer(
-            async {
+        // A short chunk has already consumed EOF. Publish it in the same
+        // local task that appends it, without scheduling another read.
+        if bytes.len() < gat_io::TRANSFER_CHUNK_SIZE {
+            tail = Some(bytes);
+            break;
+        }
+        let (read, (appended, returned)) =
+            RemoteExecutor::overlap_transfer(read_chunk(executor, &mut reader, spare), async {
                 executor
-                    .cancellable(reader.next())
-                    .await
-                    .map_err(|()| ReceiveError::Cancelled)?
-                    .map_err(ReceiveError::Remote)
-            },
-            async {
-                executor
-                    .local_transfer(move || body.append(&writer, &bytes))
+                    .local_transfer(move || {
+                        let appended = body.append(&bytes)?;
+                        Ok::<_, CacheError>((appended, bytes))
+                    })
                     .await
                     .map_err(ReceiveError::from)?
                     .map_err(ReceiveError::Cache)
-            },
-        )
-        .await?;
+            })
+            .await?;
         body = appended;
+        spare = returned;
         next = read;
     }
+    drop(spare);
     drop(reader);
-    publish_received(executor, cache, oid, body).await
+    publish_received(executor, oid, body, tail).await
+}
+
+async fn read_chunk(
+    executor: &RemoteExecutor,
+    reader: &mut RemoteRead,
+    buffer: Vec<u8>,
+) -> Result<Option<Vec<u8>>, ReceiveError> {
+    executor
+        .cancellable(reader.next_into(buffer))
+        .await
+        .map_err(|()| ReceiveError::Cancelled)?
+        .map_err(ReceiveError::Remote)
 }
 
 // Keep the completed body owned through cancellation-aware local admission and
 // durability work. No remote response remains live at this boundary.
 async fn publish_received(
     executor: &RemoteExecutor,
-    cache: CacheWriter,
     oid: Oid,
     body: ReceiveBody,
+    tail: Option<Vec<u8>>,
 ) -> Result<CachePublication, ReceiveError> {
+    let tail = tail.map(|bytes| (bytes, executor.cancellation()));
     let result = executor
-        .local_transfer(move || body.finish(&cache, oid).map_err(ReceiveError::Cache))
+        .local_transfer(move || {
+            let body = if let Some((tail, cancellation)) = tail {
+                let body = body.append(&tail).map_err(ReceiveError::Cache)?;
+                // Preserve the cancellation boundary between staging the
+                // final chunk and starting publication.
+                if cancellation.is_cancelled() {
+                    return Err(ReceiveError::Cancelled);
+                }
+                body
+            } else {
+                body
+            };
+            body.finish(oid).map_err(ReceiveError::Cache)
+        })
         .await
         .map_err(ReceiveError::from)??;
     received_result(result)
@@ -196,26 +205,20 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cache =
                 gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
-            let writer = cache.writer();
             let bytes: Vec<u8> = (0..=250).cycle().take(size).collect();
             let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
-            let mut body = ReceiveBody::Buffered(Vec::new());
-            let mut received = 0;
-            for chunk in bytes.chunks(gat_io::TRANSFER_CHUNK_SIZE) {
-                received += chunk.len();
-                if let Err(chunk) = body.try_buffer(chunk.to_vec()) {
-                    body = body.append(&writer, &chunk).unwrap();
-                }
-                assert_eq!(
-                    matches!(body, ReceiveBody::Buffered(_)),
-                    received <= gat_io::TRANSFER_CHUNK_SIZE,
-                );
-                if received <= gat_io::TRANSFER_CHUNK_SIZE {
-                    assert!(!cache.display_path().exists());
-                }
+            let mut chunks = bytes.chunks(gat_io::TRANSFER_CHUNK_SIZE);
+            let mut body = ReceiveBody::Buffered {
+                cache: cache.writer(),
+                prefix: chunks.next().unwrap_or_default().to_vec(),
+            };
+            assert!(!cache.display_path().exists());
+            for chunk in chunks {
+                body = body.append(chunk).unwrap();
+                assert!(matches!(body, ReceiveBody::Streaming(_)));
             }
             assert!(matches!(
-                body.finish(&writer, oid).unwrap(),
+                body.finish(oid).unwrap(),
                 ExpectedIngest::Published { .. }
             ));
             assert_eq!(
@@ -223,6 +226,69 @@ mod tests {
                 gat_io::ObjectVerification::Valid
             );
         }
+    }
+
+    #[test]
+    fn buffered_body_checks_identity_before_syncing_or_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let before = gat_io::cache_sync_all_call_count();
+
+        assert!(matches!(
+            ReceiveBody::Buffered {
+                cache: cache.writer(),
+                prefix: b"wrong".to_vec(),
+            }
+            .finish(oid)
+            .unwrap(),
+            ExpectedIngest::HashMismatch { .. }
+        ));
+        assert_eq!(gat_io::cache_sync_all_call_count(), before);
+        assert!(!cache.presence().contains(&oid));
+
+        assert!(matches!(
+            ReceiveBody::Buffered {
+                cache: cache.writer(),
+                prefix: b"payload".to_vec(),
+            }
+            .finish(oid)
+            .unwrap(),
+            ExpectedIngest::Published { .. }
+        ));
+        assert_eq!(gat_io::cache_sync_all_call_count(), before + 1);
+        assert!(cache.presence().contains(&oid));
+    }
+
+    #[test]
+    fn final_short_chunk_is_staged_and_published_by_one_worker() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
+        let prefix = vec![42; gat_io::TRANSFER_CHUNK_SIZE];
+        let tail = b"final bytes";
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&prefix);
+        hasher.update(tail);
+        let oid = Oid::from_bytes(*hasher.finalize().as_bytes());
+
+        runtime
+            .block_on(publish_received(
+                &executor,
+                oid,
+                ReceiveBody::Buffered {
+                    cache: cache.writer(),
+                    prefix,
+                },
+                Some(tail.to_vec()),
+            ))
+            .unwrap();
+        assert_eq!(executor.local_submissions(), 1);
+        assert_eq!(
+            cache.open_client().verify(&oid).unwrap(),
+            gat_io::ObjectVerification::Valid
+        );
     }
 
     #[test]
@@ -358,7 +424,10 @@ mod tests {
                         assert_eq!(std::fs::read_dir(cache.display_path()).unwrap().count(), 1);
                         ReceiveBody::Streaming(ingest)
                     } else {
-                        ReceiveBody::Buffered(bytes)
+                        ReceiveBody::Buffered {
+                            cache: cache.writer(),
+                            prefix: bytes,
+                        }
                     };
                     let (started, running) = tokio::sync::oneshot::channel();
                     let (release, released) = std::sync::mpsc::channel();
@@ -367,7 +436,7 @@ mod tests {
                         released.recv().unwrap();
                     });
                     running.await.unwrap();
-                    let publication = publish_received(&executor, cache.writer(), oid, body);
+                    let publication = publish_received(&executor, oid, body, None);
                     tokio::pin!(publication);
                     if queued {
                         assert!(futures::poll!(&mut publication).is_pending());

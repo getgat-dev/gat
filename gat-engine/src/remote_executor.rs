@@ -268,22 +268,18 @@ impl RemoteExecutor {
         job: F,
         cancelled: impl Fn() -> E,
         observer: &mut impl TransferObserver<Result<R, E>>,
-    ) -> Vec<Result<R, E>>
+    ) -> Vec<Option<Result<R, E>>>
     where
         F: Fn(&RemoteHandle, &T) -> Fut,
         Fut: Future<Output = Result<R, E>>,
     {
-        tokio::runtime::Handle::current()
-            .block_on(self.run_transfer_window_until(
-                jobs,
-                job,
-                |_| false,
-                Some(&|| Err(cancelled())),
-                observer,
-            ))
-            .into_iter()
-            .map(|result| result.expect("every repair job completes or is cancelled"))
-            .collect()
+        tokio::runtime::Handle::current().block_on(self.run_transfer_window_until(
+            jobs,
+            job,
+            |_| false,
+            Some(&|| Err(cancelled())),
+            observer,
+        ))
     }
 
     pub(crate) fn run_download_window<T, F, Fut, R, E>(

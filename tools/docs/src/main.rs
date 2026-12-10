@@ -11,7 +11,7 @@
 mod docs;
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Command, CommandFactory, Parser};
+use clap::{ArgAction, Command, CommandFactory, FromArgMatches, Parser};
 use docs::{COMMAND_DOCS, CommandDoc, CommandExample};
 use gat::cli;
 use gat::lifecycle;
@@ -115,9 +115,11 @@ fn command_docs_map_from(
     Ok(docs)
 }
 
-fn validate_command_docs(root: &Command) -> Result<()> {
-    let commands = command_map(root);
-    let docs = command_docs_map()?;
+fn validate_command_docs(
+    root: &Command,
+    commands: &BTreeMap<String, &Command>,
+    docs: &BTreeMap<&str, &CommandDoc>,
+) -> Result<()> {
     let command_paths = commands.keys().map(String::as_str).collect::<BTreeSet<_>>();
     let doc_paths = docs.keys().copied().collect::<BTreeSet<_>>();
     let mut problems = Vec::new();
@@ -216,9 +218,9 @@ fn validate_command_docs(root: &Command) -> Result<()> {
         Ok(())
     }
 
-    validate_config_docs(&commands)?;
+    validate_config_docs(commands)?;
 
-    for (path, command) in &commands {
+    for (path, command) in commands {
         if command.get_about().is_none() {
             problems.push(format!("missing description:   gat {path}"));
         }
@@ -250,19 +252,6 @@ fn validate_command_docs(root: &Command) -> Result<()> {
             validate_example(root, doc.path, example).with_context(|| {
                 format!("invalid example under gat {}: {}", doc.path, example.title)
             })?;
-        }
-        if let Some(command) = commands.get(doc.path) {
-            expand_checked_references(doc.overview, &commands)
-                .with_context(|| format!("invalid reference in gat {} overview", doc.path))?;
-            for example in doc.examples {
-                expand_checked_references(example.explanation, &commands).with_context(|| {
-                    format!(
-                        "invalid reference in gat {} example {}",
-                        doc.path, example.title
-                    )
-                })?;
-            }
-            let _ = command;
         }
     }
 
@@ -342,6 +331,7 @@ fn shell_arg(arg: &str) -> String {
 }
 
 fn render_examples(
+    path: &str,
     examples: &[CommandExample],
     commands: &BTreeMap<String, &Command>,
     out: &mut String,
@@ -354,7 +344,11 @@ fn render_examples(
             out.push_str(&format!("<Tab title=\"{}\">\n\n", example.title));
         }
         if !example.explanation.is_empty() {
-            out.push_str(&expand_checked_references(example.explanation, commands)?);
+            let explanation = expand_checked_references(example.explanation, commands)
+                .with_context(|| {
+                    format!("invalid reference in gat {path} example {}", example.title)
+                })?;
+            out.push_str(&explanation);
             out.push_str("\n\n");
         }
         let argv = example
@@ -443,7 +437,7 @@ fn expand_checked_references(
 }
 
 fn parsed_command_path(root: &Command, argv: &[&str]) -> Result<String> {
-    let matches = root
+    let mut matches = root
         .clone()
         .try_get_matches_from(std::iter::once("gat").chain(argv.iter().copied()))?;
     let mut path = Vec::new();
@@ -452,11 +446,12 @@ fn parsed_command_path(root: &Command, argv: &[&str]) -> Result<String> {
         path.push(name);
         current = sub;
     }
-    Ok(path.join(" "))
+    let path = path.join(" ");
+    cli::Cli::from_arg_matches_mut(&mut matches)?;
+    Ok(path)
 }
 
 fn validate_example(root: &Command, owner: &str, example: &CommandExample) -> Result<()> {
-    cli::Cli::try_parse_from(std::iter::once("gat").chain(example.argv.iter().copied()))?;
     let parsed = parsed_command_path(root, example.argv)?;
     if parsed != owner {
         bail!("example resolves to gat {parsed}, expected gat {owner}");
@@ -480,15 +475,17 @@ fn render_command_page(
     for warning in &doc_page.warnings {
         render_warning(&warning.text, &mut body);
     }
-    body.push_str(expand_checked_references(doc.overview, commands)?.trim());
-    if !doc.overview.trim().is_empty() {
+    let overview = expand_checked_references(doc.overview, commands)
+        .with_context(|| format!("invalid reference in gat {top_path} overview"))?;
+    if !overview.trim().is_empty() {
+        body.push_str(overview.trim());
         body.push_str("\n\n");
     }
     body.push_str("## Usage\n\n");
     body.push_str(&render_usage(command));
     if !doc.examples.is_empty() {
         body.push_str("\n## Examples\n\n");
-        render_examples(doc.examples, commands, &mut body)?;
+        render_examples(top_path, doc.examples, commands, &mut body)?;
     }
 
     if real_subcommands(command).next().is_some() {
@@ -510,7 +507,8 @@ fn render_command_page(
         let heading = "#".repeat(depth);
         body.push_str(&format!("{heading} gat {path}\n\n"));
         let sub_doc = docs[path.as_str()];
-        let overview = expand_checked_references(sub_doc.overview, commands)?;
+        let overview = expand_checked_references(sub_doc.overview, commands)
+            .with_context(|| format!("invalid reference in gat {path} overview"))?;
         if overview.trim().is_empty() {
             body.push_str(
                 &subcommand
@@ -525,7 +523,7 @@ fn render_command_page(
         body.push_str(&format!("{} Usage\n\n", "#".repeat(depth + 1)));
         body.push_str(&render_usage(subcommand));
         body.push_str(&format!("\n{} Examples\n\n", "#".repeat(depth + 1)));
-        render_examples(sub_doc.examples, commands, &mut body)?;
+        render_examples(path, sub_doc.examples, commands, &mut body)?;
     }
 
     Ok(render_mdx(
@@ -1128,9 +1126,9 @@ fn render_configuration_mdx(commands: &BTreeMap<String, &Command>) -> Result<Str
 fn generate_docs(docs_dir: &Path) -> Result<GeneratedDocs> {
     let mut root = cli::Cli::command();
     root.build();
-    validate_command_docs(&root)?;
     let commands = command_map(&root);
     let docs = command_docs_map()?;
+    validate_command_docs(&root, &commands, &docs)?;
     let mut generated = GeneratedDocs::default();
     let mut pages = Vec::new();
 
@@ -1159,28 +1157,56 @@ fn generate_docs(docs_dir: &Path) -> Result<GeneratedDocs> {
     Ok(generated)
 }
 
-fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
-    let expected_commands = generated
-        .files
-        .keys()
-        .filter(|path| path.starts_with("commands"))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let commands_dir = docs_dir.join("commands");
-    if commands_dir.exists() {
-        for entry in fs::read_dir(&commands_dir).context("read docs/commands")? {
-            let entry = entry?;
-            let path = PathBuf::from("commands").join(entry.file_name());
-            if entry.path().extension().is_some_and(|ext| ext == "mdx")
-                && !expected_commands.contains(&path)
-            {
-                fs::remove_file(entry.path())
-                    .with_context(|| format!("remove stale {}", entry.path().display()))?;
-            }
+fn stale_command_pages(docs_dir: &Path, generated: &GeneratedDocs) -> Result<Vec<PathBuf>> {
+    let commands = Path::new("commands");
+    let entries = match fs::read_dir(docs_dir.join(commands)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).context("read docs/commands"),
+    };
+    let mut stale = Vec::new();
+    for entry in entries {
+        let relative = commands.join(entry?.file_name());
+        if relative.extension().is_some_and(|ext| ext == "mdx")
+            && !generated.files.contains_key(&relative)
+        {
+            stale.push(relative);
         }
     }
+    stale.sort_unstable();
+    Ok(stale)
+}
+
+fn artifact_matches(path: &Path, mut expected: &[u8], buffer: &mut [u8]) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)?;
+    loop {
+        let count = match file.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(expected.is_empty());
+        }
+        let Some(rest) = expected.strip_prefix(&buffer[..count]) else {
+            return Ok(false);
+        };
+        expected = rest;
+    }
+}
+
+fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
+    for stale in stale_command_pages(docs_dir, generated)? {
+        let path = docs_dir.join(stale);
+        fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
+    }
+    let mut buffer = [0; 8192];
     for (relative, content) in &generated.files {
         let path = docs_dir.join(relative);
+        if artifact_matches(&path, content.as_bytes(), &mut buffer).unwrap_or(false) {
+            continue;
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
@@ -1190,35 +1216,21 @@ fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
 }
 
 fn check_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
+    let mut buffer = [0; 8192];
     let mut problems = Vec::new();
     for (relative, expected) in &generated.files {
         let path = docs_dir.join(relative);
-        match fs::read_to_string(&path) {
-            Ok(actual) if actual == *expected => {}
-            Ok(_) => problems.push(format!("changed: {}", path.display())),
+        match artifact_matches(&path, expected.as_bytes(), &mut buffer) {
+            Ok(true) => {}
+            Ok(false) => problems.push(format!("changed: {}", path.display())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 problems.push(format!("missing: {}", path.display()));
             }
             Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         }
     }
-    let expected_commands = generated
-        .files
-        .keys()
-        .filter(|path| path.starts_with("commands"))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let commands_dir = docs_dir.join("commands");
-    if commands_dir.exists() {
-        for entry in fs::read_dir(&commands_dir).context("read docs/commands")? {
-            let entry = entry?;
-            let relative = PathBuf::from("commands").join(entry.file_name());
-            if entry.path().extension().is_some_and(|ext| ext == "mdx")
-                && !expected_commands.contains(&relative)
-            {
-                problems.push(format!("stale:   {}", entry.path().display()));
-            }
-        }
+    for stale in stale_command_pages(docs_dir, generated)? {
+        problems.push(format!("stale:   {}", docs_dir.join(stale).display()));
     }
     if problems.is_empty() {
         Ok(())
@@ -1359,7 +1371,7 @@ mod tests {
             explanation: "Inspect with {{command:remote show}}.",
         }];
         let mut output = String::new();
-        render_examples(&examples, &commands, &mut output).unwrap();
+        render_examples("selection add", &examples, &commands, &mut output).unwrap();
         assert!(
             output.contains("Inspect with [gat remote show](/commands/remote#gat-remote-show).")
         );
@@ -1508,9 +1520,9 @@ mod tests {
                 .chain(arguments.split_whitespace())
                 .chain(std::iter::once(url))
                 .collect::<Vec<_>>();
-            cli::Cli::try_parse_from(std::iter::once("gat").chain(argv.iter().copied()))
+            let path = parsed_command_path(&root, &argv)
                 .unwrap_or_else(|err| panic!("invalid provider example {example}: {err}"));
-            assert_eq!(parsed_command_path(&root, &argv).unwrap(), "remote add");
+            assert_eq!(path, "remote add");
             schemes.insert(url.split_once("://").unwrap().0);
         }
         assert_eq!(
@@ -1537,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn write_and_check_modes_detect_changed_missing_and_stale_files_without_mutating() {
+    fn check_reports_drift_and_write_repairs_only_changed_artifacts() {
         let temp = tempfile::tempdir().unwrap();
         let docs_dir = temp.path();
         fs::write(
@@ -1551,14 +1563,54 @@ mod tests {
 
         let status = docs_dir.join("commands/status.mdx");
         fs::write(&status, "changed").unwrap();
+        let diff = docs_dir.join("commands/diff.mdx");
+        fs::remove_file(&diff).unwrap();
         let stale = docs_dir.join("commands/stale.mdx");
         fs::write(&stale, "stale").unwrap();
+        let assets = docs_dir.join("commands/asset.txt");
+        fs::write(&assets, "keep").unwrap();
+        let nav = docs_dir.join("docs.json");
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&nav)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        let before_nav = fs::metadata(&nav).unwrap().modified().unwrap();
         let before_status = fs::read(&status).unwrap();
         let before_stale = fs::read(&stale).unwrap();
         let err = check_docs(docs_dir, &generated).unwrap_err().to_string();
         assert!(err.contains("changed:"));
+        assert!(err.contains("missing:"));
         assert!(err.contains("stale:"));
         assert_eq!(fs::read(&status).unwrap(), before_status);
         assert_eq!(fs::read(&stale).unwrap(), before_stale);
+        assert!(!diff.exists());
+
+        write_docs(docs_dir, &generated).unwrap();
+        check_docs(docs_dir, &generated).unwrap();
+        assert_eq!(fs::metadata(nav).unwrap().modified().unwrap(), before_nav);
+        assert_eq!(fs::read_to_string(assets).unwrap(), "keep");
+    }
+
+    #[test]
+    fn artifact_comparison_checks_both_contents_and_end_of_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.mdx");
+        let expected = b"abc123";
+        let mut buffer = [0; 4];
+        for (contents, matches) in [
+            (expected.as_slice(), true),
+            (b"abc", false),
+            (b"abc1234", false),
+            (b"abc12\xff", false),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert_eq!(
+                artifact_matches(&path, expected, &mut buffer).unwrap(),
+                matches
+            );
+        }
     }
 }

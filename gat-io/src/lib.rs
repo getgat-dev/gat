@@ -459,6 +459,7 @@ mod atomic;
 mod cache;
 mod config;
 mod directory_sync;
+pub use directory_sync::DirectorySyncWarning;
 mod env;
 mod file_state;
 mod git;

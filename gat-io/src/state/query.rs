@@ -25,6 +25,8 @@
 //!   [`StateStore::desired_any`] are thin wrappers over it for
 //!   callers that need all matching rows or a mere existence answer.
 
+use std::borrow::Cow;
+
 use super::{
     Connection, DesiredRow, DesiredStateWrite, Entry, Result, StateResultExt, StateStore,
     StateStoreError, decode_desired_row, decode_shard_id, descendant_range, params_from_iter,
@@ -54,22 +56,22 @@ pub(crate) enum DesiredSpan<'a> {
 #[derive(Clone, Debug)]
 pub enum CandidateBound<'a> {
     Any,
-    Scope(std::borrow::Cow<'a, str>),
-    Prefix(std::borrow::Cow<'a, str>),
-    Exact(std::borrow::Cow<'a, str>),
+    Scope(Cow<'a, str>),
+    Prefix(Cow<'a, str>),
+    Exact(Cow<'a, str>),
 }
 
 impl<'a> CandidateBound<'a> {
     pub const fn scope(scope: &'a str) -> Self {
-        Self::Scope(std::borrow::Cow::Borrowed(scope))
+        Self::Scope(Cow::Borrowed(scope))
     }
 
     pub const fn prefix(prefix: &'a str) -> Self {
-        Self::Prefix(std::borrow::Cow::Borrowed(prefix))
+        Self::Prefix(Cow::Borrowed(prefix))
     }
 
     pub const fn exact(path: &'a str) -> Self {
-        Self::Exact(std::borrow::Cow::Borrowed(path))
+        Self::Exact(Cow::Borrowed(path))
     }
 }
 
@@ -212,35 +214,20 @@ fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
     if includes.is_empty() {
         return DesiredQuery::in_scope(scope);
     }
-    let mut bounds = Vec::with_capacity(includes.len());
-    for include in includes {
-        match include.bound() {
-            GlobBound::Any => {
-                return DesiredQuery::in_scope(scope);
-            }
-            GlobBound::Exact(path) => {
-                if let Some(scope) = scope {
-                    bounds.push(CandidateBound::Exact(std::borrow::Cow::Owned(join_scope(
-                        scope.as_str(),
-                        path,
-                    ))));
-                } else {
-                    bounds.push(CandidateBound::exact(path));
-                }
-            }
-            GlobBound::Prefix(prefix) => {
-                if let Some(scope) = scope {
-                    bounds.push(CandidateBound::Prefix(std::borrow::Cow::Owned(join_scope(
-                        scope.as_str(),
-                        prefix,
-                    ))));
-                } else {
-                    bounds.push(CandidateBound::prefix(prefix));
-                }
-            }
-        }
+    let qualify = |path| match scope {
+        Some(scope) => Cow::Owned(join_scope(scope.as_str(), path)),
+        None => Cow::Borrowed(path),
+    };
+    let query =
+        DesiredQuery::from_candidate_bounds(includes.iter().map(|include| match include.bound() {
+            GlobBound::Any => CandidateBound::Any,
+            GlobBound::Exact(path) => CandidateBound::Exact(qualify(path)),
+            GlobBound::Prefix(prefix) => CandidateBound::Prefix(qualify(prefix)),
+        }));
+    if matches!(query.span, DesiredSpan::All) {
+        return DesiredQuery::in_scope(scope);
     }
-    DesiredQuery::from_candidate_bounds(bounds)
+    query
 }
 
 fn join_scope(scope: &str, rel: &str) -> String {
@@ -258,18 +245,24 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
         match bound {
             CandidateBound::Any => return DesiredSpan::All,
             CandidateBound::Scope(scope) => {
-                let scope = scope.as_ref();
-                let scope = scope.strip_suffix('/').unwrap_or(scope);
-                exact.push(scope.to_string());
-                ranges.push(LexicalRange::for_prefix(&format!("{scope}/")));
+                let mut scope = scope.into_owned();
+                if scope.ends_with('/') {
+                    scope.pop();
+                }
+                let (lower, upper) = descendant_range(&scope);
+                exact.push(scope);
+                ranges.push(LexicalRange {
+                    lower,
+                    upper: Some(upper),
+                });
             }
             CandidateBound::Prefix(prefix) => {
                 if prefix.is_empty() {
                     return DesiredSpan::All;
                 }
-                ranges.push(LexicalRange::for_prefix(prefix.as_ref()));
+                ranges.push(LexicalRange::for_prefix(prefix));
             }
-            CandidateBound::Exact(path) => exact.push(path.to_string()),
+            CandidateBound::Exact(path) => exact.push(path.into_owned()),
         }
     }
 
@@ -284,11 +277,10 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
 }
 
 impl LexicalRange {
-    fn for_prefix(prefix: &str) -> Self {
-        Self {
-            lower: prefix.to_string(),
-            upper: lexical_prefix_upper(prefix),
-        }
+    fn for_prefix(prefix: impl Into<String>) -> Self {
+        let lower = prefix.into();
+        let upper = lexical_prefix_upper(&lower);
+        Self { lower, upper }
     }
 }
 
@@ -356,27 +348,16 @@ fn cmp_upper(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
 fn retain_uncovered_exacts(exact: &mut Vec<String>, ranges: &[LexicalRange]) {
     let mut range_idx = 0;
     exact.retain(|path| {
-        while range_idx < ranges.len() {
-            let past = match &ranges[range_idx].upper {
-                Some(upper) => path.as_str() >= upper.as_str(),
-                None => false,
-            };
-            if !past {
-                break;
-            }
+        while ranges
+            .get(range_idx)
+            .and_then(|range| range.upper.as_ref())
+            .is_some_and(|upper| path >= upper)
+        {
             range_idx += 1;
         }
-        match ranges.get(range_idx) {
-            Some(range) => {
-                let covered = path.as_str() >= range.lower.as_str()
-                    && match &range.upper {
-                        None => true,
-                        Some(upper) => path.as_str() < upper.as_str(),
-                    };
-                !covered
-            }
-            None => true,
-        }
+        ranges
+            .get(range_idx)
+            .is_none_or(|range| path < &range.lower)
     });
 }
 
@@ -474,23 +455,17 @@ fn lexical_range_sql(
 /// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`,
 /// optionally shard-restricted, ordered so the concatenation of chunks
 /// over a globally sorted path list stays globally sorted.
-fn exact_chunk_sql(
-    chunk: &[&str],
-    shard_id: Option<&str>,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let placeholders = sql_placeholders("?", chunk.len());
+fn exact_chunk_sql(chunk_len: usize, restrict_shard: bool) -> String {
+    let placeholders = sql_placeholders("?", chunk_len);
     let mut sql = format!(
         "SELECT path, desired_oid FROM state
          WHERE desired_oid IS NOT NULL AND path IN ({placeholders})"
     );
-    let mut params: Vec<rusqlite::types::Value> =
-        chunk.iter().map(|p| (*p).to_string().into()).collect();
-    if let Some(shard_id) = shard_id {
+    if restrict_shard {
         sql.push_str(" AND desired_shard_id = ?");
-        params.push(shard_id.to_string().into());
     }
     sql.push_str(" ORDER BY path");
-    (sql, params)
+    sql
 }
 
 /// A `path`-ordered cursor over desired-state rows, produced by
@@ -504,6 +479,7 @@ pub struct DesiredRows<'a> {
 }
 
 enum RowSource<'a> {
+    Empty,
     /// A single prepared statement's live result set (`All`/`Scope`).
     Range(rusqlite::Rows<'a>),
     /// A chunked exact lookup: `SQLite`'s bind-variable limit forces more
@@ -511,46 +487,61 @@ enum RowSource<'a> {
     /// borrows the statement that produced it, so each chunk is drained
     /// into a bounded buffer before the next one is prepared. Peak memory
     /// stays at one chunk regardless of how many paths were requested.
-    Exact(ExactCursor<'a>),
+    Exact(ExactCursor<'a, &'a str>),
     /// A [`DesiredSpan::Union`]'s coalesced ranges and exact chunks,
     /// merged across multiple bounded statements (see [`UnionCursor`]).
     Union(Box<UnionCursor<'a>>),
 }
 
-struct ExactCursor<'a> {
+/// A sorted, deduplicated list of borrowed paths or owned union points,
+/// read in bounded chunks. A union can check the next possible path
+/// without opening a statement.
+struct ExactCursor<'a, P> {
     conn: &'a Connection,
     shard_id: Option<&'a str>,
-    /// Requested paths, sorted and deduplicated, so chunk-by-chunk
-    /// draining yields globally `path`-ordered rows exactly as the
-    /// single-statement spans do.
-    paths: Vec<&'a str>,
+    paths: Vec<P>,
     next: usize,
     buffer: std::vec::IntoIter<DesiredRow>,
 }
 
-impl ExactCursor<'_> {
-    fn next_row(&mut self) -> Result<Option<DesiredRow>> {
-        loop {
-            if let Some(row) = self.buffer.next() {
-                return Ok(Some(row));
-            }
-            if self.next >= self.paths.len() {
-                return Ok(None);
-            }
+impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
+    fn new(conn: &'a Connection, shard_id: Option<&'a str>, paths: Vec<P>) -> Self {
+        Self {
+            conn,
+            shard_id,
+            paths,
+            next: 0,
+            buffer: Vec::new().into_iter(),
+        }
+    }
+
+    fn buffered(&self) -> Option<&DesiredRow> {
+        self.buffer.as_slice().first()
+    }
+
+    fn lower_bound(&self) -> Option<&str> {
+        self.buffered()
+            .map(|row| row.path.as_str())
+            .or_else(|| self.paths.get(self.next).map(AsRef::as_ref))
+    }
+
+    fn fill(&mut self, prepare_context: &'static str, query_context: &'static str) -> Result<()> {
+        while self.buffered().is_none() && self.next < self.paths.len() {
             let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
             let chunk = &self.paths[self.next..end];
             self.next = end;
-            let (sql, params) = exact_chunk_sql(chunk, self.shard_id);
+            let sql = exact_chunk_sql(chunk.len(), self.shard_id.is_some());
+            let params = chunk.iter().map(AsRef::as_ref).chain(self.shard_id);
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_sql_statement_prepared();
             let mut stmt = self
                 .conn
-                .prepare(&sql)
-                .state_context("preparing desired-state exact cursor")?;
+                .prepare_cached(&sql)
+                .state_context(prepare_context)?;
             let mut rows = stmt
-                .query(params_from_iter(params.iter()))
-                .state_context("querying desired-state exact rows")?;
-            let mut decoded = Vec::with_capacity(chunk.len());
+                .query(params_from_iter(params))
+                .state_context(query_context)?;
+            let mut decoded = Vec::new();
             while let Some(row) = rows.next().state_context("reading desired-state row")? {
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_candidate_row_visited();
@@ -558,6 +549,7 @@ impl ExactCursor<'_> {
             }
             self.buffer = decoded.into_iter();
         }
+        Ok(())
     }
 }
 
@@ -626,7 +618,7 @@ impl RangeStream<'_> {
             test_support::record_sql_statement_prepared();
             let mut stmt = self
                 .conn
-                .prepare(&sql)
+                .prepare_cached(&sql)
                 .state_context("preparing desired-state union range cursor")?;
             let mut rows = stmt
                 .query(params_from_iter(params.iter()))
@@ -669,96 +661,12 @@ impl RangeStream<'_> {
     }
 }
 
-/// The exact half of a [`DesiredSpan::Union`] plan: [`span_from_bounds`]
-/// has already sorted `exact` (and dropped points a range already
-/// covers), so draining it one bounded `IN (...)` chunk at a time keeps
-/// the stream globally `path`-ordered exactly like [`ExactCursor`],
-/// without cloning `plan.exact`'s strings into a fresh owned chunk --
-/// only borrowed `&str` slices are built per chunk for binding.
-struct ExactStream<'a> {
-    conn: &'a Connection,
-    shard_id: Option<&'a str>,
-    paths: Vec<String>,
-    next: usize,
-    buffer: std::vec::IntoIter<DesiredRow>,
-    peeked: Option<DesiredRow>,
-}
-
-impl ExactStream<'_> {
-    fn advance(&mut self) -> Result<()> {
-        if self.peeked.is_some() {
-            return Ok(());
-        }
-        loop {
-            if let Some(row) = self.buffer.next() {
-                self.peeked = Some(row);
-                return Ok(());
-            }
-            if self.next >= self.paths.len() {
-                return Ok(());
-            }
-            let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
-            let refs: Vec<&str> = self.paths[self.next..end]
-                .iter()
-                .map(String::as_str)
-                .collect();
-            self.next = end;
-            let (sql, params) = exact_chunk_sql(&refs, self.shard_id);
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_sql_statement_prepared();
-            let mut stmt = self
-                .conn
-                .prepare(&sql)
-                .state_context("preparing desired-state union exact cursor")?;
-            let mut rows = stmt
-                .query(params_from_iter(params.iter()))
-                .state_context("querying desired-state union exact rows")?;
-            let mut decoded = Vec::new();
-            while let Some(row) = rows.next().state_context("reading desired-state row")? {
-                #[cfg(any(test, feature = "test-support"))]
-                test_support::record_candidate_row_visited();
-                decoded.push(decode_desired_row(row)?);
-            }
-            self.buffer = decoded.into_iter();
-        }
-    }
-
-    /// A cheap lower bound on the path this stream's next row (if any)
-    /// could have, without preparing or advancing any statement -- see
-    /// [`RangeStream::lower_bound`] for why this lets
-    /// [`UnionCursor::next_row`] stay lazy.
-    fn lower_bound(&self) -> Option<&str> {
-        if let Some(row) = &self.peeked {
-            return Some(row.path.as_str());
-        }
-        if let Some(row) = self.buffer.as_slice().first() {
-            return Some(row.path.as_str());
-        }
-        self.paths.get(self.next).map(String::as_str)
-    }
-}
-
-/// A [`DesiredSpan::Union`] plan's candidate rows, merged in global
-/// `path` order across exactly two ordered streams -- [`RangeStream`]
-/// and [`ExactStream`] -- rather than one source per bound. Because
-/// [`span_from_bounds`] already sorted/coalesced the ranges and sorted
-/// the exacts, comparing just these two current heads is enough to
-/// preserve global order and uniqueness (ranges and exacts are
-/// disjoint by construction). This keeps the cursor lazy and its memory
-/// independent of how many disjoint ranges or exact points a plan has:
-/// [`Self::open`] does not touch either stream at all, and
-/// [`Self::next_row`] only advances a stream once its own cheap
-/// [`RangeStream::lower_bound`]/[`ExactStream::lower_bound`] shows it
-/// could actually hold the next logical row -- never unconditionally --
-/// so a sparse side (an early exact hit followed by many empty ranges,
-/// or an early range hit followed by many empty exact chunks) never
-/// forces the other, irrelevant side to prepare a statement just to be
-/// compared against. Comparing by reference (rather than a
-/// `BinaryHeap<(String, usize)>` keyed on cloned paths) also avoids an
-/// extra path allocation per candidate.
+/// Merges disjoint range and exact results in path order. A stream's lower
+/// bound lets the cursor yield a buffered row without fetching from a
+/// stream that can only contain later paths.
 pub(crate) struct UnionCursor<'a> {
     ranges: RangeStream<'a>,
-    exact: ExactStream<'a>,
+    exact: ExactCursor<'a, String>,
 }
 
 impl<'a> UnionCursor<'a> {
@@ -772,29 +680,10 @@ impl<'a> UnionCursor<'a> {
             buffer: Vec::new().into_iter(),
             peeked: None,
         };
-        let exact = ExactStream {
-            conn,
-            shard_id,
-            paths: plan.exact,
-            next: 0,
-            buffer: Vec::new().into_iter(),
-            peeked: None,
-        };
+        let exact = ExactCursor::new(conn, shard_id, plan.exact);
         Self { ranges, exact }
     }
 
-    /// Yield the next logical row in global `path` order, advancing only
-    /// whichever stream could actually contain it. Each iteration reads
-    /// both streams' cheap [`RangeStream::lower_bound`]/
-    /// [`ExactStream::lower_bound`] first (no statement preparation, no
-    /// fetch); if one side already has a peeked row that is proven
-    /// minimal (`<=` the other side's lower bound, actual or estimated),
-    /// it is returned immediately without ever touching the other
-    /// stream. Otherwise the side whose bound is smaller is advanced --
-    /// turning its estimate into an actual row -- and the loop
-    /// re-evaluates; this converges in at most one extra iteration per
-    /// side, since each iteration either returns or moves exactly one
-    /// stream from "not yet peeked" to "peeked".
     fn next_row(&mut self) -> Result<Option<DesiredRow>> {
         loop {
             let ranges_bound = self.ranges.lower_bound();
@@ -806,24 +695,31 @@ impl<'a> UnionCursor<'a> {
                     return Ok(self.ranges.peeked.take());
                 }
                 (None, Some(_)) => {
-                    self.exact.advance()?;
-                    return Ok(self.exact.peeked.take());
+                    self.fill_exact()?;
+                    return Ok(self.exact.buffer.next());
                 }
                 (Some(rb), Some(eb)) => {
                     if self.ranges.peeked.is_some() && rb <= eb {
                         return Ok(self.ranges.peeked.take());
                     }
-                    if self.exact.peeked.is_some() && eb <= rb {
-                        return Ok(self.exact.peeked.take());
+                    if self.exact.buffered().is_some() && eb <= rb {
+                        return Ok(self.exact.buffer.next());
                     }
                     if rb <= eb {
                         self.ranges.advance()?;
                     } else {
-                        self.exact.advance()?;
+                        self.fill_exact()?;
                     }
                 }
             }
         }
+    }
+
+    fn fill_exact(&mut self) -> Result<()> {
+        self.exact.fill(
+            "preparing desired-state union exact cursor",
+            "querying desired-state union exact rows",
+        )
     }
 }
 
@@ -836,6 +732,7 @@ impl DesiredRows<'_> {
     pub fn next(&mut self) -> Result<Option<DesiredRow>> {
         loop {
             let row = match &mut self.source {
+                RowSource::Empty => return Ok(None),
                 RowSource::Range(rows) => {
                     match rows.next().state_context("reading desired-state row")? {
                         None => return Ok(None),
@@ -846,17 +743,23 @@ impl DesiredRows<'_> {
                         }
                     }
                 }
-                // `ExactCursor`/`RangeStream`/`ExactStream` already record
+                // `ExactCursor` and `RangeStream` already record
                 // each raw SQLite row as it is decoded off a statement, at
                 // actual storage-row consumption time rather than here --
                 // buffering a whole chunk/page ahead of yielding it as a
                 // logical row would otherwise let the counter understate
                 // (or mistime) how much storage work an early exit like
                 // `desired_any()` actually did.
-                RowSource::Exact(cursor) => match cursor.next_row()? {
-                    None => return Ok(None),
-                    Some(row) => row,
-                },
+                RowSource::Exact(cursor) => {
+                    cursor.fill(
+                        "preparing desired-state exact cursor",
+                        "querying desired-state exact rows",
+                    )?;
+                    let Some(row) = cursor.buffer.next() else {
+                        return Ok(None);
+                    };
+                    row
+                }
                 RowSource::Union(cursor) => match cursor.next_row()? {
                     None => return Ok(None),
                     Some(row) => row,
@@ -885,13 +788,7 @@ where
     test_support::record_desired_rows_call();
     match query.span {
         DesiredSpan::Empty => f(DesiredRows {
-            source: RowSource::Exact(ExactCursor {
-                conn,
-                shard_id: query.shard_id,
-                paths: Vec::new(),
-                next: 0,
-                buffer: Vec::new().into_iter(),
-            }),
+            source: RowSource::Empty,
             residual: query.residual,
         }),
         DesiredSpan::Exact(paths) => {
@@ -902,13 +799,7 @@ where
             sorted.sort_unstable();
             sorted.dedup();
             f(DesiredRows {
-                source: RowSource::Exact(ExactCursor {
-                    conn,
-                    shard_id: query.shard_id,
-                    paths: sorted,
-                    next: 0,
-                    buffer: Vec::new().into_iter(),
-                }),
+                source: RowSource::Exact(ExactCursor::new(conn, query.shard_id, sorted)),
                 residual: query.residual,
             })
         }
@@ -1962,7 +1853,7 @@ mod tests {
     /// empty `IN (...)` chunks: `UnionCursor::next_row` must see that
     /// the range stream's actual row already sorts before the exact
     /// stream's lower bound (its smallest requested path), so it can
-    /// return without ever calling `ExactStream::advance`, no matter how
+    /// return without ever calling `ExactCursor::fill`, no matter how
     /// many chunks the exact side would otherwise need to exhaust.
     #[test]
     fn desired_any_does_not_touch_many_later_empty_exact_chunks_after_an_early_range_hit() {
@@ -2101,7 +1992,7 @@ mod tests {
 
     #[test]
     fn selection_any_include_does_not_narrow_beyond_scope() {
-        let selection = selection(Some("data"), &["**/*.onnx"], &[]);
+        let selection = selection(Some("data"), &["models/*.bin", "**/*.onnx"], &[]);
         let query = DesiredQuery::for_selection(&selection);
         assert!(matches!(query.span, DesiredSpan::Scope(path) if *path == gp("data")));
     }

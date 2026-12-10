@@ -2,7 +2,7 @@
 //! write terminal rows and their omission marker. Command wording and report
 //! hints belong to `render`; width measurement and styling belong to `terminal`.
 
-use super::layout::{DetailMode, RowSelection};
+use super::layout::{DetailMode, MIN_TWO_COLUMN_WIDTH, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
 
 /// A heading and its present rows are separate blocks in every grouped report.
@@ -17,6 +17,7 @@ pub(super) fn begin_row_section(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn render_rows(
     output: &mut Output<'_>,
     rows: &[rows::ListRow],
@@ -64,10 +65,21 @@ pub(super) fn render_selected_rows(
     stream: Stream,
     selection: RowSelection,
 ) -> Result<(), WriteFailure> {
-    let visible: Vec<_> = rows.take(selection.visible).collect();
+    let layout = output.layout(stream);
+    let columns = layout.columns();
+    let rows = rows.take(selection.visible);
+    if columns.is_some_and(|width| width < MIN_TWO_COLUMN_WIDTH) {
+        for row in rows {
+            let line = ui::list_label(row.path(), row.status(), columns);
+            output.line(stream, format_args!("{line}"))?;
+        }
+        return render_omission(output, stream, columns, selection.omitted);
+    }
+
+    let visible: Vec<_> = rows.collect();
     render_selected_items(
         output,
-        row_items(&visible, output.layout(stream).detail_mode()),
+        row_items(&visible, layout.detail_mode()),
         stream,
         selection,
     )
@@ -90,6 +102,34 @@ pub(super) fn render_selected_items<'a>(
     for line in ui::list_items(items.take(visible), columns) {
         output.line(stream, format_args!("{line}"))?;
     }
+    render_omission(output, stream, columns, omitted)
+}
+
+pub(super) fn render_paths(
+    output: &mut Output<'_>,
+    paths: &[gat_core::lexical_path::GatPath],
+    total: usize,
+    stream: Stream,
+    status: rows::ListStatus,
+) -> Result<(), WriteFailure> {
+    let layout = output.layout(stream);
+    let selection = layout.budget(total).take(total);
+    let visible = selection.visible.min(paths.len());
+    let columns = layout.columns();
+    for path in &paths[..visible] {
+        let label = crate::presentation::UserLine::gat_path(path);
+        let line = ui::list_label(&label, status, columns);
+        output.line(stream, format_args!("{line}"))?;
+    }
+    render_omission(output, stream, columns, total - visible)
+}
+
+fn render_omission(
+    output: &mut Output<'_>,
+    stream: Stream,
+    columns: Option<usize>,
+    omitted: usize,
+) -> Result<(), WriteFailure> {
     if omitted > 0 {
         let marker = format!("(... {omitted} more rows)");
         let marker = ui::dim(&ui::truncate(&marker, columns.unwrap_or(usize::MAX)));
@@ -122,13 +162,18 @@ mod tests {
                 Stream::Stdout => Output::new(&mut writer, &mut unused),
                 Stream::Stderr => Output::new(&mut unused, &mut writer),
             };
+            let layout = crate::output::OutputLayout::bounded(30);
+            output.set_layouts(layout, layout);
+            let mut projected = 0;
             let failure = render_projected_rows(&mut output, [0; 1000].iter(), stream, |_| {
+                projected += 1;
                 rows::ListRow::new(rows::ListStatus::Success, UserLine::authored("file.bin"))
             })
             .unwrap_err();
             assert_eq!(failure.stream, stream);
             assert_eq!(failure.source.kind(), std::io::ErrorKind::BrokenPipe);
             assert_eq!(writer.0, 1);
+            assert_eq!(projected, 1);
             assert!(unused.is_empty());
         }
     }

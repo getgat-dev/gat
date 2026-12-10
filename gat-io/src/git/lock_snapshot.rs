@@ -8,6 +8,7 @@ use gat_core::lock::Lock;
 use gat_core::lock::validated::FilteredRowCursor;
 use gat_core::lock::{LockShardId, LockShardLevels};
 use gat_core::selection::Selection;
+use gix::bstr::ByteSlice;
 
 use super::BoxedSource;
 use crate::RepositoryLayout;
@@ -267,7 +268,10 @@ impl LockSnapshot {
             .index_or_empty()
             .map_err(|source| LockSnapshotError::index(root, "opening git index", source))?;
         let mut shards = Vec::new();
-        for entry in index.entries() {
+        let candidates = index
+            .prefixed_entries(b"gat.lock".as_bstr())
+            .unwrap_or_default();
+        for entry in candidates {
             let path = entry.path(&index);
             if path == "gat.lock" || path.starts_with(b"gat.lock/") {
                 let text = std::str::from_utf8(path).map_err(|source| {
@@ -310,11 +314,8 @@ impl LockSnapshot {
             let tree = commit
                 .tree()
                 .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
-            let entry = tree
-                .lookup_entry_by_path("gat.lock")
-                .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
             let mut shards = Vec::new();
-            if let Some(entry) = entry {
+            if let Some(entry) = tree.find_entry("gat.lock") {
                 if entry.mode().is_tree() {
                     let shard_tree = entry
                         .object()
@@ -467,9 +468,16 @@ impl LockSnapshot {
     pub fn rows_sorted(&self, selection: &Selection) -> Result<Vec<Entry>, LockSnapshotError> {
         let mut entries = Vec::new();
         for shard in &self.shards {
-            entries.extend(self.shard_rows_matching(shard, |path| selection.matches_str(path))?);
+            self.with_shard_rows_pull(shard, selection, |pull| {
+                while let Some(entry) = pull()? {
+                    entries.push(entry);
+                }
+                Ok::<_, LockSnapshotError>(())
+            })?;
         }
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        if self.shards.len() > 1 {
+            entries.sort_by(|left, right| left.path.cmp(&right.path));
+        }
         Ok(entries)
     }
 
@@ -886,6 +894,7 @@ mod ownership_tests {
             gat_core::lock::LockShardLevels::new(1).unwrap(),
         )
         .unwrap();
+        std::fs::write(root.join("gat.lock.backup"), b"not a shard").unwrap();
         git(&root, &["add", "-A"]);
 
         let gix_repo = root;
@@ -894,14 +903,13 @@ mod ownership_tests {
             staged.shard_levels(),
             gat_core::lock::LockShardLevels::new(1).unwrap()
         );
-        let mut paths: Vec<String> = staged
+        let paths: Vec<String> = staged
             .to_lock()
             .unwrap()
             .entries
             .into_iter()
             .map(|e| e.path.to_string())
             .collect();
-        paths.sort();
         assert_eq!(paths, vec!["a.bin", "c.bin", "data/b.bin"]);
         assert_eq!(
             staged.entry_for_path(&gp("c.bin")).unwrap().unwrap().oid,

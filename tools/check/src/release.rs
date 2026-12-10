@@ -3,13 +3,18 @@ use crate::Result;
 use std::{path::Path, process::Command};
 
 fn version(value: &str) -> Result<[u64; 3]> {
-    let parts = value.split('.').collect::<Vec<_>>();
-    if !(2..=3).contains(&parts.len())
+    let invalid = || format!("invalid glibc version: {value}");
+    let mut segments = value.split('.');
+    let (Some(major), Some(minor)) = (segments.next(), segments.next()) else {
+        return Err(invalid().into());
+    };
+    let parts = [major, minor, segments.next().unwrap_or("0")];
+    if segments.next().is_some()
         || parts
             .iter()
             .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
     {
-        return Err(format!("invalid glibc version: {value}").into());
+        return Err(invalid().into());
     }
     let mut result = [0; 3];
     for (slot, part) in result.iter_mut().zip(parts) {
@@ -48,21 +53,22 @@ fn validate_header(header: &str, target: &str) -> Result<bool> {
 }
 
 fn validate_symbols(text: &str, maximum: [u64; 3]) -> Result<()> {
-    let mut count = 0;
+    let mut found = false;
     for line in text.lines() {
-        let words = line.split_whitespace().collect::<Vec<_>>();
-        for pair in words.windows(2) {
-            if pair[0] == "Name:"
-                && let Some(value) = pair[1].strip_prefix("GLIBC_")
+        let mut words = line.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            if word == "Name:"
+                && let Some(symbol) = words.peek()
+                && let Some(value) = symbol.strip_prefix("GLIBC_")
             {
-                count += 1;
+                found = true;
                 if version(value).map_or(true, |version| version > maximum) {
-                    return Err(format!("unsupported glibc symbol: {}", pair[1]).into());
+                    return Err(format!("unsupported glibc symbol: {symbol}").into());
                 }
             }
         }
     }
-    if count == 0 {
+    if !found {
         return Err("no glibc symbol requirements found".into());
     }
     Ok(())

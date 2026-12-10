@@ -1,7 +1,7 @@
 [package]
 name = "gat-engine"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Execution semantics and repository workflows for gat, built on gat-core and gat-io."
 
@@ -14,20 +14,20 @@ default = []
 test-support = ["gat-core/test-support", "gat-io/test-support"]
 
 [dependencies]
-gat-core = { path = "../gat-core" }
-gat-io = { path = "../gat-io" }
-blake3 = "1"
-futures = "0.3"
-rayon = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+gat-core.workspace = true
+gat-io.workspace = true
+blake3.workspace = true
+futures.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
-test-support-git = { path = "../test-support-git" }
-gat-core = { path = "../gat-core", features = ["test-support"] }
-gat-io = { path = "../gat-io", features = ["test-support"] }
-tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+test-support-git.workspace = true
+gat-core = { workspace = true, features = ["test-support"] }
+gat-io = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

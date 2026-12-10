@@ -503,132 +503,50 @@ pub(crate) enum LexicalPath {
     Path(GatPath),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NormalizedGlobPattern {
-    pub(crate) pattern: String,
-    pub(crate) first_meta: Option<usize>,
-}
-
 /// Normalize a user-supplied path into Gat's canonical root-relative form,
 /// using Gat's own lexical parser rather than host-dependent `std::path`
 /// component classification.
 pub(crate) fn normalize_relative_path<P: AsRef<Path>>(path: P) -> Result<LexicalPath> {
     let path = path.as_ref();
-    let display = path.to_string_lossy();
     let raw = path.to_str().ok_or_else(|| LexicalPathError::NonUtf8 {
-        display: display.to_string(),
+        display: path.to_string_lossy().into_owned(),
     })?;
-    normalize_relative_str(raw, &display)
+    normalize_relative_str(raw)
 }
 
-/// Normalize a user-supplied glob pattern into Gat's canonical portable
-/// pattern language: `/`-separated, relative, and lexical-only. Path
-/// identity is host-independent -- a leading segment that merely looks
-/// like a Windows drive letter (`C:foo`) is an ordinary pattern segment,
-/// not a rejected drive-relative spelling; only genuinely
-/// rooted/prefixed and `..`-escaping spellings are rejected.
-#[cfg(test)]
-pub(crate) fn normalize_glob_pattern(pattern: &str) -> Result<String> {
-    Ok(normalize_glob_pattern_with_meta(pattern)?.pattern)
-}
-
-fn normalize_relative_str(raw: &str, display: &str) -> Result<LexicalPath> {
-    let normalized = normalize_lexical(raw, display, false)?;
-    Ok(if normalized.pattern.is_empty() {
+fn normalize_relative_str(raw: &str) -> Result<LexicalPath> {
+    let path = normalize_lexical(raw)?;
+    Ok(if path.is_empty() {
         LexicalPath::Empty
     } else {
-        LexicalPath::Path(GatPath(normalized.pattern))
+        LexicalPath::Path(GatPath(path))
     })
 }
 
-pub(crate) fn normalize_glob_pattern_with_meta(pattern: &str) -> Result<NormalizedGlobPattern> {
-    normalize_lexical(pattern, pattern, true)
-}
-
-fn normalize_lexical(
-    raw: &str,
-    display: &str,
-    track_glob_meta: bool,
-) -> Result<NormalizedGlobPattern> {
+/// Normalize separators and components using Gat's host-independent path rules.
+pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
     if raw.starts_with(['/', '\\']) {
         return Err(LexicalPathError::NotRelative {
-            input: display.to_string(),
+            input: raw.to_owned(),
         });
     }
-
     let mut normalized = String::with_capacity(raw.len());
-    let mut first_meta = None;
-    let mut component_start = 0usize;
-    // Offset of the first glob metacharacter seen so far *within the
-    // current raw component*, tracked inline during the single primary
-    // scan below rather than by re-scanning each component's text once
-    // it's pushed -- `component`'s bytes land in `normalized` unchanged
-    // (component boundaries only ever collapse separators or drop `.`
-    // components entirely), so an offset found here is still valid
-    // relative to that component's eventual start in `normalized`.
-    let mut pending_meta: Option<usize> = None;
-
-    for (idx, ch) in raw.char_indices() {
-        match ch {
-            '/' | '\\' => {
-                push_component(
-                    &raw[component_start..idx],
-                    display,
-                    pending_meta,
-                    &mut normalized,
-                    &mut first_meta,
-                )?;
-                component_start = idx + ch.len_utf8();
-                pending_meta = None;
-            }
-            '*' | '?' | '['
-                if track_glob_meta && first_meta.is_none() && pending_meta.is_none() =>
-            {
-                pending_meta = Some(idx - component_start);
+    for component in raw.split(['/', '\\']) {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                return Err(LexicalPathError::ParentTraversal {
+                    input: raw.to_owned(),
+                });
             }
             _ => {}
         }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(component);
     }
-    push_component(
-        &raw[component_start..],
-        display,
-        pending_meta,
-        &mut normalized,
-        &mut first_meta,
-    )?;
-
-    Ok(NormalizedGlobPattern {
-        pattern: normalized,
-        first_meta,
-    })
-}
-
-fn push_component(
-    component: &str,
-    display: &str,
-    pending_meta: Option<usize>,
-    normalized: &mut String,
-    first_meta: &mut Option<usize>,
-) -> Result<()> {
-    if component.is_empty() || component == "." {
-        return Ok(());
-    }
-    if component == ".." {
-        return Err(LexicalPathError::ParentTraversal {
-            input: display.to_string(),
-        });
-    }
-    if !normalized.is_empty() {
-        normalized.push('/');
-    }
-    let start = normalized.len();
-    normalized.push_str(component);
-    if first_meta.is_none()
-        && let Some(offset) = pending_meta
-    {
-        *first_meta = Some(start + offset);
-    }
-    Ok(())
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -637,7 +555,7 @@ mod tests {
     use crate::path_scope::{PathScope, normalize_path_scope};
 
     fn normalized(input: &str) -> String {
-        match normalize_relative_str(input, input).unwrap() {
+        match normalize_relative_str(input).unwrap() {
             LexicalPath::Path(path) => path.as_str().to_string(),
             LexicalPath::Empty => panic!("expected a canonical path"),
         }
@@ -701,7 +619,7 @@ mod tests {
     fn rooted_and_unc_forms_are_rejected_on_every_host() {
         for input in ["//server/share", "\\\\server\\share", "\\foo", "/foo"] {
             assert!(
-                normalize_relative_str(input, input).is_err(),
+                normalize_relative_str(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -737,7 +655,7 @@ mod tests {
             "data/..\\secret",
         ] {
             assert!(
-                normalize_relative_str(input, input).is_err(),
+                normalize_relative_str(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -775,7 +693,7 @@ mod tests {
     #[test]
     fn normalize_glob_pattern_canonicalizes_separators_and_dot_segments() {
         assert_eq!(
-            normalize_glob_pattern("./data\\**\\*.bin").unwrap(),
+            normalize_lexical("./data\\**\\*.bin").unwrap(),
             "data/**/*.bin"
         );
     }
@@ -784,7 +702,7 @@ mod tests {
     fn normalize_glob_pattern_rejects_rooted_and_parent_patterns() {
         for input in ["/**/*.bin", "\\**\\*.bin", "../*.bin"] {
             assert!(
-                normalize_glob_pattern(input).is_err(),
+                normalize_lexical(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -792,22 +710,7 @@ mod tests {
 
     #[test]
     fn normalize_glob_pattern_accepts_a_windows_drive_like_leading_segment() {
-        assert_eq!(normalize_glob_pattern("C:*.bin").unwrap(), "C:*.bin");
-    }
-
-    #[test]
-    fn normalize_glob_pattern_reports_first_metacharacter_offset() {
-        let cases = [
-            ("*.bin", Some(0)),
-            ("**/*.bin", Some(0)),
-            ("data/*.bin", Some("data/".len())),
-            ("data/models/model-?.onnx", Some("data/models/model-".len())),
-            ("data/models/a.onnx", None),
-        ];
-        for (pattern, expected) in cases {
-            let normalized = normalize_glob_pattern_with_meta(pattern).unwrap();
-            assert_eq!(normalized.first_meta, expected, "{pattern:?}");
-        }
+        assert_eq!(normalize_lexical("C:*.bin").unwrap(), "C:*.bin");
     }
 
     // Variant-level assertions.
@@ -815,11 +718,11 @@ mod tests {
     #[test]
     fn errors_are_distinguishable_by_variant() {
         assert!(matches!(
-            normalize_relative_str("/etc/passwd", "/etc/passwd").unwrap_err(),
+            normalize_relative_str("/etc/passwd").unwrap_err(),
             LexicalPathError::NotRelative { .. }
         ));
         assert!(matches!(
-            normalize_relative_str("../secret", "../secret").unwrap_err(),
+            normalize_relative_str("../secret").unwrap_err(),
             LexicalPathError::ParentTraversal { .. }
         ));
     }

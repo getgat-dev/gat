@@ -239,22 +239,33 @@ pub fn ls_files(
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<LsFilesOutcome, LsFilesError> {
+    let mut paths = Vec::new();
+    let scope = visit_ls_files(repo, request, progress, |path| paths.push(path))?;
+    Ok(LsFilesOutcome { scope, paths })
+}
+
+/// Visit selected tracked paths in repository order.
+pub fn visit_ls_files(
+    repo: &Repository,
+    request: LsFilesRequest,
+    progress: &dyn ProgressReporter,
+    mut visit: impl FnMut(GatPath),
+) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;
-    let mut paths = Vec::new();
     with_progress_typed(
         progress,
         ProgressSpec::items(ProgressOperation::LoadingState, ProgressUnit::Entries, None),
         |task| -> Result<(), LsFilesError> {
             let handle = task.handle();
             repo.visit_current_desired_entries(&selection, |entry| {
-                paths.push(entry.path);
+                visit(entry.path);
                 handle.inc(1);
             })?;
             Ok(())
         },
     )?;
-    Ok(LsFilesOutcome { scope, paths })
+    Ok(scope)
 }
 
 #[cfg(test)]

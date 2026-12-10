@@ -339,7 +339,11 @@ impl CacheObject {
                 })?
                 .len()
         };
-        Ok(CacheObjectReader { file, size })
+        Ok(CacheObjectReader {
+            file,
+            size,
+            position: 0,
+        })
     }
 }
 
@@ -414,6 +418,7 @@ impl CacheObjectOpenError {
 pub struct CacheObjectReader {
     file: File,
     size: u64,
+    position: u64,
 }
 
 /// Proof-free local object-presence capability.
@@ -488,15 +493,6 @@ impl CacheWriter {
         self.root.prepare_write()?;
         ingest_sized_delta(&self.root.objects_dir, reader, size)
     }
-
-    pub fn ingest_expected<R: std::io::Read>(
-        &self,
-        expected: Oid,
-        reader: R,
-    ) -> Result<ExpectedIngest> {
-        self.root.prepare_write()?;
-        ingest_expected_delta(&self.root.objects_dir, expected, reader)
-    }
 }
 
 impl CacheObjectReader {
@@ -521,11 +517,34 @@ impl CacheObjectReader {
     }
 
     /// Reads at most one local transfer chunk; never waits for remote I/O.
+    /// A byte past the observed size is returned so the caller can reject
+    /// growth before sending it.
     pub fn read_chunk(&mut self) -> std::io::Result<Vec<u8>> {
-        let capacity = crate::remote::upload_buffer_bytes(self.size);
+        let remaining = self.size.saturating_sub(self.position);
+        if remaining == 0 {
+            let mut probe = [0];
+            let count = self.read(&mut probe)?;
+            return Ok(probe[..count].to_vec());
+        }
+
+        let capacity = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(crate::TRANSFER_CHUNK_SIZE);
         let mut bytes = vec![0; capacity];
-        let count = self.read(&mut bytes)?;
-        bytes.truncate(count);
+        let mut filled = 0;
+        // A short read alone is not EOF. Keep full transport chunks so a
+        // small slice cannot hold a full local allocation inside multipart
+        // buffering. Only a source that shrank can leave this buffer partial.
+        while filled < capacity {
+            let count = self.read(&mut bytes[filled..])?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        if filled < capacity {
+            return Ok(bytes[..filled].to_vec());
+        }
         Ok(bytes)
     }
 }
@@ -575,11 +594,13 @@ impl CacheIngest {
         if actual != expected {
             return Ok(Some(ExpectedIngest::HashMismatch { actual }));
         }
-        let path = self.tmp.path().to_path_buf();
         self.tmp
             .flush()
             .and_then(|()| self.tmp.as_file().sync_all())
-            .map_err(|source| CacheError::EntryUnwritable { path, source })?;
+            .map_err(|source| CacheError::EntryUnwritable {
+                path: self.tmp.path().to_path_buf(),
+                source,
+            })?;
         #[cfg(any(test, feature = "test-support"))]
         record_sync_all();
         if cancelled() {
@@ -592,7 +613,9 @@ impl CacheIngest {
 
 impl Read for CacheObjectReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        read_uninterrupted(&mut self.file, buf)
+        let count = read_uninterrupted(&mut self.file, buf)?;
+        self.position += count as u64;
+        Ok(count)
     }
 }
 
@@ -1231,24 +1254,6 @@ pub fn ingest_sized_delta<R: std::io::Read>(
     publish_tmp(objects_dir, tmp, oid, size)
 }
 
-/// DB-free repair ingest for an object whose expected identity is known.
-///
-/// The source is streamed and hashed once into a durable temp file. Matching
-/// bytes atomically replace the expected object's existing destination;
-/// mismatching bytes are discarded with the temp file and never published.
-pub fn ingest_expected_delta<R: std::io::Read>(
-    objects_dir: &Path,
-    expected: Oid,
-    reader: R,
-) -> Result<ExpectedIngest> {
-    let (tmp, actual, size) = ingest_to_tmp(objects_dir, reader, None)?;
-    if actual != expected {
-        return Ok(ExpectedIngest::HashMismatch { actual });
-    }
-    let (_, publication) = publish_tmp(objects_dir, tmp, expected, size)?;
-    Ok(ExpectedIngest::Published { publication })
-}
-
 /// Stream `reader` into a fully-written, flushed cache temp file, hashing
 /// as it goes, and return that temp file with its content oid and size --
 /// the shared body of single-object `ingest` and [`ingest_delta`]/
@@ -1355,28 +1360,19 @@ fn ingest_file_to_tmp(
 /// source modification -- see their own doc comments.
 ///
 fn ingest_file_safe_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let mut tmp = create_tmp_file(objects_dir)?;
-    let tmp_path = tmp.path().to_path_buf();
-    std::fs::copy(path, &tmp_path).map_err(|source| CacheError::PathUnreadable {
+    let tmp = create_tmp_file(objects_dir)?;
+    let size = std::fs::copy(path, tmp.path()).map_err(|source| CacheError::PathUnreadable {
         path: path.to_path_buf(),
         source,
     })?;
-    tmp.as_file_mut()
+    tmp.as_file()
         .sync_all()
         .map_err(|source| CacheError::EntryUnwritable {
-            path: tmp_path.clone(),
+            path: tmp.path().to_path_buf(),
             source,
         })?;
     #[cfg(any(test, feature = "test-support"))]
     record_sync_all();
-    let size = tmp
-        .as_file()
-        .metadata()
-        .map_err(|source| CacheError::EntryUnwritable {
-            path: tmp_path.clone(),
-            source,
-        })?
-        .len();
     let oid = hash_file_oid(tmp.path())?;
     Ok((tmp, oid, size))
 }
@@ -1756,18 +1752,8 @@ pub fn with_exclusive_hash_file_call_count<T: Send>(f: impl FnOnce() -> T + Send
     result
 }
 
-/// BLAKE3 hash of a working-tree file, used by `sync` to check whether a
-/// materialized file was modified locally before replacing/removing it.
-/// Uses the same `update_mmap_rayon` hashing that `ingest_file_safe` and
-/// `ingest_file_hybrid` rely on internally, instead of a separate
-/// streaming pass.
-/// BLAKE3 hash of a working-tree file, used by `sync` to check whether a
-/// materialized file was modified locally before replacing/removing it.
-/// Uses the same `update_mmap_rayon` hashing that `ingest_file_safe` and
-/// `ingest_file_hybrid` rely on internally, instead of a separate
-/// streaming pass. Constructs the [`Oid`] directly from the BLAKE3
-/// digest, with zero hex-encoding on this path -- callers needing hex
-/// text (a genuine textual boundary) use `hash_file_oid` instead.
+/// Computes a BLAKE3 object ID from file content. Used to verify cache
+/// objects and detect working-tree changes before replacing or removing a file.
 pub fn hash_file_oid(path: &Path) -> Result<Oid> {
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -2029,11 +2015,15 @@ mod tests {
             let mut reader = CacheObjectReader {
                 file: File::open(&path).unwrap(),
                 size: size as u64,
+                position: 0,
             };
             let mut actual = Vec::new();
             loop {
                 let chunk = reader.read_chunk().unwrap();
-                assert!(chunk.capacity() <= (size + 1).min(crate::TRANSFER_CHUNK_SIZE));
+                assert_eq!(
+                    chunk.capacity(),
+                    (size - actual.len()).min(crate::TRANSFER_CHUNK_SIZE)
+                );
                 if chunk.is_empty() {
                     break;
                 }
@@ -2045,8 +2035,18 @@ mod tests {
         let mut reader = CacheObjectReader {
             file: File::open(&path).unwrap(),
             size: 0,
+            position: 0,
         };
         assert_eq!(reader.read_chunk().unwrap(), b"g");
+
+        let mut reader = CacheObjectReader {
+            file: File::open(&path).unwrap(),
+            size: crate::TRANSFER_CHUNK_SIZE as u64,
+            position: 0,
+        };
+        let short = reader.read_chunk().unwrap();
+        assert_eq!(short, b"grown");
+        assert_eq!(short.capacity(), short.len());
     }
 
     #[test]
@@ -2307,9 +2307,9 @@ mod tests {
         let writer = root.writer();
         let expected = Oid::from_bytes(*blake3::hash(b"expected").as_bytes());
         let wrong = Oid::from_bytes(*blake3::hash(b"wrong").as_bytes());
-        writer
-            .ingest_expected(expected, Cursor::new(b"expected"))
-            .unwrap();
+        let mut initial = writer.begin_ingest().unwrap();
+        initial.append(b"expected").unwrap();
+        initial.finish(expected).unwrap();
         let mut ingest = writer.begin_ingest().unwrap();
         let scratch = ingest.tmp.path().to_path_buf();
         ingest.append(b"wrong").unwrap();
@@ -2335,7 +2335,9 @@ mod tests {
         let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
         let writer = root.writer();
         let oid = Oid::from_bytes(*blake3::hash(b"valid").as_bytes());
-        writer.ingest_expected(oid, Cursor::new(b"valid")).unwrap();
+        let mut initial = writer.begin_ingest().unwrap();
+        initial.append(b"valid").unwrap();
+        initial.finish(oid).unwrap();
         let mut ingest = writer.begin_ingest().unwrap();
         ingest.append(b"valid").unwrap();
         let staging = ingest.tmp.path().to_owned();
@@ -2917,14 +2919,18 @@ mod tests {
     #[test]
     fn expected_ingest_atomically_replaces_the_corrupted_object() {
         let tmp = tempfile::tempdir().unwrap();
-        let objects_dir = tmp.path().join("objects");
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let writer = root.writer();
+        let objects_dir = &writer.root.objects_dir;
         let content = b"repaired content";
         let expected = Oid::from_bytes(*(blake3::hash(content)).as_bytes());
-        let dest = cache_path_oid(&objects_dir, &expected);
+        let dest = cache_path_oid(objects_dir, &expected);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(&dest, b"corrupted").unwrap();
 
-        let result = ingest_expected_delta(&objects_dir, expected, Cursor::new(content)).unwrap();
+        let mut ingest = writer.begin_ingest().unwrap();
+        ingest.append(content).unwrap();
+        let result = ingest.finish(expected).unwrap();
 
         assert!(matches!(result, ExpectedIngest::Published { .. }));
         assert_eq!(std::fs::read(dest).unwrap(), content);
@@ -2933,16 +2939,19 @@ mod tests {
     #[test]
     fn expected_ingest_mismatch_preserves_the_corrupted_object() {
         let tmp = tempfile::tempdir().unwrap();
-        let objects_dir = tmp.path().join("objects");
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let writer = root.writer();
+        let objects_dir = &writer.root.objects_dir;
         let expected = Oid::from_bytes(*(blake3::hash(b"expected")).as_bytes());
         let actual = Oid::from_bytes(*(blake3::hash(b"unexpected")).as_bytes());
-        let expected_dest = cache_path_oid(&objects_dir, &expected);
-        let actual_dest = cache_path_oid(&objects_dir, &actual);
+        let expected_dest = cache_path_oid(objects_dir, &expected);
+        let actual_dest = cache_path_oid(objects_dir, &actual);
         std::fs::create_dir_all(expected_dest.parent().unwrap()).unwrap();
         std::fs::write(&expected_dest, b"corrupted").unwrap();
 
-        let result =
-            ingest_expected_delta(&objects_dir, expected, Cursor::new(b"unexpected")).unwrap();
+        let mut ingest = writer.begin_ingest().unwrap();
+        ingest.append(b"unexpected").unwrap();
+        let result = ingest.finish(expected).unwrap();
 
         assert_eq!(result, ExpectedIngest::HashMismatch { actual });
         assert_eq!(std::fs::read(expected_dest).unwrap(), b"corrupted");

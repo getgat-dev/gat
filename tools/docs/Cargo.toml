@@ -1,7 +1,7 @@
 [package]
 name = "gat-docs"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 [[bin]]
@@ -9,13 +9,13 @@ name = "generate-docs"
 path = "src/main.rs"
 
 [dependencies]
-gat = { path = "../.." }
-gat-core = { path = "../../gat-core" }
-gat-engine = { path = "../../gat-engine" }
-anyhow = "1"
-clap = { version = "4", features = ["derive", "wrap_help"] }
-serde_json = "1"
-tempfile = "3"
+gat.workspace = true
+gat-core.workspace = true
+gat-engine.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive", "wrap_help"] }
+serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

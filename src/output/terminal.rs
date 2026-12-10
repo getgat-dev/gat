@@ -115,9 +115,8 @@ impl Status {
     }
 
     /// The symbol colored according to its semantic meaning.
-    pub fn styled(self) -> String {
-        let style = self.style();
-        format!("{style}{}{style:#}", self.symbol())
+    const fn styled(self) -> StyledStatus {
+        StyledStatus(self)
     }
 
     const fn style(self) -> Style {
@@ -128,6 +127,15 @@ impl Status {
             Self::Error | Self::Deleted | Self::Conflict => RED,
             Self::Ignored | Self::Skipped => DIM,
         }
+    }
+}
+
+struct StyledStatus(Status);
+
+impl std::fmt::Display for StyledStatus {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let style = self.0.style();
+        write!(out, "{style}{}{style:#}", self.0.symbol())
     }
 }
 
@@ -484,6 +492,15 @@ pub fn list_items<'a>(
 ) -> impl Iterator<Item = String> {
     let layout = RowColumns::measure(items.clone(), columns);
     items.map(move |item| layout.render(&item))
+}
+
+pub(super) fn list_label(path: &UserLine, status: Status, columns: Option<usize>) -> String {
+    RowColumns {
+        total: columns,
+        label: 0,
+        metadata: Some(0),
+    }
+    .render(&ListItem::new(status, path))
 }
 
 /// Align field values within a block; stack labels on narrow terminals.

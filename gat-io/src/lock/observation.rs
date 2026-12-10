@@ -3,7 +3,6 @@ use super::{
 };
 use crate::file_state::StatProof;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -28,13 +27,13 @@ pub enum ShardObservationChange {
 /// catalog without exposing shard filesystem paths to the caller.
 pub(super) fn observe_shards(
     root: &Path,
-    priors: &HashMap<LockShardId, (ShardContentIdentity, Option<StatProof>)>,
+    prior_for: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
 ) -> Result<Vec<ShardObservation>> {
     let shard_files = super::persistence::list_shard_files(root)?;
     shard_files
         .par_iter()
         .map(|shard| {
-            let prior = priors.get(&shard.shard_id).copied();
+            let prior = prior_for(shard.shard_id);
             let resolution =
                 super::identity::resolve_shard_identity(&shard.full_path, prior, || {
                     #[cfg(any(test, feature = "test-support"))]

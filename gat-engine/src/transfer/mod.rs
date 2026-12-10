@@ -10,26 +10,86 @@ mod repair;
 mod selection;
 mod upload;
 
+pub use ReceiveCacheFailureKind as DownloadCacheFailureKind;
+pub use ReceiveCacheFailureKind as RepairCacheFailureKind;
+pub use ReceiveRemoteFailureKind as DownloadRemoteFailureKind;
+pub use ReceiveRemoteFailureKind as RepairRemoteFailureKind;
 pub use cache_source::TransferCacheSource;
-pub use download::{
-    DownloadCacheFailureKind, DownloadError, DownloadObject, DownloadOutcome,
-    DownloadRemoteFailureKind, download_window,
-};
+pub use download::{DownloadError, DownloadObject, DownloadOutcome, download_window};
 #[doc(hidden)]
 pub use planner::{StreamingWindow, WindowBatch};
 pub(crate) use presence::check_remote_presence_streaming;
 pub use presence::{RemotePresenceError, RemotePresenceObligation, RemotePresenceResult};
 pub use publish::{PublishError, PublishObject, PublishOutcome, PublishStatus, publish_window};
-pub use repair::{
-    RepairCacheFailureKind, RepairError, RepairObject, RepairRemoteFailureKind, RepairResult,
-    repair_window,
-};
+pub use repair::{RepairError, RepairObject, RepairResult, repair_window};
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{
     FileUploadFailure, UploadCacheFailureKind, UploadError, UploadRemoteFailureKind,
     UploadWriteFailureKind,
 };
+
+/// User-relevant classification of a remote object-read failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveRemoteFailureKind {
+    PermissionDenied,
+    NotFound,
+    Unavailable,
+    OperationFailed,
+}
+
+impl ReceiveRemoteFailureKind {
+    const fn from_remote(source: &gat_io::RemoteError) -> Self {
+        use gat_io::RemoteError;
+        match source {
+            RemoteError::PermissionDenied { .. } => Self::PermissionDenied,
+            RemoteError::NotFound { .. } => Self::NotFound,
+            RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
+                Self::Unavailable
+            }
+            RemoteError::MalformedUrl { .. }
+            | RemoteError::UnsupportedScheme { .. }
+            | RemoteError::InvalidFileRemotePath { .. }
+            | RemoteError::DisallowedScheme
+            | RemoteError::UnsupportedCapability { .. }
+            | RemoteError::PayloadLimitExceeded { .. }
+            | RemoteError::CleanupTimedOut
+            | RemoteError::OperationFailed { .. } => Self::OperationFailed,
+        }
+    }
+
+    const fn from_io(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof => Self::Unavailable,
+            _ => Self::OperationFailed,
+        }
+    }
+}
+
+/// User-relevant classification of a local cache failure while receiving an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveCacheFailureKind {
+    PermissionDenied,
+    Unavailable,
+}
+
+impl ReceiveCacheFailureKind {
+    fn classify(source: &gat_io::CacheError) -> Self {
+        if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
+            Self::PermissionDenied
+        } else {
+            Self::Unavailable
+        }
+    }
+}
 
 fn cache_io_kind(source: &gat_io::CacheError) -> Option<std::io::ErrorKind> {
     use gat_io::CacheError;
@@ -132,6 +192,56 @@ mod tests {
     }
 
     #[test]
+    fn repair_keeps_open_and_worker_failures_aligned_with_input() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let tmp = crate::test_harness::test_repo();
+        let file_remote = tempfile::tempdir().unwrap();
+        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
+            .unwrap()
+            .repository_at(tmp.path().to_path_buf());
+        let unavailable = RemoteName::from("unavailable");
+        let available = RemoteName::from("available");
+        let mut config = gat_core::config::Config::default();
+        config.remotes.by_name.insert(
+            available.clone(),
+            RemoteConfig::from(gat_io::remote_file_url_for_test(file_remote.path())),
+        );
+        config.remotes.by_name.insert(
+            unavailable.clone(),
+            RemoteConfig::from("unsupported://unavailable".to_owned()),
+        );
+        repo.write_config_fixture(&config).unwrap();
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let objects = [&unavailable, &available, &unavailable, &available].map(|remote| {
+            ResolvedRemote::for_test(operation.remotes_catalog().id_of(remote).unwrap())
+        });
+        let path = GatPath::parse_canonical("data").unwrap();
+        let objects = std::array::from_fn::<_, 4, _>(|index| {
+            let oid = Oid::from_bytes([u8::try_from(index).unwrap(); 32]);
+            RepairObject::new(oid, path.clone(), objects[index], 1)
+        });
+        let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+        let results = repair_window(
+            &mut operation,
+            &objects,
+            &mut ProgressUpdates::new(task.handle()),
+        );
+        assert_eq!(results.len(), objects.len());
+        for (index, result) in results.into_iter().enumerate() {
+            assert_eq!(
+                result.oid,
+                Oid::from_bytes([u8::try_from(index).unwrap(); 32])
+            );
+            match index {
+                0 | 2 => assert!(matches!(result.result, Err(RepairError::RemoteOpen { .. }))),
+                _ => assert!(matches!(result.result, Err(RepairError::RemoteRead { .. }))),
+            }
+        }
+    }
+
+    #[test]
     fn foreign_obligations_fail_all_public_windows_before_io() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
@@ -152,11 +262,11 @@ mod tests {
         let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
         let progress = task.handle();
         let opens = crate::remote_session::test_support::remote_opens();
-        let downloads = vec![DownloadObject::new(oid, path.clone(), remote)];
+        let downloads = [DownloadObject::new(oid, path.clone(), remote)];
         assert!(matches!(
             download_window(
                 &mut operation,
-                downloads,
+                &downloads,
                 &mut ProgressUpdates::new(progress.clone())
             ),
             Err(DownloadError::Identity(RemoteIdentityError::ForeignOwner))
@@ -175,7 +285,7 @@ mod tests {
         assert!(matches!(
             publish_window(
                 &mut operation,
-                objects,
+                &objects,
                 &mut ProgressUpdates::new(progress.clone())
             ),
             Err(PublishError::Presence(RemotePresenceError::Identity(

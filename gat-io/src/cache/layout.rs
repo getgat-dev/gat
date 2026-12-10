@@ -54,12 +54,19 @@ pub fn object_key_oid(oid: &Oid) -> String {
 /// Build a local or file-remote object path in one destination allocation.
 /// The shared stack encoding avoids allocating an intermediate key string.
 pub(crate) fn object_path(root: &std::path::Path, oid: &Oid) -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::new();
+    set_object_path(&mut path, root, oid);
+    path
+}
+
+/// Fill a reusable destination without allocating an intermediate key.
+pub(crate) fn set_object_path(path: &mut std::path::PathBuf, root: &std::path::Path, oid: &Oid) {
     let encoded = ObjectKey::new(oid);
     let key = encoded.as_str();
-    let mut path = std::path::PathBuf::with_capacity(root.as_os_str().len() + 1 + key.len());
+    path.clear();
+    path.reserve(root.as_os_str().len() + 1 + key.len());
     path.push(root);
     path.push(key);
-    path
 }
 
 /// Stack-owned canonical encoding shared by remote strings and local paths.

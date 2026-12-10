@@ -1,54 +1,74 @@
 //! Directory metadata durability, independently of mandatory file-content sync.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Outcome {
-    #[cfg(any(unix, test))]
-    Synced,
-    Unsupported,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectorySyncWarning {
+    pub directory: PathBuf,
+    pub errno: Option<i32>,
 }
 
-/// Unsupported directory sync permits publication, but cannot guarantee that
-/// the new directory entry survives power loss. Never apply this policy to
-/// regular files or infer support from the operating system or mount path.
-pub(crate) fn sync(path: &Path) -> io::Result<Outcome> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
+/// Workers share the first failure for a warn-mode remote. Strict mode is allocation-free.
+#[derive(Clone, Default)]
+pub(crate) struct DirectorySyncPolicy {
+    first_warning: Option<Arc<OnceLock<DirectorySyncWarning>>>,
+}
 
-        // Validate the directory as part of open, avoiding a separate metadata
-        // lookup (which may require a round trip on network filesystems).
+impl DirectorySyncPolicy {
+    pub(crate) fn new(warn: bool) -> Self {
+        Self {
+            first_warning: warn.then(Arc::default),
+        }
+    }
+
+    pub(crate) fn warning(&self) -> Option<&DirectorySyncWarning> {
+        self.first_warning.as_ref()?.get()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sync(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(path)?;
-        classify(directory.sync_all())
+        directory
+            .sync_all()
+            .or_else(|error| self.handle_error(path, error))
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(Outcome::Unsupported)
-    }
-}
 
-#[cfg(any(unix, test))]
-pub(crate) fn classify(result: io::Result<()>) -> io::Result<Outcome> {
-    match result {
-        Ok(()) => Ok(Outcome::Synced),
-        // EINVAL is used for descriptors whose filesystem does not implement
-        // directory fsync. Only classify the sync syscall, never open/metadata
-        // errors. In particular, EIO from network-backed DrvFs is not evidence
-        // of an unsupported operation and must remain an error.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(Outcome::Unsupported)
+    #[cfg(not(unix))]
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "Directory sync is unsupported here; callers share one cross-platform API"
+    )]
+    pub(crate) fn sync(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    // Only the fsync syscall reaches this policy. Directory open failures
+    // always reach the caller, even when the OS returns the same errno.
+    #[cfg(any(unix, test))]
+    pub(crate) fn handle_error(&self, path: &Path, error: io::Error) -> io::Result<()> {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+        ) {
+            return Ok(());
         }
-        Err(error) => Err(error),
+        let Some(first) = &self.first_warning else {
+            return Err(error);
+        };
+        first.get_or_init(|| DirectorySyncWarning {
+            directory: path.to_owned(),
+            errno: error.raw_os_error(),
+        });
+        Ok(())
     }
 }
 
@@ -58,9 +78,10 @@ mod tests {
 
     #[test]
     fn only_unsupported_sync_is_tolerated() {
-        assert_eq!(classify(Ok(())).unwrap(), Outcome::Synced);
+        let strict = DirectorySyncPolicy::default();
+        let path = Path::new("dir");
         for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported] {
-            assert_eq!(classify(Err(kind.into())).unwrap(), Outcome::Unsupported);
+            strict.handle_error(path, kind.into()).unwrap();
         }
         for kind in [
             io::ErrorKind::PermissionDenied,
@@ -68,14 +89,19 @@ mod tests {
             io::ErrorKind::NotFound,
             io::ErrorKind::Other,
         ] {
-            assert_eq!(classify(Err(kind.into())).unwrap_err().kind(), kind);
+            assert_eq!(
+                strict.handle_error(path, kind.into()).unwrap_err().kind(),
+                kind
+            );
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn io_errors_retain_the_original_errno() {
-        let error = classify(Err(io::Error::from_raw_os_error(5))).unwrap_err();
+        let error = DirectorySyncPolicy::default()
+            .handle_error(Path::new("dir"), io::Error::from_raw_os_error(5))
+            .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(5)); // EIO on Unix
     }
 
@@ -83,16 +109,21 @@ mod tests {
     #[test]
     fn rejects_missing_paths_and_regular_files() {
         let root = tempfile::tempdir().unwrap();
+        let policy = DirectorySyncPolicy::new(true);
         assert_eq!(
-            sync(&root.path().join("missing")).unwrap_err().kind(),
+            policy
+                .sync(&root.path().join("missing"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
         let file = root.path().join("file");
         std::fs::write(&file, b"data").unwrap();
         assert_eq!(
-            sync(&file).unwrap_err().kind(),
+            policy.sync(&file).unwrap_err().kind(),
             io::ErrorKind::NotADirectory
         );
-        assert!(sync(root.path()).is_ok());
+        assert!(policy.warning().is_none());
+        assert!(policy.sync(root.path()).is_ok());
     }
 }

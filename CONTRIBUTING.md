@@ -4,12 +4,13 @@ Thanks for contributing!
 
 ## Get started
 
-Install [`task`](https://taskfile.dev) and
+Install [rustup](https://rustup.rs/), [`task`](https://taskfile.dev), and
 [`cargo-nextest`](https://nexte.st), then:
 
 ```sh
 git clone https://github.com/getgat-dev/gat
 cd gat
+rustup toolchain install
 task build
 task test
 ```
@@ -200,8 +201,12 @@ See [the checker guide](tools/check/README.md) for coverage and limitations.
 
 Follow existing Rust style and preserve cross-platform behavior and the
 `Cargo.toml` MSRV. Every workspace package must inherit the shared lint
-policy from the root `Cargo.toml` with `[lints] workspace = true`, and declare
-the same `rust-version` as the application.
+policy from the root `Cargo.toml` with `[lints] workspace = true` and inherit
+the Rust edition and MSRV from `[workspace.package]`. Put shared dependency
+versions and workspace paths in `[workspace.dependencies]`. Declare each
+dependency in the member that uses it and enable features specific to that
+member there. Commit `Cargo.lock` with dependency updates so CI and releases use
+the same resolution.
 `task lint` checks all workspace packages, including developer tools.
 Comments should explain non-obvious intent or invariants,
 not restate code. Rustdoc should document contracts and meaningful errors,
@@ -217,16 +222,13 @@ packaging, and publishing. Push a `vX.Y.Z` tag matching the package version
 in `Cargo.toml` to trigger a release. Leave the release-drafter draft unpublished;
 the workflow publishes it only after validation and asset uploads succeed.
 
-Release binaries use an exact stable compiler pin in
-[the release toolchain manifest](.github/release-toolchain/rust-toolchain.toml),
-independent of the source MSRV in `Cargo.toml`. Linux packaging tools are pinned
-in [the release requirements](.github/release-toolchain/requirements.txt).
-Dependabot checks both manifests weekly; changes exercise the complete release
-packaging and acceptance matrix before publishing. Keep these manifests as the
-shared source of release tool versions for any workflows that need them.
-Regular CI tracks stable, while the MSRV job checks and tests the workspace on
-the minimum supported compiler. Preserve the runtime platform baselines when
-updating release tools.
+Local development, CI, and release builds use the exact stable Rust toolchain
+in [`rust-toolchain.toml`](rust-toolchain.toml). The MSRV job checks and tests the
+workspace on the minimum compiler declared in `Cargo.toml`. Linux packaging
+tools are pinned in [the release requirements](.github/release-toolchain/requirements.txt).
+Dependabot checks both pins weekly, and changes exercise the complete release
+packaging and acceptance matrix. Include any formatting or lint fixes with the
+toolchain bump. Preserve the runtime platform baselines when updating release tools.
 
 ## Issues
 

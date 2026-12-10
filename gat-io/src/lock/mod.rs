@@ -57,6 +57,7 @@ pub use identity::race_test_hooks;
 #[cfg(any(test, feature = "test-support"))]
 pub use identity::test_support as identity_test_support;
 
+pub(crate) use persistence::FullLockEvidence;
 pub(crate) use persistence::ShardEvidence;
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::simulate_crash_after_first_rename;
@@ -64,8 +65,7 @@ pub use persistence::simulate_crash_after_first_rename;
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub use persistence::{
-    FullLockEvidence, ReshapeRecoveryChoice, shard_id_for_path, shard_levels_for_ids,
-    shard_levels_from_id,
+    ReshapeRecoveryChoice, shard_id_for_path, shard_levels_for_ids, shard_levels_from_id,
 };
 
 /// The public lock-persistence façade: a
@@ -156,11 +156,11 @@ impl LockStore {
 
     /// As [`Self::publish_repository`], returning an opaque receipt for the
     /// I/O-owned desired-state mirror to consume without rereading files.
-    pub(crate) fn publish_complete_with_evidence(
+    pub(crate) fn publish_complete_with_evidence<'lock>(
         layout: &crate::RepositoryLayout,
-        lock: &Lock,
+        lock: &'lock Lock,
         shard_levels: LockShardLevels,
-    ) -> Result<FullLockEvidence> {
+    ) -> Result<FullLockEvidence<'lock>> {
         lock.validate()?;
         persistence::publish_complete_with_evidence(layout, lock, shard_levels)
     }
@@ -206,21 +206,24 @@ impl LockStore {
         maintenance::clean(layout.root_path())
     }
 
-    /// Observe all live lock shards against a prior semantic catalog,
+    /// Observe all live lock shards using the caller's prior identity and proof,
     /// retaining physical shard discovery and paths inside `gat-io`.
     pub(crate) fn observe_shards(
         root: &std::path::Path,
-        priors: &std::collections::HashMap<
+        prior_for: impl Fn(
             LockShardId,
-            (ShardContentIdentity, Option<crate::file_state::StatProof>),
-        >,
+        )
+            -> Option<(ShardContentIdentity, Option<crate::file_state::StatProof>)>
+        + Sync,
     ) -> Result<Vec<ShardObservation>> {
-        observation::observe_shards(root, priors)
+        observation::observe_shards(root, prior_for)
     }
 
     /// Observe and validate the complete live lock once, retaining the
     /// resulting physical evidence inside the I/O crate.
-    pub(crate) fn observe_full_with_evidence(root: &std::path::Path) -> Result<FullLockEvidence> {
+    pub(crate) fn observe_full_with_evidence(
+        root: &std::path::Path,
+    ) -> Result<FullLockEvidence<'static>> {
         persistence::observe_full_lock_with_evidence(root)
     }
 

@@ -1,8 +1,8 @@
 [package]
 name = "gat"
 version = "0.0.15"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 description = "Simple, fast, versioned large-file storage for git."
 license = "Apache-2.0"
 homepage = "https://getgat.dev"
@@ -16,6 +16,36 @@ categories = ["command-line-utilities", "development-tools", "filesystem"]
 # only the product and its test-support crates.
 members = ["test-support-git", "test-support-gat", "gat-core", "gat-io", "gat-engine", "gat-command", "tools/docs", "tools/benchmark", "tools/check"]
 default-members = [".", "test-support-git", "test-support-gat", "gat-core", "gat-io", "gat-engine", "gat-command"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1.8"
+clap = "4.6"
+fs2 = "0.4"
+futures = "0.3"
+gat = { path = "." }
+gat-command = { path = "gat-command" }
+gat-core = { path = "gat-core" }
+gat-engine = { path = "gat-engine" }
+gat-io = { path = "gat-io" }
+gix = { version = "0.88", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
+indicatif = "0.18"
+opendal = "0.58"
+rayon = "1.12"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+test-support-gat = { path = "test-support-gat" }
+test-support-git = { path = "test-support-git" }
+thiserror = "2.0"
+tokio = "1.53"
+url = "2.5"
+yaml_serde = "0.10"
 
 [lib]
 name = "gat"
@@ -32,14 +62,14 @@ name = "benchmark_support"
 harness = false
 
 [dependencies]
-gat-core = { path = "gat-core" }
-gat-engine = { path = "gat-engine" }
-gat-command = { path = "gat-command" }
-clap = { version = "4.6", features = ["derive", "wrap_help"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
-rayon = "1.12"
-thiserror = "2.0"
-indicatif = "0.18"
+gat-core.workspace = true
+gat-engine.workspace = true
+gat-command.workspace = true
+clap = { workspace = true, features = ["derive", "wrap_help"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+rayon.workspace = true
+thiserror.workspace = true
+indicatif.workspace = true
 anstream = "1.0"
 anstyle = "1.0"
 terminal_size = "0.4"
@@ -47,36 +77,36 @@ unicode-width = "0.2"
 unicode-segmentation = "1.12"
 # Serializes typed config-list outcomes at the root machine-output boundary;
 # physical gat.yaml persistence remains owned separately by gat-io.
-yaml_serde = "0.10"
+yaml_serde.workspace = true
 # Parses scp-like Git locations for root-owned fail-closed presentation
 # redaction without importing the physical gat-io Git implementation.
 gix-url = "0.39"
 # Parses and safely rewrites standard URI userinfo, queries, and fragments in
 # root-owned diagnostics and command output.
-url = "2.5"
+url.workspace = true
 
 [dev-dependencies]
 # Cross-crate fixtures and feature-gated instrumentation used by root
 # integration tests. None of these edges are present in the shipped binary.
-test-support-git = { path = "test-support-git" }
-test-support-gat = { path = "test-support-gat" }
-gat-core = { path = "gat-core", features = ["test-support"] }
-gat-io = { path = "gat-io", features = ["test-support"] }
-gat-engine = { path = "gat-engine", features = ["test-support"] }
-gat-command = { path = "gat-command", features = ["test-support"] }
+test-support-git.workspace = true
+test-support-gat.workspace = true
+gat-core = { workspace = true, features = ["test-support"] }
+gat-io = { workspace = true, features = ["test-support"] }
+gat-engine = { workspace = true, features = ["test-support"] }
+gat-command = { workspace = true, features = ["test-support"] }
 
 # Supports temporary local Criterion targets composed from
 # benches/benchmark_support.rs. The repository commits no benchmark scenarios.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-tempfile = "3.27"
+tempfile.workspace = true
 
 # Direct dependencies of root tests and characterization cases.
-blake3 = "1.8"
-fs2 = "0.4"
-gix = { version = "0.88", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
-opendal = { version = "0.58", features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "blocking"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
-serde_json = "1.0"
+blake3.workspace = true
+fs2.workspace = true
+gix.workspace = true
+opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "blocking"] }
+rusqlite.workspace = true
+serde_json.workspace = true
 
 # Only used in `src/output/progress.rs`'s tests, to measure terminal
 # display width the same way indicatif itself does (it already depends

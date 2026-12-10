@@ -1,7 +1,7 @@
 [package]
 name = "gat-command"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Pure use-case orchestration for gat, built on gat-core and gat-engine."
 
@@ -14,14 +14,14 @@ default = []
 test-support = ["gat-core/test-support", "gat-engine/test-support"]
 
 [dependencies]
-gat-core = { path = "../gat-core" }
-gat-engine = { path = "../gat-engine" }
-rayon = "1"
-thiserror = "2"
+gat-core.workspace = true
+gat-engine.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-test-support-git = { path = "../test-support-git" }
-tempfile = "3"
+test-support-git.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -113,7 +113,6 @@ impl From<RepositoryMutationError> for AddError {
 }
 
 type Result<T> = std::result::Result<T, AddError>;
-type AddedEntries = Vec<MaterializedEntry>;
 
 pub fn add(
     repo: &Repository,
@@ -143,7 +142,7 @@ fn add_with_limits(
         let policy = MountOwnership::new(&cfg.mounts)?;
 
         let mut exclusions = Vec::new();
-        let (added, rows, added_count) = {
+        let (added, rows) = {
             let mut context = AddContext {
                 progress,
                 observe,
@@ -153,38 +152,31 @@ fn add_with_limits(
                 seen: HashSet::new(),
                 directories: Vec::new(),
                 pending: Vec::new(),
+                added: Vec::new(),
+                rows: Vec::new(),
                 exclusions: &mut exclusions,
                 discovering: None,
                 hashing: None,
             };
-            let mut added = Vec::new();
-            let mut rows = Vec::new();
-            let mut added_count = 0;
-            let flush = flush_pending_files;
-
             // Opening the Git index/ignore lookup can itself be expensive.
             context.discovery_activity(ProgressActivity::ClassifyingSelectors);
             let selection = desired.with_git_path_status_lookup(|lookup| -> Result<()> {
                 let mut selectors = HashSet::new();
                 for scope in &request.paths {
-                    if !selectors.insert(match scope {
+                    let path = match scope {
                         PathScope::Root => None,
                         PathScope::Path(path) => Some(path),
-                    }) {
+                    };
+                    if !selectors.insert(path) {
                         continue;
                     }
-                    if matches!(scope, PathScope::Root) {
-                        let count =
-                            add_dir(&mut context, &policy, None, &mut added, request.force)?;
-                        added_count += count;
-                        rows.push(AddedRow {
+                    let Some(path) = path else {
+                        let count = add_dir(&mut context, &policy, None, request.force)?;
+                        context.rows.push(AddedRow {
                             path: PathScope::Root,
                             file_count: Some(count),
                         });
                         continue;
-                    }
-                    let PathScope::Path(path) = scope else {
-                        unreachable!()
                     };
                     reject_infrastructure_path(path)?;
                     let kind = inspect_read_path(repo, path)?;
@@ -197,15 +189,8 @@ fn add_with_limits(
                             ));
                         }
                         EntryKind::Directory => {
-                            let count = add_dir(
-                                &mut context,
-                                &policy,
-                                Some(path),
-                                &mut added,
-                                request.force,
-                            )?;
-                            added_count += count;
-                            rows.push(AddedRow {
+                            let count = add_dir(&mut context, &policy, Some(path), request.force)?;
+                            context.rows.push(AddedRow {
                                 path: PathScope::Path(path.clone()),
                                 file_count: Some(count),
                             });
@@ -222,43 +207,31 @@ fn add_with_limits(
                             {
                                 return Err(AddError::IgnoredByGit { path: path.clone() });
                             }
-                            if context.seen.insert(path.clone()) {
-                                context.pending.push(AddCandidate {
+                            context.queue_candidate(
+                                AddCandidate {
                                     path: path.clone(),
                                     desired_oid: None,
-                                });
-                                rows.push(AddedRow {
-                                    path: PathScope::Path(path.clone()),
-                                    file_count: None,
-                                });
-                                added_count += 1;
-                                if context.pending.len() == context.limits.candidates {
-                                    flush(&mut context, &mut added)?;
-                                }
-                            }
+                                },
+                                true,
+                            )?;
                         }
                         EntryKind::Other => {
                             return Err(AddError::UnsupportedFileType { path: path.clone() });
                         }
                         EntryKind::Missing => {
-                            let matched =
-                                add_glob(&mut context, &policy, path, &mut added, request.force)?;
-                            added_count += matched.len();
-                            rows.extend(matched.into_iter().map(|path| AddedRow {
-                                path: PathScope::Path(path),
-                                file_count: None,
-                            }));
+                            add_glob(&mut context, &policy, path, request.force)?;
                         }
                     }
                 }
                 Ok(())
             });
             // Earlier candidates must finish before reporting a later selector error.
-            flush(&mut context, &mut added)?;
+            context.flush_candidates()?;
             selection?;
             context.exclusions.sort_unstable_by_key(|item| item.reason);
-            (added, rows, added_count)
+            (context.added, context.rows)
         };
+        let added_count = added.len();
         if added.is_empty() {
             return Ok(AddOutcome {
                 rows,
@@ -299,6 +272,8 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
     seen: HashSet<GatPath>,
     directories: Vec<Option<GatPath>>,
     pending: Vec<AddCandidate>,
+    added: Vec<MaterializedEntry>,
+    rows: Vec<AddedRow>,
     progress: &'a dyn ProgressReporter,
     discovering: Option<ProgressTask>,
     hashing: Option<HashingProgress>,
@@ -320,22 +295,37 @@ impl AddContext<'_, '_, '_, '_> {
         };
         task.set_activity(activity);
     }
-}
 
-fn flush_pending_files(
-    context: &mut AddContext<'_, '_, '_, '_>,
-    added: &mut AddedEntries,
-) -> Result<()> {
-    if context.pending.is_empty() {
-        return Ok(());
+    fn queue_candidate(&mut self, candidate: AddCandidate, show_path: bool) -> Result<bool> {
+        if !self.seen.insert(candidate.path.clone()) {
+            return Ok(false);
+        }
+        if show_path {
+            self.rows.push(AddedRow {
+                path: PathScope::Path(candidate.path.clone()),
+                file_count: None,
+            });
+        }
+        self.pending.push(candidate);
+        if self.pending.len() == self.limits.candidates {
+            self.flush_candidates()?;
+        }
+        Ok(true)
     }
-    context.limits.observe(context.pending.len());
-    context.discovery_activity(ProgressActivity::CheckingReuseStatus);
-    let candidates = std::mem::take(&mut context.pending);
-    let (reused, to_hash) = context.materialization.partition_reusable(candidates)?;
-    added.extend(reused);
-    added.extend(ingest_files(context, &to_hash)?);
-    Ok(())
+
+    fn flush_candidates(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.limits.observe(self.pending.len());
+        self.discovery_activity(ProgressActivity::CheckingReuseStatus);
+        let candidates = std::mem::take(&mut self.pending);
+        let (reused, to_hash) = self.materialization.partition_reusable(candidates)?;
+        self.added.extend(reused);
+        let ingested = ingest_files(self, &to_hash)?;
+        self.added.extend(ingested);
+        Ok(())
+    }
 }
 
 fn assert_addable(
@@ -355,7 +345,7 @@ fn assert_addable(
 fn ingest_files(
     context: &mut AddContext<'_, '_, '_, '_>,
     files: &[GatPath],
-) -> Result<AddedEntries> {
+) -> Result<Vec<MaterializedEntry>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -388,7 +378,6 @@ fn add_dir(
     context: &mut AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
     path: Option<&GatPath>,
-    added: &mut AddedEntries,
     force: bool,
 ) -> Result<usize> {
     if let Some(path) = path {
@@ -406,7 +395,7 @@ fn add_dir(
         .desired
         .discover_add_candidates(path, None, force, context.exclusions)
         .map_err(Box::new)?;
-    let count = process_candidates(context, policy, candidates, added, false)?.0;
+    let count = process_candidates(context, policy, candidates, false)?;
     context.directories.push(path.cloned());
     Ok(count)
 }
@@ -415,9 +404,8 @@ fn add_glob(
     context: &mut AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
     pattern: &GatPath,
-    added: &mut AddedEntries,
     force: bool,
-) -> Result<Vec<GatPath>> {
+) -> Result<()> {
     let glob = GatGlobPattern::parse(pattern.as_str())?;
     let directory = match glob_traversal_dir(&glob) {
         "" => None,
@@ -447,35 +435,26 @@ fn add_glob(
             pattern: pattern.clone(),
         });
     }
-    Ok(process_candidates(context, policy, candidates, added, true)?.1)
+    process_candidates(context, policy, candidates, true)?;
+    Ok(())
 }
 
 fn process_candidates(
     context: &mut AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
     candidates: Vec<AddCandidate>,
-    added: &mut AddedEntries,
-    retain_paths: bool,
-) -> Result<(usize, Vec<GatPath>)> {
+    show_paths: bool,
+) -> Result<usize> {
+    // Check ownership for the whole selector before any of its candidates
+    // can trigger a hashing window.
     for candidate in &candidates {
         assert_root_owned(policy, &candidate.path)?;
     }
-    let mut paths = Vec::new();
     let mut count = 0;
     for candidate in candidates {
-        if !context.seen.insert(candidate.path.clone()) {
-            continue;
-        }
-        count += 1;
-        if retain_paths {
-            paths.push(candidate.path.clone());
-        }
-        context.pending.push(candidate);
-        if context.pending.len() == context.limits.candidates {
-            flush_pending_files(context, added)?;
-        }
+        count += usize::from(context.queue_candidate(candidate, show_paths)?);
     }
-    Ok((count, paths))
+    Ok(count)
 }
 
 fn glob_traversal_dir(glob: &GatGlobPattern) -> &str {
