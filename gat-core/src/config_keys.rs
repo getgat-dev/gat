@@ -423,7 +423,7 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             persisted: PersistedDefault::Unset,
             effective: EffectiveDefault::Setting(SettingKey::SyncAutoFetch),
         },
-        description: "Fetch missing objects before normal sync reconciliation.",
+        description: "Download the objects sync needs but the local cache lacks, then write their files.",
         write_surface: ConfigWriteSurface::Config,
         setter: CONFIG_SETTER,
         examples: &[ConfigDocValue::Boolean(true)],

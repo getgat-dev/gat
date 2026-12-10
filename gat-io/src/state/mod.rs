@@ -124,7 +124,7 @@ pub(crate) use self::reconciliation::{ExcludeRecord, RemovedShard, StoredShard};
 pub use self::repository::{
     AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
     DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    ExcludeState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]

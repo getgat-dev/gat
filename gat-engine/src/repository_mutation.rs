@@ -19,6 +19,7 @@ use gat_io::{
     DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
     MaterializationPreparationError, PreparedMaterialization,
 };
+use std::collections::BTreeSet;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -388,11 +389,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
             .session
             .into_mutation(self.config.lock.shard_levels())
             .map_err(RepositoryMutationError::acquire)?;
-        Ok(DesiredMutation {
-            repo: self.repo,
-            config: self.config,
-            session,
-        })
+        Ok(DesiredMutation::new(self.repo, self.config, session))
     }
 }
 
@@ -442,6 +439,13 @@ pub struct DesiredMutation<'repo, 'config> {
     repo: &'repo Repository,
     config: &'config Config,
     session: DesiredMutationSession<'repo>,
+    /// The recorded exclude block and every desired path published since,
+    /// observed under mutation authority. `None` when there is no recorded
+    /// block or a publication is not known path by path, which forces a full
+    /// exclude render.
+    exclude_edit: Option<crate::excludes::ExcludeEdit>,
+    /// Paths the last removal resolution accepted, while an edit is tracked.
+    resolved_removals: Option<BTreeSet<GatPath>>,
 }
 
 impl<'repo, 'config> DesiredMutation<'repo, 'config> {
@@ -451,11 +455,22 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     ) -> Result<Self, RepositoryMutationError> {
         let session = DesiredMutationSession::acquire(repo.layout(), config.lock.shard_levels())
             .map_err(RepositoryMutationError::acquire)?;
-        Ok(Self {
+        Ok(Self::new(repo, config, session))
+    }
+
+    fn new(
+        repo: &'repo Repository,
+        config: &'config Config,
+        mut session: DesiredMutationSession<'repo>,
+    ) -> Self {
+        let exclude_edit = crate::excludes::ExcludeEdit::begin(&session.exclude_state(), config);
+        Self {
             repo,
             config,
             session,
-        })
+            exclude_edit,
+            resolved_removals: None,
+        }
     }
 
     pub fn desired_any_subtree(&self, path: &GatPath) -> Result<bool, RepositoryMutationError> {
@@ -468,9 +483,17 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         &mut self,
         entries: Vec<MaterializedEntry>,
     ) -> Result<(), RepositoryMutationError> {
-        self.session
-            .publish_upserts(entries.into_iter().map(|entry| entry.0).collect())
-            .map_err(RepositoryMutationError::publish)
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.entry().path.clone())
+            .collect();
+        let published = self
+            .session
+            .publish_upserts(entries.into_iter().map(|entry| entry.0).collect());
+        track_exclude_edit(&mut self.exclude_edit, published.is_ok(), |edit| {
+            edit.insert(paths);
+        });
+        published.map_err(RepositoryMutationError::publish)
     }
 
     pub fn record_published_materialized(&mut self) -> Result<(), RepositoryMutationError> {
@@ -486,24 +509,40 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         src: &GatPath,
         dst: &GatPath,
     ) -> Result<Option<PreparedMove<'_, 'repo>>, RepositoryMutationError> {
+        let exclude_edit = &mut self.exclude_edit;
         self.session
             .prepare_move(src, dst)
-            .map(|plan| plan.map(|plan| PreparedMove { plan }))
+            .map(|plan| {
+                plan.map(|plan| PreparedMove {
+                    plan,
+                    src: src.clone(),
+                    dst: dst.clone(),
+                    exclude_edit,
+                })
+            })
             .map_err(RepositoryMutationError::read)
     }
 
     pub fn resolve_removals(
         &mut self,
         scopes: Vec<DesiredScope>,
-        remove: impl FnMut(&GatPath) -> bool,
+        mut remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), RepositoryMutationError> {
         let scopes = scopes
             .into_iter()
             .map(DesiredScope::into_io)
             .collect::<Vec<_>>();
-        self.session
-            .resolve_removals(&scopes, remove)
-            .map_err(RepositoryMutationError::read)
+        let track = self.exclude_edit.is_some();
+        let mut accepted = BTreeSet::new();
+        let resolved = self.session.resolve_removals(&scopes, |path| {
+            let removed = remove(path);
+            if removed && track {
+                accepted.insert(path.clone());
+            }
+            removed
+        });
+        self.resolved_removals = (resolved.is_ok() && track).then_some(accepted);
+        resolved.map_err(RepositoryMutationError::read)
     }
 
     pub fn publish_removals(
@@ -511,9 +550,21 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         exact_paths: &[GatPath],
         prefixes: &[GatPath],
     ) -> Result<(), RepositoryMutationError> {
-        self.session
-            .publish_removals(exact_paths, prefixes)
-            .map_err(RepositoryMutationError::publish)
+        let published = self.session.publish_removals(exact_paths, prefixes);
+        // Every publication shape removes exactly the resolved paths when
+        // they are also the exact paths requested. Otherwise (prefixes, or no
+        // resolution) the removed set is not known here; render in full.
+        let resolved = self.resolved_removals.take();
+        let known = published.is_ok()
+            && prefixes.is_empty()
+            && resolved.as_ref().is_some_and(|resolved| {
+                resolved.len() == exact_paths.len()
+                    && exact_paths.iter().all(|path| resolved.contains(path))
+            });
+        track_exclude_edit(&mut self.exclude_edit, known, |edit| {
+            edit.remove(resolved.into_iter().flatten());
+        });
+        published.map_err(RepositoryMutationError::publish)
     }
 
     pub fn forget_materialized(
@@ -527,12 +578,29 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         })
     }
 
-    pub fn sync_excludes(&self) -> Result<crate::excludes::SyncStatus, RepositoryMutationError> {
-        crate::excludes::sync_from_mutation(self.repo, &self.session, false, self.config).map_err(
-            |source| RepositoryMutationError::RegenerateExcludes {
+    /// Bring the managed Git exclusions up to date and record their
+    /// generating inputs, so a following sync proves them current without
+    /// regenerating them.
+    pub fn sync_excludes(
+        &mut self,
+    ) -> Result<crate::excludes::SyncStatus, RepositoryMutationError> {
+        let synced = crate::excludes::sync_proven(
+            self.repo,
+            &mut self.session.exclude_state(),
+            self.config,
+            self.exclude_edit.as_ref(),
+        );
+        // Later publications edit the block now recorded, if one is.
+        self.exclude_edit = synced
+            .as_ref()
+            .ok()
+            .and_then(|(_, identity)| *identity)
+            .map(crate::excludes::ExcludeEdit::from_baseline);
+        synced.map(|(status, _)| status).map_err(|source| {
+            RepositoryMutationError::RegenerateExcludes {
                 source: Box::new(Box::new(source).into()),
-            },
-        )
+            }
+        })
     }
 }
 
@@ -560,6 +628,9 @@ pub fn record_materialized_for_test(
 /// A repository-locked move, consumed when its prepared state is published.
 pub struct PreparedMove<'session, 'repo> {
     plan: gat_io::PreparedRepositoryMove<'session, 'repo>,
+    src: GatPath,
+    dst: GatPath,
+    exclude_edit: &'session mut Option<crate::excludes::ExcludeEdit>,
 }
 
 impl PreparedMove<'_, '_> {
@@ -570,9 +641,57 @@ impl PreparedMove<'_, '_> {
     pub fn collisions(&self) -> &[Entry] {
         self.plan.collisions()
     }
+    /// Publish the move: every source path moves below `dst`, and tracked
+    /// destination collisions are dropped.
     pub fn publish(self) -> Result<(), RepositoryMutationError> {
-        self.plan
-            .publish()
-            .map_err(RepositoryMutationError::publish)
+        let moved: Vec<GatPath> = self.plan.source_paths().cloned().collect();
+        let collisions: Vec<GatPath> = self
+            .plan
+            .collisions()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let published = self.plan.publish();
+        track_exclude_edit(self.exclude_edit, published.is_ok(), |edit| {
+            let destinations: Vec<GatPath> = moved
+                .iter()
+                .map(|path| path.with_replaced_prefix(&self.src, &self.dst))
+                .collect();
+            edit.remove(moved.into_iter().chain(collisions));
+            edit.insert(destinations);
+        });
+        published.map_err(RepositoryMutationError::publish)
+    }
+}
+
+/// Extend the exclude edit after a publication, or forget it (baseline and
+/// delta) when the publication failed (it may still have landed) or is not
+/// known path by path.
+fn track_exclude_edit(
+    edit: &mut Option<crate::excludes::ExcludeEdit>,
+    known: bool,
+    apply: impl FnOnce(&mut crate::excludes::ExcludeEdit),
+) {
+    match edit {
+        Some(edit) if known => apply(edit),
+        _ => *edit = None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed or unenumerable publication forgets the baseline together
+    /// with the delta, so no later sync edits a block it cannot describe.
+    #[test]
+    fn unknown_publication_forgets_the_exclude_edit() {
+        let mut edit = Some(crate::excludes::ExcludeEdit::from_baseline([1; 32]));
+        track_exclude_edit(&mut edit, true, |edit| {
+            edit.insert([GatPath::parse_canonical("a").unwrap()]);
+        });
+        assert!(edit.is_some());
+        track_exclude_edit(&mut edit, false, |_| unreachable!());
+        assert!(edit.is_none());
     }
 }

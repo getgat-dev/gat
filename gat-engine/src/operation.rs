@@ -113,6 +113,23 @@ impl<'repo> Operation<'repo> {
         crate::transfer::check_remote_presence_streaming(self, obligations, on_result, progress)
     }
 
+    /// Downloads one caller-bounded window of objects into the shared cache,
+    /// opening a remote only for objects the cache lacks a valid copy of.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the first failed object's [`crate::ReceiveError`] once
+    /// objects already received alongside it are published; no later batch is
+    /// downloaded. A cache verification failure is attributed to the window's
+    /// first object.
+    pub fn download_window(
+        &mut self,
+        objects: &[crate::ReceiveObject],
+        progress: &mut crate::ProgressUpdates,
+    ) -> Result<crate::DownloadOutcome, crate::ReceiveError> {
+        crate::transfer::download_window(self, objects, progress)
+    }
+
     /// Validates one already-resolved remote without network I/O.
     /// Validation only borrows the captured configuration.
     ///

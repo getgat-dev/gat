@@ -36,8 +36,9 @@ impl From<ReceiveError> for WindowError {
 ///
 /// # Errors
 ///
-/// Fails fast with the first object's [`ReceiveError`]; a cache verification
-/// failure is attributed to the window's first object.
+/// Fails with the first failed object's [`ReceiveError`] once objects already
+/// received alongside it are published; no later batch is downloaded. A cache
+/// verification failure is attributed to the window's first object.
 pub fn download_window(
     operation: &mut Operation<'_>,
     objects: &[ReceiveObject],
@@ -59,12 +60,18 @@ pub fn download_window(
 
     let mut verified_offset = 0;
     let mut downloaded = 0;
+    // A failed download stops further downloads, but objects already received
+    // in the same batch are still published so later verification sees them.
+    let mut failure: Option<ReceiveError> = None;
     let result: Result<(), WindowError> = services.cache_session.verify_windows_unmemoized(
         services.cache_root,
         &window_oids,
         |verify_oids, status_window| {
             let object_window = &objects[verified_offset..verified_offset + verify_oids.len()];
             verified_offset += verify_oids.len();
+            if failure.is_some() {
+                return Ok(Vec::new());
+            }
 
             let missing = status_window
                 .iter()
@@ -122,16 +129,16 @@ pub fn download_window(
                         downloaded += 1;
                         publications.push(publication);
                     }
-                    Err(source) => {
+                    Err(source) if failure.is_none() => {
                         let object = &object_window[job.payload];
-                        return Err(ReceiveError::from_worker(
+                        failure = Some(ReceiveError::from_worker(
                             services.remotes_catalog,
                             services.policy,
                             object,
                             source,
-                        )
-                        .into());
+                        ));
                     }
+                    Err(_) => {}
                 }
             }
             Ok(publications)
@@ -140,7 +147,7 @@ pub fn download_window(
 
     progress.flush();
     match result {
-        Ok(()) => Ok(DownloadOutcome { downloaded }),
+        Ok(()) => failure.map_or(Ok(DownloadOutcome { downloaded }), Err),
         Err(WindowError::Receive(source)) => Err(source),
         Err(WindowError::Cache(source)) => {
             Err(ReceiveError::cache(&objects[0].representative_path, source))

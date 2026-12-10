@@ -218,7 +218,10 @@ pub enum IdentityCheck {
 ///
 /// `prior_proof` must only ever be the proof recorded alongside
 /// `expected_oid` itself -- passing a proof recorded for a different OID
-/// would defeat the whole point of this check. When no proof-only match
+/// would defeat the whole point of this check. `observed` is the caller's
+/// current no-follow observation of `path` (see
+/// [`stat_proof_from_metadata`]), so a caller that already inspected the
+/// path's metadata does not stat it a second time. When no proof-only match
 /// can be established, `hash` is invoked to actually (re-)read `path`
 /// (e.g. [`crate::cache::object::hash_file_oid`]) through
 /// `coherent_observation`: a mutation observed while hashing fails
@@ -235,13 +238,14 @@ pub fn check_known_oid<E>(
     path: &Path,
     expected_oid: gat_core::oid::Oid,
     prior_proof: Option<&StatProof>,
+    observed: Option<StatProof>,
     hash: impl FnOnce(&Path) -> std::result::Result<gat_core::oid::Oid, E>,
 ) -> std::result::Result<IdentityCheck, E>
 where
     E: From<FileStateError>,
 {
     if let Some(prior) = prior_proof
-        && let Some(current) = observe_regular_file_no_follow(path)
+        && let Some(current) = observed
     {
         if current.matches(prior) {
             return Ok(IdentityCheck::Proven);
@@ -387,10 +391,16 @@ mod tests {
         file.set_modified(UNIX_EPOCH - Duration::from_secs(10))
             .unwrap();
         let mut calls = 0;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert_eq!(calls, 1);
         assert!(matches!(result, IdentityCheck::Hashed { .. }));
@@ -404,10 +414,16 @@ mod tests {
         let prior = observe_regular_file_no_follow(&path).unwrap();
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert_eq!(result, IdentityCheck::Proven);
         assert_eq!(hash_calls, 0);
@@ -422,10 +438,16 @@ mod tests {
         prior.size += 1;
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(result, IdentityCheck::SizeMismatch));
         assert_eq!(
@@ -443,10 +465,16 @@ mod tests {
         prior.mtime_secs -= 1;
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(
             result,
@@ -462,10 +490,16 @@ mod tests {
         fs::write(&path, b"hello").unwrap();
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), None, |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(
             result,
@@ -480,9 +514,13 @@ mod tests {
         let path = dir.path().join("f.txt");
         fs::write(&path, b"hello").unwrap();
 
-        let result = check_known_oid(&path, test_oid(), None, |_| {
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            |_| Ok::<_, FileStateError>(test_oid()),
+        )
         .unwrap();
         match result {
             IdentityCheck::Hashed { matches, proof, .. } => {
@@ -506,10 +544,16 @@ mod tests {
         let path = dir.path().join("f.txt");
         fs::write(&path, b"hello").unwrap();
         let path_clone = path.clone();
-        let result = check_known_oid(&path, test_oid(), None, move |_| {
-            fs::write(&path_clone, b"hello world, changed mid hash").unwrap();
-            Ok::<_, FileStateError>(test_oid())
-        });
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            move |_| {
+                fs::write(&path_clone, b"hello world, changed mid hash").unwrap();
+                Ok::<_, FileStateError>(test_oid())
+            },
+        );
         assert!(
             result.is_err(),
             "an observed pre/post mutation must fail the call, not return a confirmed match"

@@ -3582,12 +3582,12 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
         .resolved_remote_for_path(operation.remotes_catalog(), None, &path)
         .unwrap()
         .unwrap();
-    let outcome = gat_engine::download_window(
-        &mut operation,
-        &[gat_engine::ReceiveObject::new(oid, path, remote)],
-        &mut gat_engine::ProgressUpdates::new(repair_task.handle()),
-    )
-    .unwrap();
+    let outcome = operation
+        .download_window(
+            &[gat_engine::ReceiveObject::new(oid, path, remote)],
+            &mut gat_engine::ProgressUpdates::new(repair_task.handle()),
+        )
+        .unwrap();
     assert_eq!(
         outcome.downloaded, 0,
         "the repaired oid must verify through the authoritative download service"

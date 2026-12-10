@@ -260,6 +260,18 @@ impl MountJournal {
             .join(format!("window-{window:05}.json"))
     }
 
+    /// Whether no transaction record exists, without reading or validating
+    /// one. Only a definite `NotFound` counts as absent; any other outcome
+    /// (present, or unobservable) returns `false` so the caller takes the
+    /// locked path, where [`Self::read`] reports the real state or error.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        matches!(
+            std::fs::symlink_metadata(self.path()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
     pub fn read(&self) -> Result<Option<MountTxnRecord>> {
         let path = self.path();
         let Some(body) = read_journal_text(&path)? else {

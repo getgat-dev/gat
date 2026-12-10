@@ -740,9 +740,12 @@ pub struct SyncConfig {
     /// sync.trust_state <true|false>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_state: Option<bool>,
-    /// Fetch missing cache objects from the remote before reconciling,
-    /// like `gat pull` does, instead of `gat sync`'s normal local-cache-only
-    /// behavior. Unset means inherit from a lower-priority layer, falling
+    /// Download the objects that `gat sync` and Git hooks need but the
+    /// local cache lacks, then write their files, instead of only reporting
+    /// them as missing. Objects for files that are already up to date are
+    /// not downloaded (`gat fetch` and `gat pull` download every selected
+    /// object), so a sync that needs nothing never contacts a remote.
+    /// Unset means inherit from a lower-priority layer, falling
     /// back to the built-in default `false`. Set with `gat config
     /// sync.auto_fetch <true|false>`.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -518,7 +518,7 @@ pub use state::{
     AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
     DesiredMutationSession, DesiredPathExclusions, DesiredPublicationError, DesiredQuery,
     DesiredRefresh, DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError,
-    DesiredStateSession, DirtyRow, MaterializationPreparationError, MaterializedRow,
+    DesiredStateSession, DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow,
     MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
     StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
     StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,

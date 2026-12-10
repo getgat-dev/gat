@@ -494,7 +494,16 @@ impl<'repo> MountService<'repo> {
     }
 
     /// Recover an abandoned mount transaction under repository mutation
-    /// authority.
+    /// authority. When no transaction record exists, returns without
+    /// acquiring that authority.
+    ///
+    /// The unlocked absence check is equivalent to checking under the lock:
+    /// this method never retains the lock for its caller, so a transaction
+    /// that begins after the check is indistinguishable from one that begins
+    /// after a locked check released the lock. A record that is present is
+    /// re-read under the lock, so a live mutation is waited for rather than
+    /// replayed. Callers that need recovery and a configuration or state
+    /// snapshot from one generation use the locked repository barrier instead.
     ///
     /// # Errors
     /// Returns [`MountWorkflowError`] for the recovery stage that failed.
@@ -502,6 +511,9 @@ impl<'repo> MountService<'repo> {
         &self,
         progress: &dyn ProgressReporter,
     ) -> Result<(), MountWorkflowError> {
+        if mount_journal(self.repo).is_absent() {
+            return Ok(());
+        }
         self.lock_recovered(progress).map(drop)
     }
 
@@ -964,10 +976,10 @@ fn mount_journal(repo: &Repository) -> MountJournal {
 
 fn sync_mount_excludes(
     repo: &Repository,
-    state: &MountMutationSession<'_>,
+    state: &mut MountMutationSession<'_>,
     config: &Config,
 ) -> Result<(), MountWorkflowError> {
-    crate::excludes::sync_from_mount_mutation(repo, state, false, config)
+    crate::excludes::sync_from_mount_mutation(repo, state, config)
         .map(drop)
         .map_err(MountWorkflowError::sync_excludes)
 }
@@ -1058,7 +1070,7 @@ fn recover_pending_mount_transaction_locked(
             let effective_config = repo
                 .load_config()
                 .map_err(MountWorkflowError::sync_excludes)?;
-            sync_mount_excludes(repo, &state, &effective_config)?;
+            sync_mount_excludes(repo, &mut state, &effective_config)?;
             Ok::<_, MountWorkflowError>(())
         },
     )?;
@@ -1525,6 +1537,120 @@ mod publication_tests {
             repo.load_config_scoped(ConfigScope::Project).unwrap(),
             durable
         );
+        assert!(journal.read().unwrap().is_none());
+    }
+
+    fn repository_with_home(root: &std::path::Path, home: &std::path::Path) -> Repository {
+        crate::Invocation::from_pairs([(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+            home.as_os_str(),
+        )])
+        .unwrap()
+        .repository_at(root.to_path_buf())
+    }
+
+    fn regenerate_record() -> MountTxnRecord {
+        MountTxnRecord {
+            change: MountTxnChange::Add {
+                target: GatPath::parse_canonical("models").unwrap(),
+                row_windows: 0,
+            },
+            scope: ConfigScope::Project,
+            name: "models".into(),
+            post_config: Config::default(),
+            pre_config: Config::default(),
+            shard_levels: gat_core::lock::LockShardLevels::FLAT,
+            phase: MountTxnPhase::Regenerate,
+        }
+    }
+
+    /// Runs `recover_pending` on a worker thread while this thread holds the
+    /// configuration lock, reporting whether the worker reached the lock
+    /// boundary before `observe` runs and the lock is released.
+    fn recover_while_locked(
+        repo: &Repository,
+        root: &std::path::Path,
+        home: &std::path::Path,
+        observe: impl FnOnce(bool),
+    ) -> Result<(), MountWorkflowError> {
+        let guard = repo.acquire_configuration_lock().unwrap();
+        let (root, home) = (root.to_path_buf(), home.to_path_buf());
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (attempted_tx, attempted_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            let result = repository_with_home(&root, &home)
+                .mounts()
+                .recover_pending(&NoopProgress);
+            let _ = done_tx.send(());
+            result
+        });
+        let attempted = gat_io::atomic_test_support::with_acquire_attempt_hook(
+            worker.thread().id(),
+            attempted_tx,
+            || {
+                start_tx.send(()).unwrap();
+                // Whichever happens first: the worker finishes without the
+                // lock, or it reaches the lock boundary and must wait.
+                loop {
+                    if attempted_rx.try_recv().is_ok() {
+                        break true;
+                    }
+                    if done_rx
+                        .recv_timeout(std::time::Duration::from_millis(10))
+                        .is_ok()
+                    {
+                        break attempted_rx.try_recv().is_ok();
+                    }
+                }
+            },
+        );
+        observe(attempted);
+        drop(guard);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn recovery_without_a_record_neither_waits_for_nor_creates_lock_state() {
+        let directory = crate::test_harness::git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo = repository_with_home(directory.path(), home.path());
+
+        repo.mounts().recover_pending(&NoopProgress).unwrap();
+        assert!(
+            !home.path().join(".gat").exists(),
+            "recovery with nothing pending must not create the global configuration directory"
+        );
+
+        recover_while_locked(&repo, directory.path(), home.path(), |attempted| {
+            assert!(
+                !attempted,
+                "recovery with nothing pending must not wait for the configuration lock"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn recovery_with_a_record_waits_for_the_lock_and_then_replays_it() {
+        let directory = crate::test_harness::git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo = repository_with_home(directory.path(), home.path());
+        let journal = mount_journal(&repo);
+        journal.write(&regenerate_record()).unwrap();
+
+        recover_while_locked(&repo, directory.path(), home.path(), |attempted| {
+            assert!(
+                attempted,
+                "a pending record must be recovered under the lock"
+            );
+            assert!(
+                journal.read().unwrap().is_some(),
+                "recovery must not proceed while another holder owns the lock"
+            );
+        })
+        .unwrap();
         assert!(journal.read().unwrap().is_none());
     }
 }

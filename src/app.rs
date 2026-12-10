@@ -572,7 +572,10 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
     };
     // Commands with a coherent acquisition barrier recover there, under
     // the same lock as config/state capture. System repair must enter
-    // unrecovered so it can repair an interrupted reshape first.
+    // unrecovered so it can repair an interrupted reshape first. Recovery
+    // here takes the repository lock only when a mount transaction record
+    // exists; otherwise this step neither waits for the lock nor creates the
+    // global configuration directory.
     if !matches!(
         cli.command,
         Command::System { .. }

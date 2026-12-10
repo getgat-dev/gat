@@ -318,19 +318,43 @@ fn try_set_wal(conn: &Connection) {
         conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
 }
 
-/// Relax commit durability once the connection is known to use WAL.
+/// Upper bound on the proof database's memory-mapped region, in bytes. `SQLite`
+/// maps at most the current file size, so this limits address space, not
+/// memory. Each row holds a 32-byte OID key and a 21-byte encoded proof; with
+/// `SQLite`'s record and cell overhead and partly filled B-tree pages, an
+/// estimated 66 bytes per row puts the limit at about four million cached
+/// objects.
+const MMAP_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Apply the settings that are only safe once the connection is known to use
+/// WAL. Both are best-effort: failing to apply either leaves a correct, slower
+/// connection.
 ///
-/// Proof rows are an accelerator, and a proof commit is never atomic with
-/// the filesystem change it describes, so losing the newest commits on power
-/// loss is already a state the verifier tolerates (it only costs a hash).
-/// `NORMAL` is corruption-safe under WAL and skips the per-commit fsync;
-/// other journal modes keep `FULL`, where `NORMAL` could corrupt the file.
-fn relax_durability_under_wal(conn: &Connection) {
+/// - `synchronous = NORMAL`: proof rows are an accelerator, and a proof commit
+///   is never atomic with the filesystem change it describes, so losing the
+///   newest commits on power loss is already a state the verifier tolerates
+///   (it only costs a hash). `NORMAL` is corruption-safe under WAL and skips
+///   the per-commit fsync; other journal modes keep `FULL`, where `NORMAL`
+///   could corrupt the file.
+/// - `mmap_size`: batched lookups visit nearly every leaf page in each window,
+///   so a page cache smaller than the file re-reads the whole database once
+///   per window. Mapping the file serves those pages from the OS page cache
+///   instead. WAL already maps its `-shm` index beside this file and requires
+///   every connection to be on the same host, so mapping adds no filesystem
+///   requirement. The trade-off is that an I/O error on a mapped page
+///   terminates the process (`SIGBUS`, or an in-page error on Windows) where a
+///   read would have returned a recoverable `SQLite` error. When WAL is
+///   unavailable (for example, a network filesystem without shared-memory
+///   support), the connection keeps plain reads.
+fn tune_under_wal(conn: &Connection) {
     let wal = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
         .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
     if wal {
-        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+        let _ = conn.execute_batch(&format!(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA mmap_size = {MMAP_LIMIT_BYTES};"
+        ));
     }
 }
 
@@ -394,7 +418,7 @@ fn try_open(db_path: &Path) -> Result<Connection> {
             supported: SCHEMA_VERSION,
         });
     }
-    relax_durability_under_wal(&conn);
+    tune_under_wal(&conn);
     Ok(conn)
 }
 
@@ -1424,24 +1448,32 @@ mod tests {
     }
 
     #[test]
-    fn wal_connections_skip_per_commit_fsync_and_other_journals_keep_it() {
+    fn wal_connections_relax_fsync_and_map_the_file_while_other_journals_do_neither() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         fs::create_dir_all(&objects_dir).unwrap();
-        let synchronous = |state: &CacheState| -> (String, i64) {
+        let tuning = |state: &CacheState| -> (String, i64, i64) {
             let conn = state.conn.as_ref().unwrap();
             (
                 conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
                     .unwrap(),
                 conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
                     .unwrap(),
+                conn.query_row("PRAGMA mmap_size", [], |row| row.get(0))
+                    .unwrap(),
             )
         };
-        let (mode, level) = synchronous(&CacheState::open_for_test(&objects_dir));
+        let (mode, level, mmap) = tuning(&CacheState::open_for_test(&objects_dir));
         if mode == "wal" {
             assert_eq!(level, 1, "WAL connections use synchronous = NORMAL");
+            assert_eq!(
+                mmap,
+                i64::try_from(MMAP_LIMIT_BYTES).unwrap(),
+                "WAL connections map the file"
+            );
         } else {
             assert_eq!(level, 2, "{mode} connections keep synchronous = FULL");
+            assert_eq!(mmap, 0, "{mode} connections keep plain reads");
         }
 
         let conn = Connection::open(objects_dir.join(CACHE_DB_FILENAME)).unwrap();
@@ -1450,8 +1482,8 @@ mod tests {
             .unwrap();
         drop(conn);
         assert_eq!(
-            synchronous(&CacheState::open_for_test(&objects_dir)),
-            ("delete".to_owned(), 2)
+            tuning(&CacheState::open_for_test(&objects_dir)),
+            ("delete".to_owned(), 2, 0)
         );
     }
 

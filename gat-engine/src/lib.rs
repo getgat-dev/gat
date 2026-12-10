@@ -245,8 +245,7 @@ pub use transfer::{
     RemotePresenceError, RemotePresenceObligation, RemotePresenceResult, RepairObject,
     RepairResult, SelectedObject, StreamingWindow, TransferCacheSource, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind,
-    WindowBatch, download_window, publish_window, repair_window, visit_current_state_objects,
-    visit_history_objects,
+    WindowBatch, publish_window, repair_window, visit_current_state_objects, visit_history_objects,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, ExcludesFailureKind as SyncExcludesFailureKind,

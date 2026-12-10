@@ -808,11 +808,61 @@ impl<'repo> DesiredMutationSession<'repo> {
         self.store.remove_exact(paths)
     }
 
+    /// The desired paths and managed-exclude record of this session's state,
+    /// reflecting every publication already made through it.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        ExcludeState {
+            store: &mut self.store,
+            full_lock: self.full_lock.as_ref(),
+        }
+    }
+}
+
+/// One state view's desired paths together with the record of which inputs
+/// generated `.git/info/exclude`'s managed block. Sync's store and the
+/// mutation sessions hand this out so excludes are proven and recorded
+/// through one path, without exposing their store or publication shape.
+pub struct ExcludeState<'a> {
+    store: &'a mut StateStore,
+    full_lock: Option<&'a Lock>,
+}
+
+impl ExcludeState<'_> {
+    /// See [`StateStore::desired_fingerprint`].
+    pub fn desired_fingerprint(&self) -> Result<[u8; 32], StateStoreError> {
+        self.store.desired_fingerprint()
+    }
+
+    /// See [`StateStore::exclude_record`].
+    pub fn exclude_record(&self) -> Result<super::ExcludeRecord, StateStoreError> {
+        self.store.exclude_record()
+    }
+
+    /// See [`StateStore::refresh_exclude_verification`].
+    pub fn refresh_exclude_verification(
+        &mut self,
+        verification: crate::git::InfoExcludeVerification,
+    ) -> Result<(), StateStoreError> {
+        self.store.refresh_exclude_verification(verification)
+    }
+
+    /// See [`StateStore::record_exclude_output`].
+    pub fn record_exclude_output(
+        &mut self,
+        fingerprint: [u8; 32],
+        count: usize,
+        block_identity: [u8; 32],
+        update: crate::git::InfoExcludeUpdate,
+    ) -> Result<(), StateStoreError> {
+        self.store
+            .record_exclude_output(fingerprint, count, block_identity, update)
+    }
+
     /// Visit sorted, unique desired paths from the already-available semantic
-    /// source. Full-fallback mutations reuse their retained lock; sparse
-    /// mutations stream the same retained store. Callers never observe which
-    /// persistence shape supplied the rows. Covered descendants are skipped
-    /// by indexed seeks in the store or filtered from an already-retained lock.
+    /// source. Full-fallback mutations reuse their retained lock; otherwise
+    /// the store streams them. Callers never observe which persistence shape
+    /// supplied the rows. Covered descendants are skipped by indexed seeks in
+    /// the store or filtered from an already-retained lock.
     pub fn visit_desired_paths<E>(
         &self,
         excluded: &super::DesiredPathExclusions,
@@ -821,7 +871,7 @@ impl<'repo> DesiredMutationSession<'repo> {
     where
         E: From<StateStoreError>,
     {
-        if let Some(lock) = &self.full_lock {
+        if let Some(lock) = self.full_lock {
             let mut paths: Vec<_> = lock
                 .entries
                 .iter()
@@ -836,6 +886,16 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(());
         }
         self.store.visit_desired_paths_excluding(excluded, visit)
+    }
+}
+
+impl StateStore {
+    /// This store's desired paths and managed-exclude record.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        ExcludeState {
+            store: self,
+            full_lock: None,
+        }
     }
 }
 
@@ -1002,17 +1062,9 @@ impl<'repo> MountMutationSession<'repo> {
         Ok(())
     }
 
-    /// Visit sorted, unique desired paths, seeking past excluded descendants without
-    /// exposing their physical representation.
-    pub fn visit_desired_paths<E>(
-        &self,
-        excluded: &super::DesiredPathExclusions,
-        visit: impl FnMut(&GatPath) -> Result<(), E>,
-    ) -> Result<(), E>
-    where
-        E: From<StateStoreError>,
-    {
-        self.store.visit_desired_paths_excluding(excluded, visit)
+    /// The desired paths and managed-exclude record of this session's state.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        self.store.exclude_state()
     }
 }
 
@@ -1350,6 +1402,7 @@ mod tests {
                     }
                     let mut visited = Vec::new();
                     session
+                        .exclude_state()
                         .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
                             visited.push(path.as_str().to_string());
                             Ok(())
@@ -1358,9 +1411,10 @@ mod tests {
                     assert_eq!(visited, ["data0/c", "keep"]);
                 }
             }
-            let session = MountMutationSession::acquire(&layout, target).unwrap();
+            let mut session = MountMutationSession::acquire(&layout, target).unwrap();
             let mut visited = Vec::new();
             session
+                .exclude_state()
                 .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
                     visited.push(path.as_str().to_string());
                     Ok(())

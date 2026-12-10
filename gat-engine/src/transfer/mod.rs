@@ -12,7 +12,8 @@ mod selection;
 mod upload;
 
 pub use cache_source::TransferCacheSource;
-pub use download::{DownloadOutcome, download_window};
+pub use download::DownloadOutcome;
+pub(crate) use download::download_window;
 #[doc(hidden)]
 pub use planner::{StreamingWindow, WindowBatch};
 pub(crate) use presence::check_remote_presence_streaming;

@@ -713,10 +713,11 @@ pub enum Command {
         #[arg(long)]
         trust_state: bool,
 
-        /// Fetch missing cache objects from the remote before reconciling,
-        /// like `gat pull` does, instead of `gat sync`'s normal
-        /// local-cache-only behavior. Same as `gat config sync.auto_fetch
-        /// true`, for one run.
+        /// Download the objects this sync needs but the local cache lacks,
+        /// then write their files. Objects for files that are already up to
+        /// date are not downloaded; use `gat fetch` or `gat pull` to download
+        /// every selected object. Same as `gat config sync.auto_fetch true`,
+        /// for one run.
         #[arg(long)]
         fetch: bool,
 

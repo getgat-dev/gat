@@ -521,7 +521,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "Fetch",
                 ["sync", "--fetch", "--remote", "backup"],
-                "Fetch missing objects before reconciliation."
+                "Download the objects this sync needs but the local cache lacks, then write their files."
             ),
             example!(
                 "Rematerialize",

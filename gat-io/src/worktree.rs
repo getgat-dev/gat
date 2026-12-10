@@ -4,7 +4,7 @@ use crate::cache::{self, CacheError};
 use crate::file_state::{
     IdentityCheck, StatProof, check_known_oid, observe_regular_file_no_follow,
 };
-use gat_core::config::{MaterializationMode, MaterializationStrategy};
+use gat_core::config::MaterializationStrategy;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
@@ -235,8 +235,11 @@ fn ensure_no_symlink_ancestors(root: &Path, dest: &Path) -> PathResult<()> {
 /// What the confinement walk observed between the repository root and a leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ancestry {
-    /// Every existing ancestor is a directory, so the leaf can be created.
+    /// Every ancestor exists and is a directory.
     Directories,
+    /// Every existing ancestor is a directory and the rest are missing, so
+    /// they can be created.
+    Missing,
     /// An ancestor is a non-directory, so nothing can exist at the leaf.
     Obstructed,
 }
@@ -267,7 +270,9 @@ fn ancestor_symlink_check(root: &Path, dest: &Path, verb: &'static str) -> PathR
             }
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Ok(Ancestry::Obstructed),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Ancestry::Missing);
+            }
             Err(source) => {
                 return Err(WorktreePathError::Io {
                     operation: "reading",
@@ -794,9 +799,13 @@ fn file_status(
     if !metadata.is_file() {
         return Ok(WorktreeFileStatus::differs());
     }
-    match check_known_oid::<WorktreeMutationError>(&full, *expected, prior_proof, |candidate| {
-        cache::object::hash_file_oid(candidate).map_err(WorktreeMutationError::from)
-    })? {
+    match check_known_oid::<WorktreeMutationError>(
+        &full,
+        *expected,
+        prior_proof,
+        crate::file_state::stat_proof_from_metadata(&metadata),
+        |candidate| cache::object::hash_file_oid(candidate).map_err(WorktreeMutationError::from),
+    )? {
         IdentityCheck::Proven => Ok(WorktreeFileStatus::matches(None)),
         IdentityCheck::Hashed {
             matches: true,
@@ -834,6 +843,7 @@ pub(crate) fn check_regular_file(
         &full,
         *expected,
         prior_proof,
+        crate::file_state::stat_proof_from_metadata(&metadata),
         |candidate| cache::object::hash_file_oid(candidate).map_err(WorktreeMutationError::from),
     )?))
 }
@@ -905,79 +915,67 @@ fn materialize(
     strategy: &MaterializationStrategy,
 ) -> Result<Result<Option<StatProof>, Obstruction>, WorktreeMutationError> {
     let dest = resolve_worktree_path(root, path)?;
-    if ancestor_symlink_check(root, &dest, "mutate")? == Ancestry::Obstructed {
+    let ancestry = ancestor_symlink_check(root, &dest, "mutate")?;
+    if ancestry == Ancestry::Obstructed {
         return Ok(Err(Obstruction::Ancestor));
     }
     if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(Err(Obstruction::Directory));
     }
     let parent = dest.parent().expect("repository-relative file path");
-    std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
-        operation: "creating parent directory for",
-        path: path.to_string(),
-        source,
-    })?;
-    let staging =
-        Staging::reserve(parent, strategy).map_err(|source| WorktreeMutationError::Io {
-            operation: "preparing materialization for",
+    if ancestry == Ancestry::Missing {
+        std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
+            operation: "creating parent directory for",
             path: path.to_string(),
             source,
         })?;
+    }
     let object = cache::object::cache_path_oid(objects_dir, oid);
-    cache::object::materialize(&object, &staging.staged, strategy)?;
-    staging
-        .publish(&dest)
-        .map_err(|source| WorktreeMutationError::Io {
+    stage(parent, &object, strategy, path)?
+        .persist(&dest)
+        .map_err(|error| WorktreeMutationError::Io {
             operation: "publishing",
             path: path.to_string(),
-            source,
+            source: error.error,
         })?;
     Ok(Ok(observe_regular_file_no_follow(&dest)))
 }
 
-/// A private, uniquely named staging path beside a destination. Dropping it
-/// removes everything staged, so a failure never leaves staged content behind.
-struct Staging {
-    /// Reserves the staging namespace for link strategies.
-    directory: Option<tempfile::TempDir>,
-    staged: tempfile::TempPath,
-}
-
-impl Staging {
-    fn reserve(parent: &Path, strategy: &MaterializationStrategy) -> std::io::Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".gat-materialize-");
-        // Copy can fill a reserved file. Link strategies need an absent path,
-        // so reserve their namespace with a private directory instead.
-        if strategy.modes() == [MaterializationMode::Copy] {
-            let staged = builder.tempfile_in(parent)?.into_temp_path();
-            return Ok(Self {
-                directory: None,
-                staged,
-            });
-        }
-        let directory = builder.tempdir_in(parent)?;
-        let staged = tempfile::TempPath::try_from_path(directory.path().join("object"))?;
-        Ok(Self {
-            directory: Some(directory),
-            staged,
-        })
-    }
-
-    /// Publishes the staged file at `dest` with one rename. On failure the
-    /// staged file and any staging directory are removed.
-    fn publish(self, dest: &Path) -> std::io::Result<()> {
-        let Self { directory, staged } = self;
-        staged.persist(dest).map_err(|error| error.error)?;
-        // Publication leaves the private directory empty. Remove it directly
-        // rather than recursively inspecting it; retain TempDir's cleanup if
-        // that fails.
-        if let Some(directory) = directory
-            && std::fs::remove_dir(directory.path()).is_ok()
-        {
-            let _ = directory.keep();
-        }
-        Ok(())
+/// Create `object`'s representation under a fresh private name in `parent`.
+/// The returned path removes the staged entry when dropped, so a failure
+/// never leaves it behind. Strategies create their name exclusively: a name
+/// that is already taken is left untouched and another one is tried.
+fn stage(
+    parent: &Path,
+    object: &Path,
+    strategy: &MaterializationStrategy,
+    path: &GatPath,
+) -> Result<tempfile::TempPath, WorktreeMutationError> {
+    let mut failure = None;
+    let staged = tempfile::Builder::new()
+        .prefix(".gat-materialize-")
+        .make_in(parent, |candidate| {
+            match cache::object::materialize(object, candidate, strategy) {
+                Ok(cache::object::Materialized::Created) => Ok(()),
+                Ok(cache::object::Materialized::Occupied) => {
+                    Err(std::io::ErrorKind::AlreadyExists.into())
+                }
+                // `make_in` retries only `AlreadyExists`, so any other error
+                // ends the search and `failure` carries the typed cause out.
+                Err(error) => {
+                    failure = Some(error);
+                    Err(std::io::Error::other("materialization failed"))
+                }
+            }
+        });
+    match (staged, failure) {
+        (Ok(staged), _) => Ok(staged.into_temp_path()),
+        (Err(_), Some(error)) => Err(error.into()),
+        (Err(source), None) => Err(WorktreeMutationError::Io {
+            operation: "preparing materialization for",
+            path: path.to_string(),
+            source,
+        }),
     }
 }
 
@@ -1099,6 +1097,7 @@ fn remove_managed_file(root: &Path, path: &GatPath) -> Result<bool, RemoveFileEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_core::config::MaterializationMode;
 
     fn path(value: &str) -> GatPath {
         GatPath::parse_canonical(value).unwrap()
@@ -1495,22 +1494,24 @@ mod tests {
 
     #[test]
     fn failed_publication_removes_staged_content_and_keeps_the_destination() {
-        for modes in [
-            vec![MaterializationMode::Copy],
-            vec![MaterializationMode::Hardlink],
+        for mode in [
+            MaterializationMode::Copy,
+            MaterializationMode::Hardlink,
+            MaterializationMode::Symlink,
         ] {
-            let strategy = MaterializationStrategy::try_from(modes).unwrap();
             let root = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let oid = cached_object(cache.path(), b"new content");
+            let object = cache::object::cache_path_oid(cache.path(), &oid);
             // A directory that appears after the obstruction check makes the
             // publishing rename fail.
             let destination = root.path().join("file.bin");
             std::fs::create_dir(&destination).unwrap();
             std::fs::write(destination.join("child"), b"user data").unwrap();
-            let staging = Staging::reserve(root.path(), &strategy).unwrap();
-            std::fs::write(&staging.staged, b"new content").unwrap();
+            let staged = stage(root.path(), &object, &mode.into(), &path("file.bin")).unwrap();
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
 
-            assert!(staging.publish(&destination).is_err());
+            assert!(staged.persist(&destination).is_err());
 
             assert_eq!(
                 std::fs::read(destination.join("child")).unwrap(),
@@ -1520,7 +1521,48 @@ mod tests {
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert_eq!(entries, ["file.bin"]);
+            assert_eq!(entries, ["file.bin"], "{mode}");
+            assert_eq!(std::fs::read(&object).unwrap(), b"new content");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn link_strategies_replace_an_existing_file_without_writing_through_it() {
+        use std::os::unix::fs::MetadataExt;
+
+        for mode in [MaterializationMode::Hardlink, MaterializationMode::Symlink] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let oid = cached_object(cache.path(), b"new content");
+            let object = cache::object::cache_path_oid(cache.path(), &oid);
+            std::fs::create_dir(root.path().join("nested")).unwrap();
+            let destination = root.path().join("nested/file.bin");
+            std::fs::write(&destination, b"local edit").unwrap();
+
+            materialize(
+                root.path(),
+                cache.path(),
+                &path("nested/file.bin"),
+                &oid,
+                &mode.into(),
+            )
+            .unwrap()
+            .unwrap();
+
+            match mode {
+                MaterializationMode::Hardlink => assert_eq!(
+                    std::fs::symlink_metadata(&destination).unwrap().ino(),
+                    std::fs::metadata(&object).unwrap().ino()
+                ),
+                _ => assert_eq!(std::fs::read_link(&destination).unwrap(), object),
+            }
+            assert_eq!(std::fs::read(&object).unwrap(), b"new content");
+            let entries: Vec<_> = std::fs::read_dir(root.path().join("nested"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, ["file.bin"], "{mode}");
         }
     }
 

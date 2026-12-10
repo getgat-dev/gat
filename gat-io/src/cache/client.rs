@@ -822,6 +822,21 @@ impl CacheClient {
             }
             // Best-effort, same reasoning as `verify` above.
             let _ = self.persist_proofs(&deltas);
+            // This fresh observation supersedes any status memoized earlier in
+            // the operation, such as an object another clone sharing the
+            // cache has stored since.
+            let stale: Vec<Oid> = {
+                let memo = self.memo.borrow();
+                window
+                    .iter()
+                    .zip(&statuses)
+                    .filter(|(oid, status)| {
+                        memo.get(oid).is_some_and(|memo| memo.status() != **status)
+                    })
+                    .map(|(oid, _)| *oid)
+                    .collect()
+            };
+            self.forget_memo(stale.into_iter());
 
             on_window(window, &statuses)?;
         }
@@ -1308,6 +1323,33 @@ mod tests {
                 assert!(result.is_err());
                 assert!(observed.is_empty());
             }
+        }
+
+        /// An unmemoized observation replaces a stale memoized status, such
+        /// as an object stored by another clone after it was seen missing.
+        #[test]
+        fn verify_windows_unmemoized_replaces_a_stale_memoized_status() {
+            let tmp = tempfile::tempdir().unwrap();
+            let objects_dir = tmp.path().join("objects");
+            let oid = write_object(&objects_dir, b"late");
+            let object = crate::cache::object::cache_path_oid(&objects_dir, &oid);
+            let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&object, permissions).unwrap();
+            std::fs::remove_file(&object).unwrap();
+            let cache = CacheClient::open(objects_dir.clone());
+            assert_eq!(cache.verify(&oid).unwrap(), ObjectVerification::Missing);
+
+            write_object(&objects_dir, b"late");
+            cache
+                .verify_windows_unmemoized(&[oid], |_, statuses| -> Result<()> {
+                    assert_eq!(statuses, [ObjectVerification::Valid]);
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(cache.verify(&oid).unwrap(), ObjectVerification::Valid);
         }
 
         #[test]

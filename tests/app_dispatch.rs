@@ -388,6 +388,32 @@ fn dispatch_propagates_command_errors() {
     assert_eq!(diagnostic.summary(), "Unknown remote", "{diagnostic:?}");
 }
 
+/// An unknown `--remote` for sync's transfers fails even when the tree needs
+/// no transfer at all.
+#[test]
+fn sync_rejects_unknown_transfer_remote_on_a_clean_tree() {
+    for flag in ["--fetch", "--repair"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let context = Context::new(repo);
+
+        let result = app::run(
+            parse(&["sync", flag, "--remote", "does-not-exist"]),
+            &context,
+            &NoopProgress,
+        );
+        let Err(err) = result else {
+            panic!("expected an error for {flag}");
+        };
+        let diagnostic = err.diagnostic();
+        assert_eq!(
+            diagnostic.summary(),
+            "Unknown remote",
+            "{flag}: {diagnostic:?}"
+        );
+    }
+}
+
 /// `gat sync --dry-run --fetch` is rejected before any fetch is attempted
 /// (there is no remote configured, so a real fetch attempt would fail
 /// with a different error): `--dry-run` never fetches,

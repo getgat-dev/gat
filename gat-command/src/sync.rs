@@ -4,6 +4,7 @@ use super::selection::{self, ResolvedSelection};
 use gat_core::history::HistorySelection;
 use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
+use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
     with_progress,
@@ -13,6 +14,7 @@ use gat_engine::{
     DesiredOperation, Operation, ReconciliationPolicy, Repository, SyncError as EngineSyncError,
     SyncOptions as EngineSyncOptions, SyncOutcome as EngineSyncOutcome, sync_from_snapshot,
 };
+use std::collections::HashSet;
 
 /// Raw invocation preferences. Configuration precedence is resolved before any
 /// fetch, repair, or reconciliation is dispatched. Preview suppresses transfers.
@@ -113,26 +115,10 @@ pub fn sync(
         let request = resolve_request(request, operation.config())?;
         return sync_with_operation_impl(&mut operation, request, progress);
     }
-    let mut desired = DesiredOperation::acquire(repo, progress)?;
-    let mut request = resolve_request(request, desired.operation().config())?;
-    if let ReconciliationMode::Execute {
-        fetch: true,
-        remote,
-        ..
-    } = &request.mode
-    {
-        request.fetched = super::fetch::fetch_with_desired_operation(
-            &mut desired,
-            super::FetchRequest {
-                selection: Some(&request.selection),
-                remote: remote.as_ref(),
-                source: super::FetchSource::Current,
-            },
-            progress,
-        )?
-        .fetched;
-    }
-    sync_with_operation_impl(&mut desired.finish_selection(), request, progress)
+    let desired = DesiredOperation::acquire(repo, progress)?;
+    let mut operation = desired.finish_selection();
+    let request = resolve_request(request, operation.config())?;
+    sync_with_operation_impl(&mut operation, request, progress)
 }
 
 pub fn pull(
@@ -164,11 +150,12 @@ pub fn pull_with_desired_operation(
     let request = ReconciliationRequest {
         fetched: fetched.fetched,
         shallow: fetched.shallow,
-        ..ReconciliationRequest::after_fetch(
+        ..ReconciliationRequest::configured(
             operation.config(),
             scope,
             selection.into_owned(),
             request.remote,
+            Fetch::Never,
         )
     };
     sync_with_operation_impl(&mut operation, request, progress)
@@ -190,40 +177,26 @@ pub fn sync_with_operation(
     sync_with_operation_impl(operation, request, progress)
 }
 
+/// Reconciles after a Git operation with the configured policy. With
+/// `sync.auto_fetch`, objects that reconciliation finds missing are fetched
+/// and published by one more pass. Remote failures do not fail the hook;
+/// whatever stays missing is reported. Local failures, such as a cache that
+/// cannot be written, are returned.
 pub fn hook(
     repo: &Repository,
     _request: HookRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
-    let mut desired = DesiredOperation::acquire(repo, progress)?;
-    let ResolvedSelection { selection, scope } =
-        selection::resolve(None, desired.operation().config())?;
-    // Automatic fetch is best-effort in a Git hook: reconciliation still runs
-    // and reports every object that remains missing.
-    let fetched = if desired.operation().config().sync.auto_fetch() {
-        super::fetch::fetch_with_desired_operation(
-            &mut desired,
-            super::FetchRequest {
-                selection: Some(&selection),
-                remote: None,
-                source: super::FetchSource::Current,
-            },
-            progress,
-        )
-        .map_or(0, |outcome| outcome.fetched)
+    let mut operation = DesiredOperation::acquire(repo, progress)?.finish_selection();
+    let config = operation.config();
+    let ResolvedSelection { selection, scope } = selection::resolve(None, config)?;
+    let fetch = if config.sync.auto_fetch() {
+        Fetch::BestEffort
     } else {
-        0
+        Fetch::Never
     };
-    let mut operation = desired.finish_selection();
-    let request = ReconciliationRequest {
-        fetched,
-        ..ReconciliationRequest::after_fetch(
-            operation.config(),
-            scope,
-            selection.into_owned(),
-            None,
-        )
-    };
+    let request =
+        ReconciliationRequest::configured(config, scope, selection.into_owned(), None, fetch);
     sync_with_operation_impl(&mut operation, request, progress)
 }
 
@@ -245,10 +218,30 @@ fn resolve_policy(
 enum ReconciliationMode {
     Preview,
     Execute {
-        fetch: bool,
+        fetch: Fetch,
         repair: bool,
         remote: Option<RemoteName>,
     },
+}
+
+/// Whether reconciliation fetches the objects it reports missing, then
+/// publishes them in one more pass. Only missing objects behind planned
+/// actions are fetched, so a run that needs nothing opens no remote.
+///
+/// Whenever a fetch was attempted, the follow-up pass runs even if the fetch
+/// failed, so the working tree reflects every object that is now cached. A
+/// fetch error that is not ignored is returned after that pass: the tree may
+/// then be partially updated, which the next (idempotent) sync completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fetch {
+    /// Report missing objects; the caller fetched beforehand or never fetches.
+    Never,
+    /// Any fetch failure fails the invocation.
+    Required,
+    /// Remote failures (see [`super::FetchError::is_remote_failure`]) are
+    /// ignored and still-missing objects are reported; local failures fail
+    /// the invocation.
+    BestEffort,
 }
 
 impl ReconciliationMode {
@@ -268,13 +261,14 @@ struct ReconciliationRequest {
 }
 
 impl ReconciliationRequest {
-    /// Reconciliation after a command's own fetch follows configured trust and
-    /// repair defaults and never fetches again.
-    fn after_fetch(
+    /// Reconciliation without invocation flags follows configured trust and
+    /// repair defaults.
+    fn configured(
         config: &gat_core::config::Config,
         scope: super::SelectionScope,
         selection: Selection,
         remote: Option<RemoteName>,
+        fetch: Fetch,
     ) -> Self {
         Self {
             scope,
@@ -282,7 +276,7 @@ impl ReconciliationRequest {
             force: false,
             policy: resolve_policy(config, false, false),
             mode: ReconciliationMode::Execute {
-                fetch: false,
+                fetch,
                 repair: config.sync.auto_repair(),
                 remote,
             },
@@ -307,7 +301,11 @@ fn resolve_request(
             ReconciliationMode::Preview
         } else {
             ReconciliationMode::Execute {
-                fetch: request.fetch || config.sync.auto_fetch(),
+                fetch: if request.fetch || config.sync.auto_fetch() {
+                    Fetch::Required
+                } else {
+                    Fetch::Never
+                },
                 repair: request.repair || config.sync.auto_repair(),
                 remote: request.remote,
             }
@@ -323,6 +321,17 @@ fn sync_with_operation_impl(
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     operation.check_cancelled()?;
+    // An explicit override is validated even when nothing turns out to need
+    // a transfer, so a mistyped name never passes silently.
+    if let ReconciliationMode::Execute {
+        fetch,
+        repair,
+        remote: Some(name),
+    } = &request.mode
+        && (*fetch != Fetch::Never || *repair)
+    {
+        super::fetch::validate_remote_override(operation, name)?;
+    }
     let mut options = EngineSyncOptions {
         selection: request.selection,
         force: request.force,
@@ -340,15 +349,39 @@ fn sync_with_operation_impl(
         })?
     };
 
-    let repair_then_rematerialize = matches!(
+    // Rematerialization rewrites every selected clean file, so when a
+    // transfer may require a follow-up pass, the first pass only plans and
+    // the follow-up pass is the single one that rewrites files.
+    let transfers_then_rematerialize = matches!(
         request.mode,
         ReconciliationMode::Execute { repair: true, .. }
+            | ReconciliationMode::Execute {
+                fetch: Fetch::Required | Fetch::BestEffort,
+                ..
+            }
     ) && options.policy.rematerialize();
-    options.dry_run |= repair_then_rematerialize;
+    options.dry_run |= transfers_then_rematerialize;
     let mut outcome = sync_from_snapshot(operation, &options, Some(&sync_task.handle()))?;
     options.dry_run = request.mode.is_preview();
     sync_task.finish();
     operation.check_cancelled()?;
+
+    // Missing objects are fetched by OID; `fetched` later counts those that
+    // the follow-up pass found cached, including objects from a window that
+    // failed part-way or that another clone sharing the cache provided.
+    let mut fetch_attempt: Option<(HashSet<Oid>, Option<super::FetchError>)> = None;
+    if let ReconciliationMode::Execute { fetch, remote, .. } = &request.mode
+        && *fetch != Fetch::Never
+        && !outcome.missing.is_empty()
+    {
+        let failure =
+            super::fetch::fetch_objects(operation, &outcome.missing, remote.as_ref(), progress)
+                .err()
+                .filter(|error| *fetch == Fetch::Required || !error.is_remote_failure());
+        let requested = outcome.missing.iter().map(|(_, oid)| *oid).collect();
+        fetch_attempt = Some((requested, failure));
+        operation.check_cancelled()?;
+    }
 
     let repair = if let ReconciliationMode::Execute {
         repair: true,
@@ -373,20 +406,47 @@ fn sync_with_operation_impl(
     } else {
         None
     };
-    if repair_then_rematerialize || repair.is_some() {
+    if transfers_then_rematerialize {
         outcome = run_sync_pass(operation, &options, progress)?;
+    } else if repair.is_some() || fetch_attempt.is_some() {
+        let follow_up = run_sync_pass(operation, &options, progress)?;
+        outcome = followed_by(outcome, follow_up);
     }
     let repair = repair.unwrap_or_default();
+    let fetched = match fetch_attempt {
+        Some((_, Some(failure))) => return Err(failure.into()),
+        Some((mut requested, None)) => {
+            for (_, oid) in &outcome.missing {
+                requested.remove(oid);
+            }
+            requested.len()
+        }
+        None => 0,
+    };
 
     Ok(SyncOutcome {
         scope: request.scope,
         outcome,
-        fetched: request.fetched,
+        fetched: request.fetched + fetched,
         repaired: repair.repaired,
         repair_failures: repair.failures,
         reshaped,
         shallow: request.shallow,
     })
+}
+
+/// Combines an applied pass with the follow-up pass that retried its
+/// unresolved paths after a transfer: work adds up, while unresolved paths and
+/// the exclude block's final size come from the follow-up.
+fn followed_by(first: EngineSyncOutcome, follow_up: EngineSyncOutcome) -> EngineSyncOutcome {
+    EngineSyncOutcome {
+        materialized: first.materialized + follow_up.materialized,
+        replaced: first.replaced + follow_up.replaced,
+        removed: first.removed + follow_up.removed,
+        rematerialized: first.rematerialized + follow_up.rematerialized,
+        excludes_changed: first.excludes_changed || follow_up.excludes_changed,
+        ..follow_up
+    }
 }
 
 fn run_sync_pass(
@@ -483,7 +543,11 @@ mod tests {
                                     ReconciliationMode::Preview
                                 } else {
                                     ReconciliationMode::Execute {
-                                        fetch: fetch || auto_fetch,
+                                        fetch: if fetch || auto_fetch {
+                                            Fetch::Required
+                                        } else {
+                                            Fetch::Never
+                                        },
                                         repair: repair || auto_repair,
                                         remote: Some(remote),
                                     }

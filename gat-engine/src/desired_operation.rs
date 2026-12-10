@@ -118,7 +118,7 @@ impl<'repo> SelectionOperation<'_, 'repo> {
         objects: &[crate::ReceiveObject],
         progress: &mut crate::ProgressUpdates,
     ) -> std::result::Result<crate::DownloadOutcome, crate::ReceiveError> {
-        crate::download_window(self.operation, objects, progress)
+        self.operation.download_window(objects, progress)
     }
     pub fn publish_window(
         &mut self,

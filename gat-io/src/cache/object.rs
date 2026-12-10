@@ -817,18 +817,22 @@ pub(crate) fn protect(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The mode of a working-tree file that owns its inode (a copy or clone).
+#[cfg(unix)]
+const WORKTREE_FILE_MODE: u32 = 0o644;
+
 /// Undo the cache's read-only bit on a materialized working-tree copy.
 /// Only the cache entry should stay locked; files checked out into the
 /// working tree are ordinary, writable files.
 #[cfg(unix)]
 pub fn unprotect(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).map_err(|source| {
-        CacheError::EntryUnwritable {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(WORKTREE_FILE_MODE)).map_err(
+        |source| CacheError::EntryUnwritable {
             path: path.to_path_buf(),
             source,
-        }
-    })
+        },
+    )
 }
 
 #[cfg(not(unix))]
@@ -840,8 +844,19 @@ pub fn unprotect(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Materialize a cache object into the working tree by trying each mode in
-/// `modes`, in order, until one succeeds: [`MaterializationMode::Reflink`]
+/// What [`materialize`] did at its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Materialized {
+    /// The destination was created and holds the object.
+    Created,
+    /// Something already occupied the destination. It was left untouched
+    /// and nothing was created.
+    Occupied,
+}
+
+/// Create `dest` from a cache object by trying each mode in `modes`, in
+/// order, until one succeeds: [`MaterializationMode::Reflink`]
 /// (copy-on-write clone: fast, space-efficient, and isolated from the
 /// cache), [`MaterializationMode::Hardlink`] (shares the read-only cache
 /// inode; requires the same filesystem), [`MaterializationMode::Symlink`]
@@ -849,21 +864,24 @@ pub fn unprotect(_path: &Path) -> Result<()> {
 /// [`MaterializationMode::Copy`] (always works, but duplicates the data).
 /// An unsupported mode falls through to the next one.
 ///
+/// Every mode creates `dest` exclusively, never following or replacing
+/// whatever already exists there, and a failed mode removes only what it
+/// created itself.
+///
 /// # Errors
 /// Returns [`CacheError::MaterializationFailed`] with every attempted mode's
 /// own error when no mode succeeds.
-pub fn materialize(obj: &Path, dest: &Path, modes: &MaterializationStrategy) -> Result<()> {
+pub fn materialize(
+    obj: &Path,
+    dest: &Path,
+    modes: &MaterializationStrategy,
+) -> Result<Materialized> {
     let mut attempts = Vec::new();
     for mode in modes.modes() {
         match materialize_one(obj, dest, *mode) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // A partially created file from a failed attempt would make
-                // the next mode's link/copy call fail with "already exists"
-                // instead of actually being tried.
-                let _ = std::fs::remove_file(dest);
-                attempts.push((*mode, Box::new(e)));
-            }
+            Ok(()) => return Ok(Materialized::Created),
+            Err(Attempt::Occupied) => return Ok(Materialized::Occupied),
+            Err(Attempt::Failed(error)) => attempts.push((*mode, Box::new(error))),
         }
     }
     Err(CacheError::MaterializationFailed {
@@ -872,15 +890,36 @@ pub fn materialize(obj: &Path, dest: &Path, modes: &MaterializationStrategy) -> 
     })
 }
 
-fn materialize_one(obj: &Path, dest: &Path, mode: MaterializationMode) -> Result<()> {
+/// Why one materialization mode did not create its destination.
+enum Attempt {
+    Occupied,
+    Failed(CacheError),
+}
+
+/// Classify the result of a call that creates `dest` exclusively.
+fn create<T>(
+    created: std::io::Result<T>,
+    failure: impl FnOnce(std::io::Error) -> CacheError,
+) -> std::result::Result<T, Attempt> {
+    created.map_err(|source| match source.kind() {
+        std::io::ErrorKind::AlreadyExists => Attempt::Occupied,
+        _ => Attempt::Failed(failure(source)),
+    })
+}
+
+fn materialize_one(
+    obj: &Path,
+    dest: &Path,
+    mode: MaterializationMode,
+) -> std::result::Result<(), Attempt> {
     match mode {
         MaterializationMode::Reflink => reflink_writable(obj, dest),
-        MaterializationMode::Hardlink => {
-            std::fs::hard_link(obj, dest).map_err(|source| CacheError::EntryUnwritable {
+        MaterializationMode::Hardlink => create(std::fs::hard_link(obj, dest), |source| {
+            CacheError::EntryUnwritable {
                 path: dest.to_path_buf(),
                 source,
-            })
-        }
+            }
+        }),
         MaterializationMode::Symlink => symlink(obj, dest),
         MaterializationMode::Copy => copy_writable(obj, dest),
     }
@@ -893,26 +932,85 @@ fn entry_unreadable(obj: &Path, source: std::io::Error) -> CacheError {
     }
 }
 
-fn copy_writable(obj: &Path, dest: &Path) -> Result<()> {
-    std::fs::copy(obj, dest).map_err(|source| entry_unreadable(obj, source))?;
-    unprotect(dest)
+/// Finish a created `dest`, removing it when finishing fails.
+fn finish_created(dest: &Path, finished: Result<()>) -> std::result::Result<(), Attempt> {
+    finished.map_err(|error| {
+        let _ = std::fs::remove_file(dest);
+        Attempt::Failed(error)
+    })
+}
+
+/// Claim `dest` exclusively for a copy.
+fn create_copy(dest: &Path) -> std::result::Result<File, Attempt> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, WORKTREE_FILE_MODE);
+    create(options.open(dest), |source| CacheError::EntryUnwritable {
+        path: dest.to_path_buf(),
+        source,
+    })
+}
+
+/// Copy into the exclusively created file itself. `std::fs::copy` would
+/// reopen it with `O_TRUNC`, after which ext4 (`auto_da_alloc`) writes the
+/// file back on close, a measurable per-file cost for small files; the
+/// kernel copy behind `std::io::copy` is the same `copy_file_range`. The
+/// mode is set on the open file so the result does not depend on the umask.
+#[cfg(target_os = "linux")]
+fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut source =
+        File::open(obj).map_err(|source| Attempt::Failed(entry_unreadable(obj, source)))?;
+    let mut copy = create_copy(dest)?;
+    finish_created(
+        dest,
+        std::io::copy(&mut source, &mut copy)
+            .map_err(|source| entry_unreadable(obj, source))
+            .and_then(|_| {
+                copy.set_permissions(std::fs::Permissions::from_mode(WORKTREE_FILE_MODE))
+                    .map_err(|source| CacheError::EntryUnwritable {
+                        path: dest.to_path_buf(),
+                        source,
+                    })
+            }),
+    )
+}
+
+/// Keep the platform's native copy (`CopyFileExW`, `fcopyfile`). It
+/// truncates an existing destination, so the name is claimed exclusively
+/// first and the copy fills the empty file just created.
+#[cfg(not(target_os = "linux"))]
+fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    drop(create_copy(dest)?);
+    finish_created(
+        dest,
+        std::fs::copy(obj, dest)
+            .map_err(|source| entry_unreadable(obj, source))
+            .and_then(|_| unprotect(dest)),
+    )
 }
 
 /// A copy-on-write clone: shares storage with `obj` until either side is
 /// written. The clone is its own inode, so it needs the same unprotect as a
-/// plain copy.
-fn reflink_writable(obj: &Path, dest: &Path) -> Result<()> {
-    reflink_copy::reflink(obj, dest).map_err(|source| entry_unreadable(obj, source))?;
-    unprotect(dest)
+/// plain copy. The clone creates `dest` exclusively and removes it when
+/// cloning fails.
+fn reflink_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    create(reflink_copy::reflink(obj, dest), |source| {
+        entry_unreadable(obj, source)
+    })?;
+    finish_created(dest, unprotect(dest))
 }
 
 #[cfg(unix)]
-fn symlink(obj: &Path, dest: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(obj, dest).map_err(|source| entry_unreadable(obj, source))
+fn symlink(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    create(std::os::unix::fs::symlink(obj, dest), |source| {
+        entry_unreadable(obj, source)
+    })
 }
 
 #[cfg(not(unix))]
-fn symlink(obj: &Path, dest: &Path) -> Result<()> {
+fn symlink(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
     copy_writable(obj, dest)
 }
 
@@ -1922,10 +2020,30 @@ mod tests {
         std::fs::write(&obj, b"payload").unwrap();
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
-        materialize(&obj, &dest, &"copy".parse().unwrap()).unwrap();
+        assert_eq!(
+            materialize(&obj, &dest, &"copy".parse().unwrap()).unwrap(),
+            Materialized::Created
+        );
         assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
         std::fs::write(&dest, b"edited").unwrap(); // writable, doesn't error
         assert_eq!(std::fs::read(&obj).unwrap(), b"payload"); // cache untouched
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn materialize_copy_mode_sets_the_working_tree_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let obj = tmp.path().join("obj");
+        std::fs::write(&obj, b"payload").unwrap();
+        protect(&obj).unwrap();
+        let dest = tmp.path().join("dest");
+        assert_eq!(
+            materialize(&obj, &dest, &"copy".parse().unwrap()).unwrap(),
+            Materialized::Created
+        );
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 
     #[test]
@@ -1937,7 +2055,10 @@ mod tests {
         std::fs::write(&obj, b"payload").unwrap();
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
-        materialize(&obj, &dest, &"hardlink".parse().unwrap()).unwrap();
+        assert_eq!(
+            materialize(&obj, &dest, &"hardlink".parse().unwrap()).unwrap(),
+            Materialized::Created
+        );
         assert_eq!(
             std::fs::metadata(&dest).unwrap().ino(),
             std::fs::metadata(&obj).unwrap().ino()
@@ -1952,7 +2073,10 @@ mod tests {
         std::fs::write(&obj, b"payload").unwrap();
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
-        materialize(&obj, &dest, &"symlink".parse().unwrap()).unwrap();
+        assert_eq!(
+            materialize(&obj, &dest, &"symlink".parse().unwrap()).unwrap(),
+            Materialized::Created
+        );
         assert_eq!(std::fs::read_link(&dest).unwrap(), obj);
     }
 
@@ -1965,13 +2089,16 @@ mod tests {
         std::fs::write(&obj, b"payload").unwrap();
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
-        materialize(
-            &obj,
-            &dest,
-            &MaterializationStrategy::from_values(&["reflink", "hardlink", "symlink", "copy"])
-                .unwrap(),
-        )
-        .unwrap();
+        assert_eq!(
+            materialize(
+                &obj,
+                &dest,
+                &MaterializationStrategy::from_values(&["reflink", "hardlink", "symlink", "copy"])
+                    .unwrap(),
+            )
+            .unwrap(),
+            Materialized::Created
+        );
         assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
     }
 
@@ -2001,5 +2128,54 @@ mod tests {
         assert!(msg.contains("hardlink"), "message was: {msg}");
         assert!(msg.contains("copy"), "message was: {msg}");
         assert!(!dest.exists());
+    }
+
+    /// Reflink is unsupported on some platforms, where it fails before
+    /// looking at the destination; every other mode must report occupancy.
+    fn assert_occupied(mode: MaterializationMode, result: Result<Materialized>) {
+        match result {
+            Err(_) if mode == MaterializationMode::Reflink => {}
+            result => assert_eq!(result.unwrap(), Materialized::Occupied, "{mode}"),
+        }
+    }
+
+    #[test]
+    fn materialize_leaves_an_occupied_destination_untouched_in_every_mode() {
+        for mode in MaterializationMode::ALL {
+            let tmp = tempfile::tempdir().unwrap();
+            let obj = tmp.path().join("obj");
+            std::fs::write(&obj, b"payload").unwrap();
+            protect(&obj).unwrap();
+            let dest = tmp.path().join("dest");
+            std::fs::write(&dest, b"user data").unwrap();
+            assert_occupied(mode, materialize(&obj, &dest, &mode.into()));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"user data", "{mode}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn materialize_never_follows_a_symlink_occupying_the_destination() {
+        for mode in MaterializationMode::ALL {
+            for dangling in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let obj = tmp.path().join("obj");
+                std::fs::write(&obj, b"payload").unwrap();
+                protect(&obj).unwrap();
+                let target = tmp.path().join("target");
+                if !dangling {
+                    std::fs::write(&target, b"outside").unwrap();
+                }
+                let dest = tmp.path().join("dest");
+                std::os::unix::fs::symlink(&target, &dest).unwrap();
+                assert_occupied(mode, materialize(&obj, &dest, &mode.into()));
+                assert_eq!(std::fs::read_link(&dest).unwrap(), target, "{mode}");
+                if dangling {
+                    assert!(!target.exists(), "{mode}");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"outside", "{mode}");
+                }
+            }
+        }
     }
 }

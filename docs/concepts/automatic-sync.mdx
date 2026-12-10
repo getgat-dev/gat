@@ -44,8 +44,11 @@ yourself. If a merge stops for conflicts, resolve them and sync explicitly.
     gat config --local sync.auto_fetch true
     ```
 
-    Allow manual and hook-triggered sync to fetch missing objects. Omit
-    `--local` and commit `gat.yaml` to share the setting with your team.
+    Allow manual and hook-triggered sync to download the objects they need
+    but the local cache lacks. A sync that needs nothing never contacts the
+    remote, and objects for files that are already up to date are not
+    downloaded: use `gat fetch` or `gat pull` to download every selected object.
+    Omit `--local` and commit `gat.yaml` to share the setting with your team.
   </Tab>
   <Tab title="Cache only">
     ```sh
