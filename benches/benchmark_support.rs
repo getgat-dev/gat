@@ -47,9 +47,7 @@ impl RepoFixture {
     }
 
     fn from_test_repo(repo: test_support::TestRepo) -> Self {
-        let engine = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(repo.path().to_path_buf());
+        let engine = test_support::repository(repo.path());
         Self { repo, engine }
     }
 
@@ -66,6 +64,8 @@ impl RepoFixture {
     }
 
     /// The cache directory resolved by Gat initialization.
+    ///
+    /// # Panics
     ///
     /// Panics for fixtures created with [`Self::git`] or
     /// [`Self::git_with_initial_commit`], which have not initialized Gat.

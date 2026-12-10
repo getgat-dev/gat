@@ -1,7 +1,7 @@
 mod process_interrupts;
 
 use clap::Parser;
-use gat::cli::{self, Cli};
+use gat::cli::Cli;
 use gat::error::Failure;
 use gat::output::error as error_output;
 use gat::{app, output};
@@ -108,7 +108,9 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
 
     let interrupts = process_interrupts::ProcessInterrupts::install(invocation.cancellation())
         .map_err(gat::error::map::runtime_bootstrap::signal_start_failed)?;
-    let hook_mode = matches!(cli.command, cli::Command::Hook { .. });
+    // Internal Git commands (hooks and the merge driver) stay silent about the
+    // interruption itself, exactly as they suppress transient progress.
+    let git_entrypoint = cli.command.is_git_entrypoint();
     let result = run_command(output, cli, &invocation, &interrupts);
     if let Some(code) = interrupts.exit_code() {
         // Command work has returned, including all owned cleanup. Preserve real
@@ -118,7 +120,7 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
         {
             let _ = error_output::render(output, failure.diagnostic());
         }
-        if !hook_mode {
+        if !git_entrypoint {
             let _ = output::render::interrupted(output);
         }
         return Ok(code);
@@ -140,13 +142,8 @@ fn run_command(
     // Internal Git commands stay silent, including repository recovery.
     // Decide terminal policy once; dispatch also enforces silence for callers
     // that supply their own reporter.
-    let hook_mode = matches!(
-        cli.command,
-        cli::Command::Hook { .. } | cli::Command::MergeDriver { .. }
-    );
     let progress = output::progress::for_environment(output::progress::ProgressOptions {
-        hook_mode,
-        quiet: false,
+        hook_mode: cli.command.is_git_entrypoint(),
     });
 
     let result = app::run(cli, &context, progress.as_ref());

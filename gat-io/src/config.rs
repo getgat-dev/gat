@@ -336,7 +336,19 @@ impl ConfigInput {
     /// Converts every hand-authored path-bearing field (route paths,
     /// mount targets) into its canonical typed form, name-by-name so
     /// invalid-path diagnostics keep the offending route/mount's name.
+    ///
+    /// The reserved `*` route name (`gat route list`'s synthetic
+    /// default-remote row) is rejected here as well as against the merged
+    /// effective route set by
+    /// [`gat_core::config::RoutesConfig::validate_effective`].
     fn into_config(self) -> std::result::Result<Config, gat_core::config::ConfigError> {
+        if self
+            .routes
+            .by_name
+            .contains_key(RESERVED_DEFAULT_ROUTE_NAME)
+        {
+            return Err(gat_core::config::ConfigError::ReservedRouteName);
+        }
         let mut routes_by_name = BTreeMap::new();
         for (name, route) in self.routes.by_name {
             let route = route.into_route_config(&name)?;
@@ -369,24 +381,6 @@ const fn default_version() -> u32 {
     CONFIG_VERSION
 }
 
-/// Rejects the reserved `*` route name at config-load time (`*` is `gat
-/// route list`'s synthetic default-remote row and must never be a real,
-/// hand-authored route) -- also checked again against the merged
-/// effective route set by
-/// [`gat_core::config::RoutesConfig::validate_effective`]. Each route's
-/// `path` has already been converted to a canonical `GatPath` by
-/// [`ConfigInput::into_config`] (config-file text is one of
-/// `GatPath::normalize`'s accepted, lenient construction boundaries), so
-/// there is no separate path-normalization pass here.
-fn normalize_route_paths(
-    cfg: Config,
-) -> std::result::Result<Config, gat_core::config::ConfigError> {
-    if cfg.routes.by_name.contains_key(RESERVED_DEFAULT_ROUTE_NAME) {
-        return Err(gat_core::config::ConfigError::ReservedRouteName);
-    }
-    Ok(cfg)
-}
-
 /// The I/O-owned `gat.yaml` persistence façade: owns scoped config-file
 /// decoding/encoding, directory creation (via
 /// [`crate::atomic::write_atomic`]), and atomic publication. Holds no
@@ -403,25 +397,35 @@ pub struct ConfigRevision {
     path: PathBuf,
     bytes: Option<std::sync::Arc<[u8]>>,
 }
+
 impl std::fmt::Debug for ConfigRevision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConfigRevision { .. }")
     }
 }
+
 impl ConfigRevision {
+    /// Whether `scope` still resolves to the captured document with
+    /// byte-identical contents (or is still absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopedConfigError`] when the scope path cannot be resolved
+    /// or the document exists but cannot be read.
     pub fn is_current(
         &self,
         layout: &RepositoryLayout,
         scope: ConfigScope,
         global: Option<&Path>,
     ) -> Result<bool, ScopedConfigError> {
-        let path = layout.config_path_for_home(scope, global)?;
+        let path = layout.scoped_config_path(scope, global)?;
         if path != self.path {
             return Ok(false);
         }
         Ok(read_optional(&path)?.as_deref() == self.bytes.as_deref())
     }
 }
+
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -434,12 +438,19 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
 }
 
 impl ConfigStore {
+    /// Reads one repository-owned scope together with a revision that can
+    /// later prove the document is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopedConfigError`] when the scope path cannot be resolved
+    /// or the document cannot be read or decoded.
     pub fn capture_scope(
         layout: &RepositoryLayout,
         scope: ConfigScope,
         global: Option<&Path>,
     ) -> Result<(Config, ConfigRevision), ScopedConfigError> {
-        let path = layout.config_path_for_home(scope, global)?;
+        let path = layout.scoped_config_path(scope, global)?;
         let bytes = read_optional(&path)?;
         let config = bytes
             .as_deref()
@@ -461,7 +472,7 @@ impl ConfigStore {
         scope: ConfigScope,
         global_config_dir: Option<&Path>,
     ) -> std::result::Result<Config, ScopedConfigError> {
-        let path = layout.config_path_for_home(scope, global_config_dir)?;
+        let path = layout.scoped_config_path(scope, global_config_dir)?;
         Ok(Self::load_file(&path)?)
     }
 
@@ -472,7 +483,7 @@ impl ConfigStore {
         global_config_dir: Option<&Path>,
         cfg: &Config,
     ) -> std::result::Result<(), ScopedConfigWriteError> {
-        let path = layout.config_path_for_home(scope, global_config_dir)?;
+        let path = layout.scoped_config_path(scope, global_config_dir)?;
         if scope == ConfigScope::Local {
             layout.local_directory().ensure().map_err(|error| {
                 ConfigWriteError::Write(crate::AtomicError::DirectoryUnavailable {
@@ -484,7 +495,8 @@ impl ConfigStore {
         Ok(Self::save_file(&path, cfg)?)
     }
 
-    /// Atomically creates a commented-out project configuration example if absent.
+    /// Atomically creates a commented-out project configuration example if
+    /// absent, returning whether it was created.
     pub fn create_project_if_absent(
         layout: &RepositoryLayout,
         config: &Config,
@@ -540,11 +552,7 @@ impl ConfigStore {
                 expected: CONFIG_VERSION,
             });
         }
-        let cfg = input.into_config().map_err(|source| ConfigError::Domain {
-            path: path.to_path_buf(),
-            source: Box::new(source),
-        })?;
-        normalize_route_paths(cfg).map_err(|source| ConfigError::Domain {
+        input.into_config().map_err(|source| ConfigError::Domain {
             path: path.to_path_buf(),
             source: Box::new(source),
         })

@@ -1,17 +1,12 @@
-use crate::{Finding, Result};
-use std::{collections::BTreeMap, fmt::Write as _, path::Path};
+use crate::{Finding, Result, Rules};
+use std::{collections::BTreeMap, path::Path};
 use syn::{
     Item, UseTree,
     spanned::Spanned,
     visit::{self, Visit},
 };
 
-pub fn check(
-    root: &Path,
-    architecture: bool,
-    hygiene: bool,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+pub fn check(root: &Path, rules: Rules, findings: &mut Vec<Finding>) -> Result<()> {
     for directory in [
         "src",
         "tests",
@@ -23,18 +18,12 @@ pub fn check(
         "test-support-gat",
         "tools",
     ] {
-        walk(root, &root.join(directory), architecture, hygiene, findings)?;
+        walk(root, &root.join(directory), rules, findings)?;
     }
     Ok(())
 }
 
-fn walk(
-    root: &Path,
-    directory: &Path,
-    architecture: bool,
-    hygiene: bool,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+fn walk(root: &Path, directory: &Path, rules: Rules, findings: &mut Vec<Finding>) -> Result<()> {
     if !directory.exists() {
         return Ok(());
     }
@@ -49,7 +38,7 @@ fn walk(
                 Some("target" | "node_modules" | ".git")
             )
         {
-            walk(root, &path, architecture, hygiene, findings)?;
+            walk(root, &path, rules, findings)?;
         } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
             let name = path
                 .strip_prefix(root)?
@@ -66,8 +55,8 @@ fn walk(
                 lines: text.lines().collect(),
                 aliases: BTreeMap::new(),
                 test,
-                architecture,
-                hygiene,
+                architecture: rules.architecture(),
+                hygiene: rules.hygiene(),
                 findings,
             };
             checker.imports(&syntax.items);
@@ -193,14 +182,12 @@ impl Checker<'_> {
     }
 
     fn resolve(&self, path: &syn::Path) -> String {
-        let mut segments = path.segments.iter();
-        let mut path = String::new();
-        if let Some(first) = segments.next() {
-            write!(path, "{}", first.ident).expect("writing to a String");
-        }
-        for segment in segments {
-            write!(path, "::{}", segment.ident).expect("writing to a String");
-        }
+        let path = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
         self.resolve_aliases(path)
     }
 
@@ -831,6 +818,5 @@ fn f(){ std::net::TcpListener::bind(\"invalid\"); }"
             )
             .is_empty()
         );
-        assert!(rules("src/x.rs", "fn f(){ eprintln!(\"failure\"); }").contains(&"errors/render"));
     }
 }

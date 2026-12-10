@@ -8,9 +8,8 @@ impl From<RemoteSessionError> for Failure {
         match &err {
             RemoteSessionError::Identity(source) => (*source).into(),
             RemoteSessionError::Open { source } => {
-                let kind = source.kind().clone();
-                let template = source.template().clone();
-                super::remote::semantic_remote_open_failure(&kind, &template, err)
+                super::remote::RemoteOpenDiagnostic::new(source.kind(), source.template())
+                    .into_failure(err)
             }
         }
     }

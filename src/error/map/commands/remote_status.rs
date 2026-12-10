@@ -1,6 +1,7 @@
 //! `Failure` mapping for `gat_command::RemoteStatusError`.
 
-use super::super::super::Failure;
+use super::super::super::{Diagnostic, ErrorCode, Failure};
+use crate::presentation::UserLine;
 use gat_command::RemoteStatusError;
 
 impl From<RemoteStatusError> for Failure {
@@ -23,9 +24,6 @@ impl From<RemoteStatusError> for Failure {
 
 impl From<gat_command::MissingRemoteConfigError> for Failure {
     fn from(err: gat_command::MissingRemoteConfigError) -> Self {
-        use super::super::super::{Diagnostic, ErrorCode};
-        use crate::presentation::UserLine;
-
         Self::expected(
             Diagnostic::new(ErrorCode::RemoteNotConfigured, "No remote configured")
                 .with_subject(UserLine::path_text(err.path.as_str()))
@@ -33,8 +31,7 @@ impl From<gat_command::MissingRemoteConfigError> for Failure {
                     UserLine::authored("Run "),
                     UserLine::authored("`gat remote add <name> <url>`").unbroken(),
                     UserLine::authored(
-                        ", or set `remotes.default` to an \
-                     already-configured remote.",
+                        ", or set `remotes.default` to an already-configured remote.",
                     ),
                 ])),
         )

@@ -1,6 +1,6 @@
 //! Bounded synchronous file inventory/deletion, driven by admitted GC workers.
 
-use super::{RemoteClient, RemoteError, classify_opendal_error};
+use super::{RemoteClient, RemoteError, classify_file_io_error};
 use crate::cache::layout::{ObjectFanout, parse_fanout_segment, set_object_path};
 use gat_core::oid::Oid;
 use std::sync::Arc;
@@ -41,12 +41,7 @@ pub struct FileDeleteOutcome {
 }
 
 fn remote_error(error: io::Error) -> RemoteError {
-    let kind = match error.kind() {
-        io::ErrorKind::NotFound => opendal::ErrorKind::NotFound,
-        io::ErrorKind::PermissionDenied => opendal::ErrorKind::PermissionDenied,
-        _ => opendal::ErrorKind::Unexpected,
-    };
-    classify_opendal_error(opendal::Error::new(kind, "file GC failed").set_source(error))
+    classify_file_io_error(error, "file GC failed")
 }
 
 /// File-backed inventory and deletion authority, resolved once from a remote.
@@ -59,7 +54,7 @@ impl RemoteClient {
     #[must_use]
     pub fn file_gc(&self) -> Option<FileGc> {
         self.backend.file_root.as_ref().map(|root| FileGc {
-            root: Arc::from(root.as_path()),
+            root: Arc::clone(root),
         })
     }
 }

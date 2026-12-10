@@ -151,7 +151,7 @@ impl RepositoryStateError {
                 source: Box::new(source.into()),
             },
             DesiredStateOpenError::Refresh(source) => Self::Refresh {
-                source: Box::new(refresh_failure(source)),
+                source: Box::new(source.into()),
             },
         }
     }
@@ -220,14 +220,11 @@ pub enum RepositoryMutationError {
 
 impl RepositoryMutationError {
     fn acquire(source: DesiredMutationOpenError) -> Self {
-        if matches!(source, DesiredMutationOpenError::Stale) {
-            return Self::Stale;
-        }
         let source = match source {
-            DesiredMutationOpenError::Stale => unreachable!(),
+            DesiredMutationOpenError::Stale => return Self::Stale,
             DesiredMutationOpenError::Acquire(source) => source.into(),
             DesiredMutationOpenError::Open(source) => source.into(),
-            DesiredMutationOpenError::Refresh(source) => refresh_failure(source),
+            DesiredMutationOpenError::Refresh(source) => source.into(),
         };
         Self::Acquire {
             source: Box::new(source),
@@ -253,14 +250,6 @@ fn publication_failure(source: DesiredPublicationError) -> SyncError {
         DesiredPublicationError::State(source) => source.into(),
         DesiredPublicationError::Lock(source) => source.into(),
         DesiredPublicationError::Atomic(source) => source.into(),
-    }
-}
-
-fn refresh_failure(source: gat_io::DesiredRefreshError) -> SyncError {
-    match source {
-        gat_io::DesiredRefreshError::Atomic(source) => source.into(),
-        gat_io::DesiredRefreshError::Lock(source) => source.into(),
-        gat_io::DesiredRefreshError::State(source) => source.into(),
     }
 }
 
@@ -327,9 +316,19 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         self.gatignore.is_ignored(path.as_str())
     }
 
+    /// Splits candidates into entries whose worktree identity is unchanged and
+    /// paths that must be hashed, without consulting the object cache.
     pub fn partition_reusable(
         &self,
         candidates: Vec<AddCandidate>,
+    ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
+        self.partition_reusable_with(candidates, None)
+    }
+
+    fn partition_reusable_with(
+        &self,
+        candidates: Vec<AddCandidate>,
+        presence: Option<&gat_io::CachePresence>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
         let candidates = candidates
             .into_iter()
@@ -337,7 +336,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
             .collect();
         let (reused, to_hash) = self
             .session
-            .partition_reusable(candidates, None)
+            .partition_reusable(candidates, presence)
             .map_err(RepositoryStateError::verify)?;
         Ok((reused.into_iter().map(MaterializedEntry).collect(), to_hash))
     }
@@ -414,16 +413,8 @@ impl MaterializationSession<'_, '_, '_> {
         &self,
         candidates: Vec<AddCandidate>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        let candidates = candidates
-            .into_iter()
-            .map(|candidate| (candidate.path, candidate.desired_oid))
-            .collect();
-        let (reused, to_hash) = self
-            .desired
-            .session
-            .partition_reusable(candidates, Some(&self.cache_root.presence()))
-            .map_err(RepositoryStateError::verify)?;
-        Ok((reused.into_iter().map(MaterializedEntry).collect(), to_hash))
+        self.desired
+            .partition_reusable_with(candidates, Some(&self.cache_root.presence()))
     }
 
     pub fn ingest_materialized_entries(

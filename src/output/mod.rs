@@ -16,7 +16,7 @@ mod system;
 mod terminal;
 mod writer;
 
-pub use layout::OutputLayout;
+pub use layout::{OutputLayout, ReportPaths};
 pub use writer::{Output, Stream, WriteFailure};
 
 pub(crate) use terminal::help_styles;

@@ -78,9 +78,8 @@ impl<R> TransferObserver<R> for () {}
 /// *concurrent remote-I/O execution*, not planning memory.
 ///
 /// Both the global and per-remote concurrency budgets are session-owned
-/// state: built once here and reused by every
-/// [`Self::run_window`] call across the whole operation, rather than a
-/// fresh [`Semaphore`] per call -- so each
+/// state: built once here and reused by every window and single admission
+/// across the whole operation, rather than fresh budgets per call -- so each
 /// `ExecutionLimits.remote.{presence,transfer}` budget bounds the aggregate
 /// operation across every window instead of independently resetting each
 /// time a coordinator dispatches another window's jobs.
@@ -101,14 +100,8 @@ struct RemoteBudget {
 }
 
 impl RemoteBudget {
-    /// `global_limit` bounds how many jobs run concurrently across every
-    /// remote combined; `per_remote_limit` additionally bounds how many jobs
-    /// run concurrently against any single remote name. Both are
-    /// `NonZeroUsize`: a zero concurrency bound is
-    /// unrepresentable rather than silently coerced up to `1` by a
-    /// fallback -- `ExecutionLimits::remote` already only ever produces
-    /// `NonZeroUsize` values, so there is no legitimate caller for a
-    /// `usize` that could be zero here.
+    /// `limits.global` bounds jobs across every remote combined;
+    /// `limits.per_remote` additionally bounds jobs against any one remote.
     fn new(limits: RemoteConcurrency) -> Self {
         Self {
             per_remote_limit: limits.per_remote,
@@ -119,8 +112,8 @@ impl RemoteBudget {
 
     /// The session-persistent per-remote [`Semaphore`] for `id`,
     /// built the first time this remote identity is seen and reused for
-    /// every later job against it -- see the struct doc for why this must
-    /// outlive any single [`Self::run_window`] call.
+    /// every later job against it -- see [`RemoteExecutor`] for why this must
+    /// outlive any single window.
     fn per_remote_semaphore(&self, id: RemoteId) -> Arc<Semaphore> {
         let mut map = self.per_remote.lock().unwrap();
         Arc::clone(
@@ -184,6 +177,9 @@ impl RemoteExecutor {
         })
     }
 
+    /// Waits for a per-remote and then a global presence permit. A waiter
+    /// blocked on a saturated remote never holds a global permit, so that
+    /// remote's backlog cannot starve other remotes.
     pub(crate) async fn acquire_presence(&self, id: RemoteId) -> Result<PresenceLease, ()> {
         let remote = self
             .cancellable(self.presence.per_remote_semaphore(id).acquire_owned())
@@ -406,12 +402,16 @@ impl RemoteExecutor {
     }
 
     #[cfg(test)]
-    pub(crate) async fn run_presence_one<T, F, Fut, R>(&self, job: &RemoteJob<T>, f: F) -> R
+    async fn run_presence_one<T, F, Fut, R>(&self, job: &RemoteJob<T>, f: F) -> R
     where
         F: FnOnce(&RemoteHandle, &T) -> Fut,
         Fut: Future<Output = R>,
     {
-        self.run_with_budget(&self.presence, job, f).await
+        let _lease = self
+            .acquire_presence(job.handle.id())
+            .await
+            .expect("test executor is not cancelled");
+        f(&job.handle, &job.payload).await
     }
 
     #[cfg(test)]
@@ -487,38 +487,6 @@ impl RemoteExecutor {
             work()
         })
         .await
-    }
-
-    /// Runs a single remote-I/O job, acquiring `job.handle`'s scheduling
-    /// budget (per-remote permit, then global permit -- see the struct doc
-    /// for why that order matters) for the duration of `f`'s future.
-    ///
-    /// This is the primitive [`Self::run_window_async`] itself is built on:
-    /// both share the exact same session-persistent
-    /// [`Semaphore`]s, so a caller driving jobs one at a time through
-    /// `run_one` (e.g. a streaming scheduler admitting jobs incrementally)
-    /// competes for the identical global/per-remote budget as every
-    /// `run_window`/`run_window_async` caller in the same operation --
-    /// there is no separate, independently-sized budget for either path.
-    #[cfg(test)]
-    async fn run_with_budget<T, F, Fut, R>(
-        &self,
-        budget: &RemoteBudget,
-        job: &RemoteJob<T>,
-        f: F,
-    ) -> R
-    where
-        F: FnOnce(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let global = Arc::clone(&budget.global);
-        let per_remote = budget.per_remote_semaphore(job.handle.id());
-        // Acquire the per-remote permit first: a job blocked here never
-        // holds a global permit, so a saturated remote's backlog cannot
-        // starve a different remote's global-permit acquisition.
-        let _per_remote_permit = per_remote.acquire().await.expect("semaphore not closed");
-        let _global_permit = global.acquire().await.expect("semaphore not closed");
-        f(&job.handle, &job.payload).await
     }
 }
 
@@ -1070,19 +1038,46 @@ mod tests {
         });
     }
 
-    /// Structural test: a dispatched job's scheduling
-    /// identity can never diverge from the operator its body actually
-    /// calls, because both come from the exact same `RemoteHandle` --
-    /// `RemoteJob<T>` has only `handle`/`payload` fields (no separate
-    /// `remote: String`/id), and `run_window_async` derives both the
-    /// per-remote semaphore key (`j.handle.id()`) and the value passed to
-    /// the job body (`&j.handle`) from that one field. Build jobs against
-    /// two distinct remotes and assert every job body observes the same
-    /// `RemoteHandle::id()` (and therefore the same operator) as the
-    /// handle stored in that job at construction time -- input, dispatch,
-    /// and scheduling identity can never disagree.
+    /// A transfer that owns started local work keeps its transfer capacity
+    /// through cancellation until that work completes.
     #[test]
-    fn run_window_job_body_always_observes_its_own_jobs_handle_identity() {
+    fn cancellation_keeps_a_transfer_lease_until_started_local_work_completes() {
+        with_runtime(|| {
+            let executor = executor(1, 1);
+            let (_dir, jobs) = remotes(&["remote"]);
+            let id = jobs[0].handle.id();
+            tokio::runtime::Handle::current().block_on(async {
+                let lease = executor.try_transfer(id, 1).unwrap();
+                let (started, running) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let transfer = async {
+                    let _lease = lease;
+                    executor
+                        .local_transfer(move || {
+                            started.send(()).unwrap();
+                            released.recv().unwrap();
+                            42
+                        })
+                        .await
+                        .unwrap()
+                };
+                tokio::pin!(transfer);
+                assert!(futures::poll!(&mut transfer).is_pending());
+                running.await.unwrap();
+                executor.cancellation().cancel();
+                assert!(futures::poll!(&mut transfer).is_pending());
+                assert!(executor.try_transfer(id, 1).is_none());
+                release.send(()).unwrap();
+                assert_eq!(transfer.await, 42);
+                assert!(executor.try_transfer(id, 1).is_some());
+            });
+        });
+    }
+
+    /// Every job body observes the handle its job was built with, so the
+    /// scheduling identity and the operator a body uses cannot diverge.
+    #[test]
+    fn run_transfer_window_job_body_always_observes_its_own_jobs_handle_identity() {
         with_runtime(|| {
             let executor = executor(4, 4);
             let (_dir, jobs) = remotes(&["a", "b", "a", "b"]);
@@ -1279,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn run_window_with_no_jobs_returns_empty() {
+    fn run_transfer_window_with_no_jobs_returns_empty() {
         with_runtime(|| {
             let executor = executor(4, 4);
             let results: Vec<i32> =
@@ -1288,15 +1283,11 @@ mod tests {
         });
     }
 
-    /// A blocking, synchronous byte-copy body
-    /// dispatched through an owned `spawn_blocking` task (as every real
-    /// fetch/push/repair job body is) must genuinely
-    /// overlap with the other jobs in its window rather than serializing
-    /// behind them, proving `run_window`'s `join_all` dispatch doesn't
-    /// accidentally let one job's blocking work stall the whole window on
-    /// the executing Tokio worker thread.
+    /// Blocking byte-copy bodies dispatched through owned `spawn_blocking`
+    /// tasks (as real transfer bodies are) overlap within one window instead
+    /// of stalling it on the coordinator's Tokio thread.
     #[test]
-    fn run_window_overlaps_blocking_byte_copy_bodies_within_one_window() {
+    fn run_transfer_window_overlaps_blocking_byte_copy_bodies_within_one_window() {
         with_runtime(|| {
             let executor = executor(8, 8);
             let (_dir, remote_of) = remotes(&["a", "b", "c", "d"]);
@@ -1329,15 +1320,11 @@ mod tests {
         });
     }
 
-    /// A transfer window much larger than the
-    /// configured remote concurrency must still dispatch every job (no
-    /// silent truncation/hidden second batching bound) while never letting
-    /// observed concurrency exceed the small configured limit -- proving
-    /// `run_window`'s "dispatch the whole window via `join_all`, gate only
-    /// via the semaphores" design scales the window dimension independently
-    /// of the concurrency dimension.
+    /// A transfer window much larger than the configured remote concurrency
+    /// still dispatches every job, in input order, without exceeding the
+    /// configured limit.
     #[test]
-    fn run_window_much_larger_than_remote_concurrency_dispatches_every_job_within_the_limit() {
+    fn window_larger_than_remote_concurrency_dispatches_every_job_within_the_limit() {
         with_runtime(|| {
             let executor = executor(3, 3);
             let names: Vec<&str> = (0..64).map(|_| "only").collect();
@@ -1371,15 +1358,10 @@ mod tests {
         });
     }
 
-    /// The global concurrency budget must
-    /// be owned by the session (`RemoteExecutor` instance) and persist
-    /// across every call, not be reconstructed fresh inside each
-    /// `run_window` invocation. Two concurrent top-level calls sharing one
-    /// executor must never together exceed the configured global limit --
-    /// if semaphores were rebuilt per call (the pre-fix behavior) each
-    /// call would get its own full budget and this assertion would fail.
+    /// The global budget belongs to the executor, not to one window: two
+    /// concurrent windows sharing an executor never together exceed it.
     #[test]
-    fn run_window_shares_global_budget_across_two_concurrent_calls() {
+    fn run_transfer_window_shares_global_budget_across_two_concurrent_calls() {
         let executor = Arc::new(executor(2, 100));
         let concurrent = Arc::new(AtomicUsize::new(0));
         let max_seen = Arc::new(AtomicUsize::new(0));
@@ -1427,12 +1409,12 @@ mod tests {
     ///   limit in any window, including while admitted jobs overlap;
     /// - each window's result order still follows semantic input order
     ///   despite later-indexed jobs finishing before earlier ones;
-    /// - each `run_window` call's returned `Vec` is exactly that window's
+    /// - each `run_transfer_window` call's returned `Vec` is exactly that window's
     ///   own job count -- nothing accumulates across windows, i.e. there
     ///   is no operation-sized completion/reorder collection sitting
     ///   underneath the already-bounded per-window calls.
     #[test]
-    fn run_window_across_many_sequential_windows_stays_bounded_ordered_and_within_limits() {
+    fn many_sequential_windows_stay_bounded_ordered_and_within_limits() {
         with_runtime(|| {
             let executor = executor(3, 100);
             let current = Arc::new(AtomicUsize::new(0));
@@ -1480,15 +1462,10 @@ mod tests {
         });
     }
 
-    /// `run_window` (via `run_window_async`) and standalone `run_one` calls
-    /// on the same executor must draw from the exact same global/per-remote
-    /// semaphore state, not two independently sized budgets. Run one
-    /// `run_window` call concurrently (on its own OS thread/runtime) with
-    /// several bare `run_one` calls against the same executor and assert
-    /// the *combined* observed concurrency never exceeds the configured
-    /// global limit.
+    /// Windows and single admissions on one executor share one transfer
+    /// budget: their combined concurrency never exceeds the global limit.
     #[test]
-    fn run_window_and_run_one_share_the_same_semaphore_state() {
+    fn run_transfer_window_and_run_transfer_one_share_the_same_semaphore_state() {
         let executor = Arc::new(executor(3, 100));
         let (_dir, window_jobs) = remotes(&["a", "b", "c", "d", "e"]);
         let (_dir2, one_jobs) = remotes(&["f", "g", "h"]);
@@ -1535,15 +1512,15 @@ mod tests {
 
         assert!(
             peak.load(Ordering::SeqCst) <= 3,
-            "combined observed concurrency {} across run_window and run_one exceeded \
-             the shared global limit -- run_one must draw from the same semaphore \
-             state as run_window, not an independent budget",
+            "combined observed concurrency {} across run_transfer_window and run_transfer_one exceeded \
+             the shared global limit -- run_transfer_one must draw from the same semaphore \
+             state as run_transfer_window, not an independent budget",
             peak.load(Ordering::SeqCst)
         );
     }
 
     #[test]
-    fn run_one_does_not_construct_the_job_future_before_acquiring_permits() {
+    fn run_transfer_one_does_not_construct_the_job_future_before_acquiring_permits() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_dir, mut jobs) = remotes(&["only", "only"]);
         let second = jobs.pop().unwrap();
@@ -1627,9 +1604,9 @@ mod tests {
         });
     }
 
-    /// Several concurrent bare `run_one` calls (each on its own OS
+    /// Several concurrent bare `run_transfer_one` calls (each on its own OS
     /// thread/runtime) against the same remote must still be capped by
-    /// that remote's per-remote budget, exactly like `run_window` jobs
+    /// that remote's per-remote budget, exactly like `run_transfer_window` jobs
     /// targeting the same remote are.
     #[test]
     fn concurrent_run_one_calls_never_exceed_per_remote_concurrency() {
@@ -1662,7 +1639,7 @@ mod tests {
 
         assert!(
             peak.load(Ordering::SeqCst) <= 2,
-            "observed per-remote concurrency {} across concurrent run_one calls \
+            "observed per-remote concurrency {} across concurrent run_transfer_one calls \
              exceeded the configured limit",
             peak.load(Ordering::SeqCst)
         );

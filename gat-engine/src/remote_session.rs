@@ -88,8 +88,8 @@ type Result<T> = std::result::Result<T, RemoteSessionError>;
 /// initialize remotes. `RemoteHandle` has no method that opens/builds an
 /// operator -- only [`RemoteSession::open`]/[`RemoteSession::open_handle`]
 /// do, and both require `&mut RemoteSession`. A worker closure passed to
-/// [`super::remote_executor::RemoteExecutor::run_window`] receives only
-/// `&RemoteHandle` (see that function's signature), never `&mut
+/// [`super::remote_executor::RemoteExecutor::run_download_window`] receives
+/// only `&RemoteHandle` (see that function's signature), never `&mut
 /// RemoteSession`, so there is no path from worker code to remote
 /// initialization -- a compile error, not a runtime check, if attempted.
 #[derive(Clone, Debug)]
@@ -99,16 +99,9 @@ pub(crate) struct RemoteHandle {
 }
 
 impl RemoteHandle {
-    /// The remote's compact [`RemoteId`] within the operation's compiled
-    /// [`RemoteCatalog`] this handle was opened against: every successfully
-    /// opened handle is
-    /// catalog-backed, since the private client builder resolves the
-    /// operator's URL through the catalog and fails the whole open if
-    /// `name` isn't in it, so every opened handle is catalog-backed. Used by
-    /// [`super::remote_executor::RemoteExecutor`] to key each job's
-    /// per-remote scheduling budget directly off the handle it carries
-    /// instead of a separately
-    /// maintained remote-name string.
+    /// The remote's identity in the catalog this handle was opened against.
+    /// [`super::remote_executor::RemoteExecutor`] keys per-remote admission
+    /// off it, so scheduling and I/O always agree on the remote.
     pub(crate) const fn id(&self) -> RemoteId {
         self.id
     }
@@ -171,31 +164,14 @@ impl RemoteSession {
         }
     }
 
-    pub(crate) fn directory_sync_warnings(
-        &self,
-        catalog: &RemoteCatalog,
-    ) -> std::collections::BTreeMap<Arc<str>, gat_io::DirectorySyncWarning> {
-        self.first
-            .iter()
-            .map(|(id, client)| (id, client))
-            .chain(&self.additional)
-            .filter_map(|(id, client)| {
-                let warning = client.as_ref().ok()?.directory_sync_warning()?;
-                Some((catalog.name(*id), warning.clone()))
-            })
-            .collect()
-    }
-
-    /// Opens (or reuses) the operator for the already-resolved remote
-    /// `id` (e.g. one a caller already holds after routing through
-    /// [`RemoteCatalog::resolve`]). Only callable through `&mut self`, so
-    /// only a window's coordinator -- never a worker closure -- can reach
-    /// this, before any worker job that uses the remote is dispatched
-    /// Takes only `id`, never an independent `name`: the diagnostic name
-    /// and endpoint URL are derived from `catalog` inside this method, so
-    /// it is impossible to pair remote A's id with remote B's name --
-    /// there is exactly one identity a caller supplies, and the catalog
-    /// is the sole authority translating it to everything else.
+    /// Opens (or reuses) the client for the already-resolved remote `id`.
+    /// Only the coordinator holding `&mut self` can open, before dispatching
+    /// work that uses the remote. The endpoint is derived from `catalog`, so
+    /// a caller cannot pair one remote's id with another remote's URL.
+    ///
+    /// # Errors
+    /// Returns [`RemoteSessionError::Identity`] for an id minted by another
+    /// catalog, or the (cached) open or readiness failure for this remote.
     pub(crate) fn open(
         &mut self,
         catalog: &RemoteCatalog,
@@ -230,14 +206,10 @@ impl RemoteSession {
         built
     }
 
-    /// Opens (or reuses) the operator for the already-resolved remote
-    /// `id` and bundles it into a [`RemoteHandle`]. Only callable through
-    /// `&mut self`, exactly like [`Self::open`] -- workers only ever
-    /// receive and use the returned handle. Takes only `id`, not a name
-    /// A caller resolving an explicit `--remote`
-    /// name first goes through [`RemoteCatalog::resolve`] to get an `id`,
-    /// so this never re-resolves a name string itself and cannot be
-    /// handed a mismatched id/name pair.
+    /// [`Self::open`], bundled with `id` into the [`RemoteHandle`] workers use.
+    ///
+    /// # Errors
+    /// Fails exactly like [`Self::open`].
     pub(crate) fn open_handle(
         &mut self,
         catalog: &RemoteCatalog,
@@ -325,7 +297,7 @@ pub mod test_support {
     /// pool cache hit does not record one). A well-behaved command observes
     /// at most one per distinct remote name it uses, regardless of how many
     /// obligations/objects route to that remote.
-    pub fn record_remote_open(name: &str) {
+    pub(crate) fn record_remote_open(name: &str) {
         REMOTE_OPENS.with(|c| c.set(c.get() + 1));
         REMOTE_OPENS_BY_NAME.with(|m| {
             *m.borrow_mut().entry(name.to_string()).or_insert(0) += 1;

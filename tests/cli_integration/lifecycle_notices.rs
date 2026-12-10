@@ -1,7 +1,7 @@
-//! Lifecycle notices: process-level proof that
-//! notices actually land on stderr (never stdout), that a successful
-//! experimental command's exit code/stdout are unaffected, and that a
-//! *failing* experimental command still emits its notice.
+//! Lifecycle notices: process-level proof that notices land on stderr
+//! (never stdout) and that a successful experimental command's exit
+//! code/stdout are unaffected. A failing experimental command's notice
+//! ordering is covered in `renderer_process_contract`.
 
 use crate::common::{assert_ok, gat, init_repo, stderr, stdout};
 
@@ -36,27 +36,6 @@ fn experimental_commands_emit_one_stderr_notice_with_unchanged_success_semantics
     }
 }
 
-/// A failing experimental command must still emit its lifecycle notice on
-/// stderr (alongside the error), not just a successful one.
-#[test]
-fn failing_experimental_command_still_emits_its_stderr_notice() {
-    let tmp = init_repo();
-    let out = gat(tmp.path(), &["gc", "--remote", "does-not-exist"]);
-    assert!(
-        !out.status.success(),
-        "expected `gat gc --remote does-not-exist` to fail"
-    );
-    let err = stderr(&out);
-    assert!(
-        err.contains("Experimental") && err.contains("`gat gc`"),
-        "expected an Experimental notice for `gat gc` on stderr even on failure, got: {err}"
-    );
-    assert!(
-        stdout(&out).is_empty(),
-        "no stdout expected on this failure path"
-    );
-}
-
 /// `cache.ingest_strategy=hybrid` prints an Experimental notice naming
 /// the value; `=safe` (the stable default) prints no lifecycle notice at
 /// all.
@@ -82,11 +61,11 @@ fn config_ingest_strategy_hybrid_notice_and_safe_no_notice() {
     );
 }
 
-/// `cache.ingest_strategy=mmap` still works (parses and persists) and
-/// prints a factual Deprecated notice that does not claim `safe` is a
+/// `cache.ingest_strategy=mmap` parses and persists, and prints a factual
+/// Deprecated notice that does not claim `safe` is a
 /// direct replacement.
 #[test]
-fn config_ingest_strategy_mmap_still_works_and_emits_deprecation_notice() {
+fn config_ingest_strategy_mmap_persists_and_emits_deprecation_notice() {
     let tmp = init_repo();
     let dir = tmp.path();
 
@@ -112,7 +91,7 @@ fn config_ingest_strategy_mmap_still_works_and_emits_deprecation_notice() {
 }
 
 /// `gat config git.exclude_patterns <value>` (write) and a bare read both
-/// still work and emit a Deprecated notice naming `git.ignore_patterns`;
+/// work and emit a Deprecated notice naming `git.ignore_patterns`;
 /// the write persists under the canonical key.
 #[test]
 fn config_git_exclude_patterns_alias_read_and_write_emit_deprecation_notice() {

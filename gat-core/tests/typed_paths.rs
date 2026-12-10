@@ -75,13 +75,13 @@ fn gat_path_rejects_non_utf8_input() {
 
 #[test]
 fn relative_paths_preserve_component_boundaries_and_typed_reparenting() {
-    use gat_core::lexical_path::GatSubpathRef;
-    use gat_core::path_scope::PathScope;
+    use gat_core::lexical_path::{GatSubpath, GatSubpathRef};
     use gat_core::selection::Selection;
 
     let prefix = GatPath::parse_canonical("données").unwrap();
     let destination = GatPath::parse_canonical("archive").unwrap();
-    let selection = Selection::from_scope_patterns(PathScope::Path(prefix.clone()), vec![], vec![]);
+    let selection =
+        Selection::from_scope_patterns(GatSubpath::Path(prefix.clone()), vec![], vec![]);
     for (raw, expected) in [
         ("données", Some("")),
         ("données/a/b", Some("a/b")),

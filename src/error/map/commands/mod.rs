@@ -1,5 +1,5 @@
-//! `Failure` mapping for `gat-command`'s typed command errors. One
-//! file per command module, mirroring `crate::commands`'s own layout.
+//! `Failure` mapping for `gat-command`'s typed command errors, one file
+//! per command.
 
 mod add;
 mod compare;
@@ -16,9 +16,8 @@ mod remote_status;
 mod remove;
 mod repo_snapshot;
 mod route;
+mod selection;
 mod status;
 mod sync;
 mod system;
 mod transfer;
-
-mod selection;

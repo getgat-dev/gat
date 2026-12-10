@@ -48,37 +48,22 @@ impl State {
         }
     }
 
-    fn is_next_waiter(
-        &mut self,
-        remote: RemoteId,
-        bytes: usize,
-        limits: RemoteConcurrency,
-    ) -> bool {
-        let next_ticket = self.next_ticket;
-        let (ticket, cost_changed) = match self.waiting.entry(remote) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                // An error frontier can replace this remote's pending head.
-                let waiter = entry.get_mut();
-                let changed = waiter.bytes != bytes;
-                waiter.bytes = bytes;
-                (waiter.ticket, changed)
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Waiter {
-                    ticket: next_ticket,
-                    bytes,
-                });
-                self.next_ticket += 1;
-                (next_ticket, true)
-            }
-        };
-        // Changing one remote's queue head or lease count changes only its own
-        // eligibility. Keep locally blocked waiters' tickets so they resume
-        // their original place as soon as their own capacity is available.
-        if cost_changed {
-            self.update_eligibility(remote, limits);
-        }
-        self.eligible.first() == Some(&ticket)
+    /// Registers or updates `remote`'s queue head and returns its ticket.
+    fn enqueue(&mut self, remote: RemoteId, bytes: usize, limits: RemoteConcurrency) -> u64 {
+        let next_ticket = &mut self.next_ticket;
+        let waiter = self.waiting.entry(remote).or_insert_with(|| {
+            let ticket = *next_ticket;
+            *next_ticket += 1;
+            Waiter { ticket, bytes }
+        });
+        // An error frontier can replace this remote's pending head. Changing
+        // one remote's queue head or lease count changes only its own
+        // eligibility. Locally blocked waiters keep their tickets so they
+        // resume their original place as soon as their own capacity is free.
+        waiter.bytes = bytes;
+        let ticket = waiter.ticket;
+        self.update_eligibility(remote, limits);
+        ticket
     }
 
     fn remove_waiter(&mut self, remote: RemoteId) -> bool {
@@ -154,7 +139,8 @@ impl Admission {
         if !uncontended {
             // The oldest locally eligible waiter owns the next global
             // opportunity while its full payload reservation cannot yet fit.
-            if !state.is_next_waiter(remote, bytes, self.limits) || !global_room {
+            let ticket = state.enqueue(remote, bytes, self.limits);
+            if state.eligible.first() != Some(&ticket) || !global_room {
                 return None;
             }
             state.remove_waiter(remote);

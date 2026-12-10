@@ -1,17 +1,16 @@
 //! `Failure` mapping for `gat_command::RemoteError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::remote::RemoteOpenDiagnostic;
 use crate::presentation::UserLine;
 use gat_command::RemoteError;
 
 impl From<RemoteError> for Failure {
     fn from(err: RemoteError) -> Self {
-        if let RemoteError::ValidateUrl(source) = &err {
-            let kind = source.kind().clone();
-            let template = source.template().clone();
-            return super::super::remote::semantic_remote_open_failure(&kind, &template, err);
-        }
         match err {
+            RemoteError::ValidateUrl(ref source) => {
+                RemoteOpenDiagnostic::new(source.kind(), source.template()).into_failure(err)
+            }
             RemoteError::DefaultWouldDangle { name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
@@ -49,7 +48,6 @@ impl From<RemoteError> for Failure {
                     ])),
             ),
             RemoteError::Repository(source) => (*source).into(),
-            RemoteError::ValidateUrl(_) => unreachable!("handled above"),
         }
     }
 }
@@ -65,9 +63,7 @@ mod tests {
         let template = RemoteUrlTemplate::from_string(
             "unsupported://host/path?token=SYNTHETIC-SECRET".to_string(),
         );
-        let source = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(std::path::PathBuf::from("unused"))
+        let source = ::test_support::repository(std::path::Path::new("unused"))
             .validate_remote_url(&template)
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();
@@ -89,9 +85,7 @@ mod tests {
         let template = RemoteUrlTemplate::from_string(
             "file:///tmp?token=SYNTHETIC-SECRET&value=${TOKEN=SECRET}".to_string(),
         );
-        let source = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(std::path::PathBuf::from("unused"))
+        let source = ::test_support::repository(std::path::Path::new("unused"))
             .validate_remote_url(&template)
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();

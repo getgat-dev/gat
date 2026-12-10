@@ -113,14 +113,6 @@ pub fn system(
     repo: &Repository,
     request: SystemRequest,
     progress: &dyn ProgressReporter,
-) -> Result<SystemOutcome, SystemError> {
-    system_with_lifecycle_observer(repo, request, progress, &|_| {})
-}
-
-pub fn system_with_lifecycle_observer(
-    repo: &Repository,
-    request: SystemRequest,
-    progress: &dyn ProgressReporter,
     observe: &dyn Fn(lifecycle::Surface<'_>),
 ) -> Result<SystemOutcome, SystemError> {
     observe(lifecycle::Surface::Command("system"));
@@ -175,43 +167,34 @@ fn repair(
         Some(domains.len() as u64),
     ));
     let maintenance = repo.maintenance();
-    if scope == SystemScope::All {
-        let lock = maintenance.repair_lock(&lock_request)?;
-        task.inc(1);
-        if !lock.is_complete() {
-            return Ok(SystemOutcome {
-                verb: SystemVerb::Repair,
-                facts: vec![DomainFact::Lock(LockFact::Repair(lock))],
-            });
-        }
-        let mut facts = vec![DomainFact::Lock(LockFact::Repair(lock))];
-        facts.push(DomainFact::State(StateFact::Repair(
-            maintenance.repair_state()?,
-        )));
-        task.inc(1);
-        facts.push(DomainFact::Cache(CacheFact::Repair(
-            maintenance.repair_cache()?,
-        )));
-        task.inc(1);
-        facts.push(DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)));
-        task.inc(1);
-        return Ok(SystemOutcome {
-            verb: SystemVerb::Repair,
-            facts,
-        });
-    }
-    let facts = run_domains(domains, |domain| {
-        let fact = match domain {
+    let mut facts = Vec::with_capacity(domains.len());
+    for &domain in domains {
+        let (fact, complete) = match domain {
             Domain::Lock => {
-                DomainFact::Lock(LockFact::Repair(maintenance.repair_lock(&lock_request)?))
+                let lock = maintenance.repair_lock(&lock_request)?;
+                let complete = lock.is_complete();
+                (DomainFact::Lock(LockFact::Repair(lock)), complete)
             }
-            Domain::State => DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
-            Domain::Cache => DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
-            Domain::Git => DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
+            Domain::State => (
+                DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
+                true,
+            ),
+            Domain::Cache => (
+                DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
+                true,
+            ),
+            Domain::Git => (
+                DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
+                true,
+            ),
         };
         task.inc(1);
-        Ok(fact)
-    })?;
+        facts.push(fact);
+        // Unresolved lock state blocks repair of every later domain.
+        if !complete {
+            break;
+        }
+    }
     Ok(SystemOutcome {
         verb: SystemVerb::Repair,
         facts,
@@ -317,21 +300,21 @@ impl TryFrom<SystemRequest> for ValidatedSystemRequest {
     }
 }
 
-fn resolve_domains(scope: SystemScope) -> Vec<Domain> {
+const fn resolve_domains(scope: SystemScope) -> &'static [Domain] {
     match scope {
-        SystemScope::Lock => vec![Domain::Lock],
-        SystemScope::State => vec![Domain::State],
-        SystemScope::Cache => vec![Domain::Cache],
-        SystemScope::Git => vec![Domain::Git],
-        SystemScope::All => vec![Domain::Lock, Domain::State, Domain::Cache, Domain::Git],
+        SystemScope::Lock => &[Domain::Lock],
+        SystemScope::State => &[Domain::State],
+        SystemScope::Cache => &[Domain::Cache],
+        SystemScope::Git => &[Domain::Git],
+        SystemScope::All => &[Domain::Lock, Domain::State, Domain::Cache, Domain::Git],
     }
 }
 
 fn run_domains(
-    domains: Vec<Domain>,
-    mut run: impl FnMut(Domain) -> Result<DomainFact, SystemError>,
+    domains: &[Domain],
+    run: impl FnMut(Domain) -> Result<DomainFact, SystemError>,
 ) -> Result<Vec<DomainFact>, SystemError> {
-    domains.into_iter().map(&mut run).collect()
+    domains.iter().copied().map(run).collect()
 }
 
 #[cfg(test)]
@@ -477,7 +460,7 @@ mod tests {
     #[test]
     fn all_scope_resolves_domains_in_fixed_order() {
         assert!(matches!(
-            resolve_domains(SystemScope::All).as_slice(),
+            resolve_domains(SystemScope::All),
             [Domain::Lock, Domain::State, Domain::Cache, Domain::Git]
         ));
     }
@@ -490,7 +473,7 @@ mod tests {
             .repository_at(tmp.path().to_path_buf());
         let observed = std::cell::Cell::new(false);
 
-        let error = system_with_lifecycle_observer(
+        let error = system(
             &repo,
             SystemRequest::Repair {
                 scope: SystemScope::All,
@@ -523,6 +506,7 @@ mod tests {
                 scope: SystemScope::Cache,
             },
             &gat_core::progress::NoopProgress,
+            &|_| {},
         )
         .unwrap();
 
@@ -547,6 +531,7 @@ mod tests {
                 scope: SystemScope::All,
             },
             &progress,
+            &|_| {},
         )
         .unwrap();
 
@@ -570,6 +555,7 @@ mod tests {
                 scope: SystemScope::Cache,
             },
             &progress,
+            &|_| {},
         )
         .unwrap();
 
@@ -593,6 +579,7 @@ mod tests {
                 scope: SystemScope::All,
             },
             &progress,
+            &|_| {},
         )
         .unwrap_err();
 
@@ -618,6 +605,7 @@ mod tests {
                 recovery: None,
             },
             &progress,
+            &|_| {},
         )
         .unwrap_err();
 

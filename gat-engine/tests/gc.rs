@@ -17,11 +17,17 @@ use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask,
 };
-use gat_engine::{GcError, GcOptions, Repository};
+use gat_engine::{GcError, GcFailureKind, GcOptions, Repository};
 use gat_io::{CacheRoot, LockStore, RemoteClient, RepositoryLayout, object_key_oid};
 
 fn cache_root(repo: &Repository) -> CacheRoot {
     gat_engine::test_support::cache_root(repo)
+}
+
+fn repository(root: &Path) -> Repository {
+    gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
+        .unwrap()
+        .repository_at(root.to_path_buf())
 }
 
 #[test]
@@ -32,9 +38,7 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
     for remote_target in [false, true] {
         let storage = tempfile::tempdir().unwrap();
         let current = test_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(current.path().to_path_buf());
+        let repo = repository(current.path());
         let remote_name = if remote_target {
             Some(use_remote(&repo, storage.path()))
         } else {
@@ -43,9 +47,7 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
         };
         let current_oid = track(&repo, current.path(), "current.bin", b"current");
         let peer = test_repo();
-        let peer_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(peer.path().to_path_buf());
+        let peer_repo = repository(peer.path());
         let old = track(&peer_repo, peer.path(), "old.bin", b"old");
         commit_all(peer.path(), "old");
         untrack(&peer_repo, peer.path(), "old.bin");
@@ -53,9 +55,7 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
         commit_all(peer.path(), "tip");
         let uncommitted = track(&peer_repo, peer.path(), "uncommitted.bin", b"uncommitted");
         let second = test_repo();
-        let second_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(second.path().to_path_buf());
+        let second_repo = repository(second.path());
         let second_oid = track(&second_repo, second.path(), "second.bin", b"second");
         commit_all(second.path(), "second");
         let remote = remote_name.as_ref().map(|_| remote_for(&repo));
@@ -141,9 +141,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
     for remote_target in [false, true] {
         let storage = tempfile::tempdir().unwrap();
         let current = test_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(current.path().to_path_buf());
+        let repo = repository(current.path());
         let remote_name = remote_target.then(|| use_remote(&repo, storage.path()));
         let orphan = cache_root(&repo)
             .writer()
@@ -218,16 +216,13 @@ fn commit_all_at(dir: &Path, message: &str, seconds: i64) {
 
 fn track(repo: &Repository, root: &Path, path: &str, bytes: &[u8]) -> Oid {
     std::fs::write(root.join(path), bytes).expect("write tracked fixture");
-    let config = repo.load_config().expect("load cache config");
-    let cache_root =
-        RepositoryLayout::at(root.to_path_buf()).resolve_cache_root(config.cache.location.as_ref());
-    let oid = cache_root
+    let oid = cache_root(repo)
         .writer()
         .ingest(std::io::Cursor::new(bytes))
         .expect("ingest fixture")
         .0
         .oid;
-    let layout = gat_io::RepositoryLayout::at(root.to_path_buf());
+    let layout = RepositoryLayout::at(root.to_path_buf());
     let mut lock = LockStore::load_repository(&layout).expect("load lock");
     lock.upsert(GatPath::normalize(path).expect("canonical path"), oid);
     repo.save_lock(&lock).expect("save lock");
@@ -235,7 +230,7 @@ fn track(repo: &Repository, root: &Path, path: &str, bytes: &[u8]) -> Oid {
 }
 
 fn untrack(repo: &Repository, root: &Path, path: &str) {
-    let layout = gat_io::RepositoryLayout::at(root.to_path_buf());
+    let layout = RepositoryLayout::at(root.to_path_buf());
     let mut lock = LockStore::load_repository(&layout).expect("load lock");
     let path = GatPath::parse_canonical(path).expect("canonical path");
     lock.entries.retain(|entry| entry.path != path);
@@ -244,7 +239,7 @@ fn untrack(repo: &Repository, root: &Path, path: &str) {
 }
 
 fn head(dir: &Path) -> gat_core::git::GitCommitId {
-    let layout = gat_io::RepositoryLayout::at(dir.to_path_buf());
+    let layout = RepositoryLayout::at(dir.to_path_buf());
     gat_io::resolve_commit(&layout, &GitRevisionSpec::from("HEAD")).expect("resolve HEAD")
 }
 
@@ -310,9 +305,7 @@ fn remote_for(repo: &Repository) -> RemoteClient {
 #[test]
 fn tips_and_depth_bound_the_history_kept_by_gc() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let oldest = track(&repo, temp.path(), "oldest.bin", b"oldest");
     commit_all(temp.path(), "add oldest");
     untrack(&repo, temp.path(), "oldest.bin");
@@ -368,9 +361,7 @@ fn tips_and_depth_bound_the_history_kept_by_gc() {
 #[test]
 fn depth_is_consumed_before_time_filtering() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let ancient = track(&repo, temp.path(), "ancient.bin", b"ancient");
     commit_all_at(temp.path(), "add ancient", 1_000);
     untrack(&repo, temp.path(), "ancient.bin");
@@ -404,9 +395,7 @@ fn depth_is_consumed_before_time_filtering() {
 #[test]
 fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let branch_oid = track(&repo, temp.path(), "branch.bin", b"branch");
     commit_all(temp.path(), "branch");
     let branch_tip = head(temp.path());
@@ -418,11 +407,13 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
         &["update-ref", "refs/custom/kept", &custom_tip.to_string()],
     );
     git(temp.path(), &["reset", "--hard", &branch_tip.to_string()]);
-    let mut child = test_support_git::command(temp.path(), &["hash-object", "-w", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child =
+        test_support_git::GitCommand::new(temp.path(), &["hash-object", "-w", "--stdin"])
+            .into_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
     child
         .stdin
         .take()
@@ -466,9 +457,7 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
 #[test]
 fn dangling_ref_aborts_before_any_object_is_deleted() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let kept = track(&repo, temp.path(), "kept.bin", b"kept");
     commit_all(temp.path(), "kept");
     let orphan = cache_root(&repo)
@@ -481,16 +470,19 @@ fn dangling_ref_aborts_before_any_object_is_deleted() {
     std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
     std::fs::write(ref_path, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
 
+    let error = collect(
+        &repo,
+        &HistorySelection::conservative_default(),
+        false,
+        false,
+        None,
+        &NoopProgress,
+    )
+    .unwrap_err();
     assert!(
-        collect(
-            &repo,
-            &HistorySelection::conservative_default(),
-            false,
-            false,
-            None,
-            &NoopProgress,
-        )
-        .is_err()
+        matches!(&error, GcError::Failure(failure) if failure.kind() == GcFailureKind::KeepSet
+            && failure.confirmed_deletions().is_none()),
+        "an unresolvable ref must fail keep-set marking, not a later phase: {error:?}"
     );
     assert!(cache_root(&repo).presence().contains(&kept));
     assert!(cache_root(&repo).presence().contains(&orphan));
@@ -499,9 +491,7 @@ fn dangling_ref_aborts_before_any_object_is_deleted() {
 #[test]
 fn current_lock_is_always_kept_across_flat_and_sharded_history() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let flat = track(&repo, temp.path(), "flat.bin", b"flat");
     commit_all(temp.path(), "flat");
     let mut config = repo
@@ -539,9 +529,7 @@ fn current_lock_is_always_kept_across_flat_and_sharded_history() {
 fn shallow_clone_with_crlf_lock_fails_closed() {
     let shared = tempfile::tempdir().unwrap();
     let source = test_repo();
-    let source_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(source.path().to_path_buf());
+    let source_repo = repository(source.path());
     use_shared_cache(&source_repo, shared.path());
     track(&source_repo, source.path(), "kept.bin", b"kept");
     commit_all(source.path(), "kept");
@@ -566,9 +554,7 @@ fn shallow_clone_with_crlf_lock_fails_closed() {
     git(&clone, &["checkout", "-q"]);
     let lock_text = std::fs::read_to_string(clone.join("gat.lock")).unwrap();
     assert!(lock_text.contains("\r\n"));
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(clone);
+    let repo = repository(&clone);
 
     assert!(matches!(
         collect(
@@ -642,9 +628,7 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
     let remote_root = tempfile::tempdir().unwrap();
 
     let first = test_repo();
-    let first_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(first.path().to_path_buf());
+    let first_repo = repository(first.path());
     let remote_name = use_remote(&first_repo, remote_root.path());
     let first_oid = track(&first_repo, first.path(), "first.bin", b"first");
     commit_all(first.path(), "first");
@@ -654,9 +638,7 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
         .unwrap();
 
     let second = test_repo();
-    let second_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(second.path().to_path_buf());
+    let second_repo = repository(second.path());
     use_remote(&second_repo, remote_root.path());
     let second_oid = track(&second_repo, second.path(), "second.bin", b"second");
     commit_all(second.path(), "second");
@@ -721,14 +703,12 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
 #[test]
 fn no_history_gc_rejects_malformed_current_lock() {
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = repository(temp.path());
     let orphan = track(&repo, temp.path(), "file.bin", b"payload");
     std::fs::write(temp.path().join("gat.lock"), "invalid lock contents\n").unwrap();
     for dry_run in [true, false] {
-        assert!(
-            repo.garbage_collect(
+        let error = repo
+            .garbage_collect(
                 &GcOptions {
                     repositories: &[],
                     dry_run,
@@ -736,9 +716,13 @@ fn no_history_gc_rejects_malformed_current_lock() {
                     remote: None,
                     history: None,
                 },
-                &NoopProgress
+                &NoopProgress,
             )
-            .is_err()
+            .unwrap_err();
+        assert!(
+            matches!(&error, GcError::Failure(failure) if failure.kind() == GcFailureKind::KeepSet
+                && failure.confirmed_deletions().is_none()),
+            "dry_run={dry_run}: a malformed current lock must fail keep-set marking: {error:?}"
         );
         assert!(cache_root(&repo).presence().contains(&orphan));
     }

@@ -1,51 +1,22 @@
-//! Canonical desired-state identity with sparse-update-friendly aggregate
-//! maintenance and a stat-first, content-hash identity path.
+//! Stat-first observation of the canonical desired-state identity.
 //!
-//! Git-visible `gat.lock` state is identified consistently through one
-//! per-shard content identity
-//! ([`ShardContentIdentity`], always `BLAKE3(raw shard file bytes)`, with
-//! no Git-index tier and no Git object-ID representation involved) and
-//! one whole-lock identity algorithm -- a domain-separated **XOR set
-//! accumulator** ([`CanonicalDesiredIdentity`]) rather than an ordered
-//! fold, so a sparse k-shard mutation updates it in O(k) time (via
-//! [`CanonicalDesiredIdentity::toggle_shard`]) while a full recomputation
-//! is O(Q) metadata work over the live shard set, embarrassingly parallel
-//! (see `current_desired_identity_with_prior`'s Rayon map/reduce) with
-//! content hashing needed only for cache misses.
-//!
-//! Deliberately placed under `gat-io`'s lock owner so both state refresh
-//! and current-revision observation share this physical protocol without
-//! exposing it to engine or duplicating it above the I/O boundary.
-//!
-//! [`ShardContentIdentity`], [`CanonicalDesiredIdentity`],
-//! their pure BLAKE3 hashing/XOR combination algebra, and the shared lock
-//! format version constant now live in `gat_core::lock::identity` (and
-//! are re-exported here) since they have zero I/O dependency at all --
-//! only the stat-first/coherent-read observation protocol (this module's
-//! remaining contents) requires a live filesystem.
+//! Each shard is identified by [`ShardContentIdentity`] (`BLAKE3` of its raw
+//! bytes) and the whole lock by the XOR set accumulator
+//! [`CanonicalDesiredIdentity`], so a sparse k-shard mutation updates it in
+//! O(k) and a full recomputation is an embarrassingly parallel pass over
+//! the live shards that hashes content only on stat-cache misses. The pure
+//! identity algebra lives in `gat_core::lock`; this module owns the
+//! filesystem observation protocol shared by state refresh and
+//! current-revision observation.
 
+use super::{LockError, LockShardId, Result};
 use crate::file_state::{StatProof, coherent_observation, observe_regular_file_no_follow};
-use crate::lock::LockError;
-use crate::lock::LockShardId;
 use gat_core::lock::{CanonicalDesiredIdentity, ShardContentIdentity};
 use std::path::Path;
 
-/// This module's own `Result` alias, matching [`super::Result`] -- every
-/// fallible function here returns a typed [`LockError`], not
-/// `anyhow::Result`.
-type Result<T> = super::Result<T>;
-
-/// Hash `bytes` with BLAKE3 -- the one, only shard content identity
-/// computation in the codebase: every caller that
-/// needs a shard's canonical identity, whether during publication
-/// (`save_sparse_shards`/`publish_flat_shard`), refresh
-/// (state reconciliation), or full live observation
-/// (`current_desired_identity_with_prior`), calls this exact function
-/// over the exact bytes it read/rendered, so identical shard bytes always
-/// produce the identical [`ShardContentIdentity`] no matter which of
-/// those paths computed it. Delegates to the pure core
-/// [`ShardContentIdentity::hash`]; this wrapper exists only to keep the
-/// test-only call-count instrumentation below.
+/// The canonical content identity of one shard's exact bytes. Every
+/// publication and observation path hashes through this function, so
+/// identical bytes always produce the identical identity.
 #[must_use]
 pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     #[cfg(any(test, feature = "test-support"))]
@@ -53,10 +24,8 @@ pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     ShardContentIdentity::hash(bytes)
 }
 
-/// Test-only instrumentation proving a proof-agnostic caller
-/// (e.g. [`crate::LockStore::publish_repository`]) never computes
-/// a [`ShardContentIdentity`] it would only discard. Thread-local because
-/// `cargo test` runs tests concurrently on separate threads.
+/// Test-only call counters for identity hashing and content reads.
+/// Thread-local so concurrently running tests cannot share counts.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::cell::Cell;
@@ -89,11 +58,8 @@ pub mod test_support {
 #[derive(Debug)]
 pub enum ShardIdentityResolution {
     /// The prior proof exactly matched the shard's current stat: the
-    /// prior identity is reused with no content read at all.
-    StatOnly {
-        identity: ShardContentIdentity,
-        proof: StatProof,
-    },
+    /// prior identity and proof still describe it, with no content read.
+    StatOnly { identity: ShardContentIdentity },
     /// A coherent content read (see
     /// [`crate::file_state::coherent_observation`]): `identity` may equal
     /// the prior one (nothing to reparse) or be new/changed. Carries the
@@ -108,29 +74,17 @@ pub enum ShardIdentityResolution {
 }
 
 /// Resolve one shard file's current canonical [`ShardContentIdentity`]
-/// against an optional `(identity, proof)` prior record, using the one
-/// shared tiered stat-first -> coherent-observation -> BLAKE3 policy
-/// every domain that establishes desired-shard identity must share:
-/// state reconciliation and `current_desired_identity_with_prior` route
-/// through this exact function instead of maintaining independent
-/// stat/read/hash models.
+/// against an optional `(identity, proof)` prior record. State
+/// reconciliation and [`current_desired_identity_with_prior`] share this one
+/// stat-first policy:
 ///
-/// - **Tier 1** (stat-only): if `prior` carries a proof that exactly
-///   matches the shard's current stat, the prior identity is reused with
-///   no content read ([`ShardIdentityResolution::StatOnly`]).
-/// - **Tier 2** (content read): otherwise, `read` runs exactly once,
-///   wrapped in [`crate::file_state::coherent_observation`], and the
-///   resulting bytes are hashed exactly once
-///   ([`ShardIdentityResolution::Coherent`]) -- whether or not the
-///   identity changed from `prior`'s. An observed pre/post mutation
-///   during the read fails this call outright rather than returning any
-///   resolution.
-///
-/// Deliberately takes `prior` as a plain `(ShardContentIdentity,
-/// Option<StatProof>)` pair rather than a `worktree`/`runtime`-specific
-/// catalog-row type, so both call sites can build it from whatever their
-/// own prior-catalog representation happens to be without this
-/// dependency-neutral module depending on either.
+/// - **Stat-only**: a prior proof that exactly matches the shard's current
+///   no-follow stat reuses the prior identity with no content read
+///   ([`ShardIdentityResolution::StatOnly`]).
+/// - **Content read**: otherwise `read` runs exactly once inside
+///   [`crate::file_state::coherent_observation`] and the bytes are hashed
+///   once ([`ShardIdentityResolution::Coherent`]). A concurrent mutation
+///   observed during the read fails the call instead of retrying.
 pub fn resolve_shard_identity(
     full_path: &Path,
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
@@ -142,7 +96,6 @@ pub fn resolve_shard_identity(
     {
         return Ok(ShardIdentityResolution::StatOnly {
             identity: prior_identity,
-            proof: prior_proof,
         });
     }
 
@@ -155,14 +108,8 @@ pub fn resolve_shard_identity(
     })
 }
 
-/// Test-only: the sequential, reference-implementation XOR fold used
-/// both by this module's own algebra tests and by `state_store`'s
-/// incremental-vs-from-scratch regression tests to cross-check the
-/// production parallel reduction (`current_desired_identity_with_prior`)
-/// and the incremental sparse-toggle path
-/// (`state_store::reconciliation::apply_shard_catalog_tx`) -- never
-/// called from production code. Kept here (not in `gat-core`) since
-/// `#[cfg(test)]` items are not visible across a crate boundary.
+/// Test-only sequential reference fold of shard identities, used to
+/// cross-check the parallel reduction and incremental toggling.
 #[cfg(any(test, feature = "test-support"))]
 pub fn desired_identity_from_shards<'a>(
     shards: impl IntoIterator<Item = (LockShardId, &'a ShardContentIdentity)>,
@@ -174,45 +121,30 @@ pub fn desired_identity_from_shards<'a>(
         })
 }
 
+/// The canonical identity of the live lock, reading and hashing every
+/// shard.
+///
+/// # Errors
+///
+/// Fails on a pending reshape, a malformed shard tree, a read failure, or a
+/// shard mutated while it was read.
 pub fn current_desired_identity(root: &Path) -> Result<CanonicalDesiredIdentity> {
     current_desired_identity_with_prior(root, |_shard_id: LockShardId| None)
 }
 
-/// As [`current_desired_identity`], but before falling back to a direct
-/// content read for a given shard, first asks `prior_for_shard` whether
-/// *its* own catalog already has a `(identity, proof)` record for that
-/// shard id. This is how [`crate::state::StateStore`] provides a
-/// genuine, no-read current-revision fast path backed by its durable per-shard
-/// stat cache (best-effort and read-only -- see
-/// [`crate::state::StateStore::open_if_exists`]) while this lock
-/// module sees only the shared
-/// [`crate::file_state::StatProof`] and a closure, never the store or its
-/// types. A closure that always returns `None` (as [`current_desired_identity`]
-/// passes) simply disables the accelerator, falling straight through to a
-/// direct read + BLAKE3 for every shard -- always correct, only slower.
+/// As [`current_desired_identity`], but each shard is first resolved
+/// against the caller's recorded `(identity, proof)` from
+/// `prior_for_shard` through [`resolve_shard_identity`], so an exact stat
+/// hit costs no read. A closure that always returns `None` disables the
+/// accelerator. The live shard set on disk is the only source of truth.
 ///
-/// Every shard is resolved by the same
-/// [`resolve_shard_identity`] logic state reconciliation uses --
-/// an exact stored proof hit reuses the prior identity with no read, and
-/// every proof miss performs one coherent no-follow regular-file read/hash
-/// and accepts whatever identity that produces (new, changed, or
-/// unchanged). A pre/post metadata mismatch observed during that read
-/// fails closed immediately instead of retrying. This closes the gap
-/// where a lock-bypassing writer racing this read could otherwise be
-/// invisible to `Operation::mutate()`'s revalidation gate.
+/// Shards resolve independently in parallel and their components are
+/// XOR-combined by an associative, commutative reduction, so nothing
+/// serializes on shard count.
 ///
-/// Explicitly embarrassingly parallel: each
-/// shard is resolved to its own [`CanonicalDesiredIdentity`] component
-/// completely independently of every other shard, and Rayon's `reduce`
-/// XOR-combines the per-worker partials into one final accumulator.
-/// Deliberately does not sort shard ids, collect an ordered
-/// `(id, identity)` vector, or route every shard through one shared
-/// mutable accumulator (mutex or atomic) -- the only cross-shard
-/// coordination is that final associative/commutative reduction, so
-/// there is nothing here for shard count to serialize through. This
-/// function never opens a Git repository or index: the live shard set on
-/// disk is the sole source of truth, and every cache miss is exactly one
-/// `std::fs::read` followed by one `BLAKE3(bytes)`.
+/// # Errors
+///
+/// As [`current_desired_identity`].
 pub fn current_desired_identity_with_prior(
     root: &Path,
     prior_for_shard: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
@@ -234,7 +166,7 @@ pub fn current_desired_identity_with_prior(
                         .map_err(|source| LockError::io("reading", &shard.full_path, source))
                 })?;
             let identity = match resolution {
-                ShardIdentityResolution::StatOnly { identity, .. }
+                ShardIdentityResolution::StatOnly { identity }
                 | ShardIdentityResolution::Coherent { identity, .. } => identity,
             };
             Ok::<_, LockError>(
@@ -244,16 +176,10 @@ pub fn current_desired_identity_with_prior(
         .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b)))
 }
 
-/// Test-only deterministic race injection for
-/// `current_desired_identity_with_prior`'s per-shard content read,
-/// supporting `engine::workspace::sync::desired_index` tests of
-/// the same shape: production code never
-/// needs this -- it exists so `commands::operation_tests` can prove
-/// `Operation::mutate`'s revalidation gate (which calls
-/// `current_desired_revision` -> this function) rejects a shard rewrite
-/// that lands between the resolver's pre-read and post-read stat
-/// observations, without depending on a real, inherently flaky
-/// thread-timing race.
+/// Test-only deterministic race injection immediately before a shard's
+/// content read during observation, so tests can land a concurrent rewrite
+/// between the read's pre- and post-read stats without relying on thread
+/// timing.
 #[cfg(any(test, feature = "test-support"))]
 pub mod race_test_hooks {
     use std::collections::HashMap;
@@ -360,8 +286,6 @@ mod tests {
     /// or reached indirectly through
     /// `current_desired_identity_with_prior`'s full live observation
     /// (which falls back to exactly the same function on a cache miss).
-    /// There is now only one leaf identity computation in the codebase;
-    /// this proves every caller of it agrees.
     #[test]
     fn identical_shard_bytes_produce_the_identical_leaf_identity_from_every_path() {
         let tmp = tempfile::tempdir().unwrap();
@@ -394,7 +318,7 @@ mod tests {
     }
 
     fn identity(byte: u8) -> ShardContentIdentity {
-        ShardContentIdentity::from_array([byte; 32])
+        ShardContentIdentity::from_bytes([byte; 32])
     }
 
     /// XOR-accumulating the same shard set in a
@@ -451,8 +375,7 @@ mod tests {
     /// A shard whose content identity is replaced (not merely added or
     /// removed) must update the accumulator by exactly `old XOR new` --
     /// toggling out the old identity's component and toggling in the new
-    /// one -- the operation [`state_store::reconciliation::apply_shard_catalog_tx`]
-    /// (see its own module) performs incrementally for a changed shard.
+    /// one, as state reconciliation does incrementally for a changed shard.
     #[test]
     fn replacing_a_shard_identity_is_equivalent_to_toggling_old_out_and_new_in() {
         let before = CanonicalDesiredIdentity::empty()

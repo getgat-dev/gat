@@ -6,22 +6,20 @@ mod planner;
 mod presence;
 mod publish;
 mod receive;
+mod receive_error;
 mod repair;
 mod selection;
 mod upload;
 
-pub use ReceiveCacheFailureKind as DownloadCacheFailureKind;
-pub use ReceiveCacheFailureKind as RepairCacheFailureKind;
-pub use ReceiveRemoteFailureKind as DownloadRemoteFailureKind;
-pub use ReceiveRemoteFailureKind as RepairRemoteFailureKind;
 pub use cache_source::TransferCacheSource;
-pub use download::{DownloadError, DownloadObject, DownloadOutcome, download_window};
+pub use download::{DownloadObject, DownloadOutcome, download_window};
 #[doc(hidden)]
 pub use planner::{StreamingWindow, WindowBatch};
 pub(crate) use presence::check_remote_presence_streaming;
 pub use presence::{RemotePresenceError, RemotePresenceObligation, RemotePresenceResult};
 pub use publish::{PublishError, PublishObject, PublishOutcome, PublishStatus, publish_window};
-pub use repair::{RepairError, RepairObject, RepairResult, repair_window};
+pub use receive_error::ReceiveError;
+pub use repair::{RepairObject, RepairResult, repair_window};
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{
@@ -49,7 +47,8 @@ impl ReceiveRemoteFailureKind {
             }
             RemoteError::MalformedUrl { .. }
             | RemoteError::UnsupportedScheme { .. }
-            | RemoteError::InvalidFileRemotePath { .. }
+            | RemoteError::InvalidFileRemote { .. }
+            | RemoteError::FileOnlyOption
             | RemoteError::DisallowedScheme
             | RemoteError::UnsupportedCapability { .. }
             | RemoteError::PayloadLimitExceeded { .. }
@@ -101,9 +100,7 @@ fn cache_io_kind(source: &gat_io::CacheError) -> Option<std::io::ErrorKind> {
         | CacheError::EntryUnwritable { source, .. }
         | CacheError::EntryUnreadable { source, .. } => Some(source.kind()),
         CacheError::Atomic(source) => source.io_kind(),
-        CacheError::MaterializationFailed { .. } | CacheError::State(_) | CacheError::Oid(_) => {
-            None
-        }
+        CacheError::MaterializationFailed { .. } | CacheError::State(_) => None,
     }
 }
 
@@ -197,9 +194,7 @@ mod tests {
         let _entered = runtime.enter();
         let tmp = crate::test_harness::test_repo();
         let file_remote = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let unavailable = RemoteName::from("unavailable");
         let available = RemoteName::from("available");
         let mut config = gat_core::config::Config::default();
@@ -235,8 +230,14 @@ mod tests {
                 Oid::from_bytes([u8::try_from(index).unwrap(); 32])
             );
             match index {
-                0 | 2 => assert!(matches!(result.result, Err(RepairError::RemoteOpen { .. }))),
-                _ => assert!(matches!(result.result, Err(RepairError::RemoteRead { .. }))),
+                0 | 2 => assert!(matches!(
+                    result.result,
+                    Err(ReceiveError::RemoteOpen { .. })
+                )),
+                _ => assert!(matches!(
+                    result.result,
+                    Err(ReceiveError::RemoteRead { .. })
+                )),
             }
         }
     }
@@ -244,9 +245,7 @@ mod tests {
     #[test]
     fn foreign_obligations_fail_all_public_windows_before_io() {
         let tmp = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut operation =
             crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
         let mut config = RemotesConfig::default();
@@ -269,7 +268,7 @@ mod tests {
                 &downloads,
                 &mut ProgressUpdates::new(progress.clone())
             ),
-            Err(DownloadError::Identity(RemoteIdentityError::ForeignOwner))
+            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
         ));
         let objects = vec![PublishObject::new(oid, path.clone(), remote)];
         assert!(matches!(
@@ -308,7 +307,7 @@ mod tests {
         );
         assert!(outcome.iter().all(|result| matches!(
             result.result,
-            Err(RepairError::Identity(RemoteIdentityError::ForeignOwner))
+            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
         )));
         assert_eq!(crate::remote_session::test_support::remote_opens(), opens);
     }

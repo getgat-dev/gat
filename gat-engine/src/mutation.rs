@@ -8,26 +8,12 @@
 //! [`crate::repository_state::DesiredRevision`] against the repository's
 //! current canonical desired state *before* returning one. A caller cannot
 //! assemble a `MutationGuard` from an unrelated repo/snapshot/session
-//! combination, nor manufacture one without actually revalidating under
-//! lock first -- both fields are private and there is no public
-//! constructor other than `Operation::mutate`.
+//! combination, nor manufacture one without revalidating under lock first.
 //!
-//! Deliberately borrows the exact `Operation` whose revision was validated
-//! (`&'op mut Operation<'repo>`) rather than re-splitting it into a second,
-//! independently-parameterized set of repo/snapshot/session fields: the
-//! borrow checker then guarantees a `MutationGuard` can only ever refer to
-//! the one operation it was produced from. The two separate lifetimes
-//! (`'op` for this mutable borrow, `'repo` for the operation's underlying
-//! `&Repo`) matter because they have very different extents --
-//! `'repo: 'op` almost always holds with room to spare -- and collapsing
-//! them into one lifetime parameter would force every borrow of the guard
-//! to also (unnecessarily) restrict how long the operation's `&Repo` can be
-//! considered borrowed, which produces exactly the kind of overly-strict
-//! borrow-checker errors a caller has no clean way to work around later.
-//! ```text
-//! 'repo  ──────────────────────────────>
-//! 'op                ───────>
-//! ```
+//! The guard borrows the exact `Operation` whose revision was validated, so
+//! it can only ever refer to that operation. Its two lifetimes stay separate
+//! because the operation's `&Repository` (`'repo`) outlives the guard's
+//! mutable borrow (`'op`); collapsing them would over-restrict callers.
 //!
 //! # Consistency contract
 //!
@@ -58,21 +44,10 @@ pub(crate) struct MutationGuard<'op, 'repo> {
 }
 
 impl<'op, 'repo> MutationGuard<'op, 'repo> {
-    /// Constructible only from within `runtime` (`Operation::mutate` is the
-    /// sole production caller): deliberately
-    /// `pub(super)`, not `pub(crate)` -- visible to `runtime` and its
-    /// descendant modules only, so `commands`/`worktree` code cannot import
-    /// this function and manually assemble a guard from an unrelated
-    /// repo/snapshot/session combination, bypassing `Operation::mutate`'s
-    /// acquire-then-revalidate contract. Only `Operation::mutate`
-    /// actually calls it today.
-    ///
-    /// Structural guarantee: ordinary command code
-    /// cannot construct a `MutationGuard` -- there is no `pub`/`pub(crate)`
-    /// path to this constructor from `commands` or `worktree`, so any
-    /// attempt to call it from those modules is a compile error, not a
-    /// runtime check.
-    pub(super) const fn new(
+    /// Pairs a validated operation with its mutation access. Only
+    /// `Operation::mutate` calls this, after revalidating under lock; the
+    /// access token cannot be obtained without that revalidation.
+    pub(crate) const fn new(
         operation: &'op mut Operation<'repo>,
         access: RepositoryMutationAccess,
     ) -> Self {
@@ -83,42 +58,27 @@ impl<'op, 'repo> MutationGuard<'op, 'repo> {
     }
 
     /// Read-only access to the validated operation.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn operation(&self) -> &Operation<'repo> {
         self.operation
     }
 
-    /// Mutable access to the validated operation -- needed by reconciliation
-    /// to reach `Operation::config`/`Operation::split_for_sync`/
-    /// `Operation::window_services`, all
-    /// of which take `&mut self` or `&self` through the same already-
-    /// validated operation.
+    /// Mutable access to the validated operation for reconciliation.
     pub(crate) const fn operation_mut(&mut self) -> &mut Operation<'repo> {
         self.operation
     }
 
-    /// Compares `actual` -- the [`gat_core::lock::CanonicalDesiredIdentity`]
-    /// the desired-index refresh just assembled
-    /// while materializing its own view of desired state into the
-    /// derived mirror -- against this guard's already-lock-revalidated
-    /// [`crate::repository_state::DesiredRevision`], returning
-    /// [`crate::repository_state::StaleDesiredRevisionError`] on mismatch
-    /// on mismatch.
+    /// Compares `actual`, the identity the desired-index refresh just
+    /// materialized, against this guard's lock-revalidated
+    /// [`crate::repository_state::DesiredRevision`].
     ///
-    /// `Operation::mutate` only proves that `gat.lock` itself matched the
-    /// operation's captured revision *at the moment the lock was
-    /// acquired*; it says nothing about what `refresh()` -- called only
-    /// afterward, while still holding this same guard's lock -- actually
-    /// materialized. In principle those two could still diverge (e.g. a
-    /// concurrent process bypassing `RepoLock` entirely, or a bug in
-    /// `refresh`'s own shard-catalog assembly), and reconciliation must
-    /// never proceed to mutate the worktree/materialized mirror against a
-    /// desired-state view it never actually validated. Calling this right
-    /// after the single `refresh()` call in `execute_mutating_sync`
-    /// closes that gap: reconciliation cannot
-    /// begin mutating anything until the exact identity it is about to
-    /// reconcile toward has been proven to match the one already
-    /// revalidated under lock.
+    /// `Operation::mutate` proves only that `gat.lock` matched when the lock
+    /// was acquired, not what the later refresh materialized; a writer that
+    /// bypasses `RepoLock` could make them diverge. Reconciliation calls this
+    /// after its refresh so it never mutates toward an unvalidated view.
+    ///
+    /// # Errors
+    /// Returns [`crate::repository_state::StaleDesiredRevisionError`] when
+    /// the identities differ.
     pub(crate) fn require_desired_identity(
         &self,
         actual: gat_core::lock::CanonicalDesiredIdentity,

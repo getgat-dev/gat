@@ -3,10 +3,10 @@ use super::reconciliation::{apply_shard_catalog_tx, shard_identities_for_tx};
 use super::{
     CanonicalShardIdBuf, Connection, DesiredPaths, DesiredStateWrite, Entry, GatPath, Lock,
     RemovedShard, Result, StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw,
-    decode_shard_id, descendant_range, params_from_iter, shard_id_for_path, sql_chunk_size,
+    decode_shard_id, descendant_range, params_from_iter, sql_chunk_size,
     sql_chunk_size_with_shared_binds, sql_placeholders,
 };
-use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard};
+use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard, SparseShardPublish};
 
 /// One semantic desired-state removal to apply before publishing the
 /// resulting touched lock shards.
@@ -57,7 +57,7 @@ impl DesiredStateWrite<'_> {
         touched.extend(
             entries
                 .iter()
-                .map(|entry| shard_id_for_path(&entry.path, shard_levels)),
+                .map(|entry| LockShardId::for_path(&entry.path, shard_levels)),
         );
         Ok(())
     }
@@ -140,7 +140,7 @@ impl DesiredStateWrite<'_> {
             .map_err(E::from)?;
         let priors = self.shard_identities(touched_shard_ids).map_err(E::from)?;
         let publish_priors = Self::sparse_publish_priors(&priors);
-        let (published, removed) = LockStore::publish_touched(
+        let SparseShardPublish { published, removed } = LockStore::publish_touched(
             layout,
             shape_lock,
             touched_shard_ids,
@@ -164,14 +164,15 @@ impl DesiredStateWrite<'_> {
     {
         let touched = std::collections::BTreeSet::from([LockShardId::flat()]);
         let priors = self.shard_identities(&touched).map_err(E::from)?;
-        let (published, removed) = self.with_desired_rows(DesiredQuery::all(), |mut rows| {
-            LockStore::publish_flat_streaming(layout, || match rows.next() {
-                Ok(Some(row)) => Ok(Some(row.into_entry())),
-                Ok(None) => Ok(None),
-                Err(source) => Err(LockError::RowSource(Box::new(source))),
-            })
-            .map_err(E::from)
-        })?;
+        let SparseShardPublish { published, removed } =
+            self.with_desired_rows(DesiredQuery::all(), |mut rows| {
+                LockStore::publish_flat_streaming(layout, || match rows.next() {
+                    Ok(Some(row)) => Ok(Some(row.into_entry())),
+                    Ok(None) => Ok(None),
+                    Err(source) => Err(LockError::RowSource(Box::new(source))),
+                })
+                .map_err(E::from)
+            })?;
         self.record_published_shards(&published, &removed, &priors)
             .map_err(E::from)
     }
@@ -245,11 +246,9 @@ impl DesiredStateWrite<'_> {
     /// it via [`Self::shard_identities`] *before* publishing to disk, and
     /// reuse that exact same map both to accelerate publication's own
     /// unchanged-content fast path and here, rather than this function
-    /// re-querying the identical touched-shard-scoped rows a second time
-    /// This shared fetch avoids repeating the same touched-shard-scoped
-    /// lookup during publication and catalog recording. A changed/new shard whose id isn't found in
-    /// `prior_catalog` (a never-seen shard) simply has no prior identity
-    /// to XOR out.
+    /// re-querying the identical touched-shard-scoped rows a second time.
+    /// A changed/new shard whose id isn't found in `prior_catalog` (a
+    /// never-seen shard) simply has no prior identity to XOR out.
     pub(crate) fn record_published_shards(
         &self,
         changed_or_new: &[crate::lock::ShardEvidence],
@@ -340,7 +339,7 @@ fn upsert_desired_entries_tx(
         shard_bufs.extend(
             chunk
                 .iter()
-                .map(|e| CanonicalShardIdBuf::encode(shard_id_for_path(&e.path, shard_levels))),
+                .map(|e| CanonicalShardIdBuf::encode(LockShardId::for_path(&e.path, shard_levels))),
         );
         let params = chunk.iter().zip(&shard_bufs).flat_map(|(entry, shard)| {
             [
@@ -357,12 +356,13 @@ fn upsert_desired_entries_tx(
     Ok(())
 }
 
-/// Collect only stale paths when a shard is reparsed or disappears. The
-/// replacement-path set is built lazily so importing a new shard skips it.
+/// Paths currently attributed to `shard_id` that are absent from `paths`,
+/// the shard's replacement content. The replacement-path set is built
+/// lazily so importing a new shard skips it.
 fn stale_shard_paths_tx<'rows>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
-    paths: impl Iterator<Item = &'rows str>,
+    mut paths: impl Iterator<Item = &'rows str>,
 ) -> Result<Vec<GatPath>> {
     let shard_id = CanonicalShardIdBuf::encode(shard_id);
     let mut statement = tx
@@ -371,7 +371,6 @@ fn stale_shard_paths_tx<'rows>(
     let mut rows = statement
         .query([shard_id.as_str()])
         .state_context("querying desired-shard paths")?;
-    let mut paths = paths.fuse();
     let mut new_paths = None;
     let mut stale = Vec::new();
     while let Some(row) = rows.next().state_context("reading desired-shard paths")? {
@@ -406,9 +405,10 @@ fn clear_desired_exact_tx(tx: &rusqlite::Transaction<'_>, paths: &[GatPath]) -> 
 /// Clear the desired half of the row at `path` and every desired row nested
 /// under it (`path/...`) within an already-open transaction, returning the
 /// paths whose desired half was actually cleared. This is the desired-side
-/// counterpart of [`remove_prefix_tx`]: same lexical, case-sensitive
-/// exact-or-descendant matching, same "prune the row entirely if both halves
-/// are now NULL" rule, just against `desired_*` instead of `materialized_*`.
+/// counterpart of `materialized::remove_prefix_tx`: same lexical,
+/// case-sensitive exact-or-descendant matching, same "prune the row entirely
+/// if both halves are now NULL" rule, just against `desired_*` instead of
+/// `materialized_*`.
 #[cfg(any(test, feature = "test-support"))]
 fn remove_desired_prefix_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -594,21 +594,28 @@ fn desired_rows_by_shard_ids_inner(
 }
 
 /// Clear the desired half of every row currently attributed to
-/// `shard_id` -- used when a shard file disappears entirely.
+/// `shard_id` -- used when a shard file disappears entirely. Rows without a
+/// materialized half are deleted directly.
 pub(super) fn clear_shard_desired_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
 ) -> Result<()> {
-    let paths = stale_shard_paths_tx(tx, shard_id, std::iter::empty())?;
-    clear_desired_exact_tx(tx, &paths)
+    let shard_id = CanonicalShardIdBuf::encode(shard_id);
+    tx.prepare_cached("DELETE FROM state WHERE desired_shard_id = ?1 AND materialized_oid IS NULL")
+        .state_context("preparing desired-shard row pruning")?
+        .execute([shard_id.as_str()])
+        .state_context("pruning desired-shard rows")?;
+    tx.prepare_cached(
+        "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL
+         WHERE desired_shard_id = ?1",
+    )
+    .state_context("preparing desired-shard row cleanup")?
+    .execute([shard_id.as_str()])
+    .state_context("clearing desired-shard rows")?;
+    Ok(())
 }
 
-/// Reconcile one shard's desired rows in `state` against `entries` (that
-/// shard's freshly reparsed content): clear the desired half of any path
-/// attributed to `shard_id` but absent from the new set, then
-/// upsert the desired half (`oid/shard_id`) when either value changed.
-/// Only `desired_*` columns are written. Resharding updates shard provenance
-/// even for an unchanged OID and leaves the OID-derived `dirty` flag intact.
+/// [`apply_shard_rows_tx`] for one shard's freshly reparsed entries.
 pub(super) fn apply_shard_entries_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
@@ -619,6 +626,15 @@ pub(super) fn apply_shard_entries_tx(
     })
 }
 
+/// Reconcile one shard's desired rows in `state` against `rows` (that
+/// shard's complete current content): clear the desired half of any path
+/// attributed to `shard_id` but absent from the new set, then
+/// upsert the desired half (`oid/shard_id`) when either value changed.
+/// Only `desired_*` columns are written. Resharding updates shard provenance
+/// even for an unchanged OID and leaves the OID-derived `dirty` flag intact.
+///
+/// `rows` is called up to twice (stale-path detection, then the upsert) and
+/// must yield the same sequence each time.
 pub(super) fn apply_shard_rows_tx<'rows, I>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
@@ -699,20 +715,6 @@ impl StateStore {
         let _guard = crate::atomic::RepoLock::acquire_repository(layout).map_err(E::from)?;
         let evidence = LockStore::publish_complete_with_evidence(layout, lock, shard_levels)
             .map_err(E::from)?;
-        self.apply_full_lock_evidence(evidence).map_err(E::from)
-    }
-
-    /// Rebuild the desired mirror from the complete logical lock currently
-    /// on disk without exposing physical shard evidence to the caller.
-    pub fn observe_desired_complete<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        let evidence =
-            LockStore::observe_full_with_evidence(layout.root_path()).map_err(E::from)?;
         self.apply_full_lock_evidence(evidence).map_err(E::from)
     }
 
@@ -895,7 +897,7 @@ impl StateStore {
                     touched.extend(
                         batch
                             .iter()
-                            .map(|entry| shard_id_for_path(&entry.path, levels)),
+                            .map(|entry| LockShardId::for_path(&entry.path, levels)),
                     );
                 }
                 desired.upsert_entries(&batch, levels).map_err(E::from)?;
@@ -1003,7 +1005,6 @@ impl StateStore {
     /// fallback). Every other reader -- selection-aware or not -- should
     /// express its intent as a [`DesiredQuery`] and stream/collect through
     /// [`Self::with_desired_rows`]/[`Self::desired_rows`] instead.
-    ///
     pub fn load_desired_as_lock(&self) -> Result<Lock> {
         Ok(Lock {
             entries: self.desired_rows(DesiredQuery::all())?,
@@ -1012,13 +1013,8 @@ impl StateStore {
 
     /// Every desired path, in lexical order, as a cursor rather than a
     /// `Vec<Entry>` -- the `path` column alone, with no `desired_oid`
-    /// decode. `path` is this table's primary key, so the
-    /// cursor is already both sorted and duplicate-free with no extra
-    /// `sort`/`dedup` pass needed downstream (see
-    /// `gat_engine`'s excludes synchronization, the reason this exists:
-    /// regenerating `.git/info/exclude` from desired state needs
-    /// nothing but ordered paths, so it shouldn't have to pay for a full
-    /// [`Self::load_desired_as_lock`] materialization first).
+    /// decode. `path` is this table's primary key, so the cursor is
+    /// already both sorted and duplicate-free.
     pub fn with_desired_paths<T, E>(
         &self,
         f: impl FnOnce(DesiredPaths<'_>) -> std::result::Result<T, E>,
@@ -1078,6 +1074,45 @@ mod tests {
             .map(|raw| LockShardId::parse_canonical(raw).unwrap())
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn clearing_a_shard_preserves_materialized_halves_and_other_shards() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let entry = |path: &str, byte| Entry {
+            path: GatPath::parse_canonical(path).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([byte; 32]),
+        };
+        let cleared = LockShardId::parse_canonical("gat.lock/01.tsv").unwrap();
+        let kept = LockShardId::parse_canonical("gat.lock/02.tsv").unwrap();
+        let materialized = entry("materialized", 1);
+        let other = entry("other", 3);
+        let tx = store.conn.transaction().unwrap();
+        apply_shard_entries_tx(
+            &tx,
+            cleared,
+            &[materialized.clone(), entry("desired-only", 2)],
+        )
+        .unwrap();
+        apply_shard_entries_tx(&tx, kept, std::slice::from_ref(&other)).unwrap();
+        tx.commit().unwrap();
+        store
+            .upsert_many(std::slice::from_ref(&materialized))
+            .unwrap();
+
+        let tx = store.conn.transaction().unwrap();
+        clear_shard_desired_tx(&tx, cleared).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(store.load_desired_as_lock().unwrap().entries, [other]);
+        assert_eq!(store.load_all().unwrap().entries, [materialized]);
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]

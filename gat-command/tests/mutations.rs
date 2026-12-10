@@ -1,8 +1,22 @@
-use gat_command::{AddRequest, MoveRequest, RemoveRequest};
-use gat_core::lexical_path::GatPath;
-use gat_core::path_scope::normalize_path_scope;
+use gat_command::{
+    AddError, AddOutcome, AddRequest, MoveError, MoveOutcome, MoveRequest, RemoveError,
+    RemoveOutcome, RemoveRequest,
+};
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::progress::NoopProgress;
 use gat_engine::Repository;
+
+fn add(repo: &Repository, request: AddRequest) -> Result<AddOutcome, AddError> {
+    gat_command::add(repo, request, &NoopProgress, &|_| {})
+}
+
+fn move_path(repo: &Repository, request: MoveRequest) -> Result<MoveOutcome, MoveError> {
+    gat_command::move_path(repo, request, &NoopProgress)
+}
+
+fn remove(repo: &Repository, request: RemoveRequest) -> Result<RemoveOutcome, RemoveError> {
+    gat_command::remove(repo, request, &NoopProgress)
+}
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let tmp = test_support_git::empty_git_repo();
@@ -15,22 +29,20 @@ fn repository() -> (tempfile::TempDir, Repository) {
 #[test]
 fn typed_mutation_requests_share_one_authoritative_repository_path() {
     let (tmp, repo) = repository();
-    #[cfg(feature = "test-support")]
     let routing_before = gat_engine::test_support::policy_compilations();
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
 
-    let added = gat_command::add(
+    let added = add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("a.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("a.bin").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
     assert_eq!(added.added_count, 1);
 
-    let moved = gat_command::move_path(
+    let moved = move_path(
         &repo,
         MoveRequest {
             src: GatPath::normalize("a.bin").unwrap(),
@@ -42,10 +54,10 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
     assert_eq!(moved.src.as_str(), "a.bin");
     assert_eq!(moved.dst.as_str(), "b.bin");
 
-    let removed = gat_command::remove(
+    let removed = remove(
         &repo,
         RemoveRequest {
-            paths: vec![normalize_path_scope("b.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("b.bin").unwrap()],
             cached: false,
         },
     )
@@ -59,7 +71,6 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
         vec!["b.bin"]
     );
     assert!(!tmp.path().join("b.bin").exists());
-    #[cfg(feature = "test-support")]
     assert_eq!(
         gat_engine::test_support::policy_compilations(),
         routing_before,
@@ -67,7 +78,6 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
     );
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     let (tmp, repo) = repository();
@@ -76,8 +86,8 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     std::fs::write(tmp.path().join("nested/child.bin"), b"child").unwrap();
     let request = AddRequest {
         paths: vec![
-            normalize_path_scope("top.bin").unwrap(),
-            normalize_path_scope("nested").unwrap(),
+            GatSubpath::normalize("top.bin").unwrap(),
+            GatSubpath::normalize("nested").unwrap(),
         ],
         force: false,
     };
@@ -86,7 +96,7 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     let resolutions_before = gat_engine::test_support::cache_location_resolutions();
     let remote_opens_before = gat_engine::test_support::remote_opens();
 
-    let outcome = gat_command::add(&repo, request.clone(), &NoopProgress).unwrap();
+    let outcome = add(&repo, request.clone()).unwrap();
 
     assert_eq!(outcome.added_count, 2);
     assert_eq!(
@@ -121,7 +131,7 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     );
 
     let cache_opens_before_reuse = gat_engine::test_support::cache_db_opens();
-    let second = gat_command::add(&repo, request, &NoopProgress).unwrap();
+    let second = add(&repo, request).unwrap();
 
     assert_eq!(second.added_count, 2);
     assert_eq!(
@@ -131,7 +141,6 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     );
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn add_error_after_multiple_batches_drops_one_cache_session_without_publishing_state() {
     let (tmp, repo) = repository();
@@ -140,17 +149,16 @@ fn add_error_after_multiple_batches_drops_one_cache_session_without_publishing_s
     std::fs::write(tmp.path().join("nested/child.bin"), b"child").unwrap();
 
     let cache_opens_before = gat_engine::test_support::cache_db_opens();
-    let error = gat_command::add(
+    let error = add(
         &repo,
         AddRequest {
             paths: vec![
-                normalize_path_scope("top.bin").unwrap(),
-                normalize_path_scope("nested").unwrap(),
-                normalize_path_scope("missing*").unwrap(),
+                GatSubpath::normalize("top.bin").unwrap(),
+                GatSubpath::normalize("nested").unwrap(),
+                GatSubpath::normalize("missing*").unwrap(),
             ],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap_err();
 
@@ -174,17 +182,16 @@ fn move_reports_the_typed_destination_collision_without_mutating_files() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join("a.bin"), b"source").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"destination").unwrap();
-    gat_command::add(
+    add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("a.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("a.bin").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
 
-    let error = gat_command::move_path(
+    let error = move_path(
         &repo,
         MoveRequest {
             src: GatPath::normalize("a.bin").unwrap(),
@@ -205,7 +212,6 @@ fn move_reports_the_typed_destination_collision_without_mutating_files() {
     );
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn add_repairs_deleted_cache_objects_and_whole_cache() {
     let (tmp, repo) = repository();
@@ -213,22 +219,22 @@ fn add_repairs_deleted_cache_objects_and_whole_cache() {
         std::fs::write(tmp.path().join(name), b"shared payload").unwrap();
     }
     let request = AddRequest {
-        paths: vec![normalize_path_scope("*.bin").unwrap()],
+        paths: vec![GatSubpath::normalize("*.bin").unwrap()],
         force: false,
     };
-    gat_command::add(&repo, request.clone(), &NoopProgress).unwrap();
+    add(&repo, request.clone()).unwrap();
     let materialized = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
     let cache = gat_engine::test_support::cache_root(&repo);
     let oid = materialized.entries[0].oid;
     let object = cache.object_path_for_test(&oid);
     cache.make_object_writable_for_test(&oid).unwrap();
     std::fs::remove_file(&object).unwrap();
-    let repaired = gat_command::add(&repo, request.clone(), &NoopProgress).unwrap();
+    let repaired = add(&repo, request.clone()).unwrap();
     assert_eq!(repaired.added_count, 2);
     assert_eq!(std::fs::read(&object).unwrap(), b"shared payload");
     cache.make_object_writable_for_test(&oid).unwrap();
     std::fs::remove_dir_all(cache.display_path()).unwrap();
-    gat_command::add(&repo, request, &NoopProgress).unwrap();
+    add(&repo, request).unwrap();
     assert_eq!(std::fs::read(&object).unwrap(), b"shared payload");
     std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
     let synced = gat_command::sync(
@@ -260,15 +266,14 @@ fn add_counts_overlapping_selectors_once() {
     for name in ["a.bin", "b.bin"] {
         std::fs::write(tmp.path().join("data").join(name), name).unwrap();
     }
-    let outcome = gat_command::add(
+    let outcome = add(
         &repo,
         AddRequest {
             paths: ["data/a.bin", "data", "data/*.bin", "data/b.bin", "data"]
-                .map(|path| normalize_path_scope(path).unwrap())
+                .map(|path| GatSubpath::normalize(path).unwrap())
                 .to_vec(),
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
     assert_eq!(outcome.added_count, 2);
@@ -291,13 +296,12 @@ fn add_reports_ignored_entries_with_bounded_sorted_samples() {
     for index in (0..20).rev() {
         std::fs::write(tmp.path().join(format!("{index:02}.bin")), b"ignored").unwrap();
     }
-    let outcome = gat_command::add(
+    let outcome = add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("**/*.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("**/*.bin").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
     assert_eq!(outcome.added_count, 0);
@@ -325,13 +329,12 @@ fn add_infrastructure_is_unconditional_but_nested_basenames_are_allowed() {
     std::fs::write(tmp.path().join("assets/gat.yaml"), b"ordinary").unwrap();
     std::fs::write(tmp.path().join("assets/gat.lock"), b"ordinary").unwrap();
     for path in ["gat.yaml", "gat.lock", ".gat", ".git"] {
-        let error = gat_command::add(
+        let error = add(
             &repo,
             AddRequest {
-                paths: vec![normalize_path_scope(path).unwrap()],
+                paths: vec![GatSubpath::normalize(path).unwrap()],
                 force: true,
             },
-            &NoopProgress,
         )
         .unwrap_err();
         assert!(matches!(
@@ -341,13 +344,12 @@ fn add_infrastructure_is_unconditional_but_nested_basenames_are_allowed() {
             )
         ));
     }
-    let outcome = gat_command::add(
+    let outcome = add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("assets").unwrap()],
+            paths: vec![GatSubpath::normalize("assets").unwrap()],
             force: true,
         },
-        &NoopProgress,
     )
     .unwrap();
     assert_eq!(outcome.added_count, 2);
@@ -365,18 +367,18 @@ fn tiny_windows_bound_explicit_and_directory_preparation() {
                 std::fs::create_dir(tmp.path().join(&directory)).unwrap();
                 let path = format!("{directory}/file.bin");
                 std::fs::write(tmp.path().join(&path), path.as_bytes()).unwrap();
-                normalize_path_scope(path).unwrap()
+                GatSubpath::normalize(path).unwrap()
             })
             .collect();
         let request = AddRequest {
             paths: match selection {
                 "files" => paths,
-                "directory" => vec![normalize_path_scope("data").unwrap()],
+                "directory" => vec![GatSubpath::normalize("data").unwrap()],
                 "directories" => (0..13)
-                    .map(|index| normalize_path_scope(format!("data/{index:02}")).unwrap())
+                    .map(|index| GatSubpath::normalize(format!("data/{index:02}")).unwrap())
                     .collect(),
                 "globs" => (0..13)
-                    .map(|index| normalize_path_scope(format!("data/{index:02}/*.bin")).unwrap())
+                    .map(|index| GatSubpath::normalize(format!("data/{index:02}/*.bin")).unwrap())
                     .collect(),
                 _ => unreachable!(),
             },
@@ -386,7 +388,7 @@ fn tiny_windows_bound_explicit_and_directory_preparation() {
             .unwrap()
             .repository_at(tmp.path().to_path_buf());
         for _ in 0..2 {
-            let (result, high_water) = gat_command::add_with_window_for_test(
+            let (result, high_water) = gat_command::test_support::add_with_window(
                 &repo,
                 request.clone(),
                 std::num::NonZeroUsize::new(2).unwrap(),
@@ -399,16 +401,15 @@ fn tiny_windows_bound_explicit_and_directory_preparation() {
     }
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn add_rejects_nonregular_cache_objects_without_publishing() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     let request = AddRequest {
-        paths: vec![normalize_path_scope("a.bin").unwrap()],
+        paths: vec![GatSubpath::normalize("a.bin").unwrap()],
         force: false,
     };
-    gat_command::add(&repo, request.clone(), &NoopProgress).unwrap();
+    add(&repo, request.clone()).unwrap();
     let entries = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
     let cache = gat_engine::test_support::cache_root(&repo);
     let oid = entries.entries[0].oid;
@@ -416,7 +417,7 @@ fn add_rejects_nonregular_cache_objects_without_publishing() {
     cache.make_object_writable_for_test(&oid).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    assert!(gat_command::add(&repo, request, &NoopProgress).is_err());
+    assert!(add(&repo, request).is_err());
     assert_eq!(
         gat_engine::test_support::load_materialized_for_test(&repo).unwrap(),
         entries
@@ -447,10 +448,10 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
         .unwrap();
     }
     let request = AddRequest {
-        paths: vec![normalize_path_scope("data").unwrap()],
+        paths: vec![GatSubpath::normalize("data").unwrap()],
         force: false,
     };
-    gat_command::add(&repo, request.clone(), &NoopProgress).unwrap();
+    add(&repo, request.clone()).unwrap();
     let entries = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
     let cache = gat_engine::test_support::cache_root(&repo);
     let missing = entries.entries[0].oid;
@@ -460,7 +461,7 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
     std::fs::write(tmp.path().join("data/1.bin"), b"changed").unwrap();
     std::fs::write(tmp.path().join("data/new.bin"), b"new").unwrap();
     let before = gat_engine::test_support::cache_db_opens();
-    let (outcome, high_water) = gat_command::add_with_window_for_test(
+    let (outcome, high_water) = gat_command::test_support::add_with_window(
         &repo,
         request,
         std::num::NonZeroUsize::new(2).unwrap(),
@@ -485,13 +486,12 @@ fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
     std::fs::write(tmp.path().join(".gitignore"), "blocked/\n").unwrap();
     std::fs::write(tmp.path().join("blocked/unseen.bin"), b"ignored").unwrap();
-    let error = gat_command::add(
+    let error = add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("*.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("*.bin").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap_err();
     assert!(matches!(error, gat_command::AddError::NoMatch { .. }));
@@ -503,13 +503,12 @@ fn unmatched_glob_does_not_count_an_incompatible_ignored_directory() {
     std::fs::create_dir(tmp.path().join("data")).unwrap();
     std::fs::write(tmp.path().join(".gitignore"), "data/\n").unwrap();
     std::fs::write(tmp.path().join("data/x.bin"), b"ignored").unwrap();
-    let error = gat_command::add(
+    let error = add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("d?/*.bin").unwrap()],
+            paths: vec![GatSubpath::normalize("d?/*.bin").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap_err();
     assert!(matches!(error, gat_command::AddError::NoMatch { pattern } if pattern == "d?/*.bin"));
@@ -522,13 +521,12 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
     std::fs::write(tmp.path().join(".gitignore"), "da/\n").unwrap();
     std::fs::write(tmp.path().join("da/nested/x.bin"), b"ignored").unwrap();
     for pattern in ["d?/*.bin", "d[ab]/*.bin", "d?/**/*.bin", "d?/**"] {
-        let outcome = gat_command::add(
+        let outcome = add(
             &repo,
             AddRequest {
-                paths: vec![normalize_path_scope(pattern).unwrap()],
+                paths: vec![GatSubpath::normalize(pattern).unwrap()],
                 force: false,
             },
-            &NoopProgress,
         )
         .unwrap();
         assert_eq!(outcome.added_count, 0);
@@ -548,26 +546,24 @@ fn tracked_descendants_do_not_hide_an_unsearched_ignored_scope() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("data")).unwrap();
     std::fs::write(tmp.path().join("data/kept.txt"), b"tracked").unwrap();
-    gat_command::add(
+    add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("data/kept.txt").unwrap()],
+            paths: vec![GatSubpath::normalize("data/kept.txt").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
     std::fs::write(tmp.path().join(".gitignore"), "data/\n").unwrap();
     std::fs::write(tmp.path().join("data/new.bin"), b"new content").unwrap();
 
     for (selector, expected_added) in [("**/*.bin", 0), ("**/kept.txt", 1)] {
-        let outcome = gat_command::add(
+        let outcome = add(
             &repo,
             AddRequest {
-                paths: vec![normalize_path_scope(selector).unwrap()],
+                paths: vec![GatSubpath::normalize(selector).unwrap()],
                 force: false,
             },
-            &NoopProgress,
         )
         .unwrap();
         assert_eq!(outcome.added_count, expected_added, "{selector}");
@@ -598,24 +594,23 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         for path in paths {
             std::fs::write(tmp.path().join(path), path.as_bytes()).unwrap();
         }
-        gat_command::add(
+        add(
             &repo,
             AddRequest {
                 paths: paths
                     .iter()
-                    .map(|path| normalize_path_scope(path).unwrap())
+                    .map(|path| GatSubpath::normalize(path).unwrap())
                     .collect(),
                 force: false,
             },
-            &NoopProgress,
         )
         .unwrap();
-        let removed = gat_command::remove(
+        let removed = remove(
             &repo,
             RemoveRequest {
                 paths: ["single", "branch/a", "branch", "*.log", "single", "absent"]
                     .iter()
-                    .map(|path| normalize_path_scope(path).unwrap())
+                    .map(|path| GatSubpath::normalize(path).unwrap())
                     .collect(),
                 cached,
             },
@@ -633,10 +628,10 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
             assert_eq!(tmp.path().join(path).exists(), cached);
         }
         assert_eq!(std::fs::read(tmp.path().join("keep")).unwrap(), b"keep");
-        let remaining = gat_command::remove(
+        let remaining = remove(
             &repo,
             RemoveRequest {
-                paths: vec![normalize_path_scope(".").unwrap()],
+                paths: vec![GatSubpath::normalize(".").unwrap()],
                 cached: true,
             },
         )
@@ -645,7 +640,6 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
     }
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     let (tmp, repo) = repository();
@@ -654,13 +648,12 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     for path in paths {
         std::fs::write(tmp.path().join(path), path).unwrap();
     }
-    gat_command::add(
+    add(
         &repo,
         AddRequest {
-            paths: vec![normalize_path_scope("mounted").unwrap()],
+            paths: vec![GatSubpath::normalize("mounted").unwrap()],
             force: false,
         },
-        &NoopProgress,
     )
     .unwrap();
     let mut config = repo.load_config().unwrap();
@@ -678,12 +671,12 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     );
     repo.write_config_fixture(&config).unwrap();
 
-    let error = gat_command::remove(
+    let error = remove(
         &repo,
         RemoveRequest {
             paths: ["**/*.log", "**/*.bin"]
                 .into_iter()
-                .map(|path| normalize_path_scope(path).unwrap())
+                .map(|path| GatSubpath::normalize(path).unwrap())
                 .collect(),
             cached: true,
         },
@@ -693,18 +686,16 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         error,
         gat_command::RemoveError::MountOwned(error) if error.path.as_str() == "mounted/b.log"
     ));
-    let remaining = gat_command::ls_files(
+    let mut remaining = Vec::new();
+    gat_command::visit_ls_files(
         &repo,
         gat_command::LsFilesRequest { selection: None },
         &NoopProgress,
+        |path| remaining.push(path),
     )
     .unwrap();
     assert_eq!(
-        remaining
-            .paths
-            .iter()
-            .map(GatPath::as_str)
-            .collect::<Vec<_>>(),
+        remaining.iter().map(GatPath::as_str).collect::<Vec<_>>(),
         paths
     );
 }

@@ -63,7 +63,7 @@ pub enum MergeConflict {
 /// Inputs must have unique canonical paths; their entry order is immaterial.
 /// This does not validate shard placement or conflicts with other files.
 pub fn merge_three_way(ancestor: &Lock, ours: &Lock, theirs: &Lock) -> Result<Lock, MergeConflict> {
-    let mut sides = [ancestor, ours, theirs].map(|lock| ordered_entries(lock).peekable());
+    let mut sides = [ancestor, ours, theirs].map(|lock| lock.sorted_entries().peekable());
     let mut entries = Vec::new();
     let mut conflicts = Vec::new();
 
@@ -110,24 +110,6 @@ pub fn merge_three_way(ancestor: &Lock, ours: &Lock, theirs: &Lock) -> Result<Lo
         });
     }
     Ok(Lock { entries })
-}
-
-/// Parsed stages are already ordered. Only unordered callers need an index.
-fn ordered_entries(lock: &Lock) -> impl Iterator<Item = &Entry> {
-    let order = if lock
-        .entries
-        .is_sorted_by(|left, right| left.path <= right.path)
-    {
-        None
-    } else {
-        let mut order: Vec<_> = lock.entries.iter().collect();
-        order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        Some(order)
-    };
-    lock.entries
-        .iter()
-        .enumerate()
-        .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
 }
 
 /// Search the sorted result without an auxiliary index or allocated bound strings.

@@ -206,7 +206,7 @@ impl CacheRoot {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn break_database_for_test(&self) {
-        let client = crate::cache::object::CacheClient::open(self.inner.objects_dir.clone());
+        let client = crate::cache::client::CacheClient::open(self.inner.objects_dir.clone());
         client.break_database_for_test();
     }
 

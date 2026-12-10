@@ -151,7 +151,7 @@ fn malformed_file_never_invokes_callbacks() {
 }
 
 #[test]
-fn writer_sorts_paths_and_uses_only_the_new_v1_grammar() {
+fn writer_sorts_paths_and_escapes_with_the_v1_grammar() {
     let lock = Lock {
         entries: vec![entry("z", 'b'), entry("a\t\"x", 'a')],
     };

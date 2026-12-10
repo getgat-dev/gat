@@ -136,16 +136,6 @@ impl From<super::GitOpenError> for GitHistoryError {
     }
 }
 
-fn revision_failure(
-    revision: &str,
-    source: impl std::error::Error + Send + Sync + 'static,
-) -> GitHistoryError {
-    GitHistoryError(HistoryFailure::RevisionResolution {
-        revision: revision.to_owned(),
-        source: Box::new(source),
-    })
-}
-
 fn traversal(
     operation: impl Into<String>,
     source: impl std::error::Error + Send + Sync + 'static,
@@ -284,17 +274,6 @@ impl ResolvedHistory<'_> {
     }
 }
 
-#[cfg(test)]
-fn open(root: &Path) -> Result<gix::Repository, GitHistoryError> {
-    gix::open(root).map_err(|source| {
-        super::GitOpenError {
-            path: root.to_path_buf(),
-            source: Box::new(source),
-        }
-        .into()
-    })
-}
-
 fn resolve_selection<'repo>(
     repo: &'repo gix::Repository,
     selection: &HistorySelection,
@@ -330,15 +309,14 @@ fn resolve_commit_strict(
     revision: &GitRevisionSpec,
 ) -> Result<gix::ObjectId, GitHistoryError> {
     let text = revision.as_str();
-    let object = repo
-        .rev_parse_single(text)
-        .map_err(|source| revision_failure(text, source))?
-        .object()
-        .map_err(|source| revision_failure(text, source))?;
-    object
-        .peel_to_commit()
+    super::resolve_commit_object(repo, text)
         .map(|commit| commit.id)
-        .map_err(|source| revision_failure(text, source))
+        .map_err(|source| {
+            GitHistoryError(HistoryFailure::RevisionResolution {
+                revision: text.to_owned(),
+                source,
+            })
+        })
 }
 
 fn resolve_root(
@@ -352,71 +330,52 @@ fn resolve_root(
         )?]),
         HistoryRoot::Revision(revision) => Ok(vec![resolve_commit_strict(repo, revision)?]),
         HistoryRoot::Branches => {
+            let refs = references(repo, "--branches")?;
             let mut out = Vec::new();
-            let refs = repo
-                .references()
-                .map_err(|source| traversal("listing refs for --branches", source))?;
-            for reference in refs
-                .local_branches()
-                .map_err(|source| traversal("listing local branches for --branches", source))?
-            {
-                push_peeled_ref(
-                    reference.map_err(|source| {
-                        traversal("reading a local branch ref for --branches", source)
-                    })?,
-                    &mut out,
-                )?;
-            }
-            for reference in refs.remote_branches().map_err(|source| {
-                traversal("listing remote-tracking branches for --branches", source)
-            })? {
-                push_peeled_ref(
-                    reference.map_err(|source| {
-                        traversal(
-                            "reading a remote-tracking branch ref for --branches",
-                            source,
-                        )
-                    })?,
-                    &mut out,
-                )?;
-            }
+            push_peeled_refs(refs.local_branches(), "local branches", &mut out)?;
+            push_peeled_refs(refs.remote_branches(), "remote-tracking branches", &mut out)?;
             Ok(out)
         }
         HistoryRoot::Tags => {
             let mut out = Vec::new();
-            let refs = repo
-                .references()
-                .map_err(|source| traversal("listing refs for --tags", source))?;
-            for reference in refs
-                .tags()
-                .map_err(|source| traversal("listing tags for --tags", source))?
-            {
-                push_peeled_ref(
-                    reference
-                        .map_err(|source| traversal("reading a tag ref for --tags", source))?,
-                    &mut out,
-                )?;
-            }
+            push_peeled_refs(references(repo, "--tags")?.tags(), "tags", &mut out)?;
             Ok(out)
         }
         HistoryRoot::AllRefs => {
             let mut out = Vec::new();
-            let refs = repo
-                .references()
-                .map_err(|source| traversal("listing refs for --all-history", source))?;
-            for reference in refs
-                .all()
-                .map_err(|source| traversal("listing all refs for --all-history", source))?
-            {
-                push_peeled_ref(
-                    reference
-                        .map_err(|source| traversal("reading a ref for --all-history", source))?,
-                    &mut out,
-                )?;
-            }
+            push_peeled_refs(
+                references(repo, "--all-history")?.all(),
+                "all refs",
+                &mut out,
+            )?;
             Ok(out)
         }
     }
+}
+
+fn references<'repo>(
+    repo: &'repo gix::Repository,
+    root_flag: &str,
+) -> Result<gix::reference::iter::Platform<'repo>, GitHistoryError> {
+    repo.references()
+        .map_err(|source| traversal(format!("listing refs for {root_flag}"), source))
+}
+
+/// Collects the commit targets of one ref listing, skipping refs that peel to
+/// another object kind. A ref that cannot be read or peeled fails the walk so
+/// history-protecting callers never act on an incomplete root set.
+fn push_peeled_refs(
+    refs: gix::Result<gix::reference::iter::Iter<'_, '_>>,
+    listing: &str,
+    out: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let refs = refs.map_err(|source| traversal(format!("listing {listing}"), source))?;
+    for reference in refs {
+        let reference = reference
+            .map_err(|source| traversal(format!("reading a ref from {listing}"), source))?;
+        push_peeled_ref(reference, out)?;
+    }
+    Ok(())
 }
 
 fn push_peeled_ref(
@@ -441,29 +400,6 @@ fn push_peeled_ref(
     Ok(())
 }
 
-const fn semantic_commit_id(id: gix::ObjectId) -> Result<GitCommitId, GitHistoryError> {
-    match id {
-        gix::ObjectId::Sha1(bytes) => Ok(GitCommitId::Sha1(bytes)),
-        gix::ObjectId::Sha256(bytes) => Ok(GitCommitId::Sha256(bytes)),
-        #[allow(unreachable_patterns)]
-        _ => Err(GitHistoryError(HistoryFailure::UnsupportedHashKind)),
-    }
-}
-
-/// Visits each selected commit exactly once in deterministic ID order.
-#[cfg(test)]
-fn visit_history_commits<E>(
-    root: &Path,
-    selection: &HistorySelection,
-    visit: impl FnMut(GitCommitId) -> Result<(), E>,
-) -> Result<HistoryStats, E>
-where
-    E: From<GitHistoryError>,
-{
-    let repo = open(root).map_err(E::from)?;
-    visit_history_commits_with(&repo, selection, visit)
-}
-
 pub(super) fn visit_history_commits_with<E>(
     repo: &gix::Repository,
     selection: &HistorySelection,
@@ -473,27 +409,14 @@ where
     E: From<GitHistoryError>,
 {
     let resolved = resolve_selection(repo, selection).map_err(E::from)?;
-    resolved.visit_object_ids(|id| visit(semantic_commit_id(id).map_err(E::from)?))
+    resolved.visit_object_ids(|id| {
+        let id = super::semantic_commit_id(id)
+            .ok_or_else(|| E::from(GitHistoryError(HistoryFailure::UnsupportedHashKind)))?;
+        visit(id)
+    })
 }
 
-/// Visits selected entries from every distinct historical `gat.lock`.
-///
-/// The lock shape is discovered from each commit tree. The current
-/// on-disk lock is intentionally not included.
-#[cfg(test)]
-fn visit_history_lock_entries<E>(
-    root: &Path,
-    selection: &HistorySelection,
-    keep: impl Fn(&str) -> bool,
-    visit: impl FnMut(&Entry) -> Result<(), E>,
-) -> Result<HistoryStats, E>
-where
-    E: From<GitHistoryError> + From<gat_core::lock::LockError>,
-{
-    let repo = open(root).map_err(E::from)?;
-    visit_history_lock_entries_with(&repo, selection, keep, visit)
-}
-
+/// The lock shape is discovered from each commit tree.
 pub(super) fn visit_history_lock_entries_with<E>(
     repo: &gix::Repository,
     selection: &HistorySelection,
@@ -504,10 +427,7 @@ where
     E: From<GitHistoryError> + From<gat_core::lock::LockError>,
 {
     let resolved = resolve_selection(repo, selection).map_err(E::from)?;
-    let mut seen_trees = HashSet::new();
-    let mut seen_blobs = HashSet::new();
-    let mut pending_trees = VecDeque::new();
-    let mut shard_blobs = Vec::new();
+    let mut seen = SeenLockContent::default();
     resolved.visit_object_ids(|commit_id| {
         let commit = repo
             .find_commit(commit_id)
@@ -519,58 +439,61 @@ where
             return Ok(());
         };
         let entry_oid = entry.object_id();
-        if entry.mode().is_blob() && seen_blobs.insert(entry_oid) {
+        if entry.mode().is_blob() && seen.blobs.insert(entry_oid) {
             visit_lock_blob(repo, entry_oid, &keep, &mut visit)?;
-        } else if entry.mode().is_tree() && seen_trees.insert(entry_oid) {
-            pending_trees.push_back(entry_oid);
-            collect_shard_blobs(
-                repo,
-                &mut pending_trees,
-                &mut seen_trees,
-                &mut seen_blobs,
-                &mut shard_blobs,
-            )
-            .map_err(E::from)?;
-            for &oid in &shard_blobs {
+        } else if entry.mode().is_tree() {
+            for oid in seen.unseen_shard_blobs(repo, entry_oid).map_err(E::from)? {
                 visit_lock_blob(repo, oid, &keep, &mut visit)?;
             }
-            shard_blobs.clear();
         }
         Ok(())
     })
 }
 
-/// Keep the breadth-first visitation order and finish validating the tree
-/// before reading its lock blobs. Subtrees are content-addressed, so an
-/// unchanged fan-out directory has no new blobs to visit.
-fn collect_shard_blobs(
-    repo: &gix::Repository,
-    pending_trees: &mut VecDeque<gix::ObjectId>,
-    seen_trees: &mut HashSet<gix::ObjectId>,
-    seen_blobs: &mut HashSet<gix::ObjectId>,
-    blobs: &mut Vec<gix::ObjectId>,
-) -> Result<(), GitHistoryError> {
-    let mut operation = "reading sharded gat.lock tree";
-    while let Some(oid) = pending_trees.pop_front() {
-        #[cfg(test)]
-        test_support::record_lock_tree_read();
-        let tree = repo
-            .find_tree(oid)
-            .map_err(|source| traversal(operation, source))?;
-        operation = "traversing sharded gat.lock tree";
-        for entry in tree.iter() {
-            let entry = entry.map_err(|source| traversal(operation, source.into_error()))?;
-            let oid = entry.object_id();
-            if entry.mode().is_tree() {
-                if seen_trees.insert(oid) {
-                    pending_trees.push_back(oid);
+/// Lock content already visited during one history walk. Git objects are
+/// content-addressed, so a seen blob or shard subtree has no new rows.
+#[derive(Default)]
+struct SeenLockContent {
+    trees: HashSet<gix::ObjectId>,
+    blobs: HashSet<gix::ObjectId>,
+}
+
+impl SeenLockContent {
+    /// Return the unseen lock blobs below a sharded `gat.lock` tree in
+    /// breadth-first order. The whole tree is read before any blob, so a
+    /// malformed tree fails before its rows are visited.
+    fn unseen_shard_blobs(
+        &mut self,
+        repo: &gix::Repository,
+        root: gix::ObjectId,
+    ) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        let mut blobs = Vec::new();
+        if !self.trees.insert(root) {
+            return Ok(blobs);
+        }
+        let mut pending = VecDeque::from([root]);
+        let mut operation = "reading sharded gat.lock tree";
+        while let Some(oid) = pending.pop_front() {
+            #[cfg(test)]
+            test_support::record_lock_tree_read();
+            let tree = repo
+                .find_tree(oid)
+                .map_err(|source| traversal(operation, source))?;
+            operation = "traversing sharded gat.lock tree";
+            for entry in tree.iter() {
+                let entry = entry.map_err(|source| traversal(operation, source.into_error()))?;
+                let oid = entry.object_id();
+                if entry.mode().is_tree() {
+                    if self.trees.insert(oid) {
+                        pending.push_back(oid);
+                    }
+                } else if entry.mode().is_blob() && self.blobs.insert(oid) {
+                    blobs.push(oid);
                 }
-            } else if entry.mode().is_blob() && seen_blobs.insert(oid) {
-                blobs.push(oid);
             }
         }
+        Ok(blobs)
     }
-    Ok(())
 }
 
 fn visit_lock_blob<E>(
@@ -654,6 +577,10 @@ pub fn parse_cli_date(input: &str) -> Result<GitTimestamp, GitHistoryError> {
 mod tests {
     use super::*;
 
+    fn reader(root: &Path) -> crate::GitReader {
+        crate::GitReader::open_at_path(root).unwrap()
+    }
+
     fn git(root: &Path, args: &[&str]) -> String {
         let output = test_support_git::GitCommand::new(root, args).run();
         String::from_utf8(output.stdout).unwrap().trim().to_string()
@@ -689,11 +616,12 @@ mod tests {
         };
 
         let mut actual = Vec::new();
-        let stats = visit_history_commits::<GitHistoryError>(root.path(), &selection, |id| {
-            actual.push(id);
-            Ok(())
-        })
-        .unwrap();
+        let stats = reader(root.path())
+            .visit_history_commits::<GitHistoryError>(&selection, |id| {
+                actual.push(id);
+                Ok(())
+            })
+            .unwrap();
 
         let mut expected = vec![first, second];
         expected.sort();
@@ -710,7 +638,8 @@ mod tests {
             ..Default::default()
         };
 
-        let error = visit_history_commits::<GitHistoryError>(root.path(), &selection, |_| Ok(()))
+        let error = reader(root.path())
+            .visit_history_commits::<GitHistoryError>(&selection, |_| Ok(()))
             .unwrap_err();
 
         assert_eq!(error.kind(), GitHistoryErrorKind::RevisionResolution);
@@ -734,7 +663,8 @@ mod tests {
             ..Default::default()
         };
 
-        let error = visit_history_commits::<GitHistoryError>(root.path(), &selection, |_| Ok(()))
+        let error = reader(root.path())
+            .visit_history_commits::<GitHistoryError>(&selection, |_| Ok(()))
             .unwrap_err();
 
         assert_eq!(error.kind(), GitHistoryErrorKind::RevisionResolution);
@@ -753,11 +683,12 @@ mod tests {
         };
 
         let mut commits = Vec::new();
-        let stats = visit_history_commits::<GitHistoryError>(root.path(), &selection, |id| {
-            commits.push(id);
-            Ok(())
-        })
-        .unwrap();
+        let stats = reader(root.path())
+            .visit_history_commits::<GitHistoryError>(&selection, |id| {
+                commits.push(id);
+                Ok(())
+            })
+            .unwrap();
 
         assert_eq!(stats.visited, 1);
         assert_eq!(commits.len(), 1);
@@ -784,16 +715,16 @@ mod tests {
         };
 
         let mut paths = BTreeSet::new();
-        let stats = visit_history_lock_entries::<HistoryLockTestError>(
-            root.path(),
-            &selection,
-            |_| true,
-            |entry| {
-                paths.insert(entry.path.as_str().to_string());
-                Ok(())
-            },
-        )
-        .unwrap();
+        let stats = reader(root.path())
+            .visit_history_lock_entries::<HistoryLockTestError>(
+                &selection,
+                |_| true,
+                |entry| {
+                    paths.insert(entry.path.as_str().to_string());
+                    Ok(())
+                },
+            )
+            .unwrap();
 
         assert_eq!(stats.visited, 2);
         assert_eq!(
@@ -817,6 +748,10 @@ mod ownership_tests {
     use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
     use test_support_git::GitCommand;
+
+    fn reader(root: &Path) -> crate::GitReader {
+        crate::GitReader::open_at_path(root).unwrap()
+    }
 
     fn lock_path(path: &str) -> GatPath {
         GatPath::parse_canonical(path).unwrap()
@@ -1911,7 +1846,10 @@ mod ownership_tests {
     #[test]
     fn opening_a_non_repository_directory_reports_open_failed_without_gix_wording() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = super::open(tmp.path()).unwrap_err();
+        let Err(err) = crate::GitReader::open_at_path(tmp.path()).map_err(GitHistoryError::from)
+        else {
+            panic!("a non-repository directory must not open");
+        };
         assert_eq!(err.kind(), GitHistoryErrorKind::OpenRepository);
         assert_eq!(err.root(), Some(tmp.path()));
         let rendered = err.to_string();
@@ -1971,16 +1909,16 @@ mod ownership_tests {
 
         let before = crate::lock::test_support::file_validation_parses();
         let mut kept = Vec::new();
-        let stats = visit_history_lock_entries::<Box<dyn std::error::Error>>(
-            tmp.path(),
-            &head_only(),
-            |path| path.starts_with("data/"),
-            |entry| {
-                kept.push(entry.path.clone());
-                Ok(())
-            },
-        )
-        .unwrap();
+        let stats = reader(tmp.path())
+            .visit_history_lock_entries::<Box<dyn std::error::Error>>(
+                &head_only(),
+                |path| path.starts_with("data/"),
+                |entry| {
+                    kept.push(entry.path.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
 
         assert_eq!(stats.visited, 1);
         assert_eq!(
@@ -2027,13 +1965,13 @@ mod ownership_tests {
             std::fs::write(tmp.path().join("gat.lock"), text).unwrap();
             commit_all(tmp.path(), &format!("bad lock {index}"));
 
-            let error = visit_history_lock_entries::<Box<dyn std::error::Error>>(
-                tmp.path(),
-                &head_only(),
-                |_| true,
-                |_| Ok(()),
-            )
-            .unwrap_err();
+            let error = reader(tmp.path())
+                .visit_history_lock_entries::<Box<dyn std::error::Error>>(
+                    &head_only(),
+                    |_| true,
+                    |_| Ok(()),
+                )
+                .unwrap_err();
             assert!(
                 format!("{error:#}").contains(needle),
                 "expected {needle:?} in {error:#}"
@@ -2051,13 +1989,13 @@ mod ownership_tests {
         std::fs::write(tmp.path().join("gat.lock"), bytes).unwrap();
         commit_all(tmp.path(), "invalid utf8 lock");
 
-        let error = visit_history_lock_entries::<Box<dyn std::error::Error>>(
-            tmp.path(),
-            &head_only(),
-            |_| true,
-            |_| Ok(()),
-        )
-        .unwrap_err();
+        let error = reader(tmp.path())
+            .visit_history_lock_entries::<Box<dyn std::error::Error>>(
+                &head_only(),
+                |_| true,
+                |_| Ok(()),
+            )
+            .unwrap_err();
 
         assert_eq!(
             error
@@ -2135,13 +2073,13 @@ mod ownership_tests {
         };
         let blobs_before = super::test_support::lock_blob_reads();
         let trees_before = super::test_support::lock_tree_reads();
-        visit_history_lock_entries::<Box<dyn std::error::Error>>(
-            tmp.path(),
-            &selection,
-            |_| true,
-            |_| Ok(()),
-        )
-        .unwrap();
+        reader(tmp.path())
+            .visit_history_lock_entries::<Box<dyn std::error::Error>>(
+                &selection,
+                |_| true,
+                |_| Ok(()),
+            )
+            .unwrap();
 
         assert_eq!(
             super::test_support::lock_blob_reads() - blobs_before,

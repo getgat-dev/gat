@@ -7,60 +7,24 @@
 //! `cli_integration.rs`/`sync_hooks_integration.rs` do. Unlike those
 //! files, several tests here *intentionally* opt into `core.autocrlf`
 //! conversion (`git config core.autocrlf true` in the repo under test) to
-//! actually exercise CRLF content on disk -- `tests/common::run`'s
-//! isolation from the ambient/global git config only means ordinary
-//! tests don't inherit a stray global setting; it does not, and must
-//! not, prevent a test from opting a specific repo into CRLF behavior on
-//! purpose.
+//! actually exercise CRLF content on disk -- `tests/common`'s isolation
+//! from the ambient/global git config only means ordinary tests don't
+//! inherit a stray global setting; it does not prevent a test from opting
+//! a specific repo into CRLF behavior on purpose.
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{assert_ok, commit_all, gat, git, init_repo};
+use common::{add_default_file_remote, assert_ok, commit_all, gat, git, init_repo};
 
 fn read(dir: &std::path::Path, rel: &str) -> String {
     std::fs::read_to_string(dir.join(rel)).unwrap()
 }
 
-fn allow_committed_crlf(dir: &std::path::Path) {
-    // These fixtures intentionally model historical, noncanonical Git blobs.
-    let mut attributes = read(dir, ".git/info/attributes");
-    attributes.push_str("/gat.lock -text\n");
-    std::fs::write(dir.join(".git/info/attributes"), attributes).unwrap();
-}
-
-/// Delegates to the shared `test-support` crate's `file_remote_url` --
-/// see `cli_integration.rs`'s identical wrapper for why each integration
-/// test file still needs its own thin `fn remote_url` (they're separate
-/// compiled crates that can't share a `use` of a private helper, but can
-/// both depend on the same external `test-support` dev-dependency).
-fn remote_url(path: &std::path::Path) -> String {
-    test_support::file_remote_url(path)
-}
-
-/// Before `gat init` installs local LF attributes, a clone checked out
-/// with `core.autocrlf true` converts lock text to CRLF. A fresh clone
-/// onto a CRLF-converting checkout is a realistic way a working tree ends up
-/// with a CRLF `gat.lock` even though gat always *writes* canonical LF.
-/// `gat status`/`gat add` must still work against that CRLF file exactly
-/// as they would against the canonical LF one -- this is the concrete
-/// "mount/add path consuming committed CRLF lock text" scenario the
-/// issue calls out.
-#[test]
-fn add_and_status_tolerate_a_crlf_gat_lock_from_an_autocrlf_checkout() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    std::fs::write(dir.join("a.bin"), b"a").unwrap();
-    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin");
-    commit_all(dir, "add a.bin");
-
-    // A second, autocrlf=true clone: git converts gat.lock's LF line
-    // endings to CRLF on checkout, exactly as it would on a real Windows
-    // checkout with the common `core.autocrlf=true` global default.
-    // Clone without checking anything out yet, so `core.autocrlf` can be
-    // set *before* the one and only checkout that follows -- setting it
-    // after an ordinary checkout has already happened is a no-op, since
-    // git only re-converts a file's line endings when it's actually
-    // written to the working tree.
+/// Clones `dir` with `core.autocrlf true` set before the only checkout, so
+/// Git converts `gat.lock`'s LF line endings to CRLF on disk exactly as a
+/// Windows checkout with that common global default would. (Setting it after
+/// an ordinary checkout is a no-op: Git only converts files it writes.)
+fn autocrlf_clone(dir: &std::path::Path) -> tempfile::TempDir {
     let clone = tempfile::tempdir().unwrap();
     let clone_dir = clone.path();
     assert_ok(
@@ -84,12 +48,37 @@ fn add_and_status_tolerate_a_crlf_gat_lock_from_an_autocrlf_checkout() {
         &git(clone_dir, &["checkout", "-q", "main"]),
         "git checkout main",
     );
-
     let lock_text = read(clone_dir, "gat.lock");
     assert!(
         lock_text.contains("\r\n"),
         "fixture must actually produce a CRLF gat.lock, got {lock_text:?}"
     );
+    clone
+}
+
+fn allow_committed_crlf(dir: &std::path::Path) {
+    // These fixtures intentionally model historical, noncanonical Git blobs.
+    let mut attributes = read(dir, ".git/info/attributes");
+    attributes.push_str("/gat.lock -text\n");
+    std::fs::write(dir.join(".git/info/attributes"), attributes).unwrap();
+}
+
+/// Before `gat init` installs local LF attributes, a clone checked out
+/// with `core.autocrlf true` converts lock text to CRLF. A fresh clone
+/// onto a CRLF-converting checkout is a realistic way a working tree ends up
+/// with a CRLF `gat.lock` even though gat always *writes* canonical LF.
+/// `gat status`/`gat add` must still work against that CRLF file exactly
+/// as they would against the canonical LF one.
+#[test]
+fn add_and_status_tolerate_a_crlf_gat_lock_from_an_autocrlf_checkout() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("a.bin"), b"a").unwrap();
+    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin");
+    commit_all(dir, "add a.bin");
+
+    let clone = autocrlf_clone(dir);
+    let clone_dir = clone.path();
 
     assert_ok(&gat(clone_dir, &["init"]), "gat init in clone");
 
@@ -119,52 +108,17 @@ fn sync_materializes_correctly_from_a_crlf_checkout_of_gat_lock() {
     let tmp = init_repo();
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add big.bin");
     commit_all(dir, "add big.bin");
     assert_ok(&gat(dir, &["push"]), "gat push");
 
-    let clone = tempfile::tempdir().unwrap();
+    let clone = autocrlf_clone(dir);
     let clone_dir = clone.path();
-    assert_ok(
-        &git(
-            dir,
-            &[
-                "clone",
-                "-q",
-                "--no-checkout",
-                dir.to_str().unwrap(),
-                clone_dir.to_str().unwrap(),
-            ],
-        ),
-        "git clone --no-checkout",
-    );
-    assert_ok(
-        &git(clone_dir, &["config", "core.autocrlf", "true"]),
-        "git config core.autocrlf true",
-    );
-    assert_ok(
-        &git(clone_dir, &["checkout", "-q", "main"]),
-        "git checkout main",
-    );
-    assert!(read(clone_dir, "gat.lock").contains("\r\n"));
 
+    // The clone inherits `origin` from the committed project `gat.yaml`.
     assert_ok(&gat(clone_dir, &["init"]), "gat init in clone");
-    // `gat remote add origin ...` from before the clone was already
-    // committed inside the tracked `gat.yaml` project config, so the
-    // clone inherits it -- re-adding here would now be rejected as a
-    // duplicate remote; use `remote update` to change an existing name.
     assert_ok(&gat(clone_dir, &["fetch"]), "gat fetch");
     assert_ok(&gat(clone_dir, &["sync"]), "gat sync");
 
@@ -172,7 +126,7 @@ fn sync_materializes_correctly_from_a_crlf_checkout_of_gat_lock() {
 }
 
 /// `gat mount add` against a source whose committed `gat.lock` is itself
-/// CRLF (a real `core.autocrlf=true` checkout on the source side) must
+/// CRLF (a committed CRLF blob on the source side) must
 /// import the same rows as against an LF source, and this repo's own
 /// `gat.lock` (which mount add writes into) must stay canonical LF.
 #[test]
@@ -261,6 +215,7 @@ fn diff_merge_walks_two_crlf_committed_lock_revisions_correctly() {
     assert!(!text.contains("a.bin"), "diff output: {text}");
 }
 
+/// The `gat.lock` merge driver must resolve a merge the same
 /// way whether the two branches' `gat.lock` blobs use `LF` or `CRLF` --
 /// Git hands the driver whatever bytes are in the repository (not
 /// necessarily checkout-converted), so the driver's own parsing (via

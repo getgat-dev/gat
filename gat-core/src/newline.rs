@@ -18,11 +18,8 @@
 //! (they operate on borrowed `&str`/byte slices) so adopting them doesn't
 //! reintroduce whole-document buffering on bounded-memory paths.
 
-/// Strip exactly one trailing line terminator from `line`, if present:
-/// a trailing `"\r\n"` becomes `""`-suffixed (both bytes removed), a
-/// trailing `"\n"` alone becomes `""`-suffixed (one byte removed), and a
-/// bare trailing `"\r"` (with no following `"\n"`) is left untouched,
-/// since it is not a `CRLF` terminator and remains meaningful data.
+/// Strips exactly one trailing `"\r\n"` or `"\n"` terminator from `line`, if
+/// present. A bare trailing `"\r"` is not a terminator and stays as data.
 #[must_use]
 pub fn strip_terminator(line: &str) -> &str {
     match line.strip_suffix('\n') {
@@ -85,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_terminator_leaves_untermianted_line_untouched() {
+    fn strip_terminator_leaves_unterminated_line_untouched() {
         assert_eq!(strip_terminator("foo"), "foo");
     }
 

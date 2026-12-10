@@ -29,5 +29,21 @@ gat-core = { workspace = true, features = ["test-support"] }
 gat-io = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
+[[test]]
+name = "gc"
+required-features = ["test-support"]
+
+[[test]]
+name = "history"
+required-features = ["test-support"]
+
+[[test]]
+name = "invocation_settings"
+required-features = ["test-support"]
+
+[[test]]
+name = "operations"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

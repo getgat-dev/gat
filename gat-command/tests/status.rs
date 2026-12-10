@@ -2,17 +2,16 @@ mod common;
 
 use common::{RecordingProgress, add_paths, commit_all, git, repository};
 use gat_command::{
-    LsFilesError, LsFilesOutcome, LsFilesRequest, StatusError, StatusOutcome, StatusRequest,
-    ls_files, status,
+    LsFilesError, LsFilesRequest, StatusError, StatusOutcome, StatusRequest, status, visit_ls_files,
 };
-use gat_core::path_scope::normalize_path_scope;
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::progress::{NoopProgress, ProgressOperation, ProgressUnit};
 use gat_core::selection::Selection;
 use gat_engine::Repository;
 use std::path::{Path, PathBuf};
 
 fn scoped_selection(path: &Path) -> Selection {
-    Selection::from_scope_patterns(normalize_path_scope(path).unwrap(), Vec::new(), Vec::new())
+    Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
 }
 
 fn run_status(
@@ -33,14 +32,17 @@ fn run_ls_files(
     repo: &Repository,
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
-) -> Result<LsFilesOutcome, LsFilesError> {
-    ls_files(
+) -> Result<Vec<GatPath>, LsFilesError> {
+    let mut paths = Vec::new();
+    visit_ls_files(
         repo,
         LsFilesRequest {
             selection: Some(selection),
         },
         progress,
-    )
+        |path| paths.push(path),
+    )?;
+    Ok(paths)
 }
 
 #[cfg(unix)]
@@ -90,8 +92,8 @@ fn ls_files_lists_uncommitted_tracked_files() {
     std::fs::write(temp.path().join("big.bin"), b"payload").unwrap();
     add_paths(&repo, &[PathBuf::from("big.bin")]);
 
-    let outcome = run_ls_files(&repo, Selection::root(), &NoopProgress).unwrap();
-    assert_eq!(outcome.paths, vec!["big.bin"]);
+    let paths = run_ls_files(&repo, Selection::root(), &NoopProgress).unwrap();
+    assert_eq!(paths, vec!["big.bin"]);
 }
 
 #[test]
@@ -102,13 +104,13 @@ fn ls_files_path_filter_matches_a_tracked_file_missing_on_disk() {
     add_paths(&repo, &[PathBuf::from("data/nested.bin")]);
     std::fs::remove_file(temp.path().join("data/nested.bin")).unwrap();
 
-    let outcome = run_ls_files(
+    let paths = run_ls_files(
         &repo,
         scoped_selection(Path::new("data\\nested.bin")),
         &NoopProgress,
     )
     .unwrap();
-    assert_eq!(outcome.paths, vec!["data/nested.bin"]);
+    assert_eq!(paths, vec!["data/nested.bin"]);
 }
 
 #[test]
@@ -185,9 +187,9 @@ fn ls_files_advances_one_open_ended_progress_item_per_path() {
     );
     let progress = RecordingProgress::new();
 
-    let outcome = run_ls_files(&repo, Selection::root(), &progress).unwrap();
+    let paths = run_ls_files(&repo, Selection::root(), &progress).unwrap();
 
-    assert_eq!(outcome.paths.len(), 3);
+    assert_eq!(paths.len(), 3);
     let task = progress.only(ProgressOperation::LoadingState);
     assert_eq!(task.unit, Some(ProgressUnit::Entries));
     assert_eq!(task.total, None);

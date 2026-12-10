@@ -246,13 +246,14 @@ pub(crate) fn relative_path<'a>(candidate: &'a str, prefix: &str) -> Option<&'a 
 
 /// A canonical Gat subpath: either the repository/mount-source root
 /// (spelled `"."` wherever it is persisted or displayed), or a non-root
-/// [`GatPath`]. This is the shared vocabulary for path-shaped config/domain
-/// fields that must be able to name "everything under here" as well as a
-/// concrete nested path (e.g. `MountConfig.path`, the source subpath a
-/// mount pulls from) -- the same root/non-root distinction
-/// [`crate::path_scope::PathScope`] already draws for scope
-/// arguments, but for a persisted, serialized field rather than a
-/// selection-time argument.
+/// [`GatPath`] that names itself and everything nested beneath it,
+/// component-aware so `data` covers `data/a.bin` but not `data.bin`.
+///
+/// This is the single vocabulary for path-shaped values that must be able to
+/// name "everything under here" as well as a concrete nested path: CLI path
+/// scope arguments (`.`, `./`, and the empty string mean the root), the scope
+/// half of a [`crate::selection::Selection`], and persisted fields such as
+/// `MountConfig.path`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GatSubpath {
     /// The root itself -- persisted/displayed as `"."`.
@@ -308,17 +309,6 @@ impl GatSubpath {
     #[must_use]
     pub const fn is_root(&self) -> bool {
         matches!(self, Self::Root)
-    }
-
-    /// Converts into the existing selection/path-scope representation
-    /// ([`crate::path_scope::PathScope`]) by moving the owned
-    /// [`GatPath`] for the non-root case -- no allocation, no reparsing.
-    #[must_use]
-    pub fn into_path_scope(self) -> crate::path_scope::PathScope {
-        match self {
-            Self::Root => crate::path_scope::PathScope::Root,
-            Self::Path(path) => crate::path_scope::PathScope::Path(path),
-        }
     }
 }
 
@@ -511,10 +501,6 @@ pub(crate) fn normalize_relative_path<P: AsRef<Path>>(path: P) -> Result<Lexical
     let raw = path.to_str().ok_or_else(|| LexicalPathError::NonUtf8 {
         display: path.to_string_lossy().into_owned(),
     })?;
-    normalize_relative_str(raw)
-}
-
-fn normalize_relative_str(raw: &str) -> Result<LexicalPath> {
     let path = normalize_lexical(raw)?;
     Ok(if path.is_empty() {
         LexicalPath::Empty
@@ -524,6 +510,7 @@ fn normalize_relative_str(raw: &str) -> Result<LexicalPath> {
 }
 
 /// Normalize separators and components using Gat's host-independent path rules.
+/// Returns an empty string when `raw` names the root itself.
 pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
     if raw.starts_with(['/', '\\']) {
         return Err(LexicalPathError::NotRelative {
@@ -552,10 +539,9 @@ pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path_scope::{PathScope, normalize_path_scope};
 
     fn normalized(input: &str) -> String {
-        match normalize_relative_str(input).unwrap() {
+        match normalize_relative_path(input).unwrap() {
             LexicalPath::Path(path) => path.as_str().to_string(),
             LexicalPath::Empty => panic!("expected a canonical path"),
         }
@@ -599,17 +585,39 @@ mod tests {
     }
 
     #[test]
-    fn path_scope_root_aliases_collapse_to_root() {
-        assert_eq!(normalize_path_scope(".").unwrap(), PathScope::Root);
-        assert_eq!(normalize_path_scope("./").unwrap(), PathScope::Root);
-        assert_eq!(normalize_path_scope("././").unwrap(), PathScope::Root);
+    fn subpath_root_aliases_collapse_to_root() {
+        assert_eq!(GatSubpath::normalize(".").unwrap(), GatSubpath::Root);
+        assert_eq!(GatSubpath::normalize("./").unwrap(), GatSubpath::Root);
+        assert_eq!(GatSubpath::normalize("././").unwrap(), GatSubpath::Root);
+        assert_eq!(GatSubpath::normalize("").unwrap(), GatSubpath::Root);
+        assert_eq!(GatSubpath::default(), GatSubpath::Root);
+    }
+
+    #[test]
+    fn subpath_trailing_separator_and_dot_prefix_are_insignificant() {
+        let data = GatSubpath::Path(GatPath::parse_canonical("data").unwrap());
+        for input in ["data", "data/", "./data/"] {
+            assert_eq!(GatSubpath::normalize(input).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn subpath_rejections_keep_their_typed_variants() {
+        assert!(matches!(
+            GatSubpath::normalize("..").unwrap_err(),
+            LexicalPathError::ParentTraversal { .. }
+        ));
+        assert!(matches!(
+            GatSubpath::normalize("/etc/passwd").unwrap_err(),
+            LexicalPathError::NotRelative { .. }
+        ));
     }
 
     #[test]
     fn repeated_root_forms_are_rejected_instead_of_collapsing_to_root() {
         for input in ["/", "//", "////"] {
             assert!(
-                normalize_path_scope(input).is_err(),
+                GatSubpath::normalize(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -619,7 +627,7 @@ mod tests {
     fn rooted_and_unc_forms_are_rejected_on_every_host() {
         for input in ["//server/share", "\\\\server\\share", "\\foo", "/foo"] {
             assert!(
-                normalize_relative_str(input).is_err(),
+                normalize_relative_path(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -655,7 +663,7 @@ mod tests {
             "data/..\\secret",
         ] {
             assert!(
-                normalize_relative_str(input).is_err(),
+                normalize_relative_path(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -669,15 +677,15 @@ mod tests {
     }
 
     #[test]
-    fn path_scope_paths_are_always_canonical_and_non_empty() {
+    fn subpath_paths_are_always_canonical_and_non_empty() {
         for (input, expected) in [
             ("data", "data"),
             ("data/", "data"),
             ("./data/a.bin", "data/a.bin"),
             ("data\\nested\\model.onnx", "data/nested/model.onnx"),
         ] {
-            match normalize_path_scope(input).unwrap() {
-                PathScope::Path(path) => {
+            match GatSubpath::normalize(input).unwrap() {
+                GatSubpath::Path(path) => {
                     let path = path.as_str();
                     assert_eq!(path, expected);
                     assert!(!path.is_empty());
@@ -685,13 +693,13 @@ mod tests {
                     assert!(!path.ends_with('/'));
                     assert!(!path.contains('\\'));
                 }
-                PathScope::Root => panic!("expected a canonical path for {input:?}"),
+                GatSubpath::Root => panic!("expected a canonical path for {input:?}"),
             }
         }
     }
 
     #[test]
-    fn normalize_glob_pattern_canonicalizes_separators_and_dot_segments() {
+    fn normalize_lexical_canonicalizes_separators_and_dot_segments() {
         assert_eq!(
             normalize_lexical("./data\\**\\*.bin").unwrap(),
             "data/**/*.bin"
@@ -699,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_glob_pattern_rejects_rooted_and_parent_patterns() {
+    fn normalize_lexical_rejects_rooted_and_parent_patterns() {
         for input in ["/**/*.bin", "\\**\\*.bin", "../*.bin"] {
             assert!(
                 normalize_lexical(input).is_err(),
@@ -709,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_glob_pattern_accepts_a_windows_drive_like_leading_segment() {
+    fn normalize_lexical_accepts_a_windows_drive_like_leading_segment() {
         assert_eq!(normalize_lexical("C:*.bin").unwrap(), "C:*.bin");
     }
 
@@ -718,11 +726,11 @@ mod tests {
     #[test]
     fn errors_are_distinguishable_by_variant() {
         assert!(matches!(
-            normalize_relative_str("/etc/passwd").unwrap_err(),
+            normalize_relative_path("/etc/passwd").unwrap_err(),
             LexicalPathError::NotRelative { .. }
         ));
         assert!(matches!(
-            normalize_relative_str("../secret").unwrap_err(),
+            normalize_relative_path("../secret").unwrap_err(),
             LexicalPathError::ParentTraversal { .. }
         ));
     }

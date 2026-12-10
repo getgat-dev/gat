@@ -2,11 +2,11 @@
 //!
 //! `gat-io` owns everything that touches the filesystem, a real Git
 //! repository, `SQLite`, or a remote object store: atomic file publication,
-//! the repository-wide advisory lock, repository discovery/layout, and
-//! (as later increments land) config-file persistence, `gat.lock`
-//! persistence, local content-addressed storage, Git plumbing, and remote
-//! transfer. It depends only on `gat-core` among workspace crates -- no
-//! `gat-engine`, `gat-command`, or root `gat` types ever appear here.
+//! the repository-wide advisory lock, repository discovery/layout,
+//! config-file persistence, `gat.lock` persistence, local content-addressed
+//! storage, Git plumbing, and remote transfer. It depends only on `gat-core`
+//! among workspace crates -- no `gat-engine`, `gat-command`, or root `gat`
+//! types ever appear here.
 //!
 //! Implementation namespaces stay private; callers use crate-root
 //! capabilities such as [`LockStore`], [`ConfigStore`], and [`StateStore`].
@@ -160,20 +160,6 @@
 //!
 //! ```
 //! fn accepts_state_store(_: &gat_io::StateStore) {}
-//! ```
-//!
-//! The historical implementation name is not a second public state-store
-//! surface.
-//!
-//! ```compile_fail
-//! let _ = gat_io::MaterializedStore::open;
-//! ```
-//!
-//! State stores accept the I/O-owned repository layout directly; the retired
-//! generic path-provider bridge is not part of the public API.
-//!
-//! ```compile_fail
-//! use gat_io::StateDatabasePath;
 //! ```
 //!
 //! The SQLite-backed pull cursors and write transaction are implementation
@@ -447,7 +433,7 @@
 //! ```
 //!
 //! Lock/state accelerator cooperation is exposed only through the state
-//! capability; callers cannot invoke the retired lock-store coordinator.
+//! capability, not through the lock store.
 //!
 //! ```compile_fail
 //! fn observe(root: &std::path::Path, layout: &gat_io::RepositoryLayout) {
@@ -459,7 +445,6 @@ mod atomic;
 mod cache;
 mod config;
 mod directory_sync;
-pub use directory_sync::DirectorySyncWarning;
 mod env;
 mod file_state;
 mod git;
@@ -472,18 +457,17 @@ mod state;
 mod worktree;
 
 pub use atomic::{AtomicError, RepoLock, write_atomic, write_atomic_if_absent};
-pub use cache::CacheRoot;
 pub use cache::{
     CacheClient, CacheDatabaseHealth, CacheDatabaseUnreadable, CacheEnumerationError, CacheError,
     CacheIngest, CacheMaintenance, CacheMaintenanceError, CacheObject, CacheObjectOpenError,
     CacheObjectOpenStage, CacheObjectReader, CachePresence, CacheProofError, CacheProofErrorKind,
-    CachePublication, CacheSweepDecision, CacheSweepStats, CacheVerificationFailure, CacheWriter,
-    CompletedCacheVerification, DEFAULT_INGEST_STRATEGY, ExpectedIngest, IngestStrategy, Ingested,
-    OBJECT_HASH_NAMESPACE, ObjectVerification, PreparedCacheVerification, VERIFY_WINDOW,
-    VerifiedCacheEntry, VerifiedCacheObject, object_key_oid, parse_object_key,
+    CachePublication, CacheRoot, CacheSweepDecision, CacheSweepStats, CacheVerificationFailure,
+    CacheWriter, CompletedCacheVerification, DEFAULT_INGEST_STRATEGY, ExpectedIngest,
+    IngestStrategy, Ingested, OBJECT_HASH_NAMESPACE, ObjectVerification, PreparedCacheVerification,
+    VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject, object_key_oid, parse_object_key,
 };
 pub use config::{
-    CONFIG_VERSION, ConfigError, ConfigStore, ConfigWriteError, ScopedConfigError,
+    CONFIG_VERSION, ConfigError, ConfigRevision, ConfigStore, ConfigWriteError, ScopedConfigError,
     ScopedConfigWriteError,
 };
 pub use env::{
@@ -509,17 +493,17 @@ pub use journal::mount::{
 pub use lock::{
     CandidateInvalidReason, CompletedLockReshape, InvalidOidReason, LiveLockInvalidReason,
     LiveLockState, LockDomainError, LockError, LockMaintenanceState, LockStore, LockWriteGuard,
-    MalformedRowReason, PendingLockReshape, PersistenceError, PreparedReshapeState,
+    MalformedRowReason, OnDiskKind, PendingLockReshape, PersistenceError, PreparedReshapeState,
     PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState, ReshapeRecoveryChoice,
     ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
 };
 pub use remote::{
     AsyncRemoteWriter, DOWNLOAD_BUFFER_BYTES, FileDeleteBatch, FileDeleteOutcome, FileGc,
     FileObjectScan, FileObjectWriter, FileReceiveError, FileUploadError, FileWriteError,
-    FileWritePhase, InterpolateError, OpenRemoteError, PreparedFilePresence, PreparedFileRead,
-    PreparedFileWrite, PreparedRemoteWrite, RemoteBackendError, RemoteClient, RemoteError,
-    RemoteObject, RemoteObjectLister, RemoteRead, RemoteRequestBudget, STREAM_BUFFER_SIZE,
-    TRANSFER_CHUNK_SIZE, initialize_backends, with_stream_buffer,
+    FileWritePhase, InterpolateError, InvalidFileRemoteReason, OpenRemoteError,
+    PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedRemoteWrite,
+    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteObject,
+    RemoteObjectLister, RemoteRead, RemoteRequestBudget, TRANSFER_CHUNK_SIZE, initialize_backends,
 };
 pub use repository_layout::{LayoutError, RepositoryLayout};
 
@@ -540,7 +524,8 @@ pub use state::{
     inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
-    DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind, MovePathError,
+    DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,
+    Materialization as WorktreeMaterialization, MovePathError, Obstruction as WorktreeObstruction,
     PendingMove, PruneError, RemovalReceipt, RemovePathError, RestoreMoveDestinationError,
     RollbackMoveError, WorktreeClient, WorktreeFileStatus, WorktreeMutationError,
     WorktreePathError, WorktreeStatusKind,
@@ -566,7 +551,6 @@ pub use state::{
     materialized_row_has_proof_for_test as state_materialized_row_has_proof_for_test,
     materialized_row_proof_matches_path_for_test as state_materialized_row_proof_matches_path_for_test,
     record_materialized_for_test as state_record_materialized_for_test,
-    record_materialized_unlocked_for_test as state_record_materialized_unlocked_for_test,
     repair_temp_count_for_test as state_repair_temp_count_for_test,
     reset_database_for_test as state_reset_database_for_test,
     set_schema_version_for_test as state_set_schema_version_for_test,
@@ -593,12 +577,10 @@ pub use lock::{
 #[doc(hidden)]
 pub use cache::{
     enumeration_test_support as cache_enumeration_test_support, hash_file_call_count,
-    hash_file_call_count as cache_hash_file_call_count,
     object_test_support as cache_object_test_support,
     proof_test_support as cache_proof_test_support, race_test_hooks as cache_race_test_hooks,
     reset_sync_all_call_count as cache_reset_sync_all_call_count,
     sync_all_call_count as cache_sync_all_call_count, with_exclusive_hash_file_call_count,
-    with_exclusive_hash_file_call_count as cache_with_exclusive_hash_file_call_count,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -619,5 +601,3 @@ pub mod atomic_test_support {
     pub use crate::atomic::test_support::*;
     pub use crate::atomic::{RepoLock, write_atomic};
 }
-
-pub use config::ConfigRevision;

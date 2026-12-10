@@ -4,14 +4,14 @@
 //!
 //! This is the *only* place (besides `crate::error` itself) permitted to
 //! construct a `Diagnostic`/`Failure` -- `Diagnostic::new`,
-//! `Failure::expected`, `Failure::infrastructure`, and `Failure::internal`
+//! `Failure::expected`, `Failure::with_source`, and `Failure::internal`
 //! are all `pub(in crate::error)`, so lower layers cannot construct
 //! application diagnostics; that boundary is a compiler error, not just a
 //! lint finding.
 
 #[cfg(test)]
 mod adversarial_injection_tests;
-pub(crate) mod app;
+mod app;
 mod commands;
 mod config;
 mod desired_revision;
@@ -31,24 +31,33 @@ mod remote_session;
 mod repository;
 mod repository_mutation;
 pub mod runtime_bootstrap;
-#[cfg(test)]
-mod snapshot;
 mod sync;
 #[cfg(test)]
 mod ui_layout_tests;
 mod worktree_path;
 
+use super::ErrorCode;
+use crate::presentation::UserLine;
+use gat_core::config::ConfigScope;
+use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+
 // Classify the typed OS category only; raw messages and source chains are private.
-pub(super) fn io_code(source: &std::io::Error) -> super::ErrorCode {
+pub(super) fn io_code(source: &std::io::Error) -> ErrorCode {
     match source.kind() {
-        std::io::ErrorKind::PermissionDenied => super::ErrorCode::PermissionDenied,
-        std::io::ErrorKind::StorageFull => super::ErrorCode::StorageExhausted,
-        _ => super::ErrorCode::FilesystemUnavailable,
+        std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+        std::io::ErrorKind::StorageFull => ErrorCode::StorageExhausted,
+        _ => ErrorCode::FilesystemUnavailable,
     }
 }
 
-use super::ErrorCode;
-use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+/// `prefix`, the scope's word, then `suffix`, e.g. "Could not load the project gat.yaml".
+fn scoped_summary(prefix: &'static str, scope: ConfigScope, suffix: &'static str) -> UserLine {
+    UserLine::compose([
+        UserLine::authored(prefix),
+        UserLine::authored(scope.as_str()),
+        UserLine::authored(suffix),
+    ])
+}
 
 pub(super) const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
     match kind {
@@ -66,7 +75,6 @@ pub(super) const fn state_code(kind: StateFailureKind) -> ErrorCode {
         StateFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
         StateFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
         StateFailureKind::Unavailable => ErrorCode::StateUnavailable,
-        StateFailureKind::InvalidObjectId => ErrorCode::Internal,
     }
 }
 

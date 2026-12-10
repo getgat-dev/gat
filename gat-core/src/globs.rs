@@ -39,6 +39,16 @@ pub enum GlobError {
 
 pub type Result<T> = std::result::Result<T, GlobError>;
 
+/// Characters that make a Gat path a wildcard glob rather than a literal.
+pub(crate) const GLOB_METACHARACTERS: [char; 3] = ['*', '?', '['];
+
+/// Whether a normalized path argument contains glob metacharacters, making it
+/// a wildcard selector rather than a literal path.
+#[must_use]
+pub fn has_glob_metacharacters(s: &str) -> bool {
+    s.contains(GLOB_METACHARACTERS)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobBound<'a> {
     Any,
@@ -105,7 +115,7 @@ impl GatGlobPattern {
     }
 
     fn from_normalized(normalized: String) -> Result<Self> {
-        let wildcard = if let Some(first_meta) = normalized.find(['*', '?', '[']) {
+        let wildcard = if let Some(first_meta) = normalized.find(GLOB_METACHARACTERS) {
             let compiled =
                 glob::Pattern::new(&normalized).map_err(|source| GlobError::InvalidGlobSyntax {
                     pattern: normalized.clone(),
@@ -301,6 +311,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn has_glob_metacharacters_detects_wildcards() {
+        assert!(has_glob_metacharacters("*.bin"));
+        assert!(has_glob_metacharacters("file?.bin"));
+        assert!(has_glob_metacharacters("file[1].bin"));
+        assert!(!has_glob_metacharacters("data/plain.bin"));
+    }
+
+    #[test]
     fn empty_filter_selects_everything() {
         let filter = GlobFilter::from_patterns(Vec::new(), Vec::new());
         assert!(filter.is_unrestricted());
@@ -393,6 +411,21 @@ mod tests {
         assert!(classes.matches("data/file-b.bin"));
         assert!(!classes.matches("data/file-c.bin"));
         assert!(!classes.matches("data/nested/file-a.bin"));
+    }
+
+    #[test]
+    fn literal_patterns_match_only_their_exact_canonical_path() {
+        for literal in ["data/a.bin", "data/a]b.bin", "données/{a}.bin"] {
+            let pattern = GatGlobPattern::parse(literal).unwrap();
+            assert_eq!(pattern.bound(), GlobBound::Exact(literal));
+            assert!(pattern.matches(literal), "{literal:?}");
+            assert!(!pattern.matches(&format!("{literal}/child")), "{literal:?}");
+            assert!(!pattern.matches(&literal.to_uppercase()), "{literal:?}");
+            assert!(
+                !pattern.matches(&literal[..literal.len() - 1]),
+                "{literal:?}"
+            );
+        }
     }
 
     #[test]
@@ -500,14 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn compile_and_normalize_glob_pattern_match() {
-        assert_eq!(
-            crate::lexical_path::normalize_lexical(r".\data\**\*.bin").unwrap(),
-            GatGlobPattern::parse(r".\data\**\*.bin").unwrap().as_str()
-        );
-    }
-
-    #[test]
     fn gat_glob_pattern_parse_normalizes_and_validates() {
         let pattern = GatGlobPattern::parse(r".\data\**\*.bin").unwrap();
         assert_eq!(pattern.as_str(), "data/**/*.bin");
@@ -521,24 +546,11 @@ mod tests {
     }
 
     #[test]
-    fn cloning_a_pattern_is_a_cheap_arc_bump_not_a_recompile() {
-        // Collapsing `GatGlob` into `GatGlobPattern` means the compiled
-        // matcher now lives behind an `Arc` inside the cloned value
-        // itself: a clone must match immediately, without re-parsing or
-        // recompiling anything.
+    fn cloning_a_pattern_shares_the_compiled_matcher() {
         let pattern = GatGlobPattern::parse("**/*.bin").unwrap();
         let cloned = pattern.clone();
-        assert_eq!(pattern, cloned);
+        assert!(Arc::ptr_eq(&pattern.0, &cloned.0));
         assert!(cloned.matches("data/a.bin"));
-    }
-
-    #[test]
-    fn glob_filter_reuses_compiled_patterns() {
-        let include = vec![GatGlobPattern::parse("**/*.onnx").unwrap()];
-        let exclude = vec![GatGlobPattern::parse("tests/**").unwrap()];
-        let filter = GlobFilter::from_patterns(include, exclude);
-        assert!(filter.matches("models/a.onnx"));
-        assert!(!filter.matches("tests/a.onnx"));
     }
 
     #[test]

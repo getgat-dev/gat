@@ -1,96 +1,44 @@
-//! Incremental desired-state indexing: keeps the `state` table's desired
-//! half (see `gat_io::StateStore`) current with whatever
-//! `gat.lock` (flat or sharded) currently contains, reparsing only shards
-//! whose content actually changed since the last refresh, and only ever
-//! writing to SQLite when something actually needs to change.
+//! Incremental desired-state indexing: keeps the desired half of the `state`
+//! table current with the checked-out `gat.lock` (flat or sharded).
 //!
-//! This is the reconciliation half of sync planning: it decides which paths'
-//! desired state currently disagrees with materialized state. It is
-//! deliberately independent of `Validation` (`super::plan`'s
-//! file/cache-object checks) -- reconciliation never inspects a
-//! tracked file's own working-tree content, only `gat.lock` and
-//! materialized state.
-//!
-//! Engine delegates the physical lock observation and SQLite refresh to
-//! [`gat_io::StateStore::refresh_desired_state`]. Every
-//! lock shape is treated uniformly as 0..N shards there (a flat
-//! `gat.lock` is the one-shard case), and each shard's content identity is
-//! computed with two tiers of increasing cost -- a local stat cache, then
-//! a direct content hash. This is per-shard stat acceleration, not a
-//! tree/subtree Merkle proof: every shard file is still enumerated and
-//! stat'd on every refresh, while an unchanged Git tree does not currently
-//! let a whole subtree of shards be skipped as a unit.
-//!
-//! 1. **Local stat cache**: if the shard file's shared
-//!    recorded stat proof hasn't changed since the identity
-//!    was last recorded, reuse it without reading the file at all.
-//! 2. **Content hash**: otherwise, read the file exactly once through
-//!    the shared coherent-observation primitive
-//!    and hash it with BLAKE3 (`gat_io::lock_hash_shard_bytes`);
-//!    if the shard also needs reparsing (new or content-changed), its
-//!    rows are parsed from that exact same buffer -- never a second,
-//!    independent read.
-//!
-//! A shard's desired rows are only rewritten in `state` when its identity
-//! actually changed from what was last recorded. When only the stat proof
-//! changed, just that proof is refreshed; when neither changed, nothing is
-//! written.
+//! Reconciliation compares only `gat.lock` with materialized state; it never
+//! inspects working-tree content, so it is independent of `Validation`
+//! (`super::plan`'s file and cache-object checks). The physical observation
+//! (per-shard stat proofs, a single coherent read and hash for changed
+//! shards, and write-free no-op refreshes) belongs to
+//! [`gat_io::StateStore::refresh_desired_state`].
 
 use crate::repository::Repository as Repo;
 use gat_core::lock::CanonicalDesiredIdentity;
-#[cfg(test)]
-use gat_core::lock::Lock;
-#[cfg(test)]
-use gat_core::lock::LockShardId;
-#[cfg(test)]
-use gat_io::lock_race_test_hooks as race_test_hooks;
-use gat_io::{DesiredRefreshError, StateStore};
+use gat_io::StateStore;
 
 use super::Result;
 
-/// Refresh the desired-state mirror/dirty index so it reflects whatever
-/// `gat.lock` currently contains, reparsing only shards whose content
-/// identity changed. Safe (and cheap) to call on every sync/plan; when
-/// nothing changed since the previous refresh this touches no file
-/// content -- and no `SQLite` write -- at all, beyond a `stat()` per shard.
+/// Refresh the desired-state mirror and dirty index so they reflect the
+/// current `gat.lock`, reparsing only shards whose content identity changed.
+/// A refresh with no changes reads no shard content and writes nothing.
 ///
-/// The I/O capability holds the same repo-wide `RepoLock` a `gat.lock` shape reshape/sparse
-/// publish takes across shard enumeration, read, and validation
-/// through its incremental `SQLite` update, so every caller of
-/// this shared reconciliation boundary -- not just `gat add`'s previous
-/// local guard -- is protected against a reshape/sparse publish landing
-/// mid-refresh (e.g. a flat->sharded swap between the shape probe and
-/// shard enumeration, or a shard file replaced between its read and
-/// that update). Lock acquisition is reentrant on this thread,
-/// so a caller that already holds it (e.g. `gat sync` across
-/// plan+execute) is unaffected. Deliberately scoped to just this
-/// refresh -- never held across a caller's own, potentially expensive
-/// walk/hash/ingest work (e.g. `add`'s directory walk) -- so lock
-/// contention stays bounded to the cheap stat/read/validate work here.
+/// The I/O layer holds the reentrant repository lock across shard
+/// enumeration, reading, validation, and the `SQLite` update, so a concurrent
+/// reshape or sparse publish cannot land mid-refresh. The lock is scoped to
+/// this refresh and never covers a caller's own walk, hash, or ingest work.
 ///
-/// A brand-new/just-rewritten shard (a fresh checkout, `git worktree add`,
-/// or restore) establishes its desired identity immediately through one
-/// coherent read the very first time this is called -- there is no
-/// wall-clock wait involved.
+/// # Errors
+///
+/// Fails when the lock cannot be acquired, `gat.lock` is unreadable or
+/// invalid (including a pending reshape), or the state database fails.
 pub(crate) fn refresh(repo: &Repo, store: &mut StateStore) -> Result<RefreshResult> {
-    let refreshed = store
-        .refresh_desired_state(repo.layout())
-        .map_err(|err| match err {
-            DesiredRefreshError::Atomic(err) => super::SyncError::from(err),
-            DesiredRefreshError::Lock(err) => super::SyncError::from(err),
-            DesiredRefreshError::State(err) => super::SyncError::from(err),
-        })?;
+    let refreshed = store.refresh_desired_state(repo.layout())?;
     Ok(RefreshResult {
         desired_identity: refreshed.identity(),
         shard_levels: refreshed.shard_levels(),
     })
 }
 
-/// The one [`CanonicalDesiredIdentity`] this refresh materialized into the
-/// `state` mirror -- callers that need to prove they mutated exactly the
-/// revision they observed (see `crate::mutation::MutationGuard`)
-/// compare this against the identity captured when their operation
-/// started, instead of re-deriving it a second, possibly different way.
+/// What one refresh mirrored. Callers that must prove they mutate exactly the
+/// revision they observed (see `crate::mutation::MutationGuard`) compare
+/// `desired_identity` with the identity captured when their operation started
+/// instead of deriving it a second way.
 #[derive(Debug)]
 pub struct RefreshResult {
     pub desired_identity: CanonicalDesiredIdentity,
@@ -102,9 +50,11 @@ mod tests {
     use super::*;
     use crate::SyncError;
     use crate::test_harness::git_repo;
+    use crate::workspace::sync::test_fixtures::repo_at;
     use crate::workspace::sync::{LockFailureKind, SyncErrorKind};
     use gat_core::lexical_path::GatPath;
-    use gat_io::StateStore;
+    use gat_core::lock::{Lock, LockShardId};
+    use gat_io::lock_race_test_hooks as race_test_hooks;
     use std::path::Path;
 
     // Desired-state reconciliation reads lock rows, never cache objects.
@@ -150,9 +100,7 @@ mod tests {
     #[test]
     fn refresh_persists_identity_and_rows_derived_from_the_same_byte_buffer_on_a_content_change() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
@@ -192,9 +140,7 @@ mod tests {
     #[test]
     fn refresh_indexes_a_flat_lock_as_one_shard() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
 
@@ -212,9 +158,7 @@ mod tests {
     #[test]
     fn pinned_refresh_keeps_the_comparison_on_one_desired_generation() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let (_, reader, refreshed) =
             crate::repo_snapshot::recover_and_pin_state(&repo, &gat_core::progress::NoopProgress)
@@ -243,9 +187,7 @@ mod tests {
     #[test]
     fn refresh_is_a_no_op_on_a_second_call_with_no_changes() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
 
@@ -269,9 +211,7 @@ mod tests {
     #[test]
     fn refresh_reparses_a_changed_shard_into_the_parallel_result() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = Lock::default();
         for i in 0..48 {
             let content = format!("payload-{i}");
@@ -320,9 +260,7 @@ mod tests {
     fn refresh_matches_single_threaded_and_default_rayon_pools() {
         let build_repo = || {
             let tmp = git_repo();
-            let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-                .unwrap()
-                .repository_at(tmp.path().to_path_buf());
+            let repo = repo_at(&tmp);
             let mut lock = Lock::default();
             // 24 distinct shards is comfortably above typical core counts,
             // so the default rayon pool genuinely dispatches this across
@@ -384,9 +322,7 @@ mod tests {
     #[test]
     fn a_truly_unchanged_refresh_never_opens_a_write_transaction() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
@@ -397,22 +333,16 @@ mod tests {
         refresh(&repo, &mut store).unwrap();
     }
 
-    /// The write transaction
-    /// test above proves a warm refresh performs no *write*, but a
-    /// stat-only proof hit must also perform no *read* of the shard's
-    /// bytes at all -- reads a stale gat.lock permission structurally
-    /// the same way `warm_validated_sync_does_not_read_gat_lock_content`
-    /// (in `engine::workspace::sync::tests`) does for a full sync, but scoped to
-    /// `desired_index::refresh()` in isolation.
+    /// The test above proves a warm refresh performs no write; a stat-only
+    /// proof hit must also perform no read of the shard's bytes. Revoking
+    /// read permission keeps `stat` working while any `open` would fail.
     #[test]
     #[cfg(unix)]
     fn a_truly_unchanged_refresh_never_reads_the_shard_bytes() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
@@ -436,9 +366,7 @@ mod tests {
     #[test]
     fn refresh_detects_a_removed_shard() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
@@ -466,9 +394,7 @@ mod tests {
     #[test]
     fn refresh_fails_closed_on_a_pending_reshape_simulated_after_the_first_commit_rename() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         track(&repo, "b.bin", b"world");
         let lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
@@ -501,9 +427,7 @@ mod tests {
     #[test]
     fn refresh_marks_new_desired_paths_dirty_against_empty_materialized_state() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
 
@@ -523,9 +447,7 @@ mod tests {
     #[test]
     fn publish_desired_lock_populates_the_mirror_from_a_freshly_written_lock() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"hello"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
@@ -552,9 +474,7 @@ mod tests {
     #[test]
     fn refresh_after_seeding_does_not_need_to_rewrite_state() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"hello"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
@@ -584,9 +504,7 @@ mod tests {
     #[test]
     fn refresh_fails_closed_when_a_shard_is_rewritten_mid_read() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"before"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
@@ -646,9 +564,7 @@ mod tests {
     #[test]
     fn refresh_establishes_a_brand_new_shards_identity_immediately() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"fresh-checkout"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
@@ -675,9 +591,7 @@ mod tests {
     #[test]
     fn publish_desired_lock_populates_the_mirror_for_a_sharded_lock() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"hello"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
@@ -704,9 +618,7 @@ mod tests {
     #[test]
     fn resharding_with_identical_content_produces_no_dirty_rows() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         for i in 0..20 {
             track(&repo, &format!("f{i}.bin"), format!("c{i}").as_bytes());
         }
@@ -746,9 +658,7 @@ mod tests {
         // gets to indexing individual rows (see
         // `gat_core::lock::shard_topology`).
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -797,9 +707,7 @@ mod tests {
         // this cycle, while a level-2 shard only appears on disk on the
         // *second* refresh -- still a mixed-depth completed tree.
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -838,12 +746,10 @@ mod tests {
     fn refresh_fails_closed_when_a_row_is_stored_in_the_wrong_shard() {
         // "existing.bin" hashes to shard "d5.tsv" at level 1, not "00.tsv"
         // -- refresh must reject a row that isn't stored in the shard
-        // file `shard_id_for_path` predicts for it, the same placement
+        // file `LockShardId::for_path` predicts for it, the same placement
         // invariant `LockStore::load_all` enforces on a full load.
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -875,9 +781,7 @@ mod tests {
     #[test]
     fn refresh_fails_closed_on_a_cross_shard_directory_prefix_conflict() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -912,9 +816,7 @@ mod tests {
     #[test]
     fn refresh_fails_closed_when_a_changed_shard_nests_under_an_unrelated_shards_path() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -957,13 +859,11 @@ mod tests {
     #[test]
     fn refresh_finds_a_directory_conflict_past_an_excluded_shards_lexically_first_descendant() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let dir = tmp.path().join("gat.lock");
         std::fs::create_dir_all(&dir).unwrap();
-        // `shard_id_for_path("foo", LockShardLevels::new(1).unwrap())` and `shard_id_for_path("foo/0100", LockShardLevels::new(1).unwrap())`
-        // are both `gat.lock/04.tsv`; `shard_id_for_path("foo/0101", LockShardLevels::new(1).unwrap())` is
+        // `LockShardId::for_path("foo", LockShardLevels::new(1).unwrap())` and `LockShardId::for_path("foo/0100", LockShardLevels::new(1).unwrap())`
+        // are both `gat.lock/04.tsv`; `LockShardId::for_path("foo/0101", LockShardLevels::new(1).unwrap())` is
         // `gat.lock/88.tsv`.
         std::fs::write(
             dir.join("04.tsv"),
@@ -1007,9 +907,7 @@ mod tests {
     #[test]
     fn refresh_correctly_reconciles_many_shards_at_once() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut lock = Lock::default();
         // 24 initial shards, 12 replaced, and 12 new -- still "many"
         // shards of each kind (added/changed/removed) reconciled in one
@@ -1073,7 +971,7 @@ mod tests {
     /// rather than racing straight through to read shard files that a
     /// reshape might be replacing mid-enumeration. Uses real channel
     /// handoffs throughout, not timing: a "holder" thread acquires the
-    /// identical `RepoLock` `refresh` itself now takes and parks on it
+    /// identical `RepoLock` `refresh` takes and parks on it
     /// while a "refresher" thread's call is in flight. Rather than
     /// guessing with a sleep, the test installs
     /// [`gat_io::atomic_test_support`]'s acquire-attempt hook, scoped to
@@ -1087,9 +985,7 @@ mod tests {
     #[test]
     fn refresh_serializes_behind_a_concurrent_repo_lock_holder() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
 
         let (holder_acquired_tx, holder_acquired_rx) = std::sync::mpsc::channel::<()>();

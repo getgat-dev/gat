@@ -1,12 +1,9 @@
 //! Operation owner.
 //!
-//! [`Operation`] is the single owner of one command's `&Repository`, its immutable
-//! [`Snapshot`], and its mutable [`Session`]. It bundles the state captured
-//! for one repository generation and performs no I/O during construction.
-//!
-//! Construction here performs no I/O of its own: it takes an
-//! already-captured [`Snapshot`] and [`Session`] and simply
-//! bundles them with the `&Repository` they were captured for.
+//! [`Operation`] is the single owner of one command's `&Repository`, its
+//! immutable [`Snapshot`], and its mutable [`Session`]. It bundles the state
+//! captured for one repository generation and performs no I/O during
+//! construction.
 
 use super::session::Session;
 use super::snapshot::Snapshot;
@@ -53,11 +50,7 @@ impl<'repo> Operation<'repo> {
     pub fn transfer_cancellation(&self) -> crate::TransferCancellation {
         self.session.transfer_cancellation()
     }
-    /// Builds an `Operation` from an already-captured `snapshot` and
-    /// `session` -- the same values a coherent-snapshot-barrier call
-    /// (the coherent repository snapshot acquisition path)
-    /// already produces today. Side-effect free: this constructor performs
-    /// no additional I/O beyond bundling the three references/values.
+    /// Bundles an already-captured `snapshot` and `session`; performs no I/O.
     pub(crate) const fn new(repo: &'repo Repository, snapshot: Snapshot, session: Session) -> Self {
         Self {
             repo,
@@ -70,48 +63,30 @@ impl<'repo> Operation<'repo> {
         self.repo
     }
 
-    /// This operation's captured [`crate::repository_state::DesiredRevision`]
-    /// -- delegates to [`Snapshot::desired_revision`]. Needed by
-    /// [`super::mutation::MutationGuard::require_desired_identity`], which
-    /// only holds a `&Operation` (not the test-only `Operation::snapshot`
-    /// accessor), to read the revision it must compare `refresh()`'s
-    /// result against.
+    /// This operation's captured [`crate::repository_state::DesiredRevision`].
     pub(crate) const fn desired_revision(&self) -> &crate::repository_state::DesiredRevision {
         self.snapshot.desired_revision()
     }
 
-    /// This operation's compiled effective path policy (mount ownership,
-    /// route resolution) -- delegates to `Snapshot::policy`. A thin
-    /// pass-through so callers that only need `Operation` never need to
-    /// reach back through a broader type merely to read
-    /// this.
+    /// This operation's compiled effective path policy (mount ownership and
+    /// route resolution).
     pub const fn policy(&self) -> &super::path_policy::EffectivePathPolicy {
         self.snapshot.policy()
     }
 
-    /// This operation's compiled remote catalog -- delegates to
-    /// `Snapshot::remotes_catalog`.
+    /// This operation's compiled remote catalog.
     pub const fn remotes_catalog(&self) -> &super::remote_catalog::RemoteCatalog {
         self.snapshot.remotes_catalog()
     }
 
-    /// This operation's typed execution-resource bounds -- delegates to
-    /// `Session::limits`.
+    /// This operation's typed execution-resource bounds.
     pub const fn limits(&self) -> &super::limits::ExecutionLimits {
         self.session.limits()
     }
 
     /// Splits this operation into disjoint borrows of every service one
-    /// bounded transfer window needs at once: `repo`/`policy`/`remotes_catalog`
-    /// (read-only, from
-    /// `Snapshot`), `remotes`/`remote_executor`/`limits` (read-only, from
-    /// `Session`), and a mutable [`super::cache_session::CacheSession`]
-    /// borrow -- so a window driver (`run_fetch_window`,
-    /// `run_push_window`) can open a remote operator and dispatch through
-    /// the executor from *inside* the closure passed to
-    /// `cache_session.cache(...)`, instead of needing sequential
-    /// `&self`/`&mut self` calls on the whole `Operation` that would
-    /// conflict with each other.
+    /// bounded transfer window needs, so a window driver can open remotes and
+    /// dispatch through the executor from inside a cache-session closure.
     pub(crate) const fn window_services(&mut self) -> WindowServices<'_> {
         let (remotes, remote_executor, limits, cache_session) = self.session.split_mut();
         WindowServices {
@@ -158,48 +133,25 @@ impl<'repo> Operation<'repo> {
         )
     }
 
-    /// This operation's loaded effective [`gat_core::config::Config`]
-    /// -- delegates to `Snapshot::config`.
+    /// This operation's loaded effective [`gat_core::config::Config`].
     pub const fn config(&self) -> &gat_core::config::Config {
         self.snapshot.config()
     }
 
-    /// Splits this operation into a disjoint immutable [`Snapshot`] borrow
-    /// and mutable [`Session`] borrow, both from the same `&mut self`
-    /// borrow: a
-    /// reconciliation caller (`engine::workspace::sync::plan_dry_run`/
-    /// `execute_mutating_sync`) that needs to read config/objects-dir/
-    /// link-modes *and* later call into the mutable session (e.g.
-    /// `Session::cache_session_mut`) cannot do so through sequential
-    /// `&self`/`&mut self` calls on the whole `Operation` -- each would
-    /// (re)borrow the whole value, and the borrow checker cannot see that
-    /// `Snapshot` and `Session` never alias. This is a plain tuple, not a
-    /// dedicated capability type: `Operation`/`MutationGuard` remain the
-    /// one place command code assembles reconciliation-scoped state, so
-    /// there is no separate "runtime" abstraction to keep in sync with
-    /// them.
+    /// Splits this operation into disjoint snapshot and session borrows for
+    /// reconciliation, which reads captured configuration while using the
+    /// mutable session.
     pub(crate) const fn split_for_sync(&mut self) -> (&'repo Repository, &Snapshot, &mut Session) {
         (self.repo, &self.snapshot, &mut self.session)
     }
 
-    /// Replaces this operation's captured desired revision in place -- used only
-    /// by a caller that just performed its own legitimate, already-`RepoLock`-
-    /// scoped desired-state mutation (sync's `gat.lock` reshape)
-    /// and needs this operation's captured [`crate::repository_state::DesiredRevision`]
-    /// to reflect that self-performed change, rather than treating it as a
-    /// concurrent external race the next [`Self::mutate`] call would reject
-    /// (see also the sync command coordinator). Every other field of
-    /// [`Snapshot`] remains unchanged, avoiding redundant cache-path
-    /// resolution and policy/catalog recompilation.
-    pub(crate) const fn replace_desired_revision(
-        &mut self,
-        desired_revision: crate::repository_state::DesiredRevision,
-    ) {
-        self.snapshot.replace_desired_revision(desired_revision);
-    }
-
-    /// Applies the configured lock shape, if needed, and updates this
-    /// operation's desired revision inside the same engine-owned workflow.
+    /// Applies the configured lock shape, if needed, and adopts the
+    /// resulting desired revision so this operation's own reshape is not
+    /// later rejected by `Self::mutate` as a concurrent change.
+    ///
+    /// # Errors
+    /// Returns [`crate::repository_state::DesiredRevisionError`] when the
+    /// reshape or the revision observation fails.
     pub fn reshape_lock_if_needed(
         &mut self,
         on_reshape: impl FnOnce(),
@@ -213,28 +165,20 @@ impl<'repo> Operation<'repo> {
             on_reshape,
         )?;
         if let Some((levels, desired_revision)) = reshaped {
-            self.replace_desired_revision(desired_revision);
+            self.snapshot.replace_desired_revision(desired_revision);
             Ok(Some(levels))
         } else {
             Ok(None)
         }
     }
 
-    /// The single mutation gate: acquires
-    /// [`gat_io::RepoLock`], revalidates this operation's captured
-    /// [`crate::repository_state::DesiredRevision`] against the
-    /// repository's current canonical desired state, and -- only once that
-    /// revalidation succeeds -- returns a [`super::mutation::MutationGuard`]
-    /// borrowing this operation for the duration of the caller's mutating
-    /// reconciliation. A stale revision (a concurrent `gat.lock` mutation
-    /// that landed after this operation's snapshot was captured) is
-    /// rejected here, before any worktree/materialized-state mutation
-    /// occurs: the returned
-    /// [`crate::repository_state::StaleDesiredRevisionError`] means no
-    /// mutation-access capability or `MutationGuard` was handed to the
-    /// caller.
-    /// Engine reconciliation is the sole production caller; command
-    /// orchestration cannot acquire or name the returned guard.
+    /// The single mutation gate: acquires [`gat_io::RepoLock`], revalidates
+    /// this operation's captured [`crate::repository_state::DesiredRevision`]
+    /// against the current canonical desired state, and only then returns a
+    /// [`super::mutation::MutationGuard`] borrowing this operation. A
+    /// concurrent `gat.lock` change since capture is rejected before any
+    /// worktree or materialized-state mutation. Engine reconciliation is the
+    /// sole caller; command orchestration cannot acquire the guard.
     pub(crate) fn mutate(
         &mut self,
     ) -> std::result::Result<
@@ -259,11 +203,9 @@ mod tests {
     fn construction_performs_no_additional_side_effects() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let config = repo.load_config().unwrap();
-        let desired_revision = crate::repository_state::current_desired_revision(&repo).unwrap();
+        let desired_revision = repo.current_desired_revision().unwrap();
         let snapshot = Snapshot::new(repo.snapshot_input(config, desired_revision)).unwrap();
         let session = Session::for_test();
 
@@ -276,9 +218,6 @@ mod tests {
         // The public semantic accessor still reaches the original repository.
         assert!(std::ptr::eq(op.repo(), &raw const repo));
     }
-
-    // Revalidation, locking, and fail-closed race behavior are kept in the
-    // adjacent private test module below.
 }
 
 #[cfg(test)]
@@ -297,9 +236,7 @@ mod contract_tests {
 
     fn tracked_repo() -> (crate::test_harness::TestRepo, Repo) {
         let tmp = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         repo.save_lock(&Lock {
             entries: vec![entry("a.bin", 1)],
         })

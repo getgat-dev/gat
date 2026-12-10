@@ -16,11 +16,7 @@ fn git_repo() -> tempfile::TempDir {
 }
 
 fn converge(repo: &Repository, request: InitRequest) -> InitOutcome {
-    converge_result(repo, request).expect("init")
-}
-
-fn converge_result(repo: &Repository, request: InitRequest) -> Result<InitOutcome, InitError> {
-    init(repo, request)
+    init(repo, request).expect("init")
 }
 
 fn hook_installed(root: &Path) -> bool {
@@ -256,33 +252,41 @@ fn linked_worktree_uses_the_common_git_directory() {
 }
 
 #[test]
-fn explicit_cache_override_wins_without_ambient_environment() {
+fn explicit_cache_override_wins_over_the_global_config_without_ambient_environment() {
     let tmp = git_repo();
-    let _repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-    let global = tempfile::tempdir().expect("global config");
+    let home = tempfile::tempdir().expect("home");
+    let global_cache = home.path().join("global-cache");
+    std::fs::create_dir(home.path().join(".gat")).expect("global config dir");
     std::fs::write(
-        global.path().join("gat.yaml"),
-        "cache:\n  location: ignored\n",
+        home.path().join(".gat/gat.yaml"),
+        format!("cache:\n  location: '{}'\n", global_cache.display()),
     )
     .expect("global config");
+    let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let request = InitRequest {
+        no_hooks: true,
+        no_merge_driver: true,
+        example_config: false,
+    };
 
-    let repo = gat_engine::Invocation::from_pairs([("GAT_CACHE_LOCATION", "explicit-cache")])
+    let global_only = gat_engine::Invocation::from_pairs([(home_name, home.path().as_os_str())])
         .unwrap()
         .repository_at(tmp.path().to_path_buf());
-    let outcome = init(
-        &repo,
-        InitRequest {
-            no_hooks: true,
-            no_merge_driver: true,
-            example_config: false,
-        },
-    )
-    .expect("init");
-
     assert_eq!(
-        outcome.cache_location.display_path(),
+        converge(&global_only, request)
+            .cache_location
+            .display_path(),
+        global_cache
+    );
+
+    let overridden = gat_engine::Invocation::from_pairs([
+        (home_name, home.path().as_os_str()),
+        ("GAT_CACHE_LOCATION", std::ffi::OsStr::new("explicit-cache")),
+    ])
+    .unwrap()
+    .repository_at(tmp.path().to_path_buf());
+    assert_eq!(
+        converge(&overridden, request).cache_location.display_path(),
         tmp.path().join("explicit-cache")
     );
 }
@@ -298,7 +302,7 @@ fn unreadable_hook_fails_after_merge_integration_without_touching_hook() {
     let bytes = [0x23, 0x21, 0x0a, 0x80, 0x81];
     std::fs::write(&path, bytes).expect("invalid hook");
 
-    let error = converge_result(&repo, InitRequest::default()).expect_err("must fail");
+    let error = init(&repo, InitRequest::default()).expect_err("must fail");
 
     assert!(matches!(
         error,

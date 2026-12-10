@@ -134,17 +134,18 @@ mod gc;
 mod git_location;
 mod history;
 mod initialization;
+mod invocation;
 mod limits;
 mod maintenance;
 mod merge_driver;
 mod mount;
 mod mutation;
 mod operation;
+mod parallel_progress;
 mod path_policy;
 mod progress_reporting;
 mod remote_catalog;
 mod remote_executor;
-pub use remote_executor::TransferCancellation;
 mod remote_open;
 mod remote_session;
 mod repo_snapshot;
@@ -152,11 +153,14 @@ mod repository;
 mod repository_access;
 mod repository_mutation;
 mod repository_state;
+mod resources;
 mod session;
 mod snapshot;
 mod transfer;
 mod workspace;
 mod worktree;
+
+pub use gat_io::{AddExclusion, AddExclusionReason, InvalidFileRemoteReason};
 
 pub use cache_presence::CachePresenceSession;
 pub use compare::{
@@ -182,6 +186,7 @@ pub use initialization::{
     HookChanges, InitializationError, InitializationErrorKind, InitializationService,
     IntegrationStatus, ManagedHook, ResolvedCacheLocation,
 };
+pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};
 pub use limits::{
     ExecutionLimits, GcLimits, LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteGcLimits,
     RemoteLimits, SyncLimits, TransferLimits,
@@ -195,18 +200,22 @@ pub use maintenance::{
     TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason, TransactionState,
 };
 pub use merge_driver::{MergeDriverError, MergeStage, merge_driver};
+pub(crate) use mount::{LockedMount, MountAdd, MountRemove, MountUpdate};
 pub use mount::{
     MountMutationOutcome, MountRowSource, MountService, MountSourceError, MountSourceErrorKind,
     MountSourceLocation, MountWorkflowError, PreparedMountSource,
 };
 pub use operation::Operation;
+pub use parallel_progress::ParallelProgress;
 pub use path_policy::{
     EffectivePathPolicy, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
+pub use progress_reporting::ProgressUpdates;
 pub use remote_catalog::{
     RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError, RemoteUrlValidationError,
 };
+pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
 pub use remote_session::RemoteSessionError;
 pub use repo_snapshot::{
@@ -228,27 +237,26 @@ pub use repository_mutation::{
     MaterializationSession, MaterializedEntry, PreparedMove, RepositoryMutationError,
     RepositoryStateError,
 };
-pub use repository_state::{
-    DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError, current_desired_revision,
-};
+pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
+pub use resources::*;
 pub use snapshot::SnapshotError;
 pub use transfer::{
-    DownloadCacheFailureKind, DownloadError, DownloadObject, DownloadOutcome,
-    DownloadRemoteFailureKind, FileUploadFailure, PublishError, PublishObject, PublishOutcome,
-    PublishStatus, RemotePresenceError, RemotePresenceObligation, RemotePresenceResult,
-    RepairCacheFailureKind, RepairError, RepairObject, RepairRemoteFailureKind, RepairResult,
-    SelectedObject, StreamingWindow, TransferCacheSource, TransferRoute, UploadCacheFailureKind,
-    UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, WindowBatch, download_window,
-    publish_window, repair_window, visit_current_state_objects, visit_history_objects,
+    DownloadObject, DownloadOutcome, FileUploadFailure, PublishError, PublishObject,
+    PublishOutcome, PublishStatus, ReceiveCacheFailureKind, ReceiveError, ReceiveRemoteFailureKind,
+    RemotePresenceError, RemotePresenceObligation, RemotePresenceResult, RepairObject,
+    RepairResult, SelectedObject, StreamingWindow, TransferCacheSource, TransferRoute,
+    UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind,
+    WindowBatch, download_window, publish_window, repair_window, visit_current_state_objects,
+    visit_history_objects,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, ExcludesFailureKind as SyncExcludesFailureKind,
     FileStateFailureKind as SyncFileStateFailureKind,
     FilesystemFailureKind as SyncFilesystemFailureKind, LockFailureKind as SyncLockFailureKind,
-    MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind, ReconciliationPolicy,
-    StateFailureKind as SyncStateFailureKind, SyncAction, SyncError, SyncErrorKind, SyncOptions,
-    SyncOutcome, SyncPlan, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
-    plan as plan_sync, sync_from_snapshot,
+    MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
+    Obstruction as SyncObstruction, ReconciliationPolicy, StateFailureKind as SyncStateFailureKind,
+    SyncAction, SyncError, SyncErrorKind, SyncOptions, SyncOutcome, SyncPlan, Validation,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind, plan as plan_sync, sync_from_snapshot,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,
@@ -281,6 +289,14 @@ pub(crate) mod test_harness {
 
     pub fn git_repo() -> TestRepo {
         TestRepo(test_support_git::empty_git_repo())
+    }
+
+    /// Opens the repository at `root` through an invocation built from
+    /// explicit empty inputs, never from the ambient process environment.
+    pub fn repository(root: &Path) -> crate::Repository {
+        crate::Invocation::from_pairs([] as [(&str, &str); 0])
+            .expect("empty invocation inputs are valid")
+            .repository_at(root.to_path_buf())
     }
 
     pub fn git(dir: &Path, args: &[&str]) {
@@ -394,9 +410,10 @@ pub mod test_support {
     ///
     /// Cross-layer tests use this instead of turning the presentation-only
     /// cache location back into an operational path.
-    #[must_use]
+    ///
     /// # Panics
     /// Panics when the fixture configuration cannot be loaded.
+    #[must_use]
     pub fn cache_root(repo: &crate::Repository) -> gat_io::CacheRoot {
         repo.resolved_cache_root().unwrap()
     }
@@ -445,17 +462,3 @@ pub mod test_support {
         CANONICAL_OBSERVATIONS.with(|count| count.set(0));
     }
 }
-
-pub use gat_io::{AddExclusion, AddExclusionReason, DirectorySyncWarning};
-
-mod invocation;
-pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};
-
-mod resources;
-pub use resources::*;
-
-pub(crate) use mount::{LockedMount, MountAdd, MountRemove, MountUpdate};
-
-mod parallel_progress;
-pub use parallel_progress::ParallelProgress;
-pub use progress_reporting::ProgressUpdates;

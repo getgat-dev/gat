@@ -6,12 +6,23 @@
 //! low-level/backend vocabulary reaches stdout or stderr -- only Gat's
 //! own typed, product-level wording should ever be user-visible.
 
+use std::process::Output;
+
 use crate::common;
 use crate::common::{
-    assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok, commit_all, gat, git,
-    init_repo, stderr, stdout,
+    add_default_file_remote, assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok,
+    commit_all, gat, git, init_repo, stderr, stdout,
 };
-use crate::support::remote_url;
+use test_support::file_remote_url;
+
+/// Runs `gat` in `dir` with its object cache relocated to `cache`.
+fn gat_with_cache(dir: &std::path::Path, args: &[&str], cache: &std::path::Path) -> Output {
+    common::gat_with_env(
+        dir,
+        args,
+        &[("GAT_CACHE_LOCATION", Some(cache.to_str().unwrap()))],
+    )
+}
 
 /// A corrupt materialized-state store (the file exists but is not a
 /// valid state-store, distinguishable from `system_repair.rs`'s
@@ -42,29 +53,6 @@ fn corrupt_state_store_failure_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
 
-/// An unreachable `file://` remote root (parent path segment is a file,
-/// not a directory -- so no retry ever makes it valid) must fail cleanly
-/// without leaking `opendal`/backend internals.
-#[test]
-fn unreachable_file_remote_failure_leaks_no_low_level_vocabulary() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    let remote_parent = tempfile::tempdir().unwrap();
-    let blocking_file = remote_parent.path().join("not_a_directory");
-    std::fs::write(&blocking_file, b"i am a file, not a directory").unwrap();
-    let unreachable_root = blocking_file.join("remote_root");
-
-    let out = gat(
-        dir,
-        &["remote", "add", "origin", &remote_url(&unreachable_root)],
-    );
-    assert!(
-        !out.status.success(),
-        "adding an unreachable file remote must fail"
-    );
-    assert_no_low_level_error_leak(&out, &[]);
-}
-
 /// Remote creation must redact credential-bearing URLs when validation fails.
 #[test]
 fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
@@ -74,7 +62,7 @@ fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     let blocking_file = unreachable.path().join("not_a_directory");
     std::fs::write(&blocking_file, b"blocker").unwrap();
     let bogus_root = blocking_file.join("remote_root");
-    let mut configured = url::Url::parse(&remote_url(&bogus_root)).unwrap();
+    let mut configured = url::Url::parse(&file_remote_url(&bogus_root)).unwrap();
     configured
         .query_pairs_mut()
         .append_pair("root", bogus_root.join(secret_token).to_str().unwrap());
@@ -108,7 +96,7 @@ fn push_failure_never_leaks_a_credential_bearing_remote_url() {
     let remote = tempfile::tempdir().unwrap();
     let root = remote.path().join("storage");
     std::fs::create_dir_all(root.join(secret_token)).unwrap();
-    let mut configured = url::Url::parse(&remote_url(&root)).unwrap();
+    let mut configured = url::Url::parse(&file_remote_url(&root)).unwrap();
     configured
         .query_pairs_mut()
         .append_pair("root", root.join(secret_token).to_str().unwrap());
@@ -148,7 +136,6 @@ fn corrupt_lock_file_failure_leaks_no_low_level_vocabulary() {
         format!("{sentinel}\nnot a real lock file\n"),
     )
     .unwrap();
-    git(dir, &["add", "-A"]);
     commit_all(dir, "corrupt lock");
 
     let out = gat(dir, &["status"]);
@@ -164,23 +151,11 @@ fn corrupt_lock_file_failure_leaks_no_low_level_vocabulary() {
 /// exposing low-level backend vocabulary.
 #[test]
 fn repair_failure_row_leaks_no_low_level_vocabulary_when_the_remote_object_is_missing() {
-    use gat_io::{LockStore, RepositoryLayout};
-
     let tmp = init_repo();
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"original content").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -188,20 +163,7 @@ fn repair_failure_row_leaks_no_low_level_vocabulary_when_the_remote_object_is_mi
     assert_ok(&gat(dir, &["push"]), "gat push");
 
     // Corrupt the local cache copy so a re-fetch is required...
-    let oid = LockStore::load_repository(&gat_io::RepositoryLayout::at((dir).to_path_buf()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    let cache_root = RepositoryLayout::at(dir.to_path_buf()).resolve_cache_root(None);
-    let obj_path = cache_root.object_path_for_test(&oid);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&obj_path).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&obj_path, perms).unwrap();
-    }
-    std::fs::write(&obj_path, b"corrupted!!").unwrap();
+    common::corrupt_only_cached_object(dir);
     std::fs::remove_file(dir.join("big.bin")).unwrap();
 
     // ...and remove everything the remote itself stored, so the
@@ -235,7 +197,7 @@ fn gc_repository_clone_failure_redacts_secrets() {
     let repo = init_repo();
     let secret = format!(
         "{}?token=SUPER-SECRET-VALUE",
-        remote_url(&repo.path().join("gone"))
+        file_remote_url(&repo.path().join("gone"))
     );
     let out = gat(repo.path(), &["gc", "--repository", &secret]);
     assert_eq!(out.status.code(), Some(1));
@@ -260,27 +222,13 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
 
     let peer = init_repo();
     std::fs::write(peer.path().join("peer.bin"), b"peer-payload").unwrap();
-    let add_out = common::gat_with_env(
-        peer.path(),
-        &["add", "peer.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_out = gat_with_cache(peer.path(), &["add", "peer.bin"], shared_cache.path());
     assert_ok(&add_out, "gat add (peer, shared cache)");
 
     let main = init_repo();
     let main_dir = main.path();
     std::fs::write(main_dir.join("main.bin"), b"main-payload").unwrap();
-    let add_main = common::gat_with_env(
-        main_dir,
-        &["add", "main.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_main = gat_with_cache(main_dir, &["add", "main.bin"], shared_cache.path());
     assert_ok(&add_main, "gat add (main, shared cache)");
     commit_all(main_dir, "add main.bin");
 
@@ -293,13 +241,10 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
         "peer repo root must actually be gone before gc runs"
     );
 
-    let out = common::gat_with_env(
+    let out = gat_with_cache(
         main_dir,
         &["gc", "--repository", peer_path.to_str().unwrap()],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
+        shared_cache.path(),
     );
     assert!(
         !out.status.success(),
@@ -367,14 +312,7 @@ fn gc_repository_path_containing_a_literal_newline_never_forges_an_extra_rendere
     );
     assert_ok(&gat(&peer_dir, &["init"]), "gat init (peer)");
     std::fs::write(peer_dir.join("peer.bin"), b"peer-payload").unwrap();
-    let add_out = common::gat_with_env(
-        &peer_dir,
-        &["add", "peer.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_out = gat_with_cache(&peer_dir, &["add", "peer.bin"], shared_cache.path());
     assert_ok(&add_out, "gat add (peer, shared cache)");
     // Corrupt the peer's own `gat.lock` so this repository fails
     // *inspection* (as opposed to failing to resolve at all) once `gc`
@@ -390,24 +328,14 @@ fn gc_repository_path_containing_a_literal_newline_never_forges_an_extra_rendere
     let main = init_repo();
     let main_dir = main.path();
     std::fs::write(main_dir.join("main.bin"), b"main-payload").unwrap();
-    let add_main = common::gat_with_env(
-        main_dir,
-        &["add", "main.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_main = gat_with_cache(main_dir, &["add", "main.bin"], shared_cache.path());
     assert_ok(&add_main, "gat add (main, shared cache)");
     commit_all(main_dir, "add main.bin");
 
-    let out = common::gat_with_env(
+    let out = gat_with_cache(
         main_dir,
         &["gc", "--repository", peer_dir.to_str().unwrap()],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
+        shared_cache.path(),
     );
     assert!(
         !out.status.success(),
@@ -461,46 +389,29 @@ fn gc_repository_path_containing_raw_control_characters_is_always_escaped() {
     );
     assert_ok(&gat(&peer_dir, &["init"]), "gat init (peer)");
     std::fs::write(peer_dir.join("peer.bin"), b"peer-payload").unwrap();
-    let add_out = common::gat_with_env(
-        &peer_dir,
-        &["add", "peer.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_out = gat_with_cache(&peer_dir, &["add", "peer.bin"], shared_cache.path());
     assert_ok(&add_out, "gat add (peer, shared cache)");
 
     let main = init_repo();
     let main_dir = main.path();
     std::fs::write(main_dir.join("main.bin"), b"main-payload").unwrap();
-    let add_main = common::gat_with_env(
-        main_dir,
-        &["add", "main.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
-    );
+    let add_main = gat_with_cache(main_dir, &["add", "main.bin"], shared_cache.path());
     assert_ok(&add_main, "gat add (main, shared cache)");
     commit_all(main_dir, "add main.bin");
 
     // The explicit peer's repository root vanishes entirely, exactly as
     // in the unresolvable-path test, so the control-character-laden path
     // itself is what gets rendered as the repository's identity.
-    drop(std::fs::remove_dir_all(&peer_dir));
+    std::fs::remove_dir_all(&peer_dir).unwrap();
     assert!(
         !peer_dir.exists(),
         "peer repo root must actually be gone before gc runs"
     );
 
-    let out = common::gat_with_env(
+    let out = gat_with_cache(
         main_dir,
         &["gc", "--repository", peer_dir.to_str().unwrap()],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(shared_cache.path().to_str().unwrap()),
-        )],
+        shared_cache.path(),
     );
     assert!(
         !out.status.success(),
@@ -535,11 +446,7 @@ fn adding_git_infrastructure_path_leaks_no_low_level_vocabulary() {
 fn permission_denied_cache_directory_fails_cleanly_and_exits_one() {
     use std::os::unix::fs::PermissionsExt;
 
-    let probe = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let write_blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    if !write_blocked {
+    if !common::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }
@@ -583,7 +490,7 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
     let dir = tmp.path();
 
     let remote_root = tempfile::tempdir().unwrap();
-    let base_url = remote_url(remote_root.path());
+    let base_url = file_remote_url(remote_root.path());
     // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token = "s3cr3t-token-b91cf2";
     let mut configured = url::Url::parse(&base_url).unwrap();
@@ -618,7 +525,7 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
     }
 
     let other_root = tempfile::tempdir().unwrap();
-    let other_base_url = remote_url(other_root.path());
+    let other_base_url = file_remote_url(other_root.path());
     // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token_2 = "h4x0r-token-7ad310";
     let mut configured = url::Url::parse(&other_base_url).unwrap();

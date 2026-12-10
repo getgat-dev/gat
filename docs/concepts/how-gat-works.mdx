@@ -164,7 +164,9 @@ managed path that is no longer desired. A file already at the desired version
 needs no replacement.
 
 If replacement or removal would discard local changes, sync reports a conflict.
-It also protects existing files that obstruct a desired path. Review the
+If data Gat does not manage, such as a directory with your files or a file where
+a desired path needs a directory, is in the way, sync reports the path as
+obstructed and leaves that data alone. Review the
 [dry run and conflict options](/concepts/automatic-sync#local-changes-and-conflicts)
 before forcing a change.
 
@@ -232,8 +234,8 @@ finish or reach its I/O timeout.
 
 A cancelled CLI invocation exits with status **130**, without a success summary.
 On Unix, **SIGTERM** requests the same cleanup and exits with **143**. On Windows,
-Ctrl+C uses the same cooperative behavior. Hooks suppress the interruption notice
-and keep reporting other errors.
+Ctrl+C uses the same cooperative behavior. Hooks and the merge driver suppress
+the interruption notice and keep reporting other errors.
 
 A second interrupt terminates the process immediately and skips remaining
 cleanup. Use it only when you intend to force termination; the next invocation

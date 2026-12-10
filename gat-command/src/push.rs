@@ -16,7 +16,7 @@ use gat_engine::{
     SelectedObject, StreamingWindow, UnknownRemoteOverrideError, UploadError,
     visit_current_state_objects, visit_history_objects,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PushSource<'a> {
@@ -56,17 +56,10 @@ pub struct PushOutcome {
     pub total: usize,
     pub skipped: Vec<PushSkip>,
     pub shallow: bool,
-    pub directory_sync_warnings: BTreeMap<std::sync::Arc<str>, gat_engine::DirectorySyncWarning>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
-    #[error("push failed after directory sync warnings")]
-    WithDirectorySyncWarnings {
-        #[source]
-        source: Box<Self>,
-        warnings: BTreeMap<std::sync::Arc<str>, gat_engine::DirectorySyncWarning>,
-    },
     #[error(transparent)]
     Repository(Box<gat_engine::RepositoryError>),
     #[error(transparent)]
@@ -115,7 +108,6 @@ pub fn push(
     push_with_desired_operation(&mut desired, request, progress)
 }
 
-#[doc(hidden)]
 pub fn push_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: PushRequest<'_>,
@@ -134,9 +126,8 @@ pub fn push_with_desired_operation(
         StreamingWindow::new(operation.limits().transfer.window);
     // A single destination makes the window's (remote, OID) count the exact
     // object count. Only routed pushes can need a second membership set.
-    let can_route_to_multiple_remotes = request.remote.is_none()
-        && !operation.config().routes.by_name.is_empty()
-        && operation.config().remotes.by_name.len() > 1;
+    let can_route_to_multiple_remotes =
+        request.remote.is_none() && operation.policy().may_route_to_multiple_remotes();
     let mut routed_oids = can_route_to_multiple_remotes.then(HashSet::new);
     let mut cache_skips = can_route_to_multiple_remotes.then(HashSet::new);
     let mut next_index = 0usize;
@@ -182,10 +173,7 @@ pub fn push_with_desired_operation(
             return Ok(());
         }
 
-        let Some(remote) = routes.resolve(policy, operation.remotes_catalog(), &path)? else {
-            return Err(super::MissingRemoteConfigError { path }.into());
-        };
-
+        let remote = routes.resolve::<PushError>(policy, operation.remotes_catalog(), &path)?;
         let key = (remote.id(), oid);
         window.record(
             key,
@@ -202,30 +190,17 @@ pub fn push_with_desired_operation(
         )
     };
 
-    let visited = match request.source {
+    let shallow = match request.source {
         PushSource::Current => {
-            visit_current_state_objects(desired_view, &selection, &mut visit).map(|()| false)
+            visit_current_state_objects(desired_view, &selection, &mut visit)?;
+            false
         }
         PushSource::History(history) => {
-            visit_history_objects(repo, history, &selection, &mut visit)
+            visit_history_objects(repo, history, &selection, &mut visit)?
         }
     };
     let total = routed_oids.map_or_else(|| window.unique_count(), |oids| oids.len());
-    let published = visited.and_then(|shallow| {
-        window.finish(|batch| run_window(&mut operation, batch, &mut skipped))?;
-        Ok(shallow)
-    });
-    let directory_sync_warnings = operation.directory_sync_warnings();
-    let shallow = match published {
-        Ok(shallow) => shallow,
-        Err(source) if directory_sync_warnings.is_empty() => return Err(source),
-        Err(source) => {
-            return Err(PushError::WithDirectorySyncWarnings {
-                source: Box::new(source),
-                warnings: directory_sync_warnings,
-            });
-        }
-    };
+    window.finish(|batch| run_window(&mut operation, batch, &mut skipped))?;
 
     if total == 0
         && let Some(name) = request.remote
@@ -240,7 +215,6 @@ pub fn push_with_desired_operation(
         total,
         shallow,
         skipped: skipped.into_iter().map(|(_, skip)| skip).collect(),
-        directory_sync_warnings,
     })
 }
 
@@ -268,7 +242,7 @@ fn run_push_window(
     cache_skips: &mut Option<HashSet<Oid>>,
     task: &mut ProgressUpdates,
 ) -> Result<(), PushError> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     test_support::record_push_window(batch.as_slice().len());
 
     let outcome = operation.publish_window(batch.as_slice(), task)?;
@@ -306,7 +280,7 @@ fn run_push_window(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
     use std::cell::Cell;

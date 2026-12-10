@@ -235,9 +235,8 @@ pub fn mount(
                                 path: route.route.clone(),
                                 remote: route.remote.clone(),
                             });
-                    let scope = layers
-                        .mount_defining_scope(&name)
-                        .unwrap_or(ConfigScope::Project);
+                    let scope =
+                        mount_defining_scope(&layers, &name).unwrap_or(ConfigScope::Project);
                     Ok(MountOutcome::Show(Box::new(MountDetails {
                         name,
                         location: source.url,
@@ -309,8 +308,8 @@ pub fn mount(
                     );
                     let effective = layers.candidate_effective(scope, &scoped)?;
                     check_no_root_owned_assets(mount, &target, None)?;
-                    let route = if no_setup {
-                        None
+                    let (route, post_effective) = if no_setup {
+                        (None, effective)
                     } else {
                         bootstrap_target_route(
                             &layers,
@@ -323,13 +322,7 @@ pub fn mount(
                             &name,
                         )?
                     };
-                    let post_effective = if no_setup {
-                        effective
-                    } else {
-                        layers.candidate_effective(scope, &scoped)?
-                    };
-                    let selection =
-                        Selection::from_scope_patterns(path.into_path_scope(), include, exclude);
+                    let selection = Selection::from_scope_patterns(path, include, exclude);
                     let applied = mount.add(MountAdd::new(
                         scope,
                         name.clone(),
@@ -543,8 +536,8 @@ fn update_mount(
                 if target != existing.target {
                     check_no_root_owned_assets(mount, &target, Some(&existing.target))?;
                 }
-                let route = if request.no_setup {
-                    None
+                let (route, post_effective) = if request.no_setup {
+                    (None, effective)
                 } else {
                     bootstrap_target_route(
                         &layers,
@@ -557,13 +550,7 @@ fn update_mount(
                         &request.name,
                     )?
                 };
-                let post_effective = if request.no_setup {
-                    effective
-                } else {
-                    layers.candidate_effective(request.scope, &scoped)?
-                };
-                let selection =
-                    Selection::from_scope_patterns(path.into_path_scope(), include, exclude);
+                let selection = Selection::from_scope_patterns(path, include, exclude);
                 let applied = mount.update(MountUpdate::new(
                     request.scope,
                     request.name.clone(),
@@ -644,36 +631,42 @@ fn check_no_root_owned_assets(
     }
 }
 
+fn mount_defining_scope(layers: &ConfigLayers, name: &MountName) -> Option<ConfigScope> {
+    mount_defining_scope_where(layers, name, |_| true)
+}
+
+/// The highest-precedence scope above `scope` that defines `name`.
 fn more_specific_scope(
     layers: &ConfigLayers,
     name: &MountName,
     scope: ConfigScope,
 ) -> Option<ConfigScope> {
-    let scopes = match scope {
-        ConfigScope::Global => [Some(ConfigScope::Local), Some(ConfigScope::Project)],
-        ConfigScope::Project => [Some(ConfigScope::Local), None],
-        ConfigScope::Local => [None, None],
-    };
-    scopes
-        .into_iter()
-        .flatten()
-        .find(|other| layers.scoped(*other).mounts.by_name.contains_key(name))
+    mount_defining_scope_where(layers, name, |other| {
+        other.precedence() > scope.precedence()
+    })
 }
 
+/// The highest-precedence scope below `scope` that defines `name`.
 fn less_specific_scope(
     layers: &ConfigLayers,
     name: &MountName,
     scope: ConfigScope,
 ) -> Option<ConfigScope> {
-    let scopes = match scope {
-        ConfigScope::Local => [Some(ConfigScope::Project), Some(ConfigScope::Global)],
-        ConfigScope::Project => [Some(ConfigScope::Global), None],
-        ConfigScope::Global => [None, None],
-    };
-    scopes
+    mount_defining_scope_where(layers, name, |other| {
+        other.precedence() < scope.precedence()
+    })
+}
+
+fn mount_defining_scope_where(
+    layers: &ConfigLayers,
+    name: &MountName,
+    eligible: impl Fn(ConfigScope) -> bool,
+) -> Option<ConfigScope> {
+    ConfigScope::ALL
         .into_iter()
-        .flatten()
-        .find(|other| layers.scoped(*other).mounts.by_name.contains_key(name))
+        .rev()
+        .filter(|scope| eligible(*scope))
+        .find(|scope| layers.scoped(*scope).mounts.by_name.contains_key(name))
 }
 
 fn ensure_add_not_shadowed(
@@ -711,7 +704,7 @@ fn wrong_scope_or_not_found(
     name: &MountName,
     requested_scope: ConfigScope,
 ) -> MountError {
-    match layers.mount_defining_scope(name) {
+    match mount_defining_scope(layers, name) {
         Some(actual_scope) if actual_scope != requested_scope => MountError::WrongScope {
             name: name.clone(),
             requested_scope,
@@ -751,6 +744,8 @@ fn find_route_by_path<'a>(
     routes.by_name.iter().find(|(_, route)| route.path == *path)
 }
 
+/// Bootstraps the mount target's route in `scoped` and returns the bootstrap
+/// together with the post-mutation effective configuration.
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_target_route(
     layers: &ConfigLayers,
@@ -761,27 +756,29 @@ fn bootstrap_target_route(
     explicit: Option<&RemoteName>,
     target: &GatPath,
     mount_name: &MountName,
-) -> Result<Option<MountRouteBootstrap>> {
+) -> Result<(Option<MountRouteBootstrap>, Config)> {
     let remote = if let Some(name) = explicit {
-        resolve_explicit_remote(scoped, effective, source, name)?
+        Some(resolve_explicit_remote(scoped, effective, source, name)?)
+    } else if find_route_by_path(&effective.routes, target).is_some() {
+        None
     } else {
-        if find_route_by_path(&effective.routes, target).is_some() {
-            return Ok(None);
-        }
-        let Some(remote) = resolve_default_remote(scoped, effective, source) else {
-            return Ok(None);
-        };
-        remote
+        resolve_default_remote(scoped, effective, source)
     };
-    write_route_if_changed(
-        layers,
-        write_scope,
-        scoped,
-        effective,
-        target,
-        &remote,
-        mount_name,
-    )
+    let route = match remote {
+        Some(remote) => write_route_if_changed(
+            layers,
+            write_scope,
+            scoped,
+            effective,
+            target,
+            &remote,
+            mount_name,
+        )?,
+        None => None,
+    };
+    // A reused or imported remote may have changed `scoped` even without a
+    // route change, so the effective configuration is always recomputed.
+    Ok((route, layers.candidate_effective(write_scope, scoped)?))
 }
 
 fn resolve_explicit_remote(

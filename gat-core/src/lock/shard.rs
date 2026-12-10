@@ -14,7 +14,6 @@
 /// allocation. The longest possible canonical spelling
 /// (`"gat.lock/xx/xx/xx/xx.tsv"` at [`LockShardLevels::MAX`]) is well
 /// under this capacity.
-///
 struct CanonicalIdBuf {
     buf: [u8; 32],
     len: usize,
@@ -71,6 +70,10 @@ impl LockShardLevels {
     pub const FLAT: Self = Self(0);
 
     /// Validates `depth`, rejecting anything outside zero through [`Self::MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LockShardLevelsError`] when `depth` exceeds [`Self::MAX`].
     pub const fn new(depth: u8) -> Result<Self, LockShardLevelsError> {
         if depth > Self::MAX {
             return Err(LockShardLevelsError {
@@ -105,13 +108,9 @@ impl serde::Serialize for LockShardLevels {
 }
 
 /// Deserializes and validates against [`Self::MAX`] only -- the
-/// *structural* limit this type itself can represent. Machine-produced
-/// data this type appears in directly (today, only
-/// `super::persistence::OnDiskShape::Sharded`'s reshape-journal encoding)
-/// never needs the tighter `lock.shard_levels` *product* policy limit
-/// ([`crate::config::MAX_SHARD_LEVELS`]); that's enforced once,
-/// separately, at the `gat.yaml`/`gat config` boundary that produces a
-/// depth in the first place.
+/// *structural* limit this type itself can represent. The tighter
+/// `lock.shard_levels` product limit ([`crate::config::MAX_SHARD_LEVELS`])
+/// is enforced at the configuration boundary that produces a depth.
 impl<'de> serde::Deserialize<'de> for LockShardLevels {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -245,30 +244,22 @@ impl LockShardId {
     /// strings. Any other spelling (wrong prefix, non-hex/non-lowercase
     /// digits, missing/extra `.tsv`, depth outside zero through [`LockShardLevels::MAX`])
     /// is rejected as [`LockShardIdError`] -- translate that into the
-    /// caller's own boundary error (`LockError::CorruptShard`,
-    /// `StateStoreError::InvalidRow`, `GitError::InvalidLockSnapshot`).
+    /// caller's own boundary error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LockShardIdError`] for any non-canonical spelling.
     pub fn parse_canonical(raw: &str) -> Result<Self, LockShardIdError> {
         fn corrupt(raw: &str) -> LockShardIdError {
             LockShardIdError {
                 raw: raw.to_string(),
             }
         }
-        fn parse_hex_byte(b: &[u8]) -> Option<u8> {
-            if b.len() != 2 {
+        const fn parse_hex_byte(component: &str) -> Option<u8> {
+            let &[hi, lo] = component.as_bytes() else {
                 return None;
-            }
-            let hi = (b[0] as char).to_digit(16)?;
-            let lo = (b[1] as char).to_digit(16)?;
-            // Reject uppercase hex: the canonical spelling is always
-            // lowercase, so round-tripping through parse/format must be
-            // exact.
-            if !b[0].is_ascii_digit() && !b[0].is_ascii_lowercase() {
-                return None;
-            }
-            if !b[1].is_ascii_digit() && !b[1].is_ascii_lowercase() {
-                return None;
-            }
-            u8::try_from((hi << 4) | lo).ok()
+            };
+            crate::hex::decode_pair(hi, lo)
         }
 
         if raw == "gat.lock" {
@@ -282,7 +273,7 @@ impl LockShardId {
             if depth >= LockShardLevels::MAX as usize {
                 return Err(corrupt(raw));
             }
-            prefix[depth] = parse_hex_byte(component.as_bytes()).ok_or_else(|| corrupt(raw))?;
+            prefix[depth] = parse_hex_byte(component).ok_or_else(|| corrupt(raw))?;
             depth += 1;
         }
         if depth == 0 {
@@ -303,16 +294,12 @@ impl LockShardId {
     }
 
     fn canonical_buffer(&self) -> CanonicalIdBuf {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = CanonicalIdBuf::new();
         out.buf[..8].copy_from_slice(b"gat.lock");
         out.len = 8;
         for &byte in self.prefix_bytes() {
-            out.buf[out.len..out.len + 3].copy_from_slice(&[
-                b'/',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 15)],
-            ]);
+            let [hi, lo] = crate::hex::encode_byte(byte);
+            out.buf[out.len..out.len + 3].copy_from_slice(&[b'/', hi, lo]);
             out.len += 3;
         }
         if !self.is_flat() {

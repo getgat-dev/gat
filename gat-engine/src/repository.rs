@@ -1,7 +1,7 @@
 //! Git repository discovery and semantic repository configuration access.
 
 use gat_core::config::{Config, ConfigScope};
-use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress_typed};
+use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
 use gat_io::{AtomicError, RepoLock};
 use gat_io::{
     ConfigError, ConfigStore, ConfigWriteError, LockError, LockStore, ScopedConfigError,
@@ -114,7 +114,7 @@ pub enum ConfigAccessFailureKind {
 impl RepositoryError {
     #[must_use]
     pub fn config_failure_kind(&self) -> ConfigAccessFailureKind {
-        use crate::repository_access::{RepositoryAccessFailureKind, classify_atomic, classify_io};
+        use crate::repository_access::{classify_atomic_filesystem, classify_io};
         match self {
             Self::ConfigLoad { source, .. } | Self::ConfigLoadScoped { source, .. } => match source
             {
@@ -134,12 +134,7 @@ impl RepositoryError {
             Self::ConfigDirectoryCreate {
                 source: ConfigWriteError::Write(source),
                 ..
-            } => match classify_atomic(source) {
-                RepositoryAccessFailureKind::Filesystem(kind) => {
-                    ConfigAccessFailureKind::Filesystem(kind)
-                }
-                _ => ConfigAccessFailureKind::Filesystem(crate::FilesystemFailureKind::Unavailable),
-            },
+            } => ConfigAccessFailureKind::Filesystem(classify_atomic_filesystem(source)),
             Self::ConfigWrite { kind, .. } => ConfigAccessFailureKind::Filesystem(*kind),
             _ => ConfigAccessFailureKind::Invalid,
         }
@@ -182,12 +177,7 @@ impl From<AtomicError> for RepoError {
     }
 }
 
-/// Repository discovery and layout-path resolution now live in
-/// `gat-io`'s [`gat_io::RepositoryLayout`] (physical
-/// facts only, no config/lock domain knowledge); this maps its
-/// [`gat_io::LayoutError`] 1:1 onto the equivalent
-/// `RepositoryError` variants so every existing call site keeps seeing
-/// the same typed failures.
+/// Maps physical discovery/layout failures 1:1 onto their semantic variants.
 impl From<gat_io::LayoutError> for RepositoryError {
     fn from(err: gat_io::LayoutError) -> Self {
         use gat_io::LayoutError;
@@ -276,11 +266,9 @@ impl ConfigLayers {
     // Ordinary reads no longer need provenance after merging; move their decoded
     // layers instead of cloning every definition and compiled pattern.
     fn into_effective(self) -> std::result::Result<Config, RepositoryError> {
-        {
-            let mut config = Config::merge_layers(self.layers.map(|layer| layer.config));
-            self.overrides.apply_to(&mut config);
-            validate_effective(config)
-        }
+        let mut config = Config::merge_layers(self.layers.map(|layer| layer.config));
+        self.overrides.apply_to(&mut config);
+        validate_effective(config)
     }
 
     pub fn candidate_effective(
@@ -299,16 +287,12 @@ impl ConfigLayers {
         });
         validate_effective(Config::merge_layers(layers))
     }
+}
 
-    #[must_use]
-    pub fn mount_defining_scope(&self, name: &gat_core::name::MountName) -> Option<ConfigScope> {
-        [
-            ConfigScope::Local,
-            ConfigScope::Project,
-            ConfigScope::Global,
-        ]
-        .into_iter()
-        .find(|scope| self.scoped(*scope).mounts.by_name.contains_key(name))
+fn config_load_error(scope: ConfigScope, error: ScopedConfigError) -> RepositoryError {
+    match error {
+        ScopedConfigError::Layout(source) => source.into(),
+        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad { scope, source },
     }
 }
 
@@ -342,9 +326,23 @@ pub(crate) struct RepositoryMutationAccess {
 }
 
 impl Repository {
-    /// Observe the current canonical desired revision through the
-    /// repository service without exposing lock layout or stat-cache
-    /// acceleration details.
+    /// Observes the current canonical desired revision from the Git-visible
+    /// `gat.lock` representation.
+    ///
+    /// An existing materialized-state mirror is consulted only as a stat-cache
+    /// accelerator whose hits are re-verified against live metadata; a
+    /// missing, unreadable, or stale mirror costs a read/hash of the affected
+    /// shards, never a wrong answer. The mirror is never created, so this is
+    /// safe in read-only contexts such as `--dry-run`. A rewrite that exactly
+    /// reproduces the recorded stat proof is outside what this can detect.
+    ///
+    /// A shard-layout-only reshape changes the revision, so a reshape that
+    /// lands between capture and mutation is rejected like any other
+    /// concurrent desired-state change.
+    ///
+    /// # Errors
+    /// Returns [`crate::DesiredRevisionError`] when `gat.lock` cannot be read
+    /// or its shards change while being observed.
     pub fn current_desired_revision(
         &self,
     ) -> std::result::Result<
@@ -464,7 +462,7 @@ impl Repository {
         &self,
         progress: &dyn ProgressReporter,
     ) -> Result<RepoLock, gat_io::AtomicError> {
-        with_progress_typed(
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::WaitingForRepository),
             |_| self.acquire_configuration_lock(),
@@ -548,19 +546,16 @@ impl Repository {
     /// The effective `gat.yaml`: the global (`~/.gat/gat.yaml`), project
     /// (`<repo_root>/gat.yaml`), and local (`<repo_root>/.gat/gat.yaml`)
     /// files merged together, local overriding project overriding global,
-    /// using each section's merge rules (see [`Config::merge_layers`]). Every command that
-    /// only reads config (as opposed to `gat config`/`gat remote`/`gat
-    /// source`'s scoped writes) should go through this rather than reading
+    /// using each section's merge rules (see [`Config::merge_layers`]), with
+    /// the invocation's environment overrides applied last. Every command
+    /// that only reads config should go through this rather than reading
     /// one location directly, so a setting made at any location takes
-    /// effect. A missing `$HOME` simply drops the global layer instead of
-    /// failing, since most commands don't care where -- or whether -- a
-    /// global config exists.
+    /// effect. A missing home directory drops the global layer instead of
+    /// failing.
     ///
-    /// Resolves the global config directory from the real environment
-    /// once and delegates to the explicit-input config loader, the
-    /// pure loader, so tests can exercise the merge logic against an
-    /// explicit global config directory instead of mutating `HOME`/
-    /// `USERPROFILE`.
+    /// # Errors
+    /// Returns [`RepositoryError`] when a layer cannot be read or decoded,
+    /// or when the merged mounts, routes, or selections are invalid.
     pub fn load_config(&self) -> std::result::Result<Config, RepositoryError> {
         self.load_config_layers()?.into_effective()
     }
@@ -577,10 +572,8 @@ impl Repository {
         global_config_dir: Option<PathBuf>,
     ) -> std::result::Result<ConfigLayers, RepositoryError> {
         let capture = |scope, global| {
-            ConfigStore::capture_scope(self.layout(), scope, global).map_err(|error| match error {
-                ScopedConfigError::Layout(source) => source.into(),
-                ScopedConfigError::Read(source) => RepositoryError::ConfigLoad { scope, source },
-            })
+            ConfigStore::capture_scope(self.layout(), scope, global)
+                .map_err(|error| config_load_error(scope, error))
         };
         let (global, global_revision) = match global_config_dir.as_deref() {
             Some(dir) => {
@@ -686,25 +679,12 @@ impl Repository {
                 return Err(RepositoryError::UndefinedResourceRemote { name: name.clone() });
             }
         }
-        for check_scope in [
-            ConfigScope::Global,
-            ConfigScope::Project,
-            ConfigScope::Local,
-        ] {
+        let global_config_dir = self.global_config_dir();
+        for check_scope in ConfigScope::ALL {
             if let Some(revision) = &layers.layers[ConfigLayers::index(check_scope)].revision {
                 let current = revision
-                    .is_current(
-                        self.layout(),
-                        check_scope,
-                        self.global_config_dir().as_deref(),
-                    )
-                    .map_err(|error| match error {
-                        ScopedConfigError::Layout(source) => source.into(),
-                        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad {
-                            scope: check_scope,
-                            source,
-                        },
-                    })?;
+                    .is_current(self.layout(), check_scope, global_config_dir.as_deref())
+                    .map_err(|error| config_load_error(check_scope, error))?;
                 if !current {
                     return Err(RepositoryError::ConfigurationChanged { scope: check_scope });
                 }
@@ -749,27 +729,11 @@ impl Repository {
             source @ ConfigWriteError::Write(AtomicError::DirectoryUnavailable { .. }) => {
                 RepositoryError::ConfigDirectoryCreate { scope, source }
             }
-            source @ ConfigWriteError::Write(_) => {
-                let kind = match &source {
-                    ConfigWriteError::Write(atomic) => {
-                        match crate::repository_access::classify_atomic(atomic) {
-                            crate::repository_access::RepositoryAccessFailureKind::Filesystem(
-                                kind,
-                            ) => kind,
-                            crate::repository_access::RepositoryAccessFailureKind::RepositoryLocked
-                            | crate::repository_access::RepositoryAccessFailureKind::Lock(_) => {
-                                crate::repository_access::FilesystemFailureKind::Unavailable
-                            }
-                        }
-                    }
-                    ConfigWriteError::Serialize { .. } => unreachable!(),
-                };
-                RepositoryError::ConfigWrite {
-                    scope,
-                    kind,
-                    source,
-                }
-            }
+            ConfigWriteError::Write(atomic) => RepositoryError::ConfigWrite {
+                scope,
+                kind: crate::repository_access::classify_atomic_filesystem(&atomic),
+                source: ConfigWriteError::Write(atomic),
+            },
         }
     }
 
@@ -858,11 +822,7 @@ impl ConfigLayers {
         if self.overrides.contains(key) {
             return SettingSource::Environment(key);
         }
-        for scope in [
-            ConfigScope::Local,
-            ConfigScope::Project,
-            ConfigScope::Global,
-        ] {
+        for scope in ConfigScope::ALL.into_iter().rev() {
             let config = match candidate {
                 Some((replaced, config)) if scope == replaced => config,
                 _ => self.scoped(scope),
@@ -1081,9 +1041,7 @@ mod tests {
     #[test]
     fn global_scoped_load_reports_config_path_unavailable_without_a_home_directory() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let err = repo
             .load_config_scoped_with_global_dir(ConfigScope::Global, None)
             .unwrap_err();
@@ -1098,9 +1056,7 @@ mod tests {
     fn config_load_hides_the_raw_parser_message_but_keeps_it_as_a_technical_source() {
         const SENTINEL: &str = "gat-repository-test-sentinel-malformed-yaml";
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         // `git.ignore_patterns` is a sequence field; giving it a scalar
         // string makes `serde`'s own "invalid type" message echo that
         // string back verbatim -- exactly the kind of raw third-party
@@ -1152,9 +1108,7 @@ mod tests {
     #[test]
     fn load_config_fails_closed_on_hand_authored_overlapping_mount_targets() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         std::fs::write(
             tmp.path().join("gat.yaml"),
             "version: 1\n\
@@ -1178,9 +1132,7 @@ mod tests {
     #[test]
     fn reshape_lock_is_a_no_op_when_nothing_is_on_disk_yet() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let loads_before = gat_io::lock_test_support::reshape_full_loads();
         let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
         let result = gat_io::atomic_test_support::with_acquire_attempt_hook(
@@ -1200,9 +1152,7 @@ mod tests {
     #[test]
     fn save_lock_upgrades_the_layout_when_shard_levels_config_changed() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
@@ -1236,9 +1186,7 @@ mod tests {
         use gat_io::lock_identity_test_support as identity_test_support;
 
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
 
@@ -1279,9 +1227,7 @@ mod tests {
     #[test]
     fn reshape_lock_is_a_no_op_when_on_disk_shape_already_matches_config() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
@@ -1310,9 +1256,7 @@ mod tests {
     #[test]
     fn reshape_lock_converts_flat_to_sharded_and_reports_the_new_depth() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
@@ -1343,14 +1287,8 @@ mod tests {
         assert_eq!(repo.reshape_lock().unwrap(), None);
     }
 
-    /// SAFETY: mutating `$HOME` would race with any other test that reads
-    /// or writes it concurrently, which is unsound under the default
-    /// parallel test runner. These tests instead call the pure
-    /// [`crate::Invocation::from_pairs`] entry point with a fake home
-    /// directory, so no process-global environment mutation -- and no
-    /// serializing mutex -- is needed at all. Real `HOME`/`USERPROFILE`
-    /// wiring is covered once at the spawned-binary level instead (see
-    /// `tests/cli_integration.rs`'s environment tests).
+    /// Injects a fake home directory through [`crate::Invocation::from_pairs`]
+    /// instead of mutating the process environment.
     #[test]
     fn load_config_merges_global_project_and_local_with_local_winning() {
         let fake_home = tempfile::tempdir().unwrap();
@@ -1358,9 +1296,7 @@ mod tests {
             gat_io::RepositoryLayout::global_config_dir_from(Some(fake_home.path())).unwrap();
 
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let mut global_cfg = gat_core::config::Config::default();
         global_cfg.cache.location = Some(
@@ -1425,9 +1361,7 @@ mod tests {
     #[test]
     fn save_config_scoped_local_and_project_do_not_clobber_each_other() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let mut project_cfg = gat_core::config::Config::default();
         project_cfg.cache.location = Some(
@@ -1480,9 +1414,7 @@ mod tests {
     #[test]
     fn save_config_scoped_reports_a_typed_error_when_the_parent_directory_cannot_be_created() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         // Occupy `.gat/` with a plain file so `create_dir_all` fails.
         std::fs::remove_dir_all(tmp.path().join(".gat")).ok();
         std::fs::write(tmp.path().join(".gat"), b"not a directory").unwrap();
@@ -1509,9 +1441,7 @@ mod tests {
     #[test]
     fn save_config_scoped_reports_a_typed_error_when_the_write_itself_fails() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         std::fs::remove_file(tmp.path().join("gat.yaml")).ok();
         std::fs::create_dir_all(tmp.path().join("gat.yaml")).unwrap();
 

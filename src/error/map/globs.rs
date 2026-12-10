@@ -32,7 +32,7 @@ pub(super) fn glob_diagnostic(err: &GlobError) -> Diagnostic {
 
 impl From<GlobError> for Failure {
     fn from(err: GlobError) -> Self {
-        Self::infrastructure(glob_diagnostic(&err), err)
+        Self::with_source(glob_diagnostic(&err), err)
     }
 }
 
@@ -64,15 +64,20 @@ mod tests {
     }
 
     /// Symmetric check for the lexical-syntax branch: the rejected pattern
-    /// itself is preserved when safe, but the technical
-    /// `LexicalPathError` source
-    /// is not echoed verbatim either.
+    /// itself is preserved, but the technical `LexicalPathError` source is
+    /// not echoed.
     #[test]
     fn invalid_lexical_syntax_failure_names_the_pattern_without_leaking_the_source() {
         let err = GatGlobPattern::parse("../escape.bin").unwrap_err();
+        let raw_source_text = match &err {
+            GlobError::InvalidLexicalSyntax { source, .. } => source.to_string(),
+            other @ GlobError::InvalidGlobSyntax { .. } => {
+                panic!("expected InvalidLexicalSyntax, got {other:?}")
+            }
+        };
         let failure: Failure = err.into();
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.subject(), Some("../escape.bin"));
-        assert!(!diagnostic.summary().is_empty());
+        assert!(!format!("{diagnostic:?}").contains(&raw_source_text));
     }
 }

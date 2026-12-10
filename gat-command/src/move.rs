@@ -1,8 +1,7 @@
 use crate::ownership::{OwnershipError, assert_no_owned_entry, assert_root_owned};
 use gat_core::lexical_path::GatPath;
 use gat_core::progress::{
-    NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
-    with_progress_typed,
+    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
 use gat_engine::{
     DestinationKind, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
@@ -93,11 +92,7 @@ impl From<RepositoryMutationError> for MoveError {
 
 type Result<T> = std::result::Result<T, MoveError>;
 
-pub fn move_path(repo: &Repository, request: MoveRequest) -> Result<MoveOutcome> {
-    move_with_progress(repo, request, &NoopProgress)
-}
-
-pub fn move_with_progress(
+pub fn move_path(
     repo: &Repository,
     request: MoveRequest,
     progress: &dyn ProgressReporter,
@@ -106,7 +101,7 @@ pub fn move_with_progress(
     repo.with_desired_mutation(progress, |cfg, mut desired| {
         let policy = MountOwnership::new(&cfg.mounts)?;
         assert_root_owned(&policy, &dst)?;
-        let prepared = with_progress_typed(
+        let prepared = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |task| -> Result<_> {

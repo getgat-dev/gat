@@ -419,16 +419,6 @@ impl MountJournal {
         target: &GatPath,
         window_size: NonZeroUsize,
     ) -> Result<usize> {
-        self.stage_selected_root(source.root(), selection, target, window_size)
-    }
-
-    fn stage_selected_root(
-        &self,
-        source_root: &Path,
-        selection: &Selection,
-        target: &GatPath,
-        window_size: NonZeroUsize,
-    ) -> Result<usize> {
         let window_size = window_size.get();
         self.reset_staged_rows()?;
         let exact_source_path = selection
@@ -439,7 +429,7 @@ impl MountJournal {
         let mut windows = 0usize;
         let mut flush_error = None;
         let outcome = LockStore::visit_selected(
-            source_root,
+            source.root(),
             exact_source_path,
             |path| selection.matches_str(path),
             |entry| {

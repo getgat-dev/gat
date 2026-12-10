@@ -23,22 +23,15 @@ pub fn write_header(out: &mut impl Write) -> io::Result<()> {
 /// Returns the destination's write error. Partial output is possible; callers
 /// publishing a file must discard their staging file on failure.
 pub fn write_row(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
-    let mut hex = [0; 64];
-    entry.oid.encode_hex(&mut hex);
-    out.write_all(&hex)?;
+    out.write_all(entry.oid.encode_hex(&mut [0; 64]).as_bytes())?;
     out.write_all(b"\t")?;
     let path = entry.path.as_str().as_bytes();
     let mut start = 0;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, &byte) in path.iter().enumerate() {
         if byte < 32 {
             out.write_all(&path[start..i])?;
-            out.write_all(&[
-                b'\\',
-                b'x',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 15)],
-            ])?;
+            let [hi, lo] = crate::hex::encode_byte(byte);
+            out.write_all(&[b'\\', b'x', hi, lo])?;
             start = i + 1;
         }
     }
@@ -48,15 +41,9 @@ pub fn write_row(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
 
 /// Append one canonical row to a resident text buffer without formatting
 /// ordinary paths. The caller establishes ordering and whole-lock invariants.
-#[allow(
-    clippy::missing_panics_doc,
-    reason = "Hex encoding only emits ASCII bytes"
-)]
 pub fn append_row(out: &mut String, entry: &Entry) {
     use std::fmt::Write;
-    let mut hex = [0; 64];
-    entry.oid.encode_hex(&mut hex);
-    out.push_str(std::str::from_utf8(&hex).expect("hex digits are always valid UTF-8"));
+    out.push_str(entry.oid.encode_hex(&mut [0; 64]));
     out.push('\t');
     let path = entry.path.as_str();
     if path.bytes().any(|byte| byte < 32) {

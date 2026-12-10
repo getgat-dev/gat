@@ -7,9 +7,6 @@
 //!
 //! The production library surface is the application/presentation shell.
 //! Semantic values are imported from `gat-core` directly.
-//!
-//! Semantic values are provided by `gat-core`; this crate exposes the
-//! application and presentation layers.
 
 pub mod app;
 pub mod cli;
@@ -18,5 +15,4 @@ pub mod lifecycle;
 pub mod output;
 pub mod presentation;
 pub mod process_resources;
-pub mod progress;
 pub(crate) mod redaction;

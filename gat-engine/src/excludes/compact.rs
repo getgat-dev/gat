@@ -1,14 +1,12 @@
 //! Pure policy for compacting `gat.lock`'s tracked paths into gat's
-//! managed `.git/info/exclude` block, kept entirely
-//! separate from reading/writing the actual managed block (`super::sync`).
+//! managed `.git/info/exclude` block, kept separate from reading and
+//! writing the managed block itself (`super`).
 //!
-//! Three pieces compose the final rendered rule set
-//! (`super::sync` combines them in this order):
-//! 1. `.gat/` -- always, handled by the caller.
-//! 2. `git.ignore_patterns` -- user-configured, written verbatim, in
+//! The rendered block contains, in order:
+//! 1. `git.ignore_patterns` -- user-configured, written verbatim, in
 //!    configured order.
-//! 3. Exact per-file rules -- one per `gat.lock` entry, except for a file
-//!    already covered by (2), so that adding a broad pattern (e.g. a
+//! 2. Exact per-file rules -- one per `gat.lock` entry, except for a file
+//!    already covered by (1), so that adding a broad pattern (e.g. a
 //!    directory pattern for a large Gat-only tree) never leaves a
 //!    redundant exact rule behind.
 //!
@@ -43,10 +41,12 @@ impl IgnoreCoveragePlan {
         }
     }
 
+    /// Whether a pattern that has no lexical-range translation covers `path`.
+    /// Patterns are validated exclusion-only, so every match is non-negated.
     pub fn residual_matches(&self, path: &gat_core::lexical_path::GatPath) -> bool {
         self.residual
             .as_ref()
-            .is_some_and(|search| pattern_matches(search, path.as_str()))
+            .is_some_and(|matcher| matcher.is_ignored(path.as_str()))
     }
 
     pub fn covers(&self, path: &gat_core::lexical_path::GatPath) -> bool {
@@ -65,33 +65,19 @@ fn literal_directory(pattern: &str) -> Option<gat_core::lexical_path::GatPath> {
     gat_core::lexical_path::GatPath::parse_canonical(directory).ok()
 }
 
-/// Parses `git.ignore_patterns` into a matchable search, reusing
-/// `gix_ignore`'s engine (same as `worktree::gatignore`) instead of
-/// hand-rolling glob semantics. `None` if `patterns` is empty, so callers
-/// can skip the (tiny) matching cost entirely.
+/// The unoptimized matcher for every configured pattern; coverage plans must
+/// agree with it.
 #[cfg(test)]
-pub fn build_pattern_search(
+pub(super) fn build_pattern_search(
     patterns: &[gat_core::git_ignore::GitIgnorePattern],
 ) -> Option<gat_io::GitIgnoreMatcher> {
-    if patterns.is_empty() {
-        return None;
-    }
-    Some(gat_io::GitIgnoreMatcher::new(
-        patterns
-            .iter()
-            .map(gat_core::git_ignore::GitIgnorePattern::as_str),
-    ))
-}
-
-/// Whether `rel` (a root-relative, `/`-separated path) matches a
-/// `git.ignore_patterns` entry in `search` -- checking every ancestor
-/// directory as well as the file itself, so a directory pattern (e.g.
-/// `vendor/`) covers everything underneath it too, the same as
-/// `.gitignore` semantics. Patterns are validated exclusion-only (see
-/// [`gat_core::git_ignore::GitIgnorePattern`]), so any match here is
-/// inherently non-negated.
-pub fn pattern_matches(search: &gat_io::GitIgnoreMatcher, rel: &str) -> bool {
-    search.is_ignored(rel)
+    (!patterns.is_empty()).then(|| {
+        gat_io::GitIgnoreMatcher::new(
+            patterns
+                .iter()
+                .map(gat_core::git_ignore::GitIgnorePattern::as_str),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -140,7 +126,7 @@ mod tests {
                     plan.covers(&path),
                     original
                         .as_ref()
-                        .is_some_and(|s| pattern_matches(s, path.as_str())),
+                        .is_some_and(|s| s.is_ignored(path.as_str())),
                     "{rules:?}: {path}"
                 );
             }
@@ -172,23 +158,23 @@ mod tests {
     #[test]
     fn pattern_matches_simple_glob() {
         let search = build_pattern_search(&patterns(&["*.safetensors"])).unwrap();
-        assert!(pattern_matches(&search, "model.safetensors"));
-        assert!(pattern_matches(&search, "nested/model.safetensors"));
-        assert!(!pattern_matches(&search, "model.bin"));
+        assert!(search.is_ignored("model.safetensors"));
+        assert!(search.is_ignored("nested/model.safetensors"));
+        assert!(!search.is_ignored("model.bin"));
     }
 
     #[test]
     fn pattern_matches_anchored_directory_glob() {
         let search = build_pattern_search(&patterns(&["/artifacts/**/*.bin"])).unwrap();
-        assert!(pattern_matches(&search, "artifacts/sub/x.bin"));
-        assert!(!pattern_matches(&search, "other/artifacts/sub/x.bin"));
+        assert!(search.is_ignored("artifacts/sub/x.bin"));
+        assert!(!search.is_ignored("other/artifacts/sub/x.bin"));
     }
 
     #[test]
     fn pattern_matches_directory_pattern_covers_descendants() {
         let search = build_pattern_search(&patterns(&["/data/"])).unwrap();
-        assert!(pattern_matches(&search, "data/models/x.bin"));
-        assert!(!pattern_matches(&search, "data2/x.bin"));
+        assert!(search.is_ignored("data/models/x.bin"));
+        assert!(!search.is_ignored("data2/x.bin"));
     }
 
     #[test]

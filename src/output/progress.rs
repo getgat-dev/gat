@@ -1,19 +1,19 @@
 //! Transient progress rendering. The concrete,
-//! `indicatif`-backed implementation of [`crate::progress`]'s neutral
+//! `indicatif`-backed implementation of [`gat_core::progress`]'s neutral
 //! protocol: terminal styling, TTY detection, wording, and the actual
 //! [`indicatif::ProgressBar`] lifecycle all live here. `output::progress`
 //! owns wording and terminal rendering; [`crate::presentation::UserLine`]
 //! owns single-line/control-character safety. `indicatif` receives only
 //! the final approved text.
 //! Commands never reference this module directly -- only
-//! `crate::progress`'s `ProgressReporter`/`ProgressTask`/
+//! `gat_core::progress`'s `ProgressReporter`/`ProgressTask`/
 //! `ProgressHandle`, constructed once at the application boundary via
 //! [`for_environment`].
 //!
 //! ## Architectural rules
 //!
 //! - **`gat` owns semantics; `indicatif` owns rendering.**
-//!   `crate::progress` decides *what* is happening and what counts as
+//!   `gat_core::progress` decides *what* is happening and what counts as
 //!   progress. `indicatif` decides how that is drawn: terminal width,
 //!   message truncation, cursor movement, redraw throttling, resize
 //!   handling, and clearing are all its responsibility. This module must
@@ -39,7 +39,7 @@
 //! `indicatif` stays confined to this module.
 
 use crate::presentation::UserLine;
-use crate::progress::{
+use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
 };
@@ -50,7 +50,7 @@ use std::time::Duration;
 
 /// The only place a [`ProgressOperation`] variant's fixed label is
 /// decided.
-/// `crate::progress` itself has no wording method on this type.
+/// `gat_core::progress` itself has no wording method on this type.
 fn operation_line(operation: ProgressOperation) -> UserLine {
     UserLine::authored(match operation {
         ProgressOperation::WaitingForRepository => "waiting for repository",
@@ -164,22 +164,19 @@ fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> 
 }
 
 /// Renderer classification derived purely from a task's unit/total --
-/// never from [`ProgressOperation`] identity. Exactly the three families
-/// the issue requires: indeterminate, open-ended counted, and
-/// determinate counted. There is no separate "byte-active" class: byte
-/// throughput is not currently rendered by this module (see the module
-/// docs), so classification stays governed only by item count shape.
+/// never from [`ProgressOperation`] identity: indeterminate, open-ended
+/// counted, and determinate counted. The unit itself is the bar's prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderClass {
     Indeterminate,
-    OpenEndedItems(ProgressUnit),
-    DeterminateItems(ProgressUnit),
+    OpenEndedItems,
+    DeterminateItems,
 }
 
 const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass {
     match (unit, total) {
-        (Some(unit), Some(_)) => RenderClass::DeterminateItems(unit),
-        (Some(unit), None) => RenderClass::OpenEndedItems(unit),
+        (Some(_), Some(_)) => RenderClass::DeterminateItems,
+        (Some(_), None) => RenderClass::OpenEndedItems,
         (None, _) => RenderClass::Indeterminate,
     }
 }
@@ -190,17 +187,10 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 fn style_for(class: RenderClass) -> ProgressStyle {
     let template = match class {
         RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}",
-        RenderClass::OpenEndedItems(_) => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
-        RenderClass::DeterminateItems(_) => "{pos}/{len} {prefix} · {wide_msg}",
+        RenderClass::OpenEndedItems => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
+        RenderClass::DeterminateItems => "{pos}/{len} {prefix} · {wide_msg}",
     };
     ProgressStyle::with_template(template).unwrap_or_else(|_| ProgressStyle::default_spinner())
-}
-
-/// Whether `class` renders as a bar with a known length (true
-/// `pos/total`) rather than an animated spinner -- drives whether a
-/// steady tick is enabled (determinate tasks don't need one).
-const fn is_determinate(class: RenderClass) -> bool {
-    matches!(class, RenderClass::DeterminateItems(_))
 }
 
 /// A cadence modest enough to be imperceptible as flicker but frequent
@@ -213,8 +203,8 @@ const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// reference-counted), plus the task's operation so a worker's
 /// `set_activity` update can recompose the right label without needing
 /// anything else. Implements [`ActivityBackend`], the narrow protocol
-/// contract [`ProgressTask`]/[`ProgressHandle`] depend on, so `crate::
-/// progress` never needs to name this type directly.
+/// contract `gat_core::progress` tasks and handles depend on, so that module
+/// never needs to name this type directly.
 #[derive(Clone)]
 struct TerminalTask {
     bar: ProgressBar,
@@ -233,7 +223,8 @@ impl TerminalTask {
         if let Some(total) = spec.total() {
             bar.set_length(total);
         }
-        if !is_determinate(class) {
+        // Determinate bars redraw as they advance; spinners need a ticker.
+        if class != RenderClass::DeterminateItems {
             bar.enable_steady_tick(STEADY_TICK_INTERVAL);
         }
         Self {
@@ -263,9 +254,8 @@ impl ActivityBackend for TerminalTask {
     }
 }
 
-/// The real terminal implementation. Every command in this codebase runs
-/// its logical progress tasks strictly sequentially (verified by
-/// auditing every `begin` call site), so a single un-multiplexed
+/// The real terminal implementation. Every command runs its logical progress
+/// tasks strictly sequentially, so a single un-multiplexed
 /// `indicatif::ProgressBar` per task -- drawing to the default stderr
 /// draw target -- is sufficient; there is no genuine case of two
 /// concurrently visible logical rows to justify `MultiProgress`'s
@@ -317,18 +307,13 @@ impl ProgressReporter for TerminalProgress {
     }
 }
 
-/// Settings that decide whether progress should be drawn at all --
-/// deliberately just the handful of signals requirement 5 lists, checked
+/// Settings that decide whether progress should be drawn at all, checked
 /// once, here, rather than every command re-deriving them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProgressOptions {
     /// Running as an internal Git command (hook or merge driver): must stay
     /// silent so transient output does not interfere with Git.
     pub hook_mode: bool,
-    /// `--quiet`/machine-readable output requested (not implemented on
-    /// the CLI today, but the policy point lives here so adding either
-    /// later doesn't need new TTY-detection code).
-    pub quiet: bool,
 }
 
 /// Build the reporter to use for this invocation: a real terminal
@@ -347,10 +332,10 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
 
 /// Pure suppression policy, split out from [`for_environment`] so it can
 /// be tested directly against synthetic inputs without controlling a
-/// real stderr tty: hook mode, quiet mode, or a non-tty stderr each
-/// independently force full suppression.
+/// real stderr tty: hook mode or a non-tty stderr each independently
+/// force full suppression.
 const fn should_suppress(options: ProgressOptions, stderr_is_tty: bool) -> bool {
-    options.hook_mode || options.quiet || !stderr_is_tty
+    options.hook_mode || !stderr_is_tty
 }
 
 fn stderr_is_tty() -> bool {
@@ -359,7 +344,7 @@ fn stderr_is_tty() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+mod test_support {
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -377,9 +362,8 @@ pub(crate) mod test_support {
     ///
     /// Unlike `indicatif::InMemoryTerm` (whose size is fixed at
     /// construction), this wrapper exposes [`FakeTerminal::resize`] so a
-    /// test can shrink/expand the same live terminal mid-scenario --
-    /// exactly what is needed to reproduce and guard against the
-    /// original stale-row-on-resize failure mode.
+    /// test can shrink/expand the same live terminal mid-scenario and check
+    /// that no stale rows survive a resize.
     #[derive(Clone)]
     pub struct FakeTerminal {
         parser: Arc<Mutex<vt100::Parser>>,
@@ -517,20 +501,21 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn remote_gc_deletion_has_an_explicit_activity_label() {
-        let message = super::compose_message(
-            gat_core::progress::ProgressOperation::GarbageCollecting,
-            Some(super::activity_line(
-                &gat_core::progress::ProgressActivity::DeletingRemoteObjects,
-            )),
-        );
-        assert!(message.as_str().contains("deleting remote objects"));
-        assert!(!message.as_str().contains("scanning objects"));
-    }
     use super::test_support::FakeTerminal;
     use super::*;
     use indicatif::ProgressDrawTarget;
+
+    #[test]
+    fn remote_gc_deletion_has_an_explicit_activity_label() {
+        let message = compose_message(
+            ProgressOperation::GarbageCollecting,
+            Some(activity_line(&ProgressActivity::DeletingRemoteObjects)),
+        );
+        assert_eq!(
+            message.as_str(),
+            "collecting garbage · deleting remote objects"
+        );
+    }
 
     #[test]
     fn activity_line_escapes_control_characters_instead_of_collapsing_them() {
@@ -616,7 +601,7 @@ mod tests {
     fn classify_reports_open_ended_items_with_a_unit_and_no_total() {
         assert_eq!(
             classify(Some(ProgressUnit::Files), None),
-            RenderClass::OpenEndedItems(ProgressUnit::Files)
+            RenderClass::OpenEndedItems
         );
     }
 
@@ -624,56 +609,31 @@ mod tests {
     fn classify_reports_determinate_items_with_a_unit_and_a_total() {
         assert_eq!(
             classify(Some(ProgressUnit::Objects), Some(10)),
-            RenderClass::DeterminateItems(ProgressUnit::Objects)
+            RenderClass::DeterminateItems
         );
     }
 
     #[test]
-    fn is_determinate_is_true_only_for_determinate_items() {
-        assert!(is_determinate(RenderClass::DeterminateItems(
-            ProgressUnit::Files
-        )));
-        assert!(!is_determinate(RenderClass::Indeterminate));
-        assert!(!is_determinate(RenderClass::OpenEndedItems(
-            ProgressUnit::Files
-        )));
+    fn classify_ignores_a_total_without_a_unit() {
+        assert_eq!(classify(None, Some(10)), RenderClass::Indeterminate);
     }
 
     #[test]
     fn should_suppress_when_hook_mode_regardless_of_tty() {
-        let options = ProgressOptions {
-            hook_mode: true,
-            quiet: false,
-        };
+        let options = ProgressOptions { hook_mode: true };
         assert!(should_suppress(options, true));
         assert!(should_suppress(options, false));
     }
 
     #[test]
-    fn should_suppress_when_quiet_regardless_of_tty() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: true,
-        };
-        assert!(should_suppress(options, true));
+    fn should_suppress_when_stderr_is_not_a_tty_outside_hook_mode() {
+        let options = ProgressOptions { hook_mode: false };
         assert!(should_suppress(options, false));
     }
 
     #[test]
-    fn should_suppress_when_stderr_is_not_a_tty_even_with_no_other_flags() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: false,
-        };
-        assert!(should_suppress(options, false));
-    }
-
-    #[test]
-    fn should_not_suppress_only_when_a_tty_and_neither_hook_nor_quiet() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: false,
-        };
+    fn should_not_suppress_only_when_a_tty_outside_hook_mode() {
+        let options = ProgressOptions { hook_mode: false };
         assert!(!should_suppress(options, true));
     }
 
@@ -692,7 +652,7 @@ mod tests {
     #[test]
     fn noop_progress_finish_all_is_a_harmless_no_op() {
         // `finish_all` must exist and do nothing observable on the
-        // suppressed path -- suppressed contexts (hooks, quiet, non-tty)
+        // suppressed path -- suppressed contexts (hooks, non-tty)
         // never touch terminal state at all.
         NoopProgress.finish_all();
     }
@@ -737,9 +697,7 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Files,
-        )));
+        bar.set_style(style_for(RenderClass::DeterminateItems));
         bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
         bar.set_message(
             compose_message(
@@ -873,9 +831,7 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(200), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Objects,
-        )));
+        bar.set_style(style_for(RenderClass::DeterminateItems));
         bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
         bar.set_message(
             compose_message(
@@ -903,9 +859,7 @@ mod tests {
         let term = FakeTerminal::new(100);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Files,
-        )));
+        bar.set_style(style_for(RenderClass::DeterminateItems));
         bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
         bar.set_message(
             compose_message(
@@ -933,9 +887,7 @@ mod tests {
         let term = FakeTerminal::new(100);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::OpenEndedItems(
-            ProgressUnit::Objects,
-        )));
+        bar.set_style(style_for(RenderClass::OpenEndedItems));
         bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
         bar.set_message(
             compose_message(

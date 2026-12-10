@@ -1,14 +1,12 @@
-use super::{ReceiveCacheFailureKind, ReceiveRemoteFailureKind, diagnostic_remote};
+use super::ReceiveError;
+use super::receive::{WorkerError, receive};
 use crate::operation::Operation;
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
-use crate::remote_catalog::RemoteCatalog;
+use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteJob;
-use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::{CacheError, CachePublication};
+use gat_io::CachePublication;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::sync::Arc;
 
 /// One route-resolved object in an already-bounded repair window.
@@ -37,137 +35,11 @@ impl RepairObject {
     }
 }
 
-/// One best-effort repair attempt's terminal failure.
-#[derive(Debug)]
-pub enum RepairError {
-    Identity(crate::RemoteIdentityError),
-    Cancelled,
-    RemoteOpen {
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Arc<RemoteSessionError>,
-    },
-    RemoteRead {
-        kind: ReceiveRemoteFailureKind,
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    Cache {
-        kind: ReceiveCacheFailureKind,
-        path: GatPath,
-        source: super::TransferCacheSource,
-    },
-    HashMismatch {
-        path: GatPath,
-        expected: Oid,
-        actual: Oid,
-    },
-    TaskFailed {
-        path: GatPath,
-        source: tokio::task::JoinError,
-    },
-}
-
-impl std::fmt::Display for RepairError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("repair cancelled"),
-            Self::RemoteOpen { path, .. } => {
-                write!(f, "could not open the remote to repair `{path}` from")
-            }
-            Self::RemoteRead { path, .. } => {
-                write!(f, "could not read the replacement object for `{path}`")
-            }
-            Self::Cache { path, .. } => {
-                write!(f, "could not cache the replacement object for `{path}`")
-            }
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "repaired object hash mismatch for `{path}`: expected {expected}, got {actual}"
-            ),
-            Self::TaskFailed { path, .. } => {
-                write!(f, "the repair task for `{path}` did not complete normally")
-            }
-        }
-    }
-}
-
-impl Error for RepairError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
-            Self::RemoteRead { source, .. } => Some(source.as_ref()),
-            Self::Cache { source, .. } => Some(source),
-            Self::HashMismatch { .. } => None,
-            Self::TaskFailed { source, .. } => Some(source),
-        }
-    }
-}
-
 /// A terminal repair result paired with its object identity.
 #[derive(Debug)]
 pub struct RepairResult {
     pub oid: Oid,
-    pub result: Result<(), RepairError>,
-}
-
-use super::receive::{ReceiveError as WorkerError, receive};
-
-fn worker_error(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &RepairObject,
-    source: WorkerError,
-) -> RepairError {
-    match source {
-        WorkerError::Cancelled => RepairError::Cancelled,
-        WorkerError::Remote(source) => {
-            let kind = ReceiveRemoteFailureKind::from_remote(&source);
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            RepairError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(source),
-            }
-        }
-        WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = ReceiveRemoteFailureKind::from_io(source.kind());
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            RepairError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(CacheError::SourceUnreadable { source }),
-            }
-        }
-        WorkerError::Cache(source) => RepairError::Cache {
-            kind: ReceiveCacheFailureKind::classify(&source),
-            path: object.representative_path.clone(),
-            source: super::TransferCacheSource::new(source),
-        },
-        WorkerError::HashMismatch { actual } => RepairError::HashMismatch {
-            path: object.representative_path.clone(),
-            expected: object.oid,
-            actual,
-        },
-        WorkerError::Task(source) => RepairError::TaskFailed {
-            path: object.representative_path.clone(),
-            source,
-        },
-    }
+    pub result: Result<(), ReceiveError>,
 }
 
 /// Attempts every object in one bounded window and returns identified results.
@@ -207,7 +79,7 @@ pub fn repair_window(
             .iter()
             .map(|object| RepairResult {
                 oid: object.oid,
-                result: Err(RepairError::Identity(error)),
+                result: Err(ReceiveError::Identity(error)),
             })
             .collect();
     }
@@ -265,26 +137,22 @@ pub fn repair_window(
                         publications.push(publication);
                         Ok(())
                     }
-                    Err(source) => Err(worker_error(
-                        services.remotes_catalog,
-                        services.policy,
-                        object,
-                        source,
-                    )),
-                },
-                Err(source) => {
-                    let (remote_name, route) = diagnostic_remote(
+                    Err(source) => Err(ReceiveError::from_worker(
                         services.remotes_catalog,
                         services.policy,
                         &object.remote,
-                    );
-                    Err(RepairError::RemoteOpen {
-                        remote_name,
-                        route,
-                        path: object.representative_path.clone(),
-                        source: Arc::clone(source),
-                    })
-                }
+                        &object.representative_path,
+                        object.oid,
+                        source,
+                    )),
+                },
+                Err(source) => Err(ReceiveError::remote_open(
+                    services.remotes_catalog,
+                    services.policy,
+                    &object.remote,
+                    &object.representative_path,
+                    Arc::clone(source),
+                )),
             };
             RepairResult {
                 oid: object.oid,
@@ -293,9 +161,11 @@ pub fn repair_window(
         })
         .collect();
     if !publications.is_empty() {
-        let _ = services
+        // Proof persistence is best-effort for repair exactly as for download:
+        // the repaired objects are already durably cached.
+        services
             .cache_session
-            .apply_publications(services.cache_root, &publications);
+            .record_publications(services.cache_root, &publications);
     }
 
     progress.flush();

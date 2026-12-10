@@ -8,11 +8,11 @@
 //! Subcommands are inlined into their top-level command page so they do not
 //! create separate navigation pages.
 
-mod docs;
+mod command_docs;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Command, CommandFactory, FromArgMatches, Parser};
-use docs::{COMMAND_DOCS, CommandDoc, CommandExample};
+use command_docs::{COMMAND_DOCS, CommandDoc, CommandExample};
 use gat::cli;
 use gat::lifecycle;
 use gat_core::config::{
@@ -76,10 +76,6 @@ impl GeneratedDocs {
     }
 }
 
-fn command_path(path: &[&str]) -> String {
-    path.join(" ")
-}
-
 fn visible_commands<'a>(
     command: &'a Command,
     prefix: &mut Vec<&'a str>,
@@ -87,7 +83,7 @@ fn visible_commands<'a>(
 ) {
     for sub in real_subcommands(command) {
         prefix.push(sub.get_name());
-        out.insert(command_path(prefix), sub);
+        out.insert(prefix.join(" "), sub);
         visible_commands(sub, prefix, out);
         prefix.pop();
     }
@@ -132,94 +128,6 @@ fn validate_command_docs(
         problems.push(format!("stale documentation:  gat {path}"));
     }
 
-    fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Result<()> {
-        match (spec.value, value) {
-            (ConfigValueSpec::Boolean, ConfigDocValue::Boolean(_))
-            | (
-                ConfigValueSpec::String
-                | ConfigValueSpec::Path
-                | ConfigValueSpec::GitLocation
-                | ConfigValueSpec::RemoteUrl,
-                ConfigDocValue::String(_),
-            ) => Ok(()),
-            (ConfigValueSpec::Unsigned { min, max }, ConfigDocValue::Unsigned(value))
-                if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) =>
-            {
-                Ok(())
-            }
-            (ConfigValueSpec::Enum { values }, ConfigDocValue::String(value))
-                if values.contains(&value) =>
-            {
-                if spec.path.canonical() == "cache.ingest_strategy" {
-                    value
-                        .parse::<config::IngestStrategy>()
-                        .context("parse cache.ingest_strategy example")?;
-                }
-                Ok(())
-            }
-            (
-                ConfigValueSpec::List {
-                    element,
-                    empty,
-                    unique,
-                    ..
-                },
-                ConfigDocValue::List(values),
-            ) => {
-                if values.is_empty() && empty == EmptyListPolicy::Forbidden {
-                    bail!("{} example must not be empty", spec.path.canonical());
-                }
-                if unique && values.iter().collect::<BTreeSet<_>>().len() != values.len() {
-                    bail!("{} example contains duplicates", spec.path.canonical());
-                }
-                match element {
-                    ConfigElementSpec::String => {}
-                    ConfigElementSpec::Glob => {
-                        for value in values {
-                            gat_core::globs::GatGlobPattern::parse(value)
-                                .with_context(|| format!("invalid glob example `{value}`"))?;
-                        }
-                    }
-                    ConfigElementSpec::GitIgnorePattern => {
-                        config::validate_ignore_patterns(
-                            values.iter().map(|value| (*value).to_string()).collect(),
-                        )
-                        .context("invalid Git-ignore example")?;
-                    }
-                    ConfigElementSpec::MaterializationMode => {
-                        config::MaterializationStrategy::from_values(values)
-                            .context("invalid materialization example")?;
-                    }
-                }
-                Ok(())
-            }
-            _ => bail!(
-                "{} has an example incompatible with its declared type",
-                spec.path.canonical()
-            ),
-        }
-    }
-
-    fn validate_config_docs(commands: &BTreeMap<String, &Command>) -> Result<()> {
-        let mut keys = BTreeSet::new();
-        for spec in CONFIG_KEYS {
-            if !keys.insert(spec.path.canonical()) {
-                bail!(
-                    "duplicate configuration documentation: {}",
-                    spec.path.canonical()
-                );
-            }
-            render_setter(spec, commands)
-                .with_context(|| format!("invalid setter for {}", spec.path.canonical()))?;
-            for example in spec.examples {
-                validate_config_value(spec, *example)?;
-            }
-        }
-        Ok(())
-    }
-
-    validate_config_docs(commands)?;
-
     for (path, command) in commands {
         if command.get_about().is_none() {
             problems.push(format!("missing description:   gat {path}"));
@@ -240,7 +148,7 @@ fn validate_command_docs(
         }
     }
 
-    for doc in COMMAND_DOCS {
+    for doc in docs.values() {
         if doc.examples.is_empty()
             && commands
                 .get(doc.path)
@@ -265,6 +173,92 @@ fn validate_command_docs(
     }
 }
 
+fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Result<()> {
+    match (spec.value, value) {
+        (ConfigValueSpec::Boolean, ConfigDocValue::Boolean(_))
+        | (
+            ConfigValueSpec::String
+            | ConfigValueSpec::Path
+            | ConfigValueSpec::GitLocation
+            | ConfigValueSpec::RemoteUrl,
+            ConfigDocValue::String(_),
+        ) => Ok(()),
+        (ConfigValueSpec::Unsigned { min, max }, ConfigDocValue::Unsigned(value))
+            if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) =>
+        {
+            Ok(())
+        }
+        (ConfigValueSpec::Enum { values }, ConfigDocValue::String(value))
+            if values.contains(&value) =>
+        {
+            if spec.path.canonical() == "cache.ingest_strategy" {
+                value
+                    .parse::<config::IngestStrategy>()
+                    .context("parse cache.ingest_strategy example")?;
+            }
+            Ok(())
+        }
+        (
+            ConfigValueSpec::List {
+                element,
+                empty,
+                unique,
+                ..
+            },
+            ConfigDocValue::List(values),
+        ) => {
+            if values.is_empty() && empty == EmptyListPolicy::Forbidden {
+                bail!("{} example must not be empty", spec.path.canonical());
+            }
+            if unique && values.iter().collect::<BTreeSet<_>>().len() != values.len() {
+                bail!("{} example contains duplicates", spec.path.canonical());
+            }
+            match element {
+                ConfigElementSpec::String => {}
+                ConfigElementSpec::Glob => {
+                    for value in values {
+                        gat_core::globs::GatGlobPattern::parse(value)
+                            .with_context(|| format!("invalid glob example `{value}`"))?;
+                    }
+                }
+                ConfigElementSpec::GitIgnorePattern => {
+                    config::validate_ignore_patterns(
+                        values.iter().map(|value| (*value).to_string()).collect(),
+                    )
+                    .context("invalid Git-ignore example")?;
+                }
+                ConfigElementSpec::MaterializationMode => {
+                    config::MaterializationStrategy::from_values(values)
+                        .context("invalid materialization example")?;
+                }
+            }
+            Ok(())
+        }
+        _ => bail!(
+            "{} has an example incompatible with its declared type",
+            spec.path.canonical()
+        ),
+    }
+}
+
+fn validate_config_docs(commands: &BTreeMap<String, &Command>) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for spec in CONFIG_KEYS {
+        if !keys.insert(spec.path.canonical()) {
+            bail!(
+                "duplicate configuration documentation: {}",
+                spec.path.canonical()
+            );
+        }
+        render_setter(spec, commands)
+            .with_context(|| format!("invalid setter for {}", spec.path.canonical()))?;
+        for example in spec.examples {
+            validate_config_value(spec, *example)?;
+        }
+    }
+    Ok(())
+}
+
 /// Generic presentation logic for one [`lifecycle::DocWarning`]'s plain
 /// text -- Mintlify's `<Warning>` markup is a renderer concern, kept here
 /// rather than in the lifecycle model, which only produces plain text.
@@ -274,13 +268,8 @@ fn render_warning(text: &str, out: &mut String) {
     out.push_str("\n</Warning>\n\n");
 }
 
-/// Appends a `## gat <slug> <sub>` section per real subcommand of `cmd`
-/// (and recurses into grandchildren the same way), so nested subcommands
-/// still get their own heading and full help text on the same page. Unlike
-/// the page's own top-level help, a subcommand's about text isn't shown
-/// anywhere else on the page, so it's kept here.
-/// Excludes clap's auto-generated `help` subcommand (and anything marked
-/// hidden), which isn't a real user-facing command worth its own doc page.
+/// The user-facing subcommands of `cmd`: excludes clap's generated `help`
+/// subcommand and anything marked hidden.
 fn real_subcommands(cmd: &Command) -> impl Iterator<Item = &Command> {
     cmd.get_subcommands()
         .filter(|s| s.get_name() != "help" && !s.is_hide_set())
@@ -380,6 +369,15 @@ fn render_arg_name(arg: &clap::Arg) -> String {
     }
 }
 
+/// Link to a command's documentation: top-level commands own a page and
+/// nested subcommands are anchored sections on their top-level page.
+fn command_href(path: &str) -> String {
+    match path.split_once(' ') {
+        None => format!("/commands/{path}"),
+        Some((top, _)) => format!("/commands/{top}#gat-{}", path.replace(' ', "-")),
+    }
+}
+
 fn find_command<'a>(
     commands: &'a BTreeMap<String, &'a Command>,
     path: &str,
@@ -405,16 +403,7 @@ fn expand_checked_references(
         let reference = &token[..end];
         if let Some(path) = reference.strip_prefix("command:") {
             find_command(commands, path)?;
-            let page = path
-                .split_whitespace()
-                .next()
-                .context("empty command path")?;
-            let anchor = if path.contains(' ') {
-                format!("#gat-{}", path.replace(' ', "-"))
-            } else {
-                String::new()
-            };
-            out.push_str(&format!("[gat {path}](/commands/{page}{anchor})"));
+            out.push_str(&format!("[gat {path}]({})", command_href(path)));
         } else if let Some(reference) = reference.strip_prefix("arg:") {
             let Some((path, id)) = reference.rsplit_once(':') else {
                 bail!("invalid argument reference: {reference}");
@@ -553,16 +542,20 @@ fn render_mdx(title: &str, about: &str, body: &str, tag: Option<&str>) -> String
 
 /// Replaces the `"Commands"` group's `pages` array in a parsed docs.json,
 /// leaving every other key (colors, logo, Getting Started group, ...)
-/// untouched. Panics with a clear message if the group is missing.
-fn set_commands_pages(docs_json: &mut Value, pages: Vec<Value>) {
-    let groups = docs_json["navigation"]["groups"]
+/// untouched.
+///
+/// # Errors
+///
+/// Fails when `navigation.groups` is not an array or has no `"Commands"` group.
+fn set_commands_pages(docs_json: &mut Value, pages: Vec<Value>) -> Result<()> {
+    let commands_group = docs_json["navigation"]["groups"]
         .as_array_mut()
-        .expect("docs.json: navigation.groups must be an array");
-    let commands_group = groups
+        .context("navigation.groups must be an array")?
         .iter_mut()
-        .find(|g| g["group"] == "Commands")
-        .expect("docs.json: missing a navigation group named \"Commands\"");
+        .find(|group| group["group"] == "Commands")
+        .context("missing a navigation group named \"Commands\"")?;
     commands_group["pages"] = Value::Array(pages);
+    Ok(())
 }
 
 /// A `Config` with every key set, serialized with `serde/yaml_serde` (same
@@ -570,18 +563,13 @@ fn set_commands_pages(docs_json: &mut Value, pages: Vec<Value>) {
 /// parse — not hand-typed YAML that could silently drift from the real
 /// schema.
 fn complete_config() -> Config {
+    let network = gat_core::settings::NetworkOptions::default();
     Config {
         network: gat_core::settings::NetworkConfig {
-            readiness_timeout_seconds: Some(
-                gat_core::settings::NetworkOptions::default().readiness_timeout,
-            ),
-            operation_timeout_seconds: Some(
-                gat_core::settings::NetworkOptions::default().operation_timeout,
-            ),
-            io_timeout_seconds: Some(gat_core::settings::NetworkOptions::default().io_timeout),
-            request_concurrency: Some(
-                gat_core::settings::NetworkOptions::default().request_concurrency,
-            ),
+            readiness_timeout_seconds: Some(network.readiness_timeout),
+            operation_timeout_seconds: Some(network.operation_timeout),
+            io_timeout_seconds: Some(network.io_timeout),
+            request_concurrency: Some(network.request_concurrency),
         },
         remotes: RemotesConfig {
             default: Some(RemoteName::from_string("origin".to_string())),
@@ -778,14 +766,14 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
             ordered,
             unique,
         } => {
-            let element = match element {
+            let element_name = match element {
                 ConfigElementSpec::String => "string",
                 ConfigElementSpec::Glob => "glob",
                 ConfigElementSpec::GitIgnorePattern => "Git-ignore pattern",
                 ConfigElementSpec::MaterializationMode => "materialization mode",
             };
-            let mut constraints = vec![format!("Elements: {element}")];
-            if element == "materialization mode" {
+            let mut constraints = vec![format!("Elements: {element_name}")];
+            if element == ConfigElementSpec::MaterializationMode {
                 constraints.push(format!(
                     "Values: {}",
                     config::MaterializationMode::ALL
@@ -827,17 +815,47 @@ fn render_effective_default(default: ConfigDefault) -> Option<String> {
     }
 }
 
+fn render_setting_default(key: gat_core::settings::SettingKey) -> String {
+    use gat_core::settings::SettingAssignment as A;
+    let Some(value) = key.default_value() else {
+        return "`<repo>/.gat/objects`".to_string();
+    };
+    let text = match value {
+        A::CacheLocation(_) => unreachable!("cache default is derived"),
+        A::CacheMaterializationStrategy(value) => format!(
+            "{:?}",
+            value
+                .modes()
+                .iter()
+                .map(|mode| mode.as_str())
+                .collect::<Vec<_>>()
+        ),
+        A::CacheIngestStrategy(value) => value.as_str().to_string(),
+        A::SyncTrustState(value) | A::SyncAutoFetch(value) | A::SyncAutoRepair(value) => {
+            value.to_string()
+        }
+        A::LockShardLevels(value) => value.get().to_string(),
+        A::GitIgnorePatterns(value) => format!(
+            "{:?}",
+            value
+                .iter()
+                .map(gat_core::git_ignore::GitIgnorePattern::as_str)
+                .collect::<Vec<_>>()
+        ),
+        A::NetworkReadinessTimeout(value)
+        | A::NetworkOperationTimeout(value)
+        | A::NetworkIoTimeout(value) => value.get().to_string(),
+        A::NetworkRequestConcurrency(value) => value.get().to_string(),
+    };
+    format!("`{text}`")
+}
+
 fn render_setter(spec: &ConfigFieldSpec, commands: &BTreeMap<String, &Command>) -> Result<String> {
     match spec.setter {
         ConfigSetter::Command { path } => {
             find_command(commands, path)?;
             let command = format!("gat {path}");
-            let top = path.split_whitespace().next().expect("validated command");
-            let href = if path == top {
-                format!("/commands/{top}")
-            } else {
-                format!("/commands/{top}#gat-{}", path.replace(' ', "-"))
-            };
+            let href = command_href(path);
             if spec.write_surface == ConfigWriteSurface::Config {
                 let value = match spec.value.cardinality() {
                     gat_core::config_keys::ValueCardinality::Scalar => "<value>",
@@ -945,17 +963,6 @@ fn config_value_lifecycle_status(key: &str, value: &str) -> Option<lifecycle::St
         })
 }
 
-fn config_key_lifecycle_warning(key: &str) -> Option<String> {
-    let page = lifecycle::config_key(key);
-    for warning in &page.warnings {
-        if !matches!(warning.surface, lifecycle::Surface::SettingKey(_)) {
-            continue;
-        }
-        return Some(warning.text.clone());
-    }
-    None
-}
-
 fn render_lifecycle_values(key: &str, values: &[&str], out: &mut String) {
     out.push_str("  **Values:**\n\n");
     for value in values {
@@ -987,10 +994,14 @@ fn render_configuration_field(
 ) -> Result<()> {
     let key = spec.path.canonical();
     let (kind, mut constraints) = render_value_type(spec.value);
-    let lifecycle_warning = config_key_lifecycle_warning(key);
+    let lifecycle_page = lifecycle::config_key(key);
     out.push_str(&format!(r#"<ResponseField name="{key}" type="{kind}">"#));
-    if let Some(text) = lifecycle_warning {
-        out.push_str(&format!("\n<Warning>\n{text}\n</Warning>\n"));
+    if let Some(warning) = lifecycle_page
+        .warnings
+        .iter()
+        .find(|warning| matches!(warning.surface, lifecycle::Surface::SettingKey(_)))
+    {
+        out.push_str(&format!("\n<Warning>\n{}\n</Warning>\n", warning.text));
     }
     out.push_str(&format!("\n  {}\n\n", spec.description));
 
@@ -1012,17 +1023,9 @@ fn render_configuration_field(
         render_setter(spec, commands)?
     ));
 
-    for warning in &lifecycle::config_key(key).warnings {
-        if matches!(
-            warning.surface,
-            lifecycle::Surface::SettingKey(_) | lifecycle::Surface::ConfigValue { .. }
-        ) {
+    for warning in &lifecycle_page.warnings {
+        let lifecycle::Surface::ConfigAlias { alias, .. } = warning.surface else {
             continue;
-        }
-        let subject = match warning.surface {
-            lifecycle::Surface::ConfigAlias { alias, .. } => format!("`{alias}`"),
-            lifecycle::Surface::SettingKey(key) => format!("`{key}`"),
-            _ => continue,
         };
         let status = match warning.tag {
             "Experimental" => lifecycle::Status::Experimental,
@@ -1030,7 +1033,7 @@ fn render_configuration_field(
             tag => bail!("unsupported lifecycle documentation tag `{tag}`"),
         };
         out.push_str(&format!(
-            "  {subject} {} — {}\n\n",
+            "  `{alias}` {} — {}\n\n",
             lifecycle_badge(status),
             warning_detail(&warning.text)
         ));
@@ -1129,6 +1132,7 @@ fn generate_docs(docs_dir: &Path) -> Result<GeneratedDocs> {
     let commands = command_map(&root);
     let docs = command_docs_map()?;
     validate_command_docs(&root, &commands, &docs)?;
+    validate_config_docs(&commands)?;
     let mut generated = GeneratedDocs::default();
     let mut pages = Vec::new();
 
@@ -1146,7 +1150,8 @@ fn generate_docs(docs_dir: &Path) -> Result<GeneratedDocs> {
         .with_context(|| format!("read {}", docs_json_path.display()))?;
     let mut docs_json: Value = serde_json::from_str(&text)
         .with_context(|| format!("parse {}", docs_json_path.display()))?;
-    set_commands_pages(&mut docs_json, pages);
+    set_commands_pages(&mut docs_json, pages)
+        .with_context(|| format!("update {}", docs_json_path.display()))?;
     let mut out = serde_json::to_string_pretty(&docs_json).context("serialize docs.json")?;
     out.push('\n');
     generated.insert("docs.json", out);
@@ -1177,23 +1182,8 @@ fn stale_command_pages(docs_dir: &Path, generated: &GeneratedDocs) -> Result<Vec
     Ok(stale)
 }
 
-fn artifact_matches(path: &Path, mut expected: &[u8], buffer: &mut [u8]) -> std::io::Result<bool> {
-    use std::io::Read as _;
-
-    let mut file = fs::File::open(path)?;
-    loop {
-        let count = match file.read(buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Ok(expected.is_empty());
-        }
-        let Some(rest) = expected.strip_prefix(&buffer[..count]) else {
-            return Ok(false);
-        };
-        expected = rest;
-    }
+fn artifact_matches(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
+    Ok(fs::read(path)? == expected)
 }
 
 fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
@@ -1201,10 +1191,9 @@ fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
         let path = docs_dir.join(stale);
         fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
     }
-    let mut buffer = [0; 8192];
     for (relative, content) in &generated.files {
         let path = docs_dir.join(relative);
-        if artifact_matches(&path, content.as_bytes(), &mut buffer).unwrap_or(false) {
+        if artifact_matches(&path, content.as_bytes()).unwrap_or(false) {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -1216,11 +1205,10 @@ fn write_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
 }
 
 fn check_docs(docs_dir: &Path, generated: &GeneratedDocs) -> Result<()> {
-    let mut buffer = [0; 8192];
     let mut problems = Vec::new();
     for (relative, expected) in &generated.files {
         let path = docs_dir.join(relative);
-        match artifact_matches(&path, expected.as_bytes(), &mut buffer) {
+        match artifact_matches(&path, expected.as_bytes()) {
             Ok(true) => {}
             Ok(false) => problems.push(format!("changed: {}", path.display())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1262,41 +1250,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn render_setting_default(key: gat_core::settings::SettingKey) -> String {
-    use gat_core::settings::SettingAssignment as A;
-    let Some(value) = key.default_value() else {
-        return "`<repo>/.gat/objects`".to_string();
-    };
-    let text = match value {
-        A::CacheLocation(_) => unreachable!("cache default is derived"),
-        A::CacheMaterializationStrategy(value) => format!(
-            "{:?}",
-            value
-                .modes()
-                .iter()
-                .map(|mode| mode.as_str())
-                .collect::<Vec<_>>()
-        ),
-        A::CacheIngestStrategy(value) => value.as_str().to_string(),
-        A::SyncTrustState(value) | A::SyncAutoFetch(value) | A::SyncAutoRepair(value) => {
-            value.to_string()
-        }
-        A::LockShardLevels(value) => value.get().to_string(),
-        A::GitIgnorePatterns(value) => format!(
-            "{:?}",
-            value
-                .iter()
-                .map(gat_core::git_ignore::GitIgnorePattern::as_str)
-                .collect::<Vec<_>>()
-        ),
-        A::NetworkReadinessTimeout(value)
-        | A::NetworkOperationTimeout(value)
-        | A::NetworkIoTimeout(value) => value.get().to_string(),
-        A::NetworkRequestConcurrency(value) => value.get().to_string(),
-    };
-    format!("`{text}`")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,12 +1286,6 @@ mod tests {
                     .unwrap_or_else(|err| panic!("{} / {}: {err:#}", doc.path, example.title));
             }
         }
-    }
-
-    #[test]
-    fn stale_status_positional_fails_but_path_option_succeeds() {
-        assert!(cli::Cli::try_parse_from(["gat", "status", "data/"]).is_err());
-        assert!(cli::Cli::try_parse_from(["gat", "status", "--path", "data/"]).is_ok());
     }
 
     #[test]
@@ -1599,7 +1546,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("page.mdx");
         let expected = b"abc123";
-        let mut buffer = [0; 4];
         for (contents, matches) in [
             (expected.as_slice(), true),
             (b"abc", false),
@@ -1607,10 +1553,7 @@ mod tests {
             (b"abc12\xff", false),
         ] {
             fs::write(&path, contents).unwrap();
-            assert_eq!(
-                artifact_matches(&path, expected, &mut buffer).unwrap(),
-                matches
-            );
+            assert_eq!(artifact_matches(&path, expected).unwrap(), matches);
         }
     }
 }

@@ -5,14 +5,14 @@ use common::{
 };
 use gat_command::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffTarget, diff};
 use gat_core::git::GitRevisionSpec;
-use gat_core::path_scope::normalize_path_scope;
+use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::{NoopProgress, ProgressOperation, ProgressReporter};
 use gat_core::selection::Selection;
 use gat_engine::Repository;
 use std::path::{Path, PathBuf};
 
 fn scoped_selection(path: &Path) -> Selection {
-    Selection::from_scope_patterns(normalize_path_scope(path).unwrap(), Vec::new(), Vec::new())
+    Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
 }
 
 fn revision(value: &str) -> GitRevisionSpec {
@@ -174,7 +174,6 @@ fn diff_with_no_args_compares_head_against_the_working_tree() {
     assert_eq!(paths, vec!["a.bin", "b.bin"]);
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn diff_against_working_tree_never_hex_encodes_the_current_oid() {
     let (temp, repo) = repository();

@@ -1,7 +1,6 @@
 //! `Failure` mapping for `gat_command::SystemError`.
 
-use super::super::super::{Diagnostic, ErrorCode};
-use crate::error::Failure;
+use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::SystemError;
 use gat_engine::MaintenanceErrorKind;
@@ -34,21 +33,21 @@ impl From<SystemError> for Failure {
                 ]),
             )),
             SystemError::Maintenance(source) => {
-                if let MaintenanceErrorKind::UnsupportedCacheSchema { version } = source.kind() {
-                    return Self::expected(
-                        Diagnostic::new(
-                            ErrorCode::StateIncompatible,
-                            "Gat's local cache uses an unsupported format version",
-                        )
-                        .with_detail(UserLine::compose([
-                            UserLine::authored("found format version "),
-                            UserLine::number(version),
-                            UserLine::authored("; refusing to purge objects or rewrite it"),
-                        ]))
-                        .with_hint("Use a compatible `gat` version to repair the cache first."),
-                    );
-                }
                 let (code, summary) = match source.kind() {
+                    MaintenanceErrorKind::UnsupportedCacheSchema { version } => {
+                        return Self::expected(
+                            Diagnostic::new(
+                                ErrorCode::StateIncompatible,
+                                "Gat's local cache uses an unsupported format version",
+                            )
+                            .with_detail(UserLine::compose([
+                                UserLine::authored("found format version "),
+                                UserLine::number(version),
+                                UserLine::authored("; refusing to purge objects or rewrite it"),
+                            ]))
+                            .with_hint("Use a compatible `gat` version to repair the cache first."),
+                        );
+                    }
                     MaintenanceErrorKind::Repository => (
                         ErrorCode::InvalidConfig,
                         "Could not load repository maintenance configuration",
@@ -69,9 +68,8 @@ impl From<SystemError> for Failure {
                         ErrorCode::GitOperationFailed,
                         "Could not maintain Git integration",
                     ),
-                    MaintenanceErrorKind::UnsupportedCacheSchema { .. } => unreachable!(),
                 };
-                Self::infrastructure(Diagnostic::new(code, summary), err)
+                Self::with_source(Diagnostic::new(code, summary), err)
             }
         }
     }

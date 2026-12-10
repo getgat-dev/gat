@@ -28,17 +28,63 @@ pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteF
     Ok(())
 }
 
+/// Lifecycle wording split around its optional replacement identity. Renderers
+/// can wrap prose while keeping the replacement intact, without owning a second
+/// copy of the wording decision. A note is authored registry prose in `suffix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LifecycleReason<'a> {
+    prefix: &'static str,
+    replacement: Option<&'a str>,
+    suffix: &'a str,
+}
+
+/// Splits the [`lifecycle_reason`] sentence for `kind` around its replacement.
+const fn lifecycle_reason_parts<'a>(
+    kind: NoticeKind,
+    replacement: Option<&'a str>,
+    note: Option<&'a str>,
+) -> LifecycleReason<'a> {
+    let (prefix, replacement, suffix) = match kind {
+        NoticeKind::Experimental => ("its interface or behavior may change.", None, ""),
+        NoticeKind::Deprecated => match (replacement, note) {
+            (Some(replacement), _) => ("use `", Some(replacement), "` instead."),
+            (None, Some(note)) => ("", None, note),
+            (None, None) => ("retained for compatibility.", None, ""),
+        },
+    };
+    LifecycleReason {
+        prefix,
+        replacement,
+        suffix,
+    }
+}
+
+/// The factual lifecycle sentence shared by terminal notices and the
+/// generated documentation warnings (`crate::lifecycle`), so the two cannot
+/// drift apart.
+pub(crate) fn lifecycle_reason(
+    kind: NoticeKind,
+    replacement: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    let reason = lifecycle_reason_parts(kind, replacement, note);
+    format!(
+        "{}{}{}",
+        reason.prefix,
+        reason.replacement.unwrap_or_default(),
+        reason.suffix
+    )
+}
+
 /// Builds the approved logical notice text as a [`UserLine`], the only
 /// place this wording decision is made for stderr rendering.
 /// Preserve authored prose and replacement identities separately for wrapping.
-/// Lifecycle owns the shared wording, including the prose/identity boundary.
 fn notice_line(notice: &Notice) -> UserLine {
     let verb = match notice.kind {
         NoticeKind::Experimental => "Experimental: ",
         NoticeKind::Deprecated => "Deprecated: ",
     };
-    let reason =
-        gat_core::lifecycle::lifecycle_reason_parts(notice.kind, notice.replacement, notice.note);
+    let reason = lifecycle_reason_parts(notice.kind, notice.replacement, notice.note);
     UserLine::compose([
         UserLine::authored(verb),
         UserLine::identifier(notice.subject),
@@ -96,11 +142,10 @@ mod tests {
                     note,
                 };
                 let line = notice_line(&notice);
-                assert!(line.as_str().ends_with(&crate::lifecycle::lifecycle_reason(
-                    kind,
-                    replacement,
-                    note
-                )));
+                assert!(
+                    line.as_str()
+                        .ends_with(&lifecycle_reason(kind, replacement, note))
+                );
                 let words: Vec<_> = line.wrapping_words().collect();
                 assert!(words.len() > 1);
                 if kind == NoticeKind::Deprecated && replacement == Some("gat system clean") {
@@ -108,6 +153,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_reason_states_each_policy_factually() {
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Experimental, Some("ignored"), Some("Ignored.")),
+            "its interface or behavior may change."
+        );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, Some("new.key"), Some("Ignored.")),
+            "use `new.key` instead."
+        );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, None, Some("`safe` is the default.")),
+            "`safe` is the default."
+        );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, None, None),
+            "retained for compatibility."
+        );
     }
 
     /// `emit` drains whatever `Lifecycle` actually recorded --

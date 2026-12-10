@@ -12,7 +12,8 @@
 mod error;
 
 pub use error::{
-    InvalidOidReason, LockDomainError, LockError, MalformedRowReason, PersistenceError, Result,
+    InvalidOidReason, LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError,
+    Result,
 };
 
 pub(crate) use gat_core::lock::validated::{
@@ -30,9 +31,15 @@ pub use gat_core::lock::{
     CanonicalDesiredIdentity, LockShardId, LockShardLevels, ShardContentIdentity,
 };
 #[cfg(any(test, feature = "test-support"))]
+pub use identity::desired_identity_from_shards;
+#[cfg(any(test, feature = "test-support"))]
 pub use identity::hash_shard_bytes;
+#[cfg(any(test, feature = "test-support"))]
+pub use identity::race_test_hooks;
 #[cfg(test)]
 pub(crate) use identity::resolve_shard_identity;
+#[cfg(any(test, feature = "test-support"))]
+pub use identity::test_support as identity_test_support;
 pub(crate) use identity::{
     ShardIdentityResolution, current_desired_identity, current_desired_identity_with_prior,
 };
@@ -42,41 +49,20 @@ pub use maintenance::{
     ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
 };
 pub(crate) use observation::{ShardObservation, ShardObservationChange};
-// Cross-crate test-only seam (gated by the `test-support` Cargo feature,
-// activated only via the root `gat` crate's dev-dependency on `gat-io`):
-// the sequential, reference-implementation XOR fold used both by
-// `identity`'s own algebra tests and by `storage::state`'s
-// incremental-vs-from-scratch regression tests to cross-check the
-// production parallel reduction (`current_desired_identity_with_prior`)
-// and the incremental sparse-toggle path -- never called from production
-// code.
-#[cfg(any(test, feature = "test-support"))]
-pub use identity::desired_identity_from_shards;
-#[cfg(any(test, feature = "test-support"))]
-pub use identity::race_test_hooks;
-#[cfg(any(test, feature = "test-support"))]
-pub use identity::test_support as identity_test_support;
 
 pub(crate) use persistence::FullLockEvidence;
-pub(crate) use persistence::ShardEvidence;
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::simulate_crash_after_first_rename;
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
-pub use persistence::{
-    ReshapeRecoveryChoice, shard_id_for_path, shard_levels_for_ids, shard_levels_from_id,
-};
+pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
+pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
 
-/// The public lock-persistence façade: a
-/// stateless, zero-sized type whose associated functions are the sole
-/// entry points a caller outside this module needs, mirroring
-/// [`crate::config::ConfigStore`]'s precedent. Every associated function
-/// here is a thin, zero-cost forward to the (module-private) free
-/// function of the same name in `persistence` -- kept as free functions
-/// internally purely so this module's own extensive test suite can keep
-/// calling them directly without an extra `LockStore::` qualifier on
-/// every call.
+/// The lock-persistence façade: a stateless, zero-sized type whose
+/// associated functions are the only entry points callers outside this
+/// module use, mirroring [`crate::config::ConfigStore`]. Physical shape,
+/// shard paths, and reshape transactions stay internal.
 #[derive(Debug, Clone, Copy)]
 pub struct LockStore;
 
@@ -276,10 +262,7 @@ impl LockStore {
                 entries,
                 priors.get(&LockShardId::flat()).copied(),
             )?;
-            Ok(match published {
-                Some(shard) => (vec![shard], Vec::new()),
-                None => (Vec::new(), vec![LockShardId::flat()]),
-            })
+            Ok(persistence::SparseShardPublish::flat(published))
         } else {
             persistence::save_sparse_shards(layout, touched_shard_ids, rows_by_shard, priors)
         }
@@ -292,12 +275,8 @@ impl LockStore {
         layout: &crate::RepositoryLayout,
         next_row: impl FnMut() -> Result<Option<Entry>>,
     ) -> Result<persistence::SparseShardPublish> {
-        Ok(
-            match persistence::publish_flat_shard_streaming(layout, next_row)? {
-                Some(shard) => (vec![shard], Vec::new()),
-                None => (Vec::new(), vec![LockShardId::flat()]),
-            },
-        )
+        persistence::publish_flat_shard_streaming(layout, next_row)
+            .map(persistence::SparseShardPublish::flat)
     }
 }
 

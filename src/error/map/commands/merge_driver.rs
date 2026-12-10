@@ -11,10 +11,12 @@ use gat_engine::MergeDriverError as EngineError;
 /// `Some(oid)` as its content hash, `None` as an explicit "deleted"
 /// marker, mirroring how the merge itself distinguishes an edit from a
 /// removal.
-fn describe(value: Option<&Oid>) -> String {
+fn describe(value: Option<&Oid>) -> UserLine {
     match value {
-        Some(oid) => format!("blake3:{oid}"),
-        None => "deleted".to_string(),
+        Some(oid) => {
+            UserLine::compose([UserLine::authored("blake3:"), UserLine::oid_value(oid)]).unbroken()
+        }
+        None => UserLine::authored("deleted"),
     }
 }
 
@@ -26,7 +28,7 @@ impl From<MergeDriverError> for Failure {
                 ref path,
                 ref source,
                 ..
-            } => Self::infrastructure(
+            } => Self::with_source(
                 Diagnostic::new(
                     super::super::repository_access_code(source.kind()),
                     "Could not read a merge input file",
@@ -36,32 +38,31 @@ impl From<MergeDriverError> for Failure {
             ),
             EngineError::Parse { source, .. } => source.into(),
             EngineError::SemanticConflict(MergeConflict::Paths(ref conflicts)) => {
-                let lines = conflicts.iter().map(|c| {
+                let summary = Diagnostic::new(
+                    ErrorCode::Conflict,
                     UserLine::compose([
-                        UserLine::identifier(c.path.as_str()),
-                        UserLine::authored(": ours="),
-                        UserLine::identifier(&describe(Option::from(&c.ours))),
-                        UserLine::authored(", theirs="),
-                        UserLine::identifier(&describe(Option::from(&c.theirs))),
-                    ])
-                });
-                Self::expected(
-                    lines
-                        .fold(
-                            Diagnostic::new(
-                                ErrorCode::Conflict,
-                                UserLine::compose([
-                                    UserLine::authored("gat.lock semantic merge conflict ("),
-                                    UserLine::number(conflicts.len() as i64),
-                                    UserLine::authored(
-                                        " path(s) changed incompatibly on both sides)",
-                                    ),
-                                ]),
-                            ),
-                            Diagnostic::with_detail,
-                        )
-                        .with_hint("resolve the conflicting paths manually in the merged gat.lock, then stage it"),
-                )
+                        UserLine::authored("gat.lock semantic merge conflict ("),
+                        UserLine::count(conflicts.len()),
+                        UserLine::authored(" path(s) changed incompatibly on both sides)"),
+                    ]),
+                );
+                let diagnostic = conflicts
+                    .iter()
+                    .map(|conflict| {
+                        UserLine::compose([
+                            UserLine::gat_path(&conflict.path),
+                            UserLine::authored(": ours="),
+                            describe(conflict.ours.as_ref()),
+                            UserLine::authored(", theirs="),
+                            describe(conflict.theirs.as_ref()),
+                        ])
+                    })
+                    .fold(summary, Diagnostic::with_detail)
+                    .with_hint(
+                        "resolve the conflicting paths manually in the merged gat.lock, then \
+                         stage it",
+                    );
+                Self::expected(diagnostic)
             }
             EngineError::SemanticConflict(MergeConflict::DirectoryPrefix {
                 ancestor,
@@ -84,7 +85,7 @@ impl From<MergeDriverError> for Failure {
                 ref path,
                 ref source,
                 ..
-            } => Self::infrastructure(
+            } => Self::with_source(
                 Diagnostic::new(
                     super::super::repository_access_code(source.kind()),
                     "Could not write the merged gat.lock",

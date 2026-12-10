@@ -4,8 +4,8 @@
 //!
 //! Commands never write SQL and never decide between "scan everything and
 //! filter in Rust" and "ask an index": they state their intent as one of
-//! exact paths, lexical scopes, unions of ranges, or all rows, optionally narrowed to one
-//! logical shard, optionally paired with a residual [`Selection`] whose
+//! exact paths, lexical scopes, unions of ranges, or all rows, optionally
+//! paired with a residual [`Selection`] whose
 //! `matches()` remains the semantic authority. This module owns the
 //! `IN (...)` chunking, the lexical range bounds, the ordering guarantee,
 //! and whether a caller streams rows through a cursor or collects them
@@ -124,14 +124,12 @@ impl DesiredPathExclusions {
     }
 }
 
-/// A complete desired-state read request: a candidate `DesiredSpan`, an
-/// optional logical-shard restriction, and an optional residual
-/// [`Selection`] that is applied to every candidate row before it reaches
-/// the caller.
+/// A complete desired-state read request: a candidate `DesiredSpan` and an
+/// optional residual [`Selection`] that is applied to every candidate row
+/// before it reaches the caller.
 #[derive(Clone, Debug)]
 pub struct DesiredQuery<'a> {
     span: DesiredSpan<'a>,
-    shard_id: Option<&'a str>,
     residual: Option<&'a Selection>,
 }
 
@@ -141,7 +139,6 @@ impl<'a> DesiredQuery<'a> {
     pub const fn all() -> Self {
         Self {
             span: DesiredSpan::All,
-            shard_id: None,
             residual: None,
         }
     }
@@ -151,7 +148,6 @@ impl<'a> DesiredQuery<'a> {
     pub const fn scope(scope: &'a gat_core::lexical_path::GatPath) -> Self {
         Self {
             span: DesiredSpan::Scope(scope),
-            shard_id: None,
             residual: None,
         }
     }
@@ -172,7 +168,6 @@ impl<'a> DesiredQuery<'a> {
     pub const fn exact(paths: &'a [gat_core::lexical_path::GatPath]) -> Self {
         Self {
             span: DesiredSpan::Exact(paths),
-            shard_id: None,
             residual: None,
         }
     }
@@ -180,7 +175,6 @@ impl<'a> DesiredQuery<'a> {
     pub fn from_candidate_bounds(bounds: impl IntoIterator<Item = CandidateBound<'a>>) -> Self {
         Self {
             span: span_from_bounds(bounds),
-            shard_id: None,
             residual: None,
         }
     }
@@ -361,19 +355,15 @@ fn retain_uncovered_exacts(exact: &mut Vec<String>, ranges: &[LexicalRange]) {
     });
 }
 
-/// The `WHERE`/`ORDER BY` tail plus bound parameters shared by every
-/// non-`Exact` span, so the scope range and the shard restriction are
-/// composed in exactly one place.
-fn range_sql(
+/// `SELECT {columns}` over the desired rows of an `All` (`scope = None`) or
+/// `Scope` span, so the scope range is composed in exactly one place for
+/// both row cursors and counts.
+fn scope_sql(
+    columns: &str,
     scope: Option<&gat_core::lexical_path::GatPath>,
-    shard_id: Option<&str>,
 ) -> (String, Vec<rusqlite::types::Value>) {
-    let mut sql = String::from("SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL");
+    let mut sql = format!("SELECT {columns} FROM state WHERE desired_oid IS NOT NULL");
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(shard_id) = shard_id {
-        sql.push_str(" AND desired_shard_id = ?");
-        params.push(shard_id.to_string().into());
-    }
     if let Some(scope) = scope {
         let (lower, upper) = descendant_range(scope.as_str());
         sql.push_str(" AND (path = ? OR (path >= ? AND path < ?))");
@@ -381,7 +371,6 @@ fn range_sql(
         params.push(lower.into());
         params.push(upper.into());
     }
-    sql.push_str(" ORDER BY path");
     (sql, params)
 }
 
@@ -395,7 +384,6 @@ fn range_chunk_sql(
     lower: &str,
     upper: Option<&str>,
     frontier: Option<&str>,
-    shard_id: Option<&str>,
     limit: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
     lexical_range_sql(
@@ -403,7 +391,6 @@ fn range_chunk_sql(
         lower,
         upper,
         frontier,
-        shard_id,
         Some(limit),
     )
 }
@@ -420,7 +407,6 @@ fn lexical_range_sql(
     lower: &str,
     upper: Option<&str>,
     frontier: Option<&str>,
-    shard_id: Option<&str>,
     limit: Option<usize>,
 ) -> (String, Vec<rusqlite::types::Value>) {
     let columns = match projection {
@@ -429,10 +415,6 @@ fn lexical_range_sql(
     };
     let mut sql = format!("SELECT {columns} FROM state WHERE desired_oid IS NOT NULL");
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(shard_id) = shard_id {
-        sql.push_str(" AND desired_shard_id = ?");
-        params.push(shard_id.to_string().into());
-    }
     if let Some(after) = frontier {
         sql.push_str(" AND path > ?");
         params.push(after.to_string().into());
@@ -452,20 +434,16 @@ fn lexical_range_sql(
     (sql, params)
 }
 
-/// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`,
-/// optionally shard-restricted, ordered so the concatenation of chunks
-/// over a globally sorted path list stays globally sorted.
-fn exact_chunk_sql(chunk_len: usize, restrict_shard: bool) -> String {
+/// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`, ordered
+/// so the concatenation of chunks over a globally sorted path list stays
+/// globally sorted.
+fn exact_chunk_sql(chunk_len: usize) -> String {
     let placeholders = sql_placeholders("?", chunk_len);
-    let mut sql = format!(
+    format!(
         "SELECT path, desired_oid FROM state
-         WHERE desired_oid IS NOT NULL AND path IN ({placeholders})"
-    );
-    if restrict_shard {
-        sql.push_str(" AND desired_shard_id = ?");
-    }
-    sql.push_str(" ORDER BY path");
-    sql
+         WHERE desired_oid IS NOT NULL AND path IN ({placeholders})
+         ORDER BY path"
+    )
 }
 
 /// A `path`-ordered cursor over desired-state rows, produced by
@@ -498,17 +476,15 @@ enum RowSource<'a> {
 /// without opening a statement.
 struct ExactCursor<'a, P> {
     conn: &'a Connection,
-    shard_id: Option<&'a str>,
     paths: Vec<P>,
     next: usize,
     buffer: std::vec::IntoIter<DesiredRow>,
 }
 
 impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
-    fn new(conn: &'a Connection, shard_id: Option<&'a str>, paths: Vec<P>) -> Self {
+    fn new(conn: &'a Connection, paths: Vec<P>) -> Self {
         Self {
             conn,
-            shard_id,
             paths,
             next: 0,
             buffer: Vec::new().into_iter(),
@@ -530,8 +506,8 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
             let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
             let chunk = &self.paths[self.next..end];
             self.next = end;
-            let sql = exact_chunk_sql(chunk.len(), self.shard_id.is_some());
-            let params = chunk.iter().map(AsRef::as_ref).chain(self.shard_id);
+            let sql = exact_chunk_sql(chunk.len());
+            let params = chunk.iter().map(AsRef::as_ref);
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_sql_statement_prepared();
             let mut stmt = self
@@ -556,7 +532,7 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
 /// Page size for one bounded fetch of a union plan's range stream --
 /// deliberately independent of [`sql_chunk_size`]'s bind-variable
 /// transport budget. A range fetch always binds a small, fixed number
-/// of parameters (lower/upper/frontier plus an optional shard id) no
+/// of parameters (lower/upper/frontier plus the limit) no
 /// matter how many rows `LIMIT` returns, so the bind budget gives no
 /// reason to buffer tens of thousands of rows per page; this is purely
 /// a memory/laziness knob bounding how much of the *current* range
@@ -575,7 +551,6 @@ const RANGE_STREAM_PAGE_ROWS: usize = 512;
 /// earlier ones.
 struct RangeStream<'a> {
     conn: &'a Connection,
-    shard_id: Option<&'a str>,
     ranges: Vec<LexicalRange>,
     range_idx: usize,
     /// The last path yielded from the current range (`ranges[range_idx]`),
@@ -611,7 +586,6 @@ impl RangeStream<'_> {
                 self.frontier
                     .as_ref()
                     .map(gat_core::lexical_path::GatPath::as_str),
-                self.shard_id,
                 RANGE_STREAM_PAGE_ROWS,
             );
             #[cfg(any(test, feature = "test-support"))]
@@ -670,17 +644,16 @@ pub(crate) struct UnionCursor<'a> {
 }
 
 impl<'a> UnionCursor<'a> {
-    fn open(conn: &'a Connection, shard_id: Option<&'a str>, plan: UnionPlan) -> Self {
+    fn open(conn: &'a Connection, plan: UnionPlan) -> Self {
         let ranges = RangeStream {
             conn,
-            shard_id,
             ranges: plan.ranges,
             range_idx: 0,
             frontier: None,
             buffer: Vec::new().into_iter(),
             peeked: None,
         };
-        let exact = ExactCursor::new(conn, shard_id, plan.exact);
+        let exact = ExactCursor::new(conn, plan.exact);
         Self { ranges, exact }
     }
 
@@ -799,15 +772,17 @@ where
             sorted.sort_unstable();
             sorted.dedup();
             f(DesiredRows {
-                source: RowSource::Exact(ExactCursor::new(conn, query.shard_id, sorted)),
+                source: RowSource::Exact(ExactCursor::new(conn, sorted)),
                 residual: query.residual,
             })
         }
         DesiredSpan::All | DesiredSpan::Scope(_) => {
-            let (sql, params) = match &query.span {
-                DesiredSpan::Scope(scope) => range_sql(Some(scope), query.shard_id),
-                _ => range_sql(None, query.shard_id),
+            let scope = match query.span {
+                DesiredSpan::Scope(scope) => Some(scope),
+                _ => None,
             };
+            let (mut sql, params) = scope_sql("path, desired_oid", scope);
+            sql.push_str(" ORDER BY path");
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_sql_statement_prepared();
             let mut stmt = conn
@@ -824,7 +799,7 @@ where
             })
         }
         DesiredSpan::Union(plan) => {
-            let cursor = UnionCursor::open(conn, query.shard_id, plan);
+            let cursor = UnionCursor::open(conn, plan);
             f(DesiredRows {
                 source: RowSource::Union(Box::new(cursor)),
                 residual: query.residual,
@@ -854,27 +829,21 @@ pub(super) fn desired_any_on(conn: &Connection, query: DesiredQuery<'_>) -> Resu
     with_desired_rows_on(conn, query, |mut rows| Ok(rows.next()?.is_some()))
 }
 
-/// The `SELECT COUNT(*)` counterpart of [`range_sql`]: same predicate, no
-/// `path`/row projection or `ORDER BY`, so a caller that only needs *how
-/// many* rows match never pays for decoding any of them.
-fn count_sql(
+/// One `COUNT(*)` over an `All` (`scope = None`) or `Scope` span, so a
+/// caller that only needs *how many* rows match never pays for decoding
+/// any of them.
+fn count_scope_rows(
+    conn: &Connection,
     scope: Option<&gat_core::lexical_path::GatPath>,
-    shard_id: Option<&str>,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let mut sql = String::from("SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL");
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(shard_id) = shard_id {
-        sql.push_str(" AND desired_shard_id = ?");
-        params.push(shard_id.to_string().into());
-    }
-    if let Some(scope) = scope {
-        let (lower, upper) = descendant_range(scope.as_str());
-        sql.push_str(" AND (path = ? OR (path >= ? AND path < ?))");
-        params.push(scope.as_str().to_string().into());
-        params.push(lower.into());
-        params.push(upper.into());
-    }
-    (sql, params)
+) -> Result<u64> {
+    let (sql, params) = scope_sql("COUNT(*)", scope);
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record_sql_statement_prepared();
+    conn.query_row(&sql, params_from_iter(params.iter()), |row| {
+        let count = row.get::<_, i64>(0)?;
+        u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
+    })
+    .state_context("counting desired-state rows")
 }
 
 /// The number of desired rows `query` describes, without materializing or
@@ -886,32 +855,8 @@ fn count_sql(
 /// still without collecting a `Vec<Entry>`.
 pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Result<u64> {
     match (&query.span, query.residual) {
-        (DesiredSpan::Scope(scope), None) => {
-            let (sql, params) = count_sql(Some(scope), query.shard_id);
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_sql_statement_prepared();
-            let n: u64 = conn
-                .query_row(&sql, params_from_iter(params.iter()), |row| {
-                    let count = row.get::<_, i64>(0)?;
-                    u64::try_from(count)
-                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
-                })
-                .state_context("counting desired-state scope rows")?;
-            Ok(n)
-        }
-        (DesiredSpan::All, None) => {
-            let (sql, params) = count_sql(None, query.shard_id);
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_sql_statement_prepared();
-            let n: u64 = conn
-                .query_row(&sql, params_from_iter(params.iter()), |row| {
-                    let count = row.get::<_, i64>(0)?;
-                    u64::try_from(count)
-                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
-                })
-                .state_context("counting desired-state rows")?;
-            Ok(n)
-        }
+        (DesiredSpan::Scope(scope), None) => count_scope_rows(conn, Some(scope)),
+        (DesiredSpan::All, None) => count_scope_rows(conn, None),
         (DesiredSpan::Empty, _) => Ok(0),
         _ => with_desired_rows_on(conn, query, |mut rows| {
             let mut n: u64 = 0;
@@ -961,7 +906,6 @@ impl StateStore {
                 DesiredProjection::Path,
                 lower,
                 next.map(|range| range.lower.as_str()),
-                None,
                 None,
                 None,
             );
@@ -1037,8 +981,8 @@ impl DesiredStateWrite<'_> {
     /// The transaction-scoped counterpart of
     /// [`StateStore::with_desired_rows`]: streams this
     /// transaction's uncommitted view through `f` without collecting a
-    /// `Vec` first. Used by the flat-shape batched mount replay
-    /// (`publish_desired_flat_shard_streaming`) so a large first mount's
+    /// `Vec` first. Used by flat-shape streaming publication
+    /// (`publish_flat_streaming`) so a large first mount's
     /// destination-side publish stays bounded by an output buffer instead
     /// of materializing the complete post-mutation row set in memory.
     pub(crate) fn with_desired_rows<T, E>(
@@ -1055,13 +999,10 @@ impl DesiredStateWrite<'_> {
 
 /// One current-state row decoded during a full, shard-grouped traversal:
 /// the *stored* `desired_shard_id` a writer already placed this row
-/// under, next to its native-oid [`DesiredRow`]. Carrying the stored id
-/// (rather than recomputing it from `row.path` and a shard-depth
-/// argument) lets a full comparison group rows by shard without knowing
-/// or assuming the current shard depth. Kept as a native `DesiredRow`
-/// rather than an already hex-encoded `Entry` so a row dropped by the
-/// comparison above it (e.g. an unchanged row `gat diff` doesn't keep)
-/// never pays for `Oid::to_hex()` at all.
+/// under, next to its [`DesiredRow`]. Carrying the stored id (rather than
+/// recomputing it from `row.path` and a shard-depth argument) lets a full
+/// comparison group rows by shard without knowing or assuming the current
+/// shard depth.
 struct ShardedDesiredRow {
     shard_id: crate::lock::LockShardId,
     row: DesiredRow,
@@ -1328,7 +1269,7 @@ pub mod test_support {
     }
 
     /// Record one already-persisted `state` row read by
-    /// [`crate::StateStore::find_directory_conflict`]
+    /// `StateStore::find_directory_conflict`
     /// (either its sparse per-path candidate lookups or its bulk ordered
     /// merge-walk) -- distinct from [`record_sql_statement_prepared`],
     /// since a single statement can still stream an unbounded number of
@@ -1399,11 +1340,10 @@ pub mod test_support {
 mod tests {
     use super::*;
     use crate::repository_layout::RepositoryLayout as Repo;
-    use crate::state::shard_id_for_path;
     use gat_core::globs::GatGlobPattern;
-    use gat_core::lock::LockShardLevels;
+    use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::{LockShardId, LockShardLevels};
     use gat_core::oid::Oid;
-    use gat_core::path_scope::{PathScope, normalize_path_scope};
     use gat_core::selection::Selection;
 
     fn state_directory() -> tempfile::TempDir {
@@ -1445,10 +1385,10 @@ mod tests {
     fn selection(path: Option<&str>, include: &[&str], exclude: &[&str]) -> Selection {
         let scope = path
             .map(std::path::Path::new)
-            .map(normalize_path_scope)
+            .map(GatSubpath::normalize)
             .transpose()
             .unwrap()
-            .unwrap_or(PathScope::Root);
+            .unwrap_or(GatSubpath::Root);
         let include = include
             .iter()
             .map(|pattern| GatGlobPattern::parse(pattern))
@@ -1511,7 +1451,7 @@ mod tests {
         assert_eq!(visited, ["a", "data", "data0", "z"]);
         for (lower, upper) in [("", Some("data/")), ("data0", None)] {
             let (sql, params) =
-                lexical_range_sql(DesiredProjection::Path, lower, upper, None, None, None);
+                lexical_range_sql(DesiredProjection::Path, lower, upper, None, None);
             let mut explain = store
                 .conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -1539,33 +1479,6 @@ mod tests {
                 "query must seek past both large trees, not scan and filter them"
             );
         }
-    }
-
-    #[test]
-    fn desired_path_index_is_added_to_existing_version_one_stores() {
-        let (tmp, store) = store_with(&["keep"]);
-        store
-            .conn
-            .execute_batch("DROP INDEX state_desired_path")
-            .unwrap();
-        drop(store);
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let store = StateStore::open(&repo).unwrap();
-        assert_eq!(
-            store
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'state_desired_path'",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            paths(store.desired_rows(DesiredQuery::all()).unwrap()),
-            ["keep"]
-        );
     }
 
     #[test]
@@ -2155,7 +2068,7 @@ mod tests {
             let mut prev: Option<&str> = None;
             for e in entries {
                 assert_eq!(
-                    shard_id_for_path(&e.path, LockShardLevels::new(2).unwrap()),
+                    LockShardId::for_path(&e.path, LockShardLevels::new(2).unwrap()),
                     *id
                 );
                 if let Some(prev) = prev {

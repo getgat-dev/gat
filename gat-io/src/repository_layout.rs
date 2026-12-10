@@ -22,8 +22,8 @@ pub enum LayoutError {
     #[error("not a git repository (or any parent up to /)")]
     NotRepository,
 
-    /// `RepositoryLayout::config_path_for_home` was asked for
-    /// [`ConfigScope::Global`] but `$HOME`/`%USERPROFILE%` is not set.
+    /// A [`ConfigScope::Global`] config path was requested but
+    /// `$HOME`/`%USERPROFILE%` is not set.
     #[error(
         "cannot resolve the global gat config path: $HOME (or %USERPROFILE% on Windows) is not set"
     )]
@@ -88,14 +88,14 @@ impl RepositoryLayout {
         }
     }
 
-    /// Construct a layout for a known repository root, deriving
-    /// `cache_root` as `root.join(".gat")`.
+    /// Construct a layout for a known repository root whose local storage is
+    /// `root.join(".gat")`.
     #[must_use]
     pub fn at(root: PathBuf) -> Self {
-        let cache_root = root.join(".gat");
+        let local_directory = root.join(".gat");
         Self {
             root,
-            local_directory: Arc::new(crate::local_directory::LocalDirectory::new(cache_root)),
+            local_directory: Arc::new(crate::local_directory::LocalDirectory::new(local_directory)),
         }
     }
 
@@ -121,13 +121,6 @@ impl RepositoryLayout {
     /// `<repo_root>/gat.yaml` (the project-scope config location).
     pub(crate) fn config_path(&self) -> PathBuf {
         self.root.join("gat.yaml")
-    }
-
-    /// The `<repo_root>/.gat/gat.yaml` (local) location's directory --
-    /// same as `cache_root`, but named for its use here so callers reading
-    /// `local_config_path` don't need to know that detail.
-    pub(crate) fn local_config_dir(&self) -> &Path {
-        self.local_directory.path()
     }
 
     /// The repo-local `SQLite` database backing materialized state.
@@ -173,7 +166,7 @@ impl RepositoryLayout {
     /// The `gat.yaml` path for `scope`, given an already-resolved global
     /// config directory (see [`Self::global_config_dir_from`]). Fails only
     /// for [`ConfigScope::Global`] when `global_config_dir` is `None`.
-    pub(crate) fn config_path_for_home(
+    pub(crate) fn scoped_config_path(
         &self,
         scope: ConfigScope,
         global_config_dir: Option<&Path>,
@@ -183,7 +176,7 @@ impl RepositoryLayout {
                 .ok_or(LayoutError::ConfigPathUnavailable)?
                 .join("gat.yaml"),
             ConfigScope::Project => self.config_path(),
-            ConfigScope::Local => self.local_config_dir().join("gat.yaml"),
+            ConfigScope::Local => self.local_directory.path().join("gat.yaml"),
         })
     }
 }
@@ -245,12 +238,6 @@ mod tests {
     fn config_path_is_project_scoped_at_repo_root() {
         let layout = RepositoryLayout::at(PathBuf::from("/repo"));
         assert_eq!(layout.config_path(), PathBuf::from("/repo/gat.yaml"));
-    }
-
-    #[test]
-    fn local_config_dir_is_the_cache_root() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(layout.local_config_dir(), Path::new("/repo/.gat"));
     }
 
     #[test]
@@ -331,44 +318,42 @@ mod tests {
     }
 
     #[test]
-    fn config_path_for_home_resolves_project_scope() {
+    fn scoped_config_path_resolves_project_scope() {
         let layout = RepositoryLayout::at(PathBuf::from("/repo"));
         assert_eq!(
             layout
-                .config_path_for_home(ConfigScope::Project, None)
+                .scoped_config_path(ConfigScope::Project, None)
                 .unwrap(),
             PathBuf::from("/repo/gat.yaml")
         );
     }
 
     #[test]
-    fn config_path_for_home_resolves_local_scope() {
+    fn scoped_config_path_resolves_local_scope() {
         let layout = RepositoryLayout::at(PathBuf::from("/repo"));
         assert_eq!(
-            layout
-                .config_path_for_home(ConfigScope::Local, None)
-                .unwrap(),
+            layout.scoped_config_path(ConfigScope::Local, None).unwrap(),
             PathBuf::from("/repo/.gat/gat.yaml")
         );
     }
 
     #[test]
-    fn config_path_for_home_resolves_global_scope_from_an_explicit_dir() {
+    fn scoped_config_path_resolves_global_scope_from_an_explicit_dir() {
         let layout = RepositoryLayout::at(PathBuf::from("/repo"));
         let global_dir = PathBuf::from("/home/alice/.gat");
         assert_eq!(
             layout
-                .config_path_for_home(ConfigScope::Global, Some(&global_dir))
+                .scoped_config_path(ConfigScope::Global, Some(&global_dir))
                 .unwrap(),
             PathBuf::from("/home/alice/.gat/gat.yaml")
         );
     }
 
     #[test]
-    fn config_path_for_home_reports_config_path_unavailable_without_a_home() {
+    fn scoped_config_path_reports_config_path_unavailable_without_a_home() {
         let layout = RepositoryLayout::at(PathBuf::from("/repo"));
         let err = layout
-            .config_path_for_home(ConfigScope::Global, None)
+            .scoped_config_path(ConfigScope::Global, None)
             .unwrap_err();
         assert!(matches!(err, LayoutError::ConfigPathUnavailable));
     }

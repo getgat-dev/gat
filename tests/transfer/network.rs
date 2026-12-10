@@ -80,13 +80,9 @@ fn cold_s3_fetch_accepts_the_short_and_exact_chunk_boundaries() {
 }
 
 fn s3_round_trip(size: usize) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _guard = runtime.enter();
-    opendal::init_default_registry();
+    crate::common::enter_remote_runtime!(runtime);
     let fixture = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(fixture.path().to_path_buf());
+    let repo = ::test_support::repository(fixture.path());
     let payload: Vec<u8> = (0..=250).cycle().take(size).collect();
     fixture.write("object.bin", &payload);
     test_support::add(&repo, &[PathBuf::from("object.bin")], &NoopProgress).unwrap();

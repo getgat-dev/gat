@@ -13,7 +13,7 @@ use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
-    ProgressUnit, with_progress_typed,
+    ProgressUnit, with_progress,
 };
 use gat_io::CacheSweepDecision;
 use rayon::prelude::*;
@@ -260,6 +260,8 @@ fn inspect_additional_repository(
     complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
 }
 
+/// Run `inspect` on at most `concurrency` Rayon workers, handing each result
+/// and its candidate's position to `consume` as soon as it completes.
 fn inspect_concurrently<T, R>(
     candidates: impl Iterator<Item = T> + Send,
     concurrency: NonZeroUsize,
@@ -375,7 +377,7 @@ fn gc_local(
 ) -> Result<GcReport> {
     let cache_root = repo.resolved_cache_root_from(config);
     let cache = cache_root.maintenance();
-    let (keep, shallow, incomplete) = with_progress_typed(
+    let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, limits, "local cache"),
@@ -506,7 +508,7 @@ fn gc_remote_with_limits(
         limits.remote.physical_requests,
         limits.remote.physical_requests,
     );
-    let (keep, shallow, incomplete) = with_progress_typed(
+    let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, limits, "remote"),
@@ -516,20 +518,18 @@ fn gc_remote_with_limits(
         ProgressUnit::Objects,
         None,
     ));
-    let remote = RemoteSession::with_request_budget(
-        request_budget,
-        repo.inputs.templates(),
-        config.network.resolve(),
-    )
-    .open(&catalog, remote_id, Some(&listing.handle()))
-    .map_err(|source| GcError::RemoteOpen {
-        remote_name: catalog
-            .remote_name(remote_id)
-            .expect("remote resolved in this catalog"),
-        source,
-    })?;
+    let network = config.network.resolve();
+    let remote =
+        RemoteSession::with_request_budget(request_budget, repo.inputs.templates(), network)
+            .open(&catalog, remote_id, Some(&listing.handle()))
+            .map_err(|source| GcError::RemoteOpen {
+                remote_name: catalog
+                    .remote_name(remote_id)
+                    .expect("remote resolved in this catalog"),
+                source,
+            })?;
     let executor = crate::remote_executor::RemoteExecutor::with_cancellation(
-        crate::limits::ExecutionLimits::default().remote,
+        crate::limits::ExecutionLimits::from_network(network).remote,
         repo.cancellation.clone(),
     );
     let candidates = collect_remote_candidates(&keep, |record| {
@@ -570,15 +570,14 @@ fn delete_remote_candidates(
     candidates: impl IntoIterator<Item = Oid, IntoIter: ExactSizeIterator>,
     progress: &ProgressHandle,
 ) -> Result<usize> {
-    let runtime = tokio::runtime::Handle::current();
-    let file_gc = remote.file_gc();
     let mut candidates = candidates.into_iter();
+    if candidates.len() == 0 {
+        return Ok(0);
+    }
+    progress.set_activity(ProgressActivity::DeletingRemoteObjects);
+    let file_gc = remote.file_gc();
     let mut deleted = 0;
-    let result = runtime.block_on(async {
-        if candidates.len() == 0 {
-            return Ok(());
-        }
-        progress.set_activity(ProgressActivity::DeletingRemoteObjects);
+    let result = tokio::runtime::Handle::current().block_on(async {
         while candidates.len() != 0 {
             // Finish any started batch, then stop before admitting another.
             if executor.is_cancelled() {
@@ -632,11 +631,7 @@ impl Repository {
             },
             ..GcLimits::default()
         };
-        if options.remote.is_some() {
-            gc_remote_with_limits(self, &config, options, progress, limits)
-        } else {
-            gc_local(self, &config, options, progress, limits)
-        }
+        collect_garbage(self, &config, options, progress, limits)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -648,12 +643,22 @@ impl Repository {
     ) -> Result<GcReport> {
         let config = self
             .load_config()
-            .map_err(|source: crate::RepositoryError| failure(GcFailureKind::Repository, source))?;
-        if options.remote.is_some() {
-            gc_remote_with_limits(self, &config, options, progress, limits)
-        } else {
-            gc_local(self, &config, options, progress, limits)
-        }
+            .map_err(|source| failure(GcFailureKind::Repository, source))?;
+        collect_garbage(self, &config, options, progress, limits)
+    }
+}
+
+fn collect_garbage(
+    repo: &Repository,
+    config: &gat_core::config::Config,
+    options: &GcOptions<'_>,
+    progress: &dyn ProgressReporter,
+    limits: GcLimits,
+) -> Result<GcReport> {
+    if options.remote.is_some() {
+        gc_remote_with_limits(repo, config, options, progress, limits)
+    } else {
+        gc_local(repo, config, options, progress, limits)
     }
 }
 
@@ -1024,14 +1029,14 @@ mod tests {
 
     #[test]
     fn remote_repository_inspections_respect_the_concurrency_limit() {
-        let batch_size = NonZeroUsize::new(2).unwrap();
+        let concurrency = NonZeroUsize::new(2).unwrap();
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let candidates = 0..8;
         let mut results = Vec::new();
         inspect_concurrently(
             candidates.clone(),
-            batch_size,
+            concurrency,
             |candidate| {
                 let current = active.fetch_add(1, Ordering::AcqRel) + 1;
                 peak.fetch_max(current, Ordering::AcqRel);
@@ -1051,16 +1056,14 @@ mod tests {
                 .map(|candidate| candidate * 2)
                 .collect::<Vec<_>>()
         );
-        assert!(peak.load(Ordering::Acquire) <= batch_size.get());
+        assert!(peak.load(Ordering::Acquire) <= concurrency.get());
         assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn local_gc_loads_config_and_resolves_cache_location_once() {
         let test = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(test.path().to_path_buf());
+        let repo = crate::test_harness::repository(test.path());
         let selection = HistorySelection::conservative_default();
         let config_before = crate::test_support::config_loads();
         let location_before = crate::test_support::cache_location_resolutions();
@@ -1087,9 +1090,7 @@ mod tests {
     #[test]
     fn remote_gc_loads_effective_config_once() {
         let test = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(test.path().to_path_buf());
+        let repo = crate::test_harness::repository(test.path());
         let remote_dir = tempfile::tempdir().unwrap();
         let remote_name = RemoteName::from_string("origin".to_string());
         let mut config = repo

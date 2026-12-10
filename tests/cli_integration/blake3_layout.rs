@@ -6,10 +6,12 @@
 //! `gat` binary rather than internal helpers.
 
 use gat_core::oid::Oid;
-use gat_io::{LockStore, OBJECT_HASH_NAMESPACE, RepositoryLayout, object_key_oid};
+use gat_io::{OBJECT_HASH_NAMESPACE, RepositoryLayout, object_key_oid};
 
-use crate::common::{assert_ok, commit_all, gat, git, init_repo};
-use crate::support::remote_url;
+use crate::common::{
+    add_default_file_remote, assert_ok, commit_all, corrupt_only_cached_object, count_files, gat,
+    git, init_repo, only_tracked_oid,
+};
 
 #[test]
 fn add_push_fetch_sync_only_ever_touch_the_blake3_namespaced_local_and_remote_paths() {
@@ -17,25 +19,12 @@ fn add_push_fetch_sync_only_ever_touch_the_blake3_namespaced_local_and_remote_pa
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
 
-    let oid = LockStore::load_repository(&gat_io::RepositoryLayout::at((dir).to_path_buf()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(dir);
     let cache_root = RepositoryLayout::at(dir.to_path_buf()).resolve_cache_root(None);
     let local_object_path = cache_root.object_path_for_test(&oid);
     assert!(
@@ -55,6 +44,11 @@ fn add_push_fetch_sync_only_ever_touch_the_blake3_namespaced_local_and_remote_pa
     assert!(
         remote_dir.path().join(&remote_object_key).is_file(),
         "expected `gat push` to have written the object at the blake3-namespaced remote key {remote_object_key}"
+    );
+    assert_eq!(
+        count_files(remote_dir.path()),
+        1,
+        "the pushed object must be the only file on the remote"
     );
 
     // Simulate a second clone with an empty local cache.
@@ -76,10 +70,14 @@ fn add_push_fetch_sync_only_ever_touch_the_blake3_namespaced_local_and_remote_pa
     // `origin` was already committed to the tracked `gat.yaml` project
     // config before the clone, so it's inherited here -- re-adding it
     // would be rejected as a duplicate remote.
-    assert_ok(&gat(clone_dir, &["fetch"]), "gat fetch");
-
     let clone_cache_root = RepositoryLayout::at(clone_dir.to_path_buf()).resolve_cache_root(None);
     let clone_local_object_path = clone_cache_root.object_path_for_test(&oid);
+    assert!(
+        !clone_local_object_path.exists(),
+        "the clone's cache must start without the object"
+    );
+    assert_ok(&gat(clone_dir, &["fetch"]), "gat fetch");
+
     assert!(
         clone_local_object_path.is_file(),
         "expected `gat fetch` to have written the object at {}",
@@ -97,37 +95,14 @@ fn repair_re_fetches_a_corrupted_object_back_to_its_blake3_namespaced_path() {
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"original content").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
     commit_all(dir, "add big.bin");
     assert_ok(&gat(dir, &["push"]), "gat push");
 
-    let oid = LockStore::load_repository(&gat_io::RepositoryLayout::at((dir).to_path_buf()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    let cache_root = RepositoryLayout::at(dir.to_path_buf()).resolve_cache_root(None);
-    let obj_path = cache_root.object_path_for_test(&oid);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&obj_path).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&obj_path, perms).unwrap();
-    }
-    std::fs::write(&obj_path, b"corrupted!!").unwrap();
+    let obj_path = corrupt_only_cached_object(dir);
     std::fs::remove_file(dir.join("big.bin")).unwrap();
 
     assert_ok(&gat(dir, &["sync", "--repair"]), "gat sync --repair");
@@ -150,10 +125,7 @@ fn local_gc_sweeps_an_orphan_from_and_keeps_a_reachable_object_under_the_blake3_
     std::fs::write(dir.join("keep.bin"), b"keep-payload").unwrap();
     assert_ok(&gat(dir, &["add", "keep.bin"]), "gat add keep.bin");
     commit_all(dir, "add keep.bin");
-    let kept_oid = LockStore::load_repository(&gat_io::RepositoryLayout::at((dir).to_path_buf()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let kept_oid = only_tracked_oid(dir);
 
     // An orphaned object: an ordinary cache blob with no `gat.lock` row
     // referencing it in any commit's history or the current working
@@ -189,26 +161,13 @@ fn remote_gc_sweeps_only_unreferenced_objects_under_the_remote_blake3_namespace(
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("keep.bin"), b"keep-payload").unwrap();
     assert_ok(&gat(dir, &["add", "keep.bin"]), "gat add keep.bin");
     commit_all(dir, "add keep.bin");
     assert_ok(&gat(dir, &["push"]), "gat push");
-    let kept_oid = LockStore::load_repository(&gat_io::RepositoryLayout::at((dir).to_path_buf()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let kept_oid = only_tracked_oid(dir);
 
     // An orphaned remote object: written directly to the remote's
     // blake3-namespaced key, referenced by no lock at all.

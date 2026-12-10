@@ -1,7 +1,7 @@
 //! History-aware remote-presence status orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer_routes::TransferRoutes;
+use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
@@ -38,12 +38,6 @@ pub struct RemoteStatusOutcome {
     pub checked: usize,
     pub missing: Vec<MissingRemoteObject>,
     pub shallow: bool,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("no remote configured for `{path}`")]
-pub struct MissingRemoteConfigError {
-    pub path: GatPath,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,7 +81,6 @@ pub fn remote_status(
     remote_status_with_desired_operation(&mut desired, request, progress)
 }
 
-#[doc(hidden)]
 pub fn remote_status_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: RemoteStatusRequest<'_>,
@@ -125,17 +118,11 @@ pub fn remote_status_with_desired_operation(
             run_status_window(operation, batch, &mut present, &mut missing, &mut reporting)
         };
     let mut visit = |object: SelectedObject| -> Result<(), RemoteStatusError> {
-        let Some(remote) = routes.resolve(
+        let remote = routes.resolve::<RemoteStatusError>(
             operation.policy(),
             operation.remotes_catalog(),
             &object.representative_path,
-        )?
-        else {
-            return Err(MissingRemoteConfigError {
-                path: object.representative_path,
-            }
-            .into());
-        };
+        )?;
         let key = (remote.id(), object.oid);
         window.record(
             key,

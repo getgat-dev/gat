@@ -1,42 +1,27 @@
 //! The sync engine: idempotent, state-based reconciliation between the
-//! currently checked-out `gat.lock` (desired state), the last successfully
-//! materialized state (`.gat/state/state.sqlite3`, its own row per
-//! working-tree path), and what's actually present on disk (working
-//! state). Same algorithm regardless of what triggered it -- a Git hook,
-//! `gat sync`, or `gat pull` -- so hook handling never needs its own
-//! diffing logic.
+//! checked-out `gat.lock` (desired state), the last materialized state
+//! (`.gat/state/state.sqlite3`, one row per working-tree path), and the
+//! working tree. A Git hook, `gat sync`, and `gat pull` all run the same
+//! algorithm, so hooks need no diffing logic of their own.
 //!
-//! This module exposes only a read-only planning API publicly --
-//! [`plan`], [`SyncPlan`], [`SyncOptions`], [`Validation`], and the
-//! outcome/action types. The one *mutating* entry point,
-//! [`sync_from_snapshot`], takes an already-acquired
-//! [`crate::operation::Operation`] rather than
-//! a bare `Repo`: the orchestration layer acquires an `Operation` through
-//! its repository snapshot service, and this module only ever consumes
-//! one it's handed -- it never acquires acquisition
-//! authority (a `RepoLock`/session/snapshot) itself in production code.
-//! This keeps the dependency direction
-//! strictly one-way: `commands -> engine::workspace::sync`, never the reverse.
+//! [`plan()`] is the read-only planning API. The mutating entry point,
+//! [`sync_from_snapshot`], consumes an already-acquired
+//! [`crate::operation::Operation`] and never acquires repository authority
+//! itself.
 //!
-//! The module is a small coordinator over two focused phases, kept in
-//! their own submodules so the read-only decision procedure stays
-//! independently understandable from the filesystem-mutating application
-//! phase:
-//!
-//! - [`plan`] builds a [`SyncPlan`] by comparing `gat.lock`, the
-//!   materialized state, and the working tree. It never touches disk
-//!   beyond read-only stats/hashes, so `--dry-run` and tests can inspect an
-//!   exact plan before anything is written.
-//! - `execute` applies a `SyncPlan`: it's the only place that mutates the
-//!   working tree, `.git/info/exclude`, and the materialized state file.
+//! - `plan` classifies every selected path by comparing `gat.lock`, the
+//!   materialized state, and the working tree, touching disk only for
+//!   read-only stats and hashes.
+//! - `execute` applies classified actions; it is the only place that mutates
+//!   the working tree and the materialized state.
+//! - `desired_index` keeps the `SQLite` mirror of `gat.lock` current.
 
-#[doc(hidden)]
 pub(crate) mod desired_index;
 mod error;
-#[doc(hidden)]
-pub(crate) mod execute;
-#[doc(hidden)]
+mod execute;
 pub(crate) mod plan;
+#[cfg(test)]
+mod test_fixtures;
 
 use crate::excludes;
 use crate::repository::Repository as Repo;
@@ -57,6 +42,12 @@ pub use error::{
 
 use gat_io::StateStore;
 
+/// Refresh the desired-state mirror from the checked-out `gat.lock`.
+///
+/// # Errors
+///
+/// Fails when the repository lock cannot be acquired, `gat.lock` is
+/// unreadable or invalid, or the state database fails.
 #[doc(hidden)]
 pub fn refresh_desired_index(
     repo: &Repo,
@@ -245,11 +236,25 @@ pub enum SyncAction {
     },
 }
 
+impl SyncAction {
+    #[must_use]
+    pub const fn path(&self) -> &gat_core::lexical_path::GatPath {
+        match self {
+            Self::Materialize(entry) | Self::Replace(entry) | Self::Rematerialize(entry) => {
+                &entry.path
+            }
+            Self::Remove(path)
+            | Self::MissingObject { path, .. }
+            | Self::Corrupted { path, .. } => path,
+            Self::Conflict(resolution) => resolution.path(),
+        }
+    }
+}
+
 /// Ordered actions needed to reconcile the working tree with `gat.lock`.
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     pub actions: Vec<SyncAction>,
-    pub(crate) validated_state_mutations: Vec<gat_io::StateMutation>,
 }
 
 /// Receives one classified reconciliation decision at a time, in the
@@ -258,19 +263,38 @@ pub struct SyncPlan {
 /// being collected into a complete [`SyncPlan`] or applied immediately --
 /// only which [`PlanSink`] implementation it was handed.
 ///
-/// - [`plan::CollectPlanSink`] reconstructs a complete [`SyncPlan`], for
-///   the read-only planning API (`plan()`/`--dry-run`) and any caller that
-///   genuinely needs the whole plan for inspection.
+/// - `plan::CollectPlanSink` collects a complete [`SyncPlan`] for the
+///   read-only planning API.
 /// - [`execute::ExecutePlanSink`] applies each action (and persists each
-///   stat refresh) as it arrives, in bounded batches, for the mutating
-///   `Validation::Validate` sync path -- the same bounded plan/apply shape
-///   `Validation::TrustState`'s dirty-row streaming fast path already uses.
+///   stat refresh) as it arrives, in bounded batches, for mutating sync.
+/// - [`execute::DryRunPlanSink`] tallies a preview outcome.
 pub(crate) trait PlanSink {
     /// Consume one classified action, in merge order.
     fn action(&mut self, action: SyncAction) -> Result<()>;
-    /// Consume one validated stat-proof refresh discovered while planning
-    /// (see [`SyncPlan::validated_state_mutations`]).
+    /// Consume one validated stat-proof refresh discovered while planning,
+    /// for a path that needs no action.
     fn state_mutation(&mut self, mutation: gat_io::StateMutation) -> Result<()>;
+}
+
+/// What kept a desired file from being published. Gat never removes it, even
+/// under `--force`: it may hold data gat does not manage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Obstruction {
+    /// A directory occupies the path and still holds entries after this run's
+    /// removals.
+    Directory,
+    /// A non-directory, such as an unmanaged file, occupies one of the path's
+    /// parent directories.
+    Ancestor,
+}
+
+impl Obstruction {
+    const fn from_worktree(obstruction: gat_io::WorktreeObstruction) -> Self {
+        match obstruction {
+            gat_io::WorktreeObstruction::Directory => Self::Directory,
+            gat_io::WorktreeObstruction::Ancestor => Self::Ancestor,
+        }
+    }
 }
 
 /// Summary of what a sync run did, or would do under `--dry-run`.
@@ -285,6 +309,10 @@ pub struct SyncOutcome {
     /// the on-disk representation (copy/reflink/hardlink/symlink).
     pub rematerialized: usize,
     pub conflicts: Vec<gat_core::lexical_path::GatPath>,
+    /// Desired paths left unpublished, in path order, because something gat
+    /// does not manage is in the way. Unlike `conflicts`, `--force` cannot
+    /// resolve these.
+    pub obstructed: Vec<(gat_core::lexical_path::GatPath, Obstruction)>,
     pub missing: Vec<(gat_core::lexical_path::GatPath, Oid)>,
     /// Paths where the working file diverged *and* the cache object gat
     /// would have replaced it with is itself corrupted -- not fixable by
@@ -294,7 +322,7 @@ pub struct SyncOutcome {
     pub dry_run: bool,
     /// Whether the gat-managed block in `.git/info/exclude` changed (or,
     /// under `--dry-run`, would change) to match `gat.lock`. Computed from
-    /// `gat.lock` alone, independent of `conflicts`/`missing`/`corrupted`
+    /// `gat.lock` alone, independent of the unresolved paths
     /// above -- excludes describe what gat manages, not whether every file
     /// was actually materialized.
     pub excludes_changed: bool,
@@ -318,21 +346,10 @@ impl SyncOutcome {
 impl SyncOutcome {
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        self.conflicts.is_empty() && self.missing.is_empty() && self.corrupted.is_empty()
-    }
-
-    /// Fold `other` (one chunk's outcome, from the dirty-row streaming
-    /// fast path in [`sync`]) into `self`. Counters add and per-path
-    /// `Vec`s concatenate; `dry_run`/`excludes_changed`/`excludes_count`
-    /// are set by the caller afterward and are untouched here.
-    fn merge(&mut self, other: Self) {
-        self.materialized += other.materialized;
-        self.replaced += other.replaced;
-        self.removed += other.removed;
-        self.rematerialized += other.rematerialized;
-        self.conflicts.extend(other.conflicts);
-        self.missing.extend(other.missing);
-        self.corrupted.extend(other.corrupted);
+        self.conflicts.is_empty()
+            && self.obstructed.is_empty()
+            && self.missing.is_empty()
+            && self.corrupted.is_empty()
     }
 }
 
@@ -354,12 +371,32 @@ pub fn plan(
 /// Reconcile a fixture repository using a fresh operation snapshot.
 #[cfg(test)]
 pub(crate) fn sync(repo: &Repo, opts: &SyncOptions) -> Result<SyncOutcome> {
+    sync_in_session(repo, opts, crate::session::Session::for_test())
+}
+
+/// Like [`sync`], with test-chosen resource bounds instead of the production
+/// defaults.
+#[cfg(test)]
+pub(crate) fn sync_with_limits(
+    repo: &Repo,
+    opts: &SyncOptions,
+    limits: crate::limits::ExecutionLimits,
+) -> Result<SyncOutcome> {
+    sync_in_session(repo, opts, crate::session::Session::with_limits(limits))
+}
+
+#[cfg(test)]
+fn sync_in_session(
+    repo: &Repo,
+    opts: &SyncOptions,
+    session: crate::session::Session,
+) -> Result<SyncOutcome> {
     let cfg = repo.load_config().expect("load test repository config");
-    let desired_revision = crate::repository_state::current_desired_revision(repo)
+    let desired_revision = repo
+        .current_desired_revision()
         .expect("observe test desired revision");
     let snapshot = crate::snapshot::Snapshot::new(repo.snapshot_input(cfg, desired_revision))
         .expect("build test operation snapshot");
-    let session = crate::session::Session::for_test();
     let mut operation = crate::operation::Operation::new(repo, snapshot, session);
     sync_from_snapshot(&mut operation, opts, None)
 }
@@ -371,28 +408,21 @@ fn set_phase(progress: Option<&ProgressHandle>, activity: ProgressActivity) {
 }
 
 /// Reconcile the working tree with `gat.lock` on an already-acquired
-/// [`crate::operation::Operation`]: the sole *mutating* entry point
-/// `engine::workspace::sync` exposes, and the one every real command
-/// (`gat sync`, `gat pull`, every installed Git hook) ultimately calls,
-/// dispatching to a strictly read-only planning path for `--dry-run` or
-/// the single-mutation-gate path otherwise. The orchestration layer
-/// acquires the `Operation` via its repository snapshot service; this function only ever
-/// consumes one it's handed -- it never acquires acquisition authority
-/// itself.
+/// [`crate::operation::Operation`]: the sole mutating entry point, used by
+/// `gat sync`, `gat pull`, and every installed Git hook.
 ///
-/// `--dry-run` never acquires [`gat_io::RepoLock`]/mutation
-/// authority: it reads directly through
-/// [`crate::operation::Operation`]. A real
-/// (non-dry-run) reconciliation instead calls
-/// `crate::operation::Operation::mutate` -- the one mutation
-/// gate, and only proceeds with the
-/// returned, already-revision-validated
-/// `crate::mutation::MutationGuard` if that succeeds. One
-/// top-level sync/pull/repair operation reuses the same `Operation`, so it
-/// observes one coherent generation and one coherent session end to end,
-/// including across the second
-/// `sync_from_snapshot` call a repair-capable sync makes for post-repair
-/// reconciliation.
+/// `--dry-run` plans read-only and never acquires mutation authority. A real
+/// reconciliation proceeds only through `Operation::mutate`, the single
+/// mutation gate, which revalidates the captured desired revision. Callers
+/// reuse one `Operation` across a repair-capable sync's two calls, so both
+/// observe one coherent generation and session.
+///
+/// # Errors
+///
+/// Fails when mutation authority, the desired or materialized state, the
+/// cache, the working tree, or `.git/info/exclude` cannot be read or
+/// updated. Per-path conflicts, missing objects, and corruption are reported
+/// in [`SyncOutcome`] instead.
 pub fn sync_from_snapshot(
     operation: &mut crate::operation::Operation<'_>,
     opts: &SyncOptions,
@@ -405,18 +435,11 @@ pub fn sync_from_snapshot(
     execute_mutating_sync(&mut guard, opts, progress)
 }
 
-/// `--dry-run`'s strict read-only planning path: never
-/// registers cache usage, never creates/opens-for-write the
-/// materialized-state `SQLite` database, and never persists an incremental
-/// refresh of the desired-lock mirror. A materialized-state database that
-/// doesn't exist yet (or is on an outdated schema that a normal open would
-/// discard and rebuild anyway) is simply treated as empty rather than
-/// created -- see `StateStore::open_if_exists` and
-/// `plan::plan_with_store`'s `Option<&StateStore>`. Takes only an
-/// [`crate::operation::Operation`] -- no
-/// [`gat_io::RepoLock`], no `crate::mutation::MutationGuard`
-/// -- because it is read-only by construction and must never acquire
-/// mutation authority it doesn't need.
+/// `--dry-run`'s read-only path: it never registers cache usage, creates or
+/// writes the materialized-state database, or persists a desired-mirror
+/// refresh. A missing or outdated state database counts as empty (see
+/// `StateStore::open_if_exists`), and the desired side comes from a freshly
+/// loaded `gat.lock`.
 fn plan_dry_run(
     operation: &mut crate::operation::Operation<'_>,
     opts: &SyncOptions,
@@ -429,30 +452,18 @@ fn plan_dry_run(
 
     set_phase(progress, ProgressActivity::LoadingMaterializedState);
     let store = StateStore::open_if_exists(repo.layout())?;
-    // `gat system repair state` can destructively reset the
-    // materialized ledger without being able to prove it still
-    // reflects the working tree, recording that
-    // condition directly in the database it just rebuilt
-    // (`reconciliation_meta.validation_required`) rather than a
-    // separate marker file; while it's set, `Validation::TrustState`
-    // must not bypass working-tree validation, so it's transparently
-    // downgraded to `Validation::Validate` here rather than trusting a
-    // ledger gat itself just admitted it can't vouch for. Consulting
-    // the already-open store's cached flag costs nothing beyond the
-    // open this read-only path already does.
+    // `gat system repair state` can rebuild the materialized ledger without
+    // proving it reflects the working tree and records that in the database.
+    // While the flag is set, trust-state reconciliation must validate.
     let policy = opts
         .policy
         .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
     set_phase(progress, ProgressActivity::LoadingTrackedState);
     let desired_lock = LockStore::load_repository(repo.layout())?;
     set_phase(progress, ProgressActivity::ValidatingWorkingTree);
-    // Tally directly through `DryRunPlanSink`
-    // instead of collecting a complete `SyncPlan` (`plan::plan_with_store`
-    // + `execute::execute_with_store`) purely to throw it away after one
-    // pass -- `--rematerialize --dry-run` on a large, entirely clean
-    // repository would otherwise retain one `SyncAction::Rematerialize`
-    // per selected path just to count them.
-    let mut sink = execute::DryRunPlanSink::new(opts.force);
+    // Tally while streaming: collecting a plan would retain one action per
+    // selected path (every path under `--rematerialize`) just to count it.
+    let mut sink = execute::DryRunPlanSink::new(repo, opts.force);
     session
         .cache_session_mut()
         .sync_scoped_cache(cache_root, |cache| {
@@ -470,7 +481,7 @@ fn plan_dry_run(
             )
         })?;
     set_phase(progress, ProgressActivity::PlanningChanges);
-    let mut outcome = sink.finish();
+    let mut outcome = sink.finish()?;
     let excludes_status =
         excludes::sync_from_lock_with_config(repo, &desired_lock, true, cfg).map_err(Box::new)?;
     outcome.excludes_changed = excludes_status.changed;
@@ -478,42 +489,23 @@ fn plan_dry_run(
     Ok(outcome)
 }
 
-/// The mutating reconciliation phase requires
-/// an already lock-held, revision-validated
-/// `crate::mutation::MutationGuard` rather than independently
-/// accepting a `Repo`, config/snapshot pieces, session/cache handles, a
-/// revision value, or an optional lock -- the guard is the *only* way to
-/// reach this function's config/objects-dir/link-modes/limits/cache, and
-/// constructing one (`Operation::mutate`) already proved this operation's
-/// captured desired revision still matches the repository's current
-/// canonical desired state before this function ever runs.
+/// The mutating reconciliation phase. The lock-held, revision-validated
+/// `crate::mutation::MutationGuard` is its only source of configuration,
+/// cache, and limits.
 fn execute_mutating_sync(
     guard: &mut crate::mutation::MutationGuard<'_, '_>,
     opts: &SyncOptions,
     progress: Option<&gat_core::progress::ProgressHandle>,
 ) -> Result<SyncOutcome> {
-    // `repo` alone (unlike `snapshot`/`session`) does not borrow `guard`
-    // itself -- `Operation::repo` returns the `&'repo Repo` the operation
-    // was built from, independent of `guard`'s own borrow -- so it can be
-    // read before `split_for_sync()`'s mutable borrow of `guard` begins,
-    // leaving `guard` free for the single `require_desired_identity` call
-    // below.
+    // `Operation::repo` returns the operation's `&'repo Repo`, independent
+    // of the guard borrow, so the guard stays free for the identity check.
     let repo = guard.operation().repo();
     set_phase(progress, ProgressActivity::LoadingMaterializedState);
     let mut store = StateStore::open(repo.layout())?;
 
-    // Single refresh point:
-    // both reconciliation branches below need the desired mirror refreshed
-    // before they can stream from it, but unlike before, that refresh now
-    // happens exactly once, here, before either branch begins mutating
-    // anything -- and its returned `CanonicalDesiredIdentity` is checked
-    // against this guard's already-lock-revalidated `DesiredRevision`
-    // immediately afterward. A mismatch (a concurrent `gat.lock` write
-    // this guard's own lock-acquisition somehow didn't observe, or a
-    // `refresh()` bug) is rejected right here, before any
-    // worktree/materialized mutation, rather than only after one branch
-    // already started applying actions from a view of desired state that
-    // was never actually proven to match.
+    // Both branches below stream from the desired mirror. Refresh it once
+    // and prove it matches the guard's revalidated revision before any
+    // working-tree or materialized-state mutation.
     set_phase(progress, ProgressActivity::LoadingTrackedState);
     let refreshed = desired_index::refresh(repo, &mut store)?;
     guard
@@ -527,70 +519,54 @@ fn execute_mutating_sync(
     let sync_window = session.limits().sync.dirty_window.get();
     let merge_window = session.limits().sync.merge_window;
 
-    // Same validation-required downgrade as the dry-run path above, but
-    // reading the flag this store already loaded when it opened, so this
-    // adds no extra query/filesystem operation to the normal sync path.
+    // Same rebuilt-ledger downgrade as the dry-run path; the flag was loaded
+    // when the store opened.
     let policy = opts.policy.for_ledger(store.validation_required());
     let validation = policy.validation();
 
-    // Reconciliation fast path: any unfiltered *or* path/glob-scoped
-    // `Validation::TrustState` sync is exactly the case the single-state-row
-    // `state` mirror (see `desired_index::refresh`) was built to
-    // accelerate. Path scope is applied as a lexical range directly
-    // against the dirty partial index (`dirty_rows_in_scope_after`);
-    // include/exclude globs are applied in Rust (`GlobFilter`, kept
-    // authoritative -- no SQL glob translation) against just the dirty
-    // candidates in scope, never against the full repository.
-    //
-    // Dirty rows are streamed in bounded, keyset-paginated chunks (the
-    // configured `sync_dirty_window`, `crate::limits::SyncLimits::dirty_window`)
-    // rather than loaded/planned/applied all at once: a
-    // fresh sync of a huge repo would otherwise hold every dirty row plus
-    // every corresponding `SyncAction` in memory simultaneously. Each
-    // chunk's actions are applied (and their materialized-state changes
-    // batched/flushed -- see `execute::apply_actions`) before the next
-    // chunk is even fetched, so peak memory and the SQLite batch size are
-    // both bounded independent of how many paths are dirty overall.
+    // Trust-state fast path: plan only the dirty rows of the desired mirror.
+    // The path scope is a lexical range over the dirty index; selection
+    // globs are matched in Rust against just those candidates. Rows stream
+    // in keyset-paginated chunks of `SyncLimits::dirty_window`, and each
+    // chunk is applied before the next is fetched, so memory stays bounded
+    // regardless of how many paths are dirty. All chunks share one execution
+    // sink, so a publication obstructed by a directory can wait for removals
+    // from a later chunk; it writes through a second connection while
+    // `store` pages the dirty rows.
     if validation == Validation::TrustState {
         let scope = opts.selection.scope_path();
-        let mut outcome = SyncOutcome::default();
-        session
+        let mut write_store = StateStore::open(repo.layout())?;
+        let mut outcome = session
             .cache_session_mut()
-            .sync_scoped_cache(cache_root, |cache| -> Result<()> {
-                let mut after: Option<gat_core::lexical_path::GatPath> = None;
-                loop {
-                    let rows =
-                        store.dirty_rows_in_scope_after(scope, after.as_ref(), sync_window)?;
-                    if rows.is_empty() {
-                        break;
-                    }
-                    #[cfg(any(test, feature = "test-support"))]
-                    test_support::record_dirty_rows(rows.len());
-                    after = Some(rows[rows.len() - 1].path.clone());
-                    let actions = plan::plan_from_dirty_rows(cache, rows, &opts.selection)?;
-                    let chunk_plan = SyncPlan {
-                        actions,
-                        validated_state_mutations: Vec::new(),
-                    };
-                    set_phase(progress, ProgressActivity::ApplyingChanges);
-                    let chunk_outcome = execute::apply_actions(
-                        repo, cache, mode, &mut store, chunk_plan, opts.force,
-                    )?;
-                    outcome.merge(chunk_outcome);
-                }
-                Ok(())
+            .sync_scoped_cache(cache_root, |cache| {
+                execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, opts.force).run(
+                    |sink| {
+                        let mut after: Option<gat_core::lexical_path::GatPath> = None;
+                        loop {
+                            let rows = store.dirty_rows_in_scope_after(
+                                scope,
+                                after.as_ref(),
+                                sync_window,
+                            )?;
+                            if rows.is_empty() {
+                                break;
+                            }
+                            #[cfg(any(test, feature = "test-support"))]
+                            test_support::record_dirty_rows(rows.len());
+                            after = Some(rows[rows.len() - 1].path.clone());
+                            let actions = plan::plan_from_dirty_rows(cache, rows, &opts.selection)?;
+                            set_phase(progress, ProgressActivity::ApplyingChanges);
+                            for action in actions {
+                                sink.action(action)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
             })?;
 
-        // Exclude fast path:
-        // `.git/info/exclude`'s gat-managed block depends only on the
-        // desired lock set's content identity
-        // (`store.desired_fingerprint()`, maintained incrementally by
-        // `desired_index::refresh`) and `git.ignore_patterns` -- never on
-        // `opts.path`/`include`/`exclude`, which only scope which paths
-        // *this* sync touches on disk, not what gat manages overall. The
-        // shared coordinator proves this without ever constructing the
-        // full desired `Lock`, and without a full desired-path stream
-        // unless its own stat/content proof tiers both miss.
+        // The managed exclude block depends on the whole desired set and
+        // `git.ignore_patterns`, never on this run's selection.
         let status =
             excludes::sync_from_store_fast_path(repo, &mut store, cfg).map_err(Box::new)?;
         outcome.excludes_changed = status.changed;
@@ -598,24 +574,12 @@ fn execute_mutating_sync(
         return Ok(outcome);
     }
 
-    // `Validation::Validate`'s full desired/materialized merge (unlike the
-    // `TrustState` dirty-row fast path above) still walks every managed
-    // path, but it avoids doing so from a freshly parsed
-    // `gat.lock`: once the desired mirror is refreshed, planning streams
-    // desired rows straight from SQLite, so a warm validated sync reads
-    // zero `gat.lock` bytes on the planning hot path.
+    // Validation walks every selected path, streaming desired rows from the
+    // refreshed mirror rather than reparsing `gat.lock`. Each classified
+    // action is applied as it arrives. The sink writes through a second
+    // connection because `store` stays borrowed by the streaming reads; WAL
+    // lets one writer and readers share the database.
     set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-    // Bounded plan/apply: the merge streams each classified
-    // action straight into `ExecutePlanSink`, which applies it to the
-    // working tree and persists its materialized-state delta in the same
-    // bounded batches used for collected plans -- unlike the
-    // dry-run path above, this never collects a complete `SyncPlan` in
-    // memory first. The sink writes through its own, separately opened
-    // `StateStore` connection (SQLite WAL already lets one writer
-    // and one reader share the same database file) rather than `store`
-    // itself, since `store` stays borrowed read-only for the whole merge
-    // below (streaming desired/materialized rows) and Rust can't hand out
-    // a `&mut` to the same value at the same time.
     let mut write_store = StateStore::open(repo.layout())?;
     let mut outcome = session
         .cache_session_mut()
@@ -638,28 +602,15 @@ fn execute_mutating_sync(
         excludes::sync_from_store_fast_path(repo, &mut store, cfg).map_err(Box::new)?;
     outcome.excludes_changed = excludes_status.changed;
     outcome.excludes_count = excludes_status.count;
-    // A full, unrestricted, *clean* `Validation::Validate` sync has just
-    // reconciled every managed path against the working tree with nothing
-    // left unresolved, so it re-establishes the materialized ledger as
-    // trustworthy even if an earlier `gat system repair state` reset it
-    // without proof -- clear the persisted flag so `Validation::TrustState`
-    // may resume trusting it. A path/glob-scoped sync only reconciles part
-    // of the tree, and an outstanding conflict/missing/corrupted path means
-    // reconciliation didn't actually finish -- both deliberately leave the
-    // flag in place.
-    if validation == Validation::Validate
-        && opts.selection.is_unrestricted()
-        && outcome.is_clean()
-        && store.validation_required()
-    {
+    // Only a clean, unrestricted validated sync has proven every managed
+    // path, re-establishing the ledger as trustworthy.
+    if opts.selection.is_unrestricted() && outcome.is_clean() && store.validation_required() {
         store.set_validation_required(false)?;
     }
     Ok(outcome)
 }
 
-/// `Validation::TrustState` dirty-row cursor instrumentation, colocated
-/// with the loop it measures -- mirrors
-/// the merge-buffer high-water counter.
+/// Instrumentation for the trust-state dirty-row cursor.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::cell::Cell;
@@ -687,6 +638,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::test_fixtures::{repo_at, track};
     use super::*;
     use crate::repository_mutation::load_materialized_for_test;
     use crate::test_harness::git_repo;
@@ -701,23 +653,6 @@ mod tests {
         }
     }
 
-    fn track(repo: &Repo, path: &str, content: &[u8]) -> Entry {
-        let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        let (ingested, _) = repo
-            .resolved_cache_root()
-            .unwrap()
-            .writer()
-            .ingest(content)
-            .unwrap();
-        let oid = ingested.oid;
-        lock.upsert(GatPath::parse_canonical(path).unwrap(), ingested.oid);
-        repo.save_lock(&lock).unwrap();
-        Entry {
-            path: gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
-            oid,
-        }
-    }
-
     /// `gat sync --dry-run` on a repo that has never been
     /// synced yet must never create the materialized-state `SQLite`
     /// database as a side effect of merely
@@ -727,9 +662,7 @@ mod tests {
     #[test]
     fn sync_dry_run_never_creates_the_materialized_state_database() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
 
         let outcome = sync(
@@ -760,9 +693,7 @@ mod tests {
     #[test]
     fn sync_dry_run_reads_but_never_mutates_an_existing_materialized_state_database() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let database = tmp.path().join(".gat/state/state.sqlite3");
@@ -792,16 +723,10 @@ mod tests {
         );
     }
 
-    /// Characterization test: `sync()` (the actual cache-materializing
-    /// entry point used by `gat sync`/`gat pull`/hooks) does register this
-    /// repo, at that explicit boundary rather than as a side effect of
-    /// resolving `objects_dir()`.
     #[test]
     fn repeated_sync_is_a_no_op() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
 
@@ -810,25 +735,16 @@ mod tests {
         assert!(outcome.did_nothing());
     }
 
-    /// A warm, unscoped `Validation::Validate` (the default) sync must not
-    /// *read* `gat.lock`'s content at all: once the desired mirror is
-    /// refreshed, the equivalent `Lock` used for planning/excludes is
-    /// read back out of `SQLite` (`StateStore::load_desired_as_lock`),
-    /// never re-parsed from the authoritative file. Stripping all
-    /// permissions from `gat.lock` after warm-up -- so `stat` still
-    /// succeeds (proving the mirror is still refreshed) but `open`/`read`
-    /// would fail -- and asserting a clean, unscoped default sync still
-    /// succeeds as a no-op is a strong proxy for "zero `gat.lock` bytes
-    /// read" without instrumenting file I/O directly.
+    /// A warm validated sync streams desired rows from the refreshed mirror
+    /// and must not read `gat.lock` content. Revoking read permission keeps
+    /// `stat` working while any `open` would fail.
     #[cfg(unix)]
     #[test]
     fn warm_validated_sync_does_not_read_gat_lock_content() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -858,27 +774,16 @@ mod tests {
         Guard(path)
     }
 
-    /// Both `Validation::
-    /// Validate` (exercised here, and the default per
-    /// `validation_defaults_to_validate` below) and `Validation::
-    /// TrustState` call the exact same shared
-    /// `excludes::sync_from_store_fast_path` coordinator (see its call
-    /// sites above), so a warm default sync must take the identical
-    /// zero-content-read tier-1 fast path for `.git/info/exclude` that
-    /// `TrustState` does -- not merely skip `gat.lock`, which the sibling
-    /// test above already covers for the desired-shard side. Revokes
-    /// read permission on `.git/info/exclude` itself (its stat still
-    /// succeeds under `chmod 0`, only a real `open`+`read` would fail) and
-    /// asserts a further default sync still succeeds as a no-op.
+    /// A warm validated sync must confirm `.git/info/exclude` from its stat
+    /// proof alone. Revoking read permission keeps `stat` working while any
+    /// `open` would fail.
     #[cfg(unix)]
     #[test]
     fn warm_validated_sync_does_not_read_git_info_exclude_content() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -924,9 +829,7 @@ mod tests {
     #[test]
     fn trust_state_is_downgraded_to_validate_while_validation_required_is_set() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -979,9 +882,7 @@ mod tests {
     #[test]
     fn standalone_planning_does_not_create_the_materialized_ledger() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "file.bin", b"data");
         assert!(StateStore::open_if_exists(repo.layout()).unwrap().is_none());
         let planned = plan(
@@ -1005,9 +906,7 @@ mod tests {
     #[test]
     fn a_full_validated_sync_clears_the_validation_required_flag() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -1016,14 +915,7 @@ mod tests {
             .set_validation_required(true)
             .unwrap();
 
-        sync(
-            &repo,
-            &SyncOptions {
-                policy: ReconciliationPolicy::default(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        sync(&repo, &SyncOptions::default()).unwrap();
 
         assert!(
             !StateStore::open(repo.layout())
@@ -1041,9 +933,7 @@ mod tests {
     #[test]
     fn clean_sync_records_an_exclude_fingerprint_matching_current_desired_state() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
 
         sync(&repo, &trust_state_opts()).unwrap();
@@ -1070,41 +960,24 @@ mod tests {
         assert_eq!(outcome.count, 1);
     }
 
-    /// A warmed clean sync's exclude fast path must not read the
-    /// contents of `.git/info/exclude` at all once a stat match has been
-    /// recorded -- reading/hashing the whole file on every sync would
-    /// make it O(N) again, since the default managed block contains one
-    /// exact rule per tracked path. Proven here by making the file
-    /// unreadable (but still stat-able) and asserting the clean sync
-    /// still succeeds and reports no change.
+    /// The trust-state counterpart of the validated exclude test above:
+    /// reading the whole file on every sync would be O(tracked paths).
     #[test]
     #[cfg(unix)]
     fn clean_sync_does_not_read_the_exclude_file_once_its_stat_is_safely_unchanged() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
-
         sync(&repo, &trust_state_opts()).unwrap();
-        // The first sync's post-write proof describes exactly the bytes
-        // just written, so it's immediately trusted outright for the
-        // next sync's stat-only check.
-        let exclude_path = tmp.path().join(".git/info/exclude");
 
-        let mut perms = std::fs::metadata(&exclude_path).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&exclude_path, perms).unwrap();
+        let exclude_path = tmp.path().join(".git/info/exclude");
+        std::fs::set_permissions(&exclude_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let restore = scopeguard(&exclude_path);
 
         let outcome = sync(&repo, &trust_state_opts()).unwrap();
-
-        // Restore permissions regardless of the assertion outcome so
-        // cleanup doesn't fail.
-        let mut perms = std::fs::metadata(&exclude_path).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&exclude_path, perms).unwrap();
+        drop(restore);
 
         assert!(!outcome.excludes_changed);
     }
@@ -1116,9 +989,7 @@ mod tests {
     #[test]
     fn sync_regenerates_excludes_after_ignore_patterns_change_alone() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "data/a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let before = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1147,9 +1018,7 @@ mod tests {
     #[test]
     fn sync_rewrites_info_exclude_after_it_was_deleted_between_clean_syncs() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let exclude_path = tmp.path().join(".git/info/exclude");
@@ -1170,9 +1039,7 @@ mod tests {
     #[test]
     fn sync_repairs_an_externally_modified_managed_block() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let exclude_path = tmp.path().join(".git/info/exclude");
@@ -1191,11 +1058,7 @@ mod tests {
     #[test]
     fn concurrent_sync_attempts_do_not_corrupt_state() {
         let tmp = git_repo();
-        let repo = std::sync::Arc::new(
-            crate::Invocation::from_pairs([] as [(&str, &str); 0])
-                .unwrap()
-                .repository_at(tmp.path().to_path_buf()),
-        );
+        let repo = std::sync::Arc::new(repo_at(&tmp));
         for i in 0..20 {
             track(
                 &repo,
@@ -1279,24 +1142,14 @@ mod tests {
         ingested
     }
 
-    /// A fresh sync with more dirty paths than one configured
-    /// `sync_dirty_window` must still materialize/persist every path
-    /// correctly -- the streaming fast path in `sync()` fetches, plans,
-    /// and applies dirty rows in several bounded chunks rather than one
-    /// `Vec` covering everything, and each chunk's materialized-state
-    /// changes are batched/flushed independently
-    /// (`execute::apply_actions`/`PendingBatch`). This exercises the
-    /// keyset pagination across a chunk boundary and the batch flush
-    /// boundary together, end to end. Uses a small, explicit
-    /// `dirty_window` (rather than the production default) and roughly 7
-    /// paths sharing one ingested object/oid, crossing multiple dirty
-    /// chunks without thousands of ingests/materializations.
+    /// A fresh trust-state sync spanning several dirty-row chunks must
+    /// materialize and persist every path, exercising keyset pagination
+    /// and per-chunk flushing together. Paths share one object to keep the
+    /// fixture small.
     #[test]
     fn fresh_sync_beyond_one_dirty_chunk_materializes_every_path() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let dirty_window = 3;
         limits.sync.dirty_window = std::num::NonZeroUsize::new(dirty_window).unwrap();
@@ -1317,7 +1170,7 @@ mod tests {
         }
         repo.save_lock(&lock).unwrap();
 
-        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits);
+        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
         assert!(outcome.is_clean());
 
@@ -1335,7 +1188,7 @@ mod tests {
         assert!(!store.has_dirty().unwrap());
 
         // A second sync must be a true no-op.
-        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits);
+        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits).unwrap();
         assert!(outcome.did_nothing());
     }
 
@@ -1343,9 +1196,7 @@ mod tests {
     #[test]
     fn planner_failure_flushes_mutations_from_an_earlier_window() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         track(&repo, "a.bin", b"first");
         let second = track(&repo, "z.bin", b"second");
         let object = repo
@@ -1359,7 +1210,7 @@ mod tests {
         // action ever reaches the execution sink.
         std::os::unix::fs::symlink(parent.file_name().unwrap(), parent).unwrap();
         let cfg = repo.load_config().unwrap();
-        let revision = crate::repository_state::current_desired_revision(&repo).unwrap();
+        let revision = repo.current_desired_revision().unwrap();
         let snapshot = crate::snapshot::Snapshot::new(repo.snapshot_input(cfg, revision)).unwrap();
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(1).unwrap();
@@ -1382,50 +1233,14 @@ mod tests {
         assert!(!tmp.path().join("z.bin").exists());
     }
 
-    /// Builds an [`crate::operation::Operation`] for `repo`
-    /// using explicit `limits` instead of production defaults, mirroring
-    /// the same coherent snapshot/session acquisition
-    /// [`crate::repo_snapshot::acquire_operation_without_desired_state`]
-    /// performs (but with test-chosen `limits` instead of
-    /// `ExecutionLimits`'s production default), so tests can exercise
-    /// independently-tuned resource bounds through the real
-    /// `sync_from_snapshot` entry point rather than a parallel test-only
-    /// sync path.
-    fn sync_with_limits(
-        repo: &Repo,
-        opts: &SyncOptions,
-        limits: crate::limits::ExecutionLimits,
-    ) -> SyncOutcome {
-        let cfg = repo.load_config().unwrap();
-        let desired_revision = {
-            let _guard = repo.acquire_configuration_lock().unwrap();
-            crate::repository_state::current_desired_revision(repo).unwrap()
-        };
-        let snapshot =
-            crate::snapshot::Snapshot::new(repo.snapshot_input(cfg, desired_revision)).unwrap();
-        let session = crate::session::Session::with_limits(limits);
-        let mut operation = crate::operation::Operation::new(repo, snapshot, session);
-        sync_from_snapshot(&mut operation, opts, None).unwrap()
-    }
-
-    /// `sync_dirty_window` and
-    /// `sync_merge_window` are independently configurable resources --
-    /// retuning one must never silently retune the other, or the number
-    /// of dirty/merge chunks a sync performs. Uses deliberately different
-    /// tiny values for each window (distinct from every other
-    /// [`crate::limits::ExecutionLimits`] field) and asserts a
-    /// `Validation::TrustState` sync, which only exercises the dirty-row
-    /// cursor and never the desired/materialized merge, still correctly
-    /// materializes a fixture sized against `sync_merge_window` rather
-    /// than `sync_dirty_window` -- proving the merge window has no
-    /// influence on this path at all, and vice versa in the paired
-    /// `Validation::Validate` test below.
+    /// `sync_dirty_window` and `sync_merge_window` tune independently: a
+    /// `Validation::TrustState` sync uses only the dirty-row cursor, so a
+    /// fixture spanning several dirty windows but below one merge window
+    /// must still materialize completely.
     #[test]
     fn sync_dirty_window_and_merge_window_tune_independently_under_trust_state() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(3).unwrap();
         limits.sync.merge_window = std::num::NonZeroUsize::new(11).unwrap();
@@ -1445,7 +1260,7 @@ mod tests {
         }
         repo.save_lock(&lock).unwrap();
 
-        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits);
+        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
         assert!(outcome.is_clean());
         for i in 0..count {
@@ -1456,18 +1271,12 @@ mod tests {
         }
     }
 
-    /// `Validation::TrustState`'s dirty-row
-    /// cursor must never retain more than one configured
-    /// `sync_dirty_window` of rows at a time, even for a fixture spanning
-    /// several dirty chunks -- proving the memory-instrumentation
-    /// dimension for this resource, mirroring the existing merge-buffer
-    /// high-water assertion.
+    /// The trust-state dirty-row cursor never retains more than one
+    /// `sync_dirty_window` of rows, even across several chunks.
     #[test]
     fn sync_dirty_window_high_water_never_exceeds_the_configured_window() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(4).unwrap();
         let count = limits.sync.dirty_window.get() * 5 + 1;
@@ -1480,7 +1289,7 @@ mod tests {
         }
         repo.save_lock(&lock).unwrap();
 
-        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits);
+        let outcome = sync_with_limits(&repo, &trust_state_opts(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
         assert!(
             test_support::dirty_rows_high_water() <= limits.sync.dirty_window.get(),
@@ -1490,17 +1299,14 @@ mod tests {
         );
     }
 
-    /// the desired/materialized merge (governed by `sync_merge_window`)
-    /// with a fixture sized against the *dirty* window instead, proving
-    /// `sync_dirty_window` has no bearing on the merge path either --
-    /// together the two tests show changing one resource cannot silently
-    /// retune the other's effective chunking.
+    /// The `Validation::Validate` counterpart of the test above: the
+    /// desired/materialized merge (governed by `sync_merge_window`) with a
+    /// fixture sized against the merge window proves `sync_dirty_window`
+    /// has no bearing on the merge path.
     #[test]
     fn sync_dirty_window_and_merge_window_tune_independently_under_validate() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(11).unwrap();
         limits.sync.merge_window = std::num::NonZeroUsize::new(3).unwrap();
@@ -1514,7 +1320,7 @@ mod tests {
         }
         repo.save_lock(&lock).unwrap();
 
-        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits);
+        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
         assert!(outcome.is_clean());
         for i in 0..count {
@@ -1525,22 +1331,13 @@ mod tests {
         }
     }
 
-    /// The mutating `Validation::Validate` path streams the full
-    /// desired/materialized merge into `ExecutePlanSink` (see
-    /// `plan::MergeBuffer`), flushing whenever its buffered rows reach a
-    /// configured `sync_merge_window` (`plan::MergeBuffer::merge_window`)
-    /// -- this must still materialize and durably persist every path
-    /// across more than one such boundary, exactly as the `TrustState`
-    /// dirty-chunk path does above. Uses a small, explicit `merge_window`
-    /// (rather than the production default) and roughly 7 paths sharing
-    /// one ingested object/oid, crossing multiple merge batches without
-    /// thousands of ingests/materializations.
+    /// A fresh validated sync spanning several merge windows must
+    /// materialize and durably persist every path. Paths share one object
+    /// to keep the fixture small.
     #[test]
     fn fresh_validated_sync_beyond_one_merge_batch_materializes_every_path() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repo_at(&tmp);
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let merge_window = 3;
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1561,7 +1358,7 @@ mod tests {
         }
         repo.save_lock(&lock).unwrap();
 
-        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits);
+        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
         assert!(outcome.is_clean());
 
@@ -1580,7 +1377,7 @@ mod tests {
         assert!(!store.has_dirty().unwrap());
 
         // A second sync must be a true no-op.
-        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits);
+        let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
         assert!(outcome.did_nothing());
     }
 }

@@ -6,7 +6,7 @@ use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
 use gat_engine::{
-    Operation, ProgressUpdates, RepairError as EngineRepairError, RepairObject, StreamingWindow,
+    Operation, ProgressUpdates, ReceiveError, RepairObject, StreamingWindow,
     UnknownRemoteOverrideError, repair_window,
 };
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ pub enum RepairError {
     #[error(transparent)]
     MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
     #[error(transparent)]
-    DataPlane(#[from] EngineRepairError),
+    DataPlane(#[from] ReceiveError),
 }
 
 #[derive(Debug)]
@@ -80,9 +80,9 @@ pub fn repair_with_operation(
         Ok::<(), std::convert::Infallible>(())
     };
     for candidate in request.corrupted {
-        let _ = window.record(candidate.1, || candidate, &mut run_window);
+        let Ok(()) = window.record(candidate.1, || candidate, &mut run_window);
     }
-    let _ = window.finish(run_window);
+    let Ok(()) = window.finish(run_window);
 
     reporting.flush();
     if errors.is_empty() {
@@ -126,15 +126,7 @@ fn run_repair_window(
             .as_mut()
             .and_then(|counts| counts.remove(oid))
             .unwrap_or(1);
-        let remote = routes
-            .resolve(operation.policy(), operation.remotes_catalog(), path)
-            .map_err(RepairError::from)
-            .and_then(|resolved| {
-                resolved.ok_or_else(|| {
-                    RepairError::from(super::MissingRemoteConfigError { path: path.clone() })
-                })
-            });
-        match remote {
+        match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
             Ok(remote) => objects.push(RepairObject::new(*oid, path.clone(), remote, count)),
             Err(error) => {
                 progress.inc(count);
@@ -148,11 +140,4 @@ fn run_repair_window(
             errors.insert(oid, Arc::new(error.into()));
         }
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    pub use gat_engine::test_support::{
-        repair_attempts as repair_oid_calls, repair_window_high_water,
-    };
 }

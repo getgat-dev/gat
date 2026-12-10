@@ -357,7 +357,7 @@ impl<'repo> DesiredStateSession<'repo> {
                 receipts.push(receipt);
             }
             if !receipts.is_empty() {
-                let _ = cache.apply_publications(&receipts);
+                cache.record_publications(&receipts);
             }
         }
         Ok(entries)
@@ -656,7 +656,7 @@ impl<'repo> DesiredMutationSession<'repo> {
             .map_err(DesiredMutationOpenError::Acquire)?;
         let mut store = StateStore::open(layout).map_err(DesiredMutationOpenError::Open)?;
         store
-            .refresh_desired_identity(layout)
+            .refresh_desired_state(layout)
             .map_err(DesiredMutationOpenError::Refresh)?;
         Ok(Self {
             layout,
@@ -872,7 +872,7 @@ impl<'repo> MountMutationSession<'repo> {
             .map_err(DesiredMutationOpenError::Acquire)?;
         let mut store = StateStore::open(layout).map_err(DesiredMutationOpenError::Open)?;
         store
-            .refresh_desired_identity(layout)
+            .refresh_desired_state(layout)
             .map_err(DesiredMutationOpenError::Refresh)?;
         Ok(Self {
             layout,
@@ -892,8 +892,9 @@ impl<'repo> MountMutationSession<'repo> {
 
     /// Whether `path` contains any desired row outside `exclude_prefix`.
     ///
-    /// The three lexical relationships preserve the existing no-query
-    /// shrink, indexed disjoint, and early-stopping expansion paths.
+    /// A `path` inside `exclude_prefix` needs no query, a disjoint one is a
+    /// single indexed existence check, and an enclosing one streams its
+    /// subtree only until the first row outside `exclude_prefix`.
     pub fn has_desired_outside(
         &self,
         path: &GatPath,
@@ -1038,7 +1039,7 @@ pub fn record_materialized_for_test(
         .cloned()
         .map(|entry| {
             let proof = crate::worktree::observe_regular_file(layout.root_path(), &entry.path);
-            MaterializedRow::from_entry(entry, proof)
+            super::MaterializedRow::from_entry(entry, proof)
         })
         .collect::<Vec<_>>();
     StateStore::open(layout)?.upsert_rows(&rows)?;
@@ -1048,7 +1049,7 @@ pub fn record_materialized_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::{self, LockShardId, shard_id_for_path};
+    use crate::lock::{self, LockShardId};
     use crate::state::test_support;
     use std::collections::BTreeSet;
 
@@ -1580,10 +1581,10 @@ mod tests {
             .install(|| {
                 let (_temp, layout) = layout();
                 let levels = LockShardLevels::new(1).unwrap();
-                let shard = shard_id_for_path(&gp("mounted/seed"), levels);
+                let shard = LockShardId::for_path(&gp("mounted/seed"), levels);
                 let entries: Vec<_> = (0..)
                     .map(|index| gp(&format!("mounted/{index:06}.bin")))
-                    .filter(|path| shard_id_for_path(path, levels) == shard)
+                    .filter(|path| LockShardId::for_path(path, levels) == shard)
                     .take(12)
                     .map(|path| Entry {
                         path,
@@ -1619,10 +1620,10 @@ mod tests {
             path: gp(path),
             oid: oid('c'),
         });
-        entries.sort_by_key(|entry| shard_id_for_path(&entry.path, levels));
+        entries.sort_by_key(|entry| LockShardId::for_path(&entry.path, levels));
         let shards = entries
             .each_ref()
-            .map(|entry| shard_id_for_path(&entry.path, levels));
+            .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
         publish_complete(
             &layout,
@@ -1682,10 +1683,10 @@ mod tests {
             path: gp(path),
             oid: oid('c'),
         });
-        entries.sort_by_key(|entry| shard_id_for_path(&entry.path, levels));
+        entries.sort_by_key(|entry| LockShardId::for_path(&entry.path, levels));
         let shards = entries
             .each_ref()
-            .map(|entry| shard_id_for_path(&entry.path, levels));
+            .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
         let blocked = layout
@@ -1837,7 +1838,7 @@ mod tests {
         let touched_paths = ["file-0000.bin", "file-0001.bin"];
         let touched_shards = touched_paths
             .iter()
-            .map(|path| shard_id_for_path(&gp(path), target).to_canonical_string())
+            .map(|path| LockShardId::for_path(&gp(path), target).to_canonical_string())
             .collect::<BTreeSet<_>>();
         let mut untouched_before = Vec::new();
         for entry in std::fs::read_dir(layout.root_path().join("gat.lock")).unwrap() {
@@ -1922,7 +1923,7 @@ mod tests {
         let target = LockShardLevels::new(2).unwrap();
         LockStore::publish_repository(&layout, &lock, target).unwrap();
         let bucket_count = (0..40)
-            .map(|i| shard_id_for_path(&gp(&format!("file-{i:04}.bin")), target))
+            .map(|i| LockShardId::for_path(&gp(&format!("file-{i:04}.bin")), target))
             .collect::<std::collections::HashSet<LockShardId>>()
             .len();
         assert!(bucket_count > 1);
@@ -2009,7 +2010,7 @@ mod add_snapshot_tests {
             let layout = RepositoryLayout::at(tmp.path().to_path_buf());
             let target = LockShardLevels::new(1).unwrap();
             let seed = GatPath::parse_canonical("seed.bin").unwrap();
-            let shard = crate::lock::shard_id_for_path(&seed, target);
+            let shard = crate::lock::LockShardId::for_path(&seed, target);
             let lock = Lock {
                 entries: vec![Entry {
                     path: seed,

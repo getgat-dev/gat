@@ -141,9 +141,7 @@ mod tests {
             config
         };
         let dir = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(dir.path().to_path_buf());
+        let repo = crate::test_harness::repository(dir.path());
         repo.save_config_scoped(&config(&["shared", "project"]), ConfigScope::Project)
             .unwrap();
         repo.save_config_scoped(&config(&["shared", "local"]), ConfigScope::Local)

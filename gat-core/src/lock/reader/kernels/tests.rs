@@ -34,7 +34,10 @@ fn all_digest_bytes_validate_even_with_an_immediate_lf() {
         for byte in 0..=255 {
             hash[i] = byte;
             check(&kernels, &hash, b"\n\\after\r\n");
-            assert_eq!(scalar(&hash, b"\n").is_some(), nibble(byte).is_some());
+            assert_eq!(
+                scalar(&hash, b"\n").is_some(),
+                crate::hex::digit_value(byte).is_some()
+            );
         }
         hash[i] = b'0';
     }
@@ -131,8 +134,21 @@ fn randomized_suffixes_match_the_independent_scalar_oracle() {
             hash[usize::from(next() & 63)] = next();
         }
         let mut path = vec![0; i % 257];
+        // Uniform bytes put a special in nearly every vector. Half the cases
+        // draw from the framing alphabet instead, so rows reach later blocks
+        // and CR/LF/special collisions land on every lane and boundary.
+        let framing = i % 2 == 1;
         for byte in &mut path {
             *byte = next();
+            if framing {
+                *byte = match *byte % 64 {
+                    0 => b'\n',
+                    1 => b'\r',
+                    2 => b'\\',
+                    3 => 0,
+                    _ => b'a',
+                };
+            }
         }
         check(&kernels, &hash, &path);
     }
@@ -169,8 +185,15 @@ fn crlf_framing_does_not_hide_earlier_controls() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
+#[allow(unsafe_code)]
 fn protected_pages_bound_digest_and_path_loads() {
     use std::ffi::{c_int, c_long, c_void};
+    // Linux UAPI values shared by x86_64 and aarch64 (glibc and musl).
+    const SC_PAGESIZE: c_int = 30;
+    const PROT_NONE: c_int = 0;
+    const PROT_READ_WRITE: c_int = 1 | 2;
+    const MAP_PRIVATE_ANONYMOUS: c_int = 0x02 | 0x20;
+    const MAP_FAILED: isize = -1;
     unsafe extern "C" {
         fn mmap(
             addr: *mut c_void,
@@ -190,22 +213,35 @@ fn protected_pages_bound_digest_and_path_loads() {
     }
     impl Pages {
         fn new() -> Self {
-            // SAFETY: Linux _SC_PAGESIZE has no pointer arguments. mmap creates
-            // three private anonymous pages, initially inaccessible. Only the
-            // middle page becomes readable/writable; no other thread uses it.
+            // SAFETY: the declarations match the Linux C ABI. `sysconf` takes
+            // no pointers. `mmap` with a null hint creates three fresh
+            // private anonymous pages, initially inaccessible; `pages` owns
+            // the mapping (and unmaps it if the assertion below fails) before
+            // `mprotect` makes only the middle page, inside that mapping,
+            // readable and writable. No other code can observe the mapping.
             unsafe {
-                let page = usize::try_from(sysconf(30)).unwrap();
-                let base = mmap(std::ptr::null_mut(), page * 3, 0, 2 | 0x20, -1, 0);
-                assert_ne!(base as isize, -1);
+                let page = usize::try_from(sysconf(SC_PAGESIZE)).unwrap();
+                let base = mmap(
+                    std::ptr::null_mut(),
+                    page * 3,
+                    PROT_NONE,
+                    MAP_PRIVATE_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert_ne!(base as isize, MAP_FAILED);
                 let pages = Self { base, page };
-                assert_eq!(mprotect(base.cast::<u8>().add(page).cast(), page, 1 | 2), 0);
+                let middle = base.cast::<u8>().add(page).cast();
+                assert_eq!(mprotect(middle, page, PROT_READ_WRITE), 0);
                 pages
             }
         }
         fn ending(&mut self, len: usize) -> &mut [u8] {
             assert!(len <= self.page);
-            // SAFETY: the exclusive borrow covers only initialized writable
-            // memory in the middle page, ending exactly at the protected page.
+            // SAFETY: `len <= page`, so the slice lies in the middle page,
+            // which is readable, writable and zero-initialized (anonymous
+            // mapping), and ends exactly where the inaccessible third page
+            // begins. `&mut self` makes the slice the only live borrow.
             unsafe {
                 std::slice::from_raw_parts_mut(self.base.cast::<u8>().add(self.page * 2 - len), len)
             }
@@ -213,7 +249,8 @@ fn protected_pages_bound_digest_and_path_loads() {
     }
     impl Drop for Pages {
         fn drop(&mut self) {
-            // SAFETY: this mapping is uniquely owned and no slices survive Drop.
+            // SAFETY: `self` uniquely owns this exact mapping, and slices from
+            // `ending` borrow `self`, so none outlive it.
             unsafe {
                 munmap(self.base, self.page * 3);
             }

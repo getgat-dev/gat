@@ -89,6 +89,13 @@ gat sync --dry-run
   </Tab>
 </Tabs>
 
+Sync never removes data it does not manage. When a directory that still holds
+such data occupies a desired file's path, or a file occupies a path that a
+desired file needs as a parent directory, sync reports the path as obstructed.
+`--force` does not change this: move or remove what is in the way, then sync
+again. Sync and pull exit with an error while paths remain obstructed or in
+conflict; Git hooks report them without failing.
+
 ## Working-tree validation
 
 Sync checks <Tooltip tip="Filesystem information used to detect possible changes without reading the whole file. It is distinct from tracking metadata in gat.lock, which records paths and content IDs.">file metadata</Tooltip> first and hashes content when needed. [gat status](/commands/status)

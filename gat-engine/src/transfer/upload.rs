@@ -214,7 +214,8 @@ const fn remote_kind(source: &RemoteError) -> UploadRemoteFailureKind {
         | RemoteError::NotFound { .. } => UploadRemoteFailureKind::Unavailable,
         RemoteError::MalformedUrl { .. }
         | RemoteError::UnsupportedScheme { .. }
-        | RemoteError::InvalidFileRemotePath { .. }
+        | RemoteError::InvalidFileRemote { .. }
+        | RemoteError::FileOnlyOption
         | RemoteError::DisallowedScheme
         | RemoteError::UnsupportedCapability { .. }
         | RemoteError::PayloadLimitExceeded { .. }

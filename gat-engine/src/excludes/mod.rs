@@ -27,8 +27,7 @@ pub struct SyncStatus {
 }
 
 /// Regenerate the gat-managed block in `.git/info/exclude` from the
-/// on-disk `gat.lock` and `git.ignore_patterns` (see
-/// current Git exclude policy). By default every `gat.lock` entry gets its
+/// on-disk `gat.lock` and `git.ignore_patterns`. By default every `gat.lock` entry gets its
 /// own exact rule except paths containing LF, which Git cannot express
 /// exactly and which are recorded as comments instead;
 /// a `git.ignore_patterns` entry (opt-in, hand-authored) can cover a
@@ -95,30 +94,23 @@ pub(crate) fn sync_from_lock_with_config(
         .iter()
         .filter(|entry| !plan.covers(&entry.path))
         .map(|entry| entry.path.as_str());
+    let mut body = ExcludeBody::new(cfg);
+    // A sharded lock can be loaded in shard order; buffer paths only then.
     if lock
         .entries
         .is_sorted_by(|left, right| left.path <= right.path)
     {
-        let mut body = ExcludeBody::new(cfg);
-        let mut previous = None;
-        for path in exact {
-            if previous != Some(path) {
-                body.push_path(path);
-                previous = Some(path);
-            }
-        }
-        Ok(render_with_proof(repo, body, dry_run)?.0)
+        body.push_sorted_paths(exact);
     } else {
-        render(repo, cfg, exact.collect(), dry_run)
+        let mut exact: Vec<_> = exact.collect();
+        exact.sort_unstable();
+        body.push_sorted_paths(exact);
     }
+    Ok(render_with_proof(repo, body, dry_run)?.0)
 }
 
-/// Regenerate the gat-managed block in `.git/info/exclude` straight from
-/// the state store's desired mirror, streaming ordered desired paths one
-/// at a time instead of materializing a full `Lock`/`Vec<Entry>` first (see
-/// the state store. Sharded `gat rm`/`gat mv` use this after a sparse desired
-/// mutation so a repo-wide `Entry` load is never required solely to keep
-/// `.git/info/exclude` current.
+/// Regenerate the gat-managed block straight from the state store's desired
+/// mirror, streaming ordered paths instead of materializing a `Lock`.
 #[cfg(test)]
 pub fn sync_from_store(repo: &Repo, store: &StateStore, dry_run: bool) -> Result<SyncStatus> {
     let cfg = repo.load_config().map_err(Box::new)?;
@@ -243,6 +235,17 @@ impl ExcludeBody {
         self.body.push('\n');
         self.count += 1;
     }
+
+    /// Append path-ordered paths, skipping adjacent duplicates.
+    fn push_sorted_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        let mut previous = None;
+        for path in paths {
+            if previous != Some(path) {
+                self.push_path(path);
+                previous = Some(path);
+            }
+        }
+    }
 }
 
 /// Encode a root-anchored literal Git-ignore rule. The caller handles LF
@@ -268,32 +271,10 @@ fn append_exact_exclude_pattern(escaped: &mut String, path: &str) {
     }
 }
 
-/// Sort and deduplicate paths needing exact rules, then render them plus
-/// `git.ignore_patterns` into the
-/// gat-managed `.git/info/exclude` block, writing it out unless `dry_run` or
-/// nothing changed. Paths are borrowed from the loaded lock. `exact` entries are Gat-managed
-/// paths and are rendered through [`append_exact_exclude_pattern`]; `git.ignore_patterns`
-/// are hand-authored; comments matching block markers gain a comment prefix.
-fn render(
-    repo: &Repo,
-    cfg: &gat_core::config::Config,
-    mut exact: Vec<&str>,
-    dry_run: bool,
-) -> Result<SyncStatus> {
-    if !exact.is_sorted() {
-        exact.sort_unstable();
-    }
-    exact.dedup();
-    let mut body = ExcludeBody::new(cfg);
-    for path in exact {
-        body.push_path(path);
-    }
-    Ok(render_with_proof(repo, body, dry_run)?.0)
-}
-
-/// As [`render`], but also returns the gat-managed block's own content
-/// identity and the opaque I/O update receipt. The only caller that needs
-/// either extra value is [`sync_from_store_fast_path`]'s rebuild tier.
+/// Write `body` into the gat-managed `.git/info/exclude` block unless
+/// `dry_run` or nothing changed. Also returns the block's own content
+/// identity and the opaque I/O update receipt, which only
+/// [`sync_from_store_fast_path`]'s rebuild tier records.
 ///
 /// Delegates coherent source observation, bounded retries, and atomic
 /// publication to [`gat_io::mutate_info_exclude`]. Only the managed block
@@ -413,43 +394,17 @@ pub(crate) fn sync_from_store_fast_path(
 
 /// Test-only seam for deterministically exercising the pre-read/post-read
 /// stat race window inside [`sync_from_store_fast_path`]'s tier-2 read,
-/// mirroring `engine::workspace::sync::desired_index`'s `race_test_hooks` (see its
-/// process-wide because environment mutation cannot be isolated per caller).
+/// mirroring `engine::workspace::sync::desired_index`'s `race_test_hooks`.
 /// Production code never calls into this module.
 ///
-/// Because the installed hook is process-wide, callers **must** filter on
-/// the exact path they expect inside their closure rather than acting
-/// unconditionally on whatever path is passed in -- otherwise, under a
-/// parallel test run, this hook would also fire for (and corrupt) an
-/// unrelated, concurrently-running test's own `.git/info/exclude` file.
-///
-/// Filtering on path is not enough by itself, though: since there is only
-/// ever one process-wide hook slot per hook point, two tests that both
-/// install a hook concurrently would race to overwrite each other's
-/// closure. [`RaceHookGuard::acquire`] additionally serializes every test
-/// in this module that installs *any* hook against every other one, for
-/// the whole install-run-clear window.
+/// The hooks are thread-local, so they fire only for the exclude work the
+/// installing test performs on its own thread; every exclude read and
+/// publication below runs synchronously on the caller's thread.
 #[cfg(test)]
 mod race_test_hooks {
     use std::path::Path;
-    use std::sync::{Mutex, MutexGuard};
 
-    static GATE: Mutex<()> = Mutex::new(());
-
-    /// Held for the whole install-run-clear window of a race-hook test,
-    /// serializing it against every other race-hook test in this module.
-    pub(super) struct RaceHookGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
-
-    impl RaceHookGuard {
-        pub(super) fn acquire() -> Self {
-            Self(
-                GATE.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        }
-    }
-
-    pub(super) fn set(hook: impl FnMut(&Path) + Send + 'static) {
+    pub(super) fn set(hook: impl FnMut(&Path) + 'static) {
         gat_io::git_info_exclude_test_support::set(hook);
     }
 
@@ -466,7 +421,7 @@ mod race_test_hooks {
     /// exercise the bounded-retry/retry-exhaustion behavior specifically,
     /// as distinct from `acquire_exclude_source`'s own mid-read coherence
     /// failure.
-    pub(super) fn set_before_revalidate(hook: impl FnMut(&Path) + Send + 'static) {
+    pub(super) fn set_before_revalidate(hook: impl FnMut(&Path) + 'static) {
         gat_io::git_info_exclude_test_support::set_before_revalidate(hook);
     }
 
@@ -524,8 +479,7 @@ mod tests {
     /// Whether git's own ignore engine (via gix) would consider `path`
     /// ignored by `exclude_text` -- proving the *semantics* of a rendered
     /// `.git/info/exclude` block, not merely that some substring of it
-    /// happens to appear in the file. Mirrors the ancestor-then-leaf
-    /// matching `compact::pattern_matches` uses in production.
+    /// happens to appear in the file.
     fn is_ignored(exclude_text: &str, path: &str) -> bool {
         let lines: Vec<&str> = exclude_text
             .lines()
@@ -537,9 +491,7 @@ mod tests {
     #[test]
     fn inline_and_malformed_markers_are_not_managed_exclude_blocks() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let path = tmp.path().join(".git/info/exclude");
         for user in [
             format!("# example {BEGIN}\n*.user\n# example {END}\n"),
@@ -559,9 +511,7 @@ mod tests {
     #[test]
     fn changing_nul_separated_patterns_invalidates_the_exclude_proof() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut store = store_with_lock(&repo, &Lock::default());
         set_ignore_patterns(&repo, &["first\0second"]);
         let first = repo.load_config().unwrap();
@@ -595,9 +545,7 @@ mod tests {
     #[test]
     fn pruned_store_and_lock_render_like_the_original_matcher() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         for path in [
             "data/a",
@@ -634,13 +582,17 @@ mod tests {
                 .filter(|e| {
                     !matcher
                         .as_ref()
-                        .is_some_and(|m| compact::pattern_matches(m, e.path.as_str()))
+                        .is_some_and(|m| m.is_ignored(e.path.as_str()))
                 })
                 .map(|e| e.path.as_str())
                 .collect();
             exact.sort_unstable();
             exact.dedup();
-            let expected_count = render(&repo, &cfg, exact, false).unwrap().count;
+            let mut body = ExcludeBody::new(&cfg);
+            for path in exact {
+                body.push_path(path);
+            }
+            let expected_count = render_with_proof(&repo, body, false).unwrap().0.count;
             let expected = std::fs::read_to_string(&exclude_path).unwrap();
             sync_from_lock_with_config(&repo, &lock, false, &cfg).unwrap();
             assert_eq!(std::fs::read_to_string(&exclude_path).unwrap(), expected);
@@ -653,9 +605,7 @@ mod tests {
     #[test]
     fn control_paths_cannot_inject_rules_or_lose_trailing_carriage_return() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "a\nb", 'a');
         insert(&mut lock, "tail\r", 'b');
@@ -697,14 +647,11 @@ mod tests {
     }
 
     /// A root-tracked file must not cause git to also ignore a same-named
-    /// file nested elsewhere in the tree -- the unanchored-rule bug this
-    /// issue fixes.
+    /// file nested elsewhere in the tree: exact rules are root-anchored.
     #[test]
     fn root_managed_file_does_not_hide_unrelated_nested_file() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "model.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -728,9 +675,7 @@ mod tests {
     #[test]
     fn literal_metacharacter_directory_is_ignored_via_git_semantics() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "data/[foo]/model.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -749,9 +694,7 @@ mod tests {
     #[test]
     fn literal_metacharacter_filename_is_ignored_without_wildcarding_to_siblings() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "data/model?.bin", 'a');
         insert(&mut lock, "data/file[1].bin", 'b');
@@ -771,9 +714,7 @@ mod tests {
     #[test]
     fn default_writes_only_exact_tracked_paths_into_info_exclude() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -788,9 +729,7 @@ mod tests {
     #[test]
     fn configured_marker_comments_cannot_split_the_managed_block() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let path = tmp.path().join(".git/info/exclude");
         set_ignore_patterns(&repo, &[BEGIN, "*.model", END, "*.weights"]);
         for eol in ["\n", "\r\n"] {
@@ -816,9 +755,7 @@ mod tests {
     #[test]
     fn sync_is_idempotent() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -833,9 +770,7 @@ mod tests {
     #[test]
     fn sync_drops_removed_paths_after_lock_update() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -852,9 +787,7 @@ mod tests {
     #[test]
     fn dry_run_reports_change_without_writing() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
         repo.save_lock(&lock).unwrap();
@@ -873,9 +806,7 @@ mod tests {
     #[test]
     fn loaded_lock_excludes_are_sorted_unique_and_idempotent() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
         insert(&mut lock, "b.bin", 'b');
@@ -894,9 +825,7 @@ mod tests {
     #[test]
     fn default_empty_patterns_takes_fast_path_and_still_writes_all_exact_paths() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         assert!(
             repo.load_config()
                 .unwrap()
@@ -924,9 +853,7 @@ mod tests {
     #[test]
     fn custom_exclude_pattern_is_written_and_suppresses_redundant_exact_rule() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         set_ignore_patterns(&repo, &["*.safetensors"]);
         let mut lock = Lock::default();
         insert(&mut lock, "model.safetensors", 'a');
@@ -943,9 +870,7 @@ mod tests {
     #[test]
     fn directory_pattern_suppresses_exact_rules_for_every_file_underneath() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         set_ignore_patterns(&repo, &["/data/"]);
         let mut lock = Lock::default();
         for i in 0..50 {
@@ -966,9 +891,7 @@ mod tests {
     #[test]
     fn negated_custom_pattern_is_rejected() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         write_raw_ignore_pattern(tmp.path(), "!keep.txt");
 
         let err = sync(&repo, false).unwrap_err();
@@ -981,9 +904,7 @@ mod tests {
     #[test]
     fn sync_from_store_matches_sync_from_lock_byte_for_byte() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "b.bin", 'a');
         insert(&mut lock, "a.bin", 'b');
@@ -1008,9 +929,7 @@ mod tests {
     #[test]
     fn sync_from_store_matches_sync_from_lock_byte_for_byte_with_metacharacters() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "data/[foo]/model.bin", 'a');
         insert(&mut lock, "data/model?.bin", 'b');
@@ -1035,13 +954,12 @@ mod tests {
         assert!(!is_ignored(&from_store, "nested/model.bin"));
     }
 
-    /// configured, so both paths exercise the pattern-compaction logic.
+    /// Same byte-for-byte guarantee with `git.ignore_patterns` configured, so
+    /// both paths exercise the pattern-compaction logic.
     #[test]
     fn sync_from_store_matches_sync_from_lock_with_ignore_patterns() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         set_ignore_patterns(&repo, &["/data/"]);
         let mut lock = Lock::default();
         for i in 0..20 {
@@ -1069,9 +987,7 @@ mod tests {
     #[test]
     fn sync_from_store_preserves_user_lines_outside_managed_block() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::write(&exclude_path, "# my own rule\n*.log\n").unwrap();
         let mut lock = Lock::default();
@@ -1094,9 +1010,7 @@ mod tests {
     #[test]
     fn sync_preserves_crlf_info_exclude_without_mixing_line_endings() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::write(&exclude_path, "# my own rule\r\n*.log\r\n").unwrap();
         let mut lock = Lock::default();
@@ -1121,9 +1035,7 @@ mod tests {
     #[test]
     fn remove_managed_block_preserves_crlf_for_surviving_content() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1144,9 +1056,7 @@ mod tests {
     #[test]
     fn remove_managed_block_deletes_a_crlf_file_that_was_only_the_managed_block() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
         std::fs::write(&exclude_path, format!("{BEGIN}\r\nbig.bin\r\n{END}\r\n")).unwrap();
@@ -1160,9 +1070,7 @@ mod tests {
     #[test]
     fn sync_from_store_has_no_rules_for_empty_desired_state() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let store = store_with_lock(&repo, &Lock::default());
 
         sync_from_store(&repo, &store, false).unwrap();
@@ -1174,9 +1082,7 @@ mod tests {
     #[test]
     fn old_exclude_fingerprint_migrates_local_directory_rule_out_of_managed_block() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut store = store_with_lock(&repo, &Lock::default());
         let cfg = repo.load_config().unwrap();
         let mut old_fingerprint = blake3::Hasher::new();
@@ -1216,9 +1122,7 @@ mod tests {
     #[test]
     fn fast_path_persists_a_reusable_proof_from_the_very_first_coherent_observation() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let cfg = repo.load_config().unwrap();
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
@@ -1263,9 +1167,7 @@ mod tests {
     #[test]
     fn proof_miss_reads_once_then_refreshes_the_warm_path() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let cfg = repo.load_config().unwrap();
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
@@ -1306,9 +1208,7 @@ mod tests {
     #[test]
     fn fast_path_fails_closed_on_a_mid_read_rewrite_of_info_exclude() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let cfg = repo.load_config().unwrap();
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
@@ -1330,7 +1230,6 @@ mod tests {
         let existing = std::fs::read_to_string(&exclude_path).unwrap();
         std::fs::write(&exclude_path, &existing).unwrap();
         let target_path = exclude_path;
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set(move |path: &Path| {
             if path == target_path {
                 let existing = std::fs::read_to_string(path).unwrap();
@@ -1392,9 +1291,7 @@ mod tests {
     #[test]
     fn sync_from_lock_fails_closed_on_a_mid_read_rewrite_of_info_exclude() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
 
@@ -1407,7 +1304,6 @@ mod tests {
         // return), then force a rewrite mid-read via `race_test_hooks`.
         insert(&mut lock, "b.bin", 'b');
         let target_path = exclude_path;
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set(move |path: &Path| {
             if path == target_path {
                 let existing = std::fs::read_to_string(path).unwrap();
@@ -1433,9 +1329,7 @@ mod tests {
     #[test]
     fn render_with_proof_retries_once_and_succeeds_after_a_concurrent_edit_clears() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
         sync_from_lock(&repo, &lock, false).unwrap();
@@ -1445,7 +1339,6 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = calls.clone();
         let watched = exclude_path;
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set_before_revalidate(move |p: &Path| {
             if p == watched {
                 let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1481,9 +1374,7 @@ mod tests {
     #[test]
     fn render_with_proof_surfaces_a_clear_error_after_exhausting_retries() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "a.bin", 'a');
         sync_from_lock(&repo, &lock, false).unwrap();
@@ -1491,7 +1382,6 @@ mod tests {
         insert(&mut lock, "b.bin", 'b');
 
         let watched = exclude_path;
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set_before_revalidate(move |p: &Path| {
             if p == watched {
                 let existing = std::fs::read_to_string(p).unwrap();
@@ -1515,9 +1405,7 @@ mod tests {
     #[test]
     fn remove_managed_block_retries_once_and_succeeds_after_a_concurrent_edit_clears() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
         std::fs::write(&exclude_path, format!("{BEGIN}\nbig.bin\n{END}\nkeep-me\n")).unwrap();
@@ -1525,7 +1413,6 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = calls.clone();
         let watched = exclude_path.clone();
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set_before_revalidate(move |p: &Path| {
             if p == watched {
                 let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1550,15 +1437,12 @@ mod tests {
     #[test]
     fn remove_managed_block_surfaces_a_clear_error_after_exhausting_retries() {
         let tmp = git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
         std::fs::write(&exclude_path, format!("{BEGIN}\nbig.bin\n{END}\nkeep-me\n")).unwrap();
 
         let watched = exclude_path;
-        let _guard = race_test_hooks::RaceHookGuard::acquire();
         race_test_hooks::set_before_revalidate(move |p: &Path| {
             if p == watched {
                 let existing = std::fs::read_to_string(p).unwrap();

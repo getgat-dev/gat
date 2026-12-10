@@ -10,7 +10,7 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadError, DownloadObject, HistoryError, ProgressUpdates,
+    DesiredOperation, DownloadObject, HistoryError, ProgressUpdates, ReceiveError,
     RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, StreamingWindow,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
@@ -58,7 +58,7 @@ pub enum FetchError {
     #[error(transparent)]
     MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
     #[error(transparent)]
-    Download(#[from] DownloadError),
+    Download(#[from] ReceiveError),
 }
 
 impl From<gat_engine::RepoSnapshotError> for FetchError {
@@ -110,13 +110,8 @@ pub fn fetch_with_desired_operation(
             let catalog = operation.remotes_catalog();
             downloads.reserve(batch.as_slice().len());
             for object in batch.drain() {
-                let Some(remote) = routes.resolve(policy, catalog, &object.representative_path)?
-                else {
-                    return Err(super::MissingRemoteConfigError {
-                        path: object.representative_path,
-                    }
-                    .into());
-                };
+                let remote =
+                    routes.resolve::<FetchError>(policy, catalog, &object.representative_path)?;
                 downloads.push(DownloadObject::new(
                     object.oid,
                     object.representative_path,

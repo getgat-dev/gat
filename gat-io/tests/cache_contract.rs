@@ -1,6 +1,17 @@
 use gat_core::cache_location::CacheLocation;
 use gat_core::oid::Oid;
-use gat_io::RepositoryLayout;
+use gat_io::{CacheRoot, RepositoryLayout};
+#[cfg(feature = "test-support")]
+use gat_io::{
+    ObjectVerification, hash_file_call_count, object_key_oid, parse_object_key,
+    with_exclusive_hash_file_call_count,
+};
+
+fn custom_cache_root(layout: &RepositoryLayout, location: &std::path::Path) -> CacheRoot {
+    layout.resolve_cache_root(Some(
+        &CacheLocation::try_from_path(location.to_path_buf()).expect("nonempty fixture cache path"),
+    ))
+}
 
 #[cfg(unix)]
 #[test]
@@ -12,13 +23,10 @@ fn cache_alias_into_local_storage_gets_local_ignore_protection() {
     std::os::unix::fs::symlink(repo.path().join(".gat"), &alias).unwrap();
     let location = alias.join("objects");
     let layout = RepositoryLayout::at(repo.path().to_path_buf());
-    let root = layout.resolve_cache_root(Some(
-        &gat_core::cache_location::CacheLocation::try_from_path(std::path::PathBuf::from(
-            location.as_os_str(),
-        ))
-        .expect("nonempty fixture cache path"),
-    ));
-    root.writer().ingest(&b"content"[..]).unwrap();
+    custom_cache_root(&layout, &location)
+        .writer()
+        .ingest(&b"content"[..])
+        .unwrap();
     assert_eq!(
         std::fs::read(repo.path().join(".gat/.gitignore")).unwrap(),
         b"*\n"
@@ -35,13 +43,7 @@ fn cache_symlink_out_of_local_storage_still_protects_the_local_symlink_entry() {
     let location = repo.path().join(".gat/objects");
     std::os::unix::fs::symlink(external.path(), &location).unwrap();
     let layout = RepositoryLayout::at(repo.path().to_path_buf());
-    layout
-        .resolve_cache_root(Some(
-            &gat_core::cache_location::CacheLocation::try_from_path(std::path::PathBuf::from(
-                location.as_os_str(),
-            ))
-            .expect("nonempty fixture cache path"),
-        ))
+    custom_cache_root(&layout, &location)
         .writer()
         .ingest(&b"content"[..])
         .unwrap();
@@ -51,13 +53,6 @@ fn cache_symlink_out_of_local_storage_still_protects_the_local_symlink_entry() {
     );
     assert!(!external.path().join(".gitignore").exists());
 }
-
-#[cfg(feature = "test-support")]
-use gat_io::ObjectVerification;
-#[cfg(feature = "test-support")]
-use gat_io::{
-    hash_file_call_count, object_key_oid, parse_object_key, with_exclusive_hash_file_call_count,
-};
 
 #[test]
 fn resolution_is_pure_and_preserves_configured_location_semantics() {
@@ -130,12 +125,7 @@ fn cache_verification_uses_the_typed_client_and_reuses_warm_proofs() {
     let temp = tempfile::tempdir().unwrap();
     let objects_dir = temp.path().join("objects");
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
-    let root = layout.resolve_cache_root(Some(
-        &gat_core::cache_location::CacheLocation::try_from_path(std::path::PathBuf::from(
-            objects_dir.as_os_str(),
-        ))
-        .expect("nonempty fixture cache path"),
-    ));
+    let root = custom_cache_root(&layout, &objects_dir);
     let (ingested, _) = root.writer().ingest(&b"payload"[..]).unwrap();
     let oid = ingested.oid;
 
@@ -182,7 +172,7 @@ fn first_publication_persists_proofs_after_opening_an_absent_cache() {
         );
 
         let (ingested, receipt) = root.writer().ingest(&b"first payload"[..]).unwrap();
-        client.apply_publications(&[receipt]).unwrap();
+        client.record_publications(&[receipt]);
         assert!(root.display_path().join("cache.sqlite3").is_file());
         assert_eq!(
             gat_io::cache_proof_test_support::snapshot().cache_db_opens - before,
@@ -213,8 +203,8 @@ fn deferred_index_open_failure_stays_disabled_for_the_session() {
     std::fs::write(&database, b"not a database").unwrap();
     let before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
     let receipts = [receipt];
-    client.apply_publications(&receipts).unwrap();
-    client.apply_publications(&receipts).unwrap();
+    client.record_publications(&receipts);
+    client.record_publications(&receipts);
     assert_eq!(
         client.verify(&ingested.oid).unwrap(),
         ObjectVerification::Valid
@@ -236,12 +226,12 @@ fn empty_proof_batches_do_not_initialize_a_deferred_index() {
     let (_, receipt) = root.writer().ingest(&b"payload"[..]).unwrap();
     let database = root.display_path().join("cache.sqlite3");
 
-    client.apply_publications(&[]).unwrap();
+    client.record_publications(&[]);
     client.remove_proofs(&[]).unwrap();
     let completed = client.prepare_verification(&[]).verify().unwrap();
     assert!(client.commit_verification(completed).unwrap().is_empty());
     assert!(!database.exists());
 
-    client.apply_publications(&[receipt]).unwrap();
+    client.record_publications(&[receipt]);
     assert!(database.exists());
 }

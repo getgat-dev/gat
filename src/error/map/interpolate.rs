@@ -20,9 +20,9 @@ pub(super) fn missing_variable_diagnostic(name: &str) -> Diagnostic {
         "A referenced environment variable is not set",
     )
     .with_subject(UserLine::identifier(name))
-    .with_hint(UserLine::compose([
-        UserLine::authored("Set the `"),
-        UserLine::identifier(name),
-        UserLine::authored("` environment variable and try again."),
-    ]))
+    .with_hint(UserLine::with_identifier(
+        "Set the `",
+        name,
+        "` environment variable and try again.",
+    ))
 }

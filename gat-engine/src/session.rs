@@ -63,7 +63,7 @@ impl Session {
     }
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Self::with_limits(ExecutionLimits::production())
+        Self::with_limits(ExecutionLimits::default())
     }
     #[cfg(test)]
     pub(crate) fn with_limits(limits: ExecutionLimits) -> Self {

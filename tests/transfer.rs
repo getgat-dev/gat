@@ -8,8 +8,8 @@ mod network;
 use common::RecordingProgress;
 use gat_core::config::{MountConfig, RouteConfig};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
+use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
-use gat_core::path_scope::normalize_path_scope;
 use gat_core::progress::{ProgressActivity, ProgressOperation, ProgressReporter};
 use gat_core::selection::Selection;
 use gat_engine::{DesiredOperation, ExecutionLimits, Repository as Repo};
@@ -23,7 +23,7 @@ use test_support_git::{commit_all, stage_all};
 
 /// Reads the production planning bound instead of duplicating it in tests.
 fn transfer_planning_window() -> usize {
-    ExecutionLimits::production().transfer.window.get()
+    ExecutionLimits::default().transfer.window.get()
 }
 
 /// Repair shares the production transfer planning bound.
@@ -36,7 +36,7 @@ fn layout(root: &Path) -> gat_io::RepositoryLayout {
 }
 
 fn scoped_selection(path: &Path) -> Selection {
-    Selection::from_scope_patterns(normalize_path_scope(path).unwrap(), Vec::new(), Vec::new())
+    Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
 }
 
 fn cache_path(repo: &Repo) -> PathBuf {
@@ -88,7 +88,7 @@ fn push_selected(
     progress: &dyn ProgressReporter,
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
     let selection = Selection::root();
-    gat_command::push_with_desired_operation(
+    gat_command::test_support::push_with_desired_operation(
         &mut desired,
         gat_command::PushRequest {
             selection: Some(&selection),
@@ -104,10 +104,10 @@ fn repair_corrupted(
     remote: Option<&RemoteName>,
     corrupted: &[(gat_core::lexical_path::GatPath, gat_core::oid::Oid)],
     progress: &gat_core::progress::ProgressHandle,
-) -> gat_command::RepairOutcome {
-    gat_command::repair_with_operation(
+) -> gat_command::test_support::RepairOutcome {
+    gat_command::test_support::repair_with_operation(
         operation,
-        gat_command::RepairRequest { corrupted, remote },
+        gat_command::test_support::RepairRequest { corrupted, remote },
         progress,
     )
 }
@@ -153,7 +153,7 @@ fn fetch_selected(
     remote: Option<&RemoteName>,
     progress: &dyn ProgressReporter,
 ) -> Result<gat_command::FetchOutcome, gat_command::FetchError> {
-    gat_command::fetch_with_desired_operation(
+    gat_command::test_support::fetch_with_desired_operation(
         desired,
         gat_command::FetchRequest {
             selection: Some(selection),
@@ -188,7 +188,7 @@ fn pull_selected(
     history: Option<HistorySelection>,
     progress: &dyn ProgressReporter,
 ) -> Result<gat_command::SyncOutcome, gat_command::SyncError> {
-    gat_command::pull_with_desired_operation(
+    gat_command::test_support::pull_with_desired_operation(
         desired,
         gat_command::PullRequest {
             selection: Some(selection),
@@ -218,13 +218,9 @@ fn mount_config(target: &str) -> MountConfig {
 
 #[test]
 fn history_aware_push_reports_resolution_before_pushing() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
@@ -261,13 +257,9 @@ fn history_aware_push_reports_resolution_before_pushing() {
 
 #[test]
 fn fetch_progress_reports_completed_objects() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
@@ -293,13 +285,9 @@ fn fetch_progress_reports_completed_objects() {
 
 #[test]
 fn push_then_fetch_roundtrips_through_file_remote() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -318,6 +306,40 @@ fn push_then_fetch_roundtrips_through_file_remote() {
     assert!(cache_root(&repo).presence().contains(&oid));
 }
 
+/// Both `dir_sync` modes publish through the full push stack on a healthy file
+/// remote; an unknown mode is rejected before anything is written.
+/// Behaviour under a failing directory sync is covered beside the file writer.
+#[test]
+fn push_accepts_each_dir_sync_mode_and_rejects_unknown_modes() {
+    common::enter_remote_runtime!();
+    for (mode, accepted) in [("required", true), ("best-effort", true), ("warn", false)] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
+        add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
+        let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries[0]
+            .oid;
+        let remote_dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "{}?dir_sync={mode}",
+            gat_io::remote_file_url_for_test(remote_dir.path())
+        );
+        let pushed = remote_add_with_default(&repo, "origin", url)
+            .map_err(drop)
+            .and_then(|_| push(&repo, None, None, &NoopProgress).map_err(drop));
+        let object = remote_dir.path().join(gat_io::object_key_oid(&oid));
+        if accepted {
+            assert_eq!(pushed.unwrap().total, 1, "{mode}");
+            assert_eq!(std::fs::read(object).unwrap(), b"payload", "{mode}");
+        } else {
+            assert!(pushed.is_err(), "{mode}");
+            assert!(!object.exists(), "{mode}");
+        }
+    }
+}
+
 /// `fetch` must still succeed and download objects correctly even
 /// when the shared proof DB opens fine but then fails mid-operation
 /// persisting a download's proof: `cache.sqlite3` is a disposable
@@ -326,13 +348,9 @@ fn push_then_fetch_roundtrips_through_file_remote() {
 /// fetch.
 #[test]
 fn fetch_succeeds_when_the_proof_db_fails_after_opening_successfully() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -357,15 +375,47 @@ fn fetch_succeeds_when_the_proof_db_fails_after_opening_successfully() {
     assert!(cache_root(&repo).presence().contains(&oid));
 }
 
+/// Repair persists proofs with the same best-effort contract as fetch: a
+/// proof DB that fails after opening must not turn a durably repaired object
+/// into a reported repair failure.
+#[test]
+fn repair_succeeds_when_the_proof_db_fails_after_opening_successfully() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
+    add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
+    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
+        .unwrap()
+        .entries[0]
+        .oid;
+    commit_all(tmp.path(), "add big.bin");
+
+    let remote_dir = tempfile::tempdir().unwrap();
+    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    remote_add_with_default(&repo, "origin", url).unwrap();
+    push(&repo, None, None, &NoopProgress).unwrap();
+
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+    std::fs::create_dir_all(cache_path(&repo)).unwrap();
+    cache_root(&repo).break_database_for_test();
+
+    let mut operation =
+        gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+    let corrupted = vec![(gp("big.bin"), oid)];
+    let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let outcome = repair_corrupted(&mut operation, None, &corrupted, &task.handle());
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(outcome.repaired, 1);
+    assert!(cache_root(&repo).presence().contains(&oid));
+}
+
 #[test]
 fn fetch_skips_remote_and_hash_when_cached_object_is_already_verified() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!(rt);
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
@@ -386,13 +436,9 @@ fn fetch_skips_remote_and_hash_when_cached_object_is_already_verified() {
 
 #[test]
 fn fetch_downloads_a_file_added_but_not_yet_git_added_or_committed() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     // deliberately no `git add`/commit: push/fetch both always use the
@@ -414,13 +460,9 @@ fn fetch_downloads_a_file_added_but_not_yet_git_added_or_committed() {
 
 #[test]
 fn pull_fetches_and_checks_out() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
@@ -444,13 +486,9 @@ fn pull_fetches_and_checks_out() {
 
 #[test]
 fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&gat_core::config::Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -505,16 +543,12 @@ fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
 /// second, independent `gat add` -- exactly the kind of concurrent
 /// desired-state mutation another process could commit while this
 /// operation's fetch/selection work was in flight -- before feeding that
-/// now-stale operation into `gat_command::pull_with_desired_operation`.
+/// now-stale operation into `gat_command::test_support::pull_with_desired_operation`.
 #[test]
 fn pull_rejects_a_stale_desired_revision_before_any_worktree_mutation() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
@@ -568,13 +602,9 @@ fn pull_rejects_a_stale_desired_revision_before_any_worktree_mutation() {
 #[test]
 fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_any_worktree_mutation()
  {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
@@ -598,7 +628,7 @@ fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_an
     add(&repo, &[PathBuf::from("second.bin")], &NoopProgress).unwrap();
 
     let mut operation = desired_op.finish_selection();
-    let err = gat_command::sync_with_operation(
+    let err = gat_command::test_support::sync_with_operation(
         &mut operation,
         gat_command::SyncRequest {
             selection: Some(Selection::root()),
@@ -639,13 +669,9 @@ fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_an
 /// second remote).
 #[test]
 fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&gat_core::config::Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -771,13 +797,9 @@ fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
 /// any subsequent phase could begin.
 #[test]
 fn pull_fetch_failure_never_advances_past_fetching() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
@@ -821,44 +843,62 @@ fn pull_fetch_failure_never_advances_past_fetching() {
 }
 
 #[test]
-fn remote_named_add_list_and_push_fetch_by_name() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+fn push_and_fetch_use_an_explicitly_named_non_default_remote() {
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
+    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
+        .unwrap()
+        .entries[0]
+        .oid;
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "backup", url).unwrap();
+    let origin_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(origin_dir.path()),
+    )
+    .unwrap();
+    remote_add_with_default(
+        &repo,
+        "backup",
+        gat_io::remote_file_url_for_test(backup_dir.path()),
+    )
+    .unwrap();
     let backup = RemoteName::from_string("backup".to_string());
     push(&repo, None, Some(&backup), &NoopProgress).unwrap();
+    assert!(
+        backup_dir
+            .path()
+            .join(storage::object_key_oid(&oid))
+            .is_file()
+    );
+    assert!(
+        !origin_dir
+            .path()
+            .join(storage::object_key_oid(&oid))
+            .exists()
+    );
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
-    let backup = RemoteName::from_string("backup".to_string());
-    fetch_current(&repo, &Selection::root(), Some(&backup), &NoopProgress).unwrap();
-    assert!(cache_path(&repo).exists());
+    let outcome = fetch_current(&repo, &Selection::root(), Some(&backup), &NoopProgress).unwrap();
+    assert_eq!(outcome.fetched, 1);
+    assert!(cache_root(&repo).presence().contains(&oid));
 }
 
 /// Route-consistent remote resolution: an empty selection
 /// performs no path-based remote work, so `push` with a bare (no
 /// explicit `--remote`) selection must succeed even with no
-/// `remotes.default` configured -- unlike the old "always eagerly
-/// resolve/open a remote, even for an empty selection" preflight.
+/// `remotes.default` configured.
 #[test]
 fn bare_push_with_an_empty_selection_and_no_configured_remote_succeeds() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     // Deliberately no `gat add` and no configured remote at all.
 
     let outcome = push(&repo, None, None, &NoopProgress).unwrap();
@@ -872,13 +912,9 @@ fn bare_push_with_an_empty_selection_and_no_configured_remote_succeeds() {
 /// be silently accepted just because there was nothing to push.
 #[test]
 fn explicit_remote_push_with_an_empty_selection_still_validates_the_name() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     // Deliberately no `gat add` and no configured remote at all.
 
     let missing = RemoteName::from_string("does-not-exist".to_string());
@@ -892,13 +928,9 @@ fn explicit_remote_push_with_an_empty_selection_still_validates_the_name() {
 /// with no `remotes.default` configured.
 #[test]
 fn bare_fetch_with_an_empty_selection_and_no_configured_remote_succeeds() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     // Deliberately no `gat add` and no configured remote at all.
 
     let outcome = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
@@ -911,13 +943,9 @@ fn bare_fetch_with_an_empty_selection_and_no_configured_remote_succeeds() {
 /// as `push`.
 #[test]
 fn explicit_remote_fetch_with_an_empty_selection_still_validates_the_name() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     // Deliberately no `gat add` and no configured remote at all.
 
     let remote = RemoteName::from_string("does-not-exist".to_string());
@@ -927,13 +955,9 @@ fn explicit_remote_fetch_with_an_empty_selection_still_validates_the_name() {
 
 #[test]
 fn push_with_nothing_tracked_reports_zero_items() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     // Nothing has ever been `gat add`ed, so gat.lock has no entries.
 
     let remote_dir = tempfile::tempdir().unwrap();
@@ -952,13 +976,9 @@ fn push_with_nothing_tracked_reports_zero_items() {
 
 #[test]
 fn push_skips_entries_missing_from_local_cache_without_erroring() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
@@ -1009,13 +1029,9 @@ fn push_skips_entries_missing_from_local_cache_without_erroring() {
 /// per-object skip -- so the obligation never reaches a terminal outcome.
 #[test]
 fn push_fatal_presence_check_error_does_not_advance_the_pushing_position() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let not_a_dir = tmp.path().join("not-a-directory");
     std::fs::write(&not_a_dir, b"not a directory").unwrap();
@@ -1042,13 +1058,9 @@ fn push_fatal_presence_check_error_does_not_advance_the_pushing_position() {
 
 #[test]
 fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
@@ -1084,13 +1096,9 @@ fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
 
 #[test]
 fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::create_dir_all(tmp.path().join("vendor/models")).unwrap();
     std::fs::write(tmp.path().join("root.bin"), b"shared-bytes").unwrap();
@@ -1210,13 +1218,9 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
 
 #[test]
 fn push_uploads_files_added_but_not_yet_git_added_or_committed() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     // deliberately no `git add`/commit of gat.lock: push always uses
@@ -1238,13 +1242,9 @@ fn push_uploads_files_added_but_not_yet_git_added_or_committed() {
 
 #[test]
 fn push_uses_verified_cache_state_without_rehashing_when_remote_is_missing() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!(rt);
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     assert!(!cache_path(&repo).exists());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
@@ -1286,13 +1286,9 @@ fn push_batches_cache_proof_work_for_remote_missing_objects() {
     use gat_engine::ExecutionLimits;
     use gat_io::cache_proof_test_support as test_support;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let count = 96;
     let mut paths = Vec::with_capacity(count);
     for index in 0..count {
@@ -1333,13 +1329,9 @@ fn push_batches_cache_proof_work_for_remote_missing_objects() {
 fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
     use gat_io::cache_proof_test_support as test_support;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!(rt);
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
@@ -1404,74 +1396,6 @@ fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
     );
 }
 
-/// The `Pushing` task's position counts
-/// *processed* publication obligations -- one per (remote, oid) pair,
-/// reaching any terminal outcome (already-present, uploaded, or
-/// skipped) -- not unique objects, so a single oid fanned out to two
-/// routed remotes must advance the position twice even though
-/// `PushOutcome.total` (deduplicated by oid) reports only one. The unit
-/// must therefore be `Entries`, not `Objects`, since "objects" would
-/// misleadingly imply a 1:1 correspondence with `total` that this
-/// position does not have.
-#[test]
-fn push_fanned_out_oid_advances_the_pushing_position_once_per_remote_obligation() {
-    use gat_io::cache_proof_test_support as test_support;
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
-    let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-
-    std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
-    std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
-    add(
-        &repo,
-        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
-        &NoopProgress,
-    )
-    .unwrap();
-
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
-    let _ = std::fs::remove_file(cache_path(&repo).join("cache.sqlite3"));
-
-    let progress = RecordingProgress::new();
-    let _ = test_support::snapshot();
-    let outcome = push(&repo, None, None, &progress).unwrap();
-
-    assert_eq!(outcome.total, 1, "one unique oid, deduplicated");
-    let task = progress.only(ProgressOperation::Pushing);
-    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
-    assert_eq!(
-        task.position, 2,
-        "two remote publication obligations for the one fanned-out oid"
-    );
-}
-
 /// Push must only open a remote operator for
 /// a configured remote that at least one selected object actually routes
 /// to -- a third configured remote with no route/default obligation
@@ -1480,13 +1404,9 @@ fn push_fanned_out_oid_advances_the_pushing_position_once_per_remote_obligation(
 /// ([`repair_corrupted_opens_the_shared_remote_once_for_several_distinct_oids_and_never_opens_an_unused_remote`]).
 #[test]
 fn push_never_opens_a_configured_remote_that_no_object_routes_to() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -1525,13 +1445,9 @@ fn push_never_opens_a_configured_remote_that_no_object_routes_to() {
 
 #[test]
 fn push_does_not_verify_local_bytes_when_remote_already_has_the_oid() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
@@ -1551,7 +1467,14 @@ fn push_does_not_verify_local_bytes_when_remote_already_has_the_oid() {
 
     let outcome = push(&repo, None, None, &NoopProgress).unwrap();
     assert_eq!(outcome.total, 1);
-    assert!(outcome.skipped.is_empty());
+    assert!(
+        outcome.skipped.is_empty(),
+        "verifying the corrupted local bytes would have skipped the object as corrupt"
+    );
+    assert_eq!(
+        std::fs::read(remote_dir.path().join(storage::object_key_oid(&oid))).unwrap(),
+        b"payload"
+    );
 }
 
 /// The all-remote-present fast path: when every selected oid is already
@@ -1563,13 +1486,9 @@ fn push_does_not_verify_local_bytes_when_remote_already_has_the_oid() {
 fn push_with_everything_already_remote_opens_no_proof_db_and_hashes_nothing() {
     use gat_io::cache_proof_test_support as test_support;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!(rt);
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
@@ -1596,13 +1515,9 @@ fn push_with_everything_already_remote_opens_no_proof_db_and_hashes_nothing() {
 
 #[test]
 fn push_uploads_the_latest_unstaged_content_even_after_staging_older_content() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"a-content").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     stage_all(tmp.path()); // a.bin staged
@@ -1630,13 +1545,9 @@ fn push_uploads_the_latest_unstaged_content_even_after_staging_older_content() {
 
 #[test]
 fn historical_push_selects_the_old_object_not_current_state() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -1686,13 +1597,9 @@ fn historical_push_selects_the_old_object_not_current_state() {
 
 #[test]
 fn duplicate_oids_are_pushed_only_once() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"same-bytes").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"same-bytes").unwrap();
@@ -1714,13 +1621,9 @@ fn duplicate_oids_are_pushed_only_once() {
 
 #[test]
 fn historical_fetch_selects_the_old_object_not_current_state() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -1762,13 +1665,9 @@ fn historical_fetch_selects_the_old_object_not_current_state() {
 
 #[test]
 fn fetch_uses_the_first_selected_paths_route_for_duplicate_oids() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
@@ -1825,13 +1724,9 @@ fn fetch_uses_the_first_selected_paths_route_for_duplicate_oids() {
 
 #[test]
 fn fetch_does_not_fall_back_to_a_later_paths_remote_when_the_first_route_is_missing() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
@@ -1878,13 +1773,9 @@ fn fetch_does_not_fall_back_to_a_later_paths_remote_when_the_first_route_is_miss
 
 #[test]
 fn fetch_leaves_a_corrupt_local_object_in_place_until_the_download_is_verified() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
@@ -1906,19 +1797,18 @@ fn fetch_leaves_a_corrupt_local_object_in_place_until_the_download_is_verified()
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     let err = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap_err();
-    assert!(err.to_string().contains("fetched object hash mismatch"));
+    assert!(matches!(
+        err,
+        gat_command::FetchError::Download(gat_engine::ReceiveError::HashMismatch { .. })
+    ));
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt-old!");
 }
 
 #[test]
 fn pull_fetches_mount_owned_paths_from_their_routed_remote() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::create_dir_all(tmp.path().join("vendor/models")).unwrap();
     std::fs::write(tmp.path().join("vendor/models/model.bin"), b"payload").unwrap();
@@ -1973,13 +1863,9 @@ fn pull_fetches_mount_owned_paths_from_their_routed_remote() {
 
 #[test]
 fn history_aware_pull_still_materializes_current_desired_state() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -2038,13 +1924,9 @@ fn history_aware_pull_still_materializes_current_desired_state() {
 
 #[test]
 fn path_scope_restricts_historical_push_before_oid_dedup() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::create_dir_all(tmp.path().join("dir")).unwrap();
     std::fs::write(tmp.path().join("a.bin"), b"a-content").unwrap();
@@ -2103,13 +1985,9 @@ fn path_scope_restricts_historical_push_before_oid_dedup() {
 /// once.
 #[test]
 fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
@@ -2142,7 +2020,7 @@ fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
     }
     corrupted.push((gp("shared-again.bin"), oid));
 
-    let repair_calls_before = gat_command::repair_test_support::repair_oid_calls();
+    let repair_calls_before = gat_engine::test_support::repair_attempts();
     let progress = RecordingProgress::new();
     let repair_task = progress.begin(ProgressSpec::items(
         ProgressOperation::Repairing,
@@ -2161,9 +2039,10 @@ fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
     assert_eq!(recorded.position, corrupted.len() as u64);
 
     assert_eq!(
-        gat_command::repair_test_support::repair_oid_calls() - repair_calls_before,
+        gat_engine::test_support::repair_attempts() - repair_calls_before,
         repair_window() + 1,
-        "the shared oid must be repaired exactly once even though its two              referencing paths land in different repair_window()-sized windows"
+        "the shared oid must be repaired exactly once even though its two \
+         referencing paths land in different repair_window()-sized windows"
     );
     assert_eq!(
         outcome.repaired, 2,
@@ -2172,7 +2051,7 @@ fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
     // Repair is deliberately best-effort, not fail-fast:
     // every filler oid fails (it references no real object), yet the last
     // filler lands past the first repair_window() boundary and the
-    // `repair_oid_calls` count above already proves it was still attempted.
+    // `repair_attempts` count above already proves it was still attempted.
     // Confirm the earlier window's many failures are recorded rather than
     // aborting the whole repair.
     assert_eq!(
@@ -2182,7 +2061,7 @@ fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
              window's failures don't stop a later window's oids from being attempted"
     );
     assert!(
-        gat_command::repair_test_support::repair_window_high_water() <= repair_window(),
+        gat_engine::test_support::repair_window_high_water() <= repair_window(),
         "repair's transient in-flight work per window must never exceed the \
              declared repair_window() bound"
     );
@@ -2190,13 +2069,10 @@ fn repair_corrupted_dedups_the_same_oid_across_a_repair_window_boundary() {
 
 #[test]
 fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
+    common::enter_remote_runtime!();
     for window in [1, 3, 4] {
         let tmp = test_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         let remote_dir = tempfile::tempdir().unwrap();
         remote_add_with_default(
             &repo,
@@ -2250,14 +2126,14 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
         }
         assert!(matches!(
             outcome.failures[0].error.as_ref(),
-            gat_command::RepairError::DataPlane(gat_engine::RepairError::RemoteRead {
-                kind: gat_engine::RepairRemoteFailureKind::NotFound,
+            gat_command::RepairError::DataPlane(gat_engine::ReceiveError::RemoteRead {
+                kind: gat_engine::ReceiveRemoteFailureKind::NotFound,
                 ..
             })
         ));
         assert!(matches!(
             outcome.failures[1].error.as_ref(),
-            gat_command::RepairError::DataPlane(gat_engine::RepairError::HashMismatch {
+            gat_command::RepairError::DataPlane(gat_engine::ReceiveError::HashMismatch {
                 expected, actual, ..
             }) if *expected == oids[1] && *actual == hash(&wrong_bytes)
         ));
@@ -2279,70 +2155,11 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
     }
 }
 
-/// Repair's progress position counts
-/// attempted `(path, oid)` entries, not unique objects -- the same shared
-/// oid attempted from two different paths must advance the position
-/// twice, matching `corrupted.len()` exactly, since the `Entries` unit
-/// (not `Objects`) is what the position actually represents.
-#[test]
-fn repair_corrupted_position_equals_attempted_entries_not_unique_oids() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
-    let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-
-    std::fs::write(tmp.path().join("shared.bin"), b"shared").unwrap();
-    add(&repo, &[PathBuf::from("shared.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "add shared.bin");
-    push(&repo, None, None, &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    let mut operation =
-        gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
-
-    let corrupted: Vec<(gat_core::lexical_path::GatPath, gat_core::oid::Oid)> =
-        vec![(gp("shared.bin"), oid), (gp("shared-again.bin"), oid)];
-
-    let progress = RecordingProgress::new();
-    let repair_task = progress.begin(ProgressSpec::items(
-        ProgressOperation::Repairing,
-        gat_core::progress::ProgressUnit::Entries,
-        Some(corrupted.len() as u64),
-    ));
-    let outcome = repair_corrupted(&mut operation, None, &corrupted, &repair_task.handle());
-    drop(repair_task);
-
-    assert_eq!(
-        outcome.repaired, 2,
-        "both paths sharing the deduplicated oid are repaired"
-    );
-    let task = progress.only(ProgressOperation::Repairing);
-    assert_eq!(
-        task.position,
-        corrupted.len() as u64,
-        "position must count attempted (path, oid) entries, not the one unique oid"
-    );
-}
-
 #[test]
 fn repair_route_failures_do_not_open_the_cache() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let mut operation =
         gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
     let corrupted = vec![(gp("unrouted.bin"), gat_core::oid::Oid::from_bytes([7; 32]))];
@@ -2367,13 +2184,9 @@ fn repair_route_failures_do_not_open_the_cache() {
 #[test]
 fn repair_corrupted_opens_the_shared_remote_once_for_several_distinct_oids_and_never_opens_an_unused_remote()
  {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
@@ -2438,13 +2251,9 @@ fn repair_corrupted_opens_the_shared_remote_once_for_several_distinct_oids_and_n
 #[test]
 fn repair_corrupted_resolves_the_same_oid_different_route_representative_deterministically_across_a_window_boundary()
  {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let default_remote_dir = tempfile::tempdir().unwrap();
     let default_url = gat_io::remote_file_url_for_test(default_remote_dir.path());
@@ -2597,13 +2406,9 @@ fn repair_corrupted_resolves_the_same_oid_different_route_representative_determi
 /// once for selection resolution and again for remote/cache access.
 #[test]
 fn push_invocation_loads_effective_config_exactly_once() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"other").unwrap();
     add(
@@ -2634,13 +2439,9 @@ fn push_invocation_loads_effective_config_exactly_once() {
 /// `gat fetch`.
 #[test]
 fn fetch_invocation_loads_effective_config_exactly_once() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     let remote_dir = tempfile::tempdir().unwrap();
@@ -2670,13 +2471,9 @@ fn fetch_invocation_loads_effective_config_exactly_once() {
 fn push_never_retains_more_than_one_configured_window_of_obligation_metadata() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -2696,16 +2493,14 @@ fn push_never_retains_more_than_one_configured_window_of_obligation_metadata() {
     }
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let before = gat_command::push_test_support::push_window_high_water();
     let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     let outcome = push_selected(ctx, None, &NoopProgress).unwrap();
-    let after = gat_command::push_test_support::push_window_high_water();
+    let high_water = gat_command::test_support::push_window_high_water();
     assert_eq!(outcome.total, count);
     assert!(
-        after.max(before) <= window,
+        (1..=window).contains(&high_water),
         "no push window should ever retain more than the configured transfer.window \
-         obligations, saw {}",
-        after.max(before)
+         obligations, saw {high_water}"
     );
 }
 
@@ -2718,13 +2513,9 @@ fn push_never_retains_more_than_one_configured_window_of_obligation_metadata() {
 fn push_dispatches_more_than_one_window_for_a_multi_window_selection() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -2744,10 +2535,10 @@ fn push_dispatches_more_than_one_window_for_a_multi_window_selection() {
     }
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let before = gat_command::push_test_support::push_window_calls();
+    let before = gat_command::test_support::push_window_calls();
     let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     push_selected(ctx, None, &NoopProgress).unwrap();
-    let after = gat_command::push_test_support::push_window_calls();
+    let after = gat_command::test_support::push_window_calls();
     assert!(
         after - before >= 3,
         "a selection {window}x+1 larger than one window must dispatch several \
@@ -2763,13 +2554,9 @@ fn push_dispatches_more_than_one_window_for_a_multi_window_selection() {
 fn push_cross_window_global_dedup_pushes_a_repeated_oid_exactly_once() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -2795,10 +2582,15 @@ fn push_cross_window_global_dedup_pushes_a_repeated_oid_exactly_once() {
     add(&repo, &paths, &NoopProgress).unwrap();
 
     let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
-    let outcome = push_selected(ctx, None, &NoopProgress).unwrap();
+    let progress = RecordingProgress::new();
+    let outcome = push_selected(ctx, None, &progress).unwrap();
     // window*2 fillers + 1 shared oid = the unique oid count; the shared
-    // oid across a-shared.bin/z-shared.bin collapses to one.
+    // oid across a-shared.bin/z-shared.bin collapses to one obligation.
     assert_eq!(outcome.total, window * 2 + 1);
+    assert_eq!(
+        progress.only(ProgressOperation::Pushing).position,
+        (window * 2 + 1) as u64
+    );
 
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     let shared_oid = lock
@@ -2810,22 +2602,22 @@ fn push_cross_window_global_dedup_pushes_a_repeated_oid_exactly_once() {
     let uploaded = remote_dir.path().join(storage::object_key_oid(&shared_oid));
     assert!(
         uploaded.exists(),
-        "the shared oid must have been uploaded exactly once regardless of window boundary"
+        "the shared oid must have been uploaded regardless of window boundary"
     );
 }
 
 /// One oid selected through paths routed to two
 /// distinct remotes must retain two publication obligations (one per
-/// remote), while local cache verification for that oid is shared.
+/// remote), while local cache verification for that oid is shared. The
+/// `Pushing` position therefore counts processed (remote, oid) obligations
+/// in `Entries`, not unique objects: it advances twice, on the first push
+/// (uploads) and on a repeat push (already present) alike, even though
+/// `PushOutcome.total` reports the one oid.
 #[test]
 fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
@@ -2867,6 +2659,7 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
     let progress = RecordingProgress::new();
     let outcome = push(&repo, None, None, &progress).unwrap();
     let task = progress.only(ProgressOperation::Pushing);
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
     assert_eq!(task.position, 2);
 
     let progress = RecordingProgress::new();
@@ -2894,13 +2687,9 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
 
 #[test]
 fn push_reports_one_cache_skip_per_object_across_remote_windows() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let temp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = ::test_support::repository(temp.path());
     let origin = tempfile::tempdir().unwrap();
     let backup = tempfile::tempdir().unwrap();
     for (name, remote) in [("origin", &origin), ("backup", &backup)] {
@@ -2959,13 +2748,9 @@ fn push_reports_one_cache_skip_per_object_across_remote_windows() {
 fn push_verifies_a_cross_window_fanned_out_oid_exactly_once() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let origin_dir = tempfile::tempdir().unwrap();
     let backup_dir = tempfile::tempdir().unwrap();
@@ -3057,13 +2842,9 @@ fn push_progress_is_invariant_across_transfer_window_sizes() {
 
     let object_count = 7usize;
     let mut final_positions = Vec::new();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3153,13 +2934,9 @@ fn seed_progress_objects(repo: &Repo, object_root: &Path, count: usize) {
 fn push_high_concurrency_never_creates_more_than_one_pushing_task() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3217,13 +2994,9 @@ fn fetch_progress_is_invariant_across_transfer_window_sizes() {
 
     let object_count = 7usize;
     let mut final_positions = Vec::new();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3282,13 +3055,9 @@ fn fetch_progress_is_invariant_across_transfer_window_sizes() {
 fn fetch_high_concurrency_never_creates_more_than_one_fetching_task() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3325,13 +3094,9 @@ fn fetch_high_concurrency_never_creates_more_than_one_fetching_task() {
 fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let origin_dir = tempfile::tempdir().unwrap();
     let backup_dir = tempfile::tempdir().unwrap();
@@ -3376,7 +3141,7 @@ fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
 
     push(&repo, None, None, &NoopProgress).unwrap();
 
-    let shared_oid_for_removal = gat_io::LockStore::load_repository(&layout(tmp.path()))
+    let shared_oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
         .unwrap()
         .entries
         .iter()
@@ -3386,12 +3151,7 @@ fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
     // Remove the object from backup (the *later* selected path's route):
     // if fetch ever fell back to z-shared.bin's route instead of using
     // a-shared.bin's first-selected route, this fetch would fail.
-    std::fs::remove_file(
-        backup_dir
-            .path()
-            .join(storage::object_key_oid(&shared_oid_for_removal)),
-    )
-    .unwrap();
+    std::fs::remove_file(backup_dir.path().join(storage::object_key_oid(&shared_oid))).unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     let mut desired_op =
@@ -3401,21 +3161,7 @@ fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
         .fetched;
     // window*2 fillers + 1 shared oid.
     assert_eq!(fetched, window * 2 + 1);
-
-    let shared_oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries
-        .iter()
-        .find(|e| e.path == "a-shared.bin")
-        .unwrap()
-        .oid;
-    let expected_key = storage::object_key_oid(&shared_oid);
-    assert!(
-        origin_dir.path().join(&expected_key).exists(),
-        "the shared oid must be reachable from origin (first-path route)"
-    );
-    // The download must have come from the object's first-selected path
-    // route (origin) -- pushed there above and thus already present.
+    assert!(cache_root(&repo).presence().contains(&shared_oid));
 }
 
 /// A fetch whose selected objects are
@@ -3427,9 +3173,7 @@ fn fetch_cross_window_dedup_uses_the_first_selected_paths_route_once() {
 #[test]
 fn warm_fetch_opens_zero_remote_operators() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3473,13 +3217,9 @@ fn warm_fetch_opens_zero_remote_operators() {
 fn fetch_correctly_aligns_verification_across_several_subwindows_within_one_transfer_window() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3550,78 +3290,19 @@ fn fetch_correctly_aligns_verification_across_several_subwindows_within_one_tran
     }
 }
 
-/// An end-to-end `pull` (fetch, then sync) forced
-/// through tiny `ExecutionLimits` must still correctly fetch and
-/// materialize every file even when the selection spans many more
-/// windows than one bounded transfer window -- proving fetch's
-/// window-boundary streaming and sync's dirty-row/merge-batch windowing
-/// compose correctly within one coherent `DesiredOperation`.
-#[test]
-fn pull_end_to_end_with_tiny_limits_materializes_every_file_across_many_windows() {
-    use gat_engine::ExecutionLimits;
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
-    let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
-
-    let limits = ExecutionLimits::tiny();
-    let window = limits.transfer.window.get();
-    let count = window * 3 + 1;
-    let mut paths = Vec::with_capacity(count);
-    for i in 0..count {
-        let path = format!("file-{i:04}.bin");
-        std::fs::write(tmp.path().join(&path), format!("content-{i}").as_bytes()).unwrap();
-        paths.push(PathBuf::from(path));
-    }
-    add(&repo, &paths, &NoopProgress).unwrap();
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
-    for path in &paths {
-        std::fs::remove_file(tmp.path().join(path)).unwrap();
-    }
-
-    let desired_op = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
-    let outcome = pull_selected(desired_op, Selection::root(), None, None, &NoopProgress).unwrap();
-    assert_eq!(outcome.outcome.materialized, count);
-    for (i, path) in paths.iter().enumerate() {
-        assert_eq!(
-            std::fs::read(tmp.path().join(path)).unwrap(),
-            format!("content-{i}").into_bytes()
-        );
-    }
-}
-
 /// When the first *filled* transfer window's own
 /// dispatch fails (not merely a resolution error before recording), the
 /// selection producer must stop immediately -- later rows spanning
 /// several further windows must never be visited/dispatched, and the
 /// original failure must surface directly rather than being replaced by
-/// a later traversal error. Before this fix, a `pending_error` sentinel
-/// let the producer keep traversing every remaining row (as a no-op)
-/// after the first failure.
+/// a later traversal error.
 #[test]
 fn push_stops_dispatching_further_windows_after_the_first_filled_window_fails() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let not_a_dir = tmp.path().join("not-a-directory");
     std::fs::write(&not_a_dir, b"not a directory").unwrap();
@@ -3646,8 +3327,8 @@ fn push_stops_dispatching_further_windows_after_the_first_filled_window_fails() 
 
     // Several further windows' worth of otherwise-valid paths, routed to
     // the working remote by default -- if traversal continued after the
-    // first window's failure (the pre-fix `pending_error` behavior),
-    // these would each fill and dispatch their own window.
+    // first window's failure, these would each fill and dispatch their own
+    // window.
     let limits = ExecutionLimits::tiny();
     let window = limits.transfer.window.get();
     let mut later_paths = Vec::new();
@@ -3667,10 +3348,10 @@ fn push_stops_dispatching_further_windows_after_the_first_filled_window_fails() 
     .unwrap();
     add(&repo, &later_paths, &NoopProgress).unwrap();
 
-    let before = gat_command::push_test_support::push_window_calls();
+    let before = gat_command::test_support::push_window_calls();
     let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     let err = push_selected(ctx, None, &NoopProgress).unwrap_err();
-    let after = gat_command::push_test_support::push_window_calls();
+    let after = gat_command::test_support::push_window_calls();
 
     assert_eq!(
         after - before,
@@ -3708,13 +3389,9 @@ fn push_stops_dispatching_further_windows_after_the_first_filled_window_fails() 
 fn status_remote_streams_bounded_presence_windows_instead_of_materializing_the_whole_selection() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -3739,7 +3416,7 @@ fn status_remote_streams_bounded_presence_windows_instead_of_materializing_the_w
     let mut desired_op =
         DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     let selection = Selection::root();
-    let outcome = gat_command::remote_status_with_desired_operation(
+    let outcome = gat_command::test_support::remote_status_with_desired_operation(
         &mut desired_op,
         gat_command::RemoteStatusRequest {
             selection: Some(&selection),
@@ -3773,7 +3450,7 @@ fn status_remote_streams_bounded_presence_windows_instead_of_materializing_the_w
 
 /// A composite fetch -> repair -> sync sequence,
 /// deliberately driven through the *same* `Operation` end to end
-/// (`DesiredOperation::acquire` -> `gat_command::fetch_with_desired_operation` ->
+/// (`DesiredOperation::acquire` -> `gat_command::test_support::fetch_with_desired_operation` ->
 /// `finish_selection` -> `repair_corrupted` -> engine sync),
 /// must share exactly one proof
 /// database session, and must observe repair's just-applied proof delta
@@ -3781,13 +3458,9 @@ fn status_remote_streams_bounded_presence_windows_instead_of_materializing_the_w
 /// i.e. no phase along the way ever reopens its own independent cache.
 #[test]
 fn fetch_then_repair_then_sync_share_one_proof_session() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
@@ -3810,9 +3483,10 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
     // Fetch phase: repo is already fully up to date after the setup push
     // above, so this fetches nothing new, but it still exercises this
     // operation's own `CacheSession` for verification.
-    let _fetched = fetch_selected(&mut desired_op, &Selection::root(), None, &NoopProgress)
+    let fetched = fetch_selected(&mut desired_op, &Selection::root(), None, &NoopProgress)
         .unwrap()
         .fetched;
+    assert_eq!(fetched, 0);
 
     // Explicit desired-capability lifetime boundary: the
     // desired reader is dropped here, before the repair/mutate phases
@@ -3884,13 +3558,9 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
 fn push_across_many_windows_to_the_default_remote_opens_its_operator_exactly_once() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     // `origin` is added first, so it (not `unused`) becomes the implicit
     // default remote every unrouted path resolves to.
@@ -3959,21 +3629,16 @@ fn push_across_many_windows_to_the_default_remote_opens_its_operator_exactly_onc
 /// An end-to-end `gat pull`, driven under
 /// deliberately tiny positive `ExecutionLimits` over a selection large
 /// enough to span several transfer windows, must still fetch and
-/// materialize every single path correctly -- the same observable
-/// behavior a production-limits pull produces -- proving fetch's window-
-/// bounded consolidation preserves pre-consolidation command output
-/// across every window boundary.
+/// materialize every single path correctly -- proving fetch's
+/// window-boundary streaming and sync's dirty-row/merge-batch windowing
+/// compose within one coherent `DesiredOperation`.
 #[test]
 fn pull_with_tiny_limits_fetches_and_materializes_every_path_across_many_windows() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -4034,13 +3699,9 @@ fn rev_history_selection(rev: &str) -> HistorySelection {
 
 #[test]
 fn push_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4074,8 +3735,8 @@ fn push_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
-    // `--rev HEAD~1` selects the middle snapshot: with the pre-fix
-    // always-`Ancestors` traversal this would also walk back to `oid_1`.
+    // `--rev HEAD~1` selects the middle snapshot only: an `Ancestors`
+    // traversal would also walk back to `oid_1`.
     let selection = rev_history_selection("HEAD~1");
     let outcome =
         push_with_history(&repo, &Selection::root(), None, &selection, &NoopProgress).unwrap();
@@ -4108,13 +3769,9 @@ fn push_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
 
 #[test]
 fn fetch_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4172,13 +3829,9 @@ fn fetch_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
 
 #[test]
 fn pull_rev_flag_prefetches_only_that_snapshot_alongside_current_state() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4246,13 +3899,9 @@ fn pull_rev_flag_prefetches_only_that_snapshot_alongside_current_state() {
 
 #[test]
 fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4354,13 +4003,9 @@ fn push_rev_with_ancestors_flag_walks_full_ancestry_but_not_head() {
     // from it, but never anything only reachable from `HEAD` when `X`
     // isn't `HEAD` itself -- ancestry is walked backwards from the named
     // revision, not unioned with current state.
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4428,13 +4073,9 @@ fn push_rev_with_ancestors_flag_walks_full_ancestry_but_not_head() {
 fn fetch_rev_with_depth_flag_bounds_the_walked_ancestry() {
     // `--rev HEAD --depth 2` must fetch HEAD and HEAD~1's objects but
     // never reach HEAD~2 or earlier.
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4487,13 +4128,9 @@ fn push_all_history_includes_a_commit_only_reachable_via_a_custom_ref() {
     // `--all-history` must protect any commit-bearing ref, not just the
     // currently checked-out branch -- a commit reachable only through a
     // custom ref must still be pushed.
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let layout = layout(tmp.path());
 
     std::fs::write(tmp.path().join("branch.bin"), b"branch").unwrap();
@@ -4570,13 +4207,9 @@ fn write_dangling_ref(dir: &std::path::Path, name: &str) {
 /// pushing.
 #[test]
 fn push_with_all_history_fails_closed_on_a_dangling_ref() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4591,7 +4224,7 @@ fn push_with_all_history_fails_closed_on_a_dangling_ref() {
     let selection = all_history_selection();
     let result = push_with_history(&repo, &Selection::root(), None, &selection, &NoopProgress);
     assert!(
-        result.is_err(),
+        matches!(result, Err(gat_command::PushError::History(_))),
         "push --all-history must fail closed on a dangling ref instead \
          of silently pushing an incomplete selection"
     );
@@ -4601,13 +4234,9 @@ fn push_with_all_history_fails_closed_on_a_dangling_ref() {
 /// `fetch --all-history`.
 #[test]
 fn fetch_with_all_history_fails_closed_on_a_dangling_ref() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4623,7 +4252,7 @@ fn fetch_with_all_history_fails_closed_on_a_dangling_ref() {
     let selection = all_history_selection();
     let result = fetch_history(&repo, &Selection::root(), None, &selection, &NoopProgress);
     assert!(
-        result.is_err(),
+        matches!(result, Err(gat_command::FetchError::History(_))),
         "fetch --all-history must fail closed on a dangling ref instead \
          of silently fetching an incomplete selection"
     );
@@ -4633,13 +4262,9 @@ fn fetch_with_all_history_fails_closed_on_a_dangling_ref() {
 /// `pull --all-history`'s historical-prefetch phase.
 #[test]
 fn pull_with_all_history_fails_closed_on_a_dangling_ref() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4662,7 +4287,11 @@ fn pull_with_all_history_fails_closed_on_a_dangling_ref() {
         &NoopProgress,
     );
     assert!(
-        result.is_err(),
+        matches!(
+            result,
+            Err(gat_command::SyncError::Fetch(ref fetch))
+                if matches!(**fetch, gat_command::FetchError::History(_))
+        ),
         "pull --all-history must fail closed on a dangling ref instead \
          of silently prefetching an incomplete selection"
     );
@@ -4672,13 +4301,9 @@ fn pull_with_all_history_fails_closed_on_a_dangling_ref() {
 /// `gat status --remote --all-history`.
 #[test]
 fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -4702,7 +4327,7 @@ fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
         &NoopProgress,
     );
     assert!(
-        result.is_err(),
+        matches!(result, Err(gat_command::RemoteStatusError::History(_))),
         "status --remote --all-history must fail closed on a dangling \
          ref instead of silently reporting an incomplete selection"
     );
@@ -4710,12 +4335,9 @@ fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
 
 #[test]
 fn fetch_reports_remote_open_failure_without_counting_a_download() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(
         tmp.path().join("gat.yaml"),
         "remotes:\n  default: origin\n  origin:\n    url: '${GAT_TEST_UNSET_REMOTE}'\n",

@@ -16,6 +16,33 @@ struct Finding {
     message: String,
 }
 
+/// The source rule groups a policy command runs.
+#[derive(Clone, Copy)]
+enum Rules {
+    Architecture,
+    TestHygiene,
+    All,
+}
+
+impl Rules {
+    fn parse(command: &str) -> Option<Self> {
+        match command {
+            "architecture" => Some(Self::Architecture),
+            "test-hygiene" => Some(Self::TestHygiene),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    const fn architecture(self) -> bool {
+        matches!(self, Self::Architecture | Self::All)
+    }
+
+    const fn hygiene(self) -> bool {
+        matches!(self, Self::TestHygiene | Self::All)
+    }
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -57,21 +84,16 @@ fn run() -> Result<bool> {
         println!("release: OK");
         return Ok(true);
     }
-    if arguments.len() != 1 || !matches!(command, "all" | "architecture" | "test-hygiene") {
+    let Some(rules) = Rules::parse(command).filter(|_| arguments.len() == 1) else {
         return Err(
             "unknown command or arguments; use architecture, test-hygiene, all, or release".into(),
         );
-    }
+    };
     let mut findings = Vec::new();
-    if command != "test-hygiene" {
+    if rules.architecture() {
         workspace::check(&root, &mut findings)?;
     }
-    source::check(
-        &root,
-        command != "test-hygiene",
-        command != "architecture",
-        &mut findings,
-    )?;
+    source::check(&root, rules, &mut findings)?;
     findings.sort();
     findings.dedup();
     for finding in &findings {

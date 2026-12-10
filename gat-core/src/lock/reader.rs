@@ -28,16 +28,12 @@ pub struct ValidatedLockFile<'a> {
 impl<'a> ValidatedLockFile<'a> {
     /// Decode and certify the entire file, retaining borrowed ordinary paths.
     pub fn parse(source: &'a str) -> Result<Self> {
-        Self::decode(Cow::Borrowed(source), kernels::Kernel::selected())
+        kernels::Kernel::selected().decode(Cow::Borrowed(source))
     }
 
     /// Retain owned, coherently acquired text without copying its contents.
     pub fn from_owned(source: String) -> Result<ValidatedLockFile<'static>> {
-        ValidatedLockFile::decode(Cow::Owned(source), kernels::Kernel::selected())
-    }
-
-    fn decode(source: Cow<'a, str>, kernel: kernels::Kernel) -> Result<Self> {
-        kernel.decode(source)
+        kernels::Kernel::selected().decode(Cow::Owned(source))
     }
 
     // Keep the row loop in the feature-enabled caller: ordinary inline hints
@@ -79,11 +75,12 @@ impl<'a> ValidatedLockFile<'a> {
             let start = pos + 65;
             let Some((oid, len, has_special)) = row(hash, &bytes[start..]) else {
                 // Only the cold error path distinguishes digest errors from truncation.
-                if hash.iter().any(|&b| kernels::nibble(b).is_none()) {
+                if crate::hex::decode::<32>(hash).is_none() {
                     return Err(LockDomainError::InvalidOid {
                         line,
+                        // `lines` also drops a framing CR.
                         path: result.source[start..]
-                            .split('\n')
+                            .lines()
                             .next()
                             .unwrap_or_default()
                             .to_owned(),
@@ -224,8 +221,7 @@ pub(super) fn decode_escaped(field: &str, arena: &mut String) -> Option<()> {
         if bytes.get(pos + 1) != Some(&b'x') {
             return None;
         }
-        let value =
-            kernels::nibble(*bytes.get(pos + 2)?)? * 16 + kernels::nibble(*bytes.get(pos + 3)?)?;
+        let value = crate::hex::decode_pair(*bytes.get(pos + 2)?, *bytes.get(pos + 3)?)?;
         if value >= 32 {
             return None;
         }
@@ -254,7 +250,7 @@ pub mod test_probes {
 mod tests {
     use super::*;
     use crate::lexical_path::GatPath;
-    use crate::lock::{Entry, Lock};
+    use crate::lock::{Entry, Lock, LockError};
 
     fn document(paths: &[&str]) -> String {
         let mut text = format!("{VERSION}\n");
@@ -314,9 +310,9 @@ mod tests {
                 let mixed = lf.replacen('\n', "\r\n", 2);
                 let expected = Lock::parse(&lf).unwrap();
                 for input in [&crlf, &mixed] {
-                    let scalar =
-                        ValidatedLockFile::decode(Cow::Borrowed(input), kernels::Kernel::scalar())
-                            .unwrap();
+                    let scalar = kernels::Kernel::scalar()
+                        .decode(Cow::Borrowed(input))
+                        .unwrap();
                     let selected = ValidatedLockFile::parse(input).unwrap();
                     assert_eq!(
                         scalar.rows().collect::<Vec<_>>(),
@@ -430,31 +426,37 @@ mod tests {
         assert!(ValidatedLockFile::parse(&document(&["z", "a"])).is_err());
     }
 
+    // Row-level kernel equivalence (every digest byte, every special position,
+    // alignment, page-bounded tails) lives in `kernels::tests`; this covers
+    // the document loop on top of each backend.
     #[test]
-    fn scalar_and_simd_match_for_every_digest_byte_and_path_tail() {
+    fn scalar_and_selected_kernels_decode_documents_identically() {
         for len in 1..100 {
-            let text = document(&[&"x".repeat(len)]);
-            let scalar =
-                ValidatedLockFile::decode(Cow::Borrowed(&text), kernels::Kernel::scalar()).unwrap();
+            let text = document(&[&"x".repeat(len), &("y".repeat(len) + r"\x0d")]);
+            let scalar = kernels::Kernel::scalar()
+                .decode(Cow::Borrowed(&text))
+                .unwrap();
             let selected = ValidatedLockFile::parse(&text).unwrap();
             assert_eq!(
                 scalar.rows().collect::<Vec<_>>(),
                 selected.rows().collect::<Vec<_>>()
             );
         }
-        let mut hash = [b'0'; 64];
-        for pos in 0..64 {
-            for byte in 0..=255u8 {
-                hash[pos] = byte;
-                let scalar = kernels::Kernel::scalar().row(&hash, b"path\n");
-                let selected = kernels::Kernel::selected().row(&hash, b"path\n");
-                assert_eq!(scalar, selected, "position {pos}, byte {byte}");
-                assert_eq!(scalar.is_some(), kernels::nibble(byte).is_some());
-                if let Some((oid, _, _)) = scalar {
-                    let expected = Oid::from_hex(std::str::from_utf8(&hash).unwrap()).unwrap();
-                    assert_eq!(&oid, expected.as_bytes());
-                }
-                hash[pos] = b'0';
+    }
+
+    #[test]
+    fn invalid_digest_reports_the_path_without_framing() {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("{VERSION}{ending}{}g\tdir/file{ending}", "a".repeat(63));
+            for kernel in [kernels::Kernel::scalar(), kernels::Kernel::selected()] {
+                let Err(LockError::Domain(LockDomainError::InvalidOid { line, path, reason })) =
+                    kernel.decode(Cow::Borrowed(&text))
+                else {
+                    panic!("expected an invalid digest in {text:?}");
+                };
+                assert_eq!(line, 2);
+                assert_eq!(path, "dir/file");
+                assert!(matches!(reason, InvalidOidReason::NotHexBlake3));
             }
         }
     }

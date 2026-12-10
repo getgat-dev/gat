@@ -7,14 +7,12 @@ use gat_engine::InitializationErrorKind;
 
 impl From<InitError> for Failure {
     fn from(err: InitError) -> Self {
-        if let InitError::Repository(source) = err {
-            return (*source).into();
-        }
-        let InitError::Engine(source) = &err else {
-            unreachable!()
+        let source = match err {
+            InitError::Repository(source) => return (*source).into(),
+            InitError::Engine(ref source) => source,
         };
         match source.kind() {
-            InitializationErrorKind::OpenRepository { path } => Self::infrastructure(
+            InitializationErrorKind::OpenRepository { path } => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::RepositoryUnavailable),
                     "Could not open the git repository",
@@ -33,42 +31,54 @@ impl From<InitError> for Failure {
                      manually.",
                 ),
             ),
-            InitializationErrorKind::GitConfigLocked => Self::expected_with_source(
-                Diagnostic::new(ErrorCode::Conflict, "Git's configuration lock is already present")
-                    .with_hint("Wait for any Git process updating configuration to finish. If the lock remains, confirm that no process owns it before removing the stale lock."),
+            InitializationErrorKind::GitConfigLocked => Self::with_source(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "Git's configuration lock is already present",
+                )
+                .with_hint(
+                    "Wait for any Git process updating configuration to finish. If the lock \
+                     remains, confirm that no process owns it before removing the stale lock.",
+                ),
                 err,
             ),
-            InitializationErrorKind::GitConfig => Self::infrastructure(
+            InitializationErrorKind::GitConfig => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::GitOperationFailed),
                     "Could not access the git repository's configuration",
                 ),
                 err,
             ),
-            InitializationErrorKind::Read => Self::infrastructure(
-                Diagnostic::new(filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not read Git integration files"), err,
+            InitializationErrorKind::Read => Self::with_source(
+                Diagnostic::new(
+                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                    "Could not read Git integration files",
+                ),
+                err,
             ),
-            InitializationErrorKind::Write => Self::infrastructure(
+            InitializationErrorKind::Write => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::FilesystemUnavailable),
                     "Could not update Git integration files",
                 ),
                 err,
             ),
-            InitializationErrorKind::ConfigScaffold => Self::infrastructure(
-                Diagnostic::new(filesystem_or(source, ErrorCode::FilesystemUnavailable), "Could not create gat.yaml"),
+            InitializationErrorKind::ConfigScaffold => Self::with_source(
+                Diagnostic::new(
+                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                    "Could not create gat.yaml",
+                ),
                 err,
             ),
         }
     }
 }
 
+/// The specific filesystem classification when there is one, else `fallback`.
 fn filesystem_or(error: &gat_engine::InitializationError, fallback: ErrorCode) -> ErrorCode {
     match error.filesystem_failure() {
-        Some(gat_engine::FilesystemFailureKind::PermissionDenied) => ErrorCode::PermissionDenied,
-        Some(gat_engine::FilesystemFailureKind::StorageExhausted) => ErrorCode::StorageExhausted,
         Some(gat_engine::FilesystemFailureKind::Unavailable) | None => fallback,
+        Some(kind) => super::super::filesystem_code(kind),
     }
 }
 
@@ -119,9 +129,7 @@ mod tests {
         let tmp = test_support::git_repo_with_initial_commit();
         let lock = tmp.path().join(".git/config.lock");
         std::fs::write(&lock, b"owned by another process").unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         let error = repo
             .initialization()
             .unwrap()
@@ -142,9 +150,7 @@ mod tests {
     #[test]
     fn missing_repository_keeps_its_repository_classification() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().join("missing"));
+        let repo = ::test_support::repository(&tmp.path().join("missing"));
         let Err(error) = repo.initialization() else {
             panic!("missing repository unexpectedly opened");
         };

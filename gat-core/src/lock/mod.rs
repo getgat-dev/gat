@@ -15,10 +15,11 @@ mod merge;
 mod reader;
 mod shard;
 
-pub use codec::{Entry, EscapedPath, Lock, VERSION};
+pub(crate) use codec::EscapedPath;
+pub use codec::{Entry, Lock, VERSION};
 pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
 pub use identity::{
-    CanonicalDesiredIdentity, LOCK_VERSION, ShardContentIdentity, ShardContentIdentityDecodeError,
+    CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,
 };
 pub use merge::{Conflict, MergeConflict, merge_three_way};
 pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsError};

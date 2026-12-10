@@ -93,11 +93,7 @@ pub enum AtomicError {
     },
     /// Another `gat` process demonstrably held the lock (the OS reported
     /// it as contended) for longer than `LOCK_WAIT`.
-    #[error(
-        "another gat process is modifying repository state (lock held at `{}`); \
-         it will release automatically when it finishes or exits",
-        path.display()
-    )]
+    #[error("timed out waiting for the contended lock at `{}`", path.display())]
     LockTimedOut { path: PathBuf },
 }
 
@@ -121,41 +117,30 @@ impl AtomicError {
 /// Result of an atomic filesystem operation.
 pub type Result<T> = std::result::Result<T, AtomicError>;
 
-/// How many times to retry a transient publish failure before giving up.
-/// Only ever exercised on Windows (see `persist_with_retry`); a plain
-/// `rename(2)` on Unix never fails this way, so this is never hit there.
+/// How many times to retry a transient Windows publish failure before giving
+/// up (see [`persist_with_retry`]).
 const PUBLISH_RETRIES: u32 = 10;
 
+/// Every crate-internal `NamedTempFile::persist` goes through this rename.
+///
 /// Windows can't atomically replace a file that another handle has open
 /// without `FILE_SHARE_DELETE` (e.g. a concurrent writer's own rename of a
 /// same-named temp file, or a scanning AV), and briefly fails the rename
-/// with "Access is denied" (raw OS error 5) even though nothing is
-/// actually wrong -- the destination is free again microseconds later.
-/// Retry a few times with a short backoff before surfacing the error, so
-/// concurrent `write_atomic` callers (`gat.lock`, `gat.yaml`, sync state)
-/// don't spuriously fail under contention on Windows. Unix renames are
-/// atomic and never return this error, so this only ever loops there.
+/// with "Access is denied" even though the destination is free again
+/// microseconds later. The rename is retried with a short backoff before
+/// surfacing that error, so concurrent publishers don't spuriously fail on
+/// Windows. Unix renames never fail this way and are never retried.
 ///
-/// Public so every direct `NamedTempFile::persist` caller in the crate
-/// (not just `write_atomic_with_proof`) can share the same Windows-safe
-/// retry -- cache publication publishes content-addressed objects
-/// the same way and hits the identical transient failure under concurrent
-/// ingests.
-///
-/// This is a low-level rename/retry primitive, not the API a caller that
-/// needs reusable evidence should reach for directly: it hands back the
-/// destination's post-rename `File`, but a proof minted from *that*
-/// handle would depend on the rename having actually happened (and,
-/// through Windows' retry loop, possibly having been retried) before any
-/// evidence exists at all. Callers that need a
-/// `crate::file_state::StatProof` describing the published bytes
-/// should go through `persist_finalized_with_proof` instead, which
-/// mints the proof from the temp file itself before ever calling this.
-pub fn persist_with_retry(
+/// Callers that need a `crate::file_state::StatProof` describing the
+/// published bytes use [`persist_finalized_with_proof`], which mints the
+/// proof from the temp file before the rename, rather than from the
+/// destination handle returned here.
+pub(crate) fn persist_with_retry(
     mut tmp: tempfile::NamedTempFile,
     path: &Path,
 ) -> std::result::Result<std::fs::File, tempfile::PersistError> {
-    for attempt in 0..=PUBLISH_RETRIES {
+    let mut attempt = 0;
+    loop {
         match tmp.persist(path) {
             Ok(file) => return Ok(file),
             Err(err) => {
@@ -164,12 +149,12 @@ pub fn persist_with_retry(
                 if !transient || attempt == PUBLISH_RETRIES {
                     return Err(err);
                 }
+                attempt += 1;
                 tmp = err.file;
-                std::thread::sleep(Duration::from_millis(10 * (u64::from(attempt) + 1)));
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
             }
         }
     }
-    unreachable!()
 }
 
 /// Create a collision-safe temp file beside the eventual destination.
@@ -207,17 +192,16 @@ fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTemp
 
 /// Atomically write `contents` to `path` (temp file in the same directory,
 /// then rename into place), so a process interrupted mid-write never
-/// leaves a truncated file at `path`. Proof-agnostic: no
-/// `crate::file_state::StatProof` is collected, so a caller that needs
-/// one describing the bytes just published should use
-/// `write_atomic_with_proof` instead rather than discard this one's
-/// result -- this path never stats the published file at all.
+/// leaves a truncated file at `path`. Collects no
+/// `crate::file_state::StatProof`; use `write_atomic_with_proof` when the
+/// caller needs one.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let tmp = prepare_atomic_tmp(path, contents)?;
     sync_atomic_tmp(&tmp, path)?;
     persist_finalized(tmp, path)
 }
 
+/// Durably sync a fully written temp file before it is published at `path`.
 pub(crate) fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
     tmp.as_file()
         .sync_all()
@@ -227,6 +211,7 @@ pub(crate) fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Res
         })
 }
 
+/// Publish a fully written and synced temp file at `path` by atomic rename.
 pub(crate) fn persist_finalized(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     persist_with_retry(tmp, path).map_err(|error| AtomicError::PublishFailed {
         path: path.to_path_buf(),
@@ -266,20 +251,15 @@ pub fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
 
 /// A successful atomic publish, together with a
 /// `crate::file_state::StatProof` describing exactly the bytes just
-/// published -- minted from the completed temp file itself, immediately
-/// before the rename that publishes it, rather than from a second,
-/// separate stat of the destination path afterward. POSIX `rename(2)`
-/// never changes a file's size or mtime, so this pre-rename proof is
-/// exactly as valid as a post-rename one would be, without requiring the
-/// rename itself to hand back a live file handle.
-pub struct PublishedFile {
+/// published (see [`persist_finalized_with_proof`]).
+pub(crate) struct PublishedFile {
     pub(crate) proof: crate::file_state::StatProof,
 }
 
 /// As [`write_atomic`], but also returns a [`PublishedFile`] carrying the
 /// proof of the bytes just written -- the atomic-publish counterpart of
 /// [`crate::file_state::coherent_observation`] on the read side.
-pub fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<PublishedFile> {
+pub(crate) fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<PublishedFile> {
     let tmp = prepare_atomic_tmp(path, contents)?;
     sync_atomic_tmp(&tmp, path)?;
     persist_finalized_with_proof(tmp, path)
@@ -306,7 +286,7 @@ pub fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<PublishedF
 /// [`persist_with_retry`]'s transient-failure retries (the same temp file
 /// is simply retried), so minting the proof once, before the rename loop
 /// even starts, remains accurate through a (possibly retried) success.
-pub fn persist_finalized_with_proof(
+pub(crate) fn persist_finalized_with_proof(
     tmp: tempfile::NamedTempFile,
     path: &Path,
 ) -> Result<PublishedFile> {
@@ -338,8 +318,8 @@ pub fn persist_finalized_with_proof(
 /// `fsync` either isn't meaningful (Windows) or fails (e.g. `dir` no
 /// longer exists) -- callers rely on the transaction record plus an intact
 /// backup for recoverability, not on this being infallible.
-pub fn sync_dir(dir: &Path) {
-    let _ = crate::directory_sync::DirectorySyncPolicy::default().sync(dir);
+pub(crate) fn sync_dir(dir: &Path) {
+    let _ = crate::directory_sync::sync_directory(dir);
 }
 
 /// How long to wait for another process's advisory lock before giving up.
@@ -733,17 +713,12 @@ mod tests {
         );
     }
 
-    /// The proof-agnostic [`write_atomic`] publishes identically
-    /// to `write_atomic_with_proof` (same content ends up on disk) while
-    /// exposing no proof at all -- it is `()`, not merely an unused value
-    /// a caller happens to discard.
-    #[test]
-    fn write_atomic_publishes_the_same_bytes_with_no_proof_returned() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("f.txt");
-        let result: Result<()> = write_atomic(&path, "same content");
-        result.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same content");
+    fn temp_file_leftovers(dir: &Path) -> Vec<std::fs::DirEntry> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect()
     }
 
     type AfterPublish = Box<dyn FnOnce(&Path)>;
@@ -824,11 +799,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("f.txt");
         write_atomic(&path, "content").unwrap();
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
-            .collect();
+        let leftovers = temp_file_leftovers(tmp.path());
         assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
     }
 
@@ -853,11 +824,7 @@ mod tests {
             candidates.iter().any(|c| c == &stored),
             "final content wasn't any single writer's complete output"
         );
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
-            .collect();
+        let leftovers = temp_file_leftovers(tmp.path());
         assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
     }
 
@@ -895,11 +862,7 @@ mod tests {
         let path = tmp.path().join("f.txt");
         write_atomic_if_absent(&path, "first").unwrap();
         write_atomic_if_absent(&path, "second").unwrap();
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
-            .collect();
+        let leftovers = temp_file_leftovers(tmp.path());
         assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
     }
 

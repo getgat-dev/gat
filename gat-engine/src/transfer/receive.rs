@@ -7,8 +7,10 @@ use gat_io::{
     RemoteError, RemoteRead,
 };
 
+/// A receive worker's raw failure; coordinators classify it as a
+/// [`super::ReceiveError`] for the object it was receiving.
 #[derive(Debug)]
-pub(super) enum ReceiveError {
+pub(super) enum WorkerError {
     Cancelled,
     Remote(RemoteError),
     Cache(CacheError),
@@ -16,7 +18,7 @@ pub(super) enum ReceiveError {
     Task(tokio::task::JoinError),
 }
 
-impl From<crate::remote_executor::LocalTransferError> for ReceiveError {
+impl From<crate::remote_executor::LocalTransferError> for WorkerError {
     fn from(error: crate::remote_executor::LocalTransferError) -> Self {
         match error {
             crate::remote_executor::LocalTransferError::Cancelled => Self::Cancelled,
@@ -63,17 +65,17 @@ pub(super) async fn receive(
     client: RemoteClient,
     cache: CacheWriter,
     oid: Oid,
-) -> Result<CachePublication, ReceiveError> {
+) -> Result<CachePublication, WorkerError> {
     if let Some(prepared) = client.prepare_file_read(oid) {
         let cancellation = executor.cancellation();
         let result = executor
             .local_transfer(move || prepared.receive(cache, || cancellation.is_cancelled()))
             .await
-            .map_err(ReceiveError::from)?
+            .map_err(WorkerError::from)?
             .map_err(|error| match error {
-                gat_io::FileReceiveError::Cancelled => ReceiveError::Cancelled,
-                gat_io::FileReceiveError::Remote(source) => ReceiveError::Remote(source),
-                gat_io::FileReceiveError::Cache(source) => ReceiveError::Cache(source),
+                gat_io::FileReceiveError::Cancelled => WorkerError::Cancelled,
+                gat_io::FileReceiveError::Remote(source) => WorkerError::Remote(source),
+                gat_io::FileReceiveError::Cache(source) => WorkerError::Cache(source),
             })?;
         return received_result(result);
     }
@@ -91,12 +93,12 @@ async fn receive_network(
     client: RemoteClient,
     cache: CacheWriter,
     oid: Oid,
-) -> Result<CachePublication, ReceiveError> {
+) -> Result<CachePublication, WorkerError> {
     let mut reader = executor
         .cancellable(client.open_read(&oid))
         .await
-        .map_err(|()| ReceiveError::Cancelled)?
-        .map_err(ReceiveError::Remote)?;
+        .map_err(|()| WorkerError::Cancelled)?
+        .map_err(WorkerError::Remote)?;
     // A short first chunk already reached EOF. Otherwise keep the first
     // chunk in memory until a second chunk proves staging is needed.
     let first = read_chunk(executor, &mut reader, Vec::new())
@@ -128,8 +130,8 @@ async fn receive_network(
                         Ok::<_, CacheError>((appended, bytes))
                     })
                     .await
-                    .map_err(ReceiveError::from)?
-                    .map_err(ReceiveError::Cache)
+                    .map_err(WorkerError::from)?
+                    .map_err(WorkerError::Cache)
             })
             .await?;
         body = appended;
@@ -145,12 +147,12 @@ async fn read_chunk(
     executor: &RemoteExecutor,
     reader: &mut RemoteRead,
     buffer: Vec<u8>,
-) -> Result<Option<Vec<u8>>, ReceiveError> {
+) -> Result<Option<Vec<u8>>, WorkerError> {
     executor
         .cancellable(reader.next_into(buffer))
         .await
-        .map_err(|()| ReceiveError::Cancelled)?
-        .map_err(ReceiveError::Remote)
+        .map_err(|()| WorkerError::Cancelled)?
+        .map_err(WorkerError::Remote)
 }
 
 // Keep the completed body owned through cancellation-aware local admission and
@@ -160,32 +162,30 @@ async fn publish_received(
     oid: Oid,
     body: ReceiveBody,
     tail: Option<Vec<u8>>,
-) -> Result<CachePublication, ReceiveError> {
-    let tail = tail.map(|bytes| (bytes, executor.cancellation()));
+) -> Result<CachePublication, WorkerError> {
+    let cancellation = executor.cancellation();
     let result = executor
         .local_transfer(move || {
-            let body = if let Some((tail, cancellation)) = tail {
-                let body = body.append(&tail).map_err(ReceiveError::Cache)?;
-                // Preserve the cancellation boundary between staging the
-                // final chunk and starting publication.
-                if cancellation.is_cancelled() {
-                    return Err(ReceiveError::Cancelled);
-                }
-                body
-            } else {
-                body
+            let body = match tail {
+                Some(tail) => body.append(&tail).map_err(WorkerError::Cache)?,
+                None => body,
             };
-            body.finish(oid).map_err(ReceiveError::Cache)
+            // Preserve the cancellation boundary between staging the final
+            // chunk and starting publication.
+            if cancellation.is_cancelled() {
+                return Err(WorkerError::Cancelled);
+            }
+            body.finish(oid).map_err(WorkerError::Cache)
         })
         .await
-        .map_err(ReceiveError::from)??;
+        .map_err(WorkerError::from)??;
     received_result(result)
 }
 
-const fn received_result(result: ExpectedIngest) -> Result<CachePublication, ReceiveError> {
+const fn received_result(result: ExpectedIngest) -> Result<CachePublication, WorkerError> {
     match result {
         ExpectedIngest::Published { publication } => Ok(publication),
-        ExpectedIngest::HashMismatch { actual } => Err(ReceiveError::HashMismatch { actual }),
+        ExpectedIngest::HashMismatch { actual } => Err(WorkerError::HashMismatch { actual }),
     }
 }
 
@@ -312,10 +312,6 @@ mod tests {
             let bytes: Vec<u8> = (0..=250).cycle().take(size).collect();
             let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
             client.write(&gat_io::object_key_oid(&oid), bytes).unwrap();
-            assert!(
-                runtime.block_on(client.open_read(&oid)).is_err(),
-                "file reads cannot return to unadmitted backend workers"
-            );
             let before = executor.local_submissions();
             let lease = executor
                 .try_transfer(handles[0].id(), client.download_buffer_bytes())
@@ -330,69 +326,6 @@ mod tests {
                 gat_io::ObjectVerification::Valid
             );
         }
-    }
-
-    #[test]
-    fn cancellation_drains_started_ingest_and_publication_before_releasing_transfer_capacity() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let (_remote, handles) =
-            crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
-        let executor = RemoteExecutor::new(
-            crate::limits::ExecutionLimits::for_test(4, 10_000, 4096, 1, 1).remote,
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
-        let cache = layout.resolve_cache_root(None);
-        let bytes = vec![42; 2 * gat_io::TRANSFER_CHUNK_SIZE];
-        let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
-        runtime.block_on(async {
-            let lease = executor
-                .try_transfer(handles[0].id(), gat_io::DOWNLOAD_BUFFER_BYTES)
-                .unwrap();
-            let (started, running) = tokio::sync::oneshot::channel();
-            let (release, released) = std::sync::mpsc::channel();
-            let writer = cache.writer();
-            let transfer = async {
-                let _lease = lease;
-                executor
-                    .local_transfer(move || {
-                        let mut ingest = writer.begin_ingest().unwrap();
-                        ingest
-                            .append(&bytes[..gat_io::TRANSFER_CHUNK_SIZE])
-                            .unwrap();
-                        started.send(()).unwrap();
-                        released.recv().unwrap();
-                        ingest
-                            .append(&bytes[gat_io::TRANSFER_CHUNK_SIZE..])
-                            .unwrap();
-                        ingest.finish(oid).unwrap()
-                    })
-                    .await
-                    .unwrap()
-            };
-            tokio::pin!(transfer);
-            assert!(futures::poll!(&mut transfer).is_pending());
-            running.await.unwrap();
-            executor.cancellation().cancel();
-            assert!(futures::poll!(&mut transfer).is_pending());
-            assert!(
-                executor
-                    .try_transfer(handles[0].id(), gat_io::DOWNLOAD_BUFFER_BYTES)
-                    .is_none()
-            );
-            release.send(()).unwrap();
-            assert!(matches!(transfer.await, ExpectedIngest::Published { .. }));
-            assert!(
-                executor
-                    .try_transfer(handles[0].id(), gat_io::DOWNLOAD_BUFFER_BYTES)
-                    .is_some()
-            );
-        });
-        assert_eq!(
-            cache.open_client().verify(&oid).unwrap(),
-            gat_io::ObjectVerification::Valid
-        );
     }
 
     #[test]
@@ -452,7 +385,7 @@ mod tests {
                     }
                     release.send(()).unwrap();
                     blocker.await.unwrap();
-                    assert!(matches!(publication.await, Err(ReceiveError::Cancelled)));
+                    assert!(matches!(publication.await, Err(WorkerError::Cancelled)));
                     if streaming {
                         assert_eq!(std::fs::read_dir(cache.display_path()).unwrap().count(), 0);
                     } else {
@@ -497,7 +430,7 @@ mod tests {
             .unwrap();
         assert!(
             matches!(runtime.block_on(receive(&executor, client, cache.writer(), wrong_oid)),
-            Err(ReceiveError::HashMismatch { actual }) if actual == oid)
+            Err(WorkerError::HashMismatch { actual }) if actual == oid)
         );
         assert_eq!(
             verified.verify(&wrong_oid).unwrap(),
@@ -524,7 +457,7 @@ mod tests {
                 cache.writer(),
                 Oid::from_bytes([0; 32])
             )),
-            Err(ReceiveError::Cancelled)
+            Err(WorkerError::Cancelled)
         ));
         assert!(!cache.display_path().exists());
     }

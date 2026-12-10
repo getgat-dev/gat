@@ -193,6 +193,9 @@ impl GitDiscovery {
         self.discover_files_observing(dir, force, &mut |_, _, _| true)
     }
 
+    /// Like [`Self::discover_files`], reporting each excluded entry to
+    /// `observe` as `(path, reason, is_directory)`. Returning `false` from
+    /// `observe` stops the walk early.
     pub fn discover_files_observing(
         &self,
         dir: Option<&GatPath>,
@@ -445,30 +448,59 @@ impl GitIgnoreMatcher {
         ))
     }
 
+    /// Whether the root-relative file path `rel` is ignored.
+    ///
+    /// As in Git, a file below an ignored ancestor directory stays ignored
+    /// even when a negated pattern matches the file itself.
     #[must_use]
     pub fn is_ignored(&self, rel: &str) -> bool {
-        use gix::glob::pattern::Case;
-
         let bytes = rel.as_bytes();
-        let mut ignored = false;
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte == b'/'
-                && let Some(matched) = self.0.pattern_matching_relative_path(
-                    gix::bstr::BStr::new(&bytes[..index]),
-                    Some(true),
-                    Case::Sensitive,
-                )
-            {
-                ignored = !matched.pattern.is_negative();
-            }
+        bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'/')
+            .any(|(index, _)| self.excludes(&bytes[..index], true))
+            || self.excludes(bytes, false)
+    }
+
+    fn excludes(&self, path: &[u8], is_dir: bool) -> bool {
+        self.0
+            .pattern_matching_relative_path(
+                gix::bstr::BStr::new(path),
+                Some(is_dir),
+                gix::glob::pattern::Case::Sensitive,
+            )
+            .is_some_and(|matched| !matched.pattern.is_negative())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignore_matcher_follows_git_ancestor_and_negation_semantics() {
+        let matcher = GitIgnoreMatcher::new(["build/", "!build/keep.bin", "*.tmp", "!keep.tmp"]);
+        for (path, ignored) in [
+            ("build/out.bin", true),
+            // Git cannot re-include a file below an ignored directory.
+            ("build/keep.bin", true),
+            ("nested/build/out.bin", true),
+            ("build", false),
+            ("scratch.tmp", true),
+            ("keep.tmp", false),
+            ("dir/keep.tmp", false),
+            ("src/main.rs", false),
+        ] {
+            assert_eq!(matcher.is_ignored(path), ignored, "{path}");
         }
-        if let Some(matched) = self.0.pattern_matching_relative_path(
-            gix::bstr::BStr::new(bytes),
-            Some(false),
-            Case::Sensitive,
-        ) {
-            ignored = !matched.pattern.is_negative();
-        }
-        ignored
+    }
+
+    #[test]
+    fn negated_ancestor_match_does_not_hide_a_leaf_rule() {
+        let matcher = GitIgnoreMatcher::new(["data/*", "!data/keep/", "*.bin"]);
+        assert!(!matcher.is_ignored("data/keep/notes.txt"));
+        assert!(matcher.is_ignored("data/keep/weights.bin"));
+        assert!(matcher.is_ignored("data/other/notes.txt"));
     }
 }

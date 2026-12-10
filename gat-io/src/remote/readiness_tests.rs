@@ -76,7 +76,7 @@ fn client(mode: Mode) -> (RemoteClient, Arc<AtomicUsize>, RemoteRequestBudget) {
             io_timeout: gat_core::settings::NetworkOptions::default()
                 .io_timeout
                 .duration(),
-            backend: Arc::new(RemoteBackend::new(operator, false)),
+            backend: Arc::new(RemoteBackend::new(operator, DirectorySync::Required)),
             runtime: tokio::runtime::Handle::current(),
         },
         calls,

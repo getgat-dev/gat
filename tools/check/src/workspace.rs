@@ -15,14 +15,18 @@ pub fn check(root: &Path, findings: &mut Vec<Finding>) -> Result<()> {
         .into());
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
-    inspect(&metadata, findings)?;
-    Ok(())
+    inspect(&metadata, findings)
 }
 
 fn inspect(metadata: &Value, findings: &mut Vec<Finding>) -> Result<()> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata has no packages")?;
+    let workspace_root = Path::new(
+        metadata["workspace_root"]
+            .as_str()
+            .ok_or("cargo metadata has no workspace root")?,
+    );
     let defaults = metadata["workspace_default_members"]
         .as_array()
         .ok_or("cargo metadata has no default members")?;
@@ -48,13 +52,14 @@ fn inspect(metadata: &Value, findings: &mut Vec<Finding>) -> Result<()> {
             "gat-check" | "gat-bench" => Some(&[]),
             _ => None,
         };
-        let path = match name {
-            "gat" => "Cargo.toml".to_owned(),
-            "gat-docs" => "tools/docs/Cargo.toml".to_owned(),
-            "gat-bench" => "tools/benchmark/Cargo.toml".to_owned(),
-            "gat-check" => "tools/check/Cargo.toml".to_owned(),
-            _ => format!("{name}/Cargo.toml"),
-        };
+        let path = Path::new(
+            package["manifest_path"]
+                .as_str()
+                .ok_or("package has no manifest path")?,
+        )
+        .strip_prefix(workspace_root)?
+        .to_string_lossy()
+        .replace('\\', "/");
         let mut report = |rule, message| {
             findings.push(Finding {
                 path: path.clone(),
@@ -116,9 +121,9 @@ mod tests {
     fn missing_application_msrv_cannot_silently_disable_policy() {
         for packages in [
             json!([]),
-            json!([{"name":"gat", "id":"app", "dependencies":[]}]),
+            json!([{"name":"gat", "id":"app", "manifest_path":"/w/Cargo.toml", "dependencies":[]}]),
         ] {
-            let metadata = json!({"workspace_default_members": [], "packages":packages});
+            let metadata = json!({"workspace_root": "/w", "workspace_default_members": [], "packages":packages});
             assert!(inspect(&metadata, &mut Vec::new()).is_err());
         }
     }
@@ -127,10 +132,11 @@ mod tests {
     fn workspace_packages_share_the_declared_application_msrv() {
         for rust_version in [json!("1.91"), json!("1.90"), Value::Null] {
             let metadata = json!({
+                "workspace_root": "/w",
                 "workspace_default_members": [],
                 "packages": [
-                    {"name":"gat", "id":"app", "rust_version":"1.91", "dependencies":[]},
-                    {"name":"gat-check", "id":"check", "rust_version":rust_version, "dependencies":[]}
+                    {"name":"gat", "id":"app", "manifest_path":"/w/Cargo.toml", "rust_version":"1.91", "dependencies":[]},
+                    {"name":"gat-check", "id":"check", "manifest_path":"/w/tools/check/Cargo.toml", "rust_version":rust_version, "dependencies":[]}
                 ]
             });
             let mut findings = Vec::new();
@@ -148,10 +154,11 @@ mod tests {
     #[test]
     fn default_members_and_optional_root_dependencies_are_independent_rules() {
         let metadata = json!({
+            "workspace_root": "/w",
             "workspace_default_members": ["checker"],
             "packages": [
-                {"name":"gat-check", "id":"checker", "rust_version":"1.91", "dependencies":[]},
-                {"name":"gat", "id":"app", "rust_version":"1.91", "dependencies":[
+                {"name":"gat-check", "id":"checker", "manifest_path":"/w/tools/check/Cargo.toml", "rust_version":"1.91", "dependencies":[]},
+                {"name":"gat", "id":"app", "manifest_path":"/w/Cargo.toml", "rust_version":"1.91", "dependencies":[
                     {"name":"external", "kind":null, "optional":true}
                 ]}
             ]
@@ -172,18 +179,22 @@ mod tests {
     fn metadata_checks_resolved_packages_and_all_production_dependency_kinds() {
         for kind in [Value::Null, json!("build"), json!("dev")] {
             let metadata = json!({
+                "workspace_root": "/w",
                 "workspace_default_members": [],
                 "packages": [
-                    {"name":"gat", "id":"app", "rust_version":"1.91", "dependencies":[]},
-                    {"name":"gat-core", "id":"core", "rust_version":"1.91", "dependencies":[
+                    {"name":"gat", "id":"app", "manifest_path":"/w/Cargo.toml", "rust_version":"1.91", "dependencies":[]},
+                    {"name":"gat-core", "id":"core", "manifest_path":"/w/gat-core/Cargo.toml", "rust_version":"1.91", "dependencies":[
                         {"name":"gat-io", "rename":"storage", "kind":kind, "target":"cfg(windows)", "optional":false}
                     ]},
-                    {"name":"gat-io", "id":"io", "rust_version":"1.91", "dependencies":[]}
+                    {"name":"gat-io", "id":"io", "manifest_path":"/w/gat-io/Cargo.toml", "rust_version":"1.91", "dependencies":[]}
                 ]
             });
             let mut findings = Vec::new();
             inspect(&metadata, &mut findings).unwrap();
             assert_eq!(findings.is_empty(), kind == "dev");
+            if let Some(finding) = findings.first() {
+                assert_eq!(finding.path, "gat-core/Cargo.toml");
+            }
         }
     }
 }

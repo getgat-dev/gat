@@ -9,18 +9,7 @@ impl From<RouteError> for Failure {
         match err {
             RouteError::Scope(source) => source.into(),
             RouteError::UnknownRemote { remote } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "No remote with that name")
-                    .with_subject(UserLine::identifier(remote.as_str()))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("Run `"),
-                        UserLine::compose([
-                            UserLine::authored("gat remote add "),
-                            UserLine::identifier(remote.as_str()),
-                            UserLine::authored(" <url>"),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` to configure it."),
-                    ])),
+                super::super::remote_catalog::unknown_remote_diagnostic(remote.as_str()),
             ),
             RouteError::ReservedName => Self::expected(
                 Diagnostic::new(
@@ -38,12 +27,8 @@ impl From<RouteError> for Failure {
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::compose([
                         UserLine::authored("Run `"),
-                        UserLine::compose([
-                            UserLine::authored("gat route update "),
-                            UserLine::identifier(name.as_str()),
-                            UserLine::authored(""),
-                        ])
-                        .unbroken(),
+                        UserLine::with_identifier("gat route update ", name.as_str(), "")
+                            .unbroken(),
                         UserLine::authored("` instead."),
                     ])),
             ),

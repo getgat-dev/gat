@@ -8,10 +8,12 @@
 //! expand it before validation or use; read-only display does not resolve
 //! environment variables. [`build_remote`] receives the expanded URL.
 
-use crate::directory_sync::{DirectorySyncPolicy, DirectorySyncWarning};
+use crate::directory_sync::DirectorySync;
+use futures::StreamExt;
 use mea::semaphore::{OwnedSemaphorePermit, Semaphore};
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Operator};
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,8 +34,11 @@ pub use file::{
     PreparedFilePresence, PreparedFileRead, PreparedFileWrite,
 };
 pub use interpolate::InterpolateError;
+pub(crate) use interpolate::interpolate_with;
+#[cfg(test)]
+pub(crate) use tuning::STREAM_BUFFER_SIZE;
 pub(crate) use tuning::upload_buffer_bytes;
-pub use tuning::{STREAM_BUFFER_SIZE, with_stream_buffer};
+pub(crate) use tuning::with_stream_buffer;
 
 /// Shared operation-scoped remote request budget for network remotes.
 ///
@@ -56,17 +61,22 @@ impl std::fmt::Debug for RemoteRequestBudget {
 }
 
 impl RemoteRequestBudget {
+    /// Bounds concurrent `OpenDAL` operations by `operation_limit` and
+    /// concurrent physical HTTP requests by `http_limit`.
     #[must_use]
     pub fn new(operation_limit: NonZeroUsize, http_limit: NonZeroUsize) -> Self {
-        let operation_semaphore = ObservedSemaphore::new(operation_limit);
-        let http_semaphore = ObservedSemaphore::new(http_limit);
-        #[cfg(test)]
-        let observed_http_semaphore = http_semaphore.clone();
+        Self::with_http_semaphore(operation_limit, ObservedSemaphore::new(http_limit))
+    }
+
+    fn with_http_semaphore(
+        operation_limit: NonZeroUsize,
+        http_semaphore: ObservedSemaphore,
+    ) -> Self {
         Self {
-            layer: ConcurrentLimitLayer::with_semaphore(operation_semaphore)
-                .with_http_semaphore(http_semaphore),
             #[cfg(test)]
-            http_semaphore: observed_http_semaphore,
+            http_semaphore: http_semaphore.clone(),
+            layer: ConcurrentLimitLayer::with_semaphore(ObservedSemaphore::new(operation_limit))
+                .with_http_semaphore(http_semaphore),
         }
     }
 
@@ -75,22 +85,13 @@ impl RemoteRequestBudget {
         operation_limit: NonZeroUsize,
         http_limit: NonZeroUsize,
     ) -> (Self, Arc<RequestOccupancy>) {
-        let operation_semaphore = ObservedSemaphore::new(operation_limit);
-        let occupancy = Arc::new(RequestOccupancy {
-            active: std::sync::atomic::AtomicUsize::new(0),
-            peak: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let occupancy = Arc::new(RequestOccupancy::default());
         let http_semaphore = ObservedSemaphore {
             semaphore: Arc::new(Semaphore::new(http_limit.get())),
             occupancy: Some(Arc::clone(&occupancy)),
         };
-        let layer = ConcurrentLimitLayer::with_semaphore(operation_semaphore)
-            .with_http_semaphore(http_semaphore.clone());
         (
-            Self {
-                layer,
-                http_semaphore,
-            },
+            Self::with_http_semaphore(operation_limit, http_semaphore),
             occupancy,
         )
     }
@@ -142,6 +143,7 @@ impl opendal::layers::ConcurrentLimitSemaphore for ObservedSemaphore {
 }
 
 #[cfg(test)]
+#[derive(Default)]
 struct RequestOccupancy {
     active: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
@@ -171,9 +173,6 @@ impl Drop for RequestOccupancyGuard {
     }
 }
 
-use futures::StreamExt;
-pub(crate) use interpolate::interpolate_with;
-
 /// Retains the backend error for developer inspection without exposing its
 /// potentially secret-bearing formatting or concrete `OpenDAL` type.
 pub struct RemoteBackendError(opendal::Error);
@@ -198,8 +197,8 @@ impl std::error::Error for RemoteBackendError {
 
 /// How many times [`RetryLayer`] retries an operation opendal itself
 /// classifies as temporary (`opendal::Error::is_temporary`, e.g. rate
-/// limiting, a dropped connection, or one of the [`TimeoutLayer`]
-/// timeouts above) before giving up and surfacing the error. Kept small
+/// limiting, a dropped connection, or a [`TimeoutLayer`] timeout) before
+/// giving up and surfacing the error. Kept small
 /// and bounded (never unlimited) so a persistently unreachable remote
 /// still fails in a predictable, bounded amount of time rather than
 /// retrying forever.
@@ -215,8 +214,7 @@ const REMOTE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 // Compile-time guards against a typo silently turning "bounded retry with
 // a sane backoff window" into "retry forever" or an inverted/empty
 // backoff window -- both would only surface as a hang against a real
-// flaky/unreachable remote, which unit tests in this module deliberately
-// never exercise (see the module doc above).
+// flaky/unreachable remote, which unit tests never exercise.
 const _: () = assert!(REMOTE_RETRY_MAX_TIMES > 0, "retries must not be disabled");
 const _: () = assert!(
     REMOTE_RETRY_MAX_TIMES <= 10,
@@ -267,25 +265,69 @@ fn with_gat_defaults(
             .with_timeout(options.operation_timeout.duration())
             .with_io_timeout(options.io_timeout.duration()),
     );
-    let op = if scheme == "file" {
-        op
-    } else {
-        op.layer(
-            RetryLayer::new()
-                .with_jitter()
-                .with_min_delay(REMOTE_RETRY_MIN_DELAY)
-                .with_max_delay(REMOTE_RETRY_MAX_DELAY)
-                .with_max_times(REMOTE_RETRY_MAX_TIMES),
-        )
-    };
     if scheme == "file" {
         return op;
     }
+    let op = op.layer(
+        RetryLayer::new()
+            .with_jitter()
+            .with_min_delay(REMOTE_RETRY_MIN_DELAY)
+            .with_max_delay(REMOTE_RETRY_MAX_DELAY)
+            .with_max_times(REMOTE_RETRY_MAX_TIMES),
+    );
     if let Some(budget) = request_budget {
         op.layer(budget.layer.clone())
     } else {
         op
     }
+}
+
+/// Which file-remote URL rule a [`RemoteError::InvalidFileRemote`] violated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidFileRemoteReason {
+    /// The URL is not the three-slash absolute-path form (`file:///path`).
+    #[error("not a three-slash absolute path")]
+    MissingAbsolutePath,
+    /// `dir_sync` appears more than once.
+    #[error("repeated dir_sync option")]
+    RepeatedDirectorySync,
+    /// `dir_sync` has a value other than `required` or `best-effort`.
+    #[error("invalid dir_sync value")]
+    InvalidDirectorySync,
+    /// The URL carries a query option other than `root` or `dir_sync`.
+    #[error("unsupported option")]
+    UnsupportedOption,
+    /// The explicit `root` option is not an absolute path.
+    #[error("relative root")]
+    RelativeRoot,
+    /// A drive-letter URL path (`file:///C:/...`) is not a valid file path.
+    #[error("invalid drive path")]
+    InvalidDrivePath,
+}
+
+/// A remote operation reported by [`RemoteError::UnsupportedCapability`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteCapability {
+    #[error("stat")]
+    Stat,
+    #[error("read")]
+    Read,
+    #[error("write")]
+    Write,
+    #[error("list")]
+    List,
+    #[error("delete")]
+    Delete,
+    /// Multipart writes, required by network remotes.
+    #[error("multipart writes")]
+    MultipartWrite,
+    /// Multipart writes with a non-empty range of positive chunk sizes.
+    #[error("consistent multipart chunk bounds")]
+    MultipartChunkBounds,
+    /// Unadmitted async object I/O, which file remotes replace with
+    /// admitted file transfers.
+    #[error("async object I/O")]
+    AsyncObjectIo,
 }
 
 /// Typed remote/operator-construction failures, without URL display strings.
@@ -298,8 +340,6 @@ fn with_gat_defaults(
 /// used for the safe, user-facing summary via `classify_opendal_error`.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
-    /// The readiness deadline override is not a usable positive whole-second duration.
-
     /// The remote URL failed opendal's own scheme/config validation (bad
     /// host syntax, invalid port, root not specified, an unsupported
     /// query parameter for the resolved backend, ...).
@@ -318,12 +358,17 @@ pub enum RemoteError {
         source: RemoteBackendError,
     },
 
-    /// A `file://` remote URL is syntactically well-formed but not the
-    /// three-slash absolute-path form gat/opendal require. Gat's own
+    /// A `file://` remote URL is syntactically well-formed but violates a
+    /// file-remote rule (see [`InvalidFileRemoteReason`]). Gat's own
     /// validation (not an opendal error), so there is no opendal source
     /// to retain.
-    #[error("invalid file remote path")]
-    InvalidFileRemotePath { hint: &'static str },
+    #[error("invalid file remote: {reason}")]
+    InvalidFileRemote { reason: InvalidFileRemoteReason },
+
+    /// A network remote URL carries `dir_sync`, which only file remotes
+    /// implement; the backend would otherwise ignore it silently.
+    #[error("remote option applies only to file remotes")]
+    FileOnlyOption,
 
     /// The URL's scheme is not one of gat's explicitly supported remote
     /// schemes (`file`, `s3`, `azblob`, `gcs`, `oss`) -- checked *before*
@@ -334,13 +379,13 @@ pub enum RemoteError {
     #[error("unsupported remote scheme")]
     DisallowedScheme,
 
-    /// The remote's *effective* capability (after any layers/config) is
-    /// missing one or more operations gat's minimum remote contract
-    /// requires (see `check_capability_contract`). Gat's own validation
-    /// against opendal's structured `Capability` flags -- not an opendal
-    /// error -- so there is no opendal source to retain.
-    #[error("remote is missing required capabilities: {missing}")]
-    UnsupportedCapability { missing: String },
+    /// The remote's *effective* capability (after any layers/config) lacks
+    /// an operation gat requires (see `check_capability_contract`); the
+    /// first missing one is named. Gat's own validation against opendal's
+    /// structured `Capability` flags -- not an opendal error -- so there is
+    /// no opendal source to retain.
+    #[error("remote does not support {capability}")]
+    UnsupportedCapability { capability: RemoteCapability },
 
     /// The remote rejected the request for lack of/invalid credentials,
     /// or (opendal's `PermissionDenied` kind does not distinguish the
@@ -426,6 +471,17 @@ pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
     }
 }
 
+/// Classifies a local file remote I/O failure by its [`std::io::ErrorKind`]
+/// alone, retaining it as the hidden source of the backend error.
+fn classify_file_io_error(source: std::io::Error, context: &'static str) -> RemoteError {
+    let kind = match source.kind() {
+        std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+        _ => ErrorKind::Unexpected,
+    };
+    classify_opendal_error(opendal::Error::new(kind, context).set_source(source))
+}
+
 /// The exactly five remote schemes gat itself supports -- checked before
 /// opendal's own scheme registry, so enabling an opendal Cargo feature
 /// (`services-s3`, ...) never implicitly makes a scheme a supported gat
@@ -441,88 +497,103 @@ fn scheme_of(url: &str) -> Option<&str> {
     url.split_once(':').map(|(scheme, _)| scheme)
 }
 
-/// Extract gat's file-only policy and translate drive-letter paths into
-/// the backend's root override. Most URLs pass through without allocating.
-fn operator_uri(url: &str) -> Result<(std::borrow::Cow<'_, str>, bool), RemoteError> {
-    let file = url.starts_with("file:");
-    let drive_path = url.strip_prefix("file:///").is_some_and(
-        |path| matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()),
-    );
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    if !drive_path
-        && (query.is_empty() || (!file && !query.contains("dir_sync") && !query.contains('%')))
+/// Validate file remote URLs and separate gat's own remote options from the
+/// URI handed to `OpenDAL`.
+///
+/// `dir_sync` is rejected on network remotes, whose backends would otherwise
+/// ignore it silently; like `OpenDAL`, option names match case-insensitively
+/// there. File remotes accept only `root` and `dir_sync`. A drive-letter path
+/// (`file:///C:/...`) becomes a `root` query because `OpenDAL` prefixes the URL
+/// path with `/`. Malformed URLs pass through for `OpenDAL` to reject.
+fn operator_uri(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError> {
+    // `file://path` (two slashes) parses as host `path` with an empty root,
+    // which opendal rejects with an opaque "root is not specified" — the
+    // three-slash form (`file:///abs/path`) is what's actually needed, so
+    // steer people there instead of making them decode opendal's message.
+    // The suggestion is a static example rather than `file:///{rest}`,
+    // since `rest` (taken from the untrusted input) could itself carry a
+    // query string or other unsanitized text.
+    if let Some(rest) = url.strip_prefix("file:")
+        && !rest.starts_with("///")
     {
-        return Ok((url.into(), false));
+        return Err(RemoteError::InvalidFileRemote {
+            reason: InvalidFileRemoteReason::MissingAbsolutePath,
+        });
     }
     let Ok(parsed) = url::Url::parse(url) else {
-        return Ok((url.into(), false)); // OpenDAL reports malformed URLs.
+        return Ok((url.into(), DirectorySync::Required));
     };
-    let mut warn = None;
+    if parsed.scheme() != "file" {
+        if parsed
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("dir_sync"))
+        {
+            return Err(RemoteError::FileOnlyOption);
+        }
+        return Ok((url.into(), DirectorySync::Required));
+    }
+    let mut directory_sync = None;
     let mut root = None;
     for (key, value) in parsed.query_pairs() {
         match key.as_ref() {
-            "dir_sync" if file && warn.is_none() => {
-                warn = Some(match value.as_ref() {
-                    "error" => false,
-                    "warn" => true,
+            "dir_sync" if directory_sync.is_some() => {
+                return Err(RemoteError::InvalidFileRemote {
+                    reason: InvalidFileRemoteReason::RepeatedDirectorySync,
+                });
+            }
+            "dir_sync" => {
+                directory_sync = Some(match value.as_ref() {
+                    "required" => DirectorySync::Required,
+                    "best-effort" => DirectorySync::BestEffort,
                     _ => {
-                        return Err(RemoteError::InvalidFileRemotePath {
-                            hint: "dir_sync must be error or warn.",
+                        return Err(RemoteError::InvalidFileRemote {
+                            reason: InvalidFileRemoteReason::InvalidDirectorySync,
                         });
                     }
                 });
             }
-            "dir_sync" => {
-                return Err(RemoteError::InvalidFileRemotePath {
-                    hint: "dir_sync is supported once per file remote URL.",
+            // Like `OpenDAL`, give the last explicit root precedence over the path.
+            "root" => root = Some(value),
+            _ => {
+                return Err(RemoteError::InvalidFileRemote {
+                    reason: InvalidFileRemoteReason::UnsupportedOption,
                 });
             }
-            "root" if file => root = Some(value),
-            _ if file => {
-                return Err(RemoteError::InvalidFileRemotePath {
-                    hint: "file remote URLs support only root and dir_sync.",
-                });
-            }
-            _ => (),
         }
     }
-
-    // OpenDAL gives the last explicit root precedence over the path.
-    let root = match root {
-        Some(root) => {
-            if !Path::new(root.as_ref()).is_absolute() {
-                return Err(RemoteError::InvalidFileRemotePath {
-                    hint: "the file remote root must be an absolute path.",
-                });
-            }
-            if warn.is_none() {
-                return Ok((url.into(), false));
-            }
-            root
+    let directory_sync = directory_sync.unwrap_or(DirectorySync::Required);
+    let drive_path = url.strip_prefix("file:///").is_some_and(
+        |path| matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()),
+    );
+    let root: Cow<'_, str> = match root {
+        Some(root) if !Path::new(root.as_ref()).is_absolute() => {
+            return Err(RemoteError::InvalidFileRemote {
+                reason: InvalidFileRemoteReason::RelativeRoot,
+            });
         }
+        Some(root) => root,
         None if drive_path => {
             // URL path decoding preserves literal '+' and excludes fragments.
             let path = parsed
                 .to_file_path()
-                .map_err(|()| RemoteError::InvalidFileRemotePath {
-                    hint: "invalid file remote drive path.",
+                .map_err(|()| RemoteError::InvalidFileRemote {
+                    reason: InvalidFileRemoteReason::InvalidDrivePath,
                 })?;
             path.to_string_lossy()
                 .trim_start_matches('/')
                 .replace('\\', "/")
                 .into()
         }
+        // Any remaining query holds only gat's own option.
         None => {
-            return Ok((
-                if warn.is_some() { base } else { url }.into(),
-                warn.unwrap_or(false),
-            ));
+            let base = url.split_once('?').map_or(url, |(base, _)| base);
+            return Ok((base.into(), directory_sync));
         }
     };
-    let mut uri = String::from("file:///?");
-    url::form_urlencoded::Serializer::for_suffix(&mut uri, "file:///?".len())
-        .append_pair("root", &root);
-    Ok((uri.into(), warn.unwrap_or(false)))
+    const PREFIX: &str = "file:///?";
+    let mut uri = String::from(PREFIX);
+    url::form_urlencoded::Serializer::for_suffix(&mut uri, PREFIX.len()).append_pair("root", &root);
+    Ok((uri.into(), directory_sync))
 }
 
 /// Resolve a remote URL into an opendal `Operator` via opendal's own scheme
@@ -537,39 +608,22 @@ fn build_remote_with_request_budget(
     url: &str,
     request_budget: Option<&RemoteRequestBudget>,
     options: gat_core::settings::NetworkOptions,
-) -> std::result::Result<(Operator, bool), RemoteError> {
+) -> std::result::Result<(Operator, DirectorySync), RemoteError> {
     // Gat's own allowlist, checked before the url ever reaches opendal:
     // an opendal Cargo feature being enabled (e.g. for a service another
     // opendal consumer needs) must never silently make that scheme a
     // supported gat remote.
-    if let Some(scheme) = scheme_of(url)
-        && !SUPPORTED_SCHEMES.contains(&scheme)
-    {
+    let scheme = scheme_of(url);
+    if scheme.is_some_and(|scheme| !SUPPORTED_SCHEMES.contains(&scheme)) {
         return Err(RemoteError::DisallowedScheme);
     }
-
-    // `file://path` (two slashes) parses as host `path` with an empty root,
-    // which opendal rejects with an opaque "root is not specified" — the
-    // three-slash form (`file:///abs/path`) is what's actually needed, so
-    // steer people there instead of making them decode opendal's message.
-    // The suggestion is a static example rather than `file:///{rest}`,
-    // since `rest` (taken from the untrusted input) could itself carry a
-    // query string or other unsanitized text.
-    if let Some(rest) = url.strip_prefix("file:")
-        && !rest.starts_with("///")
-    {
-        return Err(RemoteError::InvalidFileRemotePath {
-            hint: "file remotes need three slashes and an absolute path, e.g. \
-                   `file:///absolute/path`.",
-        });
-    }
-    let (operator_url, warn) = operator_uri(url)?;
-    let scheme = scheme_of(url).unwrap_or("");
+    let scheme = scheme.unwrap_or_default();
+    let (operator_url, directory_sync) = operator_uri(url)?;
     Operator::from_uri(operator_url.as_ref())
         .map(|op| with_gat_defaults(op, scheme, request_budget, options))
         .map_err(classify_opendal_error)
         .and_then(|op| check_capability_contract(op, scheme))
-        .map(|op| (op, warn))
+        .map(|op| (op, directory_sync))
 }
 
 /// Gat's minimum remote capability contract, verified against the
@@ -580,7 +634,7 @@ fn build_remote_with_request_budget(
 /// Every supported remote must be able to `stat`, `read`, `write`,
 /// `list`, and `delete`; network remotes (anything but `file://`)
 /// additionally must support multipart/multi writes (`write_can_multi`),
-/// since gat's size-aware upload path (see `transfer_tuning`) relies on
+/// since gat's size-aware upload path (see `tuning`) relies on
 /// it for large objects -- `file://` is exempt since local writes are
 /// never chunked.
 fn check_capability_contract(
@@ -588,31 +642,20 @@ fn check_capability_contract(
     scheme: &str,
 ) -> std::result::Result<Operator, RemoteError> {
     let cap = op.info().capability();
-    let mut missing = Vec::new();
-    if !cap.stat {
-        missing.push("stat");
-    }
-    if !cap.read {
-        missing.push("read");
-    }
-    if !cap.write {
-        missing.push("write");
-    }
-    if !cap.list {
-        missing.push("list");
-    }
-    if !cap.delete {
-        missing.push("delete");
-    }
-    if scheme != "file" && !cap.write_can_multi {
-        missing.push("write_can_multi (required for network remotes)");
-    }
-    if missing.is_empty() {
-        Ok(op)
-    } else {
-        Err(RemoteError::UnsupportedCapability {
-            missing: missing.join(", "),
-        })
+    let required = [
+        (cap.stat, RemoteCapability::Stat),
+        (cap.read, RemoteCapability::Read),
+        (cap.write, RemoteCapability::Write),
+        (cap.list, RemoteCapability::List),
+        (cap.delete, RemoteCapability::Delete),
+        (
+            scheme == "file" || cap.write_can_multi,
+            RemoteCapability::MultipartWrite,
+        ),
+    ];
+    match required.into_iter().find(|(supported, _)| !supported) {
+        Some((_, capability)) => Err(RemoteError::UnsupportedCapability { capability }),
+        None => Ok(op),
     }
 }
 
@@ -621,19 +664,19 @@ fn check_capability_contract(
 struct RemoteBackend {
     operator: Operator,
     capability: opendal::Capability,
-    file_root: Option<std::path::PathBuf>,
-    directory_sync: DirectorySyncPolicy,
+    file_root: Option<Arc<Path>>,
+    directory_sync: DirectorySync,
 }
 
 impl RemoteBackend {
-    fn new(operator: Operator, warn: bool) -> Self {
+    fn new(operator: Operator, directory_sync: DirectorySync) -> Self {
         let info = operator.info();
-        let file_root = (info.scheme() == "fs").then(|| info.root().into());
+        let file_root = (info.scheme() == "fs").then(|| Path::new(&info.root()).into());
         Self {
             operator,
             capability: info.capability(),
             file_root,
-            directory_sync: DirectorySyncPolicy::new(warn),
+            directory_sync,
         }
     }
 }
@@ -655,11 +698,6 @@ impl std::fmt::Debug for RemoteClient {
 }
 
 impl RemoteClient {
-    #[must_use]
-    pub fn directory_sync_warning(&self) -> Option<&DirectorySyncWarning> {
-        self.backend.directory_sync.warning()
-    }
-
     #[cfg(test)]
     fn with_test_layer(mut self, layer: impl FnOnce(Operator) -> Operator) -> Self {
         let backend =
@@ -693,12 +731,13 @@ impl RemoteClient {
         options: gat_core::settings::NetworkOptions,
     ) -> Result<Self, OpenRemoteError> {
         let url = resolver.expand(template)?;
-        let (operator, warn) = build_remote_with_request_budget(&url, request_budget, options)?;
+        let (operator, directory_sync) =
+            build_remote_with_request_budget(&url, request_budget, options)?;
         #[cfg(any(test, feature = "test-support"))]
         let runtime = tokio::runtime::Handle::current();
         Ok(Self {
             io_timeout: options.io_timeout.duration(),
-            backend: Arc::new(RemoteBackend::new(operator, warn)),
+            backend: Arc::new(RemoteBackend::new(operator, directory_sync)),
             #[cfg(any(test, feature = "test-support"))]
             runtime,
         })
@@ -838,19 +877,13 @@ pub fn initialize_backends() {
     opendal::init_default_registry();
 }
 
-/// Build a `file://` URL for `path`. Test-only helper shared by every test
-/// across the crate that needs a `file://` remote (not specific to a
-/// single test); delegates the Windows-drive-letter handling to
-/// `build_remote` by just producing an ordinary three-slash URL.
+/// Build a three-slash `file://` URL for `path`, leaving Windows drive-letter
+/// handling to `build_remote`.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn file_url(path: &Path) -> String {
     let path = path.display().to_string().replace('\\', "/");
-    if let Some(stripped) = path.strip_prefix('/') {
-        format!("file:///{stripped}")
-    } else {
-        format!("file:///{path}")
-    }
+    format!("file:///{}", path.strip_prefix('/').unwrap_or(&path))
 }
 
 #[cfg(test)]
@@ -876,11 +909,8 @@ mod tests {
         assert!(!err.contains("token=super-secret-value"));
     }
 
-    /// Walks a `std::error::Error`'s full `source()` chain, collecting
-    /// every level's `Display` text -- the `RemoteError`/typed-error
-    /// equivalent of `anyhow::Error::chain()`, which is not
-    /// available now that `build_remote` returns a typed `RemoteError`
-    /// instead of an `anyhow::Error`.
+    /// Collects the `Display` text of every level of an error's `source()`
+    /// chain.
     fn full_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
         let mut full = err.to_string();
         let mut cause = err.source();
@@ -916,7 +946,12 @@ mod tests {
         let err = build_remote("file://remote?token=hunter2").unwrap_err();
         let text = err.to_string();
         assert!(!text.contains("hunter2"));
-        assert!(matches!(err, RemoteError::InvalidFileRemotePath { .. }));
+        assert!(matches!(
+            err,
+            RemoteError::InvalidFileRemote {
+                reason: InvalidFileRemoteReason::MissingAbsolutePath
+            }
+        ));
     }
 
     #[test]
@@ -987,11 +1022,8 @@ mod tests {
 
     #[test]
     fn build_remote_file_scheme_round_trips_through_the_resilience_layers() {
-        // A normal, always-succeeding local operation must complete
-        // normally now that every `build_remote` operator is
-        // wrapped with `TimeoutLayer`/`RetryLayer`: neither layer should
-        // ever be visible to a healthy backend, only to one that's slow
-        // or transiently failing.
+        // The resilience layers wrapping every `build_remote` operator
+        // must be invisible to a healthy backend.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         opendal::init_default_registry();
@@ -1016,23 +1048,16 @@ mod tests {
     }
 
     #[test]
-    fn build_remote_rejects_relative_file_path_with_helpful_hint() {
+    fn build_remote_rejects_relative_file_path_with_typed_reason() {
         // `file://remote` (two slashes) parses `remote` as a host with an
         // empty root -- opendal's own error ("root is not specified") gives
-        // no clue that three slashes are needed, so gat adds that hint. The
-        // suggestion is a static example rather than echoing back the
-        // supplied `remote` part, since that part could itself carry a
-        // query string or other unsanitized text.
+        // no clue that three slashes are needed, so gat reports a typed
+        // reason the presentation layer can explain.
         let err = build_remote("file://remote").unwrap_err();
-        assert!(
-            matches!(err, RemoteError::InvalidFileRemotePath { .. }),
-            "{err}"
-        );
         assert!(matches!(
             err,
-            RemoteError::InvalidFileRemotePath {
-                hint: "file remotes need three slashes and an absolute path, e.g. `file:///absolute/path`.",
-                ..
+            RemoteError::InvalidFileRemote {
+                reason: InvalidFileRemoteReason::MissingAbsolutePath
             }
         ));
     }
@@ -1047,13 +1072,12 @@ mod tests {
             cap.stat = false;
             cap
         }));
-        let err = check_capability_contract(op, "file").unwrap_err();
-        match err {
-            RemoteError::UnsupportedCapability { missing, .. } => {
-                assert!(missing.contains("stat"), "{missing}");
-            }
-            other => panic!("expected UnsupportedCapability, got {other}"),
-        }
+        assert!(matches!(
+            check_capability_contract(op, "file"),
+            Err(RemoteError::UnsupportedCapability {
+                capability: RemoteCapability::Stat
+            })
+        ));
     }
 
     #[test]
@@ -1082,13 +1106,12 @@ mod tests {
             cap.write_can_multi = false;
             cap
         }));
-        let err = check_capability_contract(op, "s3").unwrap_err();
-        match err {
-            RemoteError::UnsupportedCapability { missing, .. } => {
-                assert!(missing.contains("write_can_multi"), "{missing}");
-            }
-            other => panic!("expected UnsupportedCapability, got {other}"),
-        }
+        assert!(matches!(
+            check_capability_contract(op, "s3"),
+            Err(RemoteError::UnsupportedCapability {
+                capability: RemoteCapability::MultipartWrite
+            })
+        ));
     }
 
     #[test]
@@ -1139,18 +1162,94 @@ mod tests {
     #[test]
     fn drive_remote_preserves_percent_encoded_names_and_ignores_fragment() {
         // hygiene-ok: parser-only fixture; no Windows path is opened.
-        let (uri, warn) =
-            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=warn#fragment").unwrap();
-        assert!(warn);
+        let (uri, mode) =
+            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=best-effort#fragment").unwrap();
+        assert_eq!(mode, DirectorySync::BestEffort);
         let parsed = url::Url::parse(&uri).unwrap();
         assert_eq!(parsed.query_pairs().next().unwrap().1, "C:/models/a b+c#d");
     }
 
     #[test]
+    fn operator_uri_strips_gat_options_and_rejects_them_on_network_remotes() {
+        // hygiene-ok: parser-only fixtures; no path is opened and no URL is dialed.
+        let network = "s3://bucket/prefix?region=eu-west-1";
+        let (uri, mode) = operator_uri(network).unwrap();
+        assert_eq!(uri, network);
+        assert_eq!(mode, DirectorySync::Required);
+        for file_only in [
+            "s3://bucket?dir_sync=best-effort",
+            "s3://bucket?dir%5Fsync=best-effort",
+            // OpenDAL lowercases option names, so case variants reach it too.
+            "s3://bucket?DIR_SYNC=best-effort",
+        ] {
+            assert!(matches!(
+                operator_uri(file_only),
+                Err(RemoteError::FileOnlyOption)
+            ));
+        }
+        for (invalid, expected) in [
+            (
+                "file:///srv/gat?dir_sync=best-effort&dir_sync=best-effort",
+                InvalidFileRemoteReason::RepeatedDirectorySync,
+            ),
+            (
+                "file:///srv/gat?dir_sync=maybe",
+                InvalidFileRemoteReason::InvalidDirectorySync,
+            ),
+            (
+                "file:///srv/gat?token=x",
+                InvalidFileRemoteReason::UnsupportedOption,
+            ),
+        ] {
+            assert!(matches!(
+                operator_uri(invalid),
+                Err(RemoteError::InvalidFileRemote { reason }) if reason == expected
+            ));
+        }
+        for (url, expected) in [
+            ("file:///srv/gat", DirectorySync::Required),
+            ("file:///srv/gat?dir_sync=required", DirectorySync::Required),
+            (
+                "file:///srv/gat?dir_sync=best-effort",
+                DirectorySync::BestEffort,
+            ),
+        ] {
+            let (uri, mode) = operator_uri(url).unwrap();
+            assert_eq!(uri, "file:///srv/gat");
+            assert_eq!(mode, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_file_root_replaces_the_url_path() {
+        // hygiene-ok: parser-only fixture; no path is opened.
+        let root = if cfg!(windows) {
+            "C:/srv/gat"
+        } else {
+            "/srv/gat"
+        };
+        let mut url = url::Url::parse("file:///ignored").unwrap();
+        url.query_pairs_mut()
+            .append_pair("root", "/first")
+            .append_pair("root", root)
+            .append_pair("dir_sync", "best-effort");
+        let (uri, mode) = operator_uri(url.as_str()).unwrap();
+        let parsed = url::Url::parse(&uri).unwrap();
+        assert_eq!(parsed.path(), "/");
+        assert_eq!(
+            parsed.query_pairs().collect::<Vec<_>>(),
+            [("root".into(), root.into())]
+        );
+        assert_eq!(mode, DirectorySync::BestEffort);
+    }
+
+    #[test]
     fn relative_file_root_is_rejected_before_backend_construction() {
         assert!(matches!(
-            operator_uri("file:///?root=relative&dir_sync=warn"),
-            Err(RemoteError::InvalidFileRemotePath { .. })
+            operator_uri("file:///?root=relative&dir_sync=best-effort"),
+            Err(RemoteError::InvalidFileRemote {
+                reason: InvalidFileRemoteReason::RelativeRoot
+            })
         ));
     }
 

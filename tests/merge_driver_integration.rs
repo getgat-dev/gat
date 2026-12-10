@@ -9,7 +9,7 @@
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{assert_ok, gat, gat_with_env, git, git_with_env, stdout};
+use common::{assert_ok, commit_all, gat, gat_with_env, git, git_with_env, stdout};
 
 fn read(dir: &std::path::Path, rel: &str) -> String {
     std::fs::read_to_string(dir.join(rel)).unwrap()
@@ -24,8 +24,7 @@ fn setup() -> tempfile::TempDir {
     std::fs::write(dir.join("a.bin"), b"a").unwrap();
     std::fs::write(dir.join("d.bin"), b"d").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin", "d.bin"]), "gat add");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "initial"]), "commit");
+    commit_all(dir, "initial");
     tmp
 }
 
@@ -39,6 +38,33 @@ fn branch(dir: &std::path::Path, name: &str) {
     assert_ok(&checkout(dir, &["-q", "-b", name]), "branch");
 }
 
+/// From `main`, commits `b.bin` on `feature-b` and `c.bin` on `feature-c`
+/// -- both sort into the same gap between `a.bin` and `d.bin` -- and leaves
+/// `feature-b` checked out, ready to merge `feature-c`.
+fn diverge_with_insertions_into_the_same_gap(dir: &std::path::Path) {
+    branch(dir, "feature-b");
+    std::fs::write(dir.join("b.bin"), b"b").unwrap();
+    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
+    commit_all(dir, "add b");
+
+    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
+    branch(dir, "feature-c");
+    std::fs::write(dir.join("c.bin"), b"c").unwrap();
+    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
+    commit_all(dir, "add c");
+
+    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+}
+
+/// The `gat.lock` line tracking `path`.
+fn lock_row(dir: &std::path::Path, path: &str) -> String {
+    read(dir, "gat.lock")
+        .lines()
+        .find(|line| line.ends_with(&format!("\t{path}")))
+        .unwrap_or_else(|| panic!("no gat.lock row for {path}"))
+        .to_owned()
+}
+
 /// Scenario 1: two branches insert independent rows into the same
 /// sorted textual gap of a flat `gat.lock` (both `b.bin`/`c.bin` sort
 /// between `a.bin` and `d.bin`). Git's default line-oriented merge would
@@ -49,20 +75,7 @@ fn independent_insertions_into_the_same_sorted_gap_merge_cleanly() {
     let tmp = setup();
     let dir = tmp.path();
 
-    branch(dir, "feature-b");
-    std::fs::write(dir.join("b.bin"), b"b").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add b"]), "commit b");
-
-    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
-    branch(dir, "feature-c");
-    std::fs::write(dir.join("c.bin"), b"c").unwrap();
-    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add c"]), "commit c");
-
-    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+    diverge_with_insertions_into_the_same_gap(dir);
     let merge = git(dir, &["merge", "-q", "--no-ff", "feature-c"]);
     assert_ok(&merge, "merge feature-c into feature-b");
 
@@ -114,28 +127,29 @@ fn independent_modifications_to_distinct_existing_paths_merge_cleanly() {
     let tmp = setup();
     let dir = tmp.path();
 
+    let original_a = lock_row(dir, "a.bin");
     branch(dir, "feature-a");
     std::fs::write(dir.join("a.bin"), b"a-modified").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "modify a"]), "commit a");
+    commit_all(dir, "modify a");
+    let modified_a = lock_row(dir, "a.bin");
+    assert_ne!(modified_a, original_a);
 
     assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
+    let original_d = lock_row(dir, "d.bin");
     branch(dir, "feature-d");
     std::fs::write(dir.join("d.bin"), b"d-modified").unwrap();
     assert_ok(&gat(dir, &["add", "d.bin"]), "gat add d.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "modify d"]), "commit d");
+    commit_all(dir, "modify d");
+    let modified_d = lock_row(dir, "d.bin");
+    assert_ne!(modified_d, original_d);
 
     assert_ok(&checkout(dir, &["-q", "feature-a"]), "checkout a");
     let merge = git(dir, &["merge", "-q", "--no-ff", "feature-d"]);
     assert_ok(&merge, "merge feature-d into feature-a");
 
-    let lock = read(dir, "gat.lock");
-    assert!(
-        !lock.contains("<<<<<<<"),
-        "no conflict markers expected:\n{lock}"
-    );
+    assert_eq!(lock_row(dir, "a.bin"), modified_a);
+    assert_eq!(lock_row(dir, "d.bin"), modified_d);
 }
 
 /// Scenario 3: both branches change the *same* tracked path to
@@ -149,21 +163,13 @@ fn same_path_changed_differently_on_both_sides_stays_conflicted() {
     branch(dir, "feature-x");
     std::fs::write(dir.join("a.bin"), b"from-x").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin (x)");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(
-        &git(dir, &["commit", "-q", "-m", "x changes a"]),
-        "commit x",
-    );
+    commit_all(dir, "x changes a");
 
     assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
     branch(dir, "feature-y");
     std::fs::write(dir.join("a.bin"), b"from-y").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin (y)");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(
-        &git(dir, &["commit", "-q", "-m", "y changes a"]),
-        "commit y",
-    );
+    commit_all(dir, "y changes a");
 
     assert_ok(&checkout(dir, &["-q", "feature-x"]), "checkout x");
     let merge = git(dir, &["merge", "--no-ff", "feature-y"]);
@@ -182,15 +188,16 @@ fn same_path_changed_differently_on_both_sides_stays_conflicted() {
     assert_ok(&git(dir, &["merge", "--abort"]), "merge --abort");
 }
 
-/// `gat init` installs a local `merge.gat-lock.*` Git config and
-/// registers it via `info/attributes` -- both required for real `git
-/// merge` to invoke the driver at all, and both checked directly here
-/// rather than only inferred from a successful merge above.
+/// `gat init` installs the hooks plus a local `merge.gat-lock.*` Git config
+/// registered via `info/attributes` -- both required for real `git merge`
+/// to invoke the driver at all, and both checked directly here rather than
+/// only inferred from a successful merge above.
 #[test]
 fn init_installs_local_merge_config_and_attributes() {
     let tmp = setup();
     let dir = tmp.path();
 
+    assert!(read(dir, ".git/hooks/post-checkout").contains("gat hook post-checkout"));
     let config = read(dir, ".git/config");
     assert!(config.contains("[merge \"gat-lock\"]"));
     assert!(config.contains("driver = gat merge-driver %O %A %B"));
@@ -248,44 +255,9 @@ fn init_no_merge_driver_still_installs_hooks_but_skips_merge_integration() {
     assert!(!dir.join(".git/info/attributes").exists());
 }
 
-/// `gat hooks install` (removed) can install/repair the complete
-/// integration (hooks, merge driver, attributes) on a repo that never
-/// ran `gat init` at all -- now just plain `gat init`.
-#[test]
-fn init_installs_the_complete_integration_from_scratch() {
-    let tmp = test_support_git::empty_git_repo();
-    let dir = tmp.path();
-
-    assert_ok(&gat(dir, &["init"]), "gat init");
-
-    assert!(dir.join(".git/hooks/post-checkout").exists());
-    let config = read(dir, ".git/config");
-    assert!(config.contains("[merge \"gat-lock\"]"));
-    let attrs = read(dir, ".git/info/attributes");
-    assert!(attrs.contains("merge=gat-lock"));
-}
-
-/// `gat init --no-merge-driver` installs only the hooks, leaving
-/// the merge driver and attributes absent.
-#[test]
-fn init_no_merge_driver_only_installs_hooks() {
-    let tmp = test_support_git::empty_git_repo();
-    let dir = tmp.path();
-
-    assert_ok(
-        &gat(dir, &["init", "--no-merge-driver"]),
-        "gat init --no-merge-driver",
-    );
-
-    assert!(dir.join(".git/hooks/post-checkout").exists());
-    let config = read(dir, ".git/config");
-    assert!(!config.contains("gat-lock"));
-    assert!(!dir.join(".git/info/attributes").exists());
-}
-
-/// `gat init --no-hooks --no-merge-driver` on a repo where everything is
-/// already installed removes only the hooks, leaving an
-/// installed merge driver and attributes in place.
+/// `gat init --no-hooks` on a repo where everything is already installed
+/// removes only the hooks, leaving the installed merge driver and
+/// attributes in place.
 #[test]
 fn init_no_hooks_leaves_merge_integration_installed() {
     let tmp = setup();
@@ -387,20 +359,7 @@ fn reinstalling_after_no_merge_driver_restores_working_merge_semantics() {
     assert!(!read(dir, ".git/config").contains("gat-lock"));
     assert_ok(&gat(dir, &["init"]), "gat init (reinstall)");
 
-    branch(dir, "feature-b");
-    std::fs::write(dir.join("b.bin"), b"b").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add b"]), "commit b");
-
-    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
-    branch(dir, "feature-c");
-    std::fs::write(dir.join("c.bin"), b"c").unwrap();
-    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add c"]), "commit c");
-
-    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+    diverge_with_insertions_into_the_same_gap(dir);
     let merge = git(dir, &["merge", "-q", "--no-ff", "feature-c"]);
     assert_ok(&merge, "merge feature-c into feature-b after reinstall");
 
@@ -434,20 +393,7 @@ fn no_merge_driver_disabled_state_leaves_a_real_conflict_for_git_to_resolve() {
         "gat init --no-merge-driver",
     );
 
-    branch(dir, "feature-b");
-    std::fs::write(dir.join("b.bin"), b"b").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add b"]), "commit b");
-
-    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
-    branch(dir, "feature-c");
-    std::fs::write(dir.join("c.bin"), b"c").unwrap();
-    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add c"]), "commit c");
-
-    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+    diverge_with_insertions_into_the_same_gap(dir);
     let merge = git(dir, &["merge", "-q", "--no-ff", "feature-c"]);
     assert!(
         !merge.status.success(),
@@ -460,8 +406,6 @@ fn no_merge_driver_disabled_state_leaves_a_real_conflict_for_git_to_resolve() {
         "expected raw Git conflict markers with the driver absent:\n{lock}"
     );
 
-    // Clean up the conflicted merge state so the process-wide repo isn't
-    // left half-merged for any later assertion in this test.
     assert_ok(&git(dir, &["merge", "--abort"]), "abort conflicted merge");
 }
 
@@ -480,27 +424,10 @@ fn sharded_lock_shards_merge_through_the_same_driver() {
     );
     std::fs::write(dir.join("a.bin"), b"a").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin"]), "gat add a.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(
-        &git(dir, &["commit", "-q", "-m", "initial sharded"]),
-        "commit",
-    );
+    commit_all(dir, "initial sharded");
     assert!(dir.join("gat.lock").is_dir(), "gat.lock must be sharded");
 
-    branch(dir, "feature-b");
-    std::fs::write(dir.join("b.bin"), b"b").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add b"]), "commit b");
-
-    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
-    branch(dir, "feature-c");
-    std::fs::write(dir.join("c.bin"), b"c").unwrap();
-    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add c"]), "commit c");
-
-    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+    diverge_with_insertions_into_the_same_gap(dir);
     let merge = git(dir, &["merge", "-q", "--no-ff", "feature-c"]);
     assert_ok(&merge, "merge feature-c into feature-b");
 
@@ -546,11 +473,9 @@ fn linked_worktrees_use_the_common_git_dir_for_merge_integration() {
     let attrs = read(dir, ".git/info/attributes");
     assert!(attrs.contains("merge=gat-lock"));
 
-    // The hook dispatcher (installed via the same `hooks::hooks_dir` ->
-    // `gat_io::common_dir()` path) also lands in
-    // the main worktree's `.git/hooks`, not the linked worktree's own
-    // `.git` (which is just a file pointing back at the main repo, so a
-    // per-worktree hooks dir doesn't even exist).
+    // The hook dispatcher also lands in the main worktree's `.git/hooks`,
+    // not the linked worktree's own `.git` (which is just a file pointing
+    // back at the main repo, so a per-worktree hooks dir doesn't exist).
     let hook = read(dir, ".git/hooks/post-checkout");
     assert!(hook.contains("gat hook post-checkout"));
     assert!(
@@ -559,17 +484,12 @@ fn linked_worktrees_use_the_common_git_dir_for_merge_integration() {
     );
 }
 
-/// The `gix::open::Options::isolated()` gix-open helper
-/// (`gat_io::common_dir`) behind `hooks::hooks_dir` and
-/// `git_integration::common_dir` disables `GIT_COMMON_DIR`/
-/// `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` environment-variable
-/// overrides, not just `HOME`/`USERPROFILE`: prove merge-driver,
-/// attributes, and hook installation all still resolve the *real*
-/// common Git dir -- from a linked worktree, the harder case -- even
-/// when the child process's environment carries a conflicting
-/// `GIT_COMMON_DIR`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` that would
-/// otherwise redirect a non-isolated `gix::open` (or a naive `git`
-/// invocation) elsewhere.
+/// Git common-dir resolution ignores `GIT_COMMON_DIR`/`GIT_CONFIG_GLOBAL`/
+/// `GIT_CONFIG_SYSTEM` overrides, not just `HOME`/`USERPROFILE`: merge-driver,
+/// attributes, and hook installation all still resolve the *real* common
+/// Git dir -- from a linked worktree, the harder case -- even when the child
+/// process's environment carries conflicting values that would redirect a
+/// non-isolated repository open (or a naive `git` invocation) elsewhere.
 #[test]
 fn linked_worktree_integration_ignores_a_conflicting_ambient_git_common_dir_and_config() {
     let tmp = setup();
@@ -594,8 +514,7 @@ fn linked_worktree_integration_ignores_a_conflicting_ambient_git_common_dir_and_
 
     // A conflicting `GIT_COMMON_DIR` (pointing nowhere real) and
     // conflicting `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` (pointing at an
-    // otherwise-empty decoy config) that a non-isolated `gix::open` would
-    // otherwise honor.
+    // otherwise-empty decoy config) that a non-isolated open would honor.
     let decoy_common_dir = worktree_parent.path().join("decoy-common-dir");
     std::fs::create_dir_all(&decoy_common_dir).unwrap();
     let decoy_config = worktree_parent.path().join("decoy-gitconfig");
@@ -626,57 +545,27 @@ fn linked_worktree_integration_ignores_a_conflicting_ambient_git_common_dir_and_
     );
 }
 
-/// Regression test for the indirect Git-to-Gat isolation hole, semantic
-/// merge-driver counterpart of `sync_hooks_integration`'s
-/// `hook_triggered_sync_ignores_a_conflicting_global_config_and_cache_dir_elsewhere`:
-/// `git merge` invokes the
-/// installed `gat-lock` merge driver (`gat merge-driver %O %A %B`) as its
-/// own child process, inheriting whatever environment the `git merge`
-/// process itself had -- so this proves the driver still runs correctly
-/// when that `git` process is given the same default isolated child
-/// environment [`common::git`] now applies (via `isolated_child_env`,
-/// shared with [`common::gat_with_env`]), and remains correct even when
-/// the `git` child is additionally handed an explicit, deliberately
-/// conflicting `HOME`/`GAT_CACHE_LOCATION`/global-Gat-config environment via
-/// [`git_with_env`]. Unlike the hook path, `gat merge-driver` itself never
-/// touches ambient Gat/Git state at all (see `gat-engine/src/merge_driver.rs`
-/// -- it only reads the three temp files Git hands it and writes the
-/// merged result back) -- this test exists to prove the isolation
-/// refactor didn't accidentally break the driver invocation itself, not
-/// to prove the driver ignores ambient state (it never reads any).
+/// `git merge` runs the installed `gat merge-driver %O %A %B` as its own
+/// child, inheriting the `git` process's environment. The driver must merge
+/// cleanly both under the default isolated child environment
+/// ([`common::git`]) and when the `git` child is handed a deliberately
+/// conflicting home, global Gat configuration, and `GAT_CACHE_LOCATION`
+/// ([`git_with_env`]). The driver reads only the three files Git hands it,
+/// so this guards the invocation itself, not ambient-state handling.
 #[test]
 fn merge_driver_still_merges_cleanly_under_an_explicit_conflicting_child_environment() {
     let tmp = setup();
     let dir = tmp.path();
 
-    branch(dir, "feature-b");
-    std::fs::write(dir.join("b.bin"), b"b").unwrap();
-    assert_ok(&gat(dir, &["add", "b.bin"]), "gat add b.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add b"]), "commit b");
-
-    assert_ok(&checkout(dir, &["-q", "main"]), "back to main");
-    branch(dir, "feature-c");
-    std::fs::write(dir.join("c.bin"), b"c").unwrap();
-    assert_ok(&gat(dir, &["add", "c.bin"]), "gat add c.bin");
-    assert_ok(&git(dir, &["add", "-A"]), "git add");
-    assert_ok(&git(dir, &["commit", "-q", "-m", "add c"]), "commit c");
-
-    assert_ok(&checkout(dir, &["-q", "feature-b"]), "checkout b");
+    diverge_with_insertions_into_the_same_gap(dir);
 
     // A deliberately conflicting home/global-config/cache-relocation
     // environment, handed to the `git merge` child that in turn invokes
-    // `gat merge-driver` -- mirroring the conflicting setups used
-    // elsewhere in this test suite (a fake home with its own `.gat`
-    // directory, plus a redirected `GAT_CACHE_LOCATION`).
-    let conflicting_home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(conflicting_home.path().join(".gat")).unwrap();
+    // `gat merge-driver`.
+    let conflicting_home = common::ConflictingHome::new();
     let conflicting_cache_dir = tempfile::tempdir().unwrap();
     let conflicting_env: &[(&str, Option<&str>)] = &[
-        (
-            common::HOME_ENV_VAR,
-            Some(conflicting_home.path().to_str().unwrap()),
-        ),
+        conflicting_home.env(),
         (
             "GAT_CACHE_LOCATION",
             Some(conflicting_cache_dir.path().to_str().unwrap()),

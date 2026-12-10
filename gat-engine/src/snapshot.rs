@@ -157,14 +157,12 @@ mod tests {
     fn construction_resolves_cache_location_and_materialization_strategy_exactly_once() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let config = repo.load_config().unwrap();
 
         let before_loc = crate::test_support::cache_location_resolutions();
         let before_strategy = crate::test_support::materialization_strategy_resolutions();
-        let desired_revision = crate::repository_state::current_desired_revision(&repo).unwrap();
+        let desired_revision = repo.current_desired_revision().unwrap();
         let input = repo.snapshot_input(config, desired_revision);
         let after_input_loc = crate::test_support::cache_location_resolutions();
         let after_input_strategy = crate::test_support::materialization_strategy_resolutions();

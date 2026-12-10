@@ -1,15 +1,13 @@
-use super::{ReceiveCacheFailureKind, ReceiveRemoteFailureKind, diagnostic_remote};
+use super::ReceiveError;
+use super::receive::{WorkerError, receive};
 use crate::ProgressUpdates;
 use crate::operation::Operation;
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
-use crate::remote_catalog::RemoteCatalog;
+use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteJob;
-use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
 use gat_io::{CacheError, CachePublication, ObjectVerification};
-use std::error::Error;
 use std::sync::Arc;
 
 /// One route-resolved object in an already-bounded download window.
@@ -37,104 +35,9 @@ pub struct DownloadOutcome {
     pub downloaded: usize,
 }
 
-/// Everything one bounded download window can fail with.
-#[derive(Debug)]
-pub enum DownloadError {
-    Identity(crate::RemoteIdentityError),
-    Cancelled,
-    RemoteOpen {
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<RemoteSessionError>,
-    },
-    RemoteRead {
-        kind: ReceiveRemoteFailureKind,
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    Cache {
-        kind: ReceiveCacheFailureKind,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    HashMismatch {
-        path: GatPath,
-        expected: Oid,
-        actual: Oid,
-    },
-    TaskFailed {
-        path: GatPath,
-        source: tokio::task::JoinError,
-    },
-}
-
-impl std::fmt::Display for DownloadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("transfer cancelled"),
-            Self::RemoteOpen {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not resolve/open ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::RemoteRead {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not read from ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " selected by `{path}`")
-            }
-            Self::Cache { path, .. } => {
-                write!(f, "could not store the downloaded object for `{path}`")
-            }
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "fetched object hash mismatch for `{path}`: expected {expected}, got {actual}"
-            ),
-            Self::TaskFailed { path, .. } => {
-                write!(
-                    f,
-                    "the download task for `{path}` did not complete normally"
-                )
-            }
-        }
-    }
-}
-
-impl Error for DownloadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
-            Self::RemoteRead { source, .. } | Self::Cache { source, .. } => Some(source.as_ref()),
-            Self::HashMismatch { .. } => None,
-            Self::TaskFailed { source, .. } => Some(source),
-        }
-    }
-}
-
-use super::receive::{ReceiveError as WorkerError, receive};
-
 enum WindowError {
     Cache(CacheError),
-    Download(DownloadError),
+    Receive(ReceiveError),
 }
 
 impl From<CacheError> for WindowError {
@@ -143,81 +46,24 @@ impl From<CacheError> for WindowError {
     }
 }
 
-impl From<DownloadError> for WindowError {
-    fn from(source: DownloadError) -> Self {
-        Self::Download(source)
-    }
-}
-
-fn remote_open(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &DownloadObject,
-    source: RemoteSessionError,
-) -> DownloadError {
-    let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-    DownloadError::RemoteOpen {
-        remote_name,
-        route,
-        path: object.representative_path.clone(),
-        source: Box::new(source),
-    }
-}
-
-fn worker_error(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &DownloadObject,
-    source: WorkerError,
-) -> DownloadError {
-    match source {
-        WorkerError::Cancelled => DownloadError::Cancelled,
-        WorkerError::Remote(source) => {
-            let kind = ReceiveRemoteFailureKind::from_remote(&source);
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            DownloadError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(source),
-            }
-        }
-        WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = ReceiveRemoteFailureKind::from_io(source.kind());
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            DownloadError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(CacheError::SourceUnreadable { source }),
-            }
-        }
-        WorkerError::Cache(source) => DownloadError::Cache {
-            kind: ReceiveCacheFailureKind::classify(&source),
-            path: object.representative_path.clone(),
-            source: Box::new(source),
-        },
-        WorkerError::HashMismatch { actual } => DownloadError::HashMismatch {
-            path: object.representative_path.clone(),
-            expected: object.oid,
-            actual,
-        },
-        WorkerError::Task(source) => DownloadError::TaskFailed {
-            path: object.representative_path.clone(),
-            source,
-        },
+impl From<ReceiveError> for WindowError {
+    fn from(source: ReceiveError) -> Self {
+        Self::Receive(source)
     }
 }
 
 /// Downloads one already-bounded window through an operation's shared cache,
 /// remote session, and remote executor.
+///
+/// # Errors
+///
+/// Fails fast with the first object's [`ReceiveError`]; a cache verification
+/// failure is attributed to the window's first object.
 pub fn download_window(
     operation: &mut Operation<'_>,
     objects: &[DownloadObject],
     progress: &mut ProgressUpdates,
-) -> Result<DownloadOutcome, DownloadError> {
+) -> Result<DownloadOutcome, ReceiveError> {
     if objects.is_empty() {
         return Ok(DownloadOutcome::default());
     }
@@ -226,7 +72,7 @@ pub fn download_window(
             .remotes_catalog()
             .validate_id(object.remote.id())
             .and_then(|()| operation.policy().validate_remote(&object.remote))
-            .map_err(DownloadError::Identity)?;
+            .map_err(ReceiveError::Identity)?;
     }
     progress.set_activity(ProgressActivity::Working);
     let services = operation.window_services();
@@ -264,7 +110,13 @@ pub fn download_window(
                         Some(progress.task()),
                     )
                     .map_err(|source| {
-                        remote_open(services.remotes_catalog, services.policy, object, source)
+                        ReceiveError::remote_open(
+                            services.remotes_catalog,
+                            services.policy,
+                            &object.remote,
+                            &object.representative_path,
+                            Arc::new(source),
+                        )
                     })?;
                 jobs.push(RemoteJob::new(handle, index));
             }
@@ -295,10 +147,13 @@ pub fn download_window(
                         publications.push(publication);
                     }
                     Err(source) => {
-                        return Err(worker_error(
+                        let object = &object_window[job.payload];
+                        return Err(ReceiveError::from_worker(
                             services.remotes_catalog,
                             services.policy,
-                            &object_window[job.payload],
+                            &object.remote,
+                            &object.representative_path,
+                            object.oid,
                             source,
                         )
                         .into());
@@ -312,11 +167,9 @@ pub fn download_window(
     progress.flush();
     match result {
         Ok(()) => Ok(DownloadOutcome { downloaded }),
-        Err(WindowError::Download(source)) => Err(source),
-        Err(WindowError::Cache(source)) => Err(DownloadError::Cache {
-            kind: ReceiveCacheFailureKind::classify(&source),
-            path: objects[0].representative_path.clone(),
-            source: Box::new(source),
-        }),
+        Err(WindowError::Receive(source)) => Err(source),
+        Err(WindowError::Cache(source)) => {
+            Err(ReceiveError::cache(&objects[0].representative_path, source))
+        }
     }
 }

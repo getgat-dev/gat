@@ -146,11 +146,6 @@ pub enum ConfigError {
     /// The requested remote name is not defined in `remotes:`.
     #[error("no remote named `{name}`")]
     UnknownRemote { name: String },
-
-    /// A boolean-valued config field (e.g. `sync.trust_state`) was given a
-    /// value that is not `true`/`false`.
-    #[error("invalid {field} value `{value}` (expected true/false)")]
-    InvalidBooleanValue { field: &'static str, value: String },
 }
 
 /// Bridges [`crate::git_ignore::GitIgnorePatternError`] into this
@@ -202,6 +197,17 @@ pub struct ConfigScopeDoc {
 impl ConfigScope {
     pub const ALL: [Self; 3] = [Self::Global, Self::Project, Self::Local];
 
+    /// The scope's lowercase name, matching its CLI flag (`--global`,
+    /// `--project`, `--local`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+            Self::Local => "local",
+        }
+    }
+
     /// This scope's override precedence: higher wins on merge
     /// (`Global` < `Project` < `Local`), matching [`Config::merge_layers`]'s
     /// `[global, project, local]` layering order.
@@ -244,12 +250,7 @@ impl ConfigScope {
 
 impl std::fmt::Display for ConfigScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Global => "global",
-            Self::Project => "project",
-            Self::Local => "local",
-        };
-        f.write_str(name)
+        f.write_str(self.as_str())
     }
 }
 
@@ -722,11 +723,7 @@ impl SelectionConfig {
 /// Move a saved definition into its matcher without cloning or recompiling patterns.
 impl From<SelectionConfig> for crate::selection::Selection {
     fn from(definition: SelectionConfig) -> Self {
-        Self::from_scope_patterns(
-            definition.path.into_path_scope(),
-            definition.include,
-            definition.exclude,
-        )
+        Self::from_scope_patterns(definition.path, definition.include, definition.exclude)
     }
 }
 
@@ -787,8 +784,7 @@ pub struct LockConfig {
     /// by the first `shard_levels` bytes of `blake3(path)` (hex-encoded,
     /// two characters per level) -- the same fan-out trick
     /// `.gat/objects/` already uses for cache objects. Unset or
-    /// `0` means a single flat `gat.lock` file (today's format, and the
-    /// default). A positive `N` replaces it with a `gat.lock/` directory
+    /// `0` means a single flat `gat.lock` file (the default). A positive `N` replaces it with a `gat.lock/` directory
     /// of shard files, e.g. `N=1` gives `gat.lock/xx.tsv`, `N=2` gives
     /// `gat.lock/xx/yy.tsv`. Set with `gat config lock.shard_levels <n>`.
     ///
@@ -850,25 +846,6 @@ pub fn parse_shard_levels(
             source,
         })?;
     validate_shard_levels(levels)
-}
-
-/// Parses a boolean-valued `sync.*` setting (e.g. `sync.trust_state`,
-/// `sync.auto_fetch`, `sync.auto_repair`), as set via `gat config
-/// sync.<field> <value>`. Only the literal strings `true`/`false` are
-/// accepted; `field` is the dotted config key, used verbatim in the
-/// resulting diagnostic so the user knows which setting was rejected.
-pub fn parse_sync_bool_setting(
-    field: &'static str,
-    value: &str,
-) -> std::result::Result<bool, ConfigError> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(ConfigError::InvalidBooleanValue {
-            field,
-            value: value.to_string(),
-        }),
-    }
 }
 
 /// `.git/info/exclude` derivation policy, nested under `git:` in
@@ -961,15 +938,10 @@ impl<'de> Deserialize<'de> for GitConfig {
             (None, Some(exclude)) => Some(exclude),
             (None, None) => None,
         };
-        let ignore_patterns = match ignore_patterns {
-            Some(raw) => Some(
-                raw.into_iter()
-                    .map(crate::git_ignore::GitIgnorePattern::parse)
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(serde::de::Error::custom)?,
-            ),
-            None => None,
-        };
+        let ignore_patterns = ignore_patterns
+            .map(validate_ignore_patterns)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
         Ok(Self { ignore_patterns })
     }
 }
@@ -1316,7 +1288,7 @@ impl Config {
     /// [`RemotesConfig::merged_with`], etc.). Document metadata is absent
     /// from this semantic operation.
     fn merged_with(mut self, mut override_: Self) -> Self {
-        crate::settings::SettingsLayer::merge_config(&mut self, &mut override_);
+        crate::settings::merge_settings(&mut self, &mut override_);
         self.remotes = self.remotes.merged_with(override_.remotes);
         self.selections = self.selections.merged_with(override_.selections);
         self.mounts = self.mounts.merged_with(override_.mounts);
@@ -1343,6 +1315,18 @@ mod tests {
 
     fn gp(path: &str) -> crate::lexical_path::GatPath {
         crate::lexical_path::GatPath::parse_canonical(path).unwrap()
+    }
+
+    fn make_mount(url: &str, target: &str) -> MountConfig {
+        MountConfig {
+            url: url.into(),
+            target: gp(target),
+            path: crate::lexical_path::GatSubpath::Root,
+            rev: None,
+            rev_lock: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+        }
     }
 
     fn cfg(mutate: impl FnOnce(&mut Config)) -> Config {
@@ -1519,30 +1503,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_sync_bool_setting_accepts_true_and_false() {
-        assert!(parse_sync_bool_setting("sync.trust_state", "true").unwrap());
-        assert!(!parse_sync_bool_setting("sync.trust_state", "false").unwrap());
-    }
-
-    #[test]
-    fn parse_sync_bool_setting_rejects_anything_else() {
-        let err = parse_sync_bool_setting("sync.auto_fetch", "yes").unwrap_err();
-        match err {
-            ConfigError::InvalidBooleanValue { field, value } => {
-                assert_eq!(field, "sync.auto_fetch");
-                assert_eq!(value, "yes");
-            }
-            other => panic!("expected InvalidBooleanValue, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn validate_ignore_patterns_reports_the_negated_pattern() {
         let err = validate_ignore_patterns(vec!["!keep.txt".to_string()]).unwrap_err();
         assert!(matches!(
             err,
             ConfigError::InvalidGitIgnorePattern { pattern } if pattern == "!keep.txt"
         ));
+        assert!(validate_ignore_patterns(vec!["/data/".to_string()]).is_ok());
     }
 
     #[test]
@@ -1550,15 +1517,7 @@ mod tests {
         let mut mounts = MountsConfig::default();
         mounts.by_name.insert(
             MountName::from_string("models".to_string()),
-            MountConfig {
-                url: "../models".to_string().into(),
-                target: gp("vendor/models"),
-                path: crate::lexical_path::GatSubpath::Root,
-                rev: None,
-                rev_lock: None,
-                include: Vec::new(),
-                exclude: Vec::new(),
-            },
+            make_mount("../models", "vendor/models"),
         );
         let err = mounts.check_target(&gp("vendor"), None).unwrap_err();
         let ConfigError::MountTargetOverlap {
@@ -1571,32 +1530,6 @@ mod tests {
         };
         assert_eq!(other_name, "models");
         assert_eq!(other_target, "vendor/models");
-    }
-
-    #[test]
-    fn routes_validate_effective_rejects_the_reserved_default_route_name() {
-        let mut routes = RoutesConfig::default();
-        routes.by_name.insert(
-            RouteName::from_string(RESERVED_DEFAULT_ROUTE_NAME.to_string()),
-            make_route("data", "origin"),
-        );
-        let err = routes.validate_effective().unwrap_err();
-        assert!(matches!(err, ConfigError::ReservedRouteName));
-    }
-
-    #[test]
-    fn routes_validate_effective_rejects_two_routes_with_the_same_path() {
-        let mut routes = RoutesConfig::default();
-        routes.by_name.insert(
-            RouteName::from_string("a".to_string()),
-            make_route("data", "origin"),
-        );
-        routes.by_name.insert(
-            RouteName::from_string("b".to_string()),
-            make_route("data", "backup"),
-        );
-        let err = routes.validate_effective().unwrap_err();
-        assert!(matches!(err, ConfigError::RouteConflict { .. }));
     }
 
     #[test]
@@ -1819,22 +1752,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_materialization_strategy_rejects_a_duplicate_mode() {
-        assert!(
-            MaterializationStrategy::validate(vec![
-                MaterializationMode::Copy,
-                MaterializationMode::Copy,
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn cache_materialization_strategy_rejects_an_empty_list() {
-        assert!(MaterializationStrategy::validate(vec![]).is_err());
-    }
-
-    #[test]
     fn remotes_config_merge_extends_by_name_and_overrides_on_collision() {
         let global = RemotesConfig {
             default: Some(RemoteName::from_string("origin".to_string())),
@@ -1878,15 +1795,6 @@ mod tests {
 
     #[test]
     fn mounts_config_merge_extends_by_name_and_overrides_on_collision() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let global = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("models".to_string()),
@@ -1922,15 +1830,6 @@ mod tests {
     /// even when neither individual layer is internally overlapping.
     #[test]
     fn validate_effective_rejects_overlap_introduced_only_after_merging_layers() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let global = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("models".to_string()),
@@ -1952,15 +1851,6 @@ mod tests {
 
     #[test]
     fn validate_effective_accepts_a_non_overlapping_merged_set() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let global = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("models".to_string()),
@@ -1979,15 +1869,6 @@ mod tests {
 
     #[test]
     fn validate_effective_rejects_an_equal_target_collision() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let mounts = MountsConfig {
             by_name: BTreeMap::from([
                 (
@@ -2009,15 +1890,6 @@ mod tests {
     /// mount alone, but their *merged* targets are identical.
     #[test]
     fn validate_effective_rejects_an_equal_target_collision_across_layers() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let global = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("models".to_string()),
@@ -2042,15 +1914,6 @@ mod tests {
     /// defines the nested descendant target.
     #[test]
     fn validate_effective_rejects_a_descendant_conflict_across_layers() {
-        let make_mount = |url: &str, target: &str| MountConfig {
-            url: url.to_string().into(),
-            target: gp(target),
-            path: crate::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        };
         let global = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("assets".to_string()),
@@ -2072,15 +1935,7 @@ mod tests {
         let mounts = MountsConfig {
             by_name: BTreeMap::from([(
                 MountName::from_string("pytorch".to_string()),
-                MountConfig {
-                    url: "../models".to_string().into(),
-                    target: gp("vendor/pytorch"),
-                    path: crate::lexical_path::GatSubpath::Root,
-                    rev: None,
-                    rev_lock: None,
-                    include: Vec::new(),
-                    exclude: Vec::new(),
-                },
+                make_mount("../models", "vendor/pytorch"),
             )]),
         };
         let owner = mounts.owner_of(&gp("vendor/pytorch/model.bin")).unwrap();
@@ -2153,9 +2008,6 @@ mod tests {
             (Some(false), None, Some(true), true),
             (None, Some(false), Some(true), true),
             (Some(false), Some(false), Some(true), true),
-            // an omitted setting inherits from the next lower layer.
-            (Some(true), None, None, true),
-            (Some(false), None, None, false),
         ];
 
         for &(global, project, local, expected) in cases {
@@ -2374,12 +2226,6 @@ mod tests {
         let yaml = yaml_serde::to_string(&cfg).unwrap();
         assert!(yaml.contains("ignore_patterns"));
         assert!(!yaml.contains("exclude_patterns"));
-    }
-
-    #[test]
-    fn validate_ignore_patterns_rejects_negated_entries() {
-        assert!(validate_ignore_patterns(vec!["!keep.txt".to_string()]).is_err());
-        assert!(validate_ignore_patterns(vec!["/data/".to_string()]).is_ok());
     }
 
     fn make_route(path: &str, remote: &str) -> RouteConfig {

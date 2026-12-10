@@ -3,9 +3,9 @@ use rusqlite::types::{ToSqlOutput, ValueRef};
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
 use super::{
-    GatPath, Lock, MaterializedRow, MaterializedRows, Result, StateMutation, StateMutationKind,
-    StateResultExt, StateStore, StateStoreError, descendant_range, encode_stat_proof,
-    load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
+    GatPath, Lock, MaterializedRow, MaterializedRows, Result, StatProof, StateMutation,
+    StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
+    encode_stat_proof, load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 
 /// Insert or update the *materialized* half of `rows` inside `tx`
@@ -48,7 +48,9 @@ fn bulk_upsert_materialized<T>(
                     .map_or(ValueRef::Null, |proof| ValueRef::Blob(proof)),
             ]
         });
-        tx.execute(&sql, params_from_iter(params.map(ToSqlOutput::Borrowed)))
+        tx.prepare_cached(&sql)
+            .state_context("preparing materialized-state upsert")?
+            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
             .with_state_context(|| {
                 format!("upserting {} materialized-state row(s)", chunk.len())
             })?;
@@ -59,11 +61,12 @@ fn bulk_upsert_materialized<T>(
 /// Refresh only `materialized_proof` for already-materialized rows, in
 /// chunked set-based `UPDATE`s rather than one statement per row. Rows
 /// whose `materialized_oid` is `NULL` remain untouched.
-fn bulk_refresh_materialized_proofs(
+fn bulk_refresh_materialized_proofs<T>(
     tx: &rusqlite::Transaction<'_>,
-    proofs: &[StateMutation],
+    refreshes: &[T],
+    refresh: impl Fn(&T) -> (&GatPath, &StatProof),
 ) -> Result<()> {
-    for chunk in proofs.chunks(sql_chunk_size(2)) {
+    for chunk in refreshes.chunks(sql_chunk_size(2)) {
         let values = sql_placeholders("(?, ?)", chunk.len());
         // `UPDATE ... FROM v` (rather than a `SET x = (SELECT ... WHERE
         // v.path = state.path)` correlated subquery) lets SQLite plan
@@ -78,12 +81,7 @@ fn bulk_refresh_materialized_proofs(
              FROM v
              WHERE state.path = v.path AND state.materialized_oid IS NOT NULL"
         );
-        let rows = chunk.iter().map(|op| {
-            let StateMutationKind::RefreshStat { path, proof } = &op.0 else {
-                unreachable!("run contains only proof refreshes");
-            };
-            (path, proof)
-        });
+        let rows = chunk.iter().map(&refresh);
         let encoded: Vec<_> = rows
             .clone()
             .map(|(_, proof)| encode_stat_proof(proof))
@@ -94,7 +92,9 @@ fn bulk_refresh_materialized_proofs(
                 ValueRef::Blob(proof),
             ]
         });
-        tx.execute(&sql, params_from_iter(params.map(ToSqlOutput::Borrowed)))
+        tx.prepare_cached(&sql)
+            .state_context("preparing materialized stat-cache refresh")?
+            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
             .with_state_context(|| {
                 format!(
                     "refreshing materialized stat cache for {} row(s)",
@@ -203,10 +203,8 @@ impl StateStore {
     /// lexical byte range from `descendant_range` so `SQLite` work scales
     /// with rows in scope rather than total rows in the state table.
     ///
-    /// Only used by tests (production planning uses
-    /// [`Self::with_rows_in_scope`] directly to avoid collecting a `Vec`);
-    /// kept as the `Entry`-typed counterpart to [`Self::load_all`] for
-    /// equivalence assertions.
+    /// Test-only `Entry`-typed counterpart to [`Self::load_all`]; production
+    /// reads use [`Self::with_rows_in_scope`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_scope(&self, scope: &str) -> Result<Vec<Entry>> {
         Ok(self
@@ -216,9 +214,8 @@ impl StateStore {
             .collect())
     }
 
-    /// Only used by tests/equivalence assertions -- production scoped
-    /// reads go through [`Self::with_rows_in_scope`], which never
-    /// collects the scan into a `Vec`.
+    /// Test-only collected form of a scoped [`Self::with_rows_in_scope`]
+    /// scan.
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_scope_raw(&self, scope: &str) -> Result<Vec<MaterializedRow>> {
         let scope = scope.strip_suffix('/').unwrap_or(scope);
@@ -273,8 +270,8 @@ impl StateStore {
     /// byte-range semantics as `descendant_range`) -- without first
     /// collecting the scan into a `Vec<MaterializedRow>`.
     ///
-    /// This is the production read path for sync planning
-    /// (engine sync planning): the `rusqlite::Statement`/`Rows` backing
+    /// This is the production read path for sync planning: the
+    /// `rusqlite::Statement`/`Rows` backing
     /// the cursor stay borrowed for the duration of `f` and never escape
     /// this call, so a full-repo plan avoids holding a second
     /// complete materialized snapshot in memory alongside the desired
@@ -386,10 +383,7 @@ impl StateStore {
     /// Clear the materialized half of the row at `path` and every row
     /// nested under it (`path/...`), returning the paths actually
     /// cleared. See `descendant_range` for the lexical, case-sensitive
-    /// matching this uses instead of `LIKE`/`GLOB`. Only a single-path
-    /// convenience over `remove_prefix_tx` now (the executor batches
-    /// removals via [`Self::apply_batch`] instead), kept for tests that
-    /// exercise prefix-removal semantics directly.
+    /// matching this uses instead of `LIKE`/`GLOB`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn remove_prefix(&mut self, path: &GatPath) -> Result<Vec<GatPath>> {
         let tx = self
@@ -412,13 +406,11 @@ impl StateStore {
     /// `ops.len()` many mutations divided by the caller's batch size,
     /// rather than once per path.
     ///
-    /// Preserving order matters: a file-to-directory (or
-    /// directory-to-file) transition can put a `Remove` of an ancestor
-    /// path *before* an `Upsert` of a descendant path in the same batch
-    /// (e.g. `Remove("a")` then `Upsert("a/b")`). Applying every upsert
-    /// before every removal (or vice versa) can make a later
-    /// prefix-removal clear the state just written by an earlier upsert.
-    /// Each contiguous run of the same variant is batched independently.
+    /// Preserving order matters: the same path can be upserted, refreshed,
+    /// and removed within one batch (e.g. a file replaced by a directory
+    /// and back), and applying every upsert before every removal (or vice
+    /// versa) would persist the wrong final state. Each contiguous run of
+    /// the same variant is batched independently.
     pub fn apply_batch(&mut self, ops: &[StateMutation]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
@@ -439,7 +431,12 @@ impl StateStore {
                     row
                 })?,
                 StateMutationKind::RefreshStat { .. } => {
-                    bulk_refresh_materialized_proofs(&tx, run)?;
+                    bulk_refresh_materialized_proofs(&tx, run, |op| {
+                        let StateMutationKind::RefreshStat { path, proof } = &op.0 else {
+                            unreachable!("run contains only proof refreshes");
+                        };
+                        (path, proof)
+                    })?;
                 }
                 StateMutationKind::RemoveExact(_) => {
                     let paths = run.iter().map(|op| {
@@ -459,7 +456,6 @@ impl StateStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::StatProof;
     use super::*;
 
     #[test]

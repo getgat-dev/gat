@@ -21,6 +21,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 test-support-git.workspace = true
+gat-core = { workspace = true, features = ["test-support"] }
+gat-engine = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

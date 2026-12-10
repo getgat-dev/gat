@@ -122,7 +122,13 @@ vt100 = "0.16"
 [lints]
 workspace = true
 
+[workspace.lints.rust]
+# Unsafe code is opt-in per reviewed item through `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+
 [workspace.lints.clippy]
+# Every unsafe block states the invariants that make it sound.
+undocumented_unsafe_blocks = "deny"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }

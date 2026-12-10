@@ -67,12 +67,7 @@ impl std::error::Error for StateSqlError {
     }
 }
 
-/// This module's own `Result` alias -- every fallible function under
-/// `state_store` returns a typed [`StateStoreError`], not
-/// `anyhow::Result`. `?` in a caller that still returns `anyhow::Result`
-/// keeps working unchanged (`StateStoreError` implements
-/// `std::error::Error + Send + Sync + 'static`, which `anyhow::Error`
-/// converts from automatically).
+/// Result of a state-database operation.
 pub(crate) type Result<T> = std::result::Result<T, StateStoreError>;
 
 /// Local SQLite-backed state-store failures. The vast majority of this
@@ -128,15 +123,6 @@ pub enum StateStoreError {
         path: PathBuf,
         found: i64,
         expected: i64,
-    },
-    /// A hex object id (from an in-memory [`gat_core::lock::Entry`])
-    /// could not be parsed while encoding a row for storage -- a
-    /// malformed in-memory value, not database corruption.
-    #[error("invalid object id {context}")]
-    InvalidOid {
-        context: String,
-        #[source]
-        source: gat_core::oid::OidFormatError,
     },
     /// A row (or fingerprint/identity blob) read back from the database
     /// does not have the shape this build expects -- e.g. a wrong-length

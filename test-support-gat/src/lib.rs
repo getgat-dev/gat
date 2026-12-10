@@ -4,7 +4,6 @@
 //! Kept out of the production `gat` API surface: it's only ever reached
 //! through `[dev-dependencies]`, never through `gat`'s own `[dependencies]`
 //! or public re-exports, so nothing here ships in the built binary.
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -34,7 +33,7 @@ pub fn add(
 ) -> Result<gat_command::AddOutcome, gat_command::AddError> {
     let paths = paths
         .iter()
-        .map(gat_core::path_scope::normalize_path_scope)
+        .map(gat_core::lexical_path::GatSubpath::normalize)
         .collect::<Result<Vec<_>, _>>()?;
     gat_command::add(
         repo,
@@ -43,6 +42,7 @@ pub fn add(
             force: false,
         },
         progress,
+        &|_| {},
     )
 }
 
@@ -68,7 +68,7 @@ pub fn sync(
 }
 
 /// Adds a project-scoped remote through the authoritative command path.
-pub fn remote_add(
+fn remote_add(
     repo: &gat_engine::Repository,
     name: &str,
     url: String,
@@ -130,9 +130,13 @@ pub fn remove(
 ) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
     let paths = paths
         .iter()
-        .map(gat_core::path_scope::normalize_path_scope)
+        .map(gat_core::lexical_path::GatSubpath::normalize)
         .collect::<Result<Vec<_>, _>>()?;
-    gat_command::remove(repo, gat_command::RemoveRequest { paths, cached })
+    gat_command::remove(
+        repo,
+        gat_command::RemoveRequest { paths, cached },
+        &gat_core::progress::NoopProgress,
+    )
 }
 
 /// A disposable git (and, for [`TestRepo::empty_gat_repo`]/
@@ -165,10 +169,21 @@ pub struct TestRepo {
     cache_dir: Option<String>,
 }
 
+/// Opens the repository at `root` through an invocation built from explicit
+/// empty inputs, never from the ambient process environment.
+///
+/// # Panics
+/// Panics if the empty invocation inputs are rejected.
+#[must_use]
+pub fn repository(root: &Path) -> gat_engine::Repository {
+    gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
+        .expect("empty invocation inputs are valid")
+        .repository_at(root.to_path_buf())
+}
+
 /// Initializes a fixture using exactly the same explicit invocation path as production.
 fn run_gat_init(repo: &TestRepo) -> String {
-    let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
-    let repo = invocation.repository_at(repo.path().to_path_buf());
+    let repo = repository(repo.path());
     gat_command::init(&repo, gat_command::InitRequest::default())
         .expect("gat init in TestRepo fixture")
         .cache_location
@@ -291,16 +306,6 @@ impl TestRepo {
     /// add -A; git commit -q -m msg`).
     pub fn commit_all(&self, message: &str) {
         test_support_git::commit_all(self.path(), message);
-    }
-
-    /// Creates (but does not check out) a branch named `name` at `HEAD`.
-    pub fn branch(&self, name: &str) {
-        self.git(&["branch", name]);
-    }
-
-    /// Checks out `reference` (a branch name, tag, or commit-ish).
-    pub fn checkout(&self, reference: &str) {
-        self.git(&["checkout", "-q", reference]);
     }
 
     /// This repo's root directory as a `file://` remote URL, for tests

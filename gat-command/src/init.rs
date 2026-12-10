@@ -4,69 +4,69 @@ use gat_engine::{
     InitializationError, IntegrationStatus, ManagedHook, Repository, ResolvedCacheLocation,
 };
 
-static EXAMPLE_CONFIG: std::sync::LazyLock<gat_core::config::Config> =
-    std::sync::LazyLock::new(|| {
-        use gat_core::config::{
-            CacheConfig, Config, GitConfig, LockConfig, MaterializationStrategy, RemotesConfig,
-            SyncConfig,
-        };
+/// The commented example written by `init --example-config`.
+fn example_config() -> gat_core::config::Config {
+    use gat_core::config::{
+        CacheConfig, Config, GitConfig, LockConfig, MaterializationStrategy, RemotesConfig,
+        SyncConfig,
+    };
 
-        let origin = gat_core::name::RemoteName::from_string("origin".into());
-        Config {
-            remotes: RemotesConfig {
-                default: None,
-                by_name: [(
-                    origin,
-                    gat_core::endpoint::RemoteUrlTemplate::from_string("s3://bucket/prefix".into())
-                        .into(),
-                )]
-                .into(),
-            },
-            cache: CacheConfig {
-                location: Some(
-                    gat_core::cache_location::CacheLocation::try_from_path("/var/cache/gat".into())
-                        .expect("nonempty cache location"),
-                ),
-                materialization_strategy: Some(
-                    MaterializationStrategy::from_values(&["hardlink", "copy"])
-                        .expect("valid example materialization strategy"),
-                ),
-                ..CacheConfig::default()
-            },
-            sync: SyncConfig {
-                auto_fetch: Some(true),
-                auto_repair: Some(true),
-                ..SyncConfig::default()
-            },
-            selections: gat_core::config::SelectionsConfig {
-                by_name: std::collections::BTreeMap::from([(
-                    "example".into(),
-                    gat_core::config::SelectionConfig {
-                        include: vec![
-                            gat_core::globs::GatGlobPattern::parse("data/**")
-                                .expect("valid example include glob"),
-                        ],
-                        exclude: vec![
-                            gat_core::globs::GatGlobPattern::parse("data/tmp/**")
-                                .expect("valid example exclude glob"),
-                        ],
-                        ..Default::default()
-                    },
-                )]),
-                ..Default::default()
-            },
-            lock: LockConfig {
-                shard_levels: Some(gat_core::lock::LockShardLevels::FLAT),
-            },
-            git: GitConfig {
-                ignore_patterns: Some(vec![
-                    gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors")
-                        .expect("valid example ignore pattern"),
-                ]),
-            },
-            ..Config::default()
-        }
-    });
+    let origin = gat_core::name::RemoteName::from_string("origin".into());
+    Config {
+        remotes: RemotesConfig {
+            default: None,
+            by_name: [(
+                origin,
+                gat_core::endpoint::RemoteUrlTemplate::from_string("s3://bucket/prefix".into())
+                    .into(),
+            )]
+            .into(),
+        },
+        cache: CacheConfig {
+            location: Some(
+                gat_core::cache_location::CacheLocation::try_from_path("/var/cache/gat".into())
+                    .expect("nonempty cache location"),
+            ),
+            materialization_strategy: Some(
+                MaterializationStrategy::from_values(&["hardlink", "copy"])
+                    .expect("valid example materialization strategy"),
+            ),
+            ..CacheConfig::default()
+        },
+        sync: SyncConfig {
+            auto_fetch: Some(true),
+            auto_repair: Some(true),
+            ..SyncConfig::default()
+        },
+        selections: gat_core::config::SelectionsConfig {
+            by_name: std::collections::BTreeMap::from([(
+                "example".into(),
+                gat_core::config::SelectionConfig {
+                    include: vec![
+                        gat_core::globs::GatGlobPattern::parse("data/**")
+                            .expect("valid example include glob"),
+                    ],
+                    exclude: vec![
+                        gat_core::globs::GatGlobPattern::parse("data/tmp/**")
+                            .expect("valid example exclude glob"),
+                    ],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+        lock: LockConfig {
+            shard_levels: Some(gat_core::lock::LockShardLevels::FLAT),
+        },
+        git: GitConfig {
+            ignore_patterns: Some(vec![
+                gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors")
+                    .expect("valid example ignore pattern"),
+            ]),
+        },
+        ..Config::default()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InitRequest {
@@ -142,7 +142,7 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
     };
     let config = if request.example_config {
         Some(
-            if service.create_project_config_if_absent(&EXAMPLE_CONFIG)? {
+            if service.create_project_config_if_absent(&example_config())? {
                 InitConfigOutcome::Created
             } else {
                 InitConfigOutcome::AlreadyPresent

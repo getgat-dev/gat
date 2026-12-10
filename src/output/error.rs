@@ -24,7 +24,7 @@ pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), Wr
                 "{} {}{}{}",
                 terminal::red(ERROR),
                 terminal::bold_red("error:"),
-                if line.body.is_empty() { "" } else { " " },
+                terminal::body_gap(&line),
                 line.body
             ))?;
         } else {
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn rendering_never_surfaces_a_hidden_scary_technical_source() {
         const SCARY: &str = "SqliteFailure(Error { code: DatabaseCorrupt }, Some(\"database disk image is malformed\"))";
-        let failure = Failure::infrastructure_for_test(
+        let failure = Failure::with_source_for_test(
             Diagnostic::new_for_test(ErrorCode::StateCorrupt, "Can't read Gat's local state")
                 .with_hint_for_test("Run `gat system repair` to rebuild it."),
             ScaryTechnicalError(SCARY),

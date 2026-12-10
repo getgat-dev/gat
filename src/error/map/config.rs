@@ -3,6 +3,25 @@
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 
+/// Points at the command that lists mounts from every scope.
+pub(super) fn inspect_mounts_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored("Run "),
+        UserLine::authored("`gat mount list`").unbroken(),
+        UserLine::authored(" to inspect every configured mount across all scopes."),
+    ])
+}
+
+/// `NAME (VALUE)`: a named route or mount and its offending value.
+fn named_value(name: &str, value: &str) -> UserLine {
+    UserLine::compose([
+        UserLine::identifier(name),
+        UserLine::authored(" ("),
+        UserLine::identifier(value),
+        UserLine::authored(")"),
+    ])
+}
+
 /// `Failure` mapping for `gat_core::config`'s pure semantic/config-value errors.
 impl From<gat_core::config::ConfigError> for Failure {
     fn from(err: gat_core::config::ConfigError) -> Self {
@@ -13,29 +32,19 @@ impl From<gat_core::config::ConfigError> for Failure {
                     .with_subject(UserLine::config_key(key.as_str()))
                     .with_detail(setting_reason(*reason)),
             ),
-            DomainError::InvalidPath { input, .. } => Self::infrastructure(
+            DomainError::InvalidPath { input, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "Not a valid path")
                     .with_subject(UserLine::path_text(input)),
                 err,
             ),
-            DomainError::InvalidRoutePath { name, path, .. } => Self::infrastructure(
+            DomainError::InvalidRoutePath { name, path, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "This route has an invalid path")
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(path),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, path)),
                 err,
             ),
-            DomainError::InvalidMountSourcePath { name, path, .. } => Self::infrastructure(
+            DomainError::InvalidMountSourcePath { name, path, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "This mount has an invalid path")
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(path),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, path)),
                 err,
             ),
             DomainError::ReservedRouteName => Self::expected(
@@ -68,14 +77,14 @@ impl From<gat_core::config::ConfigError> for Failure {
                 .with_hint("Route paths must be unique; rename or remove one of them."),
             ),
             DomainError::MountTargetIsRoot { name } => {
-                let subject = name.as_deref().unwrap_or_default();
-                Self::expected(
-                    Diagnostic::new(
-                        ErrorCode::InvalidConfig,
-                        "A mount target cannot be `.` (the repository root)",
-                    )
-                    .with_subject(UserLine::identifier(subject)),
-                )
+                let diagnostic = Diagnostic::new(
+                    ErrorCode::InvalidConfig,
+                    "A mount target cannot be `.` (the repository root)",
+                );
+                Self::expected(match name {
+                    Some(name) => diagnostic.with_subject(UserLine::identifier(name)),
+                    None => diagnostic,
+                })
             }
             DomainError::MountTargetOverlap {
                 name,
@@ -96,11 +105,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                         ]),
                     )
                     .with_subject(UserLine::identifier(subject))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("Run "),
-                        UserLine::authored("`gat mount list`").unbroken(),
-                        UserLine::authored(" to inspect every configured mount across all scopes."),
-                    ])),
+                    .with_hint(inspect_mounts_hint()),
                 )
             }
             DomainError::InvalidLinkMode { value } => Self::expected(
@@ -145,7 +150,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                         UserLine::authored("."),
                     ])),
             ),
-            DomainError::InvalidShardLevels { value, .. } => Self::infrastructure(
+            DomainError::InvalidShardLevels { value, .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "Invalid lock.shard_levels value (expected a number)",
@@ -185,7 +190,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                 ..
             } => {
                 let field = *field;
-                Self::infrastructure(
+                Self::with_source(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         UserLine::compose([
@@ -194,12 +199,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                             UserLine::authored(" pattern"),
                         ]),
                     )
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(pattern),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, pattern)),
                     err,
                 )
             }
@@ -207,34 +207,9 @@ impl From<gat_core::config::ConfigError> for Failure {
                 Diagnostic::new(ErrorCode::InvalidConfig, "No selection with that name")
                     .with_subject(UserLine::identifier(name.as_str())),
             ),
-            DomainError::UnknownRemote { name } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::RemoteNotFound,
-                    "No remote is configured with that name",
-                )
-                .with_subject(UserLine::identifier(name))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Run `"),
-                    UserLine::compose([
-                        UserLine::authored("gat remote add "),
-                        UserLine::identifier(name),
-                        UserLine::authored(" <url>"),
-                    ])
-                    .unbroken(),
-                    UserLine::authored("` to configure it."),
-                ])),
-            ),
-            DomainError::InvalidBooleanValue { field, value } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    UserLine::compose([
-                        UserLine::authored("Invalid "),
-                        UserLine::authored(field),
-                        UserLine::authored(" value (expected true/false)"),
-                    ]),
-                )
-                .with_subject(UserLine::identifier(value)),
-            ),
+            DomainError::UnknownRemote { name } => {
+                Self::expected(super::remote_catalog::unknown_remote_diagnostic(name))
+            }
         }
     }
 }
@@ -256,15 +231,24 @@ impl From<gat_engine::InvocationInputError> for Failure {
     fn from(error: gat_engine::InvocationInputError) -> Self {
         use gat_engine::{InputValueReason, InvocationInputError};
         Self::expected(match error {
-            InvocationInputError::Setting { key, reason } => Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid environment setting")
-                .with_subject(UserLine::identifier(&key.environment_name()))
-                .with_detail(match reason {
-                    InputValueReason::NonUnicode => "This setting requires Unicode text.",
-                    InputValueReason::InvalidJsonList => "Supply a JSON array of strings.",
-                    InputValueReason::InvalidValue => "Supply a valid value for this configuration key, or unset the variable to inherit.",
-                }),
-            InvocationInputError::DuplicateName { name } => Diagnostic::new(ErrorCode::InvalidArgumentValue, "Duplicate environment name")
-                .with_subject(UserLine::identifier(name.as_str())),
+            InvocationInputError::Setting { key, reason } => Diagnostic::new(
+                ErrorCode::InvalidArgumentValue,
+                "Invalid environment setting",
+            )
+            .with_subject(UserLine::identifier(&key.environment_name()))
+            .with_detail(match reason {
+                InputValueReason::NonUnicode => "This setting requires Unicode text.",
+                InputValueReason::InvalidJsonList => "Supply a JSON array of strings.",
+                InputValueReason::InvalidValue => {
+                    "Supply a valid value for this configuration key, or unset the variable to \
+                     inherit."
+                }
+            }),
+            InvocationInputError::DuplicateName { name } => Diagnostic::new(
+                ErrorCode::InvalidArgumentValue,
+                "Duplicate environment name",
+            )
+            .with_subject(UserLine::identifier(name.as_str())),
         })
     }
 }
@@ -281,6 +265,17 @@ mod tests {
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
         assert!(!diagnostic.subject().unwrap().contains(['\n', '\r']));
+    }
+
+    #[test]
+    fn unnamed_root_mount_target_has_no_empty_subject() {
+        let unnamed =
+            Failure::from(gat_core::config::ConfigError::MountTargetIsRoot { name: None });
+        assert_eq!(unnamed.diagnostic().subject(), None);
+        let named = Failure::from(gat_core::config::ConfigError::MountTargetIsRoot {
+            name: Some("models".to_owned()),
+        });
+        assert_eq!(named.diagnostic().subject(), Some("models"));
     }
 
     #[test]

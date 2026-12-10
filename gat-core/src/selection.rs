@@ -13,7 +13,7 @@
 //! selection.matches(path)
 //! ```
 //!
-//! A [`Selection`] pairs a [`PathScope`] (the `--path` subtree, `.` meaning
+//! A [`Selection`] pairs a [`GatSubpath`] scope (the `--path` subtree, `.` meaning
 //! the root selection) with an include/exclude `GlobFilter` evaluated
 //! **relative to that scope**. Commands never re-implement path-scope + glob
 //! matching: they receive one [`Selection`] and call [`Selection::matches`],
@@ -25,7 +25,7 @@
 //! semantics rather than these Gat selection-glob semantics.
 
 use crate::globs::{GatGlobPattern, GlobFilter};
-use crate::path_scope::PathScope;
+use crate::lexical_path::GatSubpath;
 
 /// A validated path selection: a scope plus an include/exclude filter
 /// matched relative to that scope. Input boundaries normalize paths and compile
@@ -33,7 +33,7 @@ use crate::path_scope::PathScope;
 /// orchestration; engine APIs receive only this resolved predicate.
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
-    scope: PathScope,
+    scope: GatSubpath,
     filter: GlobFilter,
 }
 
@@ -43,7 +43,7 @@ impl Selection {
     /// recompilation or an intermediate vector clone.
     #[must_use]
     pub const fn from_scope_patterns(
-        scope: PathScope,
+        scope: GatSubpath,
         include: Vec<GatGlobPattern>,
         exclude: Vec<GatGlobPattern>,
     ) -> Self {
@@ -67,8 +67,8 @@ impl Selection {
     #[must_use]
     pub const fn scope_path(&self) -> Option<&crate::lexical_path::GatPath> {
         match &self.scope {
-            PathScope::Root => None,
-            PathScope::Path(s) => Some(s),
+            GatSubpath::Root => None,
+            GatSubpath::Path(s) => Some(s),
         }
     }
 
@@ -77,7 +77,7 @@ impl Selection {
     /// matching entirely on the common, unrestricted path.
     #[must_use]
     pub const fn is_unrestricted(&self) -> bool {
-        matches!(self.scope, PathScope::Root) && self.filter.is_unrestricted()
+        matches!(self.scope, GatSubpath::Root) && self.filter.is_unrestricted()
     }
 
     #[must_use]
@@ -111,10 +111,8 @@ impl Selection {
     /// as in [`crate::lock::validated::visit_filtered_matching`].
     #[must_use]
     pub fn matches_str(&self, candidate: &str) -> bool {
-        match self.relative(candidate) {
-            Some(rel) => self.filter.matches(rel),
-            None => false,
-        }
+        self.relative(candidate)
+            .is_some_and(|rel| self.filter.matches(rel))
     }
 
     /// The portion of `candidate` relative to the scope, if `candidate` is
@@ -130,10 +128,10 @@ impl Selection {
         candidate: &'a crate::lexical_path::GatPath,
     ) -> Option<crate::lexical_path::GatSubpathRef<'a>> {
         match &self.scope {
-            PathScope::Root => Some(crate::lexical_path::GatSubpathRef::Path(
+            GatSubpath::Root => Some(crate::lexical_path::GatSubpathRef::Path(
                 candidate.as_borrowed(),
             )),
-            PathScope::Path(scope) => candidate.strip_prefix(scope),
+            GatSubpath::Path(scope) => candidate.strip_prefix(scope),
         }
     }
 
@@ -143,8 +141,10 @@ impl Selection {
     /// scope yields the path beneath it.
     fn relative<'a>(&self, candidate: &'a str) -> Option<&'a str> {
         match &self.scope {
-            PathScope::Root => Some(candidate),
-            PathScope::Path(scope) => crate::lexical_path::relative_path(candidate, scope.as_str()),
+            GatSubpath::Root => Some(candidate),
+            GatSubpath::Path(scope) => {
+                crate::lexical_path::relative_path(candidate, scope.as_str())
+            }
         }
     }
 }
@@ -153,7 +153,6 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::globs::GatGlobPattern;
-    use crate::path_scope::normalize_path_scope;
     use std::path::Path;
 
     fn gp(path: &str) -> crate::lexical_path::GatPath {
@@ -163,10 +162,10 @@ mod tests {
     fn sel(path: Option<&str>, include: &[&str], exclude: &[&str]) -> Selection {
         let scope = path
             .map(Path::new)
-            .map(normalize_path_scope)
+            .map(GatSubpath::normalize)
             .transpose()
             .unwrap()
-            .unwrap_or(PathScope::Root);
+            .unwrap_or(GatSubpath::Root);
         let include = include
             .iter()
             .map(|pattern| GatGlobPattern::parse(pattern))

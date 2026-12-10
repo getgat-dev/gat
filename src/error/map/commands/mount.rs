@@ -4,75 +4,91 @@ use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::MountError;
 use gat_engine::MountSourceErrorKind;
-#[cfg(test)]
-use gat_engine::MountWorkflowError;
 
 impl From<MountError> for Failure {
     fn from(err: MountError) -> Self {
-        match &err {
-            MountError::RootOwnedAssets { .. } => Self::expected(
+        match err {
+            MountError::Repository(source) => (*source).into(),
+            MountError::Workflow(source) => (*source).into(),
+            MountError::RootOwnedAssets { ref path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::MountOwnedPath,
                     "That target already holds root-owned assets",
                 )
+                .with_subject(UserLine::gat_path(path))
                 .with_hint(
                     "a mount cannot claim a target that already holds root-owned gat.lock rows",
                 ),
             ),
-            MountError::NotFound { .. } => Self::expected(Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "No mount is defined with that name",
-            )),
-            MountError::AlreadyExists { name } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "That mount already exists").with_hint(
-                    UserLine::compose([
-                        UserLine::authored("run `"),
-                        UserLine::compose([
-                            UserLine::authored("gat mount remove "),
-                            UserLine::identifier(name.as_str()),
-                            UserLine::authored(""),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` first to change it"),
-                    ]),
-                ),
+            MountError::NotFound { ref name } => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "No mount is defined with that name",
+                )
+                .with_subject(UserLine::identifier(name.as_str())),
             ),
-            MountError::ShadowedOnAdd { .. }
-            | MountError::WouldShadowExisting { .. }
-            | MountError::ShadowedOnMutate { .. }
-            | MountError::RemovalWouldRevealOwnershipChange { .. } => {
-                Self::expected(Diagnostic::new(
+            MountError::AlreadyExists { ref name } => Self::expected(
+                Diagnostic::new(ErrorCode::Conflict, "That mount already exists")
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(UserLine::compose([
+                        UserLine::authored("run `"),
+                        UserLine::with_identifier("gat mount remove ", name.as_str(), "")
+                            .unbroken(),
+                        UserLine::authored("` first to change it"),
+                    ])),
+            ),
+            MountError::ShadowedOnAdd { ref name, .. }
+            | MountError::WouldShadowExisting { ref name, .. }
+            | MountError::ShadowedOnMutate { ref name, .. }
+            | MountError::RemovalWouldRevealOwnershipChange { ref name, .. } => Self::expected(
+                Diagnostic::new(
                     ErrorCode::Conflict,
                     "That mount conflicts with another mount definition",
-                ))
-            }
-            MountError::WrongScope { actual_scope, .. } => Self::expected(
+                )
+                .with_subject(UserLine::identifier(name.as_str())),
+            ),
+            MountError::WrongScope {
+                ref name,
+                actual_scope,
+                ..
+            } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "No mount is defined at that scope",
                 )
+                .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(UserLine::compose([
                     UserLine::authored("pass `"),
-                    UserLine::authored(config_scope_flag(*actual_scope)),
+                    UserLine::authored(config_scope_flag(actual_scope)),
                     UserLine::authored("` to target it there"),
                 ])),
             ),
-            MountError::ExplicitRemoteNotFound { .. } => Self::expected(Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "That remote is not configured in either repository",
-            )),
-            MountError::RouteScopeConflict { defining_scope, .. } => Self::expected(
+            MountError::ExplicitRemoteNotFound { ref name } => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "That remote is not configured in either repository",
+                )
+                .with_subject(UserLine::identifier(name.as_str())),
+            ),
+            MountError::RouteScopeConflict {
+                ref route,
+                defining_scope,
+                ..
+            } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::Conflict,
                     "That route is defined at a higher-precedence scope",
                 )
+                .with_subject(UserLine::identifier(route.as_str()))
                 .with_hint(UserLine::compose([
                     UserLine::authored("update the route with `"),
-                    UserLine::authored(config_scope_flag(*defining_scope)),
+                    UserLine::authored(config_scope_flag(defining_scope)),
                     UserLine::authored("` instead"),
                 ])),
             ),
-            MountError::Source { kind, location, .. } => match kind {
+            MountError::Source {
+                kind, ref location, ..
+            } => match kind {
                 MountSourceErrorKind::Cancelled => Self::expected(Diagnostic::new(
                     ErrorCode::Interrupted,
                     "Source clone cancelled",
@@ -98,7 +114,7 @@ impl From<MountError> for Failure {
                     ErrorCode::InvalidArgumentValue,
                     "That local source does not exist",
                 )),
-                MountSourceErrorKind::ResolveRevision => Self::expected_with_source(
+                MountSourceErrorKind::ResolveRevision => Self::with_source(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Could not resolve that revision in the source repository",
@@ -109,7 +125,7 @@ impl From<MountError> for Failure {
                 | MountSourceErrorKind::CloneFetch
                 | MountSourceErrorKind::CloneCheckout => {
                     let url = crate::redaction::RedactedUrl::render(location.as_location_str());
-                    Self::infrastructure(
+                    Self::with_source(
                         Diagnostic::new(
                             ErrorCode::RemoteUnavailable,
                             "Could not clone the source repository",
@@ -118,7 +134,7 @@ impl From<MountError> for Failure {
                         err,
                     )
                 }
-                MountSourceErrorKind::UnsupportedHashKind => Self::expected_with_source(
+                MountSourceErrorKind::UnsupportedHashKind => Self::with_source(
                     Diagnostic::new(
                         ErrorCode::GitOperationFailed,
                         "The source repository uses an unsupported Git object hash format",
@@ -126,7 +142,7 @@ impl From<MountError> for Failure {
                     .with_hint("Use a source repository with a supported Git object format."),
                     err,
                 ),
-                MountSourceErrorKind::InferredTarget => Self::expected_with_source(
+                MountSourceErrorKind::InferredTarget => Self::with_source(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Could not infer a valid mount target from that location",
@@ -136,7 +152,7 @@ impl From<MountError> for Failure {
                 MountSourceErrorKind::ResolvePath
                 | MountSourceErrorKind::CreateTemporary
                 | MountSourceErrorKind::OpenRepository
-                | MountSourceErrorKind::LoadConfig => Self::infrastructure(
+                | MountSourceErrorKind::LoadConfig => Self::with_source(
                     Diagnostic::new(
                         ErrorCode::FilesystemUnavailable,
                         "Could not prepare the mount source repository",
@@ -144,18 +160,6 @@ impl From<MountError> for Failure {
                     err,
                 ),
             },
-            MountError::Repository(_) => {
-                let MountError::Repository(source) = err else {
-                    unreachable!()
-                };
-                (*source).into()
-            }
-            MountError::Workflow(_) => {
-                let MountError::Workflow(source) = err else {
-                    unreachable!()
-                };
-                (*source).into()
-            }
         }
     }
 }
@@ -171,6 +175,46 @@ const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_engine::MountWorkflowError;
+
+    #[test]
+    fn named_mount_rejections_identify_their_subject_on_one_line() {
+        use gat_core::name::{MountName, RemoteName, RouteName};
+        let mount = || MountName::from_string("models\nSENTINEL".into());
+        for (error, subject) in [
+            (MountError::NotFound { name: mount() }, "models"),
+            (MountError::AlreadyExists { name: mount() }, "models"),
+            (
+                MountError::WrongScope {
+                    name: mount(),
+                    requested_scope: gat_core::config::ConfigScope::Project,
+                    actual_scope: gat_core::config::ConfigScope::Local,
+                },
+                "models",
+            ),
+            (
+                MountError::ExplicitRemoteNotFound {
+                    name: RemoteName::from_string("origin".into()),
+                },
+                "origin",
+            ),
+            (
+                MountError::RouteScopeConflict {
+                    route: RouteName::from_string("weights".into()),
+                    target: gat_core::lexical_path::GatPath::parse_canonical("models").unwrap(),
+                    remote: RemoteName::from_string("origin".into()),
+                    defining_scope: gat_core::config::ConfigScope::Global,
+                    write_scope: gat_core::config::ConfigScope::Project,
+                },
+                "weights",
+            ),
+        ] {
+            let failure = Failure::from(error);
+            let rendered = failure.diagnostic().subject().unwrap();
+            assert!(rendered.starts_with(subject), "{rendered}");
+            assert!(!rendered.contains('\n'));
+        }
+    }
 
     #[test]
     fn injected_workflow_fault_maps_without_panicking_or_leaking_its_label() {
@@ -252,6 +296,7 @@ mod tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    use gat_engine::MountWorkflowError;
 
     #[test]
     fn unreadable_recovery_journal_requires_repair_without_rendering_its_source() {

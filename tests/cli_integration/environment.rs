@@ -7,8 +7,8 @@
 //! the pure resolvers unit-tested against explicit inputs elsewhere.
 
 use crate::common;
-use crate::common::{assert_ok, commit_all, gat, init_repo};
-use crate::support::remote_url;
+use crate::common::{assert_ok, commit_all, count_files, gat, has_any_file, init_repo};
+use test_support::file_remote_url;
 
 #[test]
 fn relative_cache_override_is_self_ignoring_on_the_first_cache_command() {
@@ -51,7 +51,7 @@ fn remote_add_interpolates_a_template_url_from_the_real_environment() {
         &["remote", "add", "origin", "${GAT_TEST_CLI_REMOTE_URL}"],
         &[(
             "GAT_TEST_CLI_REMOTE_URL",
-            Some(remote_url(remote_dir.path()).as_str()),
+            Some(file_remote_url(remote_dir.path()).as_str()),
         )],
     );
     assert_ok(&out, "gat remote add with a ${VAR} template url");
@@ -63,7 +63,7 @@ fn remote_add_interpolates_a_template_url_from_the_real_environment() {
     // gat.yaml stores the `${VAR}` template, never the interpolated URL.
     let yaml = std::fs::read_to_string(dir.join("gat.yaml")).unwrap();
     assert!(yaml.contains("${GAT_TEST_CLI_REMOTE_URL}"));
-    assert!(!yaml.contains(&remote_url(remote_dir.path())));
+    assert!(!yaml.contains(&file_remote_url(remote_dir.path())));
 
     // The template resolves against the real environment when actually
     // used: pushing to it must succeed.
@@ -75,10 +75,14 @@ fn remote_add_interpolates_a_template_url_from_the_real_environment() {
         &["push"],
         &[(
             "GAT_TEST_CLI_REMOTE_URL",
-            Some(remote_url(remote_dir.path()).as_str()),
+            Some(file_remote_url(remote_dir.path()).as_str()),
         )],
     );
     assert_ok(&push, "gat push through a ${VAR} template remote");
+    assert!(
+        has_any_file(remote_dir.path()),
+        "the push must have reached the interpolated remote"
+    );
 }
 
 #[test]
@@ -114,7 +118,7 @@ fn config_global_writes_under_the_real_home_environment_variable() {
 }
 
 #[test]
-fn add_ingests_into_the_directory_named_by_gat_cache_dir() {
+fn add_ingests_into_the_directory_named_by_gat_cache_location() {
     let tmp = init_repo();
     let dir = tmp.path();
     let shared_cache = tempfile::tempdir().unwrap();
@@ -142,7 +146,7 @@ fn add_ingests_into_the_directory_named_by_gat_cache_dir() {
         "GAT_CACHE_LOCATION should have redirected ingestion away from the repo-local default cache"
     );
 
-    let has_shared_objects = walk_has_any_file(shared_cache.path());
+    let has_shared_objects = has_any_file(shared_cache.path());
     assert!(
         has_shared_objects,
         "expected the ingested object under GAT_CACHE_LOCATION's directory: {}",
@@ -150,125 +154,49 @@ fn add_ingests_into_the_directory_named_by_gat_cache_dir() {
     );
 }
 
-/// Proves that an *ordinary* spawned integration command (`gat add`, run
-/// through the plain [`common::gat`] helper with no `extra_env`
-/// override, against an [`init_repo`] fixture) uses only the
-/// child-specific environment [`common::gat_with_env`] establishes by
-/// default, never whatever ambient-looking Gat state happens to exist elsewhere on
-/// disk. Builds a deliberately conflicting fake global Gat config (a
-/// `gat.yaml` relocating the cache) and a deliberately conflicting
-/// `GAT_CACHE_LOCATION` relocation, first proving the spawned binary *does*
-/// honor both when a test explicitly opts into them via `extra_env` (so
-/// the assertion that follows is meaningful, not vacuous), then proving
-/// a completely ordinary spawned `gat init`/`gat add` -- run without any
-/// `extra_env` override, on a separate repo -- resolves to gat's own
-/// deterministic `<repo>/.gat/objects` default regardless, unaffected by
-/// either conflicting setting sitting on disk.
+/// An ordinary spawned command (plain [`common::gat`], no `extra_env`)
+/// uses the isolated child environment rather than any Gat state on disk
+/// elsewhere. The same binary first proves it honors the conflicting global
+/// configuration when a test explicitly points `HOME` at it, so the
+/// ordinary run's isolation is not vacuous.
 #[test]
-fn spawned_ordinary_commands_ignore_a_conflicting_global_config_and_cache_dir_elsewhere() {
-    // Deliberately conflicting fake global config + cache relocation.
-    let conflicting_home = tempfile::tempdir().unwrap();
-    let conflicting_global_config = conflicting_home.path().join(".gat");
-    std::fs::create_dir_all(&conflicting_global_config).unwrap();
-    let conflicting_cache_location = conflicting_home.path().join("conflicting-global-cache");
-    std::fs::write(
-        conflicting_global_config.join("gat.yaml"),
-        format!(
-            "cache:\n  location: {}\n",
-            conflicting_cache_location.display()
-        ),
-    )
-    .unwrap();
-    let conflicting_cache_dir = tempfile::tempdir().unwrap();
+fn spawned_ordinary_commands_ignore_a_conflicting_global_config_elsewhere() {
+    let conflicting_home = common::ConflictingHome::new();
+    let conflicting_cache = conflicting_home.cache_location();
 
-    // Sanity: prove the spawned binary actually honors this conflicting
-    // config/relocation when a test explicitly supplies it via
-    // `extra_env`, so the isolation proven below is meaningful.
     let honoring_repo = init_repo();
     std::fs::write(honoring_repo.path().join("big.bin"), b"payload").unwrap();
-    let honoring_out = common::gat_with_env(
-        honoring_repo.path(),
-        &["add", "big.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(conflicting_cache_dir.path().to_str().unwrap()),
-        )],
-    );
     assert_ok(
-        &honoring_out,
-        "gat add with an explicit conflicting override",
+        &common::gat_with_env(
+            honoring_repo.path(),
+            &["add", "big.bin"],
+            &[conflicting_home.env()],
+        ),
+        "gat add with an explicit conflicting home",
     );
     assert!(
-        walk_has_any_file(conflicting_cache_dir.path()),
-        "expected the explicit conflicting GAT_CACHE_LOCATION override to actually be honored"
+        has_any_file(&conflicting_cache),
+        "expected the explicit conflicting home's global cache.location to be honored"
     );
+    let conflicting_count_before = count_files(&conflicting_cache);
 
-    // Now prove an ordinary spawned `gat add`, with no `extra_env`
-    // override at all, still resolves to the deterministic repo-local
-    // default -- never the conflicting global config/cache relocation
-    // created above, which remains on disk throughout. `conflicting_cache_dir`
-    // already contains the file the honoring step above wrote, so record
-    // its file count first and assert it is unchanged, rather than
-    // asserting it's empty.
-    let conflicting_cache_dir_count_before = count_files(conflicting_cache_dir.path());
     let ordinary_repo = init_repo();
     std::fs::write(ordinary_repo.path().join("big.bin"), b"payload").unwrap();
     assert_ok(
         &common::gat(ordinary_repo.path(), &["add", "big.bin"]),
         "ordinary gat add",
     );
-
     let default_cache = ordinary_repo.path().join(".gat").join("objects");
     assert!(
-        walk_has_any_file(&default_cache),
+        has_any_file(&default_cache),
         "expected the ordinary spawned command to use the repo-local default cache: {}",
         default_cache.display()
     );
-    assert!(
-        !walk_has_any_file(&conflicting_cache_location),
+    assert_eq!(
+        count_files(&conflicting_cache),
+        conflicting_count_before,
         "ordinary spawned command must not have used the conflicting global cache.location"
     );
-    assert_eq!(
-        count_files(conflicting_cache_dir.path()),
-        conflicting_cache_dir_count_before,
-        "ordinary spawned command must not have reused the earlier explicit GAT_CACHE_LOCATION override"
-    );
-}
-
-fn walk_has_any_file(dir: &std::path::Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            if walk_has_any_file(&path) {
-                return true;
-            }
-        } else if path.is_file() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Recursively counts regular files under `dir` to detect whether
-/// a later spawned command added anything new to a directory that
-/// already contained files from an earlier step in the same test.
-fn count_files(dir: &std::path::Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut count = 0;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            count += count_files(&path);
-        } else if path.is_file() {
-            count += 1;
-        }
-    }
-    count
 }
 
 #[test]
@@ -370,7 +298,7 @@ fn file_remote_operations_hide_the_expanded_root() {
     let remote = tempfile::tempdir().unwrap();
     let blocker = remote.path().join("RESOLVED-REMOTE-PATH-SECRET");
     std::fs::write(&blocker, b"not a directory").unwrap();
-    let url = remote_url(&blocker.join("root"));
+    let url = file_remote_url(&blocker.join("root"));
     std::fs::write(
         tmp.path().join("gat.yaml"),
         "remotes:\n  default: origin\n  origin:\n    url: '${GAT_TEST_DIAGNOSTIC_URL}'\n",

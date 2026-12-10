@@ -6,7 +6,7 @@
 //! parent substitution.
 
 use super::RemoteClient;
-use crate::directory_sync::DirectorySyncPolicy;
+use crate::directory_sync::DirectorySync;
 use gat_core::oid::Oid;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ impl FileWriteError {
 
 /// No I/O or payload allocation occurs during preparation.
 pub struct PreparedFileWrite {
-    directory_sync: DirectorySyncPolicy,
+    directory_sync: DirectorySync,
     destination: PathBuf,
     size: u64,
 }
@@ -116,12 +116,11 @@ impl PreparedFileRead {
         if cancelled() {
             return Err(FileReceiveError::Cancelled);
         }
-        let remote_error = |source| Self::remote_error(source);
         #[cfg(test)]
         tests::record(|counts| counts.metadata += 1);
-        let metadata = std::fs::symlink_metadata(&self.source).map_err(remote_error)?;
+        let metadata = std::fs::symlink_metadata(&self.source).map_err(Self::remote_error)?;
         if !metadata.is_file() {
-            return Err(remote_error(io::Error::new(
+            return Err(Self::remote_error(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "object is not a regular file",
             )));
@@ -131,12 +130,12 @@ impl PreparedFileRead {
         }
         #[cfg(test)]
         tests::record(|counts| counts.source_opens += 1);
-        let source = std::fs::File::open(&self.source).map_err(remote_error)?;
+        let source = std::fs::File::open(&self.source).map_err(Self::remote_error)?;
         #[cfg(test)]
         tests::record(|counts| counts.metadata += 1);
-        let metadata = source.metadata().map_err(remote_error)?;
+        let metadata = source.metadata().map_err(Self::remote_error)?;
         if !metadata.is_file() {
-            return Err(remote_error(io::Error::new(
+            return Err(Self::remote_error(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "opened object is not a regular file",
             )));
@@ -151,13 +150,9 @@ impl PreparedFileRead {
     }
 
     fn remote_error(source: io::Error) -> FileReceiveError {
-        let kind = match source.kind() {
-            io::ErrorKind::NotFound => opendal::ErrorKind::NotFound,
-            io::ErrorKind::PermissionDenied => opendal::ErrorKind::PermissionDenied,
-            _ => opendal::ErrorKind::Unexpected,
-        };
-        FileReceiveError::Remote(super::classify_opendal_error(
-            opendal::Error::new(kind, "file object read failed").set_source(source),
+        FileReceiveError::Remote(super::classify_file_io_error(
+            source,
+            "file object read failed",
         ))
     }
 
@@ -280,7 +275,7 @@ impl RemoteClient {
             .map(|destination| PreparedFileWrite {
                 destination,
                 size,
-                directory_sync: self.backend.directory_sync.clone(),
+                directory_sync: self.backend.directory_sync,
             })
     }
 
@@ -373,12 +368,12 @@ impl PreparedFileWrite {
         reason = "Object destinations are constructed with a parent directory"
     )]
     pub fn begin(self) -> Result<FileObjectWriter, FileWriteError> {
-        self.begin_with(DirectorySyncPolicy::sync)
+        self.begin_with(DirectorySync::sync)
     }
 
     fn begin_with(
         self,
-        sync_parent: impl Fn(&DirectorySyncPolicy, &Path) -> io::Result<()>,
+        sync_parent: impl Fn(DirectorySync, &Path) -> io::Result<()>,
     ) -> Result<FileObjectWriter, FileWriteError> {
         let parent = self.destination.parent().expect("object key has a parent");
         let stage = || {
@@ -395,7 +390,7 @@ impl PreparedFileWrite {
                 if error.kind() != io::ErrorKind::NotFound {
                     return Err(error);
                 }
-                create_missing_directory(parent, &|dir| sync_parent(&self.directory_sync, dir))?;
+                create_missing_directory(parent, &|dir| sync_parent(self.directory_sync, dir))?;
                 stage()
             })
             .map_err(|source| FileWriteError {
@@ -415,7 +410,7 @@ impl PreparedFileWrite {
 /// Owns a private staging file. Explicit abort reports cleanup
 /// errors; Drop is a best-effort fallback, not the normal cancellation path.
 pub struct FileObjectWriter {
-    directory_sync: DirectorySyncPolicy,
+    directory_sync: DirectorySync,
     temporary: tempfile::NamedTempFile,
     destination: PathBuf,
     state: CopyState,
@@ -471,11 +466,7 @@ impl FileObjectWriter {
     }
 
     fn finish_checked(self, cancelled: impl Fn() -> bool) -> Result<(), FileWriteError> {
-        self.finish_with(
-            cancelled,
-            std::fs::File::sync_all,
-            DirectorySyncPolicy::sync,
-        )
+        self.finish_with(cancelled, std::fs::File::sync_all, DirectorySync::sync)
     }
 
     // Narrow operation seams keep durability/cleanup faults fixture-owned.
@@ -483,7 +474,7 @@ impl FileObjectWriter {
         self,
         cancelled: impl Fn() -> bool,
         sync_file: impl FnOnce(&std::fs::File) -> io::Result<()>,
-        sync_parent: impl FnOnce(&DirectorySyncPolicy, &Path) -> io::Result<()>,
+        sync_parent: impl FnOnce(DirectorySync, &Path) -> io::Result<()>,
     ) -> Result<(), FileWriteError> {
         if cancelled() {
             return Err(self.fail(
@@ -534,7 +525,7 @@ impl FileObjectWriter {
         match crate::atomic::persist_with_retry(self.temporary, &self.destination) {
             Ok(_) => {
                 let parent = self.destination.parent().expect("object parent");
-                sync_parent(&self.directory_sync, parent).map_err(|source| FileWriteError {
+                sync_parent(self.directory_sync, parent).map_err(|source| FileWriteError {
                     phase: FileWritePhase::DirectorySync,
                     source,
                     cleanup: None,
@@ -999,6 +990,32 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "file remotes must use admitted file transfers")]
+    fn file_uploads_cannot_fall_back_to_the_async_direct_write_path() {
+        super::super::initialize_backends();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        runtime.block_on(async {
+            let client = RemoteClient::open_for_test(&super::super::file_url(root.path())).unwrap();
+            let _ = client.prepare_write(0, super::super::TRANSFER_CHUNK_SIZE);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "file remotes must use admitted file transfers")]
+    fn file_reads_cannot_fall_back_to_unadmitted_async_reads() {
+        super::super::initialize_backends();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        runtime.block_on(async {
+            let client = RemoteClient::open_for_test(&super::super::file_url(root.path())).unwrap();
+            let _ = client.open_read(&Oid::from_bytes([5; 32])).await;
+        });
+    }
+
     #[test]
     fn query_root_is_shared_and_unknown_file_options_are_rejected() {
         super::super::initialize_backends();
@@ -1008,15 +1025,9 @@ mod tests {
         let mut url = url::Url::parse(&super::super::file_url(first.path())).unwrap();
         url.query_pairs_mut()
             .append_pair("root", second.path().to_str().unwrap())
-            .append_pair("dir_sync", "warn");
+            .append_pair("dir_sync", "best-effort");
         runtime.block_on(async {
             let client = RemoteClient::open_for_test(url.as_str()).unwrap();
-            assert!(
-                client
-                    .prepare_write(0, super::super::TRANSFER_CHUNK_SIZE)
-                    .is_err(),
-                "file uploads cannot fall back to the async direct-write path"
-            );
             let oid = Oid::from_bytes([5; 32]);
             client
                 .prepare_file_write(&oid, 0)
@@ -1034,24 +1045,15 @@ mod tests {
             assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
             assert!(client.contains_object(&oid).await.unwrap());
             assert!(client.prepare_file_presence(&oid).unwrap().check().unwrap());
-            client
-                .backend
-                .directory_sync
-                .handle_error(first.path(), io::Error::other("sync"))
-                .unwrap();
-            assert!(client.directory_sync_warning().is_some());
+            assert_eq!(client.backend.directory_sync, DirectorySync::BestEffort);
             let base = super::super::file_url(first.path());
-            for suffix in ["", "?dir_sync=error"] {
+            for suffix in ["", "?dir_sync=required"] {
                 let strict = RemoteClient::open_for_test(&format!("{base}{suffix}")).unwrap();
-                assert!(
-                    strict
-                        .backend
-                        .directory_sync
-                        .handle_error(first.path(), io::Error::other("sync"))
-                        .is_err()
-                );
+                assert_eq!(strict.backend.directory_sync, DirectorySync::Required);
             }
-            assert!(RemoteClient::open_for_test(&format!("{base}?dir_sync=bad")).is_err());
+            for value in ["bad", "warn"] {
+                assert!(RemoteClient::open_for_test(&format!("{base}?dir_sync={value}")).is_err());
+            }
             for option in ["atomic_write_dir", "unknown", "dir_sync"] {
                 let mut invalid = url.clone();
                 invalid
@@ -1066,7 +1068,7 @@ mod tests {
     fn prepare(root: &std::path::Path, size: u64) -> PreparedFileWrite {
         PreparedFileWrite {
             destination: root.join("object"),
-            directory_sync: DirectorySyncPolicy::default(),
+            directory_sync: DirectorySync::Required,
             size,
         }
     }
@@ -1190,7 +1192,7 @@ mod tests {
                 .finish_with(
                     || false,
                     std::fs::File::sync_all,
-                    |policy, path| policy.handle_error(path, kind.into()),
+                    |mode, _| mode.apply(Err(kind.into())),
                 )
                 .unwrap();
             assert_eq!(std::fs::read(root.path().join("object")).unwrap(), b"new");
@@ -1227,7 +1229,7 @@ mod tests {
             .finish_with(
                 || false,
                 std::fs::File::sync_all,
-                |policy, path| policy.handle_error(path, io::Error::from_raw_os_error(5)),
+                |mode, _| mode.apply(Err(io::Error::from_raw_os_error(5))),
             )
             .unwrap_err();
         assert_eq!(error.phase, FileWritePhase::DirectorySync);
@@ -1237,18 +1239,17 @@ mod tests {
     }
 
     #[test]
-    fn warn_policy_tolerates_every_directory_sync_on_a_fresh_remote() {
+    fn best_effort_publishes_through_every_failed_directory_sync_on_a_fresh_remote() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("first").join("second");
         let destination = directory.join("object");
-        let policy = DirectorySyncPolicy::new(true);
         let attempts = std::cell::RefCell::new(Vec::new());
-        let fail_sync = |policy: &DirectorySyncPolicy, path: &Path| {
+        let fail_sync = |mode: DirectorySync, path: &Path| {
             attempts.borrow_mut().push(path.to_owned());
-            policy.handle_error(path, io::Error::from_raw_os_error(5))
+            mode.apply(Err(io::Error::from_raw_os_error(5)))
         };
         let write = PreparedFileWrite {
-            directory_sync: policy.clone(),
+            directory_sync: DirectorySync::BestEffort,
             destination: destination.clone(),
             size: 3,
         };
@@ -1262,9 +1263,23 @@ mod tests {
             attempts.into_inner(),
             [root.path().to_owned(), root.path().join("first"), directory]
         );
-        let warning = policy.warning().unwrap();
-        assert_eq!(warning.directory, root.path());
-        assert_eq!(warning.errno, Some(5));
+    }
+
+    #[test]
+    fn required_fails_the_first_directory_sync_on_a_fresh_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let write = PreparedFileWrite {
+            directory_sync: DirectorySync::Required,
+            destination: root.path().join("first").join("object"),
+            size: 3,
+        };
+        let Err(error) =
+            write.begin_with(|mode, _| mode.apply(Err(io::Error::from_raw_os_error(5))))
+        else {
+            panic!("required directory sync must fail staging");
+        };
+        assert_eq!(error.phase, FileWritePhase::Stage);
+        assert_eq!(error.source.raw_os_error(), Some(5));
     }
 
     #[test]
@@ -1276,7 +1291,7 @@ mod tests {
                 std::fs::write(&destination, b"old").unwrap();
             }
             let mut write = prepare(root.path(), 3);
-            write.directory_sync = DirectorySyncPolicy::new(true);
+            write.directory_sync = DirectorySync::BestEffort;
             let mut writer = write.begin().unwrap();
             writer.append(b"new").unwrap();
             let error = writer

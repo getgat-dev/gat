@@ -6,11 +6,11 @@
 //! change added to the table without updating `cli.rs`/regenerating docs
 //! fails a test immediately instead of silently drifting.
 
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use gat::app::{self, Context};
-use gat::cli::{self, Cli};
+use gat::cli::Cli;
 use gat::lifecycle::{self, NoticeKind, Status};
-use gat::progress::NoopProgress;
+use gat_core::progress::NoopProgress;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -37,15 +37,13 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Every [`Status::Experimental`] command in [`lifecycle::experimental_commands`]
-/// (not every [`lifecycle::commands`] entry -- the invariants here only
-/// apply to the Experimental status, so this stays correct even once a
-/// command registered with a different status must have
-/// concise `--help` text without lifecycle wording, dispatch to exactly
-/// one [`NoticeKind::Experimental`] notice naming it, and have a
-/// command reference metadata with `tag: "Experimental"` and
-/// the standard callout -- proving `cli.rs`, `app::run`, and the
-/// command references all agree with the lifecycle table.
+/// Every [`Status::Experimental`] command in
+/// [`lifecycle::experimental_commands`] must have concise `--help` text
+/// without lifecycle wording, dispatch to exactly one
+/// [`NoticeKind::Experimental`] notice naming it, and have command
+/// reference metadata with `tag: "Experimental"` and the standard callout
+/// -- proving `cli.rs`, `app::run`, and the command references all agree
+/// with the lifecycle table.
 #[test]
 fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
     let root = Cli::command();
@@ -78,9 +76,7 @@ fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
 
         // 2. Runtime notice.
         let tmp = test_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         let context = Context::new(repo);
         let result = app::run(parse(minimal_success_args(name)), &context, &NoopProgress);
         result.unwrap_or_else(|err| {
@@ -144,9 +140,7 @@ fn no_command_help_duplicates_the_experimental_lifecycle_prefix() {
 #[test]
 fn failing_experimental_command_still_returns_its_notice() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     // `gat mount list` never fails, so force a failure via `gat gc
@@ -159,29 +153,10 @@ fn failing_experimental_command_still_returns_its_notice() {
 
     assert!(
         result.is_err(),
-        "expected gc with conflicting history flags to fail"
+        "expected gc against an unknown remote to fail"
     );
     let notices = context.lifecycle.take_notices();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, NoticeKind::Experimental);
     assert_eq!(notices[0].subject, "`gat gc`");
-}
-
-/// Sanity check that `cli::Cli` itself is reachable the same way
-/// `main.rs`/docs generation build it, so the `find_subcommand` lookups
-/// above reflect the real CLI shape.
-#[test]
-fn cli_command_tree_exposes_gc_mount_route_selection_system() {
-    let root = Cli::command();
-    for name in ["gc", "mount", "route", "selection", "system"] {
-        assert!(
-            root.find_subcommand(name).is_some(),
-            "missing `{name}` subcommand"
-        );
-    }
-    assert!(
-        root.find_subcommand("hooks").is_none(),
-        "`gat hooks` was removed in favor of declarative `gat init`"
-    );
-    let _ = cli::Cli::parse_from(["gat", "status"]);
 }

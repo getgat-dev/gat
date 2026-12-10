@@ -1,28 +1,53 @@
-//! `Failure` mapping for `gat_engine::RemoteCatalogError`.
+//! `Failure` mapping for `gat_engine::RemoteCatalogError`, plus the shared
+//! wording for remote names that do not resolve to a configured remote.
 
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_engine::RemoteCatalogError;
+
+/// `gat remote add NAME <url>`, kept unbroken so the command stays copyable.
+pub(super) fn remote_add_command(name: &str) -> UserLine {
+    UserLine::compose([
+        UserLine::authored("gat remote add "),
+        UserLine::identifier(name),
+        UserLine::authored(" <url>"),
+    ])
+    .unbroken()
+}
+
+/// A requested remote name that no configuration scope defines.
+pub(super) fn unknown_remote_diagnostic(name: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::RemoteNotFound,
+        "No remote is configured with that name",
+    )
+    .with_subject(UserLine::identifier(name))
+    .with_hint(UserLine::compose([
+        UserLine::authored("Run `"),
+        remote_add_command(name),
+        UserLine::authored("` to configure it."),
+    ]))
+}
+
+/// `remotes.default` names a remote that no configuration scope defines.
+pub(super) fn unknown_default_remote(name: &str) -> Failure {
+    Failure::expected(
+        Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown default remote")
+            .with_subject(UserLine::identifier(name))
+            .with_hint(UserLine::compose([
+                UserLine::authored("add it with `"),
+                remote_add_command(name),
+                UserLine::authored("` or fix remotes.default"),
+            ])),
+    )
+}
 
 impl From<RemoteCatalogError> for Failure {
     fn from(err: RemoteCatalogError) -> Self {
         match err {
             RemoteCatalogError::Identity(source) => source.into(),
             RemoteCatalogError::UnknownOverride(source) => source.into(),
-            RemoteCatalogError::UnknownDefault { name } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown default remote")
-                    .with_subject(UserLine::identifier(&name))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("add it with `"),
-                        UserLine::compose([
-                            UserLine::authored("gat remote add "),
-                            UserLine::identifier(&name),
-                            UserLine::authored(" <url>"),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` or fix remotes.default"),
-                    ])),
-            ),
+            RemoteCatalogError::UnknownDefault { name } => unknown_default_remote(&name),
             RemoteCatalogError::NoRemoteConfigured => Self::expected(
                 Diagnostic::new(ErrorCode::RemoteNotFound, "No remote configured").with_hint(
                     UserLine::compose([
@@ -43,7 +68,7 @@ impl From<gat_engine::RemoteIdentityError> for Failure {
             }
             gat_engine::RemoteIdentityError::Exhausted => "Operation identity space exhausted",
         };
-        Self::infrastructure(Diagnostic::new(ErrorCode::Internal, summary), err)
+        Self::with_source(Diagnostic::new(ErrorCode::Internal, summary), err)
     }
 }
 

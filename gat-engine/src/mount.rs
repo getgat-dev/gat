@@ -14,7 +14,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::MountName;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
-    with_progress_typed,
+    with_progress,
 };
 use gat_core::selection::Selection;
 use gat_io::{AtomicError, RepoLock};
@@ -99,8 +99,7 @@ impl MountSourceError {
             }
             gat_io::PrepareGitWorktreeError::Clone(error) => match error.kind() {
                 gat_io::GitCloneErrorKind::Cancelled => MountSourceErrorKind::Cancelled,
-                gat_io::GitCloneErrorKind::PrepareDestination
-                | gat_io::GitCloneErrorKind::PrepareClone => MountSourceErrorKind::ClonePrepare,
+                gat_io::GitCloneErrorKind::PrepareClone => MountSourceErrorKind::ClonePrepare,
                 gat_io::GitCloneErrorKind::Fetch => MountSourceErrorKind::CloneFetch,
                 gat_io::GitCloneErrorKind::Checkout => MountSourceErrorKind::CloneCheckout,
             },
@@ -162,7 +161,7 @@ impl MountSourceLocation {
                 gat_io::prepare_worktree(&self.location, cancellation.git_interrupt())
                     .map_err(MountSourceError::prepare)?
             }
-            gat_io::GitLocationKind::Clone => with_progress_typed(
+            gat_io::GitLocationKind::Clone => with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::CloningSource),
                 |_| gat_io::prepare_worktree(&self.location, cancellation.git_interrupt()),
@@ -176,7 +175,7 @@ impl MountSourceLocation {
             default_revision = GitRevisionSpec::from("HEAD");
             &default_revision
         };
-        let (rev_lock, config) = with_progress_typed(
+        let (rev_lock, config) = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::LoadingState),
             |_| {
@@ -248,7 +247,7 @@ pub enum MountWorkflowError {
         #[source]
         source: BoxedSource,
     },
-    #[error("could not stage the mount source snapshot: {source}")]
+    #[error("could not stage the mount source snapshot")]
     StageRows {
         #[source]
         source: BoxedSource,
@@ -496,15 +495,14 @@ impl<'repo> MountService<'repo> {
 
     /// Recover an abandoned mount transaction under repository mutation
     /// authority.
+    ///
+    /// # Errors
+    /// Returns [`MountWorkflowError`] for the recovery stage that failed.
     pub fn recover_pending(
         &self,
         progress: &dyn ProgressReporter,
     ) -> Result<(), MountWorkflowError> {
-        let guard = self
-            .repo
-            .acquire_configuration_lock_with_progress(progress)
-            .map_err(MountWorkflowError::acquire)?;
-        recover_pending_mount_transaction_locked(self.repo, &guard, progress).map(|_| ())
+        self.lock_recovered(progress).map(drop)
     }
 
     pub(crate) fn recover_pending_locked(
@@ -512,7 +510,22 @@ impl<'repo> MountService<'repo> {
         guard: &RepoLock,
         progress: &dyn ProgressReporter,
     ) -> Result<(), MountWorkflowError> {
-        recover_pending_mount_transaction_locked(self.repo, guard, progress).map(|_| ())
+        recover_pending_mount_transaction_locked(self.repo, guard, progress)
+    }
+
+    /// Acquires repository mutation authority and finishes any pending
+    /// transaction with its recorded layout, so a new operation adopts
+    /// current settings rather than reusing that publication session.
+    fn lock_recovered(
+        &self,
+        progress: &dyn ProgressReporter,
+    ) -> Result<RepoLock, MountWorkflowError> {
+        let guard = self
+            .repo
+            .acquire_configuration_lock_with_progress(progress)
+            .map_err(MountWorkflowError::acquire)?;
+        recover_pending_mount_transaction_locked(self.repo, &guard, progress)?;
+        Ok(guard)
     }
 
     /// Run command-owned mount policy under engine-owned mutation authority.
@@ -528,20 +541,11 @@ impl<'repo> MountService<'repo> {
     where
         E: From<MountWorkflowError>,
     {
-        let guard = self
-            .repo
-            .acquire_configuration_lock_with_progress(progress)
-            .map_err(MountWorkflowError::acquire)
-            .map_err(E::from)?;
-        drop(
-            recover_pending_mount_transaction_locked(self.repo, &guard, progress)
-                .map_err(E::from)?,
-        );
+        let _guard = self.lock_recovered(progress)?;
         let layers = self
             .repo
             .load_config_layers()
-            .map_err(MountWorkflowError::publish_config)
-            .map_err(E::from)?;
+            .map_err(MountWorkflowError::publish_config)?;
         let levels = layers.unvalidated_effective().lock.shard_levels();
         let mut locked = LockedMount {
             repo: self.repo,
@@ -569,17 +573,7 @@ impl<'repo> MountService<'repo> {
     where
         E: From<MountWorkflowError> + From<RepositoryError>,
     {
-        let guard = self
-            .repo
-            .acquire_configuration_lock_with_progress(progress)
-            .map_err(MountWorkflowError::acquire)
-            .map_err(E::from)?;
-        // Recovery finishes using its recorded layout. The new operation must
-        // adopt current settings rather than reuse that publication session.
-        drop(
-            recover_pending_mount_transaction_locked(self.repo, &guard, progress)
-                .map_err(E::from)?,
-        );
+        let _guard = self.lock_recovered(progress)?;
         let layers = self.repo.load_config_layers().map_err(E::from)?;
         let effective = layers.unvalidated_effective();
         let mut locked = LockedMount {
@@ -610,7 +604,7 @@ impl<'repo> LockedMount<'repo, '_> {
     fn state(&mut self) -> Result<&mut MountMutationSession<'repo>, MountWorkflowError> {
         if self.state.is_none() {
             let levels = self.levels;
-            let state = with_progress_typed(
+            let state = with_progress(
                 self.progress,
                 ProgressSpec::indeterminate(ProgressOperation::LoadingState),
                 |_| {
@@ -626,7 +620,7 @@ impl<'repo> LockedMount<'repo, '_> {
     pub fn desired_count(&mut self, target: &GatPath) -> Result<u64, MountWorkflowError> {
         let progress = self.progress;
         let state = self.state()?;
-        with_progress_typed(
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |_| {
@@ -640,7 +634,7 @@ impl<'repo> LockedMount<'repo, '_> {
     pub fn desired_any(&mut self, target: &GatPath) -> Result<bool, MountWorkflowError> {
         let progress = self.progress;
         let state = self.state()?;
-        with_progress_typed(
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |_| {
@@ -658,7 +652,7 @@ impl<'repo> LockedMount<'repo, '_> {
     ) -> Result<bool, MountWorkflowError> {
         let progress = self.progress;
         let state = self.state()?;
-        with_progress_typed(
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |_| {
@@ -684,7 +678,7 @@ impl<'repo> LockedMount<'repo, '_> {
             source,
         } = transition;
         let journal = mount_journal(self.repo);
-        let imported = with_progress_typed(
+        let imported = with_progress(
             self.progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |task| -> Result<usize, MountWorkflowError> {
@@ -722,6 +716,8 @@ impl<'repo> LockedMount<'repo, '_> {
                 let replay_result =
                     replay_record(self.state()?, &journal, &record, &handle, &mut replay);
                 if let Err(error) = replay_result {
+                    // Roll back only when no rows can have landed. If cleanup
+                    // fails, the remaining journal makes recovery roll forward.
                     if !replay.publication_may_have_landed
                         && self
                             .repo
@@ -745,10 +741,6 @@ impl<'repo> LockedMount<'repo, '_> {
         })
     }
 
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "The transition is validated before its old target is accessed"
-    )]
     pub fn update(
         &mut self,
         transition: MountUpdate<'_>,
@@ -765,7 +757,7 @@ impl<'repo> LockedMount<'repo, '_> {
             source,
         } = transition;
         let journal = mount_journal(self.repo);
-        let outcome = with_progress_typed(
+        let outcome = with_progress(
             self.progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |task| -> Result<MountMutationOutcome, MountWorkflowError> {
@@ -818,10 +810,6 @@ impl<'repo> LockedMount<'repo, '_> {
         Ok(outcome)
     }
 
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "The transition is validated before its old target is accessed"
-    )]
     pub fn remove(
         &mut self,
         transition: MountRemove,
@@ -836,7 +824,7 @@ impl<'repo> LockedMount<'repo, '_> {
             post_effective_config,
         } = transition;
         let journal = mount_journal(self.repo);
-        let removed = with_progress_typed(
+        let removed = with_progress(
             self.progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |task| -> Result<usize, MountWorkflowError> {
@@ -980,8 +968,8 @@ fn sync_mount_excludes(
     config: &Config,
 ) -> Result<(), MountWorkflowError> {
     crate::excludes::sync_from_mount_mutation(repo, state, false, config)
-        .map_err(MountWorkflowError::sync_excludes)?;
-    Ok(())
+        .map(drop)
+        .map_err(MountWorkflowError::sync_excludes)
 }
 
 /// Removes the active journal before its now-disposable staged rows.
@@ -1026,20 +1014,20 @@ const fn replay_fault(_label: &str) -> Result<(), ReplayIoError> {
     Ok(())
 }
 
-pub(crate) fn recover_pending_mount_transaction_locked<'repo>(
-    repo: &'repo Repository,
+fn recover_pending_mount_transaction_locked(
+    repo: &Repository,
     _guard: &RepoLock,
     progress: &dyn ProgressReporter,
-) -> Result<Option<MountMutationSession<'repo>>, MountWorkflowError> {
+) -> Result<(), MountWorkflowError> {
     let journal = mount_journal(repo);
     let Some(mut record) = journal.read().map_err(MountWorkflowError::read_journal)? else {
-        return Ok(None);
+        return Ok(());
     };
     let levels = record.shard_levels;
-    let mut state = with_progress_typed(
+    let mut state = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-        |task| -> Result<MountMutationSession<'repo>, MountWorkflowError> {
+        |task| -> Result<MountMutationSession<'_>, MountWorkflowError> {
             task.set_activity(ProgressActivity::ObservingLockState);
             let state = MountMutationSession::acquire(repo.layout(), levels)
                 .map_err(MountWorkflowError::open_state)?;
@@ -1048,7 +1036,7 @@ pub(crate) fn recover_pending_mount_transaction_locked<'repo>(
         },
     )?;
 
-    with_progress_typed(
+    with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
         |task| {
@@ -1075,8 +1063,7 @@ pub(crate) fn recover_pending_mount_transaction_locked<'repo>(
         },
     )?;
 
-    clear_mount_transaction(repo)?;
-    Ok(Some(state))
+    clear_mount_transaction(repo)
 }
 
 #[cfg(test)]
@@ -1105,32 +1092,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recovery_finishes_journaled_add_and_regenerates_excludes() {
-        let source_dir = crate::test_harness::git_repo();
-        let source = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(source_dir.path().to_path_buf());
+    fn repository() -> (crate::test_harness::TestRepo, Repository) {
+        let dir = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(dir.path());
+        (dir, repo)
+    }
+
+    /// A committed source repository tracking `weights.bin`, prepared as a
+    /// mount source. The returned directory must outlive the source.
+    fn prepared_source(oid_digit: char) -> (crate::test_harness::TestRepo, PreparedMountSource) {
+        let (dir, source) = repository();
         source
             .save_lock(&Lock {
                 entries: vec![Entry {
                     path: gp("weights.bin"),
-                    oid: Oid::from_hex(&"a".repeat(64)).unwrap(),
+                    oid: Oid::from_hex(&oid_digit.to_string().repeat(64)).unwrap(),
                 }],
             })
             .unwrap();
-        crate::test_harness::commit_all(source_dir.path(), "source lock");
+        crate::test_harness::commit_all(dir.path(), "source lock");
         let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
-            source_dir.path().display().to_string(),
+            dir.path().display().to_string(),
         ))
         .unwrap()
         .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
         .unwrap();
+        (dir, prepared)
+    }
 
-        let destination_dir = crate::test_harness::git_repo();
-        let destination = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination_dir.path().to_path_buf());
+    #[test]
+    fn recovery_finishes_journaled_add_and_regenerates_excludes() {
+        let (_source_dir, prepared) = prepared_source('a');
+        let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
         let pre_config = Config::default();
@@ -1227,30 +1220,8 @@ mod tests {
 
     #[test]
     fn interruption_before_journal_publication_never_exposes_mount_state() {
-        let source_dir = crate::test_harness::git_repo();
-        let source = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(source_dir.path().to_path_buf());
-        source
-            .save_lock(&Lock {
-                entries: vec![Entry {
-                    path: gp("weights.bin"),
-                    oid: Oid::from_hex(&"b".repeat(64)).unwrap(),
-                }],
-            })
-            .unwrap();
-        crate::test_harness::commit_all(source_dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
-            source_dir.path().display().to_string(),
-        ))
-        .unwrap()
-        .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
-        .unwrap();
-
-        let destination_dir = crate::test_harness::git_repo();
-        let destination = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination_dir.path().to_path_buf());
+        let (_source_dir, prepared) = prepared_source('b');
+        let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
         let pre_config = Config::default();
@@ -1303,30 +1274,8 @@ mod tests {
 
     #[test]
     fn recovery_resumes_after_an_interruption_following_config_publication() {
-        let source_dir = crate::test_harness::git_repo();
-        let source = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(source_dir.path().to_path_buf());
-        source
-            .save_lock(&Lock {
-                entries: vec![Entry {
-                    path: gp("weights.bin"),
-                    oid: Oid::from_hex(&"c".repeat(64)).unwrap(),
-                }],
-            })
-            .unwrap();
-        crate::test_harness::commit_all(source_dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
-            source_dir.path().display().to_string(),
-        ))
-        .unwrap()
-        .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
-        .unwrap();
-
-        let destination_dir = crate::test_harness::git_repo();
-        let destination = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination_dir.path().to_path_buf());
+        let (_source_dir, prepared) = prepared_source('c');
+        let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
         let pre_config = Config::default();
@@ -1390,30 +1339,8 @@ mod tests {
 
     #[test]
     fn update_and_remove_recovery_roll_forward_from_deleted_rows() {
-        let source_dir = crate::test_harness::git_repo();
-        let source = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(source_dir.path().to_path_buf());
-        source
-            .save_lock(&Lock {
-                entries: vec![Entry {
-                    path: gp("weights.bin"),
-                    oid: Oid::from_hex(&"d".repeat(64)).unwrap(),
-                }],
-            })
-            .unwrap();
-        crate::test_harness::commit_all(source_dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
-            source_dir.path().display().to_string(),
-        ))
-        .unwrap()
-        .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
-        .unwrap();
-
-        let destination_dir = crate::test_harness::git_repo();
-        let destination = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination_dir.path().to_path_buf());
+        let (_source_dir, prepared) = prepared_source('d');
+        let (_destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let old_target = gp("models");
         let new_target = gp("vendor/models");
@@ -1522,9 +1449,7 @@ mod publication_tests {
     #[test]
     fn setting_edit_recovers_pending_publication_before_capturing_configuration() {
         let directory = crate::test_harness::git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(directory.path().to_path_buf());
+        let repo = crate::test_harness::repository(directory.path());
         let post_config = Config {
             sync: gat_core::config::SyncConfig {
                 auto_fetch: Some(true),

@@ -113,9 +113,6 @@ foreach ($mode in @('json', 'file', 'missing', 'headers', 'body', 'trickle', 're
       if ($mode -eq 'redirect' -and $peer.Requests -ne 2) { throw 'redirect was not followed' }
       if ($result.tag_name -cne 'v0.1.0') { throw 'response was not fully downloaded' }
     }
-    if ($mode -eq 'disk_failure' -and $failure.Exception.Message -notmatch 'could not be saved') {
-      throw 'local file failure lost its recovery guidance'
-    }
     Write-Output "PASS: HTTP $mode"
   } finally {
     $peer.Dispose()

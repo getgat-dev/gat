@@ -1,66 +1,46 @@
 //! `Failure` mapping for `gat_engine::CompareError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use crate::presentation::UserLine;
+use super::super::history;
 use gat_engine::{CompareError, CompareErrorKind};
 
 impl From<CompareError> for Failure {
     fn from(err: CompareError) -> Self {
         match err.kind() {
-            CompareErrorKind::Acquisition(kind) => {
-                super::repo_snapshot::acquisition_failure(*kind, err)
+            CompareErrorKind::Repository => {
+                Self::with_source(history::open_repository_diagnostic(), err)
             }
-            CompareErrorKind::Repository => Self::infrastructure(
-                Diagnostic::new(
-                    ErrorCode::RepositoryUnavailable,
-                    "Could not open the git repository",
-                ),
-                err,
-            ),
-            CompareErrorKind::GitIndex => Self::infrastructure(
+            CompareErrorKind::GitIndex => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
                     "Could not read the git index",
                 ),
                 err,
             ),
-            CompareErrorKind::Revision(revision) => Self::infrastructure(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "Could not resolve that revision",
-                )
-                .with_subject(UserLine::identifier(revision.as_str()))
-                .with_hint("Check the revision/branch/tag name and try again."),
+            CompareErrorKind::Revision(revision) => Self::with_source(
+                history::unresolved_revision_diagnostic(revision.as_str()),
                 err,
             ),
-            CompareErrorKind::GitObject => Self::infrastructure(
+            CompareErrorKind::GitObject => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
                     "Could not read a persisted gat.lock from git",
                 ),
                 err,
             ),
-            CompareErrorKind::InvalidSnapshot { label } => Self::expected_with_source(
-                Diagnostic::new(
-                    ErrorCode::ObjectCorrupt,
-                    "A persisted gat.lock is not valid",
-                )
-                .with_subject(UserLine::identifier(label))
-                .with_hint(
-                    "This revision's gat.lock was written by an incompatible tool or is corrupt.",
-                ),
-                err,
-            ),
-            CompareErrorKind::State(kind) => Self::infrastructure(
+            CompareErrorKind::InvalidSnapshot { label } => {
+                Self::with_source(history::invalid_lock_snapshot_diagnostic(label), err)
+            }
+            CompareErrorKind::State(kind) => Self::with_source(
                 comparison_diagnostic(&gat_engine::SyncErrorKind::State(*kind)),
                 err,
             ),
-            CompareErrorKind::Lock(kind) => Self::infrastructure(
+            CompareErrorKind::Lock(kind) => Self::with_source(
                 comparison_diagnostic(&gat_engine::SyncErrorKind::Lock(*kind)),
                 err,
             ),
             CompareErrorKind::DesiredState(kind) => {
-                Self::infrastructure(comparison_diagnostic(kind), err)
+                Self::with_source(comparison_diagnostic(kind), err)
             }
         }
     }

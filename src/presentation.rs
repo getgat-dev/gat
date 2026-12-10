@@ -28,11 +28,10 @@
 use std::fmt;
 use std::path::Path;
 
-/// Escapes every Unicode control character in `text`, replacing it
-/// with its Rust `\u{..}`/`\r`/`\n`/
-/// `\t`-style escape sequence so it can never reach a terminal as a raw
-/// control byte -- including `\n`, so only the renderer can introduce physical line breaks into an approved
-/// logical line.
+/// Escapes every Unicode control character in `text`, replacing it with its
+/// Rust `\u{..}`/`\r`/`\n`/`\t`-style escape sequence so it can never reach a
+/// terminal as a raw control byte -- including `\n`, so only the renderer can
+/// introduce physical line breaks into an approved logical line.
 fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -70,8 +69,8 @@ fn sanitize_line(text: &str) -> String {
 ///   `String` does not implement `Into<UserLine>`);
 /// - `UserLine::compose` -- an explicit, closed set of safe fragments
 ///   (static text, a sanitized identifier, a bounded number);
-/// - the narrow, domain-specific dynamic-identity constructors below
-///   ([`UserLine::path`], `UserLine::path_text`,
+/// - the narrow, domain-specific, crate-visible dynamic-identity
+///   constructors below (`UserLine::path`, `UserLine::path_text`,
 ///   `UserLine::identifier`, `UserLine::config_key`,
 ///   `UserLine::oid`, `UserLine::redacted_url`), each of which
 ///   documents exactly what kind of value it approves.
@@ -93,30 +92,6 @@ struct LineContent {
 }
 
 impl UserLine {
-    pub(crate) fn directory_sync_warning(
-        remote: &str,
-        warning: &gat_engine::DirectorySyncWarning,
-    ) -> Self {
-        let mut line = vec![
-            Self::authored("On remote '"),
-            Self::identifier(remote),
-            Self::authored("', syncing directory '"),
-            Self::path(&warning.directory),
-            Self::authored("' failed"),
-        ];
-        if let Some(errno) = warning.errno {
-            line.extend([
-                Self::authored(" (OS error "),
-                Self::number(i64::from(errno)),
-                Self::authored(")"),
-            ]);
-        }
-        line.push(Self::authored(
-            ". New directory entries may be lost after a crash.",
-        ));
-        Self::compose(line)
-    }
-
     /// Sanitizes a dynamic value and protects it from prose wrapping.
     /// Authored prose is sanitized separately and allows whitespace breaks.
     fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
@@ -202,15 +177,9 @@ impl UserLine {
         ])
     }
 
-    /// A filesystem path (repo-relative or absolute) that a diagnostic
-    /// is about. The only dynamic-identity `UserLine` constructor
-    /// callable from outside `crate::error::map`: paths are handed
-    /// around widely enough (worktree/config/lock/atomic mappers,
-    /// `commands`) that restricting it to the mapping layer alone isn't
-    /// practical, and a `&Path` is already a structured, non-`String`
-    /// domain value.
-    #[must_use]
-    pub fn path(path: &Path) -> Self {
+    /// A filesystem path (repo-relative or absolute) that a diagnostic or
+    /// output row is about.
+    pub(crate) fn path(path: &Path) -> Self {
         Self::raw(path.to_string_lossy())
     }
 
@@ -250,10 +219,9 @@ impl UserLine {
 
     /// A remote/mount/route name, revision, or other short non-path
     /// domain identifier that a diagnostic or output row is about.
-    /// Crate-visible (not `pub`): only code within this crate (mapper
-    /// authors, `commands`, `output::render`) can construct one --
-    /// nothing outside the crate can turn arbitrary text into a
-    /// `UserLine` through this constructor.
+    /// Crate-visible (not `pub`): only `error::map` and `output` can
+    /// construct one -- nothing outside the crate can turn arbitrary text
+    /// into a `UserLine` through this constructor.
     pub(crate) fn identifier(value: &str) -> Self {
         Self::raw(value)
     }
@@ -266,9 +234,8 @@ impl UserLine {
     }
 
     /// An object id (or object-id-shaped prefix) that a diagnostic or
-    /// output row is about. Crate-visible (like `UserLine::identifier`)
-    /// so `commands`/`output::render` can label rows by oid without
-    /// misclassifying it as an ordinary domain identifier.
+    /// output row is about, kept distinct from an ordinary domain
+    /// identifier. Crate-visible like `UserLine::identifier`.
     pub(crate) fn oid(value: &str) -> Self {
         Self::raw(value)
     }
@@ -287,6 +254,13 @@ impl UserLine {
     /// their own, but keeping construction explicit avoids an implicit
     /// `impl From<i64>`/`Display` conversion path.
     pub(crate) fn number(value: i64) -> Self {
+        Self::raw(value.to_string())
+    }
+
+    /// A count (items, lines, seconds, ...) rendered in decimal. Takes the
+    /// count's own unsigned type, so call sites never saturate or wrap it
+    /// through a signed conversion first.
+    pub(crate) fn count(value: impl Count) -> Self {
         Self::raw(value.to_string())
     }
 
@@ -406,6 +380,13 @@ impl From<&gat_core::oid::Oid> for UserLine {
     }
 }
 
+/// The unsigned integer types [`UserLine::count`] renders.
+pub(crate) trait Count: std::fmt::Display {}
+
+impl Count for usize {}
+
+impl Count for u64 {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,17 +451,15 @@ mod tests {
     }
 
     #[test]
-    fn user_message_authored_accepts_static_text() {
+    fn user_line_authored_accepts_static_text() {
         let message = UserLine::authored("Could not read the configuration");
         assert_eq!(message.as_str(), "Could not read the configuration");
     }
 
     #[test]
-    fn user_message_still_escapes_embedded_control_characters() {
-        // `UserLine` adds provenance (was this ever meant to face a
-        // user?), it does not relax `UserLine`'s terminal-safety
-        // guarantee -- a composed fragment carrying a raw control
-        // character must still come out escaped.
+    fn user_line_still_escapes_embedded_control_characters() {
+        // A composed fragment carrying a raw control character must still
+        // come out escaped.
         let message = UserLine::compose([
             UserLine::authored("repository "),
             UserLine::identifier_for_test("evil\x1b[31m\ninjected"),
@@ -490,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn user_message_compose_embeds_dynamic_identifiers_and_numbers_explicitly() {
+    fn user_line_compose_embeds_dynamic_identifiers_and_numbers_explicitly() {
         let message = UserLine::compose([
             UserLine::authored("mount "),
             UserLine::identifier_for_test("cache"),
@@ -502,18 +481,6 @@ mod tests {
             message.as_str(),
             "mount cache already has 3 conflicting routes"
         );
-    }
-
-    #[test]
-    fn user_message_construction_never_requires_a_raw_technical_source() {
-        // Every `UserLine` constructor (`authored`, `compose`) takes
-        // only `&'static str`/`UserLine`/`i64` fragments -- there is no
-        // constructor overload that accepts a `dyn Error`, a `Display`
-        // value, or an owned `String`, so a technical source is never
-        // needed (or accepted) to build one. This test exists as a
-        // This assertion guards the constructor's source-free contract.
-        let message = UserLine::authored("static, no source involved");
-        assert_eq!(message.as_str(), "static, no source involved");
     }
 
     #[test]

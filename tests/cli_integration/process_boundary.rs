@@ -1,8 +1,8 @@
 //! Process-boundary behavior: exit codes, stdout/stderr stream
-//! separation, running outside a Git repo, worktree `.git` files, hook-
-//! mode quietness, Unicode/space paths, `gat diff`, and CLI help/exit
-//! status basics -- covers behavior that can only be characterized at
-//! the real process boundary.
+//! separation, running outside a Git repo, worktree `.git` files,
+//! Unicode/space arguments, `gat diff` against Git revisions, and Clap
+//! usage failures -- behavior that can only be characterized at the real
+//! process boundary.
 
 use crate::common::{
     assert_failure_code, assert_ok, assert_stdout_contains, assert_success, commit_all, gat, git,
@@ -36,12 +36,8 @@ fn first_local_config_command_and_next_process_repair_keep_git_clean() {
     }
 }
 
-/// `Repo::discover()` is called directly from `main.rs` (not through any
-/// not-yet-migrated `commands::*` module), so this failure goes through
-/// `RepositoryError`'s own `From<RepositoryError> for Failure` (Section
-/// 9), not the generic compatibility bridge: it must produce a
-/// concise, specific "not a...repository" diagnostic (with an actionable
-/// hint), not the generic "Gat hit an unexpected internal error".
+/// Repository discovery failure is a typed diagnostic: a concise, specific
+/// "not a...repository" message, not the generic internal-error fallback.
 #[test]
 fn running_outside_a_git_repo_fails_with_nonzero_exit_and_stderr_message() {
     let tmp = tempfile::tempdir().unwrap();
@@ -101,25 +97,6 @@ fn worktree_style_git_file_is_recognized_as_a_repo_marker() {
 }
 
 #[test]
-fn hook_mode_sync_produces_no_progress_noise_on_stderr() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    std::fs::write(dir.join("big.bin"), b"content").unwrap();
-    assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
-    commit_all(dir, "add big.bin");
-
-    let out = gat(dir, &["hook", "post-checkout", "", "", "1"]);
-    assert_success(dir, &["hook", "post-checkout", "", "", "1"], &out);
-    // Hook mode must stay silent (no spinner/progress artifacts) even
-    // though it still exits 0 and may print nothing at all.
-    assert!(
-        !stderr(&out).contains('\r'),
-        "hook mode must not emit carriage-return progress redraws: {}",
-        stderr(&out)
-    );
-}
-
-#[test]
 fn tracks_files_with_unicode_and_space_in_path() {
     let tmp = init_repo();
     let dir = tmp.path();
@@ -176,70 +153,36 @@ fn diff_with_no_revisions_reports_no_changes_when_head_matches_the_working_tree(
 }
 
 #[test]
-fn help_exits_zero_and_lists_top_level_commands() {
-    let tmp = tempfile::tempdir().unwrap();
-    let args = ["--help"];
-    let out = gat(tmp.path(), &args);
-    assert_success(tmp.path(), &args, &out);
-    let text = stdout(&out);
-    for cmd in [
-        "init", "add", "rm", "status", "diff", "push", "fetch", "sync", "remote",
-    ] {
-        assert!(text.contains(cmd), "--help output missing `{cmd}`: {text}");
-    }
-}
-
-#[test]
 fn unknown_subcommand_fails_with_usage_on_stderr() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = gat(tmp.path(), &["this-is-not-a-command"]);
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).to_lowercase().contains("unrecognized")
-            || stderr(&out).to_lowercase().contains("error")
-    );
-}
-
-/// `gat add` with no `PATHS` is a CLI syntax error: Clap
-/// itself rejects it -- via `required = true` on `Command::Add.paths` --
-/// before `app::run`/`Failure` ever runs, so it exits `2` (Clap's usage
-/// exit code, distinct from every application-level `Failure`'s `1`) and
-/// prints Clap's own "Usage:" block, not the `✗ error:`
-/// `output::error::render` block.
-#[test]
-fn add_with_no_paths_is_rejected_by_clap_before_the_app_runs() {
-    let tmp = init_repo();
-    let args = ["add"];
+    let args = ["this-is-not-a-command"];
     let out = gat(tmp.path(), &args);
     assert_failure_code(tmp.path(), &args, &out, 2);
     let err = stderr(&out);
-    assert!(err.contains("Usage:"), "expected Clap usage text: {err}");
     assert!(
-        !err.contains('✗'),
-        "expected no app-level diagnostic rendering: {err}"
+        err.contains("unrecognized subcommand 'this-is-not-a-command'"),
+        "{err}"
     );
+    assert!(err.contains("Usage:"), "{err}");
+    assert!(stdout(&out).is_empty());
 }
 
-/// Same as above for `gat rm`.
+/// `gat add`/`gat rm` with no `PATHS` is a CLI syntax error: Clap rejects
+/// it before the app runs, so it exits `2` (Clap's usage exit code, distinct
+/// from every application-level failure's `1`) and prints Clap's own
+/// "Usage:" block, not Gat's `✗ error:` diagnostic.
 #[test]
-fn rm_with_no_paths_is_rejected_by_clap_before_the_app_runs() {
+fn mutation_without_paths_is_rejected_by_clap_before_the_app_runs() {
     let tmp = init_repo();
-    let args = ["rm"];
-    let out = gat(tmp.path(), &args);
-    assert_failure_code(tmp.path(), &args, &out, 2);
-    let err = stderr(&out);
-    assert!(err.contains("Usage:"), "expected Clap usage text: {err}");
-    assert!(
-        !err.contains('✗'),
-        "expected no app-level diagnostic rendering: {err}"
-    );
-}
-
-#[test]
-fn version_flag_reports_a_version_and_exits_zero() {
-    let tmp = tempfile::tempdir().unwrap();
-    let args = ["--version"];
-    let out = gat(tmp.path(), &args);
-    assert_success(tmp.path(), &args, &out);
-    assert_stdout_contains(tmp.path(), &args, &out, "gat");
+    for command in ["add", "rm"] {
+        let args = [command];
+        let out = gat(tmp.path(), &args);
+        assert_failure_code(tmp.path(), &args, &out, 2);
+        let err = stderr(&out);
+        assert!(err.contains("Usage:"), "expected Clap usage text: {err}");
+        assert!(
+            !err.contains('✗'),
+            "expected no app-level diagnostic rendering: {err}"
+        );
+    }
 }

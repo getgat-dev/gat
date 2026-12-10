@@ -17,7 +17,6 @@ const COMPLETED_PART_PREFETCH: usize = 8192;
 pub struct PreparedRemoteWrite {
     options: opendal::options::WriteOptions,
     buffer_bytes: usize,
-    whole: bool,
     size: u64,
 }
 
@@ -26,9 +25,10 @@ impl PreparedRemoteWrite {
     pub const fn buffer_bytes(&self) -> usize {
         self.buffer_bytes
     }
+    /// Whether the object is written in one request rather than streamed.
     #[must_use]
     pub const fn whole_object(&self) -> bool {
-        self.whole
+        self.size <= TRANSFER_CHUNK_SIZE as u64
     }
 }
 
@@ -185,10 +185,18 @@ const fn check_transfer_buffer(capacity: usize) -> Result<(), RemoteError> {
 }
 
 impl RemoteClient {
+    /// File remotes move objects only through admitted file transfers
+    /// (`prepare_file_read`/`prepare_file_write`); reaching the async path
+    /// with one is a caller defect.
     fn require_async_object_io(&self) -> Result<(), RemoteError> {
-        if self.backend.file_root.is_some() {
+        let file_remote = self.backend.file_root.is_some();
+        debug_assert!(
+            !file_remote,
+            "file remotes must use admitted file transfers, not async object I/O"
+        );
+        if file_remote {
             return Err(RemoteError::UnsupportedCapability {
-                missing: "async object I/O; use admitted file transfers".to_owned(),
+                capability: super::RemoteCapability::AsyncObjectIo,
             });
         }
         Ok(())
@@ -231,7 +239,6 @@ impl RemoteClient {
         Ok(PreparedRemoteWrite {
             options,
             buffer_bytes,
-            whole,
             size,
         })
     }
@@ -578,7 +585,7 @@ mod tests {
                     .duration(),
                 backend: Arc::new(crate::remote::RemoteBackend::new(
                     opendal::Operator::new(builder).unwrap(),
-                    false,
+                    crate::directory_sync::DirectorySync::Required,
                 )),
                 runtime: runtime.handle().clone(),
             }

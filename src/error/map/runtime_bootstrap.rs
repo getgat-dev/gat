@@ -12,7 +12,7 @@ use super::super::{Diagnostic, ErrorCode, Failure};
 /// OS/runtime message.
 #[must_use]
 pub fn runtime_start_failed(source: impl std::error::Error + Send + Sync + 'static) -> Failure {
-    Failure::infrastructure(
+    Failure::with_source(
         Diagnostic::new(
             ErrorCode::Internal,
             "Gat could not start its internal task runtime",
@@ -24,7 +24,7 @@ pub fn runtime_start_failed(source: impl std::error::Error + Send + Sync + 'stat
 /// Signal registration failed before command execution.
 #[must_use]
 pub fn signal_start_failed(source: std::io::Error) -> Failure {
-    Failure::infrastructure(
+    Failure::with_source(
         Diagnostic::new(
             ErrorCode::Internal,
             "Gat could not install its interrupt handler",

@@ -16,7 +16,12 @@ use std::borrow::Cow;
 
 type DecodedRow = Option<([u8; 32], usize, bool)>;
 
-/// Feature-checked capability. Only this module can construct a backend.
+/// Feature-checked capability.
+///
+/// Invariant: a SIMD backend exists only after runtime detection confirmed
+/// its target feature on the running CPU. `Backend` is private, so only this
+/// module and its children can construct one, and each does so solely behind
+/// the matching detection macro.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel(Backend);
 
@@ -49,16 +54,20 @@ impl Kernel {
         Self(Backend::Scalar)
     }
 
+    /// Decode a whole document with this backend. Dispatch happens once per
+    /// document, outside the monomorphized row loop.
+    #[allow(unsafe_code)]
     pub(super) fn decode(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-        // SAFETY: only feature detection constructs SIMD capabilities. Dispatch
-        // occurs once per document, outside the monomorphized row loop.
         match self.0 {
             Backend::Scalar => ValidatedLockFile::decode_with(source, scalar),
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: the `Kernel` invariant guarantees SSE2 was detected.
             Backend::Sse2 => unsafe { x86::decode_sse2(source) },
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: the `Kernel` invariant guarantees AVX2 was detected.
             Backend::Avx2 => unsafe { x86::decode_avx2(source) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: the `Kernel` invariant guarantees NEON was detected.
             Backend::Neon => unsafe { aarch64::decode_neon(source) },
         }
     }
@@ -69,39 +78,34 @@ impl Kernel {
     }
 
     #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(super) fn row(self, hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-        // SAFETY: all test capabilities use the same feature checks as production.
         match self.0 {
             Backend::Scalar => scalar(hash, path),
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: the `Kernel` invariant guarantees SSE2 was detected.
             Backend::Sse2 => unsafe { x86::row_sse2(hash, path) },
             #[cfg(target_arch = "x86_64")]
+            // SAFETY: the `Kernel` invariant guarantees AVX2 was detected.
             Backend::Avx2 => unsafe { x86::row_avx2(hash, path) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: the `Kernel` invariant guarantees NEON was detected.
             Backend::Neon => unsafe { aarch64::row_neon(hash, path) },
         }
     }
 }
 
-pub(super) const fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// Independent scalar oracle: decode pairs, then inspect exactly the current row.
+/// Independent scalar oracle: decode the digest, then inspect exactly the current row.
 fn scalar(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    let mut oid = [0; 32];
-    for (byte, pair) in oid.iter_mut().zip(hash.as_chunks::<2>().0) {
-        *byte = nibble(pair[0])? << 4 | nibble(pair[1])?;
-    }
+    let oid = crate::hex::decode::<32>(hash)?;
     let end = path.iter().position(|&b| b == b'\n')?;
     let field = path[..end].strip_suffix(b"\r").unwrap_or(&path[..end]);
     Some((oid, end, field.iter().any(|&b| b < 32 || b == b'\\')))
 }
 
+/// Build the row result for the first LF at `end`, given the index of the
+/// first control or backslash before it. A lone CR at `end - 1` is the
+/// framing CR the scalar oracle strips, so it alone does not count.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn finish(
@@ -114,6 +118,8 @@ fn finish(
     (oid, end, has_special)
 }
 
+/// Finish a vector scan bytewise from `pos`, where fewer than one vector of
+/// `path` remains.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn tail(

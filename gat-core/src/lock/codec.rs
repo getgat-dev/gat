@@ -12,7 +12,7 @@ use crate::lock::error::{LockDomainError, Result};
 pub const VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
 /// Canonical control-only escaping for an unquoted lock path.
-pub struct EscapedPath<'a>(pub &'a crate::lexical_path::GatPath);
+pub(crate) struct EscapedPath<'a>(pub(crate) &'a crate::lexical_path::GatPath);
 
 impl std::fmt::Display for EscapedPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,8 +92,7 @@ pub fn validate_no_path_directory_conflicts<T>(paths: &std::collections::BTreeSe
 where
     T: Ord + std::borrow::Borrow<str>,
 {
-    validate_paths_if_ordered(paths.iter().map(std::borrow::Borrow::borrow))?;
-    Ok(())
+    validate_sorted_paths(paths.iter().map(std::borrow::Borrow::borrow))
 }
 
 /// Pull selected owned rows from a completely certified file.
@@ -183,26 +182,20 @@ pub fn visit_filtered_matching(
 
 // Retain string-prefix candidates, including non-adjacent ancestors such as
 // `a`, `a-`, `a/b`. Each candidate is pushed and popped at most once.
-fn validate_paths_if_ordered<'a>(paths: impl Iterator<Item = &'a str>) -> Result<bool> {
+fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut previous: Option<&str> = None;
     let mut candidates: Vec<&str> = Vec::new();
     for path in paths {
         if let Some(previous) = previous {
-            match previous.cmp(path) {
-                std::cmp::Ordering::Equal => {
-                    return Err(LockDomainError::DuplicatePath {
-                        path: path.to_owned(),
-                        line: None,
-                    }
-                    .into());
+            if previous == path {
+                return Err(LockDomainError::DuplicatePath {
+                    path: path.to_owned(),
+                    line: None,
                 }
-                std::cmp::Ordering::Greater => return Ok(false),
-                std::cmp::Ordering::Less => {}
+                .into());
             }
-            while candidates
-                .last()
-                .is_some_and(|p| p.len() >= path.len() || !path.starts_with(p))
-            {
+            debug_assert!(previous < path, "paths must be visited in sorted order");
+            while candidates.last().is_some_and(|p| !path.starts_with(p)) {
                 candidates.pop();
             }
             if previous.len() < path.len() && path.starts_with(previous) {
@@ -220,20 +213,34 @@ fn validate_paths_if_ordered<'a>(paths: impl Iterator<Item = &'a str>) -> Result
         }
         previous = Some(path);
     }
-    Ok(true)
+    Ok(())
 }
 
 impl Lock {
     /// Validate uniqueness and file/directory consistency of resident entries.
-    /// Sorted inputs borrow entries directly; unordered inputs sort references,
+    /// Sorted inputs are scanned in place; unordered inputs sort references,
     /// without cloning paths. Validation is linear in path bytes after ordering.
     pub fn validate(&self) -> Result<()> {
-        if !validate_paths_if_ordered(self.entries.iter().map(|entry| entry.path.as_str()))? {
-            let mut entries: Vec<_> = self.entries.iter().collect();
-            entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            validate_paths_if_ordered(entries.into_iter().map(|entry| entry.path.as_str()))?;
-        }
-        Ok(())
+        validate_sorted_paths(self.sorted_entries().map(|entry| entry.path.as_str()))
+    }
+
+    /// Entries in path order. Already sorted entries, such as parsed ones, are
+    /// borrowed in place; otherwise references are sorted without cloning paths.
+    pub(super) fn sorted_entries(&self) -> impl Iterator<Item = &Entry> {
+        let order = if self
+            .entries
+            .is_sorted_by(|left, right| left.path <= right.path)
+        {
+            None
+        } else {
+            let mut order: Vec<_> = self.entries.iter().collect();
+            order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            Some(order)
+        };
+        self.entries
+            .iter()
+            .enumerate()
+            .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
     }
 
     /// Parse and validate a complete lock-v1 file before materializing entries.
@@ -275,15 +282,7 @@ impl Lock {
         };
         if new_entries.peek().is_none() {
             // A scan avoids hashing and cloning every path for a single edit.
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .rfind(|entry| entry.path == first.path)
-            {
-                entry.oid = first.oid;
-            } else {
-                self.entries.push(first);
-            }
+            self.upsert(first.path, first.oid);
             return;
         }
 
@@ -323,17 +322,7 @@ impl Lock {
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        let mut write_entry =
-            |entry: &Entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path));
-        if self
-            .entries
-            .is_sorted_by(|left, right| left.path <= right.path)
-        {
-            self.entries.iter().try_for_each(&mut write_entry)
-        } else {
-            let mut entries: Vec<_> = self.entries.iter().collect();
-            entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            entries.into_iter().try_for_each(write_entry)
-        }
+        self.sorted_entries()
+            .try_for_each(|entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path)))
     }
 }

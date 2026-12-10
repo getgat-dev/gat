@@ -134,6 +134,24 @@ impl Sweep<'_> {
             .record(oid)
     }
 
+    fn remove_dir_if_empty(&self, dir: &Path) -> Result<(), CacheEnumerationError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.remove_dir_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(source) => Err(CacheEnumerationError::io("remove", dir, source)),
+        }
+    }
+
     fn flush(self) -> Result<(), CacheEnumerationError> {
         self.removals
             .into_inner()
@@ -254,26 +272,6 @@ impl ProofRemovals {
             self.pending.clear();
         }
         Ok(())
-    }
-}
-
-impl Sweep<'_> {
-    fn remove_dir_if_empty(&self, dir: &Path) -> Result<(), CacheEnumerationError> {
-        #[cfg(any(test, feature = "test-support"))]
-        self.remove_dir_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match std::fs::remove_dir(dir) {
-            Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(source) => Err(CacheEnumerationError::io("remove", dir, source)),
-        }
     }
 }
 

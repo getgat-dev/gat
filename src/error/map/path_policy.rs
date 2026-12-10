@@ -1,25 +1,20 @@
 //! `Failure` mapping for `gat-engine` path-policy errors.
 
 use super::super::{Diagnostic, ErrorCode, Failure};
+use super::remote_catalog::{remote_add_command, unknown_default_remote};
 use crate::presentation::UserLine;
 use gat_engine::{PathPolicyError, UnknownRemoteOverrideError};
 
 impl From<UnknownRemoteOverrideError> for Failure {
     fn from(err: UnknownRemoteOverrideError) -> Self {
-        let hint = UserLine::compose([
-            UserLine::authored("add it with `"),
-            UserLine::compose([
-                UserLine::authored("gat remote add "),
-                UserLine::identifier(&err.name),
-                UserLine::authored(" <url>"),
-            ])
-            .unbroken(),
-            UserLine::authored("` or choose a configured remote"),
-        ]);
         Self::expected(
             Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown remote")
                 .with_subject(UserLine::identifier(&err.name))
-                .with_hint(hint),
+                .with_hint(UserLine::compose([
+                    UserLine::authored("add it with `"),
+                    remote_add_command(&err.name),
+                    UserLine::authored("` or choose a configured remote"),
+                ])),
         )
     }
 }
@@ -38,29 +33,11 @@ impl From<PathPolicyError> for Failure {
                         UserLine::authored("add `"),
                         UserLine::identifier(&remote),
                         UserLine::authored("` with `"),
-                        UserLine::compose([
-                            UserLine::authored("gat remote add "),
-                            UserLine::identifier(&remote),
-                            UserLine::authored(" <url>"),
-                        ])
-                        .unbroken(),
+                        remote_add_command(&remote),
                         UserLine::authored("` or fix the route"),
                     ])),
             ),
-            PathPolicyError::UnknownDefault { name } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown default remote")
-                    .with_subject(UserLine::identifier(&name))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("add it with `"),
-                        UserLine::compose([
-                            UserLine::authored("gat remote add "),
-                            UserLine::identifier(&name),
-                            UserLine::authored(" <url>"),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` or fix remotes.default"),
-                    ])),
-            ),
+            PathPolicyError::UnknownDefault { name } => unknown_default_remote(&name),
         }
     }
 }

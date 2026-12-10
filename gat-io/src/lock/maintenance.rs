@@ -1,3 +1,6 @@
+//! Read-only inspection of the live lock and interrupted reshape
+//! transactions, plus the explicit recovery and cleanup entry points.
+
 use super::persistence::OnDiskShape;
 use super::reshape_record::{
     RecordValidationError, read_record, reshape_root, transaction_directories,
@@ -5,51 +8,70 @@ use super::reshape_record::{
 use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result};
 use std::path::Path;
 
+/// The live lock and every reshape transaction found beside it.
 #[derive(Debug)]
 pub struct LockMaintenanceState {
     pub live: LiveLockState,
     pub transactions: Vec<ReshapeTransactionState>,
 }
 
+/// The state of the live `gat.lock`.
 #[derive(Debug)]
 pub enum LiveLockState {
+    /// Nothing exists at the live path.
     Missing,
+    /// A complete lock that loads and validates.
     Valid {
         shard_levels: LockShardLevels,
         entries: usize,
     },
-    Invalid {
-        reason: LiveLockInvalidReason,
-    },
+    /// Something exists at the live path but is not a valid lock.
+    Invalid { reason: LiveLockInvalidReason },
 }
 
+/// Why the live lock is invalid.
 #[derive(Debug)]
 pub enum LiveLockInvalidReason {
+    /// Observing or loading it failed.
     LoadFailed(LockError),
+    /// A shard directory holding no shard file.
     NeitherFileNorShardTree,
 }
 
+/// One reshape transaction directory, by its semantic id.
 #[derive(Debug)]
 pub struct ReshapeTransactionState {
     pub id: String,
     pub kind: ReshapeTransactionKind,
 }
 
+/// What a reshape transaction directory holds.
 #[derive(Debug)]
 pub enum ReshapeTransactionKind {
+    /// Staging scratch from before any record was written; it never
+    /// touched the live path.
     ScratchOnly,
+    /// A record that cannot be trusted.
     Malformed { reason: TransactionMalformedReason },
+    /// A valid prepared record and its recovery candidates.
     Prepared(Box<PreparedReshapeState>),
 }
 
+/// Why a transaction record cannot be trusted.
 #[derive(Debug)]
 pub enum TransactionMalformedReason {
+    /// The record is not valid JSON of the expected shape.
     RecordDecodeFailed(serde_json::Error),
+    /// The record names a phase this build does not know.
     UnrecognizedPhase,
+    /// The record's id differs from its directory name.
     IdMismatch,
+    /// The record's candidate paths lie outside its transaction directory.
     MetadataOutsideScratchLayout,
 }
 
+/// A prepared transaction's two recovery candidates and their combined
+/// classification.
 #[derive(Debug)]
 pub struct PreparedReshapeState {
     pub backup: RecoveryCandidateState,
@@ -57,6 +79,7 @@ pub struct PreparedReshapeState {
     pub status: PreparedReshapeStatus,
 }
 
+/// One recovery candidate and whether it would be safe to adopt.
 #[derive(Debug)]
 pub struct RecoveryCandidateState {
     pub choice: ReshapeRecoveryChoice,
@@ -64,35 +87,53 @@ pub struct RecoveryCandidateState {
 }
 
 impl RecoveryCandidateState {
+    /// Whether the candidate has its recorded shape and loads cleanly.
     #[must_use]
     pub const fn is_valid(&self) -> bool {
         matches!(self.outcome, RecoveryCandidateOutcome::Valid { .. })
     }
 }
 
+/// The validation outcome of one recovery candidate.
 #[derive(Debug)]
 pub enum RecoveryCandidateOutcome {
+    /// The candidate has its recorded shape and loads cleanly.
     Valid {
         shard_levels: LockShardLevels,
         entries: usize,
     },
+    /// The candidate cannot be adopted.
     Invalid(CandidateInvalidReason),
 }
 
+/// Why a recovery candidate cannot be adopted.
 #[derive(Debug)]
 pub enum CandidateInvalidReason {
+    /// Nothing exists at the candidate path.
     Missing,
+    /// Its shape differs from the one recorded for it.
     ShapeMismatch,
+    /// It has the recorded shape but does not load.
     LoadFailed(LockError),
+    /// Its shape could not be observed.
     ShapeUnreadable(LockError),
 }
 
+/// The combined classification of a prepared transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedReshapeStatus {
+    /// The live lock is valid and was never moved aside; the scratch is
+    /// disposable.
     CleanablePrepared,
+    /// The live lock is valid and the backup remains; the commit completed
+    /// but was not cleaned up.
     CompletedNotCleaned,
+    /// The live lock is unusable and exactly one candidate is valid.
     RecoveryRequired,
+    /// The live lock is unusable and both candidates are valid, so the
+    /// choice is the operator's.
     AmbiguousRecovery,
+    /// The live lock is unusable and neither candidate is valid.
     CorruptRecoveryState,
 }
 

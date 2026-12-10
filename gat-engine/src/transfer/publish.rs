@@ -1,5 +1,6 @@
 use super::presence::{
     PresenceGroups, PresenceProbeError, RemotePresenceError, RemotePresenceObligation,
+    open_obligation_handles,
 };
 use super::upload::{
     ExecutedUpload, PreparedUpload, UploadError, cache_error_kind, execute_upload, worker_error,
@@ -19,6 +20,10 @@ use gat_io::{CacheError, CompletedCacheVerification, VerifiedCacheEntry, Verifie
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const VERIFICATION_BATCH_SIZE: usize = 128;
+/// A batch hashes its objects in parallel but completes only with its slowest
+/// object. A few concurrent batches keep later cache misses moving behind one
+/// large object while bounding queued hashing work and coordinator commits.
+const MAX_ACTIVE_VERIFICATIONS: usize = 4;
 
 /// One route-resolved object that should be published to a remote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +177,15 @@ impl RemoteQueues {
     fn is_empty(&self) -> bool {
         self.presence.is_empty() && self.uploads.is_empty()
     }
+
+    /// Alternates work classes when both are queued. An empty class admits
+    /// nothing, so the other class then uses all available capacity.
+    const fn admission_order(&self) -> [QueueKind; 2] {
+        match self.last_admitted {
+            Some(QueueKind::Presence) => [QueueKind::Upload, QueueKind::Presence],
+            Some(QueueKind::Upload) | None => [QueueKind::Presence, QueueKind::Upload],
+        }
+    }
 }
 
 struct PipelineState {
@@ -182,7 +196,7 @@ struct PipelineState {
     next_remote: usize,
     verification: BTreeMap<Oid, VerificationState>,
     pending_verification: VecDeque<Oid>,
-    verification_active: bool,
+    active_verifications: usize,
     statuses: Vec<Option<PublishStatus>>,
     error: Option<(usize, PublishError)>,
 }
@@ -220,7 +234,7 @@ impl PipelineState {
             next_remote: 0,
             verification: BTreeMap::new(),
             pending_verification: VecDeque::new(),
-            verification_active: false,
+            active_verifications: 0,
             statuses: vec![None; objects.len()],
             error: None,
         }
@@ -283,7 +297,12 @@ impl PipelineState {
         }
     }
 
-    fn take_verification_batch(&mut self) -> Vec<Oid> {
+    /// Starts the next bounded batch of still-eligible OIDs, if a verification
+    /// slot is free. Batches are disjoint because each OID is queued once.
+    fn start_verification_batch(&mut self) -> Option<Vec<Oid>> {
+        if self.active_verifications == MAX_ACTIVE_VERIFICATIONS {
+            return None;
+        }
         if let Some((frontier, _)) = &self.error {
             let frontier = *frontier;
             self.pending_verification.retain(|oid| {
@@ -291,9 +310,30 @@ impl PipelineState {
                     if waiting.iter().any(|index| *index < frontier))
             });
         }
-        self.pending_verification
-            .drain(..self.pending_verification.len().min(VERIFICATION_BATCH_SIZE))
-            .collect()
+        if self.pending_verification.is_empty() {
+            return None;
+        }
+        self.active_verifications += 1;
+        Some(
+            self.pending_verification
+                .drain(..self.pending_verification.len().min(VERIFICATION_BATCH_SIZE))
+                .collect(),
+        )
+    }
+
+    const fn finish_verification_batch(&mut self) {
+        self.active_verifications -= 1;
+    }
+
+    /// Drops uploads that will never be admitted, so their remotes do not keep
+    /// a transfer-admission place after the window ends.
+    fn abandon_queued_uploads(&mut self) {
+        for (id, queue) in &mut self.queues {
+            if !queue.uploads.is_empty() {
+                queue.uploads.clear();
+                self.pruned_waiters.push(*id);
+            }
+        }
     }
 
     fn verification_error_index(&self, oids: &[Oid]) -> usize {
@@ -326,18 +366,11 @@ impl PipelineState {
             .chain(self.scheduled.range(..self.next_remote));
         for &position in positions {
             let (id, queue) = &mut self.queues[position];
-            let presence = !queue.presence.is_empty();
-            let upload = !queue.uploads.is_empty();
-            let preferred = select_queue_kind(presence, upload, queue.last_admitted)
-                .expect("scheduled remote has queued work");
-            let order = match preferred {
-                QueueKind::Upload => [QueueKind::Upload, QueueKind::Presence],
-                QueueKind::Presence => [QueueKind::Presence, QueueKind::Upload],
-            };
-            for kind in order {
+            for kind in queue.admission_order() {
                 let work = match kind {
-                    QueueKind::Presence => queue.presence.front().and_then(|&index| {
+                    QueueKind::Presence => queue.presence.front().copied().and_then(|index| {
                         let lease = executor.try_presence(*id)?;
+                        queue.presence.pop_front();
                         Some(AdmittedWork::Presence {
                             remote: *id,
                             index,
@@ -357,9 +390,6 @@ impl PipelineState {
                         }),
                 };
                 if let Some(work) = work {
-                    if kind == QueueKind::Presence {
-                        queue.presence.pop_front();
-                    }
                     self.next_remote = position + 1;
                     queue.last_admitted = Some(kind);
                     if queue.is_empty() {
@@ -370,22 +400,6 @@ impl PipelineState {
             }
         }
         None
-    }
-}
-
-const fn select_queue_kind(
-    can_admit_presence: bool,
-    can_admit_upload: bool,
-    last_admitted: Option<QueueKind>,
-) -> Option<QueueKind> {
-    match (can_admit_presence, can_admit_upload) {
-        (false, false) => None,
-        (true, false) => Some(QueueKind::Presence),
-        (false, true) => Some(QueueKind::Upload),
-        (true, true) => match last_admitted {
-            Some(QueueKind::Presence) => Some(QueueKind::Upload),
-            Some(QueueKind::Upload) | None => Some(QueueKind::Presence),
-        },
     }
 }
 
@@ -416,26 +430,8 @@ pub fn publish_window(
     }
     let mut state = PipelineState::new(objects);
 
-    let services = operation.window_services();
-    let mut handles = BTreeMap::<RemoteId, RemoteHandle>::new();
-    for object in objects {
-        let id = object.resolved_remote().id();
-        let std::collections::btree_map::Entry::Vacant(entry) = handles.entry(id) else {
-            continue;
-        };
-        let handle = services
-            .remotes
-            .open_handle(services.remotes_catalog, id, Some(progress.task()))
-            .map_err(|source| {
-                RemotePresenceError::remote_open(
-                    services.remotes_catalog,
-                    services.policy,
-                    object,
-                    source,
-                )
-            })?;
-        entry.insert(handle);
-    }
+    let mut services = operation.window_services();
+    let handles = open_obligation_handles(&mut services, objects, progress.task())?;
 
     progress.set_activity(gat_core::progress::ProgressActivity::Working);
     tokio::runtime::Handle::current().block_on(async move {
@@ -517,67 +513,16 @@ pub fn publish_window(
                         }
                     }
                     RemoteCompletion::Verification { oids, result } => {
-                        state.verification_active = false;
+                        state.finish_verification_batch();
                         let result = result.and_then(|completed| {
                             services
                                 .cache_session
                                 .commit_verification(services.cache_root, completed)
                         });
                         match result {
-                            Ok(verified) => {
-                                assert_eq!(
-                                    verified.len(),
-                                    oids.len(),
-                                    "verification results remain aligned with the batch"
-                                );
-                                for (oid, verification) in oids.into_iter().zip(verified) {
-                                    match verification {
-                                        VerifiedCacheEntry::Valid(source) => {
-                                            let waiting = state.resolve_verification(
-                                                oid,
-                                                VerificationState::Valid {
-                                                    source: source.clone(),
-                                                },
-                                            );
-                                            let mut index = waiting.first;
-                                            for next_index in waiting.additional {
-                                                enqueue_upload(
-                                                    &mut state,
-                                                    &handles,
-                                                    objects,
-                                                    index,
-                                                    source.clone(),
-                                                );
-                                                index = next_index;
-                                            }
-                                            enqueue_upload(
-                                                &mut state, &handles, objects, index, source,
-                                            );
-                                        }
-                                        VerifiedCacheEntry::Missing
-                                        | VerifiedCacheEntry::Corrupt => {
-                                            let rejection = match verification {
-                                                VerifiedCacheEntry::Missing => {
-                                                    CacheRejection::Missing
-                                                }
-                                                _ => CacheRejection::Corrupt,
-                                            };
-                                            let waiting = state.resolve_verification(
-                                                oid,
-                                                VerificationState::Invalid { rejection },
-                                            );
-                                            for &index in waiting.iter() {
-                                                complete_obligation(
-                                                    &mut state.statuses,
-                                                    index,
-                                                    rejection.status(),
-                                                    progress,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            Ok(verified) => apply_verified_batch(
+                                &mut state, &handles, objects, oids, verified, progress,
+                            ),
                             Err(source) => {
                                 let error_index = source.oid().map_or_else(
                                     || state.verification_error_index(&oids),
@@ -597,33 +542,38 @@ pub fn publish_window(
                 }
             }
 
-            if !state.verification_active && !services.remote_executor.is_cancelled() {
-                let oids = state.take_verification_batch();
-                if !oids.is_empty() {
-                    let prepared = services
-                        .cache_session
-                        .prepare_verification(services.cache_root, &oids);
-                    state.verification_active = true;
-                    completions.push(
-                        async move {
-                            let result = match services
-                                .remote_executor
-                                .local(move || prepared.verify())
-                                .await
-                            {
-                                Ok(result) => result.map_err(Into::into),
-                                Err(source) => Err(CacheVerificationError::Worker(source)),
-                            };
-                            RemoteCompletion::Verification { oids, result }
-                        }
-                        .into_stream()
-                        .boxed(),
-                    );
-                }
+            // Nothing in this pipeline invalidates the cache memo, so concurrent
+            // batches commit against the generation they were prepared from.
+            while !services.remote_executor.is_cancelled()
+                && let Some(oids) = state.start_verification_batch()
+            {
+                let prepared = services
+                    .cache_session
+                    .prepare_verification(services.cache_root, &oids);
+                completions.push(
+                    async move {
+                        let result = match services
+                            .remote_executor
+                            .local(move || prepared.verify())
+                            .await
+                        {
+                            Ok(result) => result.map_err(Into::into),
+                            Err(source) => Err(CacheVerificationError::Worker(source)),
+                        };
+                        RemoteCompletion::Verification { oids, result }
+                    }
+                    .into_stream()
+                    .boxed(),
+                );
             }
             refill_remote_work(&mut state, &mut completions, &scheduler);
         }
 
+        // Cancellation stops admission with uploads still queued.
+        state.abandon_queued_uploads();
+        for id in state.pruned_waiters.drain(..) {
+            services.remote_executor.forget_transfer_waiter(id);
+        }
         progress.flush();
         if let Some((_, error)) = state.error {
             return Err(error);
@@ -689,6 +639,44 @@ fn refill_remote_work<'a>(
     // remote/work-class order rather than filling one remote ahead of others.
     for (id, group) in presence.remaining() {
         completions.push(presence_completions(id, group));
+    }
+}
+
+fn apply_verified_batch(
+    state: &mut PipelineState,
+    handles: &BTreeMap<RemoteId, RemoteHandle>,
+    objects: &[impl RemotePresenceObligation],
+    oids: Vec<Oid>,
+    verified: Vec<VerifiedCacheEntry>,
+    progress: &mut ProgressUpdates,
+) {
+    assert_eq!(
+        verified.len(),
+        oids.len(),
+        "verification results remain aligned with the batch"
+    );
+    for (oid, verification) in oids.into_iter().zip(verified) {
+        let rejection = match verification {
+            VerifiedCacheEntry::Valid(source) => {
+                let WaitingObligations { first, additional } = state.resolve_verification(
+                    oid,
+                    VerificationState::Valid {
+                        source: source.clone(),
+                    },
+                );
+                enqueue_upload(state, handles, objects, first, source.clone());
+                for index in additional {
+                    enqueue_upload(state, handles, objects, index, source.clone());
+                }
+                continue;
+            }
+            VerifiedCacheEntry::Missing => CacheRejection::Missing,
+            VerifiedCacheEntry::Corrupt => CacheRejection::Corrupt,
+        };
+        let waiting = state.resolve_verification(oid, VerificationState::Invalid { rejection });
+        for &index in waiting.iter() {
+            complete_obligation(&mut state.statuses, index, rejection.status(), progress);
+        }
     }
 }
 
@@ -991,11 +979,100 @@ mod tests {
         }
 
         assert_eq!(
-            state.take_verification_batch().len(),
-            VERIFICATION_BATCH_SIZE
+            state.start_verification_batch().map(|batch| batch.len()),
+            Some(VERIFICATION_BATCH_SIZE)
         );
-        assert_eq!(state.take_verification_batch().len(), 3);
-        assert!(state.take_verification_batch().is_empty());
+        assert_eq!(
+            state.start_verification_batch().map(|batch| batch.len()),
+            Some(3)
+        );
+        assert_eq!(state.start_verification_batch(), None);
+        assert_eq!(state.active_verifications, 2);
+    }
+
+    #[test]
+    fn verification_overlaps_a_bounded_number_of_batches() {
+        let mut state = PipelineState::new(&[] as &[PublishObject]);
+        let batches = MAX_ACTIVE_VERIFICATIONS + 1;
+        state.pending_verification.extend(
+            (0..batches * VERIFICATION_BATCH_SIZE)
+                .map(|tag| Oid::from_bytes(*blake3::hash(&tag.to_le_bytes()).as_bytes())),
+        );
+
+        let started: Vec<_> = std::iter::from_fn(|| state.start_verification_batch()).collect();
+        assert_eq!(started.len(), MAX_ACTIVE_VERIFICATIONS);
+        let unique: BTreeSet<_> = started.iter().flatten().collect();
+        assert_eq!(
+            unique.len(),
+            MAX_ACTIVE_VERIFICATIONS * VERIFICATION_BATCH_SIZE,
+            "concurrent batches must be disjoint"
+        );
+        assert_eq!(
+            state.pending_verification.len(),
+            VERIFICATION_BATCH_SIZE,
+            "a saturated pipeline leaves later misses queued"
+        );
+
+        state.finish_verification_batch();
+        assert_eq!(
+            state.start_verification_batch().map(|batch| batch.len()),
+            Some(VERIFICATION_BATCH_SIZE)
+        );
+        assert_eq!(state.start_verification_batch(), None);
+    }
+
+    #[test]
+    fn abandoned_uploads_release_their_transfer_admission_place() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (_remotes, handles) =
+            crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b"]);
+        let [a, b] = [handles[0].id(), handles[1].id()];
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
+        let handles: BTreeMap<_, _> = handles
+            .into_iter()
+            .map(|handle| (handle.id(), handle))
+            .collect();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_root =
+            gat_io::RepositoryLayout::at(cache_dir.path().to_owned()).resolve_cache_root(None);
+        let (ingested, _) = cache_root
+            .writer()
+            .ingest(std::io::Cursor::new(b"payload"))
+            .unwrap();
+        let cache = cache_root.open_client();
+        let Some(VerifiedCacheEntry::Valid(source)) = cache
+            .commit_verified_objects(
+                cache
+                    .prepare_verification(&[ingested.oid])
+                    .verify()
+                    .unwrap(),
+            )
+            .unwrap()
+            .pop()
+        else {
+            panic!("fixture source must be verified");
+        };
+        let mut objects = [publish_object(a, 0)];
+        objects[0].oid = ingested.oid;
+        let mut state = PipelineState::new(&objects);
+        state.queues[0].1.presence.clear();
+        enqueue_upload(&mut state, &handles, &objects, 0, source);
+
+        // Remote `a` is saturated, so its queued upload waits for admission
+        // and owns the next opportunity once `a` has room again.
+        let held = executor.try_transfer(a, 1).unwrap();
+        assert!(state.next_admissible_work(&executor).is_none());
+        drop(held);
+        assert!(executor.try_transfer(b, 1).is_none());
+
+        executor.cancellation().cancel();
+        state.abandon_queued_uploads();
+        for id in state.pruned_waiters.drain(..) {
+            executor.forget_transfer_waiter(id);
+        }
+        assert!(state.queues[0].1.uploads.is_empty());
+        assert!(executor.try_transfer(b, 1).is_some());
     }
 
     #[test]
@@ -1026,9 +1103,7 @@ mod tests {
     #[test]
     fn late_verification_cannot_enqueue_uploads_beyond_the_error_frontier() {
         let directory = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(directory.path().to_path_buf());
+        let repo = crate::test_harness::repository(directory.path());
         let cache_root = repo.resolved_cache_root().unwrap();
         let cache = cache_root.open_client();
         let (_remotes, handles) = crate::remote_session::test_support::open_handles(&["a"]);
@@ -1194,27 +1269,29 @@ mod tests {
                 vec![objects[2].oid, objects[1].oid, objects[0].oid],
                 2,
             );
-            let retry = state.take_verification_batch();
+            let retry = state.start_verification_batch().unwrap();
             assert_eq!(retry, [objects[1].oid, objects[0].oid]);
             assert_eq!(state.verification_error_index(&retry), 0);
             // The retried batch identifies obligation 1 as failing. OID 0
             // still needs verification, even though it completed presence last.
+            state.finish_verification_batch();
             state.record_error(1, error());
             state.retry_earlier_verification(retry, 1);
-            assert_eq!(state.take_verification_batch(), [objects[0].oid]);
+            assert_eq!(state.start_verification_batch(), Some(vec![objects[0].oid]));
+            state.finish_verification_batch();
             state.record_error(0, error());
             assert_eq!(state.error.as_ref().map(|(index, _)| *index), Some(0));
-            assert!(state.take_verification_batch().is_empty());
+            assert_eq!(state.start_verification_batch(), None);
         }
     }
 
     #[test]
     fn pipeline_scheduler_alternates_presence_and_upload() {
-        let mut last = None;
+        let mut queue = RemoteQueues::default();
         let selected = (0..4)
             .map(|_| {
-                let kind = select_queue_kind(true, true, last).unwrap();
-                last = Some(kind);
+                let kind = queue.admission_order()[0];
+                queue.last_admitted = Some(kind);
                 kind
             })
             .collect::<Vec<_>>();
@@ -1231,15 +1308,14 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_scheduler_uses_all_capacity_when_only_one_kind_is_ready() {
-        assert_eq!(
-            select_queue_kind(true, false, None),
-            Some(QueueKind::Presence)
-        );
-        assert_eq!(
-            select_queue_kind(false, true, None),
-            Some(QueueKind::Upload)
-        );
-        assert_eq!(select_queue_kind(false, false, None), None);
+    fn pipeline_scheduler_falls_back_to_the_other_work_class() {
+        for last_admitted in [None, Some(QueueKind::Presence), Some(QueueKind::Upload)] {
+            let queue = RemoteQueues {
+                last_admitted,
+                ..RemoteQueues::default()
+            };
+            let order = queue.admission_order();
+            assert_ne!(order[0], order[1], "both work classes remain admissible");
+        }
     }
 }

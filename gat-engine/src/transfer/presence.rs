@@ -3,13 +3,11 @@
     reason = "The coordinator polls these futures locally with block_on; only spawned work requires Send"
 )]
 use super::diagnostic_remote;
-use crate::operation::Operation;
+use crate::operation::{Operation, WindowServices};
 
 use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
 use crate::remote_catalog::{RemoteCatalog, RemoteId};
 use crate::remote_executor::RemoteExecutor;
-#[cfg(test)]
-use crate::remote_executor::RemoteJob;
 use crate::remote_session::{RemoteHandle, RemoteSessionError};
 #[cfg(test)]
 use futures::stream::FuturesUnordered;
@@ -17,6 +15,7 @@ use futures::stream::{BoxStream, SelectAll};
 use futures::{FutureExt, StreamExt};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
+use gat_core::progress::ProgressHandle;
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 #[cfg(test)]
@@ -131,8 +130,7 @@ impl RemotePresenceError {
 /// thousands of unnecessary futures in the executor's semaphore wait queues
 /// at once.
 ///
-/// Remote handles are still opened eagerly on the coordinator, before any
-/// async work begins, exactly like the pre-streaming implementation.
+/// Remote handles are opened on the coordinator before any async work begins.
 ///
 /// Errors are not surfaced as soon as the first one completes: once any
 /// request fails, no further request is admitted from the pending queue,
@@ -171,26 +169,8 @@ pub(crate) fn check_remote_presence_streaming<T: RemotePresenceObligation>(
             .push(index);
     }
 
-    let mut handles: BTreeMap<RemoteId, RemoteHandle> = BTreeMap::new();
-    let services = operation.window_services();
-    for obligation in obligations {
-        let remote_id = obligation.resolved_remote().id();
-        if handles.contains_key(&remote_id) {
-            continue;
-        }
-        let handle = services
-            .remotes
-            .open_handle(services.remotes_catalog, remote_id, Some(progress.task()))
-            .map_err(|source| {
-                RemotePresenceError::remote_open(
-                    services.remotes_catalog,
-                    services.policy,
-                    obligation,
-                    source,
-                )
-            })?;
-        handles.insert(remote_id, handle);
-    }
+    let mut services = operation.window_services();
+    let handles = open_obligation_handles(&mut services, obligations, progress.task())?;
 
     let pending = fair_request_order(&by_remote);
     // Admission capacity uses both remote-executor bounds as guidance: never
@@ -230,6 +210,35 @@ pub(crate) fn check_remote_presence_streaming<T: RemotePresenceObligation>(
             source,
         )
     })
+}
+
+/// Opens each distinct remote once, in first-obligation order, attributing an
+/// open failure to the first obligation routed to that remote.
+pub(super) fn open_obligation_handles<T: RemotePresenceObligation>(
+    services: &mut WindowServices<'_>,
+    obligations: &[T],
+    progress: &ProgressHandle,
+) -> Result<BTreeMap<RemoteId, RemoteHandle>, RemotePresenceError> {
+    let mut handles = BTreeMap::new();
+    for obligation in obligations {
+        let id = obligation.resolved_remote().id();
+        let std::collections::btree_map::Entry::Vacant(entry) = handles.entry(id) else {
+            continue;
+        };
+        let handle = services
+            .remotes
+            .open_handle(services.remotes_catalog, id, Some(progress))
+            .map_err(|source| {
+                RemotePresenceError::remote_open(
+                    services.remotes_catalog,
+                    services.policy,
+                    obligation,
+                    source,
+                )
+            })?;
+        entry.insert(handle);
+    }
+    Ok(handles)
 }
 
 pub(crate) fn presence_scheduler_capacity(
@@ -442,35 +451,6 @@ where
     .await
 }
 
-/// One admitted presence request: clones the resolved remote's handle,
-/// builds its [`RemoteJob`], and runs it through
-/// [`RemoteExecutor::run_presence_one`] -- the exact same per-remote-then-global
-/// semaphore acquisition every other executor caller uses, so a streaming
-/// scheduler competes for the identical presence budget across windows in
-/// the same operation.
-#[cfg(test)]
-fn presence_job<'a, T, F, Fut, E>(
-    executor: &'a RemoteExecutor,
-    handles: &BTreeMap<RemoteId, RemoteHandle>,
-    obligations: &'a [T],
-    check: &'a F,
-    index: usize,
-) -> impl Future<Output = (usize, Result<bool, E>)> + 'a
-where
-    T: RemotePresenceObligation,
-    F: Fn(&RemoteHandle, &T) -> Fut,
-    Fut: Future<Output = Result<bool, E>> + 'a,
-{
-    let remote_id = obligations[index].resolved_remote().id();
-    let job = RemoteJob::new(handles[&remote_id].clone(), index);
-    async move {
-        let result = executor
-            .run_presence_one(&job, |handle, idx| check(handle, &obligations[*idx]))
-            .await;
-        (job.payload, result)
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
     use std::cell::RefCell;
@@ -638,11 +618,8 @@ mod tests {
         })
     }
 
-    /// One fake obligation: a fixed `oid`/`resolved_remote` pair, real
-    /// enough (a real, catalog-opened [`RemoteHandle`]'s [`RemoteId`]) to
-    /// exercise remote grouping/fairness, without needing a real
-    /// `Operation`/`Session` -- `drive_presence_scheduler`/`presence_job`
-    /// never touch `Operation`, only `RemoteExecutor` and `RemoteHandle`.
+    /// One fake obligation keyed by a real, catalog-opened [`RemoteId`], so
+    /// scheduler tests need no `Operation`.
     struct FakeObligation {
         oid: Oid,
         remote: ResolvedRemote,
@@ -671,10 +648,8 @@ mod tests {
         }
     }
 
-    /// Opens `count` real handles all against the same throwaway remote
-    /// (mirrors `remote_executor`'s own `remotes(&["a"])` fixture) and
-    /// returns one `FakeObligation` per handle plus the `RemoteId ->
-    /// RemoteHandle` map `presence_job` expects.
+    /// Opens one throwaway remote and returns `count` obligations against it
+    /// plus the `RemoteId -> RemoteHandle` map the scheduler expects.
     fn single_remote_fixture(
         count: usize,
     ) -> (
@@ -993,26 +968,6 @@ mod tests {
                 1,
                 "no further request should have been admitted once job 0's error was known"
             );
-        });
-    }
-
-    #[test]
-    fn presence_job_uses_the_check_body_supplied_by_the_caller() {
-        with_runtime(|| {
-            let executor = executor(4, 4);
-            let (_dir, obligations, handles) = single_remote_fixture(1);
-            let check = |_handle: &RemoteHandle, _obligation: &FakeObligation| async {
-                Ok::<bool, std::io::Error>(true)
-            };
-            let (index, result) = tokio::runtime::Handle::current().block_on(presence_job(
-                &executor,
-                &handles,
-                &obligations,
-                &check,
-                0,
-            ));
-            assert_eq!(index, 0);
-            assert!(result.unwrap());
         });
     }
 }

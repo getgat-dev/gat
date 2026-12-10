@@ -6,7 +6,7 @@
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{
-    CacheClient, CacheError, CachePublication, CacheResult, CacheRoot, CacheVerificationFailure,
+    CacheClient, CacheError, CachePublication, CacheRoot, CacheVerificationFailure,
     CompletedCacheVerification, DesiredStateSession, IngestStrategy,
     MaterializationPreparationError, ObjectVerification, PreparedCacheVerification,
     PreparedMaterialization,
@@ -98,29 +98,22 @@ impl CacheSession {
         let cache = self.cache(cache_root);
         cache.verify_windows_unmemoized(oids, |oids, status| {
             let publications = on_window(oids, status)?;
-            // Best-effort: publications accelerate later verification;
-            // the object bytes are already durably present.
-            let _ = cache.apply_publications(&publications);
+            cache.record_publications(&publications);
             Ok(())
         })
     }
 
-    /// Apply a batch of coordinator-collected opaque cache publications
-    /// through this session's shared
-    /// underlying object cache -- an explicit, named publication
-    /// operation instead of every applying phase (fetch/repair) reaching
-    /// for the generic private cache escape hatch itself. Workers
-    /// producing bytes never open the proof DB themselves (see
-    /// `gat-io`'s delta-ingest/publication capabilities); they only return deltas for
-    /// the coordinator to apply here, in one bounded, set-based
-    /// transaction per window, through the operation's single cache
-    /// connection.
-    pub fn apply_publications(
+    /// Records a batch of coordinator-collected cache publications through
+    /// this session's shared object cache, best-effort like
+    /// [`gat_io::CacheClient::record_publications`]. Workers producing bytes
+    /// never open the proof DB themselves; they return deltas for the
+    /// coordinator to apply here, in one bounded transaction per window.
+    pub fn record_publications(
         &mut self,
         cache_root: &CacheRoot,
         publications: &[CachePublication],
-    ) -> CacheResult<()> {
-        self.cache(cache_root).apply_publications(publications)
+    ) {
+        self.cache(cache_root).record_publications(publications);
     }
 
     /// Ingest one bounded add batch through this operation's shared proof

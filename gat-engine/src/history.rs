@@ -173,6 +173,11 @@ impl<E: From<gat_core::lock::LockError>> From<gat_core::lock::LockError>
 }
 
 impl Repository {
+    fn history_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
+        gat_io::GitReader::open(self.layout())
+            .map_err(|error| HistoryError(gat_io::GitHistoryError::from(error)))
+    }
+
     /// Resolves a revision strictly to a commit in this repository.
     pub fn resolve_commit(
         &self,
@@ -185,18 +190,12 @@ impl Repository {
     pub fn visit_history_commits<E>(
         &self,
         selection: &HistorySelection,
-        visit: impl FnMut(GitCommitId) -> Result<(), E>,
+        mut visit: impl FnMut(GitCommitId) -> Result<(), E>,
     ) -> Result<HistoryVisitStats, E>
     where
         E: From<HistoryError>,
     {
-        let reader = match gat_io::GitReader::open(self.layout()) {
-            Ok(reader) => reader,
-            Err(error) => {
-                return Err(E::from(HistoryError(gat_io::GitHistoryError::from(error))));
-            }
-        };
-        let mut visit = visit;
+        let reader = self.history_reader().map_err(E::from)?;
         reader
             .visit_history_commits::<HistoryCallbackError<E>>(selection, |commit| {
                 visit(commit).map_err(HistoryCallbackError)
@@ -211,18 +210,12 @@ impl Repository {
         &self,
         selection: &HistorySelection,
         keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<(), E>,
+        mut visit: impl FnMut(&Entry) -> Result<(), E>,
     ) -> Result<HistoryVisitStats, E>
     where
         E: From<HistoryError> + From<gat_core::lock::LockError>,
     {
-        let reader = match gat_io::GitReader::open(self.layout()) {
-            Ok(reader) => reader,
-            Err(error) => {
-                return Err(E::from(HistoryError(gat_io::GitHistoryError::from(error))));
-            }
-        };
-        let mut visit = visit;
+        let reader = self.history_reader().map_err(E::from)?;
         reader
             .visit_history_lock_entries::<HistoryCallbackError<E>>(selection, keep, |entry| {
                 visit(entry).map_err(HistoryCallbackError)

@@ -418,6 +418,22 @@ impl EffectivePathPolicy {
         Ok(())
     }
 
+    /// Whether resolution without an explicit `--remote` override can select
+    /// more than one distinct remote: some configured route or the default
+    /// remote resolves to a remote different from another.
+    #[must_use]
+    pub fn may_route_to_multiple_remotes(&self) -> bool {
+        let mut remotes = self
+            .routes
+            .entries
+            .values()
+            .map(|route| route.remote_id)
+            .chain(self.default_remote_id);
+        remotes
+            .next()
+            .is_some_and(|first| remotes.any(|remote| remote != first))
+    }
+
     /// The mount that owns `path` (equal to, or nested beneath, its target),
     /// if any. `None` means `path` is root-owned. Mount targets never overlap
     /// (enforced by `MountsConfig::check_target`), so the most-specific match
@@ -566,6 +582,25 @@ mod tests {
         );
         assert_eq!(first.route_name(&remote).unwrap().unwrap().as_str(), "data");
         assert_eq!(std::mem::size_of::<RouteId>(), std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn multiple_remote_routing_counts_distinct_route_and_default_remotes() {
+        for (routes, default, expected) in [
+            (&[][..], None, false),
+            (&[][..], Some("origin"), false),
+            (&[("data", "origin")][..], Some("origin"), false),
+            (&[("data", "bulk"), ("models", "bulk")][..], None, false),
+            (&[("data", "bulk")][..], Some("origin"), true),
+            (&[("data", "bulk"), ("models", "secure")][..], None, true),
+        ] {
+            let (policy, _) = policy_with_routes(routes, default);
+            assert_eq!(
+                policy.may_route_to_multiple_remotes(),
+                expected,
+                "routes={routes:?}, default={default:?}"
+            );
+        }
     }
 
     #[test]
@@ -886,7 +921,7 @@ mod tests {
         };
         let catalog = RemoteCatalog::from_config(&cfg.remotes).unwrap();
         let policy = EffectivePathPolicy::from_config(&cfg, &catalog).unwrap();
-        // comparisons (its own ancestor prefixes), not 200.
+        // A depth-3 hit resolves in at most 3 comparisons, not 200.
         let before = test_support::policy_comparisons();
         let remote = policy
             .resolved_remote_for_path(&catalog, None, &gp("route/42/file.bin"))

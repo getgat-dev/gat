@@ -6,7 +6,7 @@ use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
-    with_progress_typed,
+    with_progress,
 };
 use gat_core::selection::Selection;
 use gat_engine::{
@@ -54,7 +54,8 @@ pub struct SyncOutcome {
 }
 
 impl SyncOutcome {
-    /// Whether reconciliation left no conflicts, missing objects, or corrupted objects.
+    /// Whether reconciliation left no conflicts, obstructed paths, missing objects, or
+    /// corrupted objects.
     /// This describes filesystem facts independently of the invocation's exit policy.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
@@ -120,7 +121,7 @@ pub fn sync(
         ..
     } = &request.mode
     {
-        request.fetched = super::fetch_with_desired_operation(
+        request.fetched = super::fetch::fetch_with_desired_operation(
             &mut desired,
             super::FetchRequest {
                 selection: Some(&request.selection),
@@ -143,7 +144,6 @@ pub fn pull(
     pull_with_desired_operation(desired, request, progress)
 }
 
-#[doc(hidden)]
 pub fn pull_with_desired_operation(
     mut desired: DesiredOperation<'_>,
     request: PullRequest,
@@ -151,7 +151,7 @@ pub fn pull_with_desired_operation(
 ) -> Result<SyncOutcome, SyncError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), desired.operation().config())?;
-    let fetched = super::fetch_with_desired_operation(
+    let fetched = super::fetch::fetch_with_desired_operation(
         &mut desired,
         super::FetchRequest {
             selection: Some(&selection),
@@ -161,28 +161,22 @@ pub fn pull_with_desired_operation(
         progress,
     )?;
     let mut operation = desired.finish_selection();
-    let policy = resolve_policy(operation.config(), false, false);
-    let repair = operation.config().sync.auto_repair();
-    sync_with_operation_impl(
-        &mut operation,
-        ReconciliationRequest {
+    let request = ReconciliationRequest {
+        fetched: fetched.fetched,
+        shallow: fetched.shallow,
+        ..ReconciliationRequest::after_fetch(
+            operation.config(),
             scope,
-            selection: selection.into_owned(),
-            force: false,
-            policy,
-            mode: ReconciliationMode::Execute {
-                fetch: false,
-                repair,
-                remote: request.remote,
-            },
-            fetched: fetched.fetched,
-            shallow: fetched.shallow,
-        },
-        progress,
-    )
+            selection.into_owned(),
+            request.remote,
+        )
+    };
+    sync_with_operation_impl(&mut operation, request, progress)
 }
 
-#[doc(hidden)]
+/// Reconciles through an operation the caller already holds, as if `fetched`
+/// objects had just been fetched.
+#[cfg(feature = "test-support")]
 pub fn sync_with_operation(
     operation: &mut Operation<'_>,
     request: SyncRequest,
@@ -204,8 +198,10 @@ pub fn hook(
     let mut desired = DesiredOperation::acquire(repo, progress)?;
     let ResolvedSelection { selection, scope } =
         selection::resolve(None, desired.operation().config())?;
+    // Automatic fetch is best-effort in a Git hook: reconciliation still runs
+    // and reports every object that remains missing.
     let fetched = if desired.operation().config().sync.auto_fetch() {
-        super::fetch_with_desired_operation(
+        super::fetch::fetch_with_desired_operation(
             &mut desired,
             super::FetchRequest {
                 selection: Some(&selection),
@@ -219,25 +215,16 @@ pub fn hook(
         0
     };
     let mut operation = desired.finish_selection();
-    let policy = resolve_policy(operation.config(), false, false);
-    let repair = operation.config().sync.auto_repair();
-    sync_with_operation_impl(
-        &mut operation,
-        ReconciliationRequest {
+    let request = ReconciliationRequest {
+        fetched,
+        ..ReconciliationRequest::after_fetch(
+            operation.config(),
             scope,
-            selection: selection.into_owned(),
-            force: false,
-            policy,
-            mode: ReconciliationMode::Execute {
-                fetch: false,
-                repair,
-                remote: None,
-            },
-            fetched,
-            shallow: false,
-        },
-        progress,
-    )
+            selection.into_owned(),
+            None,
+        )
+    };
+    sync_with_operation_impl(&mut operation, request, progress)
 }
 
 fn resolve_policy(
@@ -278,6 +265,31 @@ struct ReconciliationRequest {
     mode: ReconciliationMode,
     fetched: usize,
     shallow: bool,
+}
+
+impl ReconciliationRequest {
+    /// Reconciliation after a command's own fetch follows configured trust and
+    /// repair defaults and never fetches again.
+    fn after_fetch(
+        config: &gat_core::config::Config,
+        scope: super::SelectionScope,
+        selection: Selection,
+        remote: Option<RemoteName>,
+    ) -> Self {
+        Self {
+            scope,
+            selection,
+            force: false,
+            policy: resolve_policy(config, false, false),
+            mode: ReconciliationMode::Execute {
+                fetch: false,
+                repair: config.sync.auto_repair(),
+                remote,
+            },
+            fetched: 0,
+            shallow: false,
+        }
+    }
 }
 
 fn resolve_request(
@@ -350,9 +362,9 @@ fn sync_with_operation_impl(
             ProgressUnit::Entries,
             Some(outcome.corrupted.len() as u64),
         ));
-        Some(super::repair_with_operation(
+        Some(super::repair::repair_with_operation(
             operation,
-            super::RepairRequest {
+            super::repair::RepairRequest {
                 corrupted: &outcome.corrupted,
                 remote: remote.as_ref(),
             },
@@ -382,7 +394,7 @@ fn run_sync_pass(
     options: &EngineSyncOptions,
     progress: &dyn ProgressReporter,
 ) -> Result<EngineSyncOutcome, SyncError> {
-    with_progress_typed(
+    with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::Synchronizing),
         |task| {

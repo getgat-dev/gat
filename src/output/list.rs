@@ -105,6 +105,8 @@ pub(super) fn render_selected_items<'a>(
     render_omission(output, stream, columns, omitted)
 }
 
+/// Write detail-free path rows from a prefix of `total` paths, such as
+/// [`super::ReportPaths::retained`]. The prefix must cover the visible rows.
 pub(super) fn render_paths(
     output: &mut Output<'_>,
     paths: &[gat_core::lexical_path::GatPath],
@@ -114,6 +116,10 @@ pub(super) fn render_paths(
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
     let selection = layout.budget(total).take(total);
+    debug_assert!(
+        paths.len() >= selection.visible,
+        "visible paths must be retained for the renderer"
+    );
     let visible = selection.visible.min(paths.len());
     let columns = layout.columns();
     for path in &paths[..visible] {
@@ -141,6 +147,7 @@ fn render_omission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::rows::RowDetail;
     use crate::presentation::UserLine;
 
     #[test]
@@ -231,6 +238,31 @@ mod tests {
                 assert_eq!(text.contains("(... 6 more rows)"), total == 25 && !full);
                 assert!(stderr.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn full_output_preserves_problem_details() {
+        let row = rows::ListRow::with_metadata(
+            rows::ListStatus::Conflict,
+            UserLine::authored("data.bin"),
+            RowDetail::authored("a complete explanation for this particular failure")
+                .with_annotation("failed"),
+        );
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            if full {
+                output.set_layouts(
+                    crate::output::OutputLayout::full(),
+                    crate::output::OutputLayout::full(),
+                );
+            }
+            render_rows(&mut output, std::slice::from_ref(&row), Stream::Stdout).unwrap();
+            let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            assert_eq!(text.contains("complete explanation"), full);
+            assert_eq!(text.contains("failed"), !full);
         }
     }
 }

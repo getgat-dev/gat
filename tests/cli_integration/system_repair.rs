@@ -196,6 +196,12 @@ fn system_inspect_cache_integrity_check_failure_leaks_no_low_level_vocabulary() 
     corrupt_sqlite_page_data(&cache_db);
 
     let inspect = gat(dir, &["system", "inspect", "cache"]);
+    assert_ok(&inspect, "gat system inspect cache");
+    assert!(
+        stdout(&inspect).contains("System state: attention required"),
+        "{}",
+        stdout(&inspect)
+    );
     assert_no_low_level_error_leak(&inspect, &[]);
 }
 
@@ -212,6 +218,12 @@ fn system_inspect_state_integrity_check_failure_leaks_no_low_level_vocabulary() 
     corrupt_sqlite_page_data(&state_db);
 
     let inspect = gat(dir, &["system", "inspect", "state"]);
+    assert_ok(&inspect, "gat system inspect state");
+    assert!(
+        stdout(&inspect).contains("System state: attention required"),
+        "{}",
+        stdout(&inspect)
+    );
     assert_no_low_level_error_leak(&inspect, &[]);
 }
 
@@ -221,11 +233,9 @@ fn system_inspect_state_integrity_check_failure_leaks_no_low_level_vocabulary() 
 /// unopenable" case exercised elsewhere in this file.
 fn corrupt_sqlite_page_data(path: &std::path::Path) {
     use std::io::{Seek, SeekFrom, Write};
-    // A repo's default cache is disabled; create a minimal, genuinely
-    // valid SQLite file at this path first (so opening it and failing
-    // its own integrity check both actually engage the SQLite/rusqlite
-    // codepath rather than short-circuiting into the "unopenable
-    // garbage" branch already covered by the tests above).
+    // Create a minimal, genuinely valid SQLite file at this path first, so
+    // opening it engages SQLite rather than the "unopenable garbage"
+    // branch already covered by the tests above.
     {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute("CREATE TABLE t (x INTEGER)", []).unwrap();
@@ -262,9 +272,14 @@ fn system_inspect_git_exclude_validation_failure_leaks_no_low_level_vocabulary()
         format!("{sentinel}\nnot a real lock file\n"),
     )
     .unwrap();
-    crate::common::git(dir, &["add", "-A"]);
     crate::common::commit_all(dir, "corrupt lock");
 
     let inspect = gat(dir, &["system", "inspect", "git"]);
+    assert_ok(&inspect, "gat system inspect git");
+    assert!(
+        stdout(&inspect).contains("System state: attention required"),
+        "{}",
+        stdout(&inspect)
+    );
     assert_no_low_level_error_leak(&inspect, &[sentinel]);
 }

@@ -2,52 +2,68 @@
 
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
+use gat_engine::WorktreePathError;
 
-impl From<gat_engine::WorktreePathError> for Failure {
-    fn from(err: gat_engine::WorktreePathError) -> Self {
-        use gat_engine::WorktreePathError as EngineError;
+pub(super) const STAY_INSIDE_REPOSITORY_HINT: &str =
+    "Pass a path that stays inside the repository root.";
 
+pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::InvalidPath,
+        "This path is gat/git infrastructure and can never be tracked",
+    )
+    .with_hint("Root `.git`, `.gat`, `gat.lock`, and `gat.yaml` paths can never be tracked.")
+}
+
+pub(super) fn symlink_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::UnsupportedFileType,
+        "This path is a symlink; gat does not track symlinks",
+    )
+    .with_hint("Pass the symlink's real target instead, if you want gat to track it.")
+}
+
+/// The product classification of a worktree path failure.
+pub(super) fn worktree_path_code(err: &WorktreePathError) -> ErrorCode {
+    match err {
+        WorktreePathError::NotMaterializable { .. } | WorktreePathError::SymlinkAncestor { .. } => {
+            ErrorCode::PathOutsideRepository
+        }
+        WorktreePathError::ForbiddenInfrastructurePath { .. } => ErrorCode::InvalidPath,
+        WorktreePathError::UnsupportedLeafSymlink { .. } => ErrorCode::UnsupportedFileType,
+        WorktreePathError::Io { source, .. } => super::io_code(source),
+        WorktreePathError::Internal { .. } => ErrorCode::Internal,
+    }
+}
+
+impl From<WorktreePathError> for Failure {
+    fn from(err: WorktreePathError) -> Self {
+        let code = worktree_path_code(&err);
         match &err {
-            EngineError::NotMaterializable { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::PathOutsideRepository,
-                    "Path cannot be represented on this host",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Pass a path that stays inside the repository root."),
+            WorktreePathError::NotMaterializable { path } => Self::expected(
+                Diagnostic::new(code, "Path cannot be represented on this host")
+                    .with_subject(UserLine::path_text(path))
+                    .with_hint(STAY_INSIDE_REPOSITORY_HINT),
             ),
-            EngineError::SymlinkAncestor { path, .. } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::PathOutsideRepository,
-                    "Path traverses a symlinked ancestor directory",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Remove or replace the symlinked ancestor directory before retrying."),
+            WorktreePathError::SymlinkAncestor { path, .. } => Self::expected(
+                Diagnostic::new(code, "Path traverses a symlinked ancestor directory")
+                    .with_subject(UserLine::path_text(path))
+                    .with_hint(
+                        "Remove or replace the symlinked ancestor directory before retrying.",
+                    ),
             ),
-            EngineError::ForbiddenInfrastructurePath { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidPath,
-                    "This path is gat/git infrastructure and can never be tracked",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint(
-                    "Root `.git`, `.gat`, `gat.lock`, and `gat.yaml` paths can never be tracked.",
-                ),
+            WorktreePathError::ForbiddenInfrastructurePath { path } => Self::expected(
+                infrastructure_path_diagnostic().with_subject(UserLine::path_text(path)),
             ),
-            EngineError::UnsupportedLeafSymlink { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::UnsupportedFileType,
-                    "This path is a symlink; gat does not track symlinks",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Pass the symlink's real target instead, if you want gat to track it."),
-            ),
-            EngineError::Io { path, source, .. } => Self::infrastructure(
-                Diagnostic::new(super::io_code(source), "Could not access this path")
+            WorktreePathError::UnsupportedLeafSymlink { path } => {
+                Self::expected(symlink_diagnostic().with_subject(UserLine::path_text(path)))
+            }
+            WorktreePathError::Io { path, .. } => Self::with_source(
+                Diagnostic::new(code, "Could not access this path")
                     .with_subject(UserLine::path(path)),
                 err,
             ),
-            EngineError::Internal { .. } => Self::internal(err),
+            WorktreePathError::Internal { .. } => Self::internal(err),
         }
     }
 }

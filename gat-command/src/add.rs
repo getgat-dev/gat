@@ -1,8 +1,7 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
-use gat_core::lexical_path::{GatPath, LexicalPathError};
+use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
-use gat_core::path_scope::PathScope;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressTask, ProgressUnit,
 };
@@ -15,7 +14,7 @@ use std::collections::HashSet;
 
 struct AddLimits {
     candidates: usize,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     high_water: std::cell::Cell<usize>,
 }
 
@@ -23,7 +22,7 @@ impl Default for AddLimits {
     fn default() -> Self {
         Self {
             candidates: 4096,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             high_water: Default::default(),
         }
     }
@@ -32,14 +31,14 @@ impl Default for AddLimits {
 impl AddLimits {
     fn observe(&self, count: usize) {
         debug_assert!(count <= self.candidates);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         self.high_water.set(self.high_water.get().max(count));
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddRequest {
-    pub paths: Vec<PathScope>,
+    pub paths: Vec<GatSubpath>,
     pub force: bool,
 }
 
@@ -52,7 +51,7 @@ pub struct AddOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddedRow {
-    pub path: PathScope,
+    pub path: GatSubpath,
     pub file_count: Option<usize>,
 }
 
@@ -118,14 +117,6 @@ pub fn add(
     repo: &Repository,
     request: AddRequest,
     progress: &dyn ProgressReporter,
-) -> Result<AddOutcome> {
-    add_with_lifecycle_observer(repo, request, progress, &|_| {})
-}
-
-pub fn add_with_lifecycle_observer(
-    repo: &Repository,
-    request: AddRequest,
-    progress: &dyn ProgressReporter,
     observe: &dyn Fn(Surface<'_>),
 ) -> Result<AddOutcome> {
     add_with_limits(repo, request, progress, observe, &AddLimits::default())
@@ -160,12 +151,12 @@ fn add_with_limits(
             };
             // Opening the Git index/ignore lookup can itself be expensive.
             context.discovery_activity(ProgressActivity::ClassifyingSelectors);
-            let selection = desired.with_git_path_status_lookup(|lookup| -> Result<()> {
+            let classified = desired.with_git_path_status_lookup(|lookup| -> Result<()> {
                 let mut selectors = HashSet::new();
                 for scope in &request.paths {
                     let path = match scope {
-                        PathScope::Root => None,
-                        PathScope::Path(path) => Some(path),
+                        GatSubpath::Root => None,
+                        GatSubpath::Path(path) => Some(path),
                     };
                     if !selectors.insert(path) {
                         continue;
@@ -173,7 +164,7 @@ fn add_with_limits(
                     let Some(path) = path else {
                         let count = add_dir(&mut context, &policy, None, request.force)?;
                         context.rows.push(AddedRow {
-                            path: PathScope::Root,
+                            path: GatSubpath::Root,
                             file_count: Some(count),
                         });
                         continue;
@@ -191,7 +182,7 @@ fn add_with_limits(
                         EntryKind::Directory => {
                             let count = add_dir(&mut context, &policy, Some(path), request.force)?;
                             context.rows.push(AddedRow {
-                                path: PathScope::Path(path.clone()),
+                                path: GatSubpath::Path(path.clone()),
                                 file_count: Some(count),
                             });
                         }
@@ -227,7 +218,7 @@ fn add_with_limits(
             });
             // Earlier candidates must finish before reporting a later selector error.
             context.flush_candidates()?;
-            selection?;
+            classified?;
             context.exclusions.sort_unstable_by_key(|item| item.reason);
             (context.added, context.rows)
         };
@@ -302,7 +293,7 @@ impl AddContext<'_, '_, '_, '_> {
         }
         if show_path {
             self.rows.push(AddedRow {
-                path: PathScope::Path(candidate.path.clone()),
+                path: GatSubpath::Path(candidate.path.clone()),
                 file_count: None,
             });
         }
@@ -334,7 +325,6 @@ fn assert_addable(
     path: &GatPath,
     force: bool,
 ) -> Result<()> {
-    reject_infrastructure_path(path)?;
     assert_root_owned(policy, path)?;
     if !force && context.desired.is_gatignored(path) {
         return Err(AddError::IgnoredByGatignore { path: path.clone() });
@@ -380,9 +370,6 @@ fn add_dir(
     path: Option<&GatPath>,
     force: bool,
 ) -> Result<usize> {
-    if let Some(path) = path {
-        reject_infrastructure_path(path)?;
-    }
     if context.directories.iter().any(|prior| match (prior, path) {
         (None, _) => true,
         (Some(prior), Some(path)) => path.is_or_under(prior),
@@ -414,29 +401,25 @@ fn add_glob(
     context.discovery_activity(ProgressActivity::ExpandingPattern {
         pattern: pattern.to_string(),
     });
-    let excluded_before: usize = context
-        .exclusions
-        .iter()
-        .map(|item| item.files + item.directories)
-        .sum();
+    let excluded_before = excluded_count(context.exclusions);
     let candidates = context
         .desired
         .discover_add_candidates(directory.as_ref(), Some(&glob), force, context.exclusions)
         .map_err(Box::new)?;
-    if candidates.is_empty()
-        && context
-            .exclusions
-            .iter()
-            .map(|item| item.files + item.directories)
-            .sum::<usize>()
-            == excluded_before
-    {
+    if candidates.is_empty() && excluded_count(context.exclusions) == excluded_before {
         return Err(AddError::NoMatch {
             pattern: pattern.clone(),
         });
     }
     process_candidates(context, policy, candidates, true)?;
     Ok(())
+}
+
+fn excluded_count(exclusions: &[AddExclusion]) -> usize {
+    exclusions
+        .iter()
+        .map(|item| item.files + item.directories)
+        .sum()
 }
 
 fn process_candidates(
@@ -467,9 +450,10 @@ fn glob_traversal_dir(glob: &GatGlobPattern) -> &str {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn add_with_window_for_test(
+/// Adds with at most `window` candidates in flight and returns the observed
+/// high-water mark alongside the outcome.
+#[cfg(feature = "test-support")]
+pub fn add_with_window(
     repo: &Repository,
     request: AddRequest,
     window: std::num::NonZeroUsize,

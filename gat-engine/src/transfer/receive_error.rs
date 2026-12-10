@@ -1,0 +1,178 @@
+//! The one failure type for receiving a route-resolved object into the cache,
+//! shared by the fail-fast download and best-effort repair coordinators.
+
+use super::receive::WorkerError;
+use super::{
+    ReceiveCacheFailureKind, ReceiveRemoteFailureKind, TransferCacheSource, TransferRoute,
+    diagnostic_remote,
+};
+use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
+use crate::remote_catalog::RemoteCatalog;
+use crate::remote_session::RemoteSessionError;
+use gat_core::lexical_path::GatPath;
+use gat_core::oid::Oid;
+use gat_io::CacheError;
+use std::error::Error;
+use std::sync::Arc;
+
+/// Everything receiving one route-resolved object can fail with.
+#[derive(Debug)]
+pub enum ReceiveError {
+    Identity(crate::RemoteIdentityError),
+    Cancelled,
+    RemoteOpen {
+        remote_name: Arc<str>,
+        route: Option<TransferRoute>,
+        path: GatPath,
+        /// Shared because one failed open fails every object routed to it.
+        source: Arc<RemoteSessionError>,
+    },
+    RemoteRead {
+        kind: ReceiveRemoteFailureKind,
+        remote_name: Arc<str>,
+        route: Option<TransferRoute>,
+        path: GatPath,
+        source: Box<dyn Error + Send + Sync>,
+    },
+    Cache {
+        kind: ReceiveCacheFailureKind,
+        path: GatPath,
+        source: TransferCacheSource,
+    },
+    HashMismatch {
+        path: GatPath,
+        expected: Oid,
+        actual: Oid,
+    },
+    TaskFailed {
+        path: GatPath,
+        source: tokio::task::JoinError,
+    },
+}
+
+impl ReceiveError {
+    pub(super) fn remote_open(
+        catalog: &RemoteCatalog,
+        policy: &EffectivePathPolicy,
+        remote: &ResolvedRemote,
+        path: &GatPath,
+        source: Arc<RemoteSessionError>,
+    ) -> Self {
+        let (remote_name, route) = diagnostic_remote(catalog, policy, remote);
+        Self::RemoteOpen {
+            remote_name,
+            route,
+            path: path.clone(),
+            source,
+        }
+    }
+
+    pub(super) fn cache(path: &GatPath, source: CacheError) -> Self {
+        Self::Cache {
+            kind: ReceiveCacheFailureKind::classify(&source),
+            path: path.clone(),
+            source: TransferCacheSource::new(source),
+        }
+    }
+
+    /// Classifies a receive worker's failure for the object `oid` that `path`
+    /// selected through `remote`.
+    pub(super) fn from_worker(
+        catalog: &RemoteCatalog,
+        policy: &EffectivePathPolicy,
+        remote: &ResolvedRemote,
+        path: &GatPath,
+        oid: Oid,
+        source: WorkerError,
+    ) -> Self {
+        let remote_read = |kind, source: Box<dyn Error + Send + Sync>| {
+            let (remote_name, route) = diagnostic_remote(catalog, policy, remote);
+            Self::RemoteRead {
+                kind,
+                remote_name,
+                route,
+                path: path.clone(),
+                source,
+            }
+        };
+        match source {
+            WorkerError::Cancelled => Self::Cancelled,
+            WorkerError::Remote(source) => remote_read(
+                ReceiveRemoteFailureKind::from_remote(&source),
+                Box::new(source),
+            ),
+            // Reading a file remote's source file is a remote read even though
+            // the cache ingest performs it.
+            WorkerError::Cache(CacheError::SourceUnreadable { source }) => remote_read(
+                ReceiveRemoteFailureKind::from_io(source.kind()),
+                Box::new(CacheError::SourceUnreadable { source }),
+            ),
+            WorkerError::Cache(source) => Self::cache(path, source),
+            WorkerError::HashMismatch { actual } => Self::HashMismatch {
+                path: path.clone(),
+                expected: oid,
+                actual,
+            },
+            WorkerError::Task(source) => Self::TaskFailed {
+                path: path.clone(),
+                source,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Identity(source) => std::fmt::Display::fmt(source, f),
+            Self::Cancelled => f.write_str("receive cancelled"),
+            Self::RemoteOpen {
+                remote_name,
+                route,
+                path,
+                ..
+            } => {
+                f.write_str("could not resolve/open ")?;
+                super::write_remote_context(f, remote_name, route.as_ref())?;
+                write!(f, " for `{path}`")
+            }
+            Self::RemoteRead {
+                remote_name,
+                route,
+                path,
+                ..
+            } => {
+                f.write_str("could not read from ")?;
+                super::write_remote_context(f, remote_name, route.as_ref())?;
+                write!(f, " selected by `{path}`")
+            }
+            Self::Cache { path, .. } => {
+                write!(f, "could not cache the received object for `{path}`")
+            }
+            Self::HashMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "received object hash mismatch for `{path}`: expected {expected}, got {actual}"
+            ),
+            Self::TaskFailed { path, .. } => {
+                write!(f, "the receive task for `{path}` did not complete normally")
+            }
+        }
+    }
+}
+
+impl Error for ReceiveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Identity(source) => Some(source),
+            Self::Cancelled | Self::HashMismatch { .. } => None,
+            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
+            Self::RemoteRead { source, .. } => Some(source.as_ref()),
+            Self::Cache { source, .. } => Some(source),
+            Self::TaskFailed { source, .. } => Some(source),
+        }
+    }
+}
