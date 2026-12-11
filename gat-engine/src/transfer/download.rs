@@ -489,10 +489,24 @@ mod tests {
     fn a_failing_remote_is_opened_once_for_every_object_it_serves() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        // Nothing listens on port 1, so the readiness check fails.
+        // The endpoint refuses every request outright, so the readiness
+        // check fails without a retry delay.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read as _, Write as _};
+                let _request = stream.read(&mut [0; 4096]);
+                let _sent = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
         let (_tmp, repo) = repository(&[(
             "unreachable",
-            "s3://bucket?endpoint=http://127.0.0.1:1&region=fixture&skip_signature=true".to_owned(),
+            format!(
+                "s3://bucket?endpoint=http://127.0.0.1:{port}&region=fixture&skip_signature=true"
+            ),
         )]);
         let mut operation =
             crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();

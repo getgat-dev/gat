@@ -585,16 +585,14 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     }
 
     /// Queues a failed batch's OIDs for verification one at a time, lowest
-    /// waiting obligation first, so the first single that fails lets the
-    /// frontier drop the rest of the pass.
+    /// waiting obligation first within the batch, so the first single that
+    /// fails lets the frontier drop the rest of the pass.
     fn retry_singly(&mut self, oids: Vec<Oid>) {
         let frontier = self.error.frontier().unwrap_or(usize::MAX);
         let verification = &mut self.verification;
-        let mut retries: Vec<_> = oids
-            .into_iter()
-            .filter(|oid| Self::keep_eligible(verification, *oid, frontier))
-            .collect();
-        retries.sort_by_cached_key(|oid| verification[oid].minimum());
+        let mut retries = oids;
+        retries.retain(|oid| Self::keep_eligible(verification, *oid, frontier));
+        retries.sort_by_key(|oid| verification[oid].minimum());
         self.single_verification.extend(retries);
     }
 

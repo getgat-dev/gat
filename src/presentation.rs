@@ -28,14 +28,29 @@
 use std::fmt;
 use std::path::Path;
 
-/// Escapes every Unicode control character in `text`, replacing it with its
-/// Rust `\u{..}`/`\r`/`\n`/`\t`-style escape sequence so it can never reach a
-/// terminal as a raw control byte -- including `\n`, so only the renderer can
-/// introduce physical line breaks into an approved logical line.
+/// Whether `c` could change how a terminal lays out the text around it:
+/// a control character, a line or paragraph separator, or a bidirectional
+/// formatting character that can reorder what is displayed.
+pub(crate) fn alters_terminal_layout(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escapes every character of `text` that [`alters_terminal_layout`],
+/// replacing it with its Rust `\u{..}`/`\r`/`\n`/`\t`-style escape sequence so
+/// it can never reach a terminal raw -- including `\n`, so only the renderer
+/// can introduce physical line breaks into an approved logical line.
 fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
+        if alters_terminal_layout(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -97,7 +112,7 @@ impl UserLine {
     fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
         let text = text.into();
         let text = match text {
-            std::borrow::Cow::Owned(text) if !text.chars().any(char::is_control) => text,
+            std::borrow::Cow::Owned(text) if !text.chars().any(alters_terminal_layout) => text,
             text => sanitize_line(&text),
         };
         Self(LineStorage::Identity(text.into()))
@@ -106,7 +121,7 @@ impl UserLine {
     /// Approved static product prose; borrows literals that need no sanitization.
     #[must_use]
     pub fn authored(text: &'static str) -> Self {
-        let text = if text.chars().any(char::is_control) {
+        let text = if text.chars().any(alters_terminal_layout) {
             std::borrow::Cow::Owned(sanitize_line(text))
         } else {
             std::borrow::Cow::Borrowed(text)
@@ -485,9 +500,17 @@ mod tests {
                 "esc\\u{1b}cr\\rtab\\tbel\\u{7}del\\u{7f}",
             ),
             (UserLine::authored("a\nb"), "a\\nb"),
+            (
+                UserLine::identifier("txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}"),
+                "txt.\\u{202e}exe\\u{2028}next\\u{200f}\\u{2066}",
+            ),
+            (UserLine::identifier("café ✓ \\ ' \""), "café ✓ \\ ' \""),
         ];
         for (line, expected) in cases {
-            assert!(!line.as_str().chars().any(char::is_control), "{line:?}");
+            assert!(
+                !line.as_str().chars().any(alters_terminal_layout),
+                "{line:?}"
+            );
             assert_eq!(line.as_str(), expected);
         }
     }

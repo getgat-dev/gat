@@ -335,8 +335,9 @@ fn redacted_query_keys(query: &str) -> Option<String> {
 /// for this scheme either) that guarantees a safely escaped rendering.
 /// Rather than ever format `location.host`/`location.path` directly (which
 /// would let a crafted location inject a real newline or terminal escape
-/// sequence into diagnostic output), every control character is rendered
-/// through `escape_debug` (`\n`, `\r`, `\u{1b}`, ...) -- every other
+/// sequence into diagnostic output), every character that alters terminal
+/// layout is rendered through `escape_debug` (`\n`, `\r`, `\u{1b}`,
+/// `\u{202e}`, ...) -- every other
 /// character, including `\`, `'` and `"`, is shown untouched. An IPv6 host
 /// is shown bracketed (`[::1]:repo`).
 ///
@@ -360,7 +361,7 @@ fn redacted_scp_like(
     let escape = |text: &str| -> String {
         text.chars()
             .map(|c| {
-                if c.is_control() {
+                if crate::presentation::alters_terminal_layout(c) {
                     c.escape_debug().to_string()
                 } else {
                     c.to_string()
@@ -520,6 +521,7 @@ mod tests {
                 r#"host:it's/"quoted"\repo"#,
             ),
             ("host:a\nb\u{1b}c", r"host:a\nb\u{1b}c"),
+            ("host:a\u{202e}b\u{2028}c", r"host:a\u{202e}b\u{2028}c"),
             ("[::1]:repo", "[::1]:repo"),
             // `gix` rejects userinfo before a bracketed host: fails closed.
             ("git@[::1]:repo", UNPARSEABLE_URL_PLACEHOLDER),

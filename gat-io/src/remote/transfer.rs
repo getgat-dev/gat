@@ -49,19 +49,10 @@ impl PreparedRemoteWrite {
     }
 }
 
-/// One object's body, read from its transport frames. Production reads an
-/// [`opendal::BufferStream`]; tests supply their own frames.
-pub struct RemoteRead<S = opendal::BufferStream> {
-    stream: S,
-    pending: opendal::Buffer,
-    emitted_full_chunk: bool,
-    eof: bool,
-}
+/// One object's body, read from the remote in bounded chunks.
+pub struct RemoteRead(Chunks<opendal::BufferStream>);
 
-impl<S> RemoteRead<S>
-where
-    S: futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin,
-{
+impl RemoteRead {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, RemoteError> {
         self.next_into(Vec::new()).await
@@ -70,7 +61,33 @@ where
     /// Read one chunk, reusing a bounded buffer returned by the previous
     /// downstream write. An empty buffer grows only as bytes arrive. A
     /// shorter chunk means EOF was reached, and the next call returns `None`.
-    pub async fn next_into(&mut self, mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, RemoteError> {
+    pub async fn next_into(&mut self, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.0.next_into(bytes).await
+    }
+}
+
+/// Regroups a stream of transport frames into transfer chunks.
+struct Chunks<S> {
+    stream: S,
+    pending: opendal::Buffer,
+    emitted_full_chunk: bool,
+    eof: bool,
+}
+
+impl<S> Chunks<S>
+where
+    S: futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin,
+{
+    const fn new(stream: S) -> Self {
+        Self {
+            stream,
+            pending: opendal::Buffer::new(),
+            emitted_full_chunk: false,
+            eof: false,
+        }
+    }
+
+    async fn next_into(&mut self, mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, RemoteError> {
         check_transfer_buffer(bytes.capacity())?;
         bytes.clear();
         while !self.eof && bytes.len() < TRANSFER_CHUNK_SIZE {
@@ -315,12 +332,7 @@ impl RemoteClient {
             .into_stream(..)
             .await
             .map_err(classify_opendal_error)?;
-        Ok(RemoteRead {
-            stream,
-            pending: opendal::Buffer::new(),
-            emitted_full_chunk: false,
-            eof: false,
-        })
+        Ok(RemoteRead(Chunks::new(stream)))
     }
 
     pub async fn write_object(
@@ -388,7 +400,7 @@ mod tests {
                 .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
                 .await
                 .unwrap();
-            reader.pending = vec![
+            reader.0.pending = vec![
                 bytes::Bytes::from_static(b"first"),
                 bytes::Bytes::from_static(b"second"),
             ]
@@ -409,26 +421,19 @@ mod tests {
     /// would deliver them.
     fn framed(
         frames: &[usize],
-    ) -> RemoteRead<impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin> {
+    ) -> Chunks<impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin> {
         let frames: Vec<_> = frames
             .iter()
             .map(|length| Ok(opendal::Buffer::from(vec![42; *length])))
             .collect();
-        RemoteRead {
-            stream: futures::stream::iter(frames),
-            pending: opendal::Buffer::new(),
-            emitted_full_chunk: false,
-            eof: false,
-        }
+        Chunks::new(futures::stream::iter(frames))
     }
 
     /// Reads every chunk the way the receiver does, handing each chunk back
     /// as the next read's buffer, and returns the chunk lengths and the peak
     /// payload retained across a suspension point.
     fn receive_all(
-        mut reader: RemoteRead<
-            impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin,
-        >,
+        mut reader: Chunks<impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin>,
     ) -> (Vec<usize>, usize) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -445,7 +450,7 @@ mod tests {
                 lengths.push(chunk.len());
                 buffer = chunk;
             }
-            assert!(reader.next().await.unwrap().is_none());
+            assert!(reader.next_into(Vec::new()).await.unwrap().is_none());
             (lengths, peak)
         })
     }
@@ -504,7 +509,7 @@ mod tests {
                     .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
                     .await
                     .unwrap();
-                reader.pending = if segmented {
+                reader.0.pending = if segmented {
                     vec![backing.slice(..17), backing.slice(17..)].into()
                 } else {
                     backing.clone().into()
@@ -513,7 +518,7 @@ mod tests {
                 assert!(!dropped.load(Ordering::Acquire));
                 let chunk = reader.next().await.unwrap().unwrap();
                 assert_eq!(chunk, vec![42; TRANSFER_CHUNK_SIZE]);
-                assert!(reader.pending.is_empty());
+                assert!(reader.0.pending.is_empty());
                 assert!(
                     dropped.load(Ordering::Acquire),
                     "a consumed buffer must not retain backing storage until the next read"
@@ -1106,7 +1111,7 @@ mod tests {
             assert_eq!(bytes, b"payload");
             assert!(bytes.capacity() < 2 * bytes.len());
             assert!(reader.next_into(bytes).await.unwrap().is_none());
-            assert!(reader.eof);
+            assert!(reader.0.eof);
         });
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);

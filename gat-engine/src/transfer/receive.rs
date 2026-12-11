@@ -150,7 +150,7 @@ async fn receive_network(
                         // Unlinking the staged temporary file blocks, so it
                         // runs on the blocking pool, drained even after
                         // cancellation; it fails only at runtime shutdown.
-                        if let Err(_shutdown) = executor.local(move || drop(body)).await {}
+                        executor.local(move || drop(body)).await.ok();
                         return Err(error);
                     }
                 };
