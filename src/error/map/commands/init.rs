@@ -163,7 +163,10 @@ mod tests {
         );
     }
 
+    /// Unix only: Windows reports opening the directory that replaces the
+    /// config file as access denied, a permission failure.
     #[test]
+    #[cfg(unix)]
     fn unavailable_git_config_access_keeps_the_git_operation_code() {
         let tmp = test_support::git_repo_with_initial_commit();
         let config = tmp.path().join(".git/config");

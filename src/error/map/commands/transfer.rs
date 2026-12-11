@@ -783,8 +783,17 @@ mod tests {
     /// A repository tracking `data.bin` through the remote `origin` at
     /// `remote_url`, with its object cache at `cache` and the object not
     /// cached, so a fetch must verify the cache and then open the remote.
+    /// Whether the fetch fixture pushes its object before evicting it from
+    /// the cache.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Remote {
+        Seeded,
+        Empty,
+    }
+
     fn uncached_fetch_fixture(
         remote_url: String,
+        remote: Remote,
         cache: &std::path::Path,
     ) -> (
         ::test_support::TestRepo,
@@ -806,6 +815,18 @@ mod tests {
             &gat_core::progress::NoopProgress,
         )
         .unwrap();
+        if remote == Remote::Seeded {
+            gat_command::push(
+                &repo,
+                gat_command::PushRequest {
+                    selection: None,
+                    remote: None,
+                    source: gat_command::PushSource::Current,
+                },
+                &gat_core::progress::NoopProgress,
+            )
+            .unwrap();
+        }
         let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
         let cache_root = gat_engine::test_support::cache_root(&repo);
         cache_root.make_object_writable_for_test(&oid).unwrap();
@@ -826,9 +847,11 @@ mod tests {
         .unwrap_err()
     }
 
-    /// A cache that cannot verify the object a fetch needs (its cache shard
-    /// is a regular file) fails as the transfer's own cache failure, naming
-    /// the object while the cache's physical path stays technical.
+    /// A cache that cannot hold the object a fetch needs (its cache shard is
+    /// a regular file) fails as the transfer's own cache failure, naming the
+    /// object while the cache's physical path stays technical. The remote
+    /// holds the object: Windows reports the shard lookup as not found, so
+    /// the failure surfaces when the downloaded object is stored.
     #[test]
     fn fetch_cache_failure_names_the_object_and_hides_the_cache_path() {
         const SENTINEL: &str = "SENTINEL-receive-cache-root";
@@ -838,8 +861,11 @@ mod tests {
         let remote = tempfile::tempdir().unwrap();
         let cache_parent = tempfile::tempdir().unwrap();
         let cache = cache_parent.path().join(SENTINEL);
-        let (_tmp, repo, oid) =
-            uncached_fetch_fixture(gat_io::remote_file_url_for_test(remote.path()), &cache);
+        let (_tmp, repo, oid) = uncached_fetch_fixture(
+            gat_io::remote_file_url_for_test(remote.path()),
+            Remote::Seeded,
+            &cache,
+        );
         let shard = gat_engine::test_support::cache_root(&repo)
             .object_path_for_test(&oid)
             .parent()
@@ -943,7 +969,7 @@ mod tests {
         gat_engine::initialize_backends();
         let endpoint = ForbiddingEndpoint::new(SENTINEL);
         let cache = tempfile::tempdir().unwrap();
-        let (_tmp, repo, _) = uncached_fetch_fixture(endpoint.url(), cache.path());
+        let (_tmp, repo, _) = uncached_fetch_fixture(endpoint.url(), Remote::Empty, cache.path());
 
         let error = fetch_error(&repo);
         assert!(

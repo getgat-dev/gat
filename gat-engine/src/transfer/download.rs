@@ -690,6 +690,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn fs_verifications() -> usize {
         gat_io::cache_proof_test_support::snapshot().fs_verifications
     }
@@ -701,7 +702,11 @@ mod tests {
     /// object's cache failure. Once cancellation is observed, the pass stops:
     /// nothing further is verified and the outcome is cancellation, not the
     /// broken object's failure.
+    ///
+    /// Unix only: the shard obstruction fails lookup with `ENOTDIR`, while
+    /// Windows reports the object as missing, so no verification fails.
     #[test]
+    #[cfg(unix)]
     fn cancellation_stops_the_single_object_reverification_pass() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
