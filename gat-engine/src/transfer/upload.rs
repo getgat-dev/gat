@@ -116,7 +116,16 @@ impl std::fmt::Display for UploadError {
             Self::Identity(source) => std::fmt::Display::fmt(source, f),
             Self::Cancelled => f.write_str("transfer cancelled"),
             Self::Cleanup { primary, .. } | Self::FileCleanup { primary, .. } => primary.fmt(f),
-            Self::FileWrite { .. } => f.write_str("file upload failed"),
+            Self::FileWrite {
+                remote_name,
+                route,
+                path,
+                ..
+            } => {
+                f.write_str("could not write the file upload to ")?;
+                super::write_remote_context(f, remote_name, route.as_ref())?;
+                write!(f, " for `{path}`")
+            }
             Self::CacheVerification { path, .. } => {
                 write!(f, "could not verify the cached object for `{path}`")
             }
