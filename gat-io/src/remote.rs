@@ -746,6 +746,32 @@ impl RemoteClient {
         self.backend.file_root.is_none()
     }
 
+    /// A file remote's root must be a directory, or not exist yet because
+    /// publication creates it. Checking it once when the remote opens keeps
+    /// a misconfigured root from surfacing per object, where Unix reports
+    /// "not a directory" beneath it and Windows reports every object missing.
+    ///
+    /// # Errors
+    /// A root that is not a directory, or whose metadata cannot be read.
+    pub fn check_file_root(&self) -> Result<(), RemoteError> {
+        let Some(root) = &self.backend.file_root else {
+            return Ok(());
+        };
+        let context = "file remote root check failed";
+        match std::fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(classify_file_io_error(
+                std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    "file remote root is not a directory",
+                ),
+                context,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(classify_file_io_error(error, context)),
+        }
+    }
+
     /// Runs `OpenDAL`'s root listing check within one total budget, including
     /// request admission and retries. Cancellation discards the entire lister.
     pub async fn check(&self, budget: std::time::Duration) -> Result<(), RemoteError> {

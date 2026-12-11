@@ -1005,6 +1005,25 @@ mod tests {
         }
     }
 
+    /// A root that is a directory or does not exist yet is ready; a root
+    /// that is a regular file fails the same way on every platform.
+    #[test]
+    fn file_root_check_rejects_only_a_root_that_is_not_a_directory() {
+        super::super::initialize_backends();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let open =
+            |root: &Path| RemoteClient::open_for_test(&super::super::file_url(root)).unwrap();
+        open(tmp.path()).check_file_root().unwrap();
+        open(&tmp.path().join("created-on-first-push"))
+            .check_file_root()
+            .unwrap();
+        let file = tmp.path().join("regular-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert!(open(&file).check_file_root().is_err());
+    }
+
     #[test]
     fn file_remotes_prepare_only_admitted_file_transfers() {
         super::super::initialize_backends();

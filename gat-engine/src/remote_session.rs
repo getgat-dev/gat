@@ -239,6 +239,14 @@ impl RemoteSession {
         })?;
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_open(catalog.name(id).as_ref());
+        client
+            .check_file_root()
+            .map_err(|source| RemoteSessionError::Open {
+                source: Arc::new(crate::remote_open::RemoteOpenError::from_io(
+                    template,
+                    source.into(),
+                )),
+            })?;
         if client.requires_readiness() {
             let budget = self.options.readiness_timeout.duration();
             if let Some(progress) = progress {
