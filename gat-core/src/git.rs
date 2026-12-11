@@ -206,27 +206,17 @@ impl GitCommitId {
     /// characters selects SHA-1, 64 selects SHA-256) directly into the
     /// fixed byte array its length selects -- no intermediate `Vec<u8>`
     /// allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitCommitIdError::InvalidLength`] for any length other than
+    /// 40 or 64, and [`GitCommitIdError::InvalidHexDigit`] for a character
+    /// outside `0-9a-f`.
     pub fn parse_hex(raw: &str) -> Result<Self, GitCommitIdError> {
-        const fn hex_digit(b: u8) -> Option<u8> {
-            match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                _ => None,
-            }
-        }
         fn decode<const N: usize>(raw: &str) -> Result<[u8; N], GitCommitIdError> {
-            let bytes = raw.as_bytes();
-            let mut out = [0u8; N];
-            for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-                let hi = hex_digit(chunk[0]).ok_or_else(|| GitCommitIdError::InvalidHexDigit {
-                    raw: raw.to_string(),
-                })?;
-                let lo = hex_digit(chunk[1]).ok_or_else(|| GitCommitIdError::InvalidHexDigit {
-                    raw: raw.to_string(),
-                })?;
-                out[i] = (hi << 4) | lo;
-            }
-            Ok(out)
+            crate::hex::decode(raw.as_bytes()).ok_or_else(|| GitCommitIdError::InvalidHexDigit {
+                raw: raw.to_string(),
+            })
         }
 
         match raw.len() {
@@ -241,16 +231,12 @@ impl GitCommitId {
 
     /// One stack encoding shared by display and serialization.
     fn encoded(&self) -> HexBuf {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bytes = self.as_bytes();
         let mut out = HexBuf {
             buf: [0; 64],
             len: 2 * bytes.len(),
         };
-        for (byte, pair) in bytes.iter().zip(out.buf.as_chunks_mut::<2>().0) {
-            pair[0] = HEX[usize::from(byte >> 4)];
-            pair[1] = HEX[usize::from(byte & 15)];
-        }
+        crate::hex::encode_into(bytes, &mut out.buf);
         out
     }
 }

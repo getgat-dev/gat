@@ -10,24 +10,32 @@ pub use gat_io::{
     WorktreeEntryKind as EntryKind, WorktreePathError,
 };
 
+/// Failure while removing working-tree files and pruning emptied directories.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoveError {
     #[error(transparent)]
     Path(#[from] WorktreePathError),
     #[error("could not remove `{path}` from the working tree")]
     Delete {
-        path: String,
+        path: GatPath,
         #[source]
         source: std::io::Error,
     },
     #[error("could not remove directory `{path}`")]
     Prune {
-        path: String,
+        path: GatPath,
         #[source]
         source: std::io::Error,
     },
 }
 
+/// Classifies the working-tree entry at `path` without following a leaf
+/// symlink.
+///
+/// # Errors
+///
+/// Fails when `path` is not materializable on this host, crosses a symlinked
+/// ancestor, or cannot be inspected.
 pub fn inspect_read_path(
     repo: &Repository,
     path: &GatPath,
@@ -35,10 +43,23 @@ pub fn inspect_read_path(
     repo.worktree_client().inspect(path)
 }
 
+/// Checks that `path` may be created, replaced, or removed inside the
+/// working tree.
+///
+/// # Errors
+///
+/// Fails when `path` is not materializable on this host or crosses a
+/// symlinked ancestor.
 pub fn validate_mutation_path(repo: &Repository, path: &GatPath) -> Result<(), WorktreePathError> {
     repo.worktree_client().validate_mutation(path)
 }
 
+/// Validates every path as [`validate_mutation_path`] does, checking shared
+/// parents once.
+///
+/// # Errors
+///
+/// Returns the first failure in input order.
 pub fn validate_mutation_paths(
     repo: &Repository,
     paths: &[GatPath],
@@ -46,10 +67,21 @@ pub fn validate_mutation_paths(
     repo.worktree_client().validate_mutations(paths)
 }
 
+/// Rejects paths reserved for repository infrastructure (`.git`, `.gat`,
+/// `gat.lock`, `gat.yaml`).
+///
+/// # Errors
+///
+/// Fails when `path` names repository infrastructure.
 pub fn reject_infrastructure_path(path: &GatPath) -> Result<(), WorktreePathError> {
     gat_io::WorktreeClient::reject_infrastructure(path)
 }
 
+/// Classifies what currently occupies a move destination.
+///
+/// # Errors
+///
+/// Fails when `path` is not a valid mutation target or cannot be inspected.
 pub fn inspect_move_destination(
     repo: &Repository,
     path: &GatPath,
@@ -57,6 +89,12 @@ pub fn inspect_move_destination(
     repo.worktree_client().inspect_destination(path)
 }
 
+/// Moves `src` to `dst`, returning a receipt that commits or rolls back the
+/// move.
+///
+/// # Errors
+///
+/// Fails when either path is invalid or the rename fails.
 pub fn move_path(
     repo: &Repository,
     src: &GatPath,
@@ -65,6 +103,16 @@ pub fn move_path(
     repo.worktree_client().move_path(src, dst)
 }
 
+/// Removes `paths` from the working tree, then prunes directories emptied by
+/// those removals. A file that is already gone (absent, replaced by a
+/// directory, or beneath a non-directory ancestor) is skipped, and whatever
+/// replaced it is left untouched.
+///
+/// # Errors
+///
+/// Every removal is attempted before the first failure in input order is
+/// returned; a failure skips pruning and may leave some files removed.
+/// Pruning fails when an emptied directory cannot be removed.
 pub fn remove_and_prune(repo: &Repository, paths: &[GatPath]) -> Result<(), RemoveError> {
     repo.worktree_client()
         .remove_and_prune(paths)
@@ -73,17 +121,16 @@ pub fn remove_and_prune(repo: &Repository, paths: &[GatPath]) -> Result<(), Remo
             gat_io::RemovePathError::Delete { path, source } => {
                 RemoveError::Delete { path, source }
             }
-            gat_io::RemovePathError::Prune(source) => RemoveError::Prune {
-                path: source.path.display().to_string(),
-                source: source.source,
-            },
+            gat_io::RemovePathError::Prune(gat_io::PruneError { path, source }) => {
+                RemoveError::Prune { path, source }
+            }
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_harness::test_repo;
+    use crate::test_harness::{repository, test_repo};
 
     fn gp(path: &str) -> GatPath {
         GatPath::parse_canonical(path).unwrap()
@@ -92,9 +139,7 @@ mod tests {
     #[test]
     fn inspection_returns_semantic_kind_without_exposing_a_physical_path() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("file.bin"), b"payload").unwrap();
 
         assert_eq!(
@@ -110,9 +155,7 @@ mod tests {
     #[test]
     fn move_and_remove_delegate_through_repository_relative_paths() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
 
         move_path(&repo, &gp("a.bin"), &gp("nested/b.bin"))
@@ -131,9 +174,7 @@ mod tests {
     #[test]
     fn rollback_failure_preserves_engine_error_classification() {
         let tmp = test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = repository(tmp.path());
 
         std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
         let pending = move_path(&repo, &gp("a.bin"), &gp("moved.bin")).unwrap();

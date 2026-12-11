@@ -4,18 +4,27 @@
 /// or opened. Classification contains no resolved endpoint values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteOpenFailureKind {
-    NonUnicodeVariable { name: crate::EnvironmentName },
+    NonUnicodeVariable {
+        name: crate::EnvironmentName,
+    },
     InvalidInterpolation,
-    MissingVariable { name: crate::EnvironmentName },
+    MissingVariable {
+        name: crate::EnvironmentName,
+    },
     MalformedUrl,
     UnsupportedBackend,
-    InvalidFileRemotePath { hint: &'static str },
+    InvalidFileRemote {
+        reason: gat_io::InvalidFileRemoteReason,
+    },
+    FileOnlyOption,
     DisallowedScheme,
     UnsupportedCapability,
     PermissionDenied,
     NotFound,
     Unavailable,
-    ReadinessTimedOut { budget: std::time::Duration },
+    ReadinessTimedOut {
+        budget: std::time::Duration,
+    },
     OperationFailed,
 }
 
@@ -49,9 +58,10 @@ impl RemoteOpenError {
             OpenRemoteError::Remote(remote) => match remote {
                 RemoteError::MalformedUrl { .. } => RemoteOpenFailureKind::MalformedUrl,
                 RemoteError::UnsupportedScheme { .. } => RemoteOpenFailureKind::UnsupportedBackend,
-                RemoteError::InvalidFileRemotePath { hint } => {
-                    RemoteOpenFailureKind::InvalidFileRemotePath { hint }
+                RemoteError::InvalidFileRemote { reason } => {
+                    RemoteOpenFailureKind::InvalidFileRemote { reason: *reason }
                 }
+                RemoteError::FileOnlyOption => RemoteOpenFailureKind::FileOnlyOption,
                 RemoteError::DisallowedScheme => RemoteOpenFailureKind::DisallowedScheme,
                 RemoteError::UnsupportedCapability { .. } => {
                     RemoteOpenFailureKind::UnsupportedCapability

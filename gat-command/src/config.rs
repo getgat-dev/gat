@@ -10,6 +10,9 @@ use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
+/// Deprecated spelling accepted for [`SettingKey::GitIgnorePatterns`].
+const IGNORE_PATTERNS_ALIAS: &str = "git.exclude_patterns";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigAction {
     Get,
@@ -37,9 +40,13 @@ impl ConfigRequest {
         }
     }
     pub fn from_raw(key: String, action: ConfigAction, scope: ConfigScope) -> Result<Self> {
-        let alias = key == "git.exclude_patterns";
-        let Some(key_value) = SettingKey::parse(if alias { "git.ignore_patterns" } else { &key })
-        else {
+        let alias = key == IGNORE_PATTERNS_ALIAS;
+        let parsed = if alias {
+            Some(SettingKey::GitIgnorePatterns)
+        } else {
+            SettingKey::parse(&key)
+        };
+        let Some(key_value) = parsed else {
             if let Some(resource) = ConfigResource::from_key(&key) {
                 return Err(ConfigError::ManagedResource {
                     key,
@@ -143,11 +150,7 @@ impl From<RepositoryError> for ConfigError {
     }
 }
 
-pub fn config(repo: &Repository, request: ConfigRequest) -> Result<ConfigOutcome> {
-    config_with_lifecycle_observer(repo, request, &|_| {})
-}
-
-pub fn config_with_lifecycle_observer(
+pub fn config(
     repo: &Repository,
     request: ConfigRequest,
     observe: &dyn Fn(Surface<'_>),
@@ -158,7 +161,7 @@ pub fn config_with_lifecycle_observer(
     if request.alias {
         observe(Surface::ConfigAlias {
             canonical: key.as_str(),
-            alias: "git.exclude_patterns",
+            alias: IGNORE_PATTERNS_ALIAS,
         });
     }
     let (value, source) = match &request.action {
@@ -301,7 +304,7 @@ mod tests {
         let (_temp, repo) = repository();
         let before_loads = gat_engine::test_support::config_loads();
 
-        let outcome = config(&repo, request("cache.location", ConfigAction::Get)).unwrap();
+        let outcome = config(&repo, request("cache.location", ConfigAction::Get), &|_| {}).unwrap();
 
         assert!(matches!(
             outcome,
@@ -318,7 +321,7 @@ mod tests {
         let (_temp, repo) = repository();
         let before = gat_engine::test_support::config_loads();
 
-        config_with_lifecycle_observer(
+        config(
             &repo,
             request("cache.ingest_strategy", ConfigAction::Get),
             &|_| {},
@@ -339,6 +342,7 @@ mod tests {
                 "sync.auto_fetch",
                 ConfigAction::Set(vec!["true".to_string()]),
             ),
+            &|_| {},
         )
         .unwrap();
 
@@ -349,7 +353,7 @@ mod tests {
     fn deprecated_ignore_alias_persists_and_reports_the_canonical_key() {
         let (_temp, repo) = repository();
         let aliases = std::cell::Cell::new(0);
-        let outcome = config_with_lifecycle_observer(
+        let outcome = config(
             &repo,
             request(
                 "git.exclude_patterns",

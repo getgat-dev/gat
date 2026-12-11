@@ -178,21 +178,18 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 validate_remote_exists(&layers, remote)?;
             }
             let mut cfg = layers.scoped(scope).clone();
-            let existing = cfg
+            let route = cfg
                 .routes
                 .by_name
-                .get(&name)
-                .cloned()
+                .get_mut(&name)
                 .ok_or_else(|| RouteError::NotFound { name: name.clone() })?;
-            let path = path.unwrap_or(existing.path);
-            let remote = remote.unwrap_or(existing.remote);
-            cfg.routes.by_name.insert(
-                name.clone(),
-                RouteConfig {
-                    path: path.clone(),
-                    remote: remote.clone(),
-                },
-            );
+            if let Some(path) = path {
+                route.path = path;
+            }
+            if let Some(remote) = remote {
+                route.remote = remote;
+            }
+            let RouteConfig { path, remote } = route.clone();
             edit.commit(&layers, &cfg, scope)?;
             Ok(RouteOutcome::Updated { name, path, remote })
         }

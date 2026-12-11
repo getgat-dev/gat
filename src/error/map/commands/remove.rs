@@ -3,6 +3,7 @@
 use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::RemoveError;
+use gat_engine::WorktreeRemoveError;
 
 impl From<RemoveError> for Failure {
     fn from(err: RemoveError) -> Self {
@@ -14,47 +15,26 @@ impl From<RemoveError> for Failure {
             RemoveError::Acquisition(source) => (*source).into(),
             RemoveError::PathPolicy(source) => source.into(),
             RemoveError::RepositoryMutation(source) => (*source).into(),
-            RemoveError::Cleanup(source) => {
-                let failure = match *source {
-                    gat_engine::WorktreeRemoveError::Path(source) => source.into(),
-                    error @ (gat_engine::WorktreeRemoveError::Delete { .. }
-                    | gat_engine::WorktreeRemoveError::Prune { .. }) => {
-                        let (path, source, summary) = match &error {
-                            gat_engine::WorktreeRemoveError::Delete { path, source } => {
-                                (path, source, "Could not delete a working-tree file")
-                            }
-                            gat_engine::WorktreeRemoveError::Prune { path, source } => (
-                                path,
-                                source,
-                                "Could not prune an empty working-tree directory",
-                            ),
-                            gat_engine::WorktreeRemoveError::Path(_) => unreachable!(),
-                        };
-                        let code = super::super::io_code(source);
-                        Self::infrastructure(
-                            Diagnostic::new(code, summary).with_subject(UserLine::path_text(path)),
-                            error,
-                        )
-                    }
-                };
-                after_publication(
-                    failure,
-                    "Working-tree cleanup failed; some selected files or empty directories may remain. Materialized ownership and Git exclusions have not been updated.",
-                )
-            }
+            RemoveError::Cleanup(source) => after_publication(
+                cleanup_failure(*source),
+                "Working-tree cleanup failed; some selected files or empty directories may \
+                 remain. Materialized ownership and Git exclusions have not been updated.",
+            ),
             RemoveError::ForgetMaterialized { cached, source } => {
-                let mut failure = after_publication(
+                let failure = after_publication(
                     (*source).into(),
                     "Materialized ownership cleanup failed; Git exclusions have not been updated.",
                 );
-                if cached {
-                    *failure.diagnostic = failure.diagnostic.with_hint(UserLine::compose([
+                if !cached {
+                    return failure;
+                }
+                failure.map_diagnostic(|diagnostic| {
+                    diagnostic.with_hint(UserLine::compose([
                         UserLine::authored("Preserve the retained files before running "),
                         UserLine::authored("`gat sync`").unbroken(),
                         UserLine::authored(": stale ownership may cause sync to delete them."),
-                    ]));
-                }
-                failure
+                    ]))
+                })
             }
             RemoveError::SyncExcludes(source) => after_publication(
                 (*source).into(),
@@ -64,21 +44,54 @@ impl From<RemoveError> for Failure {
     }
 }
 
-fn after_publication(mut failure: Failure, stage: &'static str) -> Failure {
-    // Earlier path diagnostics may suggest retrying; that cannot resume rm.
-    failure.diagnostic.hints.clear();
-    *failure.diagnostic = failure.diagnostic
-        .with_detail("Removals were already published to gat.lock; the selected paths are no longer tracked.")
-        .with_detail(stage)
-        .with_hint(UserLine::compose([UserLine::authored("Repeating the same "), UserLine::authored("`gat rm`").unbroken(), UserLine::authored(" does not resume cleanup for these paths. Inspect the remaining files and metadata before further cleanup.")]));
-    failure
+fn cleanup_failure(error: WorktreeRemoveError) -> Failure {
+    let (path, source, summary) = match error {
+        WorktreeRemoveError::Path(source) => return source.into(),
+        WorktreeRemoveError::Delete {
+            ref path,
+            ref source,
+        } => (path, source, "Could not delete a working-tree file"),
+        WorktreeRemoveError::Prune {
+            ref path,
+            ref source,
+        } => (
+            path,
+            source,
+            "Could not prune an empty working-tree directory",
+        ),
+    };
+    let diagnostic = Diagnostic::new(super::super::io_code(source), summary)
+        .with_subject(UserLine::gat_path(path));
+    Failure::with_source(diagnostic, error)
+}
+
+/// Rewords a failure that happened after removals were published: earlier
+/// hints may suggest retrying, which cannot resume `gat rm`.
+fn after_publication(failure: Failure, stage: &'static str) -> Failure {
+    failure.map_diagnostic(|diagnostic| {
+        diagnostic
+            .without_hints()
+            .with_detail(
+                "Removals were already published to gat.lock; the selected paths are no longer \
+                 tracked.",
+            )
+            .with_detail(stage)
+            .with_hint(UserLine::compose([
+                UserLine::authored("Repeating the same "),
+                UserLine::authored("`gat rm`").unbroken(),
+                UserLine::authored(
+                    " does not resume cleanup for these paths. Inspect the remaining files and \
+                     metadata before further cleanup.",
+                ),
+            ]))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
-    use gat_engine::{RepositoryMutationError, WorktreeRemoveError};
+    use gat_engine::RepositoryMutationError;
 
     const SENTINEL: &str = "SENTINEL_LOW_LEVEL_REMOVE_DETAIL";
 
@@ -110,7 +123,9 @@ mod tests {
             (std::io::ErrorKind::Other, ErrorCode::FilesystemUnavailable),
         ] {
             for prune in [false, true] {
-                let path = "unsafe\n\u{1b}[31m.bin".to_owned();
+                let path =
+                    gat_core::lexical_path::GatPath::parse_canonical("unsafe\n\u{1b}[31m.bin")
+                        .unwrap();
                 let source = std::io::Error::new(kind, SENTINEL);
                 let error = if prune {
                     WorktreeRemoveError::Prune { path, source }

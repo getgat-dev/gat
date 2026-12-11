@@ -6,50 +6,20 @@
 //! and root diagnostic mapping, independent of the lower-layer technical
 //! source retained internally.
 
-use crate::common::{assert_ok, commit_all, gat, git, init_repo, stderr};
-use crate::support::remote_url;
-
-/// Substrings that would indicate a low-level `opendal`/backend internal
-/// detail leaked into a user-facing diagnostic, rather than the
-/// sanitized, semantic wording `RemoteError`'s variants produce. Kept
-/// deliberately narrow (case-sensitive backend/crate identifiers) so this
-/// doesn't false-positive on ordinary English words like "unexpected".
-const FORBIDDEN_INTERNAL_WORDING: &[&str] = &["opendal", "ErrorKind", "backtrace", "panicked at"];
-
-fn assert_no_internal_wording(err: &str) {
-    for needle in FORBIDDEN_INTERNAL_WORDING {
-        assert!(
-            !err.contains(needle),
-            "stderr must never contain raw backend/internal wording ({needle:?}): {err}"
-        );
-    }
-}
-
-/// Unix filesystem permission bits are silently ignored by the root user
-/// (and sometimes inside certain sandboxes), which would make the
-/// permission-denial scenarios below spuriously pass/fail rather than
-/// exercise the intended failure path. Detected empirically instead of
-/// checking effective UID (avoiding a new `libc`/`nix` dependency for
-/// this one thing): chmod a scratch directory read-only and see whether
-/// a write into it is actually rejected.
 #[cfg(unix)]
-fn permission_denial_is_enforced() -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    let probe = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
-    // Restore so the tempdir can be cleaned up by its `Drop` impl.
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    blocked
-}
+use crate::common::git;
+use crate::common::{
+    add_default_file_remote, assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok,
+    commit_all, gat, init_repo, stderr,
+};
+use test_support::file_remote_url;
 
 /// A remote root nested underneath what is, on disk, actually a *file*
 /// (not a directory) can never be reached: the parent path segment itself
 /// isn't a directory, so no amount of retrying makes it valid. This is
 /// the "unreachable file remote" scenario, characterized here at `remote
-/// add` time -- `build_remote`'s own validation already
-/// rejects this eagerly, before any push/fetch is ever attempted.
+/// add` time, whose validation rejects this eagerly, before any
+/// push/fetch is ever attempted.
 #[test]
 fn adding_an_unreachable_file_remote_fails_cleanly() {
     let tmp = init_repo();
@@ -61,19 +31,22 @@ fn adding_an_unreachable_file_remote_fails_cleanly() {
 
     let out = gat(
         dir,
-        &["remote", "add", "origin", &remote_url(&unreachable_root)],
+        &[
+            "remote",
+            "add",
+            "origin",
+            &file_remote_url(&unreachable_root),
+        ],
     );
     assert!(
         !out.status.success(),
         "adding an unreachable file remote must fail"
     );
-    let err = stderr(&out);
-    assert!(!err.is_empty(), "expected an error message on stderr");
     assert!(
-        !err.contains("panicked at"),
-        "must fail cleanly, not panic: {err}"
+        !stderr(&out).is_empty(),
+        "expected an error message on stderr"
     );
-    assert_no_internal_wording(&err);
+    assert_no_low_level_error_leak(&out, &[]);
 }
 
 /// A remote that was configured and reachable, then had its entire
@@ -87,17 +60,7 @@ fn push_to_since_removed_remote_directory_fails_cleanly() {
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -116,25 +79,22 @@ fn push_to_since_removed_remote_directory_fails_cleanly() {
         !out.status.success(),
         "push to a since-removed remote directory must fail"
     );
-    let err = stderr(&out);
-    assert!(!err.is_empty(), "expected an error message on stderr");
     assert!(
-        !err.contains("panicked at"),
-        "must fail cleanly, not panic: {err}"
+        !stderr(&out).is_empty(),
+        "expected an error message on stderr"
     );
-    assert_no_internal_wording(&err);
+    assert_no_low_level_error_leak(&out, &[]);
 }
 
 /// A remote directory that exists but denies write access characterizes
-/// "remote permission failure where testable" -- skipped when running as
-/// root (`euid == 0`), since root bypasses Unix permission bits entirely
-/// and the scenario simply cannot be exercised in that environment.
+/// "remote permission failure where testable" -- skipped where Unix
+/// permission bits are not enforced (for example, when running as root).
 #[test]
 #[cfg(unix)]
 fn push_to_permission_denied_remote_fails_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }
@@ -143,17 +103,7 @@ fn push_to_permission_denied_remote_fails_cleanly() {
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -172,13 +122,11 @@ fn push_to_permission_denied_remote_fails_cleanly() {
         !out.status.success(),
         "push to a permission-denied remote must fail"
     );
-    let err = stderr(&out);
-    assert!(!err.is_empty(), "expected an error message on stderr");
     assert!(
-        !err.contains("panicked at"),
-        "must fail cleanly, not panic: {err}"
+        !stderr(&out).is_empty(),
+        "expected an error message on stderr"
     );
-    assert_no_internal_wording(&err);
+    assert_no_low_level_error_leak(&out, &[]);
 }
 
 /// An object the lockfile references but that is not
@@ -193,17 +141,7 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -217,23 +155,23 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
     assert_ok(&out, "gat push");
     let err = stderr(&out);
     assert!(
-        err.contains("big.bin"),
+        err.contains("big.bin") && err.contains("not in cache"),
         "expected the skipped item's path named on stderr: {err}"
     );
-    assert_no_internal_wording(&err);
+    assert_no_low_level_error_leak(&out, &[]);
 }
 
 /// A local cache directory that cannot be written to characterizes
 /// "failed local cache write": `fetch` must report this as a clean,
 /// local-filesystem failure -- distinct from any remote-side failure --
-/// rather than a raw `std::io::Error`/panic. Skipped when running as
-/// root, for the same reason as the permission-denied-remote scenario.
+/// rather than a raw `std::io::Error`/panic. Skipped where permission bits
+/// are not enforced, like the permission-denied-remote scenario.
 #[test]
 #[cfg(unix)]
 fn fetch_with_unwritable_local_cache_fails_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }
@@ -242,17 +180,7 @@ fn fetch_with_unwritable_local_cache_fails_cleanly() {
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -291,22 +219,17 @@ fn fetch_with_unwritable_local_cache_fails_cleanly() {
         !out.status.success(),
         "fetch with an unwritable local cache directory must fail"
     );
-    let err = stderr(&out);
-    assert!(!err.is_empty(), "expected an error message on stderr");
     assert!(
-        !err.contains("panicked at"),
-        "must fail cleanly, not panic: {err}"
+        !stderr(&out).is_empty(),
+        "expected an error message on stderr"
     );
-    assert_no_internal_wording(&err);
+    assert_no_low_level_error_leak(&out, &[]);
 }
 
 /// A remote URL with an embedded secret (here, a query-string token) must
-/// never have that secret echoed back on stderr, even when the URL itself
-/// is invalid/unreachable -- `remote add`'s own `build_remote` validation
-/// is what's exercised here, since it's the earliest point
-/// such a URL is rejected. Uses an unsupported scheme (`ftp://`, no
-/// network I/O ever attempted) rather than `http(s)://`, matching the
-/// existing unit-level secret-redaction tests in `gat-io/src/remote.rs`.
+/// never have that secret echoed back, even when `remote add` rejects the
+/// URL. The unsupported `ftp://` scheme fails validation before any
+/// network I/O is attempted.
 #[test]
 fn remote_add_with_embedded_secret_never_leaks_it_on_failure() {
     let tmp = init_repo();
@@ -316,38 +239,22 @@ fn remote_add_with_embedded_secret_never_leaks_it_on_failure() {
     let url = format!("ftp://host/path?token={secret}");
 
     let out = gat(dir, &["remote", "add", "origin", &url]);
-    // Whether this specific URL is accepted or rejected at `add` time is
-    // not the point of this test (that's `build_remote`'s own concern,
-    // already unit-tested in `gat-io/src/remote.rs`); what matters here
-    // is that *if* it fails, the secret is never in the failure text.
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let err = stderr(&out);
-    assert!(
-        !err.contains(secret),
-        "a remote URL's embedded secret must never appear on stderr: {err}"
-    );
+    assert!(err.contains("Unsupported remote scheme"), "{err}");
+    assert!(err.contains("token=REDACTED"), "{err}");
+    assert_no_secret_leak(&out, &[secret]);
 }
 
-/// Sanity check that `push`/`fetch`'s successful path (via the file
-/// backend) never mentions `opendal` either
-/// -- the absence-of-internal-wording assertion should hold on the happy
-/// path's own (empty) stderr too, not just on failures.
+/// `push`/`fetch`'s successful path (via the file backend) never mentions
+/// backend internals either.
 #[test]
 fn successful_push_and_fetch_never_mention_backend_internals_on_stderr() {
     let tmp = init_repo();
     let dir = tmp.path();
     let remote_dir = tempfile::tempdir().unwrap();
 
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
@@ -355,12 +262,12 @@ fn successful_push_and_fetch_never_mention_backend_internals_on_stderr() {
 
     let push_out = gat(dir, &["push"]);
     assert_ok(&push_out, "gat push");
-    assert_no_internal_wording(&stderr(&push_out));
+    assert_no_low_level_error_leak(&push_out, &[]);
 
     std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
     let fetch_out = gat(dir, &["fetch"]);
     assert_ok(&fetch_out, "gat fetch");
-    assert_no_internal_wording(&stderr(&fetch_out));
+    assert_no_low_level_error_leak(&fetch_out, &[]);
 }
 
 #[test]
@@ -379,8 +286,8 @@ fn invalid_network_settings_fail_before_any_repository_work() {
             err.contains("GAT_NETWORK_READINESS_TIMEOUT_SECONDS"),
             "{err}"
         );
-        assert!(!err.contains("SYNTHETIC-SECRET"), "{err}");
-        assert_no_internal_wording(&err);
+        assert_no_secret_leak(&out, &["SYNTHETIC-SECRET"]);
+        assert_no_low_level_error_leak(&out, &[]);
     }
     assert_ok(
         &gat_with_env(tmp.path(), &["--help"], &env),
@@ -388,8 +295,9 @@ fn invalid_network_settings_fail_before_any_repository_work() {
     );
 }
 
+/// Unrecognized `GAT_*` variables are not settings and are ignored.
 #[test]
-fn removed_timeout_name_has_no_effect() {
+fn unrecognized_gat_environment_variables_are_ignored() {
     use crate::common::gat_with_env;
     let tmp = init_repo();
     assert_ok(
@@ -398,6 +306,6 @@ fn removed_timeout_name_has_no_effect() {
             &["status"],
             &[("GAT_CONNECT_TIMEOUT", Some("invalid"))],
         ),
-        "removed timeout ignored",
+        "unrecognized variable ignored",
     );
 }

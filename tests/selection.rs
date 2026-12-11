@@ -1,9 +1,11 @@
 //! Shared default selection across command workflows, independent of the CLI.
+mod common;
+
 use gat_command::{
     DiffOutcome, DiffRequest, DiffTarget, FetchRequest, FetchSource, HookRequest, LsFilesRequest,
     PullRequest, PushRequest, PushSource, RemoteStatusRequest, SelectionScope, StatusOutcome,
-    StatusRequest, SyncRequest, diff, fetch, hook, ls_files, pull, push, remote_status, status,
-    sync,
+    StatusRequest, SyncRequest, diff, fetch, hook, pull, push, remote_status, status, sync,
+    visit_ls_files,
 };
 use gat_core::config::{Config, SelectionConfig};
 use gat_core::globs::GatGlobPattern;
@@ -14,14 +16,10 @@ use test_support::{add, git_repo_with_initial_commit, remote_add_with_default};
 use test_support_git::commit_all;
 
 #[test]
-fn seven_commands_and_hooks_share_defaults_and_explicit_root_replaces_them() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _guard = runtime.enter();
-    gat_engine::initialize_backends();
+fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_replaces_it() {
+    common::enter_remote_runtime!();
     let temp = git_repo_with_initial_commit();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = ::test_support::repository(temp.path());
     let paths = ["models/a.bin", "models/experimental/b.bin", "archive/c.bin"];
     for path in paths {
         let dest = temp.path().join(path);
@@ -49,16 +47,18 @@ fn seven_commands_and_hooks_share_defaults_and_explicit_root_replaces_them() {
         (None, 1, SelectionScope::Configured),
         (Some(root.clone()), 3, SelectionScope::Unrestricted),
     ] {
-        let listed = ls_files(
+        let mut listed = Vec::new();
+        let listed_scope = visit_ls_files(
             &repo,
             LsFilesRequest {
                 selection: selection.clone(),
             },
             &NoopProgress,
+            |path| listed.push(path),
         )
         .unwrap();
-        assert_eq!(listed.paths.len(), count);
-        assert_eq!(listed.scope, scope);
+        assert_eq!(listed.len(), count);
+        assert_eq!(listed_scope, scope);
         let StatusOutcome::WorkingTree {
             rows,
             scope: status_scope,
@@ -69,7 +69,7 @@ fn seven_commands_and_hooks_share_defaults_and_explicit_root_replaces_them() {
         };
         assert_eq!(
             rows.into_iter().map(|row| row.path).collect::<Vec<_>>(),
-            listed.paths
+            listed
         );
         assert_eq!(status_scope, scope);
     }

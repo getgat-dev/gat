@@ -1,372 +1,881 @@
-use super::{cache_io_kind, diagnostic_remote};
+//! The streaming download coordinator behind `fetch`.
+//!
+//! Admitted objects are verified against the cache in batches on the
+//! coordinator; misses queue for download and run as spawned tasks. A batch
+//! is verified when the coordinator would otherwise block on a full span,
+//! when it drains, after a failure, or, while downloads run or wait, once
+//! [`ACTIVE_VERIFY_BATCH`] objects are pending, so later misses join running
+//! downloads soon.
+//!
+//! With nothing downloading, verification waits for a full span (the
+//! in-flight limit) or for the caller to finish. Each verification call has
+//! a fixed cost of roughly 320 µs (a proof lookup and a parallel filesystem
+//! dispatch, measured on a file remote), which batches of 128 would pay
+//! eight times as often: a no-op fetch of 100k cached objects took 0.58 s
+//! instead of 0.33 s. The price is that the first miss of a sparse, slow walk
+//! starts only once the span fills or the walk ends; whether an object is a
+//! miss is unknown until it is verified, so no cheaper signal can start it
+//! earlier.
+
+use super::failure::{BatchFailure, LowestFailure};
+use super::in_flight::InFlight;
+use super::receive::{ReceiveObject, WorkerError, receive};
+use super::spawned::Spawned;
+use super::{ReceiveError, Routing, TransferServices};
 use crate::ProgressUpdates;
-use crate::operation::Operation;
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
-use crate::remote_catalog::RemoteCatalog;
-use crate::remote_executor::RemoteJob;
+use crate::remote_catalog::RemoteId;
+use crate::remote_executor::TransferQueue;
 use crate::remote_session::RemoteSessionError;
-use gat_core::lexical_path::GatPath;
-use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
-use gat_io::RemoteError;
-use gat_io::{CacheError, CachePublication, ObjectVerification};
-use std::error::Error;
+use gat_io::{CachePublication, CacheWriter, ObjectVerification, RemoteClient};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One route-resolved object in an already-bounded download window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadObject {
-    oid: Oid,
-    representative_path: GatPath,
-    remote: ResolvedRemote,
-}
+/// Objects verified against the cache together while downloads run or wait,
+/// so later cache misses join them soon; see the module documentation.
+const ACTIVE_VERIFY_BATCH: usize = 128;
 
-impl DownloadObject {
-    #[must_use]
-    pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {
-        Self {
-            oid,
-            representative_path,
-            remote,
-        }
-    }
-}
-
-/// The number of objects actually downloaded by one bounded window.
+/// The number of objects actually downloaded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DownloadOutcome {
     pub downloaded: usize,
 }
 
-/// User-relevant classification of a remote object-read failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownloadRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
+type Received = (usize, Result<CachePublication, WorkerError>);
+
+/// Streams objects into one download pipeline through an operation's shared
+/// cache, remote session and remote executor. Objects the cache already holds
+/// are never downloaded, and no remote is opened for them.
+///
+/// At most [`crate::limits::TransferLimits::in_flight`] objects stay
+/// admitted. Downloads run as spawned tasks that progress independently of
+/// the caller's walk. [`Self::download`] consumes the downloader and hands it
+/// back while the pipeline runs; on the first failure it instead drains
+/// started downloads, publishes every object received so far, and returns the
+/// failure of the lowest input index, leaving nothing to finish. Otherwise
+/// call [`Self::finish`] once the walk ends, even when the walk itself
+/// failed. A downloader dropped without finishing (a panic unwinding through
+/// the caller) aborts its downloads and publishes the proofs it already
+/// collected. Aborting does not undo blocking work already running: a
+/// received object can still land in the cache without a proof.
+pub struct Downloader<'op> {
+    services: TransferServices<'op>,
+    cache_writer: CacheWriter,
+    /// Remotes opened on first use, including a failed open, which every
+    /// later object of that remote reuses.
+    clients: BTreeMap<RemoteId, Result<RemoteClient, Arc<RemoteSessionError>>>,
+    in_flight: InFlight<ReceiveObject, ()>,
+    /// Admitted indices awaiting cache verification, in input order. It is
+    /// always verified whole and in order, so misses reach each remote's
+    /// download queue in increasing index order, as [`TransferQueue`]
+    /// requires.
+    unverified: Vec<usize>,
+    queue: TransferQueue<RemoteClient>,
+    spawned: Spawned<Received>,
+    publications: Vec<CachePublication>,
+    downloaded: usize,
+    error: LowestFailure<ReceiveError>,
+    progress: ProgressUpdates,
 }
 
-/// User-relevant classification of a local cache failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownloadCacheFailureKind {
-    PermissionDenied,
-    Unavailable,
+impl<'op> Downloader<'op> {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+        Self {
+            cache_writer: services.cache_root.writer(),
+            services,
+            clients: BTreeMap::new(),
+            in_flight: InFlight::default(),
+            unverified: Vec::new(),
+            queue: TransferQueue::default(),
+            spawned: Spawned::default(),
+            publications: Vec::new(),
+            downloaded: 0,
+            error: LowestFailure::default(),
+            progress,
+        }
+    }
+
+    /// How objects resolve to remotes in this operation.
+    #[must_use]
+    pub const fn routing(&self) -> Routing<'op> {
+        self.services.routing()
+    }
+
+    /// Admits `object`, which callers deduplicate by OID, and returns the
+    /// downloader once fewer than the in-flight limit remain admitted.
+    ///
+    /// # Errors
+    /// Returns the lowest-index failure, or cancellation, once started
+    /// downloads drained and received objects were published.
+    pub fn download(mut self, object: ReceiveObject) -> Result<Self, ReceiveError> {
+        let index = self.in_flight.admit(object);
+        if index == 0 {
+            self.progress.set_activity(ProgressActivity::Working);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::record_admission(self.in_flight.len());
+        match self
+            .services
+            .validate_remote(&self.in_flight.get(index).remote)
+        {
+            Ok(()) => self.unverified.push(index),
+            Err(error) => self.record_error(index, ReceiveError::Identity(error)),
+        }
+        self.advance(self.services.limits.transfer.in_flight.get() - 1);
+        if self.stopping() {
+            return Err(self.stop());
+        }
+        Ok(self)
+    }
+
+    /// Downloads every admitted object.
+    ///
+    /// # Errors
+    /// Returns the lowest-index failure, or cancellation; objects received
+    /// before it are still published.
+    pub fn finish(mut self) -> Result<DownloadOutcome, ReceiveError> {
+        self.drain();
+        if self.stopping() {
+            return Err(self.stop());
+        }
+        debug_assert_eq!(self.in_flight.len(), 0, "every admitted object completes");
+        Ok(DownloadOutcome {
+            downloaded: self.downloaded,
+        })
+    }
+
+    /// Drains a stopping pipeline and returns why it stopped.
+    fn stop(mut self) -> ReceiveError {
+        self.drain();
+        self.error.take_or(|| ReceiveError::Cancelled)
+    }
+
+    /// Finishes every started download, then releases queued places and
+    /// persists collected proofs.
+    fn drain(&mut self) {
+        self.advance(0);
+        self.release();
+        self.progress.flush();
+    }
+
+    fn stopping(&self) -> bool {
+        self.error.is_set() || self.services.remote_executor.is_cancelled()
+    }
+
+    /// Collects downloads, verifies and starts ready work until at most
+    /// `keep` objects remain admitted, or after a failure or cancellation
+    /// until every started download finished. Blocks on the runtime only
+    /// while it must wait: a fully cached fetch never enters it, and
+    /// admission below the limit costs no runtime entry. Verification runs
+    /// here, on the coordinator, because it can open a remote, whose
+    /// readiness check blocks on the runtime.
+    fn advance(&mut self, keep: usize) {
+        loop {
+            while let Some((index, result)) = self.spawned.try_next() {
+                self.received(index, result);
+            }
+            self.start_downloads();
+            self.in_flight.retire(|_, ()| {});
+            self.progress.flush_if_due();
+            if self.verification_due(keep) {
+                self.verify();
+                continue;
+            }
+            if self.spawned.is_idle() {
+                // This downloader is its operation's only transfer
+                // coordinator and admission never refuses work while nothing
+                // is held, so with nothing running every queued download was
+                // just started or cancelled.
+                debug_assert!(self.queue.is_empty(), "an idle downloader queues nothing");
+                break;
+            }
+            if !self.stopping() && self.in_flight.len() <= keep {
+                break;
+            }
+            let next =
+                tokio::runtime::Handle::current().block_on(self.progress.wait(self.spawned.next()));
+            if let Some((index, result)) = next {
+                self.received(index, result);
+            }
+        }
+        if self.publications.len() >= gat_io::VERIFY_WINDOW {
+            self.publish();
+        }
+    }
+
+    /// Cancels queued downloads after cancellation, and otherwise starts
+    /// every download admission allows.
+    fn start_downloads(&mut self) {
+        let executor = self.services.remote_executor;
+        if executor.is_cancelled() {
+            for (index, _) in self.queue.cancel(executor) {
+                self.record_error(index, ReceiveError::Cancelled);
+            }
+            return;
+        }
+        let frontier = self.error.frontier().unwrap_or(usize::MAX);
+        let cache_writer = &self.cache_writer;
+        let spawned = &mut self.spawned;
+        let objects = &self.in_flight;
+        self.queue.admit(
+            executor,
+            frontier,
+            |_, client| client.download_buffer_bytes(),
+            |index, client, lease| {
+                let oid = objects.get(index).oid;
+                let cache_writer = cache_writer.clone();
+                let executor = executor.clone();
+                spawned.spawn(async move {
+                    let result = {
+                        let _lease = lease;
+                        receive(&executor, client, cache_writer, oid).await
+                    };
+                    (index, result)
+                });
+            },
+        );
+    }
+
+    /// Whether pending objects should be verified now; see the module
+    /// documentation. After a failure only objects before it still matter:
+    /// one of them may fail earlier.
+    fn verification_due(&mut self, keep: usize) -> bool {
+        if self.services.remote_executor.is_cancelled() {
+            return false;
+        }
+        if let Some(frontier) = self.error.frontier() {
+            self.unverified.retain(|index| *index < frontier);
+        }
+        if self.unverified.is_empty() {
+            return false;
+        }
+        let downloading = !self.spawned.is_idle() || !self.queue.is_empty();
+        self.error.is_set()
+            || self.in_flight.len() > keep
+            || (downloading && self.unverified.len() >= ACTIVE_VERIFY_BATCH)
+    }
+
+    /// Verifies every pending object; cached ones complete, the rest queue
+    /// for download on their remote, opened on first use.
+    fn verify(&mut self) {
+        let indices = std::mem::take(&mut self.unverified);
+        let oids: Vec<_> = indices
+            .iter()
+            .map(|index| self.in_flight.get(*index).oid)
+            .collect();
+        let source = match self
+            .services
+            .cache_session
+            .verify_unmemoized(self.services.cache_root, &oids)
+        {
+            Ok(statuses) => {
+                for (index, status) in indices.into_iter().zip(statuses) {
+                    self.verified(index, status);
+                }
+                return;
+            }
+            Err(source) => source,
+        };
+        // A cache error never names its object.
+        match BatchFailure::of(indices.len(), None) {
+            BatchFailure::Object(_) | BatchFailure::Only => {
+                let path = &self.in_flight.get(indices[0]).representative_path;
+                let error = ReceiveError::cache(path, source);
+                self.record_error(indices[0], error);
+            }
+            BatchFailure::RetrySingly => {
+                for index in indices {
+                    if self.error.excludes(index) || self.services.remote_executor.is_cancelled() {
+                        // Later objects are past the failure, or will be
+                        // reported as cancelled.
+                        break;
+                    }
+                    self.unverified.push(index);
+                    self.verify();
+                }
+            }
+        }
+    }
+
+    fn verified(&mut self, index: usize, status: ObjectVerification) {
+        if status == ObjectVerification::Valid {
+            self.in_flight.complete(index, ());
+        } else {
+            self.enqueue(index);
+        }
+    }
+
+    fn enqueue(&mut self, index: usize) {
+        if self.error.excludes(index) {
+            return;
+        }
+        let object = self.in_flight.get(index);
+        let id = object.remote.id();
+        let services = &mut self.services;
+        let progress = &self.progress;
+        let opened = self.clients.entry(id).or_insert_with(|| {
+            services
+                .remotes
+                .open_handle(services.remotes_catalog, id, Some(progress.task()))
+                .map(|handle| handle.client().clone())
+                .map_err(Arc::new)
+        });
+        match opened {
+            Ok(client) => self.queue.push(id, index, client.clone()),
+            Err(source) => {
+                let error = ReceiveError::remote_open(
+                    self.services.remotes_catalog,
+                    self.services.policy,
+                    object,
+                    Arc::clone(source),
+                );
+                self.record_error(index, error);
+            }
+        }
+    }
+
+    fn received(&mut self, index: usize, result: Result<CachePublication, WorkerError>) {
+        match result {
+            Ok(publication) => {
+                self.publications.push(publication);
+                self.downloaded += 1;
+                self.progress.inc(1);
+                self.in_flight.complete(index, ());
+            }
+            Err(source) => {
+                let error = ReceiveError::from_worker(
+                    self.services.remotes_catalog,
+                    self.services.policy,
+                    self.in_flight.get(index),
+                    source,
+                );
+                self.record_error(index, error);
+            }
+        }
+    }
+
+    fn record_error(&mut self, index: usize, error: ReceiveError) {
+        self.error.record(index, error);
+    }
+
+    /// Releases queued admission places and persists collected proofs.
+    fn release(&mut self) {
+        let executor = self.services.remote_executor;
+        drop(self.queue.cancel(executor));
+        self.publish();
+    }
+
+    /// Persists collected proofs, best-effort: the objects are already
+    /// durably cached.
+    fn publish(&mut self) {
+        self.services
+            .cache_session
+            .record_publications(self.services.cache_root, &mut self.publications);
+    }
 }
 
-/// Everything one bounded download window can fail with.
-#[derive(Debug)]
-pub enum DownloadError {
-    Identity(crate::RemoteIdentityError),
-    Cancelled,
-    RemoteOpen {
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<RemoteSessionError>,
-    },
-    RemoteRead {
-        kind: DownloadRemoteFailureKind,
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    Cache {
-        kind: DownloadCacheFailureKind,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    HashMismatch {
-        path: GatPath,
-        expected: Oid,
-        actual: Oid,
-    },
-    TaskFailed {
-        path: GatPath,
-        source: tokio::task::JoinError,
-    },
+impl Drop for Downloader<'_> {
+    /// Reached without draining only while a panic unwinds: spawned
+    /// downloads are aborted (see `Spawned`), uncollected completions are
+    /// lost, and proofs collected so far are persisted.
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
-impl std::fmt::Display for DownloadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("transfer cancelled"),
-            Self::RemoteOpen {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not resolve/open ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::fixtures::{remote_objects, repository, resolved, updates};
+    use gat_core::lexical_path::GatPath;
+    use gat_core::oid::Oid;
+    use gat_core::progress::NoopProgress;
+
+    /// Ingests `count` distinct objects into the cache with proofs.
+    fn cached_objects(repo: &crate::Repository, count: usize) -> Vec<Oid> {
+        let cache_root = repo.resolved_cache_root().unwrap();
+        let cache = cache_root.open_client();
+        (0..count)
+            .map(|index| {
+                let (ingested, _) = cache_root
+                    .writer()
+                    .ingest(std::io::Cursor::new(format!("cached-{index}")))
+                    .unwrap();
+                cache.verify(&ingested.oid).unwrap();
+                ingested.oid
+            })
+            .collect()
+    }
+
+    fn object(operation: &crate::Operation<'_>, remote: &str, oid: Oid) -> ReceiveObject {
+        ReceiveObject::new(
+            oid,
+            GatPath::parse_canonical("data").unwrap(),
+            resolved(operation, remote),
+        )
+    }
+
+    /// Streams `objects` through `downloader` the way `fetch` does.
+    fn download_all(
+        mut downloader: Downloader<'_>,
+        objects: impl IntoIterator<Item = ReceiveObject>,
+    ) -> Result<DownloadOutcome, ReceiveError> {
+        for object in objects {
+            downloader = downloader.download(object)?;
+        }
+        downloader.finish()
+    }
+
+    #[test]
+    fn a_fully_cached_fetch_verifies_once_per_in_flight_span() {
+        let remote = tempfile::tempdir().unwrap();
+        let (_tmp, repo) =
+            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+        let in_flight = 2 * ACTIVE_VERIFY_BATCH;
+        let count = 2 * in_flight + 7;
+        let oids = cached_objects(&repo, count);
+        let limits = crate::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let mut operation =
+            crate::DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits)
+                .unwrap()
+                .finish_selection();
+        let objects: Vec<_> = oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let before = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests;
+        let outcome = download_all(operation.downloader(updates()), objects).unwrap();
+        assert_eq!(outcome.downloaded, 0);
+        let lookups = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests - before;
+        assert_eq!(
+            lookups,
+            count.div_ceil(in_flight),
+            "with nothing downloading, cached objects are verified a full span at a time"
+        );
+    }
+
+    /// While a download runs, a smaller batch is verified as soon as it is
+    /// complete, so later cache misses start without waiting for the span.
+    #[test]
+    fn verification_starts_a_smaller_batch_while_downloads_run() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(0);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = (0..ACTIVE_VERIFY_BATCH)
+            .map(|index| {
+                let oid = Oid::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes());
+                object(&operation, "origin", oid)
+            })
+            .collect();
+        let mut downloader = operation.downloader(updates());
+        for object in objects {
+            downloader
+                .unverified
+                .push(downloader.in_flight.admit(object));
+        }
+        let keep = downloader.services.limits.transfer.in_flight.get() - 1;
+        assert!(!downloader.verification_due(keep), "nothing downloads yet");
+        let (_hold, held) = tokio::sync::oneshot::channel::<()>();
+        downloader.spawned.spawn(async move {
+            let _ = held.await;
+            (0, Err(WorkerError::Cancelled))
+        });
+        assert!(downloader.verification_due(keep));
+    }
+
+    #[test]
+    fn a_failing_remote_is_opened_once_for_every_object_it_serves() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        // The endpoint refuses every request outright, so the readiness
+        // check fails without a retry delay.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read as _, Write as _};
+                let _request = stream.read(&mut [0; 4096]);
+                let _sent = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
             }
-            Self::RemoteRead {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not read from ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " selected by `{path}`")
-            }
-            Self::Cache { path, .. } => {
-                write!(f, "could not store the downloaded object for `{path}`")
-            }
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "fetched object hash mismatch for `{path}`: expected {expected}, got {actual}"
+        });
+        let (_tmp, repo) = repository(&[(
+            "unreachable",
+            format!(
+                "s3://bucket?endpoint=http://127.0.0.1:{port}&region=fixture&skip_signature=true"
             ),
-            Self::TaskFailed { path, .. } => {
-                write!(
-                    f,
-                    "the download task for `{path}` did not complete normally"
-                )
-            }
+        )]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = (0..3u8)
+            .map(|tag| object(&operation, "unreachable", Oid::from_bytes([tag; 32])))
+            .collect();
+        let before = crate::remote_session::test_support::remote_open_count_for("unreachable");
+        let result = download_all(operation.downloader(updates()), objects);
+        assert!(
+            matches!(result, Err(ReceiveError::RemoteOpen { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            crate::remote_session::test_support::remote_open_count_for("unreachable") - before,
+            1
+        );
+    }
+
+    fn proof_rows() -> usize {
+        gat_io::cache_proof_test_support::snapshot().proof_mutation_rows
+    }
+
+    /// A file remote holding `count` objects, and a repository using it.
+    struct Fixture {
+        _remote: tempfile::TempDir,
+        _tmp: crate::test_harness::TestRepo,
+        repo: crate::Repository,
+        oids: Vec<Oid>,
+    }
+
+    fn fixture(count: usize) -> Fixture {
+        let remote = tempfile::tempdir().unwrap();
+        let oids = remote_objects(
+            remote.path(),
+            (0..count).map(|index| format!("remote-{index}")),
+        );
+        let (tmp, repo) =
+            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+        Fixture {
+            _remote: remote,
+            _tmp: tmp,
+            repo,
+            oids,
         }
     }
-}
 
-impl Error for DownloadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
-            Self::RemoteRead { source, .. } | Self::Cache { source, .. } => Some(source.as_ref()),
-            Self::HashMismatch { .. } => None,
-            Self::TaskFailed { source, .. } => Some(source),
-        }
+    fn cached(repo: &crate::Repository, oid: &Oid) -> bool {
+        repo.resolved_cache_root().unwrap().presence().contains(oid)
     }
-}
 
-use super::receive::{ReceiveError as WorkerError, receive};
-
-enum WindowError {
-    Cache(CacheError),
-    Download(DownloadError),
-}
-
-impl From<CacheError> for WindowError {
-    fn from(source: CacheError) -> Self {
-        Self::Cache(source)
-    }
-}
-
-impl From<DownloadError> for WindowError {
-    fn from(source: DownloadError) -> Self {
-        Self::Download(source)
-    }
-}
-
-const fn remote_kind(source: &RemoteError) -> DownloadRemoteFailureKind {
-    match source {
-        RemoteError::PermissionDenied { .. } => DownloadRemoteFailureKind::PermissionDenied,
-        RemoteError::NotFound { .. } => DownloadRemoteFailureKind::NotFound,
-        RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
-            DownloadRemoteFailureKind::Unavailable
-        }
-        RemoteError::MalformedUrl { .. }
-        | RemoteError::UnsupportedScheme { .. }
-        | RemoteError::InvalidFileRemotePath { .. }
-        | RemoteError::DisallowedScheme
-        | RemoteError::UnsupportedCapability { .. }
-        | RemoteError::PayloadLimitExceeded { .. }
-        | RemoteError::CleanupTimedOut
-        | RemoteError::OperationFailed { .. } => DownloadRemoteFailureKind::OperationFailed,
-    }
-}
-
-fn cache_kind(source: &CacheError) -> DownloadCacheFailureKind {
-    if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
-        DownloadCacheFailureKind::PermissionDenied
-    } else {
-        DownloadCacheFailureKind::Unavailable
-    }
-}
-
-fn remote_open(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &DownloadObject,
-    source: RemoteSessionError,
-) -> DownloadError {
-    let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-    DownloadError::RemoteOpen {
-        remote_name,
-        route,
-        path: object.representative_path.clone(),
-        source: Box::new(source),
-    }
-}
-
-fn worker_error(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &DownloadObject,
-    source: WorkerError,
-) -> DownloadError {
-    match source {
-        WorkerError::Cancelled => DownloadError::Cancelled,
-        WorkerError::Remote(source) => {
-            let kind = remote_kind(&source);
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            DownloadError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(source),
-            }
-        }
-        WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = match source.kind() {
-                std::io::ErrorKind::PermissionDenied => DownloadRemoteFailureKind::PermissionDenied,
-                std::io::ErrorKind::NotFound => DownloadRemoteFailureKind::NotFound,
-                std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::UnexpectedEof => DownloadRemoteFailureKind::Unavailable,
-                _ => DownloadRemoteFailureKind::OperationFailed,
-            };
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            DownloadError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(CacheError::SourceUnreadable { source }),
-            }
-        }
-        WorkerError::Cache(source) => DownloadError::Cache {
-            kind: cache_kind(&source),
-            path: object.representative_path.clone(),
-            source: Box::new(source),
-        },
-        WorkerError::HashMismatch { actual } => DownloadError::HashMismatch {
-            path: object.representative_path.clone(),
-            expected: object.oid,
-            actual,
-        },
-        WorkerError::Task(source) => DownloadError::TaskFailed {
-            path: object.representative_path.clone(),
-            source,
-        },
-    }
-}
-
-/// Downloads one already-bounded window through an operation's shared cache,
-/// remote session, and remote executor.
-pub fn download_window(
-    operation: &mut Operation<'_>,
-    objects: Vec<DownloadObject>,
-    progress: &mut ProgressUpdates,
-) -> Result<DownloadOutcome, DownloadError> {
-    if objects.is_empty() {
-        return Ok(DownloadOutcome::default());
-    }
-    for object in &objects {
-        operation
-            .remotes_catalog()
-            .validate_id(object.remote.id())
-            .and_then(|()| operation.policy().validate_remote(&object.remote))
-            .map_err(DownloadError::Identity)?;
-    }
-    progress.set_activity(ProgressActivity::Working);
-    let services = operation.window_services();
-    let cache_writer = services.cache_root.writer();
-    let window_oids: Vec<Oid> = objects.iter().map(|object| object.oid).collect();
-    debug_assert!(window_oids.len() <= services.limits.transfer.window.get());
-
-    let mut verified_offset = 0;
-    let mut downloaded = 0;
-    let result: Result<(), WindowError> = services.cache_session.verify_windows_unmemoized(
-        services.cache_root,
-        &window_oids,
-        |verify_oids, status_window| {
-            let object_window = &objects[verified_offset..verified_offset + verify_oids.len()];
-            verified_offset += verify_oids.len();
-
-            let missing = status_window
+    /// Two failing remotes behind working ones: whatever the in-flight
+    /// limit, the earlier failure is reported, every object before it is
+    /// received, and everything received is published.
+    #[test]
+    fn failures_report_the_lowest_index_and_publish_what_was_received() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let remote = tempfile::tempdir().unwrap();
+        let broken = tempfile::NamedTempFile::new().unwrap();
+        let oids = remote_objects(remote.path(), (0..6).map(|index| format!("object-{index}")));
+        // Objects 2 and 4 route to remotes that cannot be opened.
+        let routes = ["origin", "origin", "early", "origin", "late", "origin"];
+        let mut errors = Vec::new();
+        for in_flight in [1, 2, 3, 8] {
+            let (_tmp, repo) = repository(&[
+                ("origin", gat_io::remote_file_url_for_test(remote.path())),
+                ("early", gat_io::remote_file_url_for_test(broken.path())),
+                ("late", gat_io::remote_file_url_for_test(broken.path())),
+            ]);
+            let limits = crate::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let mut operation =
+                crate::DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits)
+                    .unwrap()
+                    .finish_selection();
+            let objects: Vec<_> = oids
                 .iter()
-                .filter(|status| **status != ObjectVerification::Valid)
-                .count();
-            let mut jobs = Vec::with_capacity(missing);
-            for (index, status) in status_window.iter().enumerate() {
-                if *status == ObjectVerification::Valid {
-                    continue;
-                }
-                let object = &object_window[index];
-                let handle = services
-                    .remotes
-                    .open_handle(
-                        services.remotes_catalog,
-                        object.remote.id(),
-                        Some(progress.task()),
-                    )
-                    .map_err(|source| {
-                        remote_open(services.remotes_catalog, services.policy, object, source)
-                    })?;
-                jobs.push(RemoteJob::new(handle, index));
-            }
-            progress.set_activity(ProgressActivity::Working);
-            let mut observer =
-                progress.observe(|_, result: &Result<_, WorkerError>| u64::from(result.is_ok()));
-            let results = services.remote_executor.run_download_window(
-                &jobs,
-                |handle, index| {
-                    let object = &object_window[*index];
-                    let oid = object.oid;
-                    let client = handle.client().clone();
-                    let cache_writer = cache_writer.clone();
-                    async move {
-                        receive(services.remote_executor, client, cache_writer, oid).await
-                    }
-                },
-                || WorkerError::Cancelled,
-                &mut observer,
+                .zip(routes)
+                .map(|(oid, remote)| object(&operation, remote, *oid))
+                .collect();
+            let rows = proof_rows();
+            let error = download_all(operation.downloader(updates()), objects).unwrap_err();
+            let received: Vec<_> = oids.iter().filter(|oid| cached(&repo, oid)).collect();
+            assert!(
+                received.starts_with(&[&oids[0], &oids[1]]),
+                "every object before the failure is received (limit {in_flight})"
             );
+            assert_eq!(proof_rows() - rows, received.len(), "limit {in_flight}");
+            errors.push(error.to_string());
+        }
+        assert!(errors[0].contains("early"), "{}", errors[0]);
+        assert!(
+            errors.iter().all(|error| *error == errors[0]),
+            "the lowest-index failure is reported for every limit: {errors:?}"
+        );
+    }
 
-            let mut publications = Vec::<CachePublication>::new();
-            for (job, result) in jobs.iter().zip(results) {
-                let Some(result) = result else { continue };
-                match result {
-                    Ok(publication) => {
-                        downloaded += 1;
-                        publications.push(publication);
-                    }
-                    Err(source) => {
-                        return Err(worker_error(
-                            services.remotes_catalog,
-                            services.policy,
-                            &object_window[job.payload],
-                            source,
-                        )
-                        .into());
-                    }
-                }
+    /// Cancellation with downloads still queued starts none of them.
+    #[test]
+    fn cancellation_while_queued_starts_no_download() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(3);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = fixture
+            .oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let mut downloader = operation.downloader(updates());
+        for object in objects {
+            downloader
+                .unverified
+                .push(downloader.in_flight.admit(object));
+        }
+        downloader.verify();
+        assert!(!downloader.queue.is_empty());
+        downloader.services.remote_executor.cancellation().cancel();
+        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        assert!(fixture.oids.iter().all(|oid| !cached(&fixture.repo, oid)));
+    }
+
+    /// Cancellation while downloads run drains them and publishes whatever
+    /// they received before reporting cancellation.
+    #[test]
+    fn cancellation_while_active_drains_and_publishes_received_objects() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(3);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = fixture
+            .oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let rows = proof_rows();
+        let mut downloader = operation.downloader(updates());
+        for object in objects {
+            downloader
+                .unverified
+                .push(downloader.in_flight.admit(object));
+        }
+        downloader.verify();
+        downloader.start_downloads();
+        assert!(!downloader.spawned.is_idle());
+        downloader.services.remote_executor.cancellation().cancel();
+        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        let received = fixture
+            .oids
+            .iter()
+            .filter(|oid| cached(&fixture.repo, oid))
+            .count();
+        assert_eq!(proof_rows() - rows, received);
+    }
+
+    /// Cancellation before pending objects are verified verifies nothing.
+    #[test]
+    fn cancellation_before_verification_verifies_nothing() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(3);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = fixture
+            .oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let mut downloader = operation.downloader(updates());
+        for object in objects {
+            downloader = downloader.download(object).unwrap();
+        }
+        assert_eq!(downloader.unverified.len(), 3, "a partial batch waits");
+        let lookups = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests;
+        downloader.services.remote_executor.cancellation().cancel();
+        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        assert_eq!(
+            gat_io::cache_proof_test_support::snapshot().proof_lookup_requests,
+            lookups
+        );
+    }
+
+    #[cfg(unix)]
+    fn fs_verifications() -> usize {
+        gat_io::cache_proof_test_support::snapshot().fs_verifications
+    }
+
+    /// A batch of a cached object, an object whose cache shard is a regular
+    /// file (so verifying it fails without naming the object), and a later
+    /// object. Verifying the batch fails, so its objects are verified again
+    /// one at a time. Without cancellation that pass reports the broken
+    /// object's cache failure. Once cancellation is observed, the pass stops:
+    /// nothing further is verified and the outcome is cancellation, not the
+    /// broken object's failure.
+    ///
+    /// Unix only: the shard obstruction fails lookup with `ENOTDIR`, while
+    /// Windows reports the object as missing, so no verification fails.
+    #[test]
+    #[cfg(unix)]
+    fn cancellation_stops_the_single_object_reverification_pass() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        for cancel in [false, true] {
+            let fixture = fixture(0);
+            let cache_root = fixture.repo.resolved_cache_root().unwrap();
+            let shard = |oid: &Oid| {
+                cache_root
+                    .object_path_for_test(oid)
+                    .parent()
+                    .unwrap()
+                    .to_owned()
+            };
+            let cached = cached_objects(&fixture.repo, 1)[0];
+            let broken = [0xee, 0xdd]
+                .map(|tag| Oid::from_bytes([tag; 32]))
+                .into_iter()
+                .find(|oid| shard(oid) != shard(&cached))
+                .unwrap();
+            std::fs::create_dir_all(shard(&broken).parent().unwrap()).unwrap();
+            std::fs::write(shard(&broken), b"not a shard directory").unwrap();
+            let mut operation =
+                crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress)
+                    .unwrap();
+            let objects: Vec<_> = [cached, broken, Oid::from_bytes([0xcc; 32])]
+                .into_iter()
+                .map(|oid| object(&operation, "origin", oid))
+                .collect();
+            let mut downloader = operation.downloader(updates());
+            for object in objects {
+                downloader
+                    .unverified
+                    .push(downloader.in_flight.admit(object));
             }
-            Ok(publications)
-        },
-    );
+            if cancel {
+                downloader.services.remote_executor.cancellation().cancel();
+            }
+            let before = fs_verifications();
+            downloader.verify();
+            let verified = fs_verifications() - before;
+            let result = downloader.finish();
+            if cancel {
+                assert_eq!(verified, 3, "only the failed batch was verified");
+                assert!(matches!(result, Err(ReceiveError::Cancelled)), "{result:?}");
+            } else {
+                assert_eq!(
+                    verified, 5,
+                    "the batch, then each object up to the broken one"
+                );
+                assert!(
+                    matches!(result, Err(ReceiveError::Cache { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+    }
 
-    progress.flush();
-    match result {
-        Ok(()) => Ok(DownloadOutcome { downloaded }),
-        Err(WindowError::Download(source)) => Err(source),
-        Err(WindowError::Cache(source)) => Err(DownloadError::Cache {
-            kind: cache_kind(&source),
-            path: objects[0].representative_path.clone(),
-            source: Box::new(source),
-        }),
+    /// A downloader dropped without finishing still publishes the objects
+    /// it collected.
+    #[test]
+    fn dropping_a_downloader_publishes_collected_objects() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(3);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = fixture
+            .oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let rows = proof_rows();
+        let mut downloader = operation.downloader(updates());
+        for object in objects {
+            downloader
+                .unverified
+                .push(downloader.in_flight.admit(object));
+        }
+        downloader.verify();
+        while !downloader.queue.is_empty() || !downloader.spawned.is_idle() {
+            downloader.start_downloads();
+            if let Some((index, result)) =
+                tokio::runtime::Handle::current().block_on(downloader.spawned.next())
+            {
+                downloader.received(index, result);
+            }
+        }
+        assert_eq!(downloader.publications.len(), 3);
+        assert_eq!(proof_rows(), rows, "publications wait for a batch");
+        drop(downloader);
+        assert_eq!(proof_rows() - rows, 3);
+    }
+
+    /// With the span full behind a slow oldest download, later cache misses
+    /// are verified and started while it runs instead of waiting for it or
+    /// for a full batch, also under a tiny in-flight limit.
+    #[test]
+    fn misses_behind_a_slow_oldest_download_start_while_it_runs() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        for in_flight in [2, 4, 64] {
+            let fixture = fixture(in_flight);
+            let limits = crate::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let mut operation =
+                crate::DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                    .unwrap()
+                    .finish_selection();
+            let objects: Vec<_> = fixture
+                .oids
+                .iter()
+                .map(|oid| object(&operation, "origin", *oid))
+                .collect();
+            let mut downloader = operation.downloader(updates());
+            // The oldest object's download is in flight and does not finish.
+            let mut objects = objects.into_iter();
+            downloader.in_flight.admit(objects.next().unwrap());
+            let (_hold, held) = tokio::sync::oneshot::channel::<()>();
+            downloader.spawned.spawn(async move {
+                let _ = held.await;
+                (0, Err(WorkerError::Cancelled))
+            });
+            for object in objects {
+                downloader
+                    .unverified
+                    .push(downloader.in_flight.admit(object));
+            }
+            let keep = in_flight - 1;
+            assert!(
+                downloader.verification_due(keep),
+                "the coordinator is about to block with misses unverified (limit {in_flight})"
+            );
+            downloader.verify();
+            downloader.start_downloads();
+            assert!(downloader.unverified.is_empty());
+            // Four transfers per remote may run; the slow one holds no lease.
+            if in_flight - 1 <= 4 {
+                assert!(
+                    downloader.queue.is_empty(),
+                    "every later miss started beside the slow download (limit {in_flight})"
+                );
+            }
+        }
+    }
+
+    /// A publish that panics has already taken its proofs, so the drop
+    /// guard's release while that panic unwinds records nothing again; a
+    /// second panic during unwinding would abort the process.
+    #[test]
+    fn a_panicking_publish_is_not_retried_by_the_drop_guard() {
+        use crate::cache_session::test_support::{panic_on_next_record, record_calls};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(0);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let mut downloader = operation.downloader(updates());
+        let (_, publication) = downloader
+            .cache_writer
+            .ingest(std::io::Cursor::new("downloaded"))
+            .unwrap();
+        downloader.publications.push(publication);
+        let calls = record_calls();
+        panic_on_next_record();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            downloader.publish();
+        }));
+
+        assert!(unwound.is_err());
+        assert_eq!(record_calls() - calls, 1, "the guard did not publish again");
     }
 }

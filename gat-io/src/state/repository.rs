@@ -21,6 +21,7 @@ use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Failure while opening and refreshing an unlocked desired-state session.
 #[derive(Debug, thiserror::Error)]
@@ -305,7 +306,11 @@ impl<'repo> DesiredStateSession<'repo> {
         Ok((reused, to_hash))
     }
 
-    /// Ingest worktree files in deterministic bounded windows.
+    /// Ingest worktree files in one parallel pass.
+    ///
+    /// On failure, hashing stops soon after and the error of the failing
+    /// file with the lowest input index is returned. Proofs of every file
+    /// ingested before that are still recorded.
     ///
     /// Cache-publication receipts are consumed here and never cross the I/O
     /// boundary. The caller supplies its operation-scoped cache client so
@@ -324,43 +329,68 @@ impl<'repo> DesiredStateSession<'repo> {
             cache.prepare_write()?;
         }
         let objects_dir = cache.objects_dir();
-        let mut entries = Vec::with_capacity(files.len());
-        for window in files.chunks(crate::cache::VERIFY_WINDOW) {
-            let results = window
-                .par_iter()
-                .map(|path| {
-                    let result = worktree::ingest_file(
-                        self.layout.root_path(),
-                        objects_dir,
-                        path,
-                        strategy,
-                        large_file_threshold,
-                    )?;
-                    progress.inc(1);
-                    Ok((
-                        PreparedMaterialization::new(
-                            Entry {
-                                path: path.clone(),
-                                oid: result.ingested.oid,
-                            },
-                            Some(result.proof),
-                        ),
-                        result.receipt,
-                    ))
-                })
-                .collect::<Vec<Result<_, MaterializationPreparationError>>>();
+        // The lowest input index known to have failed. Files after it are
+        // skipped, so hashing stops soon after a failure, while every file
+        // before it still runs: the reported error is always the
+        // lowest-index failure, independent of scheduling.
+        let first_failure = AtomicUsize::new(usize::MAX);
+        let results = files
+            .par_iter()
+            .enumerate()
+            .map(|(index, path)| {
+                if index > first_failure.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let result = worktree::ingest_file(
+                    self.layout.root_path(),
+                    objects_dir,
+                    path,
+                    strategy,
+                    large_file_threshold,
+                );
+                match result {
+                    Ok(result) => {
+                        progress.inc(1);
+                        Some(Ok((
+                            PreparedMaterialization::new(
+                                Entry {
+                                    path: path.clone(),
+                                    oid: result.ingested.oid,
+                                },
+                                Some(result.proof),
+                            ),
+                            result.receipt,
+                        )))
+                    }
+                    Err(error) => {
+                        first_failure.fetch_min(index, Ordering::Relaxed);
+                        Some(Err(error))
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
 
-            let mut receipts = Vec::new();
-            for result in results {
-                let (entry, receipt) = result?;
-                entries.push(entry);
-                receipts.push(receipt);
-            }
-            if !receipts.is_empty() {
-                let _ = cache.apply_publications(&receipts);
+        let mut entries = Vec::with_capacity(results.len());
+        let mut receipts = Vec::with_capacity(results.len());
+        let mut failure = None;
+        for result in results.into_iter().flatten() {
+            match result {
+                Ok((entry, receipt)) => {
+                    entries.push(entry);
+                    receipts.push(receipt);
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(entries)
+        // Every successful file published its object, failure or not, so its
+        // proof is worth recording. `record_publications` bounds transactions.
+        cache.record_publications(&receipts);
+        match failure {
+            Some(error) => Err(error.into()),
+            None => Ok(entries),
+        }
     }
 
     /// Discover add candidates with one Git open and one streamed desired
@@ -656,7 +686,7 @@ impl<'repo> DesiredMutationSession<'repo> {
             .map_err(DesiredMutationOpenError::Acquire)?;
         let mut store = StateStore::open(layout).map_err(DesiredMutationOpenError::Open)?;
         store
-            .refresh_desired_identity(layout)
+            .refresh_desired_state(layout)
             .map_err(DesiredMutationOpenError::Refresh)?;
         Ok(Self {
             layout,
@@ -808,11 +838,61 @@ impl<'repo> DesiredMutationSession<'repo> {
         self.store.remove_exact(paths)
     }
 
+    /// The desired paths and managed-exclude record of this session's state,
+    /// reflecting every publication already made through it.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        ExcludeState {
+            store: &mut self.store,
+            full_lock: self.full_lock.as_ref(),
+        }
+    }
+}
+
+/// One state view's desired paths together with the record of which inputs
+/// generated `.git/info/exclude`'s managed block. Sync's store and the
+/// mutation sessions hand this out so excludes are proven and recorded
+/// through one path, without exposing their store or publication shape.
+pub struct ExcludeState<'a> {
+    store: &'a mut StateStore,
+    full_lock: Option<&'a Lock>,
+}
+
+impl ExcludeState<'_> {
+    /// See [`StateStore::desired_fingerprint`].
+    pub fn desired_fingerprint(&self) -> Result<[u8; 32], StateStoreError> {
+        self.store.desired_fingerprint()
+    }
+
+    /// See [`StateStore::exclude_record`].
+    pub fn exclude_record(&self) -> Result<super::ExcludeRecord, StateStoreError> {
+        self.store.exclude_record()
+    }
+
+    /// See [`StateStore::refresh_exclude_verification`].
+    pub fn refresh_exclude_verification(
+        &mut self,
+        verification: crate::git::InfoExcludeVerification,
+    ) -> Result<(), StateStoreError> {
+        self.store.refresh_exclude_verification(verification)
+    }
+
+    /// See [`StateStore::record_exclude_output`].
+    pub fn record_exclude_output(
+        &mut self,
+        fingerprint: [u8; 32],
+        count: usize,
+        block_identity: [u8; 32],
+        update: crate::git::InfoExcludeUpdate,
+    ) -> Result<(), StateStoreError> {
+        self.store
+            .record_exclude_output(fingerprint, count, block_identity, update)
+    }
+
     /// Visit sorted, unique desired paths from the already-available semantic
-    /// source. Full-fallback mutations reuse their retained lock; sparse
-    /// mutations stream the same retained store. Callers never observe which
-    /// persistence shape supplied the rows. Covered descendants are skipped
-    /// by indexed seeks in the store or filtered from an already-retained lock.
+    /// source. Full-fallback mutations reuse their retained lock; otherwise
+    /// the store streams them. Callers never observe which persistence shape
+    /// supplied the rows. Covered descendants are skipped by indexed seeks in
+    /// the store or filtered from an already-retained lock.
     pub fn visit_desired_paths<E>(
         &self,
         excluded: &super::DesiredPathExclusions,
@@ -821,7 +901,7 @@ impl<'repo> DesiredMutationSession<'repo> {
     where
         E: From<StateStoreError>,
     {
-        if let Some(lock) = &self.full_lock {
+        if let Some(lock) = self.full_lock {
             let mut paths: Vec<_> = lock
                 .entries
                 .iter()
@@ -836,6 +916,16 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(());
         }
         self.store.visit_desired_paths_excluding(excluded, visit)
+    }
+}
+
+impl StateStore {
+    /// This store's desired paths and managed-exclude record.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        ExcludeState {
+            store: self,
+            full_lock: None,
+        }
     }
 }
 
@@ -872,7 +962,7 @@ impl<'repo> MountMutationSession<'repo> {
             .map_err(DesiredMutationOpenError::Acquire)?;
         let mut store = StateStore::open(layout).map_err(DesiredMutationOpenError::Open)?;
         store
-            .refresh_desired_identity(layout)
+            .refresh_desired_state(layout)
             .map_err(DesiredMutationOpenError::Refresh)?;
         Ok(Self {
             layout,
@@ -892,8 +982,9 @@ impl<'repo> MountMutationSession<'repo> {
 
     /// Whether `path` contains any desired row outside `exclude_prefix`.
     ///
-    /// The three lexical relationships preserve the existing no-query
-    /// shrink, indexed disjoint, and early-stopping expansion paths.
+    /// A `path` inside `exclude_prefix` needs no query, a disjoint one is a
+    /// single indexed existence check, and an enclosing one streams its
+    /// subtree only until the first row outside `exclude_prefix`.
     pub fn has_desired_outside(
         &self,
         path: &GatPath,
@@ -1001,17 +1092,9 @@ impl<'repo> MountMutationSession<'repo> {
         Ok(())
     }
 
-    /// Visit sorted, unique desired paths, seeking past excluded descendants without
-    /// exposing their physical representation.
-    pub fn visit_desired_paths<E>(
-        &self,
-        excluded: &super::DesiredPathExclusions,
-        visit: impl FnMut(&GatPath) -> Result<(), E>,
-    ) -> Result<(), E>
-    where
-        E: From<StateStoreError>,
-    {
-        self.store.visit_desired_paths_excluding(excluded, visit)
+    /// The desired paths and managed-exclude record of this session's state.
+    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
+        self.store.exclude_state()
     }
 }
 
@@ -1038,7 +1121,7 @@ pub fn record_materialized_for_test(
         .cloned()
         .map(|entry| {
             let proof = crate::worktree::observe_regular_file(layout.root_path(), &entry.path);
-            MaterializedRow::from_entry(entry, proof)
+            super::MaterializedRow::from_entry(entry, proof)
         })
         .collect::<Vec<_>>();
     StateStore::open(layout)?.upsert_rows(&rows)?;
@@ -1048,7 +1131,7 @@ pub fn record_materialized_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::{self, LockShardId, shard_id_for_path};
+    use crate::lock::{self, LockShardId};
     use crate::state::test_support;
     use std::collections::BTreeSet;
 
@@ -1069,6 +1152,71 @@ mod tests {
         }
         session.record_published_materialized().unwrap();
         assert_eq!(session.store.load_all().unwrap().entries.len(), 2);
+    }
+
+    fn ingest(
+        temp: &tempfile::TempDir,
+        layout: &RepositoryLayout,
+        files: &[GatPath],
+    ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
+        let cache = CacheClient::open(temp.path().join("objects"));
+        DesiredStateSession::open(layout)
+            .unwrap()
+            .ingest_materializations(
+                &cache,
+                files,
+                crate::cache::DEFAULT_INGEST_STRATEGY,
+                u64::MAX,
+                &gat_core::progress::WorkProgress::default(),
+            )
+    }
+
+    #[test]
+    fn ingest_returns_entries_in_input_order_and_records_every_proof() {
+        let (temp, layout) = layout();
+        let files = (0..64)
+            .map(|i| {
+                let path = format!("file-{i:02}");
+                std::fs::write(temp.path().join(&path), format!("payload-{i}")).unwrap();
+                gp(&path)
+            })
+            .collect::<Vec<_>>();
+
+        let before = crate::cache::proof_test_support::snapshot();
+        let entries = ingest(&temp, &layout, &files).unwrap();
+        let after = crate::cache::proof_test_support::snapshot();
+
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.entry().path.clone())
+                .collect::<Vec<_>>(),
+            files
+        );
+        assert_eq!(after.proof_mutation_rows - before.proof_mutation_rows, 64);
+    }
+
+    #[test]
+    fn ingest_reports_the_lowest_index_failure_and_records_earlier_proofs() {
+        let (temp, layout) = layout();
+        let files = (0..200)
+            .map(|i| {
+                let path = format!("file-{i:03}");
+                if i != 37 && i != 150 {
+                    std::fs::write(temp.path().join(&path), format!("payload-{i}")).unwrap();
+                }
+                gp(&path)
+            })
+            .collect::<Vec<_>>();
+
+        let before = crate::cache::proof_test_support::snapshot();
+        let error = ingest(&temp, &layout, &files).unwrap_err();
+        let after = crate::cache::proof_test_support::snapshot();
+
+        let message = format!("{error:?}");
+        assert!(message.contains("file-037"), "{message}");
+        assert!(!message.contains("file-150"), "{message}");
+        assert!(after.proof_mutation_rows - before.proof_mutation_rows >= 37);
     }
 
     #[test]
@@ -1349,6 +1497,7 @@ mod tests {
                     }
                     let mut visited = Vec::new();
                     session
+                        .exclude_state()
                         .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
                             visited.push(path.as_str().to_string());
                             Ok(())
@@ -1357,9 +1506,10 @@ mod tests {
                     assert_eq!(visited, ["data0/c", "keep"]);
                 }
             }
-            let session = MountMutationSession::acquire(&layout, target).unwrap();
+            let mut session = MountMutationSession::acquire(&layout, target).unwrap();
             let mut visited = Vec::new();
             session
+                .exclude_state()
                 .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
                     visited.push(path.as_str().to_string());
                     Ok(())
@@ -1580,10 +1730,10 @@ mod tests {
             .install(|| {
                 let (_temp, layout) = layout();
                 let levels = LockShardLevels::new(1).unwrap();
-                let shard = shard_id_for_path(&gp("mounted/seed"), levels);
+                let shard = LockShardId::for_path(&gp("mounted/seed"), levels);
                 let entries: Vec<_> = (0..)
                     .map(|index| gp(&format!("mounted/{index:06}.bin")))
-                    .filter(|path| shard_id_for_path(path, levels) == shard)
+                    .filter(|path| LockShardId::for_path(path, levels) == shard)
                     .take(12)
                     .map(|path| Entry {
                         path,
@@ -1619,10 +1769,10 @@ mod tests {
             path: gp(path),
             oid: oid('c'),
         });
-        entries.sort_by_key(|entry| shard_id_for_path(&entry.path, levels));
+        entries.sort_by_key(|entry| LockShardId::for_path(&entry.path, levels));
         let shards = entries
             .each_ref()
-            .map(|entry| shard_id_for_path(&entry.path, levels));
+            .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
         publish_complete(
             &layout,
@@ -1682,10 +1832,10 @@ mod tests {
             path: gp(path),
             oid: oid('c'),
         });
-        entries.sort_by_key(|entry| shard_id_for_path(&entry.path, levels));
+        entries.sort_by_key(|entry| LockShardId::for_path(&entry.path, levels));
         let shards = entries
             .each_ref()
-            .map(|entry| shard_id_for_path(&entry.path, levels));
+            .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
         let blocked = layout
@@ -1837,7 +1987,7 @@ mod tests {
         let touched_paths = ["file-0000.bin", "file-0001.bin"];
         let touched_shards = touched_paths
             .iter()
-            .map(|path| shard_id_for_path(&gp(path), target).to_canonical_string())
+            .map(|path| LockShardId::for_path(&gp(path), target).to_canonical_string())
             .collect::<BTreeSet<_>>();
         let mut untouched_before = Vec::new();
         for entry in std::fs::read_dir(layout.root_path().join("gat.lock")).unwrap() {
@@ -1922,7 +2072,7 @@ mod tests {
         let target = LockShardLevels::new(2).unwrap();
         LockStore::publish_repository(&layout, &lock, target).unwrap();
         let bucket_count = (0..40)
-            .map(|i| shard_id_for_path(&gp(&format!("file-{i:04}.bin")), target))
+            .map(|i| LockShardId::for_path(&gp(&format!("file-{i:04}.bin")), target))
             .collect::<std::collections::HashSet<LockShardId>>()
             .len();
         assert!(bucket_count > 1);
@@ -2009,7 +2159,7 @@ mod add_snapshot_tests {
             let layout = RepositoryLayout::at(tmp.path().to_path_buf());
             let target = LockShardLevels::new(1).unwrap();
             let seed = GatPath::parse_canonical("seed.bin").unwrap();
-            let shard = crate::lock::shard_id_for_path(&seed, target);
+            let shard = crate::lock::LockShardId::for_path(&seed, target);
             let lock = Lock {
                 entries: vec![Entry {
                     path: seed,

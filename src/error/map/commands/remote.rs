@@ -1,17 +1,17 @@
 //! `Failure` mapping for `gat_command::RemoteError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::RemoteError;
 
 impl From<RemoteError> for Failure {
     fn from(err: RemoteError) -> Self {
-        if let RemoteError::ValidateUrl(source) = &err {
-            let kind = source.kind().clone();
-            let template = source.template().clone();
-            return super::super::remote::semantic_remote_open_failure(&kind, &template, err);
-        }
         match err {
+            RemoteError::ValidateUrl(ref source) => {
+                let diagnostic = remote_open_diagnostic(source.kind(), source.template());
+                Self::with_source(diagnostic, err)
+            }
             RemoteError::DefaultWouldDangle { name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
@@ -31,8 +31,7 @@ impl From<RemoteError> for Failure {
                     .with_hint("Choose a different name."),
             ),
             RemoteError::UnknownRemote { name } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "No remote with that name")
-                    .with_subject(UserLine::identifier(name.as_str())),
+                super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
             RemoteError::DuplicateRemote { name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidConfig, "That remote already exists")
@@ -49,7 +48,6 @@ impl From<RemoteError> for Failure {
                     ])),
             ),
             RemoteError::Repository(source) => (*source).into(),
-            RemoteError::ValidateUrl(_) => unreachable!("handled above"),
         }
     }
 }
@@ -65,9 +63,7 @@ mod tests {
         let template = RemoteUrlTemplate::from_string(
             "unsupported://host/path?token=SYNTHETIC-SECRET".to_string(),
         );
-        let source = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(std::path::PathBuf::from("unused"))
+        let source = ::test_support::repository(std::path::Path::new("unused"))
             .validate_remote_url(&template)
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();
@@ -89,9 +85,7 @@ mod tests {
         let template = RemoteUrlTemplate::from_string(
             "file:///tmp?token=SYNTHETIC-SECRET&value=${TOKEN=SECRET}".to_string(),
         );
-        let source = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(std::path::PathBuf::from("unused"))
+        let source = ::test_support::repository(std::path::Path::new("unused"))
             .validate_remote_url(&template)
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();
@@ -153,11 +147,6 @@ mod tests {
                 .is_some()
         );
     }
-}
-
-#[cfg(test)]
-mod template_tests {
-    use crate::error::Failure;
 
     #[test]
     fn backend_failure_renders_original_azure_template_and_hides_source() {

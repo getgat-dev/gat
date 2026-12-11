@@ -1,5 +1,6 @@
 //! Local content-addressed object cache and shared proof persistence.
 
+pub(crate) mod client;
 pub(crate) mod enumeration;
 pub(crate) mod layout;
 pub(crate) mod maintenance;
@@ -9,23 +10,28 @@ pub(crate) mod root;
 
 pub use root::CacheRoot;
 
+pub use client::{
+    CacheClient, CacheObject, CacheObjectOpenError, CacheObjectOpenStage, CacheObjectReader,
+    CacheVerificationFailure, CompletedCacheVerification, PreparedCacheVerification, VERIFY_WINDOW,
+    VerifiedCacheEntry, VerifiedCacheObject,
+};
 pub use enumeration::{CacheEnumerationError, CacheSweepDecision, CacheSweepStats};
 pub use layout::{OBJECT_HASH_NAMESPACE, object_key_oid, parse_object_key};
 pub use maintenance::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, CacheMaintenance, CacheMaintenanceError,
 };
 pub use object::{
-    CacheClient, CacheError, CacheIngest, CacheObject, CacheObjectOpenError, CacheObjectOpenStage,
-    CacheObjectReader, CachePresence, CacheVerificationFailure, CacheWriter,
-    CompletedCacheVerification, DEFAULT_INGEST_STRATEGY, ExpectedIngest, IngestStrategy, Ingested,
-    PreparedCacheVerification, Result, VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject,
+    CacheError, CacheIngest, CachePresence, CacheWriter, DEFAULT_INGEST_STRATEGY, ExpectedIngest,
+    IngestStrategy, Ingested, Result,
 };
 pub use proof::{CacheProofError, CacheProofErrorKind, CachePublication, ObjectVerification};
 
 #[cfg(any(test, feature = "test-support"))]
+pub use client::test_support as object_test_support;
+#[cfg(any(test, feature = "test-support"))]
 pub use object::{
     hash_file_call_count, race_test_hooks, reset_sync_all_call_count, sync_all_call_count,
-    test_support as object_test_support, with_exclusive_hash_file_call_count,
+    with_exclusive_hash_file_call_count,
 };
 
 #[cfg(any(test, feature = "test-support"))]

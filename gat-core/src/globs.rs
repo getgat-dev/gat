@@ -4,7 +4,7 @@
 //! the shared `selections.<name>.include`/`selections.<name>.exclude` defaults.
 
 use crate::lexical_path::LexicalPathError;
-use crate::lexical_path::normalize_glob_pattern_with_meta;
+use crate::lexical_path::normalize_lexical;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::{Arc, OnceLock};
 
@@ -39,6 +39,16 @@ pub enum GlobError {
 
 pub type Result<T> = std::result::Result<T, GlobError>;
 
+/// Characters that make a Gat path a wildcard glob rather than a literal.
+pub(crate) const GLOB_METACHARACTERS: [char; 3] = ['*', '?', '['];
+
+/// Whether a normalized path argument contains glob metacharacters, making it
+/// a wildcard selector rather than a literal path.
+#[must_use]
+pub fn has_glob_metacharacters(s: &str) -> bool {
+    s.contains(GLOB_METACHARACTERS)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobBound<'a> {
     Any,
@@ -48,11 +58,8 @@ pub enum GlobBound<'a> {
 
 /// A normalized, validated, and compiled Gat `--include`/`--exclude` glob
 /// pattern: the same lexical checks any other Gat path goes through
-/// (rooted, `..`, non-UTF-8, ...), the glob syntax itself (`*`, `?`,
-/// `[...]`, ...), and the `glob::Pattern` match engine compiled from it
-/// are all produced exactly once here -- `raw text -> normalize -> compile
-/// once -> reuse matcher` -- rather than validated and discarded only to
-/// be recompiled later, or recompiled again on every clone.
+/// (rooted, `..`, non-UTF-8, ...). Patterns with metacharacters are
+/// compiled once. Literal patterns match the canonical text directly.
 ///
 /// The heavier state (normalized text, first-meta index, compiled
 /// matcher) lives behind an `Arc`, so [`Clone`] is a cheap refcount bump
@@ -72,25 +79,25 @@ pub struct GatGlobPattern(Arc<GatGlobPatternInner>);
 #[derive(Debug)]
 struct GatGlobPatternInner {
     normalized: String,
-    first_meta: Option<usize>,
+    wildcard: Option<WildcardPattern>,
+}
+
+#[derive(Debug)]
+struct WildcardPattern {
+    first_meta: usize,
     compiled: glob::Pattern,
     directory_prefixes: OnceLock<Vec<glob::Pattern>>,
 }
 
 impl GatGlobPattern {
-    /// Normalize, validate, and compile one user-supplied pattern in a
-    /// single pass: lexical normalization, then a glob-syntax check, then
-    /// the `glob::Pattern` matcher itself -- so an invalid pattern is
-    /// rejected here, once, and the compiled matcher is never rebuilt
-    /// later.
+    /// Normalize the pattern and compile its wildcard matcher when needed.
     pub fn parse(pattern: &str) -> Result<Self> {
-        let normalized = normalize_glob_pattern_with_meta(pattern).map_err(|source| {
-            GlobError::InvalidLexicalSyntax {
+        let normalized =
+            normalize_lexical(pattern).map_err(|source| GlobError::InvalidLexicalSyntax {
                 pattern: pattern.to_string(),
                 source,
-            }
-        })?;
-        Self::from_normalized(normalized.pattern, normalized.first_meta)
+            })?;
+        Self::from_normalized(normalized)
     }
 
     /// Compile glob syntax from a validated canonical path without repeating
@@ -104,21 +111,27 @@ impl GatGlobPattern {
     /// GatGlobPattern::from_path(&"../*.bin".to_string());
     /// ```
     pub fn from_path(path: &crate::lexical_path::GatPath) -> Result<Self> {
-        let first_meta = first_meta_index(path.as_str());
-        Self::from_normalized(path.to_string(), first_meta)
+        Self::from_normalized(path.to_string())
     }
 
-    fn from_normalized(normalized: String, first_meta: Option<usize>) -> Result<Self> {
-        let compiled =
-            glob::Pattern::new(&normalized).map_err(|source| GlobError::InvalidGlobSyntax {
-                pattern: normalized.clone(),
-                source,
-            })?;
+    fn from_normalized(normalized: String) -> Result<Self> {
+        let wildcard = if let Some(first_meta) = normalized.find(GLOB_METACHARACTERS) {
+            let compiled =
+                glob::Pattern::new(&normalized).map_err(|source| GlobError::InvalidGlobSyntax {
+                    pattern: normalized.clone(),
+                    source,
+                })?;
+            Some(WildcardPattern {
+                first_meta,
+                compiled,
+                directory_prefixes: OnceLock::new(),
+            })
+        } else {
+            None
+        };
         Ok(Self(Arc::new(GatGlobPatternInner {
             normalized,
-            first_meta,
-            compiled,
-            directory_prefixes: OnceLock::new(),
+            wildcard,
         })))
     }
 
@@ -131,7 +144,10 @@ impl GatGlobPattern {
     /// Whether this pattern matches the already-canonical Gat path `path`.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
-        self.0.compiled.matches_with(path, match_options())
+        match &self.0.wildcard {
+            Some(wildcard) => wildcard.compiled.matches_with(path, match_options()),
+            None => self.as_str() == path,
+        }
     }
 
     /// Whether a descendant of this canonical directory could match the glob.
@@ -142,7 +158,13 @@ impl GatGlobPattern {
         if directory.is_empty() {
             return true;
         }
-        let prefixes = self.0.directory_prefixes.get_or_init(|| {
+        let Some(wildcard) = &self.0.wildcard else {
+            return self
+                .as_str()
+                .strip_prefix(directory)
+                .is_some_and(|suffix| suffix.starts_with('/'));
+        };
+        let prefixes = wildcard.directory_prefixes.get_or_init(|| {
             self.as_str()
                 .match_indices('/')
                 // A separator inside a character class is not a component
@@ -153,7 +175,8 @@ impl GatGlobPattern {
         prefixes
             .iter()
             .any(|prefix| prefix.matches_with(directory, match_options()))
-            || (self.as_str().rsplit('/').next() == Some("**") && self.matches(directory))
+            || (self.as_str().rsplit('/').next() == Some("**")
+                && wildcard.compiled.matches_with(directory, match_options()))
     }
 
     /// The safe lexical candidate bound for this pattern:
@@ -162,7 +185,7 @@ impl GatGlobPattern {
     /// - `Exact`: no metacharacter at all.
     #[must_use]
     pub fn bound(&self) -> GlobBound<'_> {
-        match self.0.first_meta {
+        match self.0.wildcard.as_ref().map(|wildcard| wildcard.first_meta) {
             None => GlobBound::Exact(self.0.normalized.as_str()),
             Some(0) => GlobBound::Any,
             Some(n) => GlobBound::Prefix(&self.0.normalized[..n]),
@@ -283,15 +306,17 @@ fn any_match(patterns: &[GatGlobPattern], rel_path: &str) -> bool {
     patterns.iter().any(|pattern| pattern.matches(rel_path))
 }
 
-fn first_meta_index(pattern: &str) -> Option<usize> {
-    pattern
-        .char_indices()
-        .find_map(|(i, ch)| matches!(ch, '*' | '?' | '[').then_some(i))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_glob_metacharacters_detects_wildcards() {
+        assert!(has_glob_metacharacters("*.bin"));
+        assert!(has_glob_metacharacters("file?.bin"));
+        assert!(has_glob_metacharacters("file[1].bin"));
+        assert!(!has_glob_metacharacters("data/plain.bin"));
+    }
 
     #[test]
     fn empty_filter_selects_everything() {
@@ -389,6 +414,21 @@ mod tests {
     }
 
     #[test]
+    fn literal_patterns_match_only_their_exact_canonical_path() {
+        for literal in ["data/a.bin", "data/a]b.bin", "données/{a}.bin"] {
+            let pattern = GatGlobPattern::parse(literal).unwrap();
+            assert_eq!(pattern.bound(), GlobBound::Exact(literal));
+            assert!(pattern.matches(literal), "{literal:?}");
+            assert!(!pattern.matches(&format!("{literal}/child")), "{literal:?}");
+            assert!(!pattern.matches(&literal.to_uppercase()), "{literal:?}");
+            assert!(
+                !pattern.matches(&literal[..literal.len() - 1]),
+                "{literal:?}"
+            );
+        }
+    }
+
+    #[test]
     fn matching_is_case_sensitive() {
         let pattern = GatGlobPattern::parse("*.bin").unwrap();
         assert!(pattern.matches("model.bin"));
@@ -424,6 +464,10 @@ mod tests {
             ("da/**", "da/nested", true),
             ("**", "data/nested", true),
             ("data", "data", false),
+            ("données/models/a.bin", "données", true),
+            ("données/models/a.bin", "données/models", true),
+            ("données/models/a.bin", "données/model", false),
+            ("données/models/a.bin", "Données", false),
             ("*.bin", "", true),
             ("D?/*.bin", "da", false),
             ("d?/*.bin", "dé", true),
@@ -439,6 +483,10 @@ mod tests {
 
     #[test]
     fn glob_bound_uses_tight_lexical_prefixes() {
+        assert_eq!(
+            GatGlobPattern::parse(r".\données//./[ab]").unwrap().bound(),
+            GlobBound::Prefix("données/")
+        );
         assert_eq!(
             GatGlobPattern::parse("*.bin").unwrap().bound(),
             GlobBound::Any
@@ -485,14 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn compile_and_normalize_glob_pattern_match() {
-        assert_eq!(
-            crate::lexical_path::normalize_glob_pattern(r".\data\**\*.bin").unwrap(),
-            GatGlobPattern::parse(r".\data\**\*.bin").unwrap().as_str()
-        );
-    }
-
-    #[test]
     fn gat_glob_pattern_parse_normalizes_and_validates() {
         let pattern = GatGlobPattern::parse(r".\data\**\*.bin").unwrap();
         assert_eq!(pattern.as_str(), "data/**/*.bin");
@@ -506,24 +546,11 @@ mod tests {
     }
 
     #[test]
-    fn cloning_a_pattern_is_a_cheap_arc_bump_not_a_recompile() {
-        // Collapsing `GatGlob` into `GatGlobPattern` means the compiled
-        // matcher now lives behind an `Arc` inside the cloned value
-        // itself: a clone must match immediately, without re-parsing or
-        // recompiling anything.
+    fn cloning_a_pattern_shares_the_compiled_matcher() {
         let pattern = GatGlobPattern::parse("**/*.bin").unwrap();
         let cloned = pattern.clone();
-        assert_eq!(pattern, cloned);
+        assert!(Arc::ptr_eq(&pattern.0, &cloned.0));
         assert!(cloned.matches("data/a.bin"));
-    }
-
-    #[test]
-    fn glob_filter_reuses_compiled_patterns() {
-        let include = vec![GatGlobPattern::parse("**/*.onnx").unwrap()];
-        let exclude = vec![GatGlobPattern::parse("tests/**").unwrap()];
-        let filter = GlobFilter::from_patterns(include, exclude);
-        assert!(filter.matches("models/a.onnx"));
-        assert!(!filter.matches("tests/a.onnx"));
     }
 
     #[test]

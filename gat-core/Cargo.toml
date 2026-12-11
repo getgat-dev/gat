@@ -1,7 +1,7 @@
 [package]
 name = "gat-core"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Pure domain value types shared across gat's crates: paths, globs, semantic names, OIDs, Git revision/commit identity, and history-selection requests. No filesystem, SQLite, Gix, or OpenDAL access lives here."
 
@@ -19,14 +19,14 @@ default = []
 test-support = []
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-blake3 = "1"
+serde.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
 glob = "0.3"
 
 [dev-dependencies]
-serde_json = "1"
-yaml_serde = "0.10"
+serde_json.workspace = true
+yaml_serde.workspace = true
 
 [lints]
 workspace = true

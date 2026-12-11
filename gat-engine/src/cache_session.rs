@@ -6,7 +6,7 @@
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{
-    CacheClient, CacheError, CachePublication, CacheResult, CacheRoot, CacheVerificationFailure,
+    CacheClient, CacheError, CachePublication, CacheRoot, CacheVerificationFailure,
     CompletedCacheVerification, DesiredStateSession, IngestStrategy,
     MaterializationPreparationError, ObjectVerification, PreparedCacheVerification,
     PreparedMaterialization,
@@ -79,48 +79,48 @@ impl CacheSession {
     }
 
     /// Verifies callers' already globally deduplicated `oids` without
-    /// cross-window memoization -- an explicit, named unmemoized
-    /// verification operation instead of every such caller reaching for
-    /// the generic private cache escape hatch itself. The callback returns
-    /// any opaque cache publications produced while handling that window;
-    /// this session applies them immediately through the same client
-    /// before verification advances to the next window. That keeps proof
-    /// persistence coordinator-owned without exposing the client itself.
-    pub fn verify_windows_unmemoized<E: From<CacheError>>(
+    /// memoization -- an explicit, named unmemoized verification operation
+    /// instead of every such caller reaching for the private cache escape
+    /// hatch itself. Statuses align with `oids`.
+    pub(crate) fn verify_unmemoized(
         &mut self,
         cache_root: &CacheRoot,
         oids: &[Oid],
-        mut on_window: impl FnMut(
-            &[Oid],
-            &[ObjectVerification],
-        ) -> std::result::Result<Vec<CachePublication>, E>,
-    ) -> std::result::Result<(), E> {
-        let cache = self.cache(cache_root);
-        cache.verify_windows_unmemoized(oids, |oids, status| {
-            let publications = on_window(oids, status)?;
-            // Best-effort: publications accelerate later verification;
-            // the object bytes are already durably present.
-            let _ = cache.apply_publications(&publications);
-            Ok(())
-        })
+    ) -> Result<Vec<ObjectVerification>, CacheError> {
+        let mut statuses = Vec::with_capacity(oids.len());
+        self.cache(cache_root).verify_windows_unmemoized(
+            oids,
+            |_, window: &[ObjectVerification]| {
+                statuses.extend_from_slice(window);
+                Ok::<(), CacheError>(())
+            },
+        )?;
+        Ok(statuses)
     }
 
-    /// Apply a batch of coordinator-collected opaque cache publications
-    /// through this session's shared
-    /// underlying object cache -- an explicit, named publication
-    /// operation instead of every applying phase (fetch/repair) reaching
-    /// for the generic private cache escape hatch itself. Workers
-    /// producing bytes never open the proof DB themselves (see
-    /// `gat-io`'s delta-ingest/publication capabilities); they only return deltas for
-    /// the coordinator to apply here, in one bounded, set-based
-    /// transaction per window, through the operation's single cache
-    /// connection.
-    pub fn apply_publications(
+    /// Records and empties a batch of coordinator-collected cache
+    /// publications through this session's shared object cache, best-effort
+    /// like [`gat_io::CacheClient::record_publications`]. Workers producing
+    /// bytes never open the proof DB themselves; they return deltas for the
+    /// coordinator to apply here, in one bounded transaction per batch.
+    ///
+    /// The batch is taken before recording, so if recording panics, a drop
+    /// guard persisting again while that panic unwinds finds nothing to
+    /// retry instead of panicking a second time and aborting the process.
+    pub(crate) fn record_publications(
         &mut self,
         cache_root: &CacheRoot,
-        publications: &[CachePublication],
-    ) -> CacheResult<()> {
-        self.cache(cache_root).apply_publications(publications)
+        publications: &mut Vec<CachePublication>,
+    ) {
+        if publications.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(publications);
+        #[cfg(test)]
+        test_support::record_publications_call();
+        self.cache(cache_root).record_publications(&batch);
+        batch.clear();
+        *publications = batch;
     }
 
     /// Ingest one bounded add batch through this operation's shared proof
@@ -187,5 +187,34 @@ mod tests {
             1,
             "one session must open cache.sqlite3 exactly once regardless of how many phases use it"
         );
+    }
+}
+
+/// Observes proof persistence on the calling thread.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RECORD_CALLS: Cell<usize> = const { Cell::new(0) };
+        static PANIC_ON_NEXT_RECORD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn record_publications_call() {
+        RECORD_CALLS.with(|calls| calls.set(calls.get() + 1));
+        assert!(
+            !PANIC_ON_NEXT_RECORD.with(|panic| panic.replace(false)),
+            "injected proof persistence panic"
+        );
+    }
+
+    /// Calls to persist publications on this thread so far.
+    pub(crate) fn record_calls() -> usize {
+        RECORD_CALLS.with(Cell::get)
+    }
+
+    /// Makes the next persistence on this thread panic before recording.
+    pub(crate) fn panic_on_next_record() {
+        PANIC_ON_NEXT_RECORD.with(|panic| panic.set(true));
     }
 }

@@ -18,9 +18,7 @@
 //!
 //! ```compile_fail
 //! use gat_core::lexical_path::{
-//!     LexicalPath, NormalizedGlobPattern, normalize_glob_pattern,
-//!     normalize_glob_pattern_with_meta, normalize_relative_path,
-//!     validate_canonical_str,
+//!     LexicalPath, normalize_lexical, normalize_relative_path, validate_canonical_str,
 //! };
 //! ```
 //!
@@ -62,7 +60,7 @@
 //!
 //! ```compile_fail
 //! let _ = gat_core::selection::Selection::from_scope(
-//!     gat_core::path_scope::PathScope::Root,
+//!     gat_core::lexical_path::GatSubpath::Root,
 //!     &[],
 //!     &[],
 //! );
@@ -76,6 +74,8 @@
 //! use gat_core::globs::GlobFilter;
 //! ```
 
+mod hex;
+mod newline;
 mod serde_text;
 
 pub mod cache_location;
@@ -94,9 +94,7 @@ pub mod lifecycle;
 pub mod lock;
 pub mod managed_block;
 pub mod name;
-pub mod newline;
 pub mod oid;
-pub mod path_scope;
 pub mod progress;
 pub mod selection;
 pub mod settings;

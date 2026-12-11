@@ -38,14 +38,6 @@ pub fn gc(
     repo: &Repository,
     request: GcRequest,
     progress: &dyn ProgressReporter,
-) -> Result<GcOutcome, GcError> {
-    gc_with_lifecycle_observer(repo, request, progress, &|_| {})
-}
-
-pub fn gc_with_lifecycle_observer(
-    repo: &Repository,
-    request: GcRequest,
-    progress: &dyn ProgressReporter,
     observe: &dyn Fn(lifecycle::Surface<'_>),
 ) -> Result<GcOutcome, GcError> {
     observe(lifecycle::Surface::Command("gc"));

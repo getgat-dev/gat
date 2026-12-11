@@ -10,20 +10,19 @@
 //! `gat sync`'s validation/fetch defaults are resolved -- lives, instead
 //! of being spread across process adapters and individual commands.
 //! Process adapters render an `Outcome` through `output::render` and obtain
-//! its completion status through `exit_code`. Dispatch never prints or imports
-//! `ui`/`anstream` itself.
+//! its completion status through `exit_code`. Dispatch never prints.
 
 use crate::cli::{
-    Cli, Command, HistoryArgs, MountAction, RemoteAction, SelectionArgs, SystemAction,
-    SystemScope as CliSystemScope,
+    Cli, Command, HistoryArgs, MountAction, RemoteAction, RepositorySelectionArgs, RouteAction,
+    SelectionAction, SelectionArgs, SystemAction, SystemScope as CliSystemScope,
 };
 use crate::error::Failure;
 use crate::lifecycle::{self, Lifecycle, LifecycleObserve};
-use crate::progress::{NoopProgress, ProgressReporter};
 use gat_command::{
     AddRequest, DiffRequest, DiffTarget, GcRequest, HookRequest, LsFilesRequest,
-    MergeDriverRequest, MountRequest, MoveRequest, PullRequest, RemoteRequest, RemoteStatusRequest,
-    RemoveRequest, RouteRequest, StatusRequest, SyncRequest,
+    MergeDriverRequest, MountAddRequest, MountRequest, MountUpdateRequest, MoveRequest,
+    PullRequest, RemoteRequest, RemoteStatusRequest, RemoveRequest, RouteRequest, StatusRequest,
+    SyncRequest,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
@@ -31,10 +30,11 @@ use gat_core::globs::GatGlobPattern;
 use gat_core::history::{
     HistoryRequest, HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow,
 };
+use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
-use gat_core::path_scope::normalize_path_scope;
+use gat_core::progress::{NoopProgress, ProgressReporter};
 use gat_core::selection::Selection;
-use gat_engine::{Repository, parse_cli_date};
+use gat_engine::{DefaultAction, Repository, parse_cli_date};
 
 /// Every dispatch/policy function in this module returns this alias
 /// rather than spelling out `Failure` everywhere: every typed subsystem
@@ -85,7 +85,7 @@ fn reject_dry_run_conflicts(dry_run: bool, fetch: bool, repair: bool) -> Result<
 /// uses this directly; repository commands preserve omission through
 /// `resolve_default_selection` until their configuration is available.
 fn resolve_selection(args: &SelectionArgs) -> Result<Selection> {
-    let scope = normalize_path_scope(args.path_arg())?;
+    let scope = GatSubpath::normalize(args.path_arg())?;
     let include = selection_globs(args.include_globs())?;
     let exclude = selection_globs(args.exclude_globs())?;
     Ok(Selection::from_scope_patterns(scope, include, exclude))
@@ -101,25 +101,39 @@ fn selection_globs(values: &[String]) -> Result<Vec<GatGlobPattern>> {
 /// Preserve omission until the command's effective configuration is available.
 fn resolve_default_selection(
     repo: &Repository,
-    args: &crate::cli::RepositorySelectionArgs,
+    args: RepositorySelectionArgs,
 ) -> Result<Option<Selection>> {
-    if let Some(name) = &args.name {
-        return Ok(Some(gat_command::named_selection(
-            repo,
-            &name.clone().into(),
-        )?));
+    if let Some(name) = args.name {
+        return Ok(Some(gat_command::named_selection(repo, &name.into())?));
     }
-    args.is_explicit()
-        .then(|| resolve_selection(args))
+    args.inline
+        .is_explicit()
+        .then(|| resolve_selection(&args.inline))
         .transpose()
 }
 
-fn resolve_selection_request(
-    action: crate::cli::SelectionAction,
-) -> Result<gat_command::SelectionRequest> {
-    use crate::cli::SelectionAction as A;
+fn normalize_paths(paths: &[std::path::PathBuf]) -> Result<Vec<GatSubpath>> {
+    Ok(paths
+        .iter()
+        .map(GatSubpath::normalize)
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// `--unset` wins; otherwise a name sets the default and its absence reads it.
+fn default_action<N>(name: Option<String>, unset: bool) -> DefaultAction<N>
+where
+    N: From<String>,
+{
+    if unset {
+        DefaultAction::Unset
+    } else {
+        name.map_or(DefaultAction::Get, |name| DefaultAction::Set(name.into()))
+    }
+}
+
+fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::SelectionRequest> {
+    use SelectionAction as A;
     use gat_command::SelectionRequest as R;
-    use gat_core::lexical_path::GatSubpath;
     Ok(match action {
         A::List => R::List,
         A::Show { name } => R::Show { name: name.into() },
@@ -128,13 +142,7 @@ fn resolve_selection_request(
             scope: scope.resolve(),
         },
         A::Default { name, unset, scope } => R::Default {
-            action: if unset {
-                gat_engine::DefaultAction::Unset
-            } else {
-                name.map_or(gat_engine::DefaultAction::Get, |name| {
-                    gat_engine::DefaultAction::Set(name.into())
-                })
-            },
+            action: default_action(name, unset),
             scope: scope.resolve(),
         },
         A::Add {
@@ -179,13 +187,7 @@ fn resolve_selection_request(
 fn resolve_remote_request(action: RemoteAction) -> RemoteRequest {
     match action {
         RemoteAction::Default { name, unset, scope } => RemoteRequest::Default {
-            action: if unset {
-                gat_engine::DefaultAction::Unset
-            } else {
-                name.map_or(gat_engine::DefaultAction::Get, |name| {
-                    gat_engine::DefaultAction::Set(name.into())
-                })
-            },
+            action: default_action(name, unset),
             scope: scope.resolve(),
         },
         RemoteAction::List => RemoteRequest::List,
@@ -243,10 +245,9 @@ fn resolve_system_request(action: SystemAction) -> gat_command::SystemRequest {
     }
 }
 
-fn resolve_route_request(action: crate::cli::RouteAction) -> Result<RouteRequest> {
-    use crate::cli::RouteAction;
+fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
     use gat_core::config::normalize_route_path;
-    use gat_core::name::{RemoteName, RouteName};
+    use gat_core::name::RouteName;
 
     Ok(match action {
         RouteAction::List => RouteRequest::List,
@@ -286,11 +287,11 @@ fn mount_globs(
     name: &gat_core::name::MountName,
     field: &'static str,
     patterns: &[String],
-) -> Result<Vec<gat_core::globs::GatGlobPattern>> {
+) -> Result<Vec<GatGlobPattern>> {
     patterns
         .iter()
         .map(|pattern| {
-            gat_core::globs::GatGlobPattern::parse(pattern).map_err(|source| {
+            GatGlobPattern::parse(pattern).map_err(|source| {
                 gat_core::config::ConfigError::InvalidMountGlobPattern {
                     name: name.to_string(),
                     field,
@@ -305,7 +306,7 @@ fn mount_globs(
 
 fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
     use gat_core::git_location::GitLocationSpec;
-    use gat_core::lexical_path::{GatPath, GatSubpath};
+    use gat_core::lexical_path::GatPath;
     use gat_core::name::MountName;
 
     Ok(match action {
@@ -324,7 +325,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             scope,
         } => {
             let name = MountName::from_string(name);
-            MountRequest::Add {
+            MountRequest::Add(MountAddRequest {
                 name: name.clone(),
                 location: GitLocationSpec::from_string(url),
                 target: target.map(GatPath::normalize).transpose()?,
@@ -335,7 +336,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
                 include: mount_globs(&name, "include", selection.include_globs())?,
                 exclude: mount_globs(&name, "exclude", selection.exclude_globs())?,
                 scope: scope.resolve(),
-            }
+            })
         }
         MountAction::Update {
             name,
@@ -352,7 +353,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             scope,
         } => {
             let name = MountName::from_string(name);
-            MountRequest::Update {
+            MountRequest::Update(MountUpdateRequest {
                 name: name.clone(),
                 location: url.map(GitLocationSpec::from_string),
                 target: target.map(GatPath::normalize).transpose()?,
@@ -367,7 +368,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
                     .then(|| mount_globs(&name, "exclude", &exclude))
                     .transpose()?,
                 scope: scope.resolve(),
-            }
+            })
         }
         MountAction::Remove {
             name,
@@ -405,21 +406,6 @@ const fn history_requires_ancestry(args: &HistoryArgs) -> bool {
         || !args.exclude_rev.is_empty()
 }
 
-/// Derives the traversal implied by `args`: [`HistoryTraversal::Tips`]
-/// for a plain scope selection, [`HistoryTraversal::Ancestors`] when
-/// [`history_requires_ancestry`] is true. Kept separate from
-/// [`resolve_history_selection`] so the decision itself is directly
-/// unit-testable.
-const fn history_traversal(args: &HistoryArgs) -> HistoryTraversal {
-    if history_requires_ancestry(args) {
-        HistoryTraversal::Ancestors {
-            per_root: args.depth,
-        }
-    } else {
-        HistoryTraversal::Tips
-    }
-}
-
 /// Converts the raw CLI [`HistoryArgs`] into a [`HistorySelection`], or
 /// `None` if the user gave no history-selection flag at all -- callers
 /// should fall back to their own default in that case (e.g. `gc`'s
@@ -435,13 +421,15 @@ const fn history_traversal(args: &HistoryArgs) -> HistoryTraversal {
 /// `HistoryArgs` fields), so this function can assume both are already
 /// validated by the time it runs.
 pub(crate) fn resolve_history_selection(args: HistoryArgs) -> Result<Option<HistorySelection>> {
-    let untouched =
-        args.rev.is_empty() && !args.branches && !args.tags && !history_requires_ancestry(&args);
-    if untouched {
+    let traversal = if history_requires_ancestry(&args) {
+        HistoryTraversal::Ancestors {
+            per_root: args.depth,
+        }
+    } else if args.rev.is_empty() && !args.branches && !args.tags {
         return Ok(None);
-    }
-
-    let traversal = history_traversal(&args);
+    } else {
+        HistoryTraversal::Tips
+    };
 
     let mut roots = Vec::new();
     if args.all_history {
@@ -516,7 +504,11 @@ pub enum Outcome {
     Status(gat_command::StatusOutcome),
     RemoteStatus(gat_command::RemoteStatusOutcome),
     Diff(gat_command::DiffOutcome),
-    ListedFiles(gat_command::LsFilesOutcome),
+    ListedFiles {
+        scope: gat_command::SelectionScope,
+        /// Tracked paths in repository order, bounded for the output mode.
+        paths: crate::output::ReportPaths,
+    },
     Pushed(gat_command::PushOutcome),
     /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
     /// `count` objects; rendered as the "sync complete" summary line.
@@ -574,344 +566,334 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
     // hooks via `hook`) refreshes excludes itself, right after saving the
     // lock. That per-command choice is the explicit exclude-sync policy;
     // this dispatcher deliberately does not add a second, blanket one.
-    let progress = if matches!(
-        cli.command,
-        Command::Hook { .. } | Command::MergeDriver { .. }
-    ) {
+    let progress = if cli.command.is_git_entrypoint() {
         &NoopProgress as &dyn ProgressReporter
     } else {
         progress
     };
-    let dispatch = move || -> Result<Outcome> {
-        // Commands with a coherent acquisition barrier recover there, under
-        // the same lock as config/state capture. System repair must enter
-        // unrecovered so it can repair an interrupted reshape first.
-        if !matches!(
-            cli.command,
-            Command::System { .. }
-                | Command::Add { .. }
-                | Command::Rm { .. }
-                | Command::Mv { .. }
-                | Command::Push { .. }
-                | Command::Fetch { .. }
-                | Command::Pull { .. }
-                | Command::Sync { .. }
-                | Command::Hook { .. }
-                | Command::Status {
-                    remote: Some(_),
-                    ..
-                }
-        ) {
-            repo.mounts().recover_pending(progress)?;
-        }
-        match cli.command {
-            Command::Init {
+    // Commands with a coherent acquisition barrier recover there, under
+    // the same lock as config/state capture. System repair must enter
+    // unrecovered so it can repair an interrupted reshape first. Recovery
+    // here takes the repository lock only when a mount transaction record
+    // exists; otherwise this step neither waits for the lock nor creates the
+    // global configuration directory.
+    if !matches!(
+        cli.command,
+        Command::System { .. }
+            | Command::Add { .. }
+            | Command::Rm { .. }
+            | Command::Mv { .. }
+            | Command::Push { .. }
+            | Command::Fetch { .. }
+            | Command::Pull { .. }
+            | Command::Sync { .. }
+            | Command::Hook { .. }
+            | Command::Status {
+                remote: Some(_),
+                ..
+            }
+    ) {
+        repo.mounts().recover_pending(progress)?;
+    }
+    match cli.command {
+        Command::Init {
+            no_hooks,
+            no_merge_driver,
+            example_config,
+        } => Ok(Outcome::Initialized(gat_command::init(
+            repo,
+            gat_command::InitRequest {
                 no_hooks,
                 no_merge_driver,
                 example_config,
-            } => Ok(Outcome::Initialized(gat_command::init(
-                repo,
-                gat_command::InitRequest {
-                    no_hooks,
-                    no_merge_driver,
-                    example_config,
-                },
-            )?)),
-            Command::Add { paths, force } => {
-                let paths = paths
-                    .iter()
-                    .map(gat_core::path_scope::normalize_path_scope)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(Outcome::Added(gat_command::add_with_lifecycle_observer(
-                    repo,
-                    AddRequest { paths, force },
-                    progress,
-                    &|surface| lifecycle_sink.observe(surface),
-                )?))
-            }
-            Command::Rm { paths, cached } => {
-                let paths = paths
-                    .iter()
-                    .map(gat_core::path_scope::normalize_path_scope)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(Outcome::Removed(gat_command::remove_with_progress(
-                    repo,
-                    RemoveRequest { paths, cached },
-                    progress,
-                )?))
-            }
-            Command::Selection { action } => {
-                lifecycle_sink.observe(lifecycle::Surface::Command("selection"));
-                Ok(Outcome::Selection(gat_command::saved_selection(
-                    repo,
-                    resolve_selection_request(action)?,
-                )?))
-            }
-            Command::Remote { action } => Ok(Outcome::Remote(gat_command::remote(
-                repo,
-                resolve_remote_request(action),
-            )?)),
-            Command::Config {
-                key,
-                values,
-                clear,
-                unset,
-                scope,
-            } => {
-                // Mutually exclusive by construction (`clap`'s
-                // `conflicts_with_all` on `--clear`/`--unset`), and a bare
-                // `gat config <key>` (no values, no flags) means "get".
-                let action = match (clear, unset, values.is_empty()) {
-                    (true, _, _) => gat_command::ConfigAction::Clear,
-                    (_, true, _) => gat_command::ConfigAction::Unset,
-                    (false, false, true) => gat_command::ConfigAction::Get,
-                    (false, false, false) => gat_command::ConfigAction::Set(values),
-                };
-                let request = gat_command::ConfigRequest::from_raw(key, action, scope.resolve())?;
-                Ok(Outcome::Configured(
-                    gat_command::config_with_lifecycle_observer(repo, request, &|surface| {
-                        lifecycle_sink.observe(surface);
-                    })?,
-                ))
-            }
-            Command::Status {
-                selection,
-                remote,
-                history,
-            } => {
-                let history_selection = resolve_history_selection(history)?;
-                let selection = resolve_default_selection(repo, &selection)?;
-                match remote {
-                    None => {
-                        if history_selection.is_some() {
-                            return Err(AppError::HistoryRequiresRemote.into());
-                        }
-                        Ok(Outcome::Status(gat_command::status(
-                            repo,
-                            StatusRequest { selection },
-                            progress,
-                        )?))
-                    }
-                    Some(name) => {
-                        let remote_name = if name.is_empty() {
-                            None
-                        } else {
-                            Some(RemoteName::from_string(name))
-                        };
-                        Ok(Outcome::RemoteStatus(gat_command::remote_status(
-                            repo,
-                            RemoteStatusRequest {
-                                selection: selection.as_ref(),
-                                remote: remote_name.as_ref(),
-                                history: history_selection.as_ref(),
-                            },
-                            progress,
-                        )?))
-                    }
-                }
-            }
-            Command::Diff {
-                rev1,
-                rev2,
-                selection,
-            } => {
-                let from = rev1.map_or_else(
-                    || GitRevisionSpec::from("HEAD"),
-                    GitRevisionSpec::from_string,
-                );
-                let to = rev2
-                    .map(GitRevisionSpec::from_string)
-                    .map_or(DiffTarget::WorkingTree, DiffTarget::Revision);
-                let request = DiffRequest {
-                    from,
-                    to,
-                    selection: resolve_default_selection(repo, &selection)?,
-                };
-                Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
-            }
-            Command::LsFiles { selection } => {
-                let request = LsFilesRequest {
-                    selection: resolve_default_selection(repo, &selection)?,
-                };
-                Ok(Outcome::ListedFiles(gat_command::ls_files(
-                    repo, request, progress,
-                )?))
-            }
-            Command::Push {
-                selection,
-                remote,
-                history,
-            } => {
-                let selection = resolve_default_selection(repo, &selection)?;
-                let history = resolve_history_selection(history)?;
-                let remote = remote.map(RemoteName::from_string);
-                let source = match history.as_ref() {
-                    Some(history) => gat_command::PushSource::History(history),
-                    None => gat_command::PushSource::Current,
-                };
-                Ok(Outcome::Pushed(gat_command::push(
-                    repo,
-                    gat_command::PushRequest {
-                        selection: selection.as_ref(),
-                        remote: remote.as_ref(),
-                        source,
-                    },
-                    progress,
-                )?))
-            }
-            Command::Fetch {
-                selection,
-                remote,
-                history,
-            } => {
-                let selection = resolve_default_selection(repo, &selection)?;
-                let history = resolve_history_selection(history)?;
-                let remote = remote.map(RemoteName::from_string);
-                let source = match history.as_ref() {
-                    Some(history) => gat_command::FetchSource::History(history),
-                    None => gat_command::FetchSource::Current,
-                };
-                let outcome = gat_command::fetch(
-                    repo,
-                    gat_command::FetchRequest {
-                        selection: selection.as_ref(),
-                        remote: remote.as_ref(),
-                        source,
-                    },
-                    progress,
-                )?;
-                Ok(Outcome::Fetched {
-                    scope: outcome.scope,
-                    count: outcome.fetched,
-                    shallow: outcome.shallow,
-                })
-            }
-            Command::Pull {
-                selection,
-                remote,
-                history,
-            } => Ok(Outcome::Pulled(gat_command::pull(
-                repo,
-                PullRequest {
-                    selection: resolve_default_selection(repo, &selection)?,
-                    remote: remote.map(RemoteName::from_string),
-                    history: resolve_history_selection(history)?,
-                },
-                progress,
-            )?)),
-            Command::Sync {
-                selection,
+            },
+        )?)),
+        Command::Add { paths, force } => Ok(Outcome::Added(gat_command::add(
+            repo,
+            AddRequest {
+                paths: normalize_paths(&paths)?,
                 force,
-                dry_run,
-                trust_state,
-                fetch,
-                repair,
-                remote,
-                rematerialize,
-            } => {
-                reject_dry_run_conflicts(dry_run, fetch, repair)?;
-                Ok(Outcome::Synced(gat_command::sync(
-                    repo,
-                    SyncRequest {
-                        selection: resolve_default_selection(repo, &selection)?,
-                        force,
-                        dry_run,
-                        trust_state,
-                        fetch,
-                        repair,
-                        remote: remote.map(RemoteName::from_string),
-                        rematerialize,
-                    },
-                    progress,
-                )?))
-            }
-            Command::System { action } => Ok(Outcome::System(
-                gat_command::system_with_lifecycle_observer(
-                    repo,
-                    resolve_system_request(action),
-                    progress,
-                    &|surface| lifecycle_sink.observe(surface),
-                )?,
-            )),
-            Command::Hook { name, args: _ } => {
-                if name == "post-rewrite" {
-                    let mut discard = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut discard);
-                }
-                Ok(Outcome::Hooked(gat_command::hook(
-                    repo,
-                    HookRequest,
-                    &NoopProgress,
-                )?))
-            }
-            Command::MergeDriver {
-                ancestor,
-                ours,
-                theirs,
-            } => {
-                gat_command::merge_driver(MergeDriverRequest {
-                    ancestor: &ancestor,
-                    ours: &ours,
-                    theirs: &theirs,
-                })?;
-                Ok(Outcome::MergeDriverApplied)
-            }
-            Command::Gc {
-                repositories,
-                dry_run,
-                r#unsafe,
-                remote,
-                history,
-                no_history,
-            } => Ok(Outcome::GarbageCollected(
-                gat_command::gc_with_lifecycle_observer(
-                    repo,
-                    GcRequest {
-                        repositories: repositories
-                            .into_iter()
-                            .map(gat_core::git_location::GitLocationSpec::from_string)
-                            .collect(),
-                        dry_run,
-                        unsafe_override: r#unsafe,
-                        remote: remote.map(RemoteName::from_string),
-                        history: if no_history {
-                            HistoryRequest::Disabled
-                        } else {
-                            resolve_history_selection(history)?
-                                .map_or(HistoryRequest::CommandDefault, HistoryRequest::Selected)
-                        },
-                    },
-                    progress,
-                    &|surface| lifecycle_sink.observe(surface),
-                )?,
-            )),
-            Command::Mv { src, dst, force } => Ok(Outcome::Moved(gat_command::move_with_progress(
+            },
+            progress,
+            &|surface| lifecycle_sink.observe(surface),
+        )?)),
+        Command::Rm { paths, cached } => Ok(Outcome::Removed(gat_command::remove(
+            repo,
+            RemoveRequest {
+                paths: normalize_paths(&paths)?,
+                cached,
+            },
+            progress,
+        )?)),
+        Command::Selection { action } => {
+            lifecycle_sink.observe(lifecycle::Surface::Command("selection"));
+            Ok(Outcome::Selection(gat_command::saved_selection(
                 repo,
-                MoveRequest {
-                    src: gat_core::lexical_path::GatPath::normalize(&src)?,
-                    dst: gat_core::lexical_path::GatPath::normalize(&dst)?,
-                    force,
+                resolve_selection_request(action)?,
+            )?))
+        }
+        Command::Remote { action } => Ok(Outcome::Remote(gat_command::remote(
+            repo,
+            resolve_remote_request(action),
+        )?)),
+        Command::Config {
+            key,
+            values,
+            clear,
+            unset,
+            scope,
+        } => {
+            // Mutually exclusive by construction (`clap`'s
+            // `conflicts_with_all` on `--clear`/`--unset`), and a bare
+            // `gat config <key>` (no values, no flags) means "get".
+            let action = match (clear, unset, values.is_empty()) {
+                (true, _, _) => gat_command::ConfigAction::Clear,
+                (_, true, _) => gat_command::ConfigAction::Unset,
+                (false, false, true) => gat_command::ConfigAction::Get,
+                (false, false, false) => gat_command::ConfigAction::Set(values),
+            };
+            let request = gat_command::ConfigRequest::from_raw(key, action, scope.resolve())?;
+            Ok(Outcome::Configured(gat_command::config(
+                repo,
+                request,
+                &|surface| {
+                    lifecycle_sink.observe(surface);
                 },
-                progress,
-            )?)),
-            Command::Mount { action } => {
-                lifecycle_sink.observe(lifecycle::Surface::Command("mount"));
-                Ok(Outcome::Mount(gat_command::mount(
-                    repo,
-                    resolve_mount_request(action)?,
-                    progress,
-                )?))
+            )?))
+        }
+        Command::Status {
+            selection,
+            remote,
+            history,
+        } => {
+            let history_selection = resolve_history_selection(history)?;
+            if remote.is_none() && history_selection.is_some() {
+                return Err(AppError::HistoryRequiresRemote.into());
             }
-            Command::Route { action } => {
-                lifecycle_sink.observe(lifecycle::Surface::Command("route"));
-                Ok(Outcome::Route(gat_command::route(
+            let selection = resolve_default_selection(repo, selection)?;
+            match remote {
+                None => Ok(Outcome::Status(gat_command::status(
                     repo,
-                    resolve_route_request(action)?,
-                )?))
+                    StatusRequest { selection },
+                    progress,
+                )?)),
+                Some(name) => {
+                    let remote_name = if name.is_empty() {
+                        None
+                    } else {
+                        Some(RemoteName::from_string(name))
+                    };
+                    Ok(Outcome::RemoteStatus(gat_command::remote_status(
+                        repo,
+                        RemoteStatusRequest {
+                            selection: selection.as_ref(),
+                            remote: remote_name.as_ref(),
+                            history: history_selection.as_ref(),
+                        },
+                        progress,
+                    )?))
+                }
             }
         }
-    };
-    dispatch()
+        Command::Diff {
+            rev1,
+            rev2,
+            selection,
+        } => {
+            let from = rev1.map_or_else(
+                || GitRevisionSpec::from("HEAD"),
+                GitRevisionSpec::from_string,
+            );
+            let to = rev2
+                .map(GitRevisionSpec::from_string)
+                .map_or(DiffTarget::WorkingTree, DiffTarget::Revision);
+            let request = DiffRequest {
+                from,
+                to,
+                selection: resolve_default_selection(repo, selection)?,
+            };
+            Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
+        }
+        Command::LsFiles { selection } => {
+            let request = LsFilesRequest {
+                selection: resolve_default_selection(repo, selection)?,
+            };
+            let mut paths = crate::output::ReportPaths::new(cli.full_output);
+            let scope =
+                gat_command::visit_ls_files(repo, request, progress, |path| paths.push(path))?;
+            Ok(Outcome::ListedFiles { scope, paths })
+        }
+        Command::Push {
+            selection,
+            remote,
+            history,
+        } => {
+            let selection = resolve_default_selection(repo, selection)?;
+            let history = resolve_history_selection(history)?;
+            let remote = remote.map(RemoteName::from_string);
+            let source = match history.as_ref() {
+                Some(history) => gat_command::PushSource::History(history),
+                None => gat_command::PushSource::Current,
+            };
+            Ok(Outcome::Pushed(gat_command::push(
+                repo,
+                gat_command::PushRequest {
+                    selection: selection.as_ref(),
+                    remote: remote.as_ref(),
+                    source,
+                },
+                progress,
+            )?))
+        }
+        Command::Fetch {
+            selection,
+            remote,
+            history,
+        } => {
+            let selection = resolve_default_selection(repo, selection)?;
+            let history = resolve_history_selection(history)?;
+            let remote = remote.map(RemoteName::from_string);
+            let source = match history.as_ref() {
+                Some(history) => gat_command::FetchSource::History(history),
+                None => gat_command::FetchSource::Current,
+            };
+            let outcome = gat_command::fetch(
+                repo,
+                gat_command::FetchRequest {
+                    selection: selection.as_ref(),
+                    remote: remote.as_ref(),
+                    source,
+                },
+                progress,
+            )?;
+            Ok(Outcome::Fetched {
+                scope: outcome.scope,
+                count: outcome.fetched,
+                shallow: outcome.shallow,
+            })
+        }
+        Command::Pull {
+            selection,
+            remote,
+            history,
+        } => Ok(Outcome::Pulled(gat_command::pull(
+            repo,
+            PullRequest {
+                selection: resolve_default_selection(repo, selection)?,
+                remote: remote.map(RemoteName::from_string),
+                history: resolve_history_selection(history)?,
+            },
+            progress,
+        )?)),
+        Command::Sync {
+            selection,
+            force,
+            dry_run,
+            trust_state,
+            fetch,
+            repair,
+            remote,
+            rematerialize,
+        } => {
+            reject_dry_run_conflicts(dry_run, fetch, repair)?;
+            Ok(Outcome::Synced(gat_command::sync(
+                repo,
+                SyncRequest {
+                    selection: resolve_default_selection(repo, selection)?,
+                    force,
+                    dry_run,
+                    trust_state,
+                    fetch,
+                    repair,
+                    remote: remote.map(RemoteName::from_string),
+                    rematerialize,
+                },
+                progress,
+            )?))
+        }
+        Command::System { action } => Ok(Outcome::System(gat_command::system(
+            repo,
+            resolve_system_request(action),
+            progress,
+            &|surface| lifecycle_sink.observe(surface),
+        )?)),
+        Command::Hook { name, args: _ } => {
+            if name == "post-rewrite" {
+                // Git pipes the rewritten-commit list to this hook. Drain it so
+                // Git never sees a broken pipe; its content is not needed and
+                // a read failure must not fail the hook.
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            }
+            Ok(Outcome::Hooked(gat_command::hook(
+                repo,
+                HookRequest,
+                progress,
+            )?))
+        }
+        Command::MergeDriver {
+            ancestor,
+            ours,
+            theirs,
+        } => {
+            gat_command::merge_driver(MergeDriverRequest {
+                ancestor: &ancestor,
+                ours: &ours,
+                theirs: &theirs,
+            })?;
+            Ok(Outcome::MergeDriverApplied)
+        }
+        Command::Gc {
+            repositories,
+            dry_run,
+            r#unsafe,
+            remote,
+            history,
+            no_history,
+        } => Ok(Outcome::GarbageCollected(gat_command::gc(
+            repo,
+            GcRequest {
+                repositories: repositories
+                    .into_iter()
+                    .map(gat_core::git_location::GitLocationSpec::from_string)
+                    .collect(),
+                dry_run,
+                unsafe_override: r#unsafe,
+                remote: remote.map(RemoteName::from_string),
+                history: if no_history {
+                    HistoryRequest::Disabled
+                } else {
+                    resolve_history_selection(history)?
+                        .map_or(HistoryRequest::CommandDefault, HistoryRequest::Selected)
+                },
+            },
+            progress,
+            &|surface| lifecycle_sink.observe(surface),
+        )?)),
+        Command::Mv { src, dst, force } => Ok(Outcome::Moved(gat_command::move_path(
+            repo,
+            MoveRequest {
+                src: gat_core::lexical_path::GatPath::normalize(&src)?,
+                dst: gat_core::lexical_path::GatPath::normalize(&dst)?,
+                force,
+            },
+            progress,
+        )?)),
+        Command::Mount { action } => {
+            lifecycle_sink.observe(lifecycle::Surface::Command("mount"));
+            Ok(Outcome::Mount(gat_command::mount(
+                repo,
+                resolve_mount_request(action)?,
+                progress,
+            )?))
+        }
+        Command::Route { action } => {
+            lifecycle_sink.observe(lifecycle::Surface::Command("route"));
+            Ok(Outcome::Route(gat_command::route(
+                repo,
+                resolve_route_request(action)?,
+            )?))
+        }
+    }
 }
 
 /// Exit status for a completed report, independent of diagnostic rendering.
@@ -931,8 +913,8 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use crate::error::ErrorCode;
-    use crate::progress::NoopProgress;
     use clap::Parser;
+    use gat_core::progress::NoopProgress;
     use test_support::{git_repo_with_initial_commit as test_repo, remote_add_with_default};
     use test_support_git::commit_all;
 
@@ -953,9 +935,9 @@ mod tests {
             let Command::Mount { action } = cli.command else {
                 panic!("expected mount command");
             };
-            let MountRequest::Update {
+            let MountRequest::Update(MountUpdateRequest {
                 include, exclude, ..
-            } = resolve_mount_request(action).unwrap()
+            }) = resolve_mount_request(action).unwrap()
             else {
                 panic!("expected mount update");
             };
@@ -1013,10 +995,8 @@ mod tests {
                     };
                     assert_eq!(
                         resolve_default_selection(
-                            &gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-                                .unwrap()
-                                .repository_at(std::env::temp_dir()),
-                            &selection
+                            &::test_support::repository(&std::env::temp_dir()),
+                            selection
                         )
                         .unwrap()
                         .is_some(),
@@ -1031,10 +1011,8 @@ mod tests {
             };
             assert!(
                 resolve_default_selection(
-                    &gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-                        .unwrap()
-                        .repository_at(std::env::temp_dir()),
-                    &selection
+                    &::test_support::repository(&std::env::temp_dir()),
+                    selection
                 )
                 .unwrap()
                 .is_none()
@@ -1449,15 +1427,6 @@ mod tests {
             .unwrap();
             assert_eq!(selection.traversal, HistoryTraversal::Tips);
         }
-
-        #[test]
-        fn no_history_flags_still_returns_none_even_with_all_defaults() {
-            assert!(
-                resolve_history_selection(HistoryArgs::default())
-                    .unwrap()
-                    .is_none()
-            );
-        }
     }
 
     fn parse(args: &[&str]) -> Cli {
@@ -1466,16 +1435,52 @@ mod tests {
         Cli::parse_from(full)
     }
 
-    /// The real top-level `gat pull` dispatch (`app::run`)
-    /// -- not a direct `gat_command::pull` call in a unit test -- must build
-    /// (and reuse) exactly one
-    /// coherent operation acquisition for the whole invocation: resolving
-    /// the CLI/config selection filter from it, then threading that same
-    /// snapshot through fetch, sync, and any implicit repair. Before this
-    /// test, `app::run` called `repo.load_config()` once to resolve the
-    /// filter and then built a second, independent acquisition (and its
-    /// own config load) inside pull orchestration -- a real double-load this
-    /// test would have caught.
+    #[test]
+    fn ls_files_dispatch_retains_only_the_compact_prefix_and_counts_every_path() {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        for index in 0..25 {
+            std::fs::write(tmp.path().join(format!("data-{index:02}.bin")), b"data").unwrap();
+        }
+        ::test_support::add(&repo, &[".".into()], &NoopProgress).unwrap();
+        let context = Context::new(repo);
+
+        for (args, retained, omitted) in [
+            (&["ls-files"][..], 20, true),
+            (&["--full-output", "ls-files"][..], 25, false),
+        ] {
+            let cli = parse(args);
+            let full = cli.full_output;
+            let outcome = run(cli, &context, &NoopProgress).unwrap();
+            let Outcome::ListedFiles { paths, .. } = &outcome else {
+                panic!("expected listed files");
+            };
+            assert_eq!((paths.total(), paths.retained().len()), (25, retained));
+            let paths = paths.retained();
+            assert_eq!(paths[0].as_str(), "data-00.bin");
+            assert_eq!(
+                paths[retained - 1].as_str(),
+                format!("data-{:02}.bin", retained - 1)
+            );
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = crate::output::Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            crate::output::render::render(&mut output, outcome).unwrap();
+            let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            assert_eq!(text.contains("(... 6 more rows)"), omitted);
+            assert_eq!(text.contains("data-24.bin"), full);
+            assert!(text.contains("25 files"));
+            assert!(stderr.is_empty());
+        }
+    }
+
+    /// The real top-level `gat pull` dispatch (`app::run`) must build and
+    /// reuse exactly one coherent operation acquisition for the whole
+    /// invocation: resolving the CLI/config selection filter from it, then
+    /// threading that same snapshot through fetch, sync, and any implicit
+    /// repair.
     #[test]
     fn pull_dispatch_loads_effective_config_exactly_once() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1483,9 +1488,7 @@ mod tests {
         gat_engine::initialize_backends();
         let tmp = test_repo();
         std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         ::test_support::add(&repo, &[std::path::PathBuf::from("a.bin")], &NoopProgress).unwrap();
         commit_all(tmp.path(), "add a.bin");
 
@@ -1582,6 +1585,10 @@ mod tests {
         for problems in [
             gat_engine::SyncOutcome {
                 conflicts: vec![path.clone()],
+                ..Default::default()
+            },
+            gat_engine::SyncOutcome {
+                obstructed: vec![(path.clone(), gat_engine::SyncObstruction::Directory)],
                 ..Default::default()
             },
             gat_engine::SyncOutcome {

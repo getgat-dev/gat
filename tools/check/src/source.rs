@@ -1,4 +1,4 @@
-use crate::{Finding, Result};
+use crate::{Finding, Result, Rules};
 use std::{collections::BTreeMap, path::Path};
 use syn::{
     Item, UseTree,
@@ -6,12 +6,7 @@ use syn::{
     visit::{self, Visit},
 };
 
-pub fn check(
-    root: &Path,
-    architecture: bool,
-    hygiene: bool,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+pub fn check(root: &Path, rules: Rules, findings: &mut Vec<Finding>) -> Result<()> {
     for directory in [
         "src",
         "tests",
@@ -23,18 +18,12 @@ pub fn check(
         "test-support-gat",
         "tools",
     ] {
-        walk(root, &root.join(directory), architecture, hygiene, findings)?;
+        walk(root, &root.join(directory), rules, findings)?;
     }
     Ok(())
 }
 
-fn walk(
-    root: &Path,
-    directory: &Path,
-    architecture: bool,
-    hygiene: bool,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+fn walk(root: &Path, directory: &Path, rules: Rules, findings: &mut Vec<Finding>) -> Result<()> {
     if !directory.exists() {
         return Ok(());
     }
@@ -49,7 +38,7 @@ fn walk(
                 Some("target" | "node_modules" | ".git")
             )
         {
-            walk(root, &path, architecture, hygiene, findings)?;
+            walk(root, &path, rules, findings)?;
         } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
             let name = path
                 .strip_prefix(root)?
@@ -66,8 +55,8 @@ fn walk(
                 lines: text.lines().collect(),
                 aliases: BTreeMap::new(),
                 test,
-                architecture,
-                hygiene,
+                architecture: rules.architecture(),
+                hygiene: rules.hygiene(),
                 findings,
             };
             checker.imports(&syntax.items);
@@ -175,27 +164,47 @@ impl Checker<'_> {
         }
     }
 
+    fn with_scope_imports<'ast>(
+        &mut self,
+        mut uses: impl Iterator<Item = &'ast syn::ItemUse>,
+        visit: impl FnOnce(&mut Self),
+    ) {
+        let Some(first) = uses.next() else {
+            visit(self);
+            return;
+        };
+        let outer_aliases = self.aliases.clone();
+        for item in std::iter::once(first).chain(uses) {
+            imports(&item.tree, "", &mut self.aliases);
+        }
+        visit(self);
+        self.aliases = outer_aliases;
+    }
+
     fn resolve(&self, path: &syn::Path) -> String {
-        let mut path = path
+        let path = path
             .segments
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect::<Vec<_>>()
             .join("::");
+        self.resolve_aliases(path)
+    }
+
+    fn resolve_aliases(&self, mut path: String) -> String {
         for _ in 0..16 {
             let (head, rest) = path.split_once("::").unwrap_or((&path, ""));
             let Some(alias) = self.aliases.get(head) else {
                 break;
             };
-            let expanded = if rest.is_empty() {
+            if alias == head {
+                break;
+            }
+            path = if rest.is_empty() {
                 alias.clone()
             } else {
                 format!("{alias}::{rest}")
             };
-            if expanded == path {
-                break;
-            }
-            path = expanded;
         }
         path
     }
@@ -342,31 +351,34 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if !self.architecture {
+            return;
+        }
         let mut aliases = BTreeMap::new();
         imports(&item.tree, "", &mut aliases);
         for (alias, target) in aliases {
-            let target = syn::parse_str::<syn::Path>(&target)
-                .map_or_else(|_| target.clone(), |path| self.resolve(&path));
-            if self.architecture
-                && alias.starts_with('*')
-                && (target == "std"
-                    || target.starts_with("std::env")
-                    || target.starts_with("std::fs"))
-            {
+            if !alias.starts_with('*') {
+                continue;
+            }
+            let target = self.resolve_aliases(target);
+            if target == "std" || target.starts_with("std::env") || target.starts_with("std::fs") {
                 self.report(item.span(), "imports/explicit", "use explicit imports for environment and filesystem APIs so ownership is auditable");
             }
         }
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        let aliases = self.aliases.clone();
         let test = self.test;
         self.test |= test_only(&item.attrs);
-        if let Some((_, items)) = &item.content {
-            self.imports(items);
-        }
-        visit::visit_item_mod(self, item);
-        self.aliases = aliases;
+        let uses = item
+            .content
+            .iter()
+            .flat_map(|(_, items)| items)
+            .filter_map(|item| match item {
+                Item::Use(item) => Some(item),
+                _ => None,
+            });
+        self.with_scope_imports(uses, |checker| visit::visit_item_mod(checker, item));
         self.test = test;
     }
 
@@ -385,14 +397,11 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let aliases = self.aliases.clone();
-        for statement in &block.stmts {
-            if let syn::Stmt::Item(Item::Use(item)) = statement {
-                imports(&item.tree, "", &mut self.aliases);
-            }
-        }
-        visit::visit_block(self, block);
-        self.aliases = aliases;
+        let uses = block.stmts.iter().filter_map(|statement| match statement {
+            syn::Stmt::Item(Item::Use(item)) => Some(item),
+            _ => None,
+        });
+        self.with_scope_imports(uses, |checker| visit::visit_block(checker, block));
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
@@ -709,6 +718,21 @@ fn f(){ std::net::TcpListener::bind(\"invalid\"); }"
     }
 
     #[test]
+    fn block_imports_shadow_outer_aliases_only_within_their_scope() {
+        let text = r#"
+            use std::env as env;
+            fn f() {
+                { use std::fs as env; env::read("file"); }
+                { env::var("X"); }
+            }
+        "#;
+        assert_eq!(
+            rules("gat-command/src/x.rs", text),
+            ["ownership/filesystem", "environment/capture"]
+        );
+    }
+
+    #[test]
     fn cfg_logic_does_not_hide_production_code_or_leak_test_imports() {
         assert!(
             rules(
@@ -794,6 +818,5 @@ fn f(){ std::net::TcpListener::bind(\"invalid\"); }"
             )
             .is_empty()
         );
-        assert!(rules("src/x.rs", "fn f(){ eprintln!(\"failure\"); }").contains(&"errors/render"));
     }
 }

@@ -32,47 +32,30 @@ pub(super) fn glob_diagnostic(err: &GlobError) -> Diagnostic {
 
 impl From<GlobError> for Failure {
     fn from(err: GlobError) -> Self {
-        Self::infrastructure(glob_diagnostic(&err), err)
+        Self::with_source(glob_diagnostic(&err), err)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
     use gat_core::globs::GatGlobPattern;
 
-    /// A `glob::PatternError`'s own `Display` text (parser-
-    /// library wording, byte offsets, ...) must never leak into the
-    /// rendered `Failure` -- only Gat's own authored summary/hint may
-    /// appear there.
+    /// The rejected pattern is named, but the parser's own wording (the
+    /// `glob::PatternError`/`LexicalPathError` source text) never renders.
     #[test]
-    fn invalid_glob_syntax_failure_never_leaks_the_parser_librarys_own_wording() {
-        let err = GatGlobPattern::parse("data/[").unwrap_err();
-        let raw_parser_text = match &err {
-            GlobError::InvalidGlobSyntax { source, .. } => source.to_string(),
-            other @ GlobError::InvalidLexicalSyntax { .. } => {
-                panic!("expected InvalidGlobSyntax, got {other:?}")
-            }
-        };
-        let failure: Failure = err.into();
-        let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.subject(), Some("data/["));
-        assert!(!diagnostic.summary().contains(&raw_parser_text));
-        for hint in diagnostic.hints() {
-            assert!(!hint.contains(&raw_parser_text));
+    fn invalid_patterns_name_the_pattern_without_leaking_the_source_text() {
+        for pattern in ["data/[", "../escape.bin"] {
+            let err = GatGlobPattern::parse(pattern).unwrap_err();
+            let source_text = match &err {
+                GlobError::InvalidGlobSyntax { source, .. } => source.to_string(),
+                GlobError::InvalidLexicalSyntax { source, .. } => source.to_string(),
+            };
+            let failure: Failure = err.into();
+            assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+            assert_eq!(failure.diagnostic().subject(), Some(pattern));
+            assert_sentinel_hidden_but_retained(&failure, &source_text);
         }
-    }
-
-    /// Symmetric check for the lexical-syntax branch: the rejected pattern
-    /// itself is preserved when safe, but the technical
-    /// `LexicalPathError` source
-    /// is not echoed verbatim either.
-    #[test]
-    fn invalid_lexical_syntax_failure_names_the_pattern_without_leaking_the_source() {
-        let err = GatGlobPattern::parse("../escape.bin").unwrap_err();
-        let failure: Failure = err.into();
-        let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.subject(), Some("../escape.bin"));
-        assert!(!diagnostic.summary().is_empty());
     }
 }

@@ -7,11 +7,11 @@
 //! repair obligation routed to it. Network clients are returned only after a
 //! bounded readiness check succeeds; failures are shared and cached too.
 //!
-//! Operator initialization is coordinator-owned: a window's coordinator
-//! (the single thread driving
-//! `transfer`/`repair`/`status` for one bounded window) always calls
+//! Operator initialization is coordinator-owned: a transfer coordinator
+//! (the single thread driving `push`, `fetch`, `repair` or
+//! `status --remote`) calls
 //! [`RemoteSession::open`] (directly, or via [`RemoteSession::open_handle`])
-//! for every distinct remote id that window's jobs will need, *before*
+//! for every distinct remote id its jobs will need, *before*
 //! dispatching any of those jobs to the [`super::remote_executor::RemoteExecutor`].
 //! Worker closures only ever receive an already-open opaque client and
 //! perform data-plane I/O with it -- they never call [`RemoteSession::open`]
@@ -88,9 +88,8 @@ type Result<T> = std::result::Result<T, RemoteSessionError>;
 /// initialize remotes. `RemoteHandle` has no method that opens/builds an
 /// operator -- only [`RemoteSession::open`]/[`RemoteSession::open_handle`]
 /// do, and both require `&mut RemoteSession`. A worker closure passed to
-/// [`super::remote_executor::RemoteExecutor::run_window`] receives only
-/// `&RemoteHandle` (see that function's signature), never `&mut
-/// RemoteSession`, so there is no path from worker code to remote
+/// [`super::remote_executor::RemoteExecutor`] receives only `&RemoteHandle`,
+/// never `&mut RemoteSession`, so there is no path from worker code to remote
 /// initialization -- a compile error, not a runtime check, if attempted.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteHandle {
@@ -99,16 +98,9 @@ pub(crate) struct RemoteHandle {
 }
 
 impl RemoteHandle {
-    /// The remote's compact [`RemoteId`] within the operation's compiled
-    /// [`RemoteCatalog`] this handle was opened against: every successfully
-    /// opened handle is
-    /// catalog-backed, since the private client builder resolves the
-    /// operator's URL through the catalog and fails the whole open if
-    /// `name` isn't in it, so every opened handle is catalog-backed. Used by
-    /// [`super::remote_executor::RemoteExecutor`] to key each job's
-    /// per-remote scheduling budget directly off the handle it carries
-    /// instead of a separately
-    /// maintained remote-name string.
+    /// The remote's identity in the catalog this handle was opened against.
+    /// [`super::remote_executor::RemoteExecutor`] keys per-remote admission
+    /// off it, so scheduling and I/O always agree on the remote.
     pub(crate) const fn id(&self) -> RemoteId {
         self.id
     }
@@ -171,16 +163,14 @@ impl RemoteSession {
         }
     }
 
-    /// Opens (or reuses) the operator for the already-resolved remote
-    /// `id` (e.g. one a caller already holds after routing through
-    /// [`RemoteCatalog::resolve`]). Only callable through `&mut self`, so
-    /// only a window's coordinator -- never a worker closure -- can reach
-    /// this, before any worker job that uses the remote is dispatched
-    /// Takes only `id`, never an independent `name`: the diagnostic name
-    /// and endpoint URL are derived from `catalog` inside this method, so
-    /// it is impossible to pair remote A's id with remote B's name --
-    /// there is exactly one identity a caller supplies, and the catalog
-    /// is the sole authority translating it to everything else.
+    /// Opens (or reuses) the client for the already-resolved remote `id`.
+    /// Only the coordinator holding `&mut self` can open, before dispatching
+    /// work that uses the remote. The endpoint is derived from `catalog`, so
+    /// a caller cannot pair one remote's id with another remote's URL.
+    ///
+    /// # Errors
+    /// Returns [`RemoteSessionError::Identity`] for an id minted by another
+    /// catalog, or the (cached) open or readiness failure for this remote.
     pub(crate) fn open(
         &mut self,
         catalog: &RemoteCatalog,
@@ -215,14 +205,10 @@ impl RemoteSession {
         built
     }
 
-    /// Opens (or reuses) the operator for the already-resolved remote
-    /// `id` and bundles it into a [`RemoteHandle`]. Only callable through
-    /// `&mut self`, exactly like [`Self::open`] -- workers only ever
-    /// receive and use the returned handle. Takes only `id`, not a name
-    /// A caller resolving an explicit `--remote`
-    /// name first goes through [`RemoteCatalog::resolve`] to get an `id`,
-    /// so this never re-resolves a name string itself and cannot be
-    /// handed a mismatched id/name pair.
+    /// [`Self::open`], bundled with `id` into the [`RemoteHandle`] workers use.
+    ///
+    /// # Errors
+    /// Fails exactly like [`Self::open`].
     pub(crate) fn open_handle(
         &mut self,
         catalog: &RemoteCatalog,
@@ -253,6 +239,14 @@ impl RemoteSession {
         })?;
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_open(catalog.name(id).as_ref());
+        client
+            .check_file_root()
+            .map_err(|source| RemoteSessionError::Open {
+                source: Arc::new(crate::remote_open::RemoteOpenError::from_io(
+                    template,
+                    source.into(),
+                )),
+            })?;
         if client.requires_readiness() {
             let budget = self.options.readiness_timeout.duration();
             if let Some(progress) = progress {
@@ -310,7 +304,7 @@ pub mod test_support {
     /// pool cache hit does not record one). A well-behaved command observes
     /// at most one per distinct remote name it uses, regardless of how many
     /// obligations/objects route to that remote.
-    pub fn record_remote_open(name: &str) {
+    pub(crate) fn record_remote_open(name: &str) {
         REMOTE_OPENS.with(|c| c.set(c.get() + 1));
         REMOTE_OPENS_BY_NAME.with(|m| {
             *m.borrow_mut().entry(name.to_string()).or_insert(0) += 1;
@@ -485,10 +479,10 @@ mod tests {
 
     /// Sequential coordinator-owned opens (never worker-side) still
     /// produce one shared operator instance per remote, reused across
-    /// however many times the coordinator calls `open_handle` for it
-    /// across many windows in the same operation.
+    /// however many times the coordinator calls `open_handle` for it in
+    /// the same operation.
     #[test]
-    fn operator_is_reused_across_many_sequential_windows() {
+    fn operator_is_reused_across_many_sequential_opens() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let dir = tempfile::tempdir().unwrap();
@@ -504,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_failure_is_shared_across_windows_and_other_candidates_can_open() {
+    fn readiness_failure_is_shared_across_opens_and_other_candidates_can_open() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let dir = tempfile::tempdir().unwrap();

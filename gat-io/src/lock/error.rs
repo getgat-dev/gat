@@ -1,8 +1,6 @@
-//! Typed errors for the `gat.lock` on-disk representation: the semantic
-//! model in `super` (TSV row parsing/validation), the canonical
-//! desired-state identity in [`super::identity`], and the on-disk flat/
-//! sharded persistence and crash-safe reshape machinery in
-//! `super::persistence`.
+//! Typed errors for `gat.lock` persistence: pure format failures from
+//! `gat_core::lock` plus the filesystem, shard-tree, identity-observation
+//! and reshape failures this crate adds.
 
 use std::path::PathBuf;
 
@@ -10,6 +8,27 @@ use gat_core::lexical_path::LexicalPathError;
 
 /// Result of lock persistence or validation.
 pub type Result<T> = std::result::Result<T, LockError>;
+
+/// The unexpected filesystem object found by
+/// [`LockError::UnsupportedOnDiskKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OnDiskKind {
+    /// A symlink where a regular file or directory is required.
+    #[error("a symlink")]
+    Symlink,
+    /// A FIFO, socket, device, or other special file.
+    #[error("a special file")]
+    SpecialFile,
+    /// A directory that is neither a flat lock nor a valid shard tree.
+    #[error("a directory that is not a shard tree")]
+    Directory,
+    /// Anything other than the regular file required there.
+    #[error("not a regular file")]
+    NotRegularFile,
+    /// A regular file where a shard fan-out directory is required.
+    #[error("not a directory")]
+    NotDirectory,
+}
 
 /// Lock validation and persistence failures, with structured row, path, and
 /// shard context for the root diagnostic mapper. Underlying parser and I/O
@@ -24,7 +43,7 @@ pub enum LockError {
     Domain(#[from] LockDomainError),
 
     /// A shard file (or the whole shard tree) is corrupt in a way not
-    /// covered by a more specific variant above.
+    /// covered by a more specific variant.
     #[error("`{}` is corrupt: {source}", path.display())]
     CorruptShard {
         path: PathBuf,
@@ -44,12 +63,10 @@ pub enum LockError {
     )]
     MixedShardTopology { first_levels: u8, second_levels: u8 },
 
-    /// `gat.lock` (or a shard leaf) exists but is neither a regular file
-    /// nor a directory -- a symlink, FIFO, socket, device, or other
-    /// special object where only a regular file or directory is
-    /// supported.
-    #[error("`{}` is {detail}", path.display())]
-    UnsupportedOnDiskKind { path: PathBuf, detail: String },
+    /// `gat.lock`, a shard leaf or fan-out directory, or a reshape record
+    /// exists but is not the kind of filesystem object expected there.
+    #[error("`{}` is {kind}", path.display())]
+    UnsupportedOnDiskKind { path: PathBuf, kind: OnDiskKind },
 
     /// A shard-relative path's bytes are not valid UTF-8.
     #[error("`{}` is not valid UTF-8", path.display())]
@@ -80,14 +97,9 @@ pub enum LockError {
     #[error(transparent)]
     Atomic(#[from] crate::atomic::AtomicError),
 
-    /// The caller-supplied row-producing closure (e.g.
-    /// `publish_flat_shard_streaming`'s `next_row`) failed while
-    /// producing the next row to publish. `LockError` deliberately has no
-    /// direct knowledge of the row source's own error type (it may come
-    /// from `storage::state` or elsewhere); the caller boxes its error
-    /// explicitly at the point where its own error type and the lock
-    /// codec meet, rather than `LockError` growing a `#[from]` conversion
-    /// for every possible row source.
+    /// A caller-supplied row source failed while producing the next row
+    /// to publish. The caller boxes its own error type, so `LockError`
+    /// needs no conversion per row source.
     #[error("reading the next lock row from its source failed")]
     RowSource(#[source] Box<dyn std::error::Error + Send + Sync>),
 
@@ -260,14 +272,8 @@ pub enum PersistenceError {
     CallbackFailed,
 }
 
-/// Bridges `gat_core::lock`'s own composite pure [`LockError`]
-/// (`gat_core::lock::LockError`, returned by every function
-/// `super`/`super::persistence` now calls into `gat-core` for --
-/// `Lock::parse` and the operations under
-/// `gat_core::lock::validated`, ...) into this module's own flat `LockError`
-/// variants, so every existing `?`/`.map_err(...)` call site here that
-/// mixes gat-core's pure functions with this module's I/O-owned ones
-/// keeps compiling unchanged.
+/// Flattens `gat_core::lock`'s pure error into the matching variants here,
+/// so `?` works where pure codec calls and I/O mix.
 impl From<gat_core::lock::LockError> for LockError {
     fn from(err: gat_core::lock::LockError) -> Self {
         match err {
@@ -281,9 +287,7 @@ impl From<gat_core::lock::LockError> for LockError {
 }
 
 impl LockError {
-    /// Build an [`LockError::Io`] variant for a failed filesystem
-    /// operation, mirroring [`crate::atomic::AtomicError`]'s own
-    /// per-stage variants.
+    /// A [`LockError::Io`] for the failed filesystem `operation` on `path`.
     pub fn io(
         operation: &'static str,
         path: impl AsRef<std::path::Path>,
@@ -296,11 +300,9 @@ impl LockError {
         }
     }
 
-    /// Whether this failure is (transitively) a missing-file race --
-    /// used by lock persistence's retry loop to
-    /// distinguish "the live path vanished between our check and our
-    /// read because a concurrent writer just replaced it" (retry once)
-    /// from every other, terminal failure.
+    /// Whether this failure is a missing file, which a lock load retries
+    /// once because a concurrent reshape may have just replaced the live
+    /// representation.
     #[must_use]
     pub fn is_not_found_race(&self) -> bool {
         matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)

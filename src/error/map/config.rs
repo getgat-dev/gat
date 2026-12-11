@@ -3,6 +3,25 @@
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 
+/// Points at the command that lists mounts from every scope.
+pub(super) fn inspect_mounts_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored("Run "),
+        UserLine::authored("`gat mount list`").unbroken(),
+        UserLine::authored(" to inspect every configured mount across all scopes."),
+    ])
+}
+
+/// `NAME (VALUE)`: a named route or mount and its offending value.
+fn named_value(name: &str, value: &str) -> UserLine {
+    UserLine::compose([
+        UserLine::identifier(name),
+        UserLine::authored(" ("),
+        UserLine::identifier(value),
+        UserLine::authored(")"),
+    ])
+}
+
 /// `Failure` mapping for `gat_core::config`'s pure semantic/config-value errors.
 impl From<gat_core::config::ConfigError> for Failure {
     fn from(err: gat_core::config::ConfigError) -> Self {
@@ -13,29 +32,19 @@ impl From<gat_core::config::ConfigError> for Failure {
                     .with_subject(UserLine::config_key(key.as_str()))
                     .with_detail(setting_reason(*reason)),
             ),
-            DomainError::InvalidPath { input, .. } => Self::infrastructure(
+            DomainError::InvalidPath { input, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "Not a valid path")
                     .with_subject(UserLine::path_text(input)),
                 err,
             ),
-            DomainError::InvalidRoutePath { name, path, .. } => Self::infrastructure(
+            DomainError::InvalidRoutePath { name, path, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "This route has an invalid path")
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(path),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, path)),
                 err,
             ),
-            DomainError::InvalidMountSourcePath { name, path, .. } => Self::infrastructure(
+            DomainError::InvalidMountSourcePath { name, path, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "This mount has an invalid path")
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(path),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, path)),
                 err,
             ),
             DomainError::ReservedRouteName => Self::expected(
@@ -68,14 +77,14 @@ impl From<gat_core::config::ConfigError> for Failure {
                 .with_hint("Route paths must be unique; rename or remove one of them."),
             ),
             DomainError::MountTargetIsRoot { name } => {
-                let subject = name.as_deref().unwrap_or_default();
-                Self::expected(
-                    Diagnostic::new(
-                        ErrorCode::InvalidConfig,
-                        "A mount target cannot be `.` (the repository root)",
-                    )
-                    .with_subject(UserLine::identifier(subject)),
-                )
+                let diagnostic = Diagnostic::new(
+                    ErrorCode::InvalidConfig,
+                    "A mount target cannot be `.` (the repository root)",
+                );
+                Self::expected(match name {
+                    Some(name) => diagnostic.with_subject(UserLine::identifier(name)),
+                    None => diagnostic,
+                })
             }
             DomainError::MountTargetOverlap {
                 name,
@@ -96,11 +105,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                         ]),
                     )
                     .with_subject(UserLine::identifier(subject))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("Run "),
-                        UserLine::authored("`gat mount list`").unbroken(),
-                        UserLine::authored(" to inspect every configured mount across all scopes."),
-                    ])),
+                    .with_hint(inspect_mounts_hint()),
                 )
             }
             DomainError::InvalidLinkMode { value } => Self::expected(
@@ -145,7 +150,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                         UserLine::authored("."),
                     ])),
             ),
-            DomainError::InvalidShardLevels { value, .. } => Self::infrastructure(
+            DomainError::InvalidShardLevels { value, .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "Invalid lock.shard_levels value (expected a number)",
@@ -185,7 +190,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                 ..
             } => {
                 let field = *field;
-                Self::infrastructure(
+                Self::with_source(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         UserLine::compose([
@@ -194,12 +199,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                             UserLine::authored(" pattern"),
                         ]),
                     )
-                    .with_subject(UserLine::compose([
-                        UserLine::identifier(name),
-                        UserLine::authored(" ("),
-                        UserLine::identifier(pattern),
-                        UserLine::authored(")"),
-                    ])),
+                    .with_subject(named_value(name, pattern)),
                     err,
                 )
             }
@@ -207,34 +207,9 @@ impl From<gat_core::config::ConfigError> for Failure {
                 Diagnostic::new(ErrorCode::InvalidConfig, "No selection with that name")
                     .with_subject(UserLine::identifier(name.as_str())),
             ),
-            DomainError::UnknownRemote { name } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::RemoteNotFound,
-                    "No remote is configured with that name",
-                )
-                .with_subject(UserLine::identifier(name))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Run `"),
-                    UserLine::compose([
-                        UserLine::authored("gat remote add "),
-                        UserLine::identifier(name),
-                        UserLine::authored(" <url>"),
-                    ])
-                    .unbroken(),
-                    UserLine::authored("` to configure it."),
-                ])),
-            ),
-            DomainError::InvalidBooleanValue { field, value } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    UserLine::compose([
-                        UserLine::authored("Invalid "),
-                        UserLine::authored(field),
-                        UserLine::authored(" value (expected true/false)"),
-                    ]),
-                )
-                .with_subject(UserLine::identifier(value)),
-            ),
+            DomainError::UnknownRemote { name } => {
+                Self::expected(super::remote_catalog::unknown_remote_diagnostic(name))
+            }
         }
     }
 }
@@ -256,15 +231,24 @@ impl From<gat_engine::InvocationInputError> for Failure {
     fn from(error: gat_engine::InvocationInputError) -> Self {
         use gat_engine::{InputValueReason, InvocationInputError};
         Self::expected(match error {
-            InvocationInputError::Setting { key, reason } => Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid environment setting")
-                .with_subject(UserLine::identifier(&key.environment_name()))
-                .with_detail(match reason {
-                    InputValueReason::NonUnicode => "This setting requires Unicode text.",
-                    InputValueReason::InvalidJsonList => "Supply a JSON array of strings.",
-                    InputValueReason::InvalidValue => "Supply a valid value for this configuration key, or unset the variable to inherit.",
-                }),
-            InvocationInputError::DuplicateName { name } => Diagnostic::new(ErrorCode::InvalidArgumentValue, "Duplicate environment name")
-                .with_subject(UserLine::identifier(name.as_str())),
+            InvocationInputError::Setting { key, reason } => Diagnostic::new(
+                ErrorCode::InvalidArgumentValue,
+                "Invalid environment setting",
+            )
+            .with_subject(UserLine::identifier(&key.environment_name()))
+            .with_detail(match reason {
+                InputValueReason::NonUnicode => "This setting requires Unicode text.",
+                InputValueReason::InvalidJsonList => "Supply a JSON array of strings.",
+                InputValueReason::InvalidValue => {
+                    "Supply a valid value for this configuration key, or unset the variable to \
+                     inherit."
+                }
+            }),
+            InvocationInputError::DuplicateName { name } => Diagnostic::new(
+                ErrorCode::InvalidArgumentValue,
+                "Duplicate environment name",
+            )
+            .with_subject(UserLine::identifier(name.as_str())),
         })
     }
 }
@@ -272,6 +256,41 @@ impl From<gat_engine::InvocationInputError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+
+    /// Named route/mount values are the subject; the lexical or glob parser's
+    /// own explanation stays technical.
+    #[test]
+    fn named_value_failures_hide_their_parser_source_text() {
+        const SENTINEL: &str = "SENTINEL-config-parser";
+        let glob = gat_core::globs::GatGlobPattern::parse("data/[").unwrap_err();
+        let glob_text = match &glob {
+            gat_core::globs::GlobError::InvalidGlobSyntax { source, .. } => source.to_string(),
+            other @ gat_core::globs::GlobError::InvalidLexicalSyntax { .. } => {
+                panic!("expected InvalidGlobSyntax, got {other:?}")
+            }
+        };
+        let route = Failure::from(gat_core::config::ConfigError::InvalidRoutePath {
+            name: "assets".to_owned(),
+            path: "/abs".to_owned(),
+            source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
+                input: SENTINEL.to_owned(),
+            }),
+        });
+        assert_eq!(route.diagnostic().code(), ErrorCode::InvalidPath);
+        assert!(route.diagnostic().subject().unwrap().contains("assets"));
+        assert_sentinel_hidden_but_retained(&route, SENTINEL);
+
+        let mount = Failure::from(gat_core::config::ConfigError::InvalidMountGlobPattern {
+            name: "models".to_owned(),
+            field: "include",
+            pattern: "data/[".to_owned(),
+            source: Box::new(glob),
+        });
+        assert_eq!(mount.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+        assert!(mount.diagnostic().subject().unwrap().contains("models"));
+        assert_sentinel_hidden_but_retained(&mount, &glob_text);
+    }
 
     #[test]
     fn multiline_ignore_pattern_is_reported_without_injecting_output_lines() {
@@ -284,10 +303,82 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_root_mount_target_has_no_empty_subject() {
+        let unnamed =
+            Failure::from(gat_core::config::ConfigError::MountTargetIsRoot { name: None });
+        assert_eq!(unnamed.diagnostic().subject(), None);
+        let named = Failure::from(gat_core::config::ConfigError::MountTargetIsRoot {
+            name: Some("models".to_owned()),
+        });
+        assert_eq!(named.diagnostic().subject(), Some("models"));
+    }
+
+    #[test]
     fn unknown_remote_has_a_remote_not_found_diagnostic() {
         let failure = Failure::from(gat_core::config::ConfigError::UnknownRemote {
             name: "origin".to_string(),
         });
         assert_eq!(failure.diagnostic().code(), ErrorCode::RemoteNotFound);
+    }
+
+    /// Rejected invocation inputs name the variable, never its value; the
+    /// rejected value is not retained anywhere.
+    #[test]
+    fn invocation_input_failures_name_the_variable_but_never_its_value() {
+        const SENTINEL: &str = "SENTINEL-invocation-value";
+        let invalid = |pairs: Vec<(&str, std::ffi::OsString)>| {
+            Failure::from(gat_engine::Invocation::from_pairs(pairs).unwrap_err())
+        };
+        let cases = vec![
+            (
+                invalid(vec![("GAT_SYNC_AUTO_FETCH", SENTINEL.into())]),
+                "Invalid environment setting",
+                "GAT_SYNC_AUTO_FETCH",
+                Some(
+                    "Supply a valid value for this configuration key, or unset the variable to inherit.",
+                ),
+            ),
+            (
+                invalid(vec![("GAT_GIT_IGNORE_PATTERNS", SENTINEL.into())]),
+                "Invalid environment setting",
+                "GAT_GIT_IGNORE_PATTERNS",
+                Some("Supply a JSON array of strings."),
+            ),
+            (
+                invalid(vec![
+                    ("GAT_REMOTES_DEFAULT", "origin".into()),
+                    ("GAT_REMOTES_DEFAULT", SENTINEL.into()),
+                ]),
+                "Duplicate environment name",
+                "GAT_REMOTES_DEFAULT",
+                None,
+            ),
+        ];
+        #[cfg(unix)]
+        let cases = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut cases = cases;
+            let mut value = SENTINEL.as_bytes().to_vec();
+            value.push(0xff);
+            cases.push((
+                invalid(vec![(
+                    "GAT_SYNC_AUTO_FETCH",
+                    std::ffi::OsString::from_vec(value),
+                )]),
+                "Invalid environment setting",
+                "GAT_SYNC_AUTO_FETCH",
+                Some("This setting requires Unicode text."),
+            ));
+            cases
+        };
+        for (failure, summary, subject, detail) in cases {
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
+            assert_eq!(diagnostic.summary(), summary);
+            assert_eq!(diagnostic.subject(), Some(subject));
+            assert_eq!(diagnostic.detail().as_deref(), detail);
+            assert!(failure.technical_source().is_none());
+            crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
+        }
     }
 }

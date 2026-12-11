@@ -1,12 +1,8 @@
-//! Shared transfer-tuning constants for size-aware upload/download of
-//! remote objects.
+//! Transfer-tuning constants and buffers for local streaming and size-aware
+//! network uploads.
 //!
-//! These are internal constants, not user-facing configuration; transfer
-//! performance remains automatic and simple:
-//! there is no `gat.yaml` field or CLI flag that changes any of them.
-//! They exist so `gat_command::push` and the fetch/pull path share one
-//! definition of "small vs. large object" and "how much concurrency to
-//! ask opendal for" instead of duplicating magic numbers.
+//! These are internal constants, not user-facing configuration: no `gat.yaml`
+//! field or CLI flag changes any of them.
 //!
 //! The per-object concurrency rule is deliberately fixed rather than
 //! computed from how many objects happen to be active: large objects request
@@ -16,13 +12,11 @@
 //! HTTP requests across all operators, while the logical object-job budget
 //! caps how many transfer jobs may be active.
 
-/// Size of the local `Read`/`Write` stream buffer used both for the
-/// upload path (`gat_command::push`), cache ingest
-/// (local file ingestion), and the shared stream-copy helper
-/// (the engine transfer copy loops). Amortizes local
-/// IO syscall overhead; unrelated to `NETWORK_CHUNK_SIZE`, which
-/// governs how opendal chunks a *remote* multipart/range transfer.
-pub const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
+/// Size of the local `Read`/`Write` stream buffer shared by local streaming
+/// copy/hash loops such as cache ingest. Amortizes local I/O syscall
+/// overhead; unrelated to `NETWORK_CHUNK_SIZE`, which governs how opendal
+/// chunks a *remote* multipart transfer.
+pub(crate) const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Bound upload buffers while retaining a byte to detect growth of tiny sources.
 pub(crate) fn upload_buffer_bytes(size: u64) -> usize {
@@ -45,15 +39,15 @@ thread_local! {
 /// so a zero-size object still gets a usable buffer to detect EOF with).
 /// `size_hint` is the object's known size, or `None` when streaming from
 /// a source of unknown length (in which case the full
-/// [`STREAM_BUFFER_SIZE`] is used, matching prior behavior).
+/// [`STREAM_BUFFER_SIZE`] is used).
 ///
-/// Shared by every local streaming copy/hash loop (upload copy, cache
-/// ingest) instead of each allocating (and zeroing) its own
+/// Shared by every local streaming copy/hash loop instead of each
+/// allocating (and zeroing) its own
 /// `vec![0; STREAM_BUFFER_SIZE]`. The buffer only ever grows to the
 /// largest size a worker thread has needed so far -- it is never shrunk
 /// back down for a smaller object, since keeping the larger allocation
 /// around is strictly cheaper than reallocating later.
-pub fn with_stream_buffer<T>(size_hint: Option<u64>, f: impl FnOnce(&mut [u8]) -> T) -> T {
+pub(crate) fn with_stream_buffer<T>(size_hint: Option<u64>, f: impl FnOnce(&mut [u8]) -> T) -> T {
     let wanted = size_hint
         .map_or(STREAM_BUFFER_SIZE, |size| {
             usize::try_from(size)
@@ -76,7 +70,7 @@ pub fn with_stream_buffer<T>(size_hint: Option<u64>, f: impl FnOnce(&mut [u8]) -
 
 /// Multipart upload target, clamped to the backend's effective minimum and
 /// maximum. Its effective value also determines the payload reservation.
-pub const NETWORK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const NETWORK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Uploads at or above this size use opendal's multipart-concurrent
 /// path (`NETWORK_CHUNK_SIZE` chunks, [`PART_CONCURRENCY`] parts);
@@ -84,13 +78,13 @@ pub const NETWORK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 /// `file://` remotes are exempt from this distinction entirely (see
 /// the remote capability contract, which does not require
 /// `write_can_multi` for `file://`).
-pub const LARGE_OBJECT_THRESHOLD: u64 = 64 * 1024 * 1024;
+const LARGE_OBJECT_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 /// The fixed intra-object part concurrency every large object
 /// upload requests, subject to the operation's payload-buffer reservation.
 /// The aggregate physical HTTP request ceiling is owned separately by the
 /// operation-scoped remote request budget.
-pub const PART_CONCURRENCY: usize = 4;
+const PART_CONCURRENCY: usize = 4;
 
 /// Select a positive chunk size within the backend's effective bounds.
 fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, super::RemoteError> {
@@ -98,7 +92,7 @@ fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, s
     let max = cap.write_multi_max_size.unwrap_or(usize::MAX);
     if min > max {
         return Err(super::RemoteError::UnsupportedCapability {
-            missing: "consistent positive multipart chunk bounds".to_owned(),
+            capability: super::RemoteCapability::MultipartChunkBounds,
         });
     }
     Ok(
@@ -112,10 +106,9 @@ fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, s
 /// operator's effective capability.
 ///
 /// Only network uploads use this policy. Objects below
-/// [`LARGE_OBJECT_THRESHOLD`] also get the sequential default
-/// (`concurrent: 1`), matching gat's existing object-level parallelism
-/// (many small objects, one stream each) rather than paying multipart
-/// overhead on tiny uploads. Objects at/above the threshold request
+/// [`LARGE_OBJECT_THRESHOLD`] get the sequential default (`concurrent: 1`):
+/// object-level parallelism already runs many small objects, one stream
+/// each, without paying multipart overhead. Objects at/above the threshold request
 /// `NETWORK_CHUNK_SIZE` (clamped to the operator's
 /// `write_multi_min_size`/`write_multi_max_size`) with
 /// [`PART_CONCURRENCY`] parts -- falling back to sequential if the
@@ -123,7 +116,7 @@ fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, s
 /// attempting unsupported behavior. Every streaming upload receives a positive,
 /// bounded chunk size; whole-object writes leave chunking unset.
 /// Inconsistent backend chunk bounds return a capability error.
-pub fn upload_write_options(
+pub(super) fn upload_write_options(
     size: u64,
     cap: opendal::Capability,
 ) -> Result<opendal::options::WriteOptions, super::RemoteError> {
@@ -297,7 +290,9 @@ mod tests {
             ] {
                 assert!(matches!(
                     upload_write_options(size, cap),
-                    Err(super::super::RemoteError::UnsupportedCapability { .. })
+                    Err(super::super::RemoteError::UnsupportedCapability {
+                        capability: super::super::RemoteCapability::MultipartChunkBounds
+                    })
                 ));
             }
             // Whole-object writes never use multipart chunk bounds.

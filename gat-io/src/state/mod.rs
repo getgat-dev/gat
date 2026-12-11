@@ -30,7 +30,7 @@
 //!
 //! One row per path, not three independently synchronized tables: a
 //! path's desired half (mirrored from `gat.lock` by
-//! [`StateStore::refresh_desired_identity`]) and materialized half (the
+//! [`StateStore::refresh_desired_state`]) and materialized half (the
 //! ownership ledger `gat add`/`mv`/`rm --cached`/sync all write through)
 //! live in the same row, and `dirty` is a `GENERATED ALWAYS ... STORED`
 //! column recomputed by `SQLite` itself whenever either half changes.
@@ -44,6 +44,7 @@
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
 //! CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+//! CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
 //! ```
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
@@ -78,9 +79,9 @@
 //! following it.
 
 use crate::file_state::{StatProof, decode_stat_proof, encode_stat_proof};
+use crate::lock::LockShardId;
 #[cfg(test)]
 use crate::lock::LockShardLevels;
-use crate::lock::{LockShardId, shard_id_for_path};
 use crate::repository_layout::RepositoryLayout;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
@@ -110,7 +111,7 @@ pub use self::maintenance::{
     create_stale_sidecar_for_test, current_schema_version_for_test, repair_temp_count_for_test,
     reset_database_for_test, set_schema_version_for_test,
 };
-use self::schema::{SCHEMA_VERSION, check_schema_version, configure};
+use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_version};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
@@ -123,7 +124,7 @@ pub(crate) use self::reconciliation::{ExcludeRecord, RemovedShard, StoredShard};
 pub use self::repository::{
     AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
     DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    ExcludeState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -135,7 +136,8 @@ pub fn shard_observation_for_test(
     shard_id: LockShardId,
 ) -> Result<Option<(crate::lock::ShardContentIdentity, bool)>> {
     Ok(store
-        .shard_identity(shard_id)?
+        .all_shard_identities()?
+        .remove(&shard_id)
         .map(|stored| (stored.identity, stored.proof.is_some())))
 }
 
@@ -165,22 +167,6 @@ pub fn shard_ids_for_test(store: &StateStore) -> Result<Vec<LockShardId>> {
     Ok(ids)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn record_materialized_unlocked_for_test(
-    layout: &crate::repository_layout::RepositoryLayout,
-    entries: &[Entry],
-) -> Result<()> {
-    let rows = entries
-        .iter()
-        .cloned()
-        .map(|entry| {
-            let proof = crate::worktree::observe_regular_file(layout.root_path(), &entry.path);
-            MaterializedRow::from_entry(entry, proof)
-        })
-        .collect::<Vec<_>>();
-    StateStore::open(layout)?.upsert_rows(&rows)
-}
-
 /// Reuse fixed statements for exact-path cleanup of either state half.
 /// Delete rows without an opposite half; otherwise clear the requested half.
 fn clear_exact_paths_tx<'path>(
@@ -190,10 +176,10 @@ fn clear_exact_paths_tx<'path>(
     clear_sql: &str,
 ) -> Result<()> {
     let mut prune = tx
-        .prepare(prune_sql)
+        .prepare_cached(prune_sql)
         .state_context("preparing empty state-row cleanup")?;
     let mut clear = tx
-        .prepare(clear_sql)
+        .prepare_cached(clear_sql)
         .state_context("preparing state-half cleanup")?;
     for path in paths {
         let removed = prune
@@ -291,10 +277,8 @@ pub struct StateStore {
     conn: Connection,
     /// `reconciliation_meta.validation_required`, loaded once when this
     /// store is opened and kept in sync by [`Self::set_validation_required`]
-    /// so callers on the normal sync path (`engine::workspace::sync::sync_from_snapshot`)
-    /// consult an already-in-memory value instead of an extra query or
-    /// filesystem probe every sync -- see [`schema::SCHEMA_VERSION`]'s `8`
-    /// bump.
+    /// so the normal sync path consults an in-memory value instead of
+    /// querying on every sync.
     validation_required: bool,
 }
 
@@ -674,7 +658,7 @@ impl StateStore {
 
     /// Open (creating it if it doesn't exist yet) the materialized-state
     /// database at an explicit path rather than one derived from a
-    /// [`Repo`]. Used by `gat system repair state`'s atomic rebuild: it
+    /// [`RepositoryLayout`]. Used by `gat system repair state`'s atomic rebuild: it
     /// builds and validates a complete replacement database at a
     /// same-directory sibling temp path -- never touching the live
     /// database until that replacement is fully built -- then publishes it
@@ -701,6 +685,14 @@ impl StateStore {
         })
     }
 
+    /// End the read transaction started by [`Self::pin_snapshot`], so this
+    /// connection can write again.
+    pub(crate) fn release_snapshot(&self) -> Result<()> {
+        self.conn
+            .execute_batch("ROLLBACK")
+            .state_context("releasing desired-state snapshot")
+    }
+
     /// Begin a deferred read transaction on this connection and
     /// immediately touch the `state` table, pinning the WAL snapshot this
     /// connection sees to exactly the commit that existed at the moment
@@ -709,8 +701,7 @@ impl StateStore {
     /// later) observes that same generation, never a newer one a
     /// concurrent mount mutation commits afterward.
     ///
-    /// This prevents a
-    /// plain (non-transactional) connection has no snapshot at all --
+    /// A plain (non-transactional) connection has no snapshot at all --
     /// each individual `SELECT` sees whatever is newest at the moment it
     /// runs, so a `store` captured alongside an older `config` could still
     /// read newer desired rows if a mount mutation committed in between
@@ -727,12 +718,6 @@ impl StateStore {
     /// explicit `COMMIT`/`ROLLBACK` is safe -- `SQLite` implicitly rolls the
     /// open (read-only, so no-op) transaction back when the connection
     /// closes.
-    pub(crate) fn release_snapshot(&self) -> Result<()> {
-        self.conn
-            .execute_batch("ROLLBACK")
-            .state_context("releasing desired-state snapshot")
-    }
-
     pub fn pin_snapshot(&self) -> Result<()> {
         self.conn
             .execute_batch("BEGIN DEFERRED")
@@ -756,13 +741,11 @@ impl StateStore {
     /// directory was removed -- has no materialized state at all, which is
     /// exactly what `None` here means to callers (an absent database is
     /// empty, not an error, and must never be created as a side effect of
-    /// merely planning). A schema version older than `SCHEMA_VERSION` is
-    /// also reported as `None`: `check_schema_version` would discard and
-    /// rebuild it from scratch on a normal (writable) open anyway, so an
-    /// outdated database is likewise equivalent to an empty one here,
-    /// without this read-only path needing write access to rebuild it. A
-    /// schema newer than this build understands still fails closed, the
-    /// same as [`Self::open`]. Opens the connection read-only, so even a
+    /// merely planning). A database whose schema was never initialized
+    /// (`user_version` `0`) is likewise reported as `None` -- a writable
+    /// [`Self::open`] would initialize it empty. Any other version this
+    /// build does not support fails closed, the same as [`Self::open`].
+    /// Opens the connection read-only, so even a
     /// bug that tried to write through it would fail loudly instead of
     /// silently mutating database contents from a read path. Existing storage
     /// is first protected by its self-ignore file because even read-only
@@ -786,18 +769,16 @@ impl StateStore {
                 source: StateSqlError::from_sqlite(source),
             })?;
         configure(&conn)?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .state_context("reading materialized-state schema version")?;
-        if version > SCHEMA_VERSION {
-            return Err(StateStoreError::UnsupportedSchemaVersion {
-                path: db_path,
-                found: version,
-                expected: SCHEMA_VERSION,
-            });
-        }
-        if version < SCHEMA_VERSION {
-            return Ok(None);
+        match schema_version(&conn)? {
+            0 => return Ok(None),
+            SCHEMA_VERSION => {}
+            found => {
+                return Err(StateStoreError::UnsupportedSchemaVersion {
+                    path: db_path,
+                    found,
+                    expected: SCHEMA_VERSION,
+                });
+            }
         }
         let validation_required = read_validation_required(&conn)?;
         Ok(Some(Self {
@@ -855,10 +836,8 @@ impl StateStore {
     }
 }
 
-/// Read `reconciliation_meta.validation_required`, defaulting to `false`
-/// when the table is empty (a brand-new database whose schema was just
-/// created has its single row inserted with this column's `DEFAULT 0`, so
-/// this only differs in tests that poke at the schema directly).
+/// Read `reconciliation_meta.validation_required` from the single metadata
+/// row schema initialization inserts.
 fn read_validation_required(conn: &Connection) -> Result<bool> {
     let value: i64 = conn
         .query_row(
@@ -935,7 +914,7 @@ mod tests {
                 &[ChangedShard {
                     shard_id,
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([byte; 32]),
+                    identity: ShardIdentity::from_bytes([byte; 32]),
                     proof,
                     entries,
                 }],
@@ -1469,15 +1448,12 @@ mod tests {
             let orphan = entry("a", 1, 1);
             let shared = entry("b", 2, 1);
             let opposite = entry("c", 3, 1);
-            let desired = if clear_desired {
-                vec![orphan.clone(), shared.clone()]
+            let orphan_rows = [orphan, shared.clone()];
+            let opposite_rows = [shared, opposite];
+            let (desired, materialized) = if clear_desired {
+                (orphan_rows, opposite_rows)
             } else {
-                vec![shared.clone(), opposite.clone()]
-            };
-            let materialized = if clear_desired {
-                vec![shared.clone(), opposite.clone()]
-            } else {
-                vec![orphan, shared.clone()]
+                (opposite_rows, orphan_rows)
             };
             store
                 .upsert_desired_for_test(&desired, crate::lock::LockShardLevels::FLAT)
@@ -2094,13 +2070,6 @@ mod tests {
     }
 
     #[test]
-    fn oid_round_trips_all_32_bytes() {
-        let bytes: Vec<u8> = (0..32).collect();
-        let oid = Oid::from_bytes(bytes.clone().try_into().unwrap());
-        assert_eq!(oid.as_bytes().to_vec(), bytes);
-    }
-
-    #[test]
     fn database_row_decoding_rejects_invalid_identity_but_tolerates_unknown_proofs() {
         use rusqlite::types::Value;
 
@@ -2196,55 +2165,54 @@ mod tests {
         assert_eq!(loaded, vec![entry("a.bin", 1, 0)]);
     }
 
+    /// Any version other than `0` (uninitialized) and `SCHEMA_VERSION`
+    /// fails closed on both the writable and the read-only open, rather
+    /// than being migrated, discarded and rebuilt, or treated as empty.
     #[test]
-    fn unsupported_newer_schema_version_fails_closed() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        // Create and populate a real database, then bump its version.
-        {
-            let mut store = StateStore::open(&repo).unwrap();
-            store.upsert_many(&[entry("a.bin", 1, 1)]).unwrap();
-        }
-        {
-            let conn = Connection::open(repo.materialized_db_path()).unwrap();
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+    fn unsupported_schema_versions_fail_closed() {
+        for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, -1] {
+            let tmp = git_repo();
+            let repo = Repo::at(tmp.path().to_path_buf());
+            StateStore::open(&repo)
+                .unwrap()
+                .upsert_many(&[entry("a.bin", 1, 1)])
                 .unwrap();
+            Connection::open(repo.materialized_db_path())
+                .unwrap()
+                .pragma_update(None, "user_version", found)
+                .unwrap();
+
+            for result in [
+                StateStore::open(&repo).map(|_| ()),
+                StateStore::open_if_exists(&repo).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StateStoreError::UnsupportedSchemaVersion {
+                            found: actual,
+                            expected: SCHEMA_VERSION,
+                            ..
+                        }) if actual == found
+                    ),
+                    "version {found}: {result:?}"
+                );
+            }
         }
-        let err = StateStore::open(&repo).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("does not support"),
-            "expected a fail-closed schema-mismatch error, got: {msg}"
-        );
     }
 
-    /// Any nonzero version that is not exactly `SCHEMA_VERSION` fails
-    /// closed with the same
-    /// message, rather than one direction being silently dropped and
-    /// rebuilt. `0` remains the one reserved sentinel for "never
-    /// initialized" (there is no valid on-disk version strictly below
-    /// `SCHEMA_VERSION` to simulate once it's `1`), so this exercises
-    /// the mismatch with a version two higher instead.
     #[test]
-    fn any_mismatched_nonzero_schema_version_fails_closed() {
+    fn read_only_open_treats_an_uninitialized_database_as_absent() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
-        {
-            let mut store = StateStore::open(&repo).unwrap();
-            store.upsert_many(&[entry("a.bin", 1, 1)]).unwrap();
-        }
-        {
-            let conn = Connection::open(repo.materialized_db_path()).unwrap();
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 2)
-                .unwrap();
-        }
+        let db_path = repo.materialized_db_path();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated(value);")
+            .unwrap();
 
-        let err = StateStore::open(&repo).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("does not support"),
-            "expected a fail-closed schema-mismatch error, got: {msg}"
-        );
+        assert!(StateStore::open_if_exists(&repo).unwrap().is_none());
     }
 
     #[test]
@@ -2338,6 +2306,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn opening_the_database_under_a_readonly_parent_reports_permission_denied() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
@@ -2377,7 +2348,7 @@ mod tests {
                 &[ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([0u8; 32]),
+                    identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
                     entries: vec![e.clone()],
                 }],
@@ -2403,7 +2374,7 @@ mod tests {
                 &[ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([1u8; 32]),
+                    identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
                     entries: vec![e.clone()],
                 }],
@@ -2421,14 +2392,14 @@ mod tests {
                 &[ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([2u8; 32]),
+                    identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
                     entries: vec![e.clone()],
                 }],
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: ShardIdentity::from_array([1u8; 32]),
+                    prior_identity: ShardIdentity::from_bytes([1u8; 32]),
                 }],
             )
             .unwrap();
@@ -2440,8 +2411,8 @@ mod tests {
             .apply_shard_refresh(
                 &[ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
-                    prior_identity: Some(ShardIdentity::from_array([2u8; 32])),
-                    identity: ShardIdentity::from_array([3u8; 32]),
+                    prior_identity: Some(ShardIdentity::from_bytes([2u8; 32])),
+                    identity: ShardIdentity::from_bytes([3u8; 32]),
                     proof: stat,
                     entries: vec![changed],
                 }],
@@ -2463,7 +2434,7 @@ mod tests {
                 &[ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([0u8; 32]),
+                    identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: stat,
                     entries: vec![
                         entry("data/a.bin", 1, 1),
@@ -2541,7 +2512,7 @@ mod tests {
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
                 prior_identity: None,
-                identity: ShardIdentity::from_array([(i).to_le_bytes()[0]; 32]),
+                identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
                 proof: stat,
                 entries: vec![entry(
                     &format!("path-{i:04}.bin"),
@@ -2555,8 +2526,8 @@ mod tests {
         let changed: Vec<ChangedShard> = (0..500usize)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
-                prior_identity: Some(ShardIdentity::from_array([(i).to_le_bytes()[0]; 32])),
-                identity: ShardIdentity::from_array([((i).to_le_bytes()[0]).wrapping_add(1); 32]),
+                prior_identity: Some(ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32])),
+                identity: ShardIdentity::from_bytes([((i).to_le_bytes()[0]).wrapping_add(1); 32]),
                 proof: stat,
                 entries: vec![entry(
                     &format!("path-{i:04}.bin"),
@@ -2568,7 +2539,7 @@ mod tests {
         let removed: Vec<RemovedShard> = (500..1_000usize)
             .map(|i| RemovedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
-                prior_identity: ShardIdentity::from_array([(i).to_le_bytes()[0]; 32]),
+                prior_identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
             })
             .collect();
         store.apply_shard_refresh(&changed, &[], &removed).unwrap();
@@ -2598,7 +2569,7 @@ mod tests {
                 &[ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
-                    identity: ShardIdentity::from_array([1u8; 32]),
+                    identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
                     entries: vec![entry("a.bin", 1, 1)],
                 }],
@@ -2621,8 +2592,8 @@ mod tests {
             .apply_shard_refresh(
                 &[ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: Some(ShardIdentity::from_array([1u8; 32])),
-                    identity: ShardIdentity::from_array([2u8; 32]),
+                    prior_identity: Some(ShardIdentity::from_bytes([1u8; 32])),
+                    identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
                     entries: vec![entry("a.bin", 2, 1)],
                 }],
@@ -2641,7 +2612,7 @@ mod tests {
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: ShardIdentity::from_array([2u8; 32]),
+                    prior_identity: ShardIdentity::from_bytes([2u8; 32]),
                 }],
             )
             .unwrap();
@@ -2668,7 +2639,7 @@ mod tests {
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::from(i)),
                 prior_identity: None,
-                identity: ShardIdentity::from_array([i; 32]),
+                identity: ShardIdentity::from_bytes([i; 32]),
                 proof: stat,
                 entries: vec![entry(&format!("path-{i}.bin"), i, u64::from(i))],
             })
@@ -2681,15 +2652,15 @@ mod tests {
         let changed_or_new: Vec<ChangedShard> = vec![
             ChangedShard {
                 shard_id: nsid(0),
-                prior_identity: Some(ShardIdentity::from_array([0u8; 32])),
-                identity: ShardIdentity::from_array([9u8; 32]),
+                prior_identity: Some(ShardIdentity::from_bytes([0u8; 32])),
+                identity: ShardIdentity::from_bytes([9u8; 32]),
                 proof: stat,
                 entries: vec![entry("path-0.bin", 9, 0)],
             },
             ChangedShard {
                 shard_id: nsid(3),
                 prior_identity: None,
-                identity: ShardIdentity::from_array([3u8; 32]),
+                identity: ShardIdentity::from_bytes([3u8; 32]),
                 proof: stat,
                 entries: vec![entry("path-3.bin", 3, 3)],
             },
@@ -2697,7 +2668,7 @@ mod tests {
         let stat_only_updates = vec![(nsid(1), stat)];
         let removed: Vec<RemovedShard> = vec![RemovedShard {
             shard_id: nsid(2),
-            prior_identity: ShardIdentity::from_array([2u8; 32]),
+            prior_identity: ShardIdentity::from_bytes([2u8; 32]),
         }];
         store
             .apply_shard_refresh(&changed_or_new, &stat_only_updates, &removed)
@@ -2733,7 +2704,7 @@ mod tests {
             .map(|i| ChangedShard {
                 shard_id: nsid(i),
                 prior_identity: None,
-                identity: ShardIdentity::from_array([(i % 256).to_le_bytes()[0]; 32]),
+                identity: ShardIdentity::from_bytes([(i % 256).to_le_bytes()[0]; 32]),
                 proof: Some(stat),
                 entries: vec![],
             })
@@ -2752,7 +2723,7 @@ mod tests {
                 write.record_published_shards(
                     &[crate::lock::flat_publish_test_support::shard_evidence(
                         nsid(0),
-                        ShardIdentity::from_array([200u8; 32]),
+                        ShardIdentity::from_bytes([200u8; 32]),
                         stat,
                     )],
                     &[nsid(1)],
@@ -2777,7 +2748,7 @@ mod tests {
         assert!(!catalog.contains_key(&nsid(1)));
         assert_eq!(
             catalog.get(&nsid(0)).unwrap().identity,
-            ShardIdentity::from_array([200u8; 32])
+            ShardIdentity::from_bytes([200u8; 32])
         );
         assert_eq!(catalog.len(), 49);
     }

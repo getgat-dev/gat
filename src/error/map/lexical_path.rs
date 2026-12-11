@@ -45,15 +45,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_path_is_rejected_by_callers_that_require_a_concrete_path() {
-        // `normalize_relative_path` itself treats `.`/`./`/"" as a
-        // successful `LexicalPath::Empty`, not an error -- `EmptyPath` is
-        // for a caller (like `normalize_route_path`) that additionally
-        // requires a non-root path.
-        let err = LexicalPathError::EmptyPath {
+    fn empty_path_names_the_input_and_says_how_to_fix_it() {
+        let failure: Failure = LexicalPathError::EmptyPath {
             input: ".".to_string(),
-        };
-        let failure: Failure = err.into();
-        assert_eq!(failure.diagnostic().subject(), Some("."));
+        }
+        .into();
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), ErrorCode::InvalidPath);
+        assert_eq!(
+            diagnostic.summary(),
+            "This path must not be the repository root"
+        );
+        assert_eq!(diagnostic.subject(), Some("."));
+        assert_eq!(
+            diagnostic.hints(),
+            ["Name a specific path under the repository root, not the root itself."]
+        );
     }
 }

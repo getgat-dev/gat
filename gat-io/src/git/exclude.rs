@@ -176,6 +176,11 @@ fn source_is_current(path: &Path, source: &Source) -> bool {
 }
 
 /// Coherently reads the exclude file, returning `None` only when it is absent.
+///
+/// # Errors
+///
+/// Returns [`InfoExcludeError`] when the repository cannot be opened, the
+/// path is not a regular file, or the file changes while it is read.
 pub fn read_info_exclude(
     layout: &RepositoryLayout,
 ) -> Result<Option<InfoExcludeSnapshot>, InfoExcludeError> {
@@ -225,13 +230,20 @@ pub(crate) fn verify_info_exclude(
 
 /// Applies a caller-provided pure transformation to one coherent source
 /// generation, revalidating and retrying before physical publication.
+/// `derive` may run once per attempt. A dry run derives the mutation but
+/// never publishes it.
+///
+/// # Errors
+///
+/// Returns [`InfoExcludeError`] when the file cannot be observed or published,
+/// is not a regular file, or keeps changing concurrently across every attempt.
 pub fn mutate_info_exclude(
     layout: &RepositoryLayout,
     dry_run: bool,
     mut derive: impl FnMut(&str) -> InfoExcludeMutation,
 ) -> Result<InfoExcludeUpdate, InfoExcludeError> {
     let path = path(layout)?;
-    for attempt in 0..CONCURRENT_MODIFICATION_RETRIES {
+    for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
         let source = acquire(&path)?;
         let mutation = derive(source.contents());
         if mutation == InfoExcludeMutation::Unchanged {
@@ -250,12 +262,6 @@ pub fn mutate_info_exclude(
         #[cfg(any(test, feature = "test-support"))]
         test_support::fire_before_revalidate(&path);
         if !source_is_current(&path, &source) {
-            if attempt + 1 == CONCURRENT_MODIFICATION_RETRIES {
-                return Err(InfoExcludeError::ConcurrentModification {
-                    path,
-                    attempts: CONCURRENT_MODIFICATION_RETRIES,
-                });
-            }
             continue;
         }
 
@@ -277,22 +283,28 @@ pub fn mutate_info_exclude(
             proof,
         });
     }
-    unreachable!("the retry loop always returns on its final iteration");
+    Err(InfoExcludeError::ConcurrentModification {
+        path,
+        attempts: CONCURRENT_MODIFICATION_RETRIES,
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
+/// Thread-local hooks: each fires only for exclude reads and publications
+/// made on the thread that installed it, so concurrent tests never observe
+/// each other's hooks.
 pub mod test_support {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::thread::LocalKey;
 
-    type Hook = Box<dyn FnMut(&Path) + Send>;
-
-    static BEFORE_READ: Mutex<Option<Hook>> = Mutex::new(None);
-    static BEFORE_REVALIDATE: Mutex<Option<Hook>> = Mutex::new(None);
+    type Hook = Box<dyn FnMut(&Path)>;
+    type Slot = RefCell<Option<Hook>>;
 
     thread_local! {
         static CONTENT_READS: Cell<usize> = const { Cell::new(0) };
+        static BEFORE_READ: Slot = const { RefCell::new(None) };
+        static BEFORE_REVALIDATE: Slot = const { RefCell::new(None) };
     }
 
     pub(crate) fn record_content_read() {
@@ -303,39 +315,41 @@ pub mod test_support {
         CONTENT_READS.with(Cell::get)
     }
 
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
-    pub fn set(hook: impl FnMut(&Path) + Send + 'static) {
-        *BEFORE_READ.lock().unwrap() = Some(Box::new(hook));
+    /// Runs `hook` immediately before each coherent content read.
+    pub fn set(hook: impl FnMut(&Path) + 'static) {
+        install(&BEFORE_READ, Some(Box::new(hook)));
     }
 
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
     pub fn clear() {
-        *BEFORE_READ.lock().unwrap() = None;
+        install(&BEFORE_READ, None);
     }
 
     pub(crate) fn fire_before_read(path: &Path) {
-        if let Some(hook) = BEFORE_READ.lock().unwrap().as_mut() {
-            hook(path);
-        }
+        fire(&BEFORE_READ, path);
     }
 
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
-    pub fn set_before_revalidate(hook: impl FnMut(&Path) + Send + 'static) {
-        *BEFORE_REVALIDATE.lock().unwrap() = Some(Box::new(hook));
+    /// Runs `hook` immediately before a mutation revalidates its source.
+    pub fn set_before_revalidate(hook: impl FnMut(&Path) + 'static) {
+        install(&BEFORE_REVALIDATE, Some(Box::new(hook)));
     }
 
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
     pub fn clear_before_revalidate() {
-        *BEFORE_REVALIDATE.lock().unwrap() = None;
+        install(&BEFORE_REVALIDATE, None);
     }
 
     pub(crate) fn fire_before_revalidate(path: &Path) {
-        if let Some(hook) = BEFORE_REVALIDATE.lock().unwrap().as_mut() {
-            hook(path);
-        }
+        fire(&BEFORE_REVALIDATE, path);
+    }
+
+    fn install(slot: &'static LocalKey<Slot>, hook: Option<Hook>) {
+        slot.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    fn fire(slot: &'static LocalKey<Slot>, path: &Path) {
+        slot.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
     }
 }

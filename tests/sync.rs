@@ -1,11 +1,10 @@
 //! Root cross-layer characterization for the command-owned sync use case.
 
-#[cfg(test)]
 mod common;
 
 use ::test_support::add;
 use common::RecordingProgress;
-use gat_command::{SyncError, SyncOutcome, SyncRequest};
+use gat_command::{SyncError, SyncRequest};
 use gat_core::config::{Config, ConfigScope};
 use gat_core::lock::{Lock, LockShardLevels};
 use gat_core::progress::{NoopProgress, ProgressReporter};
@@ -14,7 +13,7 @@ use gat_engine::Repository as Repo;
 use gat_io::CacheRoot;
 use std::path::{Path, PathBuf};
 use test_support::{git_repo_with_initial_commit as test_repo, remote_add_with_default};
-use test_support_git::commit_all;
+use test_support_git::{commit_all, run_git};
 
 fn layout(root: &Path) -> gat_io::RepositoryLayout {
     gat_io::RepositoryLayout::at(root.to_path_buf())
@@ -37,14 +36,6 @@ fn request() -> SyncRequest {
     }
 }
 
-fn run(
-    repo: &Repo,
-    request: SyncRequest,
-    progress: &dyn ProgressReporter,
-) -> Result<SyncOutcome, SyncError> {
-    gat_command::sync(repo, request, progress)
-}
-
 fn push(repo: &Repo, progress: &dyn ProgressReporter) {
     let selection = Selection::root();
     gat_command::push(
@@ -65,9 +56,7 @@ fn sync_finishes_progress_when_reconciliation_fails_mid_run() {
     use std::os::unix::fs::symlink;
 
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let outside = tempfile::tempdir().unwrap();
     symlink(outside.path(), tmp.path().join("link")).unwrap();
     let ingested = cache_root(&repo)
@@ -83,7 +72,7 @@ fn sync_finishes_progress_when_reconciliation_fails_mid_run() {
     repo.save_lock(&lock).unwrap();
 
     let progress = RecordingProgress::new();
-    let error = run(
+    let error = gat_command::sync(
         &repo,
         SyncRequest {
             trust_state: true,
@@ -109,13 +98,9 @@ fn sync_finishes_progress_when_reconciliation_fails_mid_run() {
 
 #[test]
 fn repair_then_rematerialize_reuses_one_snapshot_and_rematerializes_once() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _guard = runtime.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -163,7 +148,7 @@ fn repair_then_rematerialize_reuses_one_snapshot_and_rematerializes_once() {
     let config_loads_before = gat_engine::test_support::config_loads();
     let remote_opens_before = gat_engine::test_support::remote_opens();
     let rematerialize_before = gat_engine::test_support::do_rematerialize_calls();
-    let outcome = run(
+    let outcome = gat_command::sync(
         &repo,
         SyncRequest {
             rematerialize: true,
@@ -190,9 +175,7 @@ fn repair_then_rematerialize_reuses_one_snapshot_and_rematerializes_once() {
 #[test]
 fn many_paths_resolve_snapshot_policy_once() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let paths: Vec<PathBuf> = (0..50)
         .map(|index| {
             let path = PathBuf::from(format!("file{index}.bin"));
@@ -211,7 +194,7 @@ fn many_paths_resolve_snapshot_policy_once() {
     let cache_location_resolutions_before = gat_engine::test_support::cache_location_resolutions();
     let materialization_strategy_resolutions_before =
         gat_engine::test_support::materialization_strategy_resolutions();
-    run(
+    gat_command::sync(
         &repo,
         SyncRequest {
             force: true,
@@ -241,13 +224,9 @@ fn many_paths_resolve_snapshot_policy_once() {
 
 #[test]
 fn hook_fetch_sync_and_repair_share_one_operation() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _guard = runtime.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -293,12 +272,7 @@ fn hook_fetch_sync_and_repair_share_one_operation() {
 
     let config_loads_before = gat_engine::test_support::config_loads();
     let remote_opens_before = gat_engine::test_support::remote_opens();
-    gat_command::hook(
-        &repo,
-        gat_command::HookRequest,
-        &gat_core::progress::NoopProgress,
-    )
-    .unwrap();
+    gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
 
     assert_eq!(
         gat_engine::test_support::config_loads() - config_loads_before,
@@ -314,9 +288,7 @@ fn hook_fetch_sync_and_repair_share_one_operation() {
 #[test]
 fn hook_never_rematerializes_after_strategy_change() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -348,9 +320,7 @@ fn hook_never_rematerializes_after_strategy_change() {
 #[test]
 fn reshape_and_reconciliation_share_one_progress_task() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     let mut config = repo.load_config_scoped(ConfigScope::Project).unwrap();
@@ -359,7 +329,7 @@ fn reshape_and_reconciliation_share_one_progress_task() {
         .unwrap();
 
     let progress = RecordingProgress::new();
-    let outcome = run(&repo, request(), &progress).unwrap();
+    let outcome = gat_command::sync(&repo, request(), &progress).unwrap();
 
     assert_eq!(
         outcome.reshaped,
@@ -385,9 +355,7 @@ fn reshape_and_reconciliation_share_one_progress_task() {
 #[test]
 fn sync_and_hook_return_reports_with_the_same_unresolved_paths() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some("copy".parse().unwrap()),
@@ -401,7 +369,7 @@ fn sync_and_hook_return_reports_with_the_same_unresolved_paths() {
     commit_all(tmp.path(), "track local.bin");
     std::fs::write(tmp.path().join("local.bin"), b"locally edited").unwrap();
 
-    let synced = run(&repo, request(), &NoopProgress).unwrap();
+    let synced = gat_command::sync(&repo, request(), &NoopProgress).unwrap();
     let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
     assert!(!synced.is_clean());
     assert!(!hooked.is_clean());
@@ -413,4 +381,546 @@ fn sync_and_hook_return_reports_with_the_same_unresolved_paths() {
         std::fs::read(tmp.path().join("local.bin")).unwrap(),
         b"locally edited"
     );
+}
+
+/// `sync.trust_state` also governs Git hooks: they reconcile only paths whose
+/// desired content changed, so local edits of unchanged paths go unnoticed,
+/// while a changed or newly desired path is published without inspecting
+/// what occupies it. A rebuilt ledger still forces a validating hook.
+#[test]
+fn hook_honors_configured_trust_state_until_validation_is_required() {
+    let tmp = test_repo();
+    let dir = tmp.path();
+    let repo = ::test_support::repository(dir);
+    repo.write_config_fixture(&Config {
+        cache: gat_core::config::CacheConfig {
+            materialization_strategy: Some("copy".parse().unwrap()),
+            ..Default::default()
+        },
+        sync: gat_core::config::SyncConfig {
+            trust_state: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(dir.join("a.bin"), b"original a").unwrap();
+    std::fs::write(dir.join("b.bin"), b"original b").unwrap();
+    add(
+        &repo,
+        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
+        &NoopProgress,
+    )
+    .unwrap();
+    commit_all(dir, "track a.bin and b.bin");
+    let hook = || gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+    assert!(hook().is_clean());
+
+    // Unchanged desired content: the edit is not inspected, reported, or restored.
+    std::fs::write(dir.join("a.bin"), b"local edit").unwrap();
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+    let untouched = hook();
+    assert!(untouched.is_clean());
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
+    assert!(!dir.join("b.bin").exists());
+
+    // Changed or newly desired paths are published over whatever is there.
+    let next = cache_root(&repo).writer().ingest(&b"next"[..]).unwrap().0;
+    let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
+    for path in ["a.bin", "c.bin"] {
+        lock.upsert(
+            gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
+            next.oid,
+        );
+    }
+    repo.save_lock(&lock).unwrap();
+    std::fs::write(dir.join("c.bin"), b"unmanaged").unwrap();
+    let changed = hook();
+    assert!(changed.is_clean());
+    assert!(changed.outcome.conflicts.is_empty());
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"next");
+    assert_eq!(std::fs::read(dir.join("c.bin")).unwrap(), b"next");
+    assert!(!dir.join("b.bin").exists());
+
+    // A ledger that requires validation makes the hook validate every path.
+    std::fs::write(dir.join("a.bin"), b"second edit").unwrap();
+    gat_io::StateStore::open(&layout(dir))
+        .unwrap()
+        .set_validation_required(true)
+        .unwrap();
+    let validated = hook();
+    assert_eq!(validated.outcome.conflicts, vec!["a.bin".to_string()]);
+    assert_eq!(validated.outcome.materialized, 1);
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"second edit");
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"original b");
+}
+
+/// A hook-shaped state change: `tracked.bin` and `clean.bin` are pushed and
+/// materialized, then `gat.lock` points `tracked.bin` at an older pushed
+/// object that is no longer cached, as a checkout of another branch would.
+/// `clean.bin`'s object is dropped from the cache too, although no action
+/// needs it. Returns the remote directory guard and the two objects.
+fn checkout_needing_one_uncached_object(
+    dir: &Path,
+    repo: &Repo,
+) -> (tempfile::TempDir, gat_core::oid::Oid, gat_core::oid::Oid) {
+    repo.write_config_fixture(&Config {
+        cache: gat_core::config::CacheConfig {
+            materialization_strategy: Some("copy".parse().unwrap()),
+            ..Default::default()
+        },
+        sync: gat_core::config::SyncConfig {
+            auto_fetch: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote_dir.path()),
+    )
+    .unwrap();
+    std::fs::write(dir.join("tracked.bin"), b"old").unwrap();
+    std::fs::write(dir.join("clean.bin"), b"clean").unwrap();
+    add(
+        repo,
+        &[PathBuf::from("tracked.bin"), PathBuf::from("clean.bin")],
+        &NoopProgress,
+    )
+    .unwrap();
+    push(repo, &NoopProgress);
+    let old_lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
+    std::fs::write(dir.join("tracked.bin"), b"new").unwrap();
+    add(repo, &[PathBuf::from("tracked.bin")], &NoopProgress).unwrap();
+    commit_all(dir, "track files");
+    assert!(
+        gat_command::sync(repo, request(), &NoopProgress)
+            .unwrap()
+            .is_clean()
+    );
+
+    let oid_of = |lock: &Lock, path: &str| {
+        lock.entries
+            .iter()
+            .find(|entry| entry.path.as_str() == path)
+            .unwrap()
+            .oid
+    };
+    let old = oid_of(&old_lock, "tracked.bin");
+    let clean = oid_of(&old_lock, "clean.bin");
+    let root = cache_root(repo);
+    for oid in [old, clean] {
+        root.make_object_writable_for_test(&oid).unwrap();
+        std::fs::remove_file(root.object_path_for_test(&oid)).unwrap();
+    }
+    repo.save_lock(&old_lock).unwrap();
+    (remote_dir, old, clean)
+}
+
+/// Hook auto-fetch is demand-driven: only objects behind planned actions are
+/// fetched, and they are materialized in the same hook run.
+#[test]
+fn hook_auto_fetch_fetches_only_objects_the_checkout_needs() {
+    common::enter_remote_runtime!();
+    for trust_state in [false, true] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let (_remote, old, clean) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+        let mut config = repo.load_config_scoped(ConfigScope::Project).unwrap();
+        config.sync.trust_state = Some(trust_state);
+        repo.write_scoped_config_fixture(&config, ConfigScope::Project)
+            .unwrap();
+
+        let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+
+        assert!(hooked.is_clean(), "trust_state={trust_state}");
+        assert_eq!(hooked.fetched, 1, "trust_state={trust_state}");
+        assert_eq!(hooked.outcome.replaced, 1, "trust_state={trust_state}");
+        assert_eq!(
+            std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+            b"old"
+        );
+        let root = cache_root(&repo);
+        assert!(root.object_path_for_test(&old).exists());
+        assert!(
+            !root.object_path_for_test(&clean).exists(),
+            "an object no action needs must not be fetched (trust_state={trust_state})"
+        );
+    }
+}
+
+/// A failed hook fetch still exits successfully and reports what is missing.
+#[test]
+fn hook_auto_fetch_reports_missing_objects_when_the_remote_is_unavailable() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    drop(remote);
+
+    let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+
+    assert_eq!(hooked.fetched, 0);
+    assert_eq!(
+        hooked.outcome.missing,
+        vec![(
+            gat_core::lexical_path::GatPath::parse_canonical("tracked.bin").unwrap(),
+            old
+        )]
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"new"
+    );
+}
+
+/// `gat sync --fetch` fetches the same demand-driven object set as a hook,
+/// but a failed fetch fails the invocation.
+#[test]
+fn sync_fetch_fetches_only_needed_objects_and_fails_when_fetching_fails() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let fetching = SyncRequest {
+        fetch: true,
+        ..request()
+    };
+    let (remote, old, clean) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let synced = gat_command::sync(&repo, fetching.clone(), &NoopProgress).unwrap();
+    assert!(synced.is_clean());
+    assert_eq!(synced.fetched, 1);
+    assert_eq!(synced.outcome.replaced, 1);
+    assert!(cache_root(&repo).object_path_for_test(&old).exists());
+    assert!(!cache_root(&repo).object_path_for_test(&clean).exists());
+
+    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("clean-copy.bin").unwrap(),
+        clean,
+    );
+    // Files whose objects are cached are still written before the error.
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("old-copy.bin").unwrap(),
+        old,
+    );
+    repo.save_lock(&lock).unwrap();
+    drop(remote);
+    assert!(matches!(
+        gat_command::sync(&repo, fetching, &NoopProgress),
+        Err(SyncError::Fetch(_))
+    ));
+    assert_eq!(
+        std::fs::read(tmp.path().join("old-copy.bin")).unwrap(),
+        b"old"
+    );
+    assert!(!tmp.path().join("clean-copy.bin").exists());
+}
+
+/// Objects that arrive before a fetch fails are written by the follow-up pass,
+/// and the fetch error is returned afterwards.
+#[test]
+fn sync_fetch_writes_objects_fetched_before_a_failure() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let root = cache_root(&repo);
+    let unpushed = root.writer().ingest(&b"unpushed"[..]).unwrap().0.oid;
+    root.make_object_writable_for_test(&unpushed).unwrap();
+    std::fs::remove_file(root.object_path_for_test(&unpushed)).unwrap();
+    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("unpushed.bin").unwrap(),
+        unpushed,
+    );
+    repo.save_lock(&lock).unwrap();
+
+    let result = gat_command::sync(
+        &repo,
+        SyncRequest {
+            fetch: true,
+            ..request()
+        },
+        &NoopProgress,
+    );
+
+    assert!(matches!(result, Err(SyncError::Fetch(_))), "{result:?}");
+    assert!(root.object_path_for_test(&old).exists());
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
+    assert!(!tmp.path().join("unpushed.bin").exists());
+}
+
+/// A hook ignores remote failures but not local ones: a cache that cannot
+/// store a fetched object fails the hook.
+#[cfg(unix)]
+#[test]
+fn hook_auto_fetch_propagates_local_cache_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let objects = cache_root(&repo)
+        .object_path_for_test(&old)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
+    let result = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress);
+    set_mode(0o755);
+
+    let Err(SyncError::Fetch(error)) = result else {
+        panic!("expected a local fetch failure, got {result:?}");
+    };
+    assert!(!error.is_remote_failure(), "{error:?}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"new"
+    );
+}
+
+/// Rematerializing with fetch enabled plans first, fetches what the plan
+/// lacks, then rewrites every selected file exactly once.
+#[test]
+fn sync_fetch_with_rematerialize_rewrites_each_file_once() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    // `clean.bin` is up to date but must be cached to be rematerialized.
+    std::fs::write(tmp.path().join("clean.bin"), b"clean").unwrap();
+    add(&repo, &[PathBuf::from("clean.bin")], &NoopProgress).unwrap();
+
+    let rematerialize_before = gat_engine::test_support::do_rematerialize_calls();
+    let outcome = gat_command::sync(
+        &repo,
+        SyncRequest {
+            fetch: true,
+            rematerialize: true,
+            ..request()
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+
+    assert!(outcome.is_clean());
+    assert_eq!(outcome.fetched, 1);
+    assert_eq!(outcome.outcome.replaced, 1);
+    assert_eq!(outcome.outcome.rematerialized, 1);
+    assert_eq!(
+        gat_engine::test_support::do_rematerialize_calls() - rematerialize_before,
+        1
+    );
+    assert!(cache_root(&repo).object_path_for_test(&old).exists());
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
+}
+
+/// The report of a sync with a repair follow-up adds the work of both passes.
+#[test]
+fn repair_follow_up_reports_work_from_both_passes() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let dir = tmp.path();
+    let repo = ::test_support::repository(dir);
+    repo.write_config_fixture(&Config {
+        cache: gat_core::config::CacheConfig {
+            materialization_strategy: Some("copy".parse().unwrap()),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let remote_dir = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote_dir.path()),
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.bin"), b"original").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    commit_all(dir, "track a.bin");
+    push(&repo, &NoopProgress);
+    let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
+    let oid = lock.entries[0].oid;
+    let root = cache_root(&repo);
+    root.make_object_writable_for_test(&oid).unwrap();
+    std::fs::write(root.object_path_for_test(&oid), b"corrupted").unwrap();
+    std::fs::write(dir.join("a.bin"), b"edited").unwrap();
+    let added = root.writer().ingest(&b"added"[..]).unwrap().0.oid;
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("b.bin").unwrap(),
+        added,
+    );
+    repo.save_lock(&lock).unwrap();
+
+    let outcome = gat_command::sync(
+        &repo,
+        SyncRequest {
+            force: true,
+            repair: true,
+            ..request()
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+
+    assert!(outcome.is_clean());
+    assert_eq!(outcome.repaired, 1);
+    assert_eq!(
+        outcome.outcome.materialized, 1,
+        "b.bin, from the first pass"
+    );
+    assert_eq!(
+        outcome.outcome.replaced, 1,
+        "a.bin, from the follow-up pass"
+    );
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"original");
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"added");
+}
+
+/// A hook that needs no object opens no remote, even with auto-fetch on.
+#[test]
+fn hook_auto_fetch_opens_no_remote_when_nothing_is_missing() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    std::fs::write(tmp.path().join("tracked.bin"), b"old").unwrap();
+    add(&repo, &[PathBuf::from("tracked.bin")], &NoopProgress).unwrap();
+    assert!(
+        gat_command::sync(&repo, request(), &NoopProgress)
+            .unwrap()
+            .is_clean()
+    );
+
+    let remote_opens_before = gat_engine::test_support::remote_opens();
+    let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+
+    assert!(hooked.is_clean());
+    assert_eq!(hooked.fetched, 0);
+    assert_eq!(
+        gat_engine::test_support::remote_opens() - remote_opens_before,
+        0
+    );
+}
+
+/// Checking out a branch that replaces file `a` with `a/b`, and back again,
+/// converges in one sync each way, whether or not sync trusts its state.
+#[test]
+fn branch_switch_between_a_file_and_a_directory_converges_in_one_sync() {
+    for trust_state in [false, true] {
+        let tmp = test_repo();
+        let dir = tmp.path();
+        let repo = ::test_support::repository(dir);
+        std::fs::write(dir.join("a"), b"file").unwrap();
+        add(&repo, &[PathBuf::from("a")], &NoopProgress).unwrap();
+        commit_all(dir, "track file a");
+        run_git(dir, &["checkout", "-q", "-b", "nested"]);
+        let nested = cache_root(&repo).writer().ingest(&b"nested"[..]).unwrap().0;
+        let mut lock = Lock::default();
+        lock.upsert(
+            gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap(),
+            nested.oid,
+        );
+        repo.save_lock(&lock).unwrap();
+        commit_all(dir, "replace file a with a/b");
+        let sync = || {
+            gat_command::sync(
+                &repo,
+                SyncRequest {
+                    trust_state,
+                    ..request()
+                },
+                &NoopProgress,
+            )
+            .unwrap()
+        };
+
+        let to_directory = sync();
+        assert!(to_directory.is_clean(), "trust_state={trust_state}");
+        assert_eq!(std::fs::read(dir.join("a/b")).unwrap(), b"nested");
+
+        run_git(dir, &["checkout", "-q", "-"]);
+        let to_file = sync();
+        assert!(to_file.is_clean(), "trust_state={trust_state}");
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"file");
+    }
+}
+
+/// Unmanaged data left where a branch switch needs a file obstructs that path
+/// in sync, preview, and hook reports alike; force never removes the data.
+#[test]
+fn unmanaged_data_obstructs_a_branch_switch_back_to_a_file() {
+    let tmp = test_repo();
+    let dir = tmp.path();
+    let repo = ::test_support::repository(dir);
+    std::fs::write(dir.join("a"), b"file").unwrap();
+    add(&repo, &[PathBuf::from("a")], &NoopProgress).unwrap();
+    commit_all(dir, "track file a");
+    run_git(dir, &["checkout", "-q", "-b", "nested"]);
+    let nested = cache_root(&repo).writer().ingest(&b"nested"[..]).unwrap().0;
+    let mut lock = Lock::default();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap(),
+        nested.oid,
+    );
+    repo.save_lock(&lock).unwrap();
+    commit_all(dir, "replace file a with a/b");
+    assert!(
+        gat_command::sync(&repo, request(), &NoopProgress)
+            .unwrap()
+            .is_clean()
+    );
+    std::fs::write(dir.join("a/user.txt"), b"user data").unwrap();
+
+    run_git(dir, &["checkout", "-q", "-"]);
+    let expected = vec![(
+        gat_core::lexical_path::GatPath::parse_canonical("a").unwrap(),
+        gat_engine::SyncObstruction::Directory,
+    )];
+    let preview = gat_command::sync(
+        &repo,
+        SyncRequest {
+            dry_run: true,
+            ..request()
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(preview.outcome.obstructed, expected);
+    let forced = gat_command::sync(
+        &repo,
+        SyncRequest {
+            force: true,
+            ..request()
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+    let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+    for report in [&preview, &forced, &hooked] {
+        assert!(!report.is_clean());
+        assert!(report.outcome.conflicts.is_empty());
+        assert_eq!(report.outcome.obstructed, expected);
+    }
+    assert_eq!(forced.outcome.removed, 1);
+    assert!(!dir.join("a/b").exists());
+    assert_eq!(std::fs::read(dir.join("a/user.txt")).unwrap(), b"user data");
 }

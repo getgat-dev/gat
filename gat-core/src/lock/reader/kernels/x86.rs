@@ -1,3 +1,6 @@
+//! SSE2 and AVX2 row kernels. Every load is unaligned and bounded by the
+//! fixed digest width or by an explicit remaining-length check on `path`.
+
 use super::{DecodedRow, finish, tail};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::x86_64::{
@@ -10,15 +13,25 @@ use std::arch::x86_64::{
 };
 use std::borrow::Cow;
 
+/// # Safety
+///
+/// The running CPU must support AVX2.
+#[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn decode_avx2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: the feature-checked caller enters the entire parser with AVX2 enabled.
+    // SAFETY: AVX2 support, the only obligation of `row_avx2`, is this
+    // function's own precondition and holds for every row it decodes.
     ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_avx2(hash, path) })
 }
 
+/// # Safety
+///
+/// The running CPU must support SSE2.
+#[allow(unsafe_code)]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn decode_sse2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: SSE2 is enabled throughout this parser invocation.
+    // SAFETY: SSE2 support, the only obligation of `row_sse2`, is this
+    // function's own precondition and holds for every row it decodes.
     ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_sse2(hash, path) })
 }
 
@@ -36,11 +49,20 @@ fn hex32(x: __m256i) -> (__m256i, __m256i) {
     (nibbles, _mm256_or_si256(digits, letters))
 }
 
+/// # Safety
+///
+/// The running CPU must support AVX2.
+#[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn row_avx2(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    // SAFETY: digest loads span exactly the 64-byte array. Path loads require
-    // 32 remaining initialized bytes. The output store spans exactly the OID.
+    // SAFETY: the two digest loads read `hash[0..32]` and `hash[32..64]`.
+    // The prologue path load runs only when `path.len() >= 32`; the loop's
+    // runs only when `path.len() - pos >= 32`, where `pos` (0 or 32 after
+    // the prologue, then +32 per iteration) never exceeds `path.len()`, so
+    // the subtraction cannot wrap. The store writes exactly the 32-byte
+    // `oid`. `scan_sse2` receives that same `pos <= path.len()`, and SSE2
+    // is implied by this function's AVX2 precondition.
     unsafe {
         let (n0, v0) = hex32(_mm256_loadu_si256(hash.as_ptr().cast()));
         // Expose independent path and digest work in a fixed prologue; the
@@ -142,10 +164,16 @@ fn hex16(x: __m128i) -> (__m128i, __m128i) {
     (pairs, _mm_or_si128(digits, letters))
 }
 
+/// # Safety
+///
+/// The running CPU must support SSE2.
+#[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn row_sse2(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    // SAFETY: four 16-byte loads span hash; two 16-byte stores span oid.
+    // SAFETY: the four 16-byte loads read `hash[0..64]` exactly; the two
+    // 16-byte stores write the 32-byte `oid` exactly. `scan_sse2` starts at
+    // `pos == 0 <= path.len()`, and SSE2 is this function's precondition.
     unsafe {
         let (p0, v0) = hex16(_mm_loadu_si128(hash.as_ptr().cast()));
         let (p1, v1) = hex16(_mm_loadu_si128(hash.as_ptr().add(16).cast()));
@@ -162,6 +190,12 @@ pub(super) unsafe fn row_sse2(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
     }
 }
 
+/// Continue a scan at `pos` in 16-byte blocks, then bytewise.
+///
+/// # Safety
+///
+/// The running CPU must support SSE2, and `pos <= path.len()`.
+#[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "sse2")]
 unsafe fn scan_sse2(
@@ -170,8 +204,10 @@ unsafe fn scan_sse2(
     mut pos: usize,
     mut first_special: Option<usize>,
 ) -> DecodedRow {
+    // `pos <= path.len()` holds on entry and after each 16-byte step taken
+    // while at least 16 bytes remain, so the subtraction never wraps.
     while path.len() - pos >= 16 {
-        // SAFETY: this iteration has 16 initialized bytes within path.
+        // SAFETY: the loop condition leaves 16 bytes of `path` at `pos`.
         let x = unsafe { _mm_loadu_si128(path.as_ptr().add(pos).cast()) };
         let ends = _mm_movemask_epi8(_mm_cmpeq_epi8(x, _mm_set1_epi8(10))).cast_unsigned();
         let controls = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x);

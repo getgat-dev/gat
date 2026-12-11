@@ -1,6 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
 use crate::presentation::UserLine;
 use gat_command::{
     GcEngineError, GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
@@ -41,98 +42,120 @@ fn repository_detail_line(issue: &GcRepositoryIssue) -> UserLine {
 
 impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
-        match &err {
-            GcError::Engine(engine) => match engine {
-                GcEngineError::Cancelled => Self::expected(Diagnostic::new(ErrorCode::Interrupted, "Garbage collection cancelled")),
-                GcEngineError::RemoteOpen { remote_name, source } => {
-                    let gat_engine::RemoteSessionError::Open { source } = source else {
-                        return source.clone().into();
-                    };
-                    if let Some(diagnostic) = super::super::remote::readiness_diagnostic(source.kind(), remote_name.as_str()) {
-                        Self::infrastructure(diagnostic, err)
-                    } else {
-                        let kind = source.kind().clone();
-                        let template = source.template().clone();
-                        super::super::remote::semantic_remote_open_failure(&kind, &template, err)
-                    }
+        let GcError::Engine(engine) = &err;
+        match engine {
+            GcEngineError::Cancelled => Self::expected(Diagnostic::new(
+                ErrorCode::Interrupted,
+                "Garbage collection cancelled",
+            )),
+            GcEngineError::RemoteOpen {
+                remote_name,
+                source,
+            } => match source {
+                gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
+                gat_engine::RemoteSessionError::Open { source } => {
+                    let diagnostic = readiness_diagnostic(source.kind(), remote_name.as_str())
+                        .unwrap_or_else(|| {
+                            remote_open_diagnostic(source.kind(), source.template())
+                        });
+                    Self::with_source(diagnostic, err)
                 }
-                GcEngineError::RemoteDeletionRequiresUnsafe => Self::expected(
-                    Diagnostic::new(ErrorCode::InvalidArgumentValue,
-                        "Remote garbage collection requires --unsafe to delete objects")
-                        .with_hint("Use --dry-run to inspect candidates. Supply --repository for every other repository to protect; unlisted repositories are not protected.")),
-                GcEngineError::Failure(failure) => {
-                    let (code, summary) = match failure.kind() {
-                        GcFailureKind::Repository => (
-                            ErrorCode::RepositoryUnavailable,
-                            "Could not read this repository's configuration during gc",
-                        ),
-                        GcFailureKind::Cache => (
-                            ErrorCode::CacheUnavailable,
-                            "Could not update the local object cache during gc",
-                        ),
-                        GcFailureKind::Remote => (
-                            ErrorCode::RemoteUnavailable,
-                            "Could not reach the configured remote during gc",
-                        ),
-                        GcFailureKind::KeepSet => (
-                            ErrorCode::CacheUnavailable,
-                            "Could not compute or read a gc keep-set",
-                        ),
-                    };
-                    let mut diagnostic = Diagnostic::new(code, summary);
-                    if let Some(count) = failure.confirmed_deletions() {
-                        diagnostic = diagnostic
-                            .with_detail(UserLine::compose([
-                                UserLine::number(count as i64),
-                                UserLine::authored(
-                                    " remote object deletion(s) were confirmed before the failure.",
-                                ),
-                            ]))
-                            .with_detail(if failure.kind() == GcFailureKind::Remote {
-                                "Additional deletions may have completed in an unconfirmed batch."
-                            } else {
-                                "Pending deletion candidates were not submitted."
-                            });
-                    }
-                    Self::infrastructure(diagnostic, err)
-                }
-                GcEngineError::IncompleteKeepSet { scope, issues } => {
-                    let mut diagnostic = Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
-                        UserLine::compose([
-                            UserLine::authored("Refusing destructive "),
-                            UserLine::authored(scope),
-                            UserLine::authored(" gc: "),
-                            UserLine::number(issues.len() as i64),
-                            UserLine::authored(" additional repository/repositories could not be inspected"),
-                        ]),
-                    )
-                    .with_hint(
-                        "Re-run with --dry-run to report uncertain objects, correct the supplied repository locations, or pass --unsafe to override this safety check.",
-                    );
-                    for issue in issues {
-                        diagnostic = diagnostic.with_detail(repository_detail_line(issue));
-                    }
-                    Self::expected_with_source(diagnostic, err)
-                }
-                GcEngineError::ShallowHistory { scope } => Self::expected(
-                    Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
-                        UserLine::compose([
-                            UserLine::authored("Refusing destructive "),
-                            UserLine::authored(scope),
-                            UserLine::authored(" gc: this repository is a shallow clone"),
-                        ]),
-                    )
-                    .with_detail(
-                        "History beyond the shallow boundary is unavailable, so the keep set may \
-                         be missing objects still referenced by a historical `gat.lock` there.",
-                    )
-                    .with_hint(UserLine::compose([UserLine::authored("Re-run with --dry-run to report uncertain objects, unshallow the \
-                         repository ("), UserLine::authored("`git fetch --unshallow`").unbroken(), UserLine::authored("), or pass --unsafe to override this \
-                         safety check.")])),
-                ),
             },
+            GcEngineError::RemoteDeletionRequiresUnsafe => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "Remote garbage collection requires --unsafe to delete objects",
+                )
+                .with_hint(
+                    "Use --dry-run to inspect candidates. Supply --repository for every other \
+                     repository to protect; unlisted repositories are not protected.",
+                ),
+            ),
+            GcEngineError::Failure(failure) => {
+                let (code, summary) = match failure.kind() {
+                    GcFailureKind::Repository => (
+                        ErrorCode::RepositoryUnavailable,
+                        "Could not read this repository's configuration during gc",
+                    ),
+                    GcFailureKind::Cache => (
+                        ErrorCode::CacheUnavailable,
+                        "Could not update the local object cache during gc",
+                    ),
+                    GcFailureKind::Remote => (
+                        ErrorCode::RemoteUnavailable,
+                        "Could not reach the configured remote during gc",
+                    ),
+                    GcFailureKind::KeepSet => (
+                        ErrorCode::CacheUnavailable,
+                        "Could not compute or read a gc keep-set",
+                    ),
+                };
+                let mut diagnostic = Diagnostic::new(code, summary);
+                if let Some(count) = failure.confirmed_deletions() {
+                    diagnostic = diagnostic
+                        .with_detail(UserLine::compose([
+                            UserLine::counted(
+                                count,
+                                "remote object deletion",
+                                "remote object deletions",
+                            ),
+                            UserLine::authored(" confirmed before the failure."),
+                        ]))
+                        .with_detail(if failure.kind() == GcFailureKind::Remote {
+                            "Additional deletions may have completed in an unconfirmed batch."
+                        } else {
+                            "Pending deletion candidates were not submitted."
+                        });
+                }
+                Self::with_source(diagnostic, err)
+            }
+            GcEngineError::IncompleteKeepSet { scope, issues } => {
+                let diagnostic = Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    UserLine::compose([
+                        UserLine::authored("Refusing destructive "),
+                        UserLine::authored(scope),
+                        UserLine::authored(" gc: "),
+                        UserLine::counted(
+                            issues.len(),
+                            "additional repository",
+                            "additional repositories",
+                        ),
+                        UserLine::authored(" could not be inspected"),
+                    ]),
+                )
+                .with_hint(
+                    "Re-run with --dry-run to report uncertain objects, correct the supplied \
+                     repository locations, or pass --unsafe to override this safety check.",
+                );
+                let diagnostic = issues
+                    .iter()
+                    .map(repository_detail_line)
+                    .fold(diagnostic, Diagnostic::with_detail);
+                Self::with_source(diagnostic, err)
+            }
+            GcEngineError::ShallowHistory { scope } => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    UserLine::compose([
+                        UserLine::authored("Refusing destructive "),
+                        UserLine::authored(scope),
+                        UserLine::authored(" gc: this repository is a shallow clone"),
+                    ]),
+                )
+                .with_detail(
+                    "History beyond the shallow boundary is unavailable, so the keep set may \
+                     be missing objects still referenced by a historical `gat.lock` there.",
+                )
+                .with_hint(UserLine::compose([
+                    UserLine::authored(
+                        "Re-run with --dry-run to report uncertain objects, unshallow the \
+                         repository (",
+                    ),
+                    UserLine::authored("`git fetch --unshallow`").unbroken(),
+                    UserLine::authored("), or pass --unsafe to override this safety check."),
+                ])),
+            ),
         }
     }
 }
@@ -149,7 +172,7 @@ mod tests {
         let failure: Failure = GcError::Engine(error).into();
         let diagnostic = failure.diagnostic();
         let detail = diagnostic.detail().unwrap();
-        assert!(detail.contains("17 remote object deletion(s) were confirmed"));
+        assert!(detail.contains("17 remote object deletions confirmed"));
         assert!(detail.contains("Additional deletions may have completed"));
         assert!(!detail.contains("SENTINEL_SECRET"));
         assert!(!diagnostic.summary().contains("SENTINEL_SECRET"));

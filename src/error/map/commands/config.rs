@@ -33,7 +33,7 @@ impl From<ConfigError> for Failure {
                         UserLine::authored("`"),
                         UserLine::identifier(key.as_str()),
                         UserLine::authored("` takes exactly one value (got "),
-                        UserLine::number(got as i64),
+                        UserLine::count(got),
                         UserLine::authored(")"),
                     ]))
                     .with_hint(UserLine::compose([
@@ -63,13 +63,13 @@ impl From<ConfigError> for Failure {
                 .with_subject(UserLine::config_key(key.as_str()))
                 .with_hint("Use `--clear` to persist an explicit empty list."),
             ),
-            ConfigError::ClearAlwaysInvalid { key, source } => Self::infrastructure(
+            ConfigError::ClearAlwaysInvalid { ref key, .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "This key cannot be cleared to an empty list",
                 )
                 .with_subject(UserLine::config_key(key.as_str())),
-                ConfigError::ClearAlwaysInvalid { key, source },
+                err,
             ),
             ConfigError::Config(source) => source.into(),
             ConfigError::Repository(source) => (*source).into(),

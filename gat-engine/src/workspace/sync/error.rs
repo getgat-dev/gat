@@ -4,6 +4,7 @@
 use gat_core::config::ConfigScope;
 use gat_io::AtomicError;
 use gat_io::CacheError;
+use gat_io::DesiredRefreshError;
 use gat_io::FileStateError;
 use gat_io::LockError;
 use gat_io::StateStoreError;
@@ -12,7 +13,7 @@ use gat_io::{PruneError, WorktreeMutationError, WorktreePathError};
 pub type Result<T> = std::result::Result<T, SyncError>;
 
 pub use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
-use crate::repository_access::{classify_io, classify_state};
+use crate::repository_access::{classify_atomic_filesystem, classify_io, classify_state};
 
 /// Semantic local-cache failure classes needed by root diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +25,6 @@ pub enum CacheFailureKind {
     StateCorrupt,
     StorageExhausted,
     Unavailable,
-    InvalidObjectId,
     Materialization(Vec<gat_core::config::MaterializationMode>),
 }
 
@@ -75,7 +75,6 @@ pub enum SyncErrorKind {
     Filesystem(FilesystemFailureKind),
     Lock(LockFailureKind),
     State(StateFailureKind),
-    InvalidObjectId,
     Cache(CacheFailureKind),
     WorktreePath {
         kind: WorktreePathFailureKind,
@@ -146,7 +145,6 @@ impl std::fmt::Display for SyncError {
             | SyncErrorKind::Prune(_) => "synchronize the working tree",
             SyncErrorKind::Lock(_) => "read or write gat.lock",
             SyncErrorKind::State(_) => "read or write local state",
-            SyncErrorKind::InvalidObjectId => "validate an object identifier",
             SyncErrorKind::Cache(_) => "access the local object cache",
             SyncErrorKind::Excludes(_) => "regenerate .git/info/exclude",
             SyncErrorKind::MutationAuthority(_) => "confirm synchronization authority",
@@ -172,15 +170,25 @@ pub struct FlushFailureComposite {
 }
 
 fn classify_atomic(source: &AtomicError) -> MutationAuthorityFailureKind {
-    use crate::repository_access::{RepositoryAccessFailureKind, classify_atomic};
-    match classify_atomic(source) {
-        RepositoryAccessFailureKind::RepositoryLocked => {
-            MutationAuthorityFailureKind::RepositoryLocked
-        }
+    use crate::repository_access::AtomicFailureKind;
+    match crate::repository_access::classify_atomic(source) {
+        AtomicFailureKind::Filesystem(kind) => MutationAuthorityFailureKind::Filesystem(kind),
+        AtomicFailureKind::RepositoryLocked => MutationAuthorityFailureKind::RepositoryLocked,
+    }
+}
+
+const fn classify_access(
+    kind: crate::repository_access::RepositoryAccessFailureKind,
+) -> MutationAuthorityFailureKind {
+    use crate::repository_access::RepositoryAccessFailureKind;
+    match kind {
+        RepositoryAccessFailureKind::Lock(kind) => MutationAuthorityFailureKind::Lock(kind),
         RepositoryAccessFailureKind::Filesystem(kind) => {
             MutationAuthorityFailureKind::Filesystem(kind)
         }
-        RepositoryAccessFailureKind::Lock(_) => unreachable!("atomic errors are not locks"),
+        RepositoryAccessFailureKind::RepositoryLocked => {
+            MutationAuthorityFailureKind::RepositoryLocked
+        }
     }
 }
 
@@ -218,17 +226,11 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
             CacheProofErrorKind::Unavailable => CacheFailureKind::StateUnavailable,
             CacheProofErrorKind::Incompatible => CacheFailureKind::StateIncompatible,
             CacheProofErrorKind::Corrupt => CacheFailureKind::StateCorrupt,
-            CacheProofErrorKind::InvalidObjectIdentifier => CacheFailureKind::InvalidObjectId,
         },
-        CacheError::Oid(_) => CacheFailureKind::InvalidObjectId,
-        CacheError::Atomic(source) => match classify_atomic(source) {
-            MutationAuthorityFailureKind::Filesystem(FilesystemFailureKind::PermissionDenied) => {
-                CacheFailureKind::PermissionDenied
-            }
-            MutationAuthorityFailureKind::Filesystem(FilesystemFailureKind::StorageExhausted) => {
-                CacheFailureKind::StorageExhausted
-            }
-            _ => CacheFailureKind::Unavailable,
+        CacheError::Atomic(source) => match classify_atomic_filesystem(source) {
+            FilesystemFailureKind::PermissionDenied => CacheFailureKind::PermissionDenied,
+            FilesystemFailureKind::StorageExhausted => CacheFailureKind::StorageExhausted,
+            FilesystemFailureKind::Unavailable => CacheFailureKind::Unavailable,
         },
     }
 }
@@ -322,11 +324,11 @@ fn classify_excludes(source: &crate::excludes::ExcludesError) -> ExcludesFailure
     match source {
         ExcludesError::Lock(source) => ExcludesFailureKind::Lock(classify_lock(source)),
         ExcludesError::Config(source) => {
-            let kind = match classify_repository(source) {
+            let scope = match classify_repository(source) {
                 MutationAuthorityFailureKind::Configuration(scope, _) => scope,
                 _ => None,
             };
-            ExcludesFailureKind::Configuration(kind, source.config_failure_kind())
+            ExcludesFailureKind::Configuration(scope, source.config_failure_kind())
         }
         ExcludesError::StateStore(source) => ExcludesFailureKind::State(classify_state(source)),
         ExcludesError::Io(source) => match source {
@@ -335,12 +337,9 @@ fn classify_excludes(source: &crate::excludes::ExcludesError) -> ExcludesFailure
                 ExcludesFailureKind::Filesystem(classify_io(source))
             }
             InfoExcludeError::NotRegularFile { .. } => ExcludesFailureKind::UnsupportedFileType,
-            InfoExcludeError::Write(source) => match classify_atomic(source) {
-                MutationAuthorityFailureKind::Filesystem(kind) => {
-                    ExcludesFailureKind::Filesystem(kind)
-                }
-                _ => ExcludesFailureKind::Filesystem(FilesystemFailureKind::Unavailable),
-            },
+            InfoExcludeError::Write(source) => {
+                ExcludesFailureKind::Filesystem(classify_atomic_filesystem(source))
+            }
             InfoExcludeError::ConcurrentModification { .. } => ExcludesFailureKind::Conflict,
             InfoExcludeError::FileState(_) => {
                 ExcludesFailureKind::Filesystem(FilesystemFailureKind::Unavailable)
@@ -353,69 +352,15 @@ fn classify_mutation_authority(
     source: &crate::repository_state::DesiredRevisionError,
 ) -> MutationAuthorityFailureKind {
     use crate::repository::RepoError;
-    use crate::repository_access::RepositoryAccessFailureKind;
     use crate::repository_state::DesiredRevisionError;
-
-    let access = |kind| match kind {
-        RepositoryAccessFailureKind::Lock(kind) => {
-            let kind = match kind {
-                crate::repository_access::LockFailureKind::Corrupt => LockFailureKind::Corrupt,
-                crate::repository_access::LockFailureKind::Incompatible => {
-                    LockFailureKind::Incompatible
-                }
-                crate::repository_access::LockFailureKind::InvalidPath => {
-                    LockFailureKind::InvalidPath
-                }
-                crate::repository_access::LockFailureKind::UnsupportedFileType => {
-                    LockFailureKind::UnsupportedFileType
-                }
-                crate::repository_access::LockFailureKind::PermissionDenied => {
-                    LockFailureKind::PermissionDenied
-                }
-                crate::repository_access::LockFailureKind::StorageExhausted => {
-                    LockFailureKind::StorageExhausted
-                }
-                crate::repository_access::LockFailureKind::Unavailable => {
-                    LockFailureKind::Unavailable
-                }
-                crate::repository_access::LockFailureKind::RepairRequired => {
-                    LockFailureKind::RepairRequired
-                }
-                crate::repository_access::LockFailureKind::RepositoryLocked => {
-                    LockFailureKind::RepositoryLocked
-                }
-                crate::repository_access::LockFailureKind::InvalidArgument => {
-                    LockFailureKind::InvalidArgument
-                }
-            };
-            MutationAuthorityFailureKind::Lock(kind)
-        }
-        RepositoryAccessFailureKind::Filesystem(kind) => {
-            let kind = match kind {
-                crate::repository_access::FilesystemFailureKind::PermissionDenied => {
-                    FilesystemFailureKind::PermissionDenied
-                }
-                crate::repository_access::FilesystemFailureKind::StorageExhausted => {
-                    FilesystemFailureKind::StorageExhausted
-                }
-                crate::repository_access::FilesystemFailureKind::Unavailable => {
-                    FilesystemFailureKind::Unavailable
-                }
-            };
-            MutationAuthorityFailureKind::Filesystem(kind)
-        }
-        RepositoryAccessFailureKind::RepositoryLocked => {
-            MutationAuthorityFailureKind::RepositoryLocked
-        }
-    };
 
     match source {
         DesiredRevisionError::Lock(source) | DesiredRevisionError::Atomic(source) => {
-            access(source.kind())
+            classify_access(source.kind())
         }
         DesiredRevisionError::Repository(source) => match source {
             RepoError::Config(source) => classify_repository(source),
-            RepoError::Lock(source) | RepoError::Atomic(source) => access(source.kind()),
+            RepoError::Lock(source) | RepoError::Atomic(source) => classify_access(source.kind()),
             RepoError::RemoteConfig(_) => MutationAuthorityFailureKind::InvalidArgument,
         },
         DesiredRevisionError::Stale(_) => MutationAuthorityFailureKind::Conflict,
@@ -428,15 +373,19 @@ impl From<LockError> for SyncError {
     }
 }
 
-impl From<StateStoreError> for SyncError {
-    fn from(source: StateStoreError) -> Self {
-        Self::new(SyncErrorKind::State(classify_state(&source)), source)
+impl From<DesiredRefreshError> for SyncError {
+    fn from(source: DesiredRefreshError) -> Self {
+        match source {
+            DesiredRefreshError::Atomic(source) => source.into(),
+            DesiredRefreshError::Lock(source) => source.into(),
+            DesiredRefreshError::State(source) => source.into(),
+        }
     }
 }
 
-impl From<gat_core::oid::OidFormatError> for SyncError {
-    fn from(source: gat_core::oid::OidFormatError) -> Self {
-        Self::new(SyncErrorKind::InvalidObjectId, source)
+impl From<StateStoreError> for SyncError {
+    fn from(source: StateStoreError) -> Self {
+        Self::new(SyncErrorKind::State(classify_state(&source)), source)
     }
 }
 

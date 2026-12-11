@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use super::{
     CanonicalShardIdBuf, Connection, DesiredStateWrite, GatPath, Oid, Result, StateResultExt,
     decode_path, decode_shard_id, decode_stat_proof, descendant_range, encode_stat_proof,
-    shard_id_for_path,
 };
 use crate::file_state::StatProof;
 use crate::lock::{LockShardId, LockShardLevels};
@@ -145,7 +144,7 @@ impl RepositoryMoveRows {
         for row in moved {
             let path = row.path.with_replaced_prefix(&src, &dst);
             let shard = row.desired.map(|_| {
-                let shard = shard_id_for_path(&path, levels);
+                let shard = LockShardId::for_path(&path, levels);
                 touched.insert(shard);
                 CanonicalShardIdBuf::encode(shard)
             });
@@ -408,7 +407,7 @@ mod tests {
                 desired
                     .entries
                     .iter()
-                    .map(|entry| shard_id_for_path(&entry.path, levels))
+                    .map(|entry| LockShardId::for_path(&entry.path, levels))
                     .collect()
             );
         }

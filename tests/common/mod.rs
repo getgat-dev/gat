@@ -19,43 +19,44 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gat_core::progress::{
     ActivityBackend, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressTask, ProgressUnit,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskId(pub u64);
+/// Enters a fresh Tokio runtime until the end of the enclosing block and
+/// registers the remote backends as the binary does at startup; remote
+/// transfers block on the entered runtime's handle. Pass an identifier to
+/// also bind the runtime itself.
+#[allow(unused_macros)]
+macro_rules! enter_remote_runtime {
+    () => {
+        $crate::common::enter_remote_runtime!(runtime);
+    };
+    ($runtime:ident) => {
+        let $runtime = tokio::runtime::Runtime::new().unwrap();
+        let _remote_runtime_guard = $runtime.enter();
+        gat_engine::initialize_backends();
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use enter_remote_runtime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedTask {
-    pub id: TaskId,
     pub operation: ProgressOperation,
     pub unit: Option<ProgressUnit>,
-    pub initial_total: Option<u64>,
     pub total: Option<u64>,
     pub position: u64,
     pub activities: Vec<ProgressActivity>,
     pub finished: bool,
 }
 
-#[derive(Default)]
-struct RecordedTaskState {
-    operation: Option<ProgressOperation>,
-    unit: Option<ProgressUnit>,
-    initial_total: Option<u64>,
-    total: Option<u64>,
-    position: u64,
-    activities: Vec<ProgressActivity>,
-    finished: bool,
-}
-
 struct RecordingBackend {
-    state: Arc<Mutex<RecordedTaskState>>,
+    state: Arc<Mutex<RecordedTask>>,
     finished: AtomicBool,
-    finishes: Arc<AtomicU64>,
     active_tasks: Arc<AtomicUsize>,
 }
 
@@ -78,18 +79,13 @@ impl ActivityBackend for RecordingBackend {
             return;
         }
         self.state.lock().unwrap().finished = true;
-        self.finishes.fetch_add(1, Ordering::SeqCst);
         self.active_tasks.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-type TaskRegistry = Arc<Mutex<Vec<(TaskId, Arc<Mutex<RecordedTaskState>>)>>>;
-
 #[derive(Clone, Default)]
 pub struct RecordingProgress {
-    tasks: TaskRegistry,
-    next_task_id: Arc<AtomicU64>,
-    finishes: Arc<AtomicU64>,
+    tasks: Arc<Mutex<Vec<Arc<Mutex<RecordedTask>>>>>,
     active_tasks: Arc<AtomicUsize>,
     max_active_tasks: Arc<AtomicUsize>,
 }
@@ -104,21 +100,7 @@ impl RecordingProgress {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, state)| {
-                let state = state.lock().unwrap();
-                RecordedTask {
-                    id: *id,
-                    operation: state
-                        .operation
-                        .expect("operation is set when the task begins"),
-                    unit: state.unit,
-                    initial_total: state.initial_total,
-                    total: state.total,
-                    position: state.position,
-                    activities: state.activities.clone(),
-                    finished: state.finished,
-                }
-            })
+            .map(|state| state.lock().unwrap().clone())
             .collect()
     }
 
@@ -127,18 +109,6 @@ impl RecordingProgress {
             .into_iter()
             .map(|task| task.operation)
             .collect()
-    }
-
-    pub fn finish_count(&self) -> usize {
-        usize::try_from(self.finishes.load(Ordering::SeqCst))
-            .expect("finish count must fit in usize")
-    }
-
-    pub fn is_active(&self, operation: ProgressOperation) -> bool {
-        self.tasks.lock().unwrap().iter().any(|(_, state)| {
-            let state = state.lock().unwrap();
-            state.operation == Some(operation) && !state.finished
-        })
     }
 
     pub fn count_of(&self, operation: ProgressOperation) -> usize {
@@ -174,21 +144,20 @@ impl RecordingProgress {
 
 impl ProgressReporter for RecordingProgress {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-        let id = TaskId(self.next_task_id.fetch_add(1, Ordering::SeqCst));
-        let state = Arc::new(Mutex::new(RecordedTaskState {
-            operation: Some(spec.operation()),
+        let state = Arc::new(Mutex::new(RecordedTask {
+            operation: spec.operation(),
             unit: spec.unit(),
-            initial_total: spec.total(),
             total: spec.total(),
-            ..Default::default()
+            position: 0,
+            activities: Vec::new(),
+            finished: false,
         }));
-        self.tasks.lock().unwrap().push((id, Arc::clone(&state)));
+        self.tasks.lock().unwrap().push(Arc::clone(&state));
         let active = self.active_tasks.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active_tasks.fetch_max(active, Ordering::SeqCst);
         ProgressTask::from_backend(Arc::new(RecordingBackend {
             state,
             finished: AtomicBool::new(false),
-            finishes: Arc::clone(&self.finishes),
             active_tasks: Arc::clone(&self.active_tasks),
         }))
     }
@@ -269,7 +238,9 @@ pub fn path_with_gat() -> OsString {
 /// is pointed at [`fake_home`]'s permanently empty directory, the
 /// global/system git config is redirected to [`isolated_gitconfig`], any
 /// `GAT_CACHE_LOCATION` the test *process* happens to have inherited is
-/// stripped from the child rather than passed through, and `PATH` is set
+/// stripped from the child rather than passed through, as are the color
+/// overrides (`NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`) so rendered bytes
+/// never depend on the caller's terminal preferences, and `PATH` is set
 /// via [`path_with_gat`] so any hook dispatcher/merge-driver invocation
 /// resolves `gat` to the build under test.
 ///
@@ -285,7 +256,10 @@ pub fn isolated_child_env(cmd: &mut Command) {
     test_support_git::isolated_git_env(cmd);
     cmd.env(HOME_ENV_VAR, fake_home())
         .env("PATH", path_with_gat())
-        .env_remove("GAT_CACHE_LOCATION");
+        .env_remove("GAT_CACHE_LOCATION")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
 }
 
 /// Runs `git` with `args` in `dir`, returning the raw captured [`Output`]
@@ -315,14 +289,22 @@ pub fn git(dir: &Path, args: &[&str]) -> Output {
 /// None)` to explicitly unset one of the defaulted variables above for
 /// the child, mirroring [`gat_with_env`]'s `extra_env` semantics exactly.
 pub fn git_with_env(dir: &Path, args: &[&str], extra_env: &[(&str, Option<&str>)]) -> Output {
-    let mut cmd = test_support_git::GitCommand::new(dir, args).with_command(isolated_child_env);
-    for (k, v) in extra_env {
-        cmd = match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
+    test_support_git::GitCommand::new(dir, args)
+        .with_command(|cmd| {
+            isolated_child_env(cmd);
+            apply_env_overrides(cmd, extra_env);
+        })
+        .output()
+}
+
+/// Sets each `(name, Some(value))` and removes each `(name, None)` on the child.
+fn apply_env_overrides(cmd: &mut Command, overrides: &[(&str, Option<&str>)]) {
+    for (key, value) in overrides {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
         };
     }
-    cmd.output()
 }
 
 /// Runs the compiled `gat` binary with `args` in `dir`, plus any
@@ -345,16 +327,7 @@ pub fn gat_with_env(dir: &Path, args: &[&str], extra_env: &[(&str, Option<&str>)
     let mut cmd = Command::new(gat_bin());
     cmd.args(args).current_dir(dir);
     isolated_child_env(&mut cmd);
-    for (k, v) in extra_env {
-        match v {
-            Some(v) => {
-                cmd.env(k, v);
-            }
-            None => {
-                cmd.env_remove(k);
-            }
-        }
-    }
+    apply_env_overrides(&mut cmd, extra_env);
     cmd.output()
         .unwrap_or_else(|e| panic!("running gat {args:?}: {e}"))
 }
@@ -406,10 +379,7 @@ fn full_diagnostics(dir: &Path, args: &[&str], out: &Output) -> String {
 
 /// Richer alternative to [`assert_ok`]: asserts `out`'s process exited
 /// successfully, panicking with the command, its working directory,
-/// exit code, and both full output streams otherwise. Existing
-/// `assert_ok` call sites are migrating to this API gradually,
-/// not all at once, so both remain available; prefer
-/// this one for new tests.
+/// exit code, and both full output streams otherwise.
 pub fn assert_success(dir: &Path, args: &[&str], out: &Output) {
     assert!(
         out.status.success(),
@@ -425,16 +395,6 @@ pub fn assert_failure_code(dir: &Path, args: &[&str], out: &Output, code: i32) {
         out.status.code(),
         Some(code),
         "expected exit code {code}\n{}",
-        full_diagnostics(dir, args, out)
-    );
-}
-
-/// Asserts `out`'s stdout contains `needle`, with full diagnostics on
-/// mismatch.
-pub fn assert_stdout_contains(dir: &Path, args: &[&str], out: &Output, needle: &str) {
-    assert!(
-        stdout(out).contains(needle),
-        "expected stdout to contain {needle:?}\n{}",
         full_diagnostics(dir, args, out)
     );
 }
@@ -488,10 +448,25 @@ pub fn init_repo_spawned() -> test_support::TestRepo {
 }
 
 /// Stages and commits every file currently in the working tree (`git add
-/// -A; git commit -q -m msg`).
+/// -A; git commit -q -m msg`) through [`git`], so hooks installed by `gat
+/// init` run the binary under test in the isolated child environment.
 pub fn commit_all(dir: &Path, msg: &str) {
     assert_ok(&git(dir, &["add", "-A"]), "git add");
     assert_ok(&git(dir, &["commit", "-q", "-m", msg]), "git commit");
+}
+
+/// Configures `remote_dir` as the `origin` file remote and chooses it as the
+/// project default, through the binary under test.
+pub fn add_default_file_remote(dir: &Path, remote_dir: &Path) {
+    let url = test_support::file_remote_url(remote_dir);
+    assert_ok(
+        &gat(dir, &["remote", "add", "origin", &url]),
+        "gat remote add",
+    );
+    assert_ok(
+        &gat(dir, &["remote", "default", "origin"]),
+        "choose default remote",
+    );
 }
 
 /// A real git repo (`git init`) with an initial commit, so `gat`'s own
@@ -502,6 +477,97 @@ pub fn commit_all(dir: &Path, msg: &str) {
 /// rather than its own raw `git init`/commit sequence.
 pub fn test_repo() -> test_support::TestRepo {
     test_support::TestRepo::git_repo_with_initial_commit()
+}
+
+/// A home directory whose global `gat.yaml` relocates the cache to
+/// [`Self::cache_location`]. Default child isolation never points at it, so
+/// a child reaches it only through an explicit [`Self::env`] override.
+pub struct ConflictingHome {
+    dir: tempfile::TempDir,
+}
+
+impl ConflictingHome {
+    pub fn new() -> Self {
+        let home = Self {
+            dir: tempfile::tempdir().expect("creating conflicting home"),
+        };
+        let config_dir = home.dir.path().join(".gat");
+        std::fs::create_dir_all(&config_dir).expect("creating conflicting global config directory");
+        std::fs::write(
+            config_dir.join("gat.yaml"),
+            format!("cache:\n  location: {}\n", home.cache_location().display()),
+        )
+        .expect("writing conflicting global config");
+        home
+    }
+
+    /// The cache directory the global configuration selects.
+    pub fn cache_location(&self) -> PathBuf {
+        self.dir.path().join("conflicting-global-cache")
+    }
+
+    /// The child environment override that makes this the home directory.
+    pub fn env(&self) -> (&'static str, Option<&str>) {
+        (
+            HOME_ENV_VAR,
+            Some(self.dir.path().to_str().expect("UTF-8 temporary path")),
+        )
+    }
+}
+
+/// Counts regular files anywhere beneath `dir`; a missing directory has none.
+pub fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files(&path)
+            } else {
+                usize::from(path.is_file())
+            }
+        })
+        .sum()
+}
+
+/// Whether any regular file exists beneath `dir`.
+pub fn has_any_file(dir: &Path) -> bool {
+    count_files(dir) > 0
+}
+
+/// The object id of the only file `dir`'s `gat.lock` tracks.
+pub fn only_tracked_oid(dir: &Path) -> gat_core::oid::Oid {
+    let entries =
+        gat_io::LockStore::load_repository(&gat_io::RepositoryLayout::at(dir.to_path_buf()))
+            .expect("loading gat.lock")
+            .entries;
+    assert_eq!(entries.len(), 1, "expected exactly one tracked file");
+    entries[0].oid
+}
+
+/// The repo-local cache path of the only file `dir` tracks.
+pub fn only_cached_object_path(dir: &Path) -> PathBuf {
+    gat_io::RepositoryLayout::at(dir.to_path_buf())
+        .resolve_cache_root(None)
+        .object_path_for_test(&only_tracked_oid(dir))
+}
+
+/// Overwrites the cached object of the only file `dir` tracks with bytes
+/// that no longer match its content address, returning the object's path.
+pub fn corrupt_only_cached_object(dir: &Path) -> PathBuf {
+    let path = only_cached_object_path(dir);
+    // Cached objects are read-only; restore write permission first.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("making the cached object writable");
+    }
+    std::fs::write(&path, b"corrupted!!").expect("corrupting the cached object");
+    path
 }
 
 /// Baseline implementation/backend vocabulary that must never reach a
@@ -607,5 +673,55 @@ pub fn assert_no_low_level_error_leak(out: &Output, extra_sentinels: &[&str]) {
             !clean_stderr.contains(needle),
             "stderr must never contain low-level/sentinel text {needle:?}\nstdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
         );
+    }
+}
+
+/// A repository for walk-versus-transfer failure precedence: `good` is a
+/// working file remote, `bad` a file remote whose root is a regular file,
+/// so every transfer through it fails. A `*-bad.bin` file routes to `bad`,
+/// a `*-good.bin` file to `good`, and any other file has no remote at all,
+/// so selecting it fails the walk. There is no default remote.
+pub struct PrecedenceRepo {
+    pub tmp: test_support::TestRepo,
+    pub repo: gat_engine::Repository,
+    _good: tempfile::TempDir,
+    _bad: tempfile::NamedTempFile,
+}
+
+pub fn precedence_repo(files: &[&str]) -> PrecedenceRepo {
+    let tmp = ::test_support::git_repo_with_initial_commit();
+    let repo = ::test_support::repository(tmp.path());
+    let good = tempfile::tempdir().unwrap();
+    let bad = tempfile::NamedTempFile::new().unwrap();
+    ::test_support::remote_add_with_default(
+        &repo,
+        "good",
+        gat_io::remote_file_url_for_test(good.path()),
+    )
+    .unwrap();
+    ::test_support::remote_add_with_default(
+        &repo,
+        "bad",
+        gat_io::remote_file_url_for_test(bad.path()),
+    )
+    .unwrap();
+    for file in files {
+        std::fs::write(tmp.path().join(file), format!("precedence {file}")).unwrap();
+        for remote in ["good", "bad"] {
+            if file.ends_with(&format!("-{remote}.bin")) {
+                ::test_support::route_add(&repo, file, remote, file).unwrap();
+            }
+        }
+    }
+    let paths: Vec<_> = files.iter().map(PathBuf::from).collect();
+    ::test_support::add(&repo, &paths, &gat_core::progress::NoopProgress).unwrap();
+    let mut config = repo.load_config().unwrap();
+    config.remotes.default = None;
+    repo.write_config_fixture(&config).unwrap();
+    PrecedenceRepo {
+        tmp,
+        repo,
+        _good: good,
+        _bad: bad,
     }
 }

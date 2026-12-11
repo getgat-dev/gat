@@ -12,7 +12,7 @@ use crate::lock::error::{LockDomainError, Result};
 pub const VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
 /// Canonical control-only escaping for an unquoted lock path.
-pub struct EscapedPath<'a>(pub &'a crate::lexical_path::GatPath);
+pub(crate) struct EscapedPath<'a>(pub(crate) &'a crate::lexical_path::GatPath);
 
 impl std::fmt::Display for EscapedPath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,15 +85,14 @@ pub(super) fn validate_path(path: &str, line: usize) -> Result<()> {
 /// a real tree can't have a tracked file *and* tracked descendants under
 /// it at once.
 ///
-/// Paths are already ordered by the set. The shared resident-lock validator
-/// scans them once, retaining possible ancestors across intervening siblings.
-/// If several conflicts exist, any conflicting pair may be reported.
-pub fn validate_no_path_directory_conflicts<T>(paths: &std::collections::BTreeSet<T>) -> Result<()>
-where
-    T: Ord + std::borrow::Borrow<str>,
-{
-    validate_paths_if_ordered(paths.iter().map(std::borrow::Borrow::borrow))?;
-    Ok(())
+/// Paths arrive in `str` order from the set itself, so the shared
+/// resident-lock validator scans them once, retaining possible ancestors
+/// across intervening siblings. If several conflicts exist, any conflicting
+/// pair may be reported.
+pub fn validate_no_path_directory_conflicts(
+    paths: &std::collections::BTreeSet<&str>,
+) -> Result<()> {
+    validate_sorted_paths(paths.iter().copied())
 }
 
 /// Pull selected owned rows from a completely certified file.
@@ -105,8 +104,7 @@ pub struct FilteredRowCursor<'a, F> {
 
 /// Whether `ancestor` is a directory prefix of `path`, i.e. `path` is
 /// exactly `ancestor` followed by `/` and at least one more character --
-/// the same relationship [`validate_no_path_directory_conflicts`]'s range
-/// query and the cross-file ordered merge's upper bound both encode.
+/// the same relationship the ordered conflict validators check.
 #[must_use]
 pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
     path.len() > ancestor.len()
@@ -118,30 +116,17 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
 /// passed `ancestor`'s exclusive directory-descendant upper bound (see
 /// [`validate_no_path_directory_conflicts`]) -- computed by comparing
 /// bytes directly instead of allocating that bound as an owned `String`
-/// just to compare against it once. Used by the cross-file ordered merge
-/// and `gat_io::StateStore`'s bulk
-/// directory-conflict merge-walk to retire an open candidate without a
-/// per-candidate allocation.
+/// just to compare against it once. The state store uses this to retire
+/// candidates during ordered directory-conflict checks.
 #[must_use]
 pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
     let a = ancestor.as_bytes();
     let p = path.as_bytes();
     let common = a.len().min(p.len());
-    for i in 0..common {
-        match p[i].cmp(&a[i]) {
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Greater => return true,
-            std::cmp::Ordering::Equal => {}
-        }
-    }
-    match p.len().cmp(&a.len()) {
-        // `path` is a strict prefix of (i.e. shorter than) `ancestor`, or
-        // exactly equal to it: either way it's below `ancestor + "0"`.
-        std::cmp::Ordering::Less | std::cmp::Ordering::Equal => false,
-        // `path` extends past `ancestor`; whether it's still below the
-        // bound depends only on the very next byte, since `ancestor`'s
-        // own bytes already matched in full above.
-        std::cmp::Ordering::Greater => p[a.len()] >= b'0',
+    match p[..common].cmp(&a[..common]) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => p.get(a.len()).is_some_and(|&next| next >= b'0'),
     }
 }
 
@@ -197,26 +182,21 @@ pub fn visit_filtered_matching(
 
 // Retain string-prefix candidates, including non-adjacent ancestors such as
 // `a`, `a-`, `a/b`. Each candidate is pushed and popped at most once.
-fn validate_paths_if_ordered<'a>(paths: impl Iterator<Item = &'a str>) -> Result<bool> {
+// `paths` must be in `str` order: both callers pass a `BTreeSet<&str>` or
+// `GatPath`-ordered (i.e. `String`-ordered) entries, so it is by construction.
+fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut previous: Option<&str> = None;
     let mut candidates: Vec<&str> = Vec::new();
     for path in paths {
         if let Some(previous) = previous {
-            match previous.cmp(path) {
-                std::cmp::Ordering::Equal => {
-                    return Err(LockDomainError::DuplicatePath {
-                        path: path.to_owned(),
-                        line: None,
-                    }
-                    .into());
+            if previous == path {
+                return Err(LockDomainError::DuplicatePath {
+                    path: path.to_owned(),
+                    line: None,
                 }
-                std::cmp::Ordering::Greater => return Ok(false),
-                std::cmp::Ordering::Less => {}
+                .into());
             }
-            while candidates
-                .last()
-                .is_some_and(|p| p.len() >= path.len() || !path.starts_with(p))
-            {
+            while candidates.last().is_some_and(|p| !path.starts_with(p)) {
                 candidates.pop();
             }
             if previous.len() < path.len() && path.starts_with(previous) {
@@ -234,20 +214,34 @@ fn validate_paths_if_ordered<'a>(paths: impl Iterator<Item = &'a str>) -> Result
         }
         previous = Some(path);
     }
-    Ok(true)
+    Ok(())
 }
 
 impl Lock {
     /// Validate uniqueness and file/directory consistency of resident entries.
-    /// Sorted inputs borrow entries directly; unordered inputs sort references,
+    /// Sorted inputs are scanned in place; unordered inputs sort references,
     /// without cloning paths. Validation is linear in path bytes after ordering.
     pub fn validate(&self) -> Result<()> {
-        if !validate_paths_if_ordered(self.entries.iter().map(|entry| entry.path.as_str()))? {
-            let mut entries: Vec<_> = self.entries.iter().collect();
-            entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            validate_paths_if_ordered(entries.into_iter().map(|entry| entry.path.as_str()))?;
-        }
-        Ok(())
+        validate_sorted_paths(self.sorted_entries().map(|entry| entry.path.as_str()))
+    }
+
+    /// Entries in path order. Already sorted entries, such as parsed ones, are
+    /// borrowed in place; otherwise references are sorted without cloning paths.
+    pub(super) fn sorted_entries(&self) -> impl Iterator<Item = &Entry> {
+        let order = if self
+            .entries
+            .is_sorted_by(|left, right| left.path <= right.path)
+        {
+            None
+        } else {
+            let mut order: Vec<_> = self.entries.iter().collect();
+            order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            Some(order)
+        };
+        self.entries
+            .iter()
+            .enumerate()
+            .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
     }
 
     /// Parse and validate a complete lock-v1 file before materializing entries.
@@ -271,6 +265,10 @@ impl Lock {
     /// values. This is the panic-free typed mutation primitive production
     /// code should use; it never needs to parse or validate its inputs
     /// because a `GatPath`/`Oid` value is already known-canonical/valid.
+    ///
+    /// Paths are expected to be unique, as [`Lock::validate`] requires. If
+    /// the lock nevertheless holds duplicates, the first row for `path` is
+    /// updated, just as [`Lock::upsert_many`] does.
     pub fn upsert(&mut self, path: crate::lexical_path::GatPath, oid: crate::oid::Oid) {
         match self.entries.iter_mut().find(|e| e.path == path) {
             Some(e) => {
@@ -280,19 +278,30 @@ impl Lock {
         }
     }
 
-    /// Insert or update rows for many `(path, oid)` pairs at once.
-    /// Same result as calling [`Self::upsert`] in a loop, but O(1) amortized
-    /// per entry instead of O(n) (`upsert` re-scans the whole vec every
-    /// call, making a loop of it O(n²) — the entire vec is only worth
-    /// re-scanning once, not once per new entry).
+    /// Insert or update rows in input order, each exactly as
+    /// [`Lock::upsert`] would (including which row a duplicate path
+    /// updates). Index existing paths for batches so each update takes
+    /// amortized constant time after the initial scan.
     pub fn upsert_many(&mut self, new_entries: impl IntoIterator<Item = Entry>) {
+        let mut new_entries = new_entries.into_iter().peekable();
+        let Some(first) = new_entries.next() else {
+            return;
+        };
+        if new_entries.peek().is_none() {
+            // A scan avoids hashing and cloning every path for a single edit.
+            self.upsert(first.path, first.oid);
+            return;
+        }
+
+        // Collected in reverse so a duplicate path indexes its first row.
         let mut index: std::collections::HashMap<crate::lexical_path::GatPath, usize> = self
             .entries
             .iter()
             .enumerate()
+            .rev()
             .map(|(i, e)| (e.path.clone(), i))
             .collect();
-        for e in new_entries {
+        for e in std::iter::once(first).chain(new_entries) {
             if let Some(&i) = index.get(&e.path) {
                 self.entries[i] = e;
             } else {
@@ -322,11 +331,35 @@ impl Lock {
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        let mut entries: Vec<_> = self.entries.iter().collect();
-        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        for entry in entries {
-            writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path))?;
+        self.sorted_entries()
+            .try_for_each(|entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, byte: u8) -> Entry {
+        Entry {
+            path: crate::lexical_path::GatPath::parse_canonical(path).unwrap(),
+            oid: crate::oid::Oid::from_bytes([byte; 32]),
         }
-        Ok(())
+    }
+
+    #[test]
+    fn single_and_batched_upserts_update_the_same_duplicate_row() {
+        let duplicated = Lock {
+            entries: vec![entry("a.bin", 1), entry("b.bin", 2), entry("a.bin", 3)],
+        };
+        let mut single = duplicated.clone();
+        single.upsert_many([entry("a.bin", 9)]);
+        let mut batched = duplicated;
+        batched.upsert_many([entry("a.bin", 9), entry("c.bin", 4)]);
+
+        assert_eq!(single.entries[0], entry("a.bin", 9));
+        assert_eq!(single.entries[2], entry("a.bin", 3));
+        assert_eq!(batched.entries[..3], single.entries[..]);
+        assert_eq!(batched.entries[3], entry("c.bin", 4));
     }
 }

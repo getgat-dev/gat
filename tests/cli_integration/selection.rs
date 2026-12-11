@@ -57,14 +57,14 @@ fn named_selection_reuse_default_and_inline_replacement() {
     let saved = gat(&repo.path().join("datasets"), &["ls-files"]);
     assert_eq!(
         stdout(&saved),
-        "✓ Tracked files: 1\n\n✓  models/a.onnx\n\nhint: Configured path selection applied; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  models/a.onnx\n\nhint: Configured path selection applied; other paths were not checked.\n\n1 file\n"
     );
     assert!(!stderr(&saved).contains("Configured path selection applied"));
     let named = gat(repo.path(), &["ls-files", "--selection", "training"]);
     assert!(named.status.success(), "{}", stderr(&named));
     assert_eq!(
         stdout(&named),
-        "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
     );
     assert_eq!(stdout(&gat(repo.path(), &["ls-files"])), stdout(&saved));
     assert_eq!(
@@ -188,24 +188,73 @@ fn selection_management_respects_scope_and_validates_removal() {
 #[test]
 fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
     let repo = init_repo();
-    for args in [
-        vec!["ls-files", "--selection", "missing"],
-        vec!["ls-files", "--selection", "runtime", "--path", "."],
-        vec!["ls-files", "--selection", "runtime", "--include", "**"],
-        vec!["ls-files", "--selection", "runtime", "--exclude", "**"],
-        vec![
-            "ls-files",
-            "--selection",
-            "runtime",
-            "--selection",
-            "training",
-        ],
-        vec!["selection", "add", "default", "--path", "."],
-        vec!["selection", "default", "missing"],
-        vec!["selection", "add", "bad", "--path", "../escape"],
-        vec!["selection", "add", "bad", "--include", "["],
+    // A real definition, so ambiguity cases cannot pass by failing on an
+    // unknown name instead.
+    let saved = gat(
+        repo.path(),
+        &["selection", "add", "runtime", "--path", "models"],
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    for (args, code, expected) in [
+        (
+            vec!["ls-files", "--selection", "missing"],
+            1,
+            "No selection with that name `missing`",
+        ),
+        (
+            vec!["ls-files", "--selection", "runtime", "--path", "."],
+            2,
+            "'--selection <NAME>' cannot be used with '--path <PATH>'",
+        ),
+        (
+            vec!["ls-files", "--selection", "runtime", "--include", "**"],
+            2,
+            "'--selection <NAME>' cannot be used with '--include <INCLUDE>'",
+        ),
+        (
+            vec!["ls-files", "--selection", "runtime", "--exclude", "**"],
+            2,
+            "'--selection <NAME>' cannot be used with '--exclude <EXCLUDE>'",
+        ),
+        (
+            vec![
+                "ls-files",
+                "--selection",
+                "runtime",
+                "--selection",
+                "training",
+            ],
+            2,
+            "'--selection <NAME>' cannot be used multiple times",
+        ),
+        (
+            vec!["selection", "add", "default", "--path", "."],
+            1,
+            "Selection name default is reserved",
+        ),
+        (
+            vec!["selection", "default", "missing"],
+            1,
+            "Default selection does not exist `missing`",
+        ),
+        (
+            vec!["selection", "add", "bad", "--path", "../escape"],
+            1,
+            "escapes the repository root",
+        ),
+        (
+            vec!["selection", "add", "bad", "--include", "["],
+            1,
+            "not a valid glob pattern",
+        ),
     ] {
-        assert!(!gat(repo.path(), &args).status.success(), "{args:?}");
+        let result = gat(repo.path(), &args);
+        assert_eq!(result.status.code(), Some(code), "{args:?}");
+        assert!(
+            stderr(&result).contains(expected),
+            "{args:?}: {}",
+            stderr(&result)
+        );
     }
     repo.write("gat.yaml", "selections:\n  default: missing\n");
     for command in ["ls-files", "status", "diff"] {
@@ -221,7 +270,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
 }
 
 #[test]
-fn generic_config_cannot_write_resource_settings_and_legacy_selection_is_rejected() {
+fn generic_config_cannot_write_resource_settings_and_singular_selection_is_rejected() {
     let repo = init_repo();
     for key in [
         "remotes.default",
@@ -261,7 +310,7 @@ fn invalid_selection_reports_typed_errors_without_parser_text() {
 fn remote_defaults_are_explicit_and_scope_safe() {
     let repo = init_repo();
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = crate::support::remote_url(remote_dir.path());
+    let url = test_support::file_remote_url(remote_dir.path());
     for name in ["origin", "backup"] {
         let added = gat(repo.path(), &["remote", "add", name, &url]);
         assert!(added.status.success(), "{}", stderr(&added));
@@ -326,7 +375,7 @@ fn selection_updates_preserve_omitted_fields_and_clear_lists_explicitly() {
     }
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--selection", "runtime"])),
-        "✓ Tracked files: 1\n\n✓  archive/a.bin\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  archive/a.bin\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
     );
     assert!(
         gat(

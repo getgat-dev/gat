@@ -1,8 +1,5 @@
 use gat_command::ConfigSource;
-use gat_command::{
-    ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue, config,
-    config_with_lifecycle_observer,
-};
+use gat_command::{ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue};
 use gat_core::config::{ConfigScope, IngestStrategy, MaterializationMode};
 use gat_core::config_keys::{ConfigResource, SettingKey};
 use gat_core::lifecycle::Surface;
@@ -15,6 +12,10 @@ fn repository() -> (tempfile::TempDir, Repository) {
         .unwrap()
         .repository_at(temp.path().to_path_buf());
     (temp, repo)
+}
+
+fn config(repo: &Repository, request: ConfigRequest) -> Result<ConfigOutcome, ConfigError> {
+    gat_command::config(repo, request, &|_| {})
 }
 
 const fn request(key: SettingKey, action: ConfigAction) -> ConfigRequest {
@@ -226,9 +227,8 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
 fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
     let (_temp, repo) = repository();
     let observed = std::cell::RefCell::new(Vec::new());
-    #[cfg(feature = "test-support")]
     let before = gat_engine::test_support::config_loads();
-    let outcome = config_with_lifecycle_observer(
+    let outcome = gat_command::config(
         &repo,
         request(SettingKey::CacheIngestStrategy, ConfigAction::Get),
         &|surface| {
@@ -240,7 +240,6 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
         },
     )
     .unwrap();
-    #[cfg(feature = "test-support")]
     assert_eq!(gat_engine::test_support::config_loads() - before, 1);
     assert_eq!(
         outcome,
@@ -307,10 +306,8 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
         } if value.as_path() == std::path::Path::new("shared-cache")
     ));
 
-    #[cfg(feature = "test-support")]
     let before_loads = gat_engine::test_support::config_loads();
     let outcome = config(&repo, request(SettingKey::CacheLocation, ConfigAction::Get)).unwrap();
-    #[cfg(feature = "test-support")]
     assert_eq!(gat_engine::test_support::config_loads() - before_loads, 1);
     assert_eq!(
         outcome,
@@ -432,7 +429,7 @@ fn ignore_patterns_preserve_commas_and_alias_writes_the_canonical_key() {
         "*.safetensors".to_string(),
         "/artifacts,legacy/**/*.bin".to_string(),
     ];
-    let outcome = config_with_lifecycle_observer(
+    let outcome = gat_command::config(
         &repo,
         ConfigRequest::from_raw(
             "git.exclude_patterns".to_string(),
@@ -654,7 +651,6 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
             ),
             (None, ConfigScope::Project, None, None),
         ] {
-            #[cfg(feature = "test-support")]
             let before = gat_engine::test_support::config_loads();
             let (actual, chosen_in, defined_in) = if selection {
                 let SelectionOutcome::Default(default) = gat_command::saved_selection(
@@ -702,7 +698,6 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                     defined_in,
                 )
             };
-            #[cfg(feature = "test-support")]
             assert_eq!(gat_engine::test_support::config_loads() - before, 1);
             assert_eq!(actual.as_deref(), expected);
             assert_eq!(chosen_in, chosen);

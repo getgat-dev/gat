@@ -1,79 +1,207 @@
 //! `Failure` mapping for `gat_engine::CompareError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use crate::presentation::UserLine;
+use super::super::history;
 use gat_engine::{CompareError, CompareErrorKind};
 
 impl From<CompareError> for Failure {
     fn from(err: CompareError) -> Self {
         match err.kind() {
-            CompareErrorKind::Acquisition(kind) => {
-                super::repo_snapshot::acquisition_failure(*kind, err)
+            CompareErrorKind::Repository => {
+                Self::with_source(history::open_repository_diagnostic(), err)
             }
-            CompareErrorKind::Repository => Self::infrastructure(
-                Diagnostic::new(
-                    ErrorCode::RepositoryUnavailable,
-                    "Could not open the git repository",
-                ),
-                err,
-            ),
-            CompareErrorKind::GitIndex => Self::infrastructure(
+            CompareErrorKind::GitIndex => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
                     "Could not read the git index",
                 ),
                 err,
             ),
-            CompareErrorKind::Revision(revision) => Self::infrastructure(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "Could not resolve that revision",
-                )
-                .with_subject(UserLine::identifier(revision.as_str()))
-                .with_hint("Check the revision/branch/tag name and try again."),
+            CompareErrorKind::Revision(revision) => Self::with_source(
+                history::unresolved_revision_diagnostic(revision.as_str()),
                 err,
             ),
-            CompareErrorKind::GitObject => Self::infrastructure(
+            CompareErrorKind::GitObject => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
                     "Could not read a persisted gat.lock from git",
                 ),
                 err,
             ),
-            CompareErrorKind::InvalidSnapshot { label } => Self::expected_with_source(
-                Diagnostic::new(
-                    ErrorCode::ObjectCorrupt,
-                    "A persisted gat.lock is not valid",
-                )
-                .with_subject(UserLine::identifier(label))
-                .with_hint(
-                    "This revision's gat.lock was written by an incompatible tool or is corrupt.",
-                ),
-                err,
-            ),
-            CompareErrorKind::State(kind) => Self::infrastructure(
-                comparison_diagnostic(&gat_engine::SyncErrorKind::State(*kind)),
-                err,
-            ),
-            CompareErrorKind::Lock(kind) => Self::infrastructure(
-                comparison_diagnostic(&gat_engine::SyncErrorKind::Lock(*kind)),
-                err,
-            ),
-            CompareErrorKind::DesiredState(kind) => {
-                Self::infrastructure(comparison_diagnostic(kind), err)
+            CompareErrorKind::InvalidSnapshot { label } => {
+                Self::with_source(history::invalid_lock_snapshot_diagnostic(label), err)
             }
+            CompareErrorKind::State(kind) => Self::with_source(
+                comparison_diagnostic(super::super::sync::state_diagnostic(*kind)),
+                err,
+            ),
+            CompareErrorKind::Lock(kind) => Self::with_source(
+                comparison_diagnostic(super::super::repository::repository_access_diagnostic(
+                    gat_engine::RepositoryAccessFailureKind::Lock(*kind),
+                )),
+                err,
+            ),
+            CompareErrorKind::DesiredState(kind) => Self::with_source(
+                comparison_diagnostic(super::super::sync::classify_kind(kind)),
+                err,
+            ),
         }
     }
 }
 
-fn comparison_diagnostic(kind: &gat_engine::SyncErrorKind) -> Diagnostic {
-    super::super::sync::classify_kind(kind)
-        .with_detail("Could not prepare repository state for comparison.")
+fn comparison_diagnostic(cause: Diagnostic) -> Diagnostic {
+    cause.with_detail("Could not prepare repository state for comparison.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Git-side comparison failures produced through the real snapshot reader.
+    #[test]
+    fn git_snapshot_failures_classify_and_hide_their_source_text() {
+        const SENTINEL: &str = "SENTINEL-compare-root";
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(SENTINEL);
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = gat_io::RepositoryLayout::at(root);
+        let open: CompareError = gat_io::LockSnapshot::staged(&layout)
+            .err()
+            .expect("a directory without Git has no staged snapshot")
+            .into();
+        let failure = Failure::from(open);
+        assert_eq!(
+            failure.diagnostic().code(),
+            ErrorCode::RepositoryUnavailable
+        );
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+
+        let repo = ::test_support::git_repo_with_initial_commit();
+        let layout = gat_io::RepositoryLayout::at(repo.path().to_path_buf());
+        let revision: CompareError =
+            gat_io::LockSnapshot::at_rev(&layout, &"no-such-revision".into())
+                .err()
+                .expect("an unknown revision does not resolve")
+                .into();
+        let failure = Failure::from(revision);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not resolve that revision"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some("no-such-revision"));
+    }
+
+    /// A Git repository at `root`, committed once with `lock` as its
+    /// `gat.lock`.
+    fn repository_with_committed_lock(root: &std::path::Path, lock: &[u8]) {
+        std::fs::create_dir_all(root).unwrap();
+        test_support_git::run_git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("gat.lock"), lock).unwrap();
+        test_support_git::commit_all(root, "lock");
+    }
+
+    fn valid_lock() -> Vec<u8> {
+        format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, "1".repeat(64)).into_bytes()
+    }
+
+    /// An unreadable Git index fails the staged snapshot as a Git index
+    /// failure. Gix's index errors carry no caller-controlled text, so the
+    /// reader's own technical operation stands in as the hidden marker.
+    #[test]
+    fn corrupt_git_index_classifies_and_hides_its_source_text() {
+        const TECHNICAL: &str = "opening git index failed";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        repository_with_committed_lock(&root, &valid_lock());
+        std::fs::write(root.join(".git/index"), b"not a git index").unwrap();
+        let layout = gat_io::RepositoryLayout::at(root);
+        let error: CompareError = gat_io::LockSnapshot::staged(&layout)
+            .err()
+            .expect("a corrupt index cannot be read")
+            .into();
+        assert_eq!(error.kind(), &CompareErrorKind::GitIndex);
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not read the git index"
+        );
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, TECHNICAL);
+    }
+
+    /// A committed `gat.lock` whose blob is missing from the object store
+    /// fails as a Git object failure; the revision the reader names in its
+    /// technical text is not rendered.
+    #[test]
+    fn missing_lock_blob_classifies_and_hides_its_source_text() {
+        const SENTINEL: &str = "SENTINEL-compare-object-branch";
+        let tmp = tempfile::tempdir().unwrap();
+        repository_with_committed_lock(tmp.path(), &valid_lock());
+        test_support_git::run_git(tmp.path(), &["branch", SENTINEL]);
+        let output = test_support_git::run_git(tmp.path(), &["rev-parse", "HEAD:gat.lock"]);
+        let blob = String::from_utf8(output.stdout).unwrap();
+        let blob = blob.trim();
+        let object = tmp
+            .path()
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&object, permissions).unwrap();
+        std::fs::remove_file(&object).unwrap();
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let snapshot = gat_io::LockSnapshot::at_rev(&layout, &SENTINEL.into()).unwrap();
+        let error: CompareError = snapshot
+            .rows_sorted(&gat_core::selection::Selection::root())
+            .unwrap_err()
+            .into();
+        assert_eq!(error.kind(), &CompareErrorKind::GitObject);
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not read a persisted gat.lock from git"
+        );
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    /// A committed `gat.lock` that is not a valid lock names the snapshot,
+    /// while the validator's explanation, which quotes the offending path,
+    /// stays technical.
+    #[test]
+    fn invalid_committed_lock_names_the_snapshot_and_hides_its_content() {
+        const SENTINEL: &str = "SENTINEL-compare-invalid-path";
+        let tmp = tempfile::tempdir().unwrap();
+        let unsorted = format!(
+            "{}\n{}\tz.bin\n{}\ta-{SENTINEL}.bin\n",
+            gat_core::lock::VERSION,
+            "1".repeat(64),
+            "2".repeat(64)
+        );
+        repository_with_committed_lock(tmp.path(), unsorted.as_bytes());
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let snapshot = gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap();
+        let error: CompareError = snapshot
+            .rows_sorted(&gat_core::selection::Selection::root())
+            .unwrap_err()
+            .into();
+        assert!(
+            matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
+            "{:?}",
+            error.kind()
+        );
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "A persisted gat.lock is not valid"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some("gat.lock at `HEAD`"));
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
 
     #[test]
     fn state_and_lock_causes_survive_comparison_without_private_details() {

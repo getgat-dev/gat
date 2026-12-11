@@ -3,6 +3,7 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::MoveError;
+use gat_engine::{WorktreeMoveError, WorktreeRollbackError};
 
 impl From<MoveError> for Failure {
     fn from(err: MoveError) -> Self {
@@ -40,36 +41,19 @@ impl From<MoveError> for Failure {
                     .with_hint("Pass --force to replace the destination."),
             ),
             MoveError::CheckDestination { source, .. } => source.into(),
-            MoveError::Worktree(source) => match *source {
-                gat_engine::WorktreeMoveError::Path(source) => source.into(),
-                gat_engine::WorktreeMoveError::RestoreDestination(source) => source.into(),
-                error => {
-                    let (path, source, summary) = match &error {
-                        gat_engine::WorktreeMoveError::CreateParent { path, source } => (
-                            path,
-                            source,
-                            "Could not create the move destination's parent directory",
-                        ),
-                        gat_engine::WorktreeMoveError::Rename { dst, source, .. } => {
-                            (dst, source, "Could not rename the working-tree path")
-                        }
-                        gat_engine::WorktreeMoveError::Path(_)
-                        | gat_engine::WorktreeMoveError::RestoreDestination(_) => unreachable!(),
-                    };
-                    Self::infrastructure(
-                        Diagnostic::new(super::super::io_code(source), summary)
-                            .with_subject(UserLine::path_text(path)),
-                        error,
-                    )
-                }
-            },
+            MoveError::Worktree(source) => worktree_move_failure(*source),
             MoveError::RolledBack { src, source, .. } => {
-                let mut failure = Self::from(*source);
-                *failure.diagnostic = failure.diagnostic
-                    .with_detail("The working-tree rename was rolled back after tracking-state publication failed.")
-                    .with_subject(UserLine::gat_path(&src))
-                    .with_hint("Inspect gat.lock and the restored source before retrying the move.");
-                failure
+                Self::from(*source).map_diagnostic(|diagnostic| {
+                    diagnostic
+                        .with_detail(
+                            "The working-tree rename was rolled back after tracking-state \
+                             publication failed.",
+                        )
+                        .with_subject(UserLine::gat_path(&src))
+                        .with_hint(
+                            "Inspect gat.lock and the restored source before retrying the move.",
+                        )
+                })
             }
             MoveError::RollbackFailed {
                 ref src,
@@ -77,58 +61,95 @@ impl From<MoveError> for Failure {
                 ref rollback_source,
                 ..
             } => {
-                if let gat_engine::WorktreeRollbackError::RestoreDestination(source) =
-                    &**rollback_source
-                {
-                    return Self::infrastructure(
-                        restore_destination_diagnostic(source)
-                            .with_detail("The source was restored, but the original destination remains in its recovery backup."),
-                        err,
-                    );
-                }
                 let code = match &**rollback_source {
-                    gat_engine::WorktreeRollbackError::RestoreDestination(_) => unreachable!(),
-                    gat_engine::WorktreeRollbackError::Rename { source, .. }
-                    | gat_engine::WorktreeRollbackError::Path(
-                        gat_engine::WorktreePathError::Io { source, .. },
-                    ) => super::super::io_code(source),
-                    gat_engine::WorktreeRollbackError::Path(source) => match source {
-                        gat_engine::WorktreePathError::Internal { .. } => ErrorCode::Internal,
-                        gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. } => {
-                            ErrorCode::InvalidPath
-                        }
-                        gat_engine::WorktreePathError::UnsupportedLeafSymlink { .. } => {
-                            ErrorCode::UnsupportedFileType
-                        }
-                        _ => ErrorCode::PathOutsideRepository,
-                    },
+                    WorktreeRollbackError::RestoreDestination(source) => {
+                        return Self::with_source(
+                            restore_destination_diagnostic(source).with_detail(
+                                "The source was restored, but the original destination remains \
+                                 in its recovery backup.",
+                            ),
+                            err,
+                        );
+                    }
+                    WorktreeRollbackError::Rename { source, .. } => super::super::io_code(source),
+                    WorktreeRollbackError::Path(source) => {
+                        super::super::worktree_path::worktree_path_code(source)
+                    }
                 };
-                Self::infrastructure(
-                    Diagnostic::new(code, "Tracking-state publication and the move rollback both failed")
-                        .with_subject(UserLine::gat_path(dst))
-                        .with_detail("The rename completed; the moved path was not restored to its original location.")
-                        .with_detail(UserLine::compose([
-                            UserLine::authored("Original path: "), UserLine::gat_path(src),
-                        ]))
-                        .with_hint(UserLine::compose([UserLine::authored("Preserve the moved files and inspect gat.lock. If the original path is still tracked, use "), UserLine::authored("`gat rm --cached`").unbroken(), UserLine::authored(" for that path, then "), UserLine::authored("`gat add`").unbroken(), UserLine::authored(" for the destination to reconcile tracking.")])),
-                    err,
+                let diagnostic = Diagnostic::new(
+                    code,
+                    "Tracking-state publication and the move rollback both failed",
                 )
+                .with_subject(UserLine::gat_path(dst))
+                .with_detail(
+                    "The rename completed; the moved path was not restored to its original \
+                     location.",
+                )
+                .with_detail(UserLine::compose([
+                    UserLine::authored("Original path: "),
+                    UserLine::gat_path(src),
+                ]))
+                .with_hint(UserLine::compose([
+                    UserLine::authored(
+                        "Preserve the moved files and inspect gat.lock. If the original path is \
+                         still tracked, use ",
+                    ),
+                    UserLine::authored("`gat rm --cached`").unbroken(),
+                    UserLine::authored(" for that path, then "),
+                    UserLine::authored("`gat add`").unbroken(),
+                    UserLine::authored(" for the destination to reconcile tracking."),
+                ]));
+                Self::with_source(diagnostic, err)
             }
             MoveError::Published { src, dst, source } => {
-                let mut failure = Self::from(*source);
-                failure.diagnostic.hints.clear();
-                *failure.diagnostic = failure.diagnostic
-                    .with_subject(UserLine::gat_path(&dst))
-                    .with_detail(UserLine::compose([
-                        UserLine::authored("The working-tree move and gat.lock publication completed from "),
-                        UserLine::gat_path(&src), UserLine::authored(" to "), UserLine::gat_path(&dst),
-                        UserLine::authored("; metadata cleanup is incomplete."),
-                    ]))
-                    .with_hint(UserLine::compose([UserLine::authored("Repeating the original move does not resume metadata cleanup. Inspect the moved files and tracking state before running "), UserLine::authored("`gat sync`").unbroken(), UserLine::authored(".")]));
-                failure
+                Self::from(*source).map_diagnostic(|diagnostic| {
+                    diagnostic
+                        .without_hints()
+                        .with_subject(UserLine::gat_path(&dst))
+                        .with_detail(UserLine::compose([
+                            UserLine::authored(
+                                "The working-tree move and gat.lock publication completed from ",
+                            ),
+                            UserLine::gat_path(&src),
+                            UserLine::authored(" to "),
+                            UserLine::gat_path(&dst),
+                            UserLine::authored("; metadata cleanup is incomplete."),
+                        ]))
+                        .with_hint(UserLine::compose([
+                            UserLine::authored(
+                                "Repeating the original move does not resume metadata cleanup. \
+                                 Inspect the moved files and tracking state before running ",
+                            ),
+                            UserLine::authored("`gat sync`").unbroken(),
+                            UserLine::authored("."),
+                        ]))
+                })
             }
         }
     }
+}
+
+fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
+    let (path, source, summary) = match error {
+        WorktreeMoveError::Path(source) => return source.into(),
+        WorktreeMoveError::RestoreDestination(source) => return source.into(),
+        WorktreeMoveError::CreateParent {
+            ref path,
+            ref source,
+        } => (
+            path,
+            source,
+            "Could not create the move destination's parent directory",
+        ),
+        WorktreeMoveError::Rename {
+            ref dst,
+            ref source,
+            ..
+        } => (dst, source, "Could not rename the working-tree path"),
+    };
+    let diagnostic = Diagnostic::new(super::super::io_code(source), summary)
+        .with_subject(UserLine::path_text(path));
+    Failure::with_source(diagnostic, error)
 }
 
 fn restore_destination_diagnostic(error: &gat_engine::RestoreMoveDestinationError) -> Diagnostic {
@@ -144,7 +165,7 @@ fn restore_destination_diagnostic(error: &gat_engine::RestoreMoveDestinationErro
 
 impl From<gat_engine::RestoreMoveDestinationError> for Failure {
     fn from(error: gat_engine::RestoreMoveDestinationError) -> Self {
-        Self::infrastructure(restore_destination_diagnostic(&error), error)
+        Self::with_source(restore_destination_diagnostic(&error), error)
     }
 }
 
@@ -152,7 +173,7 @@ impl From<gat_engine::RestoreMoveDestinationError> for Failure {
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
-    use gat_engine::{RepositoryMutationError, WorktreeMoveError, WorktreeRollbackError};
+    use gat_engine::RepositoryMutationError;
 
     fn path(value: &str) -> GatPath {
         GatPath::parse_canonical(value).unwrap()
@@ -267,6 +288,26 @@ mod tests {
                 .downcast_ref::<MoveError>()
                 .is_some()
         );
+
+        let failure: Failure = MoveError::RollbackFailed {
+            src: path("original"),
+            dst: path("destination"),
+            save_source: Box::new(publication_failure()),
+            rollback_source: Box::new(WorktreeRollbackError::Path(
+                gat_engine::WorktreePathError::Io {
+                    operation: "SENTINEL_OPERATION",
+                    path: "SENTINEL_PHYSICAL_PATH".into(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "SENTINEL_ROLLBACK_PATH",
+                    ),
+                },
+            )),
+        }
+        .into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        assert_eq!(failure.diagnostic().subject(), Some("destination"));
+        assert_safe(&failure);
     }
 
     #[test]

@@ -86,3 +86,22 @@ fn ordered_directory_validation_matches_pairwise_conflicts() {
         }
     }
 }
+
+#[test]
+fn directory_upper_bound_matches_lexical_comparison() {
+    use gat_core::lock::validated::exceeds_directory_upper_bound;
+
+    let paths = [
+        "a", "a-", "a/", "a/child", "a0", "a00", "ab", "è", "é", "é/child", "é0", "ê",
+    ];
+    for ancestor in paths {
+        let bound = format!("{ancestor}0");
+        for path in paths {
+            assert_eq!(
+                exceeds_directory_upper_bound(path, ancestor),
+                path >= bound.as_str(),
+                "{path:?} against {bound:?}"
+            );
+        }
+    }
+}

@@ -50,7 +50,7 @@ impl ProgressUpdates {
         self.task.set_activity(activity);
     }
 
-    /// Flush at window/phase completion, including partial error outcomes.
+    /// Flush at phase completion, including partial error outcomes.
     pub fn flush(&mut self) {
         if self.pending != 0 {
             self.task.inc(std::mem::take(&mut self.pending));
@@ -58,8 +58,19 @@ impl ProgressUpdates {
         self.deadline = None;
     }
 
-    /// Keep reporting while any coordinator wait is pending, including waits
-    /// for another window to release capacity. Retain one timer across windows.
+    /// Publishes pending work once its deadline passed, for coordinators
+    /// that keep running without waiting.
+    pub(crate) fn flush_if_due(&mut self) {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.flush();
+        }
+    }
+
+    /// Keep reporting while any coordinator wait is pending. One timer is
+    /// retained across waits.
     pub(crate) async fn wait<F: std::future::Future>(&mut self, future: F) -> F::Output {
         tokio::pin!(future);
         if self.deadline.is_some() {
@@ -153,22 +164,22 @@ mod tests {
         let mut updates = ProgressUpdates::new(task.handle());
         let (sender, mut stream) = futures::channel::mpsc::unbounded();
         let mut address = None;
-        for window in 0..2 {
+        for wait in 0..2 {
             updates.inc(1);
             let deadline = updates.deadline;
             for _ in 0..99 {
                 updates.inc(1);
             }
             assert_eq!(updates.deadline, deadline);
-            assert_eq!(backend.increments.lock().unwrap().len(), window);
+            assert_eq!(backend.increments.lock().unwrap().len(), wait);
             {
                 let mut next = std::pin::pin!(updates.wait(stream.next()));
                 assert!(next.as_mut().now_or_never().is_none());
                 tokio::time::advance(REFRESH_INTERVAL).await;
                 assert!(next.as_mut().now_or_never().is_none());
-                assert_eq!(backend.increments.lock().unwrap().len(), window + 1);
-                sender.unbounded_send(window).unwrap();
-                assert_eq!(next.await, Some(window));
+                assert_eq!(backend.increments.lock().unwrap().len(), wait + 1);
+                sender.unbounded_send(wait).unwrap();
+                assert_eq!(next.await, Some(wait));
             }
             let current = std::ptr::from_ref(updates.timer.as_ref().unwrap().as_ref().get_ref());
             assert_eq!(*address.get_or_insert(current), current);

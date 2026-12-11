@@ -19,7 +19,8 @@ fn push_body_with_eol(out: &mut String, body: &str, eol: Eol) {
 
 fn strip_leading_terminator(s: &str) -> &str {
     s.strip_prefix("\r\n")
-        .unwrap_or_else(|| s.strip_prefix('\n').unwrap_or(s))
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s)
 }
 
 /// Find the first complete pair of marker lines. Restarting at an unmatched

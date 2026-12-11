@@ -16,8 +16,10 @@
 //! packaged binary exhibits the same behavior already characterized
 //! elsewhere, not to add a new scenario.
 
-use crate::common::{assert_ok, commit_all, gat, init_repo_spawned, stdout};
-use crate::support::remote_url;
+use crate::common::{
+    add_default_file_remote, assert_ok, commit_all, count_files, gat, has_any_file,
+    init_repo_spawned, stdout,
+};
 
 #[test]
 fn release_artifact_version_flag_reports_package_version_and_exits_zero() {
@@ -86,18 +88,7 @@ fn release_artifact_init_configure_remote_add_push_pull_round_trip() {
 
     // `file://` remote configuration.
     let remote_dir = tempfile::tempdir().unwrap();
-    assert_ok(
-        &gat(
-            dir,
-            &["remote", "add", "origin", &remote_url(remote_dir.path())],
-        ),
-        "gat remote add",
-    );
-
-    assert_ok(
-        &gat(dir, &["remote", "default", "origin"]),
-        "choose default remote",
-    );
+    add_default_file_remote(dir, remote_dir.path());
 
     // `add` + commit + `push`.
     std::fs::write(dir.join("tracked.bin"), b"hello world").unwrap();
@@ -116,120 +107,46 @@ fn release_artifact_init_configure_remote_add_push_pull_round_trip() {
 }
 
 /// Release-artifact counterpart of
-/// `environment::spawned_ordinary_commands_ignore_a_conflicting_global_config_and_cache_dir_elsewhere`:
-/// proves the *packaged* binary's explicit child environment (the same
-/// [`common::gat_with_env`]-based isolation every other acceptance test
-/// here relies on) -- not any ambient host state -- controls cache/
-/// global-config resolution, including for `init_repo_spawned()`'s own
-/// packaged `gat init`. First proves the packaged binary *does* honor a
-/// deliberately conflicting `GAT_CACHE_LOCATION` override when a test
-/// explicitly supplies one via `extra_env`, then proves an entirely
-/// ordinary packaged `gat init`/`gat add` -- run with no `extra_env`
-/// override -- resolves to the deterministic repo-local default
-/// regardless of a conflicting global Gat config and cache-dir
-/// relocation sitting on disk throughout.
+/// `environment::spawned_ordinary_commands_ignore_a_conflicting_global_config_elsewhere`:
+/// the packaged binary honors a conflicting global configuration only when
+/// a test explicitly points `HOME` at it, and an ordinary packaged
+/// `gat init`/`gat add` resolves to the repo-local default cache.
 #[test]
-fn release_artifact_ordinary_commands_ignore_a_conflicting_global_config_and_cache_dir_elsewhere() {
-    let conflicting_home = tempfile::tempdir().unwrap();
-    let conflicting_global_config = conflicting_home.path().join(".gat");
-    std::fs::create_dir_all(&conflicting_global_config).unwrap();
-    let conflicting_cache_location = conflicting_home.path().join("conflicting-global-cache");
-    std::fs::write(
-        conflicting_global_config.join("gat.yaml"),
-        format!(
-            "cache:\n  location: {}\n",
-            conflicting_cache_location.display()
-        ),
-    )
-    .unwrap();
-    let conflicting_cache_dir = tempfile::tempdir().unwrap();
+fn release_artifact_ordinary_commands_ignore_a_conflicting_global_config_elsewhere() {
+    let conflicting_home = crate::common::ConflictingHome::new();
+    let conflicting_cache = conflicting_home.cache_location();
 
-    // Sanity: the packaged binary must actually honor an explicit
-    // conflicting `GAT_CACHE_LOCATION` override, so the isolation proven
-    // below is meaningful, not vacuous.
     let honoring_repo = init_repo_spawned();
     std::fs::write(honoring_repo.path().join("big.bin"), b"payload").unwrap();
-    let honoring_out = crate::common::gat_with_env(
-        honoring_repo.path(),
-        &["add", "big.bin"],
-        &[(
-            "GAT_CACHE_LOCATION",
-            Some(conflicting_cache_dir.path().to_str().unwrap()),
-        )],
-    );
     assert_ok(
-        &honoring_out,
-        "packaged gat add with an explicit conflicting override",
+        &crate::common::gat_with_env(
+            honoring_repo.path(),
+            &["add", "big.bin"],
+            &[conflicting_home.env()],
+        ),
+        "packaged gat add with an explicit conflicting home",
     );
     assert!(
-        walk_has_any_file(conflicting_cache_dir.path()),
-        "expected the explicit conflicting GAT_CACHE_LOCATION override to actually be honored by the \
-         packaged binary"
+        has_any_file(&conflicting_cache),
+        "expected the packaged binary to honor the explicit conflicting home's global cache.location"
     );
-    let conflicting_cache_dir_count_before = count_files(conflicting_cache_dir.path());
+    let conflicting_count_before = count_files(&conflicting_cache);
 
-    // Now prove an entirely ordinary `init_repo_spawned()` fixture plus
-    // an ordinary spawned `gat add`, with no `extra_env` override at
-    // all, still resolve to the deterministic repo-local default --
-    // never the conflicting global config/cache relocation created
-    // above, which remains on disk throughout.
     let ordinary_repo = init_repo_spawned();
     std::fs::write(ordinary_repo.path().join("big.bin"), b"payload").unwrap();
     assert_ok(
         &gat(ordinary_repo.path(), &["add", "big.bin"]),
         "ordinary packaged gat add",
     );
-
     let default_cache = ordinary_repo.path().join(".gat").join("objects");
     assert!(
-        walk_has_any_file(&default_cache),
+        has_any_file(&default_cache),
         "expected the ordinary packaged command to use the repo-local default cache: {}",
         default_cache.display()
     );
-    assert!(
-        !walk_has_any_file(&conflicting_cache_location),
+    assert_eq!(
+        count_files(&conflicting_cache),
+        conflicting_count_before,
         "ordinary packaged command must not have used the conflicting global cache.location"
     );
-    assert_eq!(
-        count_files(conflicting_cache_dir.path()),
-        conflicting_cache_dir_count_before,
-        "ordinary packaged command must not have reused the earlier explicit GAT_CACHE_LOCATION \
-         override"
-    );
-}
-
-fn walk_has_any_file(dir: &std::path::Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            if walk_has_any_file(&path) {
-                return true;
-            }
-        } else if path.is_file() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Recursively counts regular files under `dir` (see
-/// `environment::count_files`'s identical helper, kept as a separate
-/// copy since this is a distinct test binary/module).
-fn count_files(dir: &std::path::Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut count = 0;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            count += count_files(&path);
-        } else if path.is_file() {
-            count += 1;
-        }
-    }
-    count
 }

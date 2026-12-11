@@ -4,6 +4,8 @@
 //! This module records the same semantics in a pure, const-friendly form for
 //! command validation, diagnostics, and presentation metadata.
 
+pub use crate::settings::SettingKey;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConfigSection {
     Remotes,
@@ -62,11 +64,6 @@ pub enum ConfigPath {
 
 impl ConfigPath {
     #[must_use]
-    pub fn display(self) -> String {
-        self.canonical().to_owned()
-    }
-
-    #[must_use]
     pub const fn canonical(self) -> &'static str {
         match self {
             Self::Setting(key) => key.as_str(),
@@ -107,11 +104,6 @@ macro_rules! resource_fields {
             #[must_use]
             pub const fn name(self) -> &'static str {
                 match self { $( $( Self::$field => $name, )+ )+ }
-            }
-
-            #[must_use]
-            pub const fn resource(self) -> ConfigResource {
-                match self { $( $( Self::$field => ConfigResource::$resource, )+ )+ }
             }
         }
 
@@ -158,8 +150,6 @@ impl ResourceDefault {
         }
     }
 }
-
-pub use crate::settings::SettingKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyListPolicy {
@@ -236,7 +226,7 @@ pub struct ConfigDefault {
     pub effective: EffectiveDefault,
 }
 
-pub const UNSET: ConfigDefault = ConfigDefault {
+const UNSET: ConfigDefault = ConfigDefault {
     persisted: PersistedDefault::Unset,
     effective: EffectiveDefault::SameAsPersisted,
 };
@@ -278,8 +268,6 @@ const ALL_PATHS: ConfigDefault = ConfigDefault {
     effective: EffectiveDefault::Derived("all tracked paths under the selected path"),
 };
 const CONFIG_SETTER: ConfigSetter = ConfigSetter::Command { path: "config" };
-#[cfg(test)]
-const MATERIALIZATION_MODES: &[&str] = &["reflink", "hardlink", "symlink", "copy"];
 
 pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
     ConfigFieldSpec {
@@ -435,7 +423,7 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             persisted: PersistedDefault::Unset,
             effective: EffectiveDefault::Setting(SettingKey::SyncAutoFetch),
         },
-        description: "Fetch missing objects before normal sync reconciliation.",
+        description: "Download the objects sync needs but the local cache lacks, then write their files.",
         write_surface: ConfigWriteSurface::Config,
         setter: CONFIG_SETTER,
         examples: &[ConfigDocValue::Boolean(true)],
@@ -664,19 +652,15 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
     },
 ];
 
-pub fn settable_via_config_keys() -> impl Iterator<Item = &'static str> {
-    CONFIG_KEYS
-        .iter()
-        .filter(|spec| spec.write_surface == ConfigWriteSurface::Config)
-        .map(|spec| spec.path.canonical())
-}
-
-#[must_use]
-pub fn cardinality_of(key: &str) -> Option<ValueCardinality> {
-    CONFIG_KEYS
-        .iter()
-        .find(|spec| spec.path.canonical() == key)
-        .map(|spec| spec.value.cardinality())
+impl ConfigFieldSpec {
+    /// The environment variable that overrides this field, if any.
+    #[must_use]
+    pub fn environment_override(&self) -> Option<String> {
+        match self.path {
+            ConfigPath::Setting(key) => Some(key.environment_name()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -716,15 +700,12 @@ mod tests {
     }
 
     #[test]
-    fn every_key_is_unique_and_named_paths_are_canonical() {
+    fn every_key_is_unique() {
         let keys = CONFIG_KEYS
             .iter()
             .map(|spec| spec.path.canonical())
             .collect::<HashSet<_>>();
         assert_eq!(keys.len(), CONFIG_KEYS.len());
-        for spec in CONFIG_KEYS {
-            assert_eq!(spec.path.display(), spec.path.canonical());
-        }
     }
 
     #[test]
@@ -749,9 +730,8 @@ mod tests {
             ConfigValueSpec::Enum { values } if values == crate::config::INGEST_STRATEGIES
         ));
         assert_eq!(
-            MATERIALIZATION_MODES,
-            crate::config::MaterializationMode::ALL
-                .map(super::super::config::MaterializationMode::as_str)
+            ["reflink", "hardlink", "symlink", "copy"],
+            crate::config::MaterializationMode::ALL.map(crate::config::MaterializationMode::as_str)
         );
     }
 
@@ -791,40 +771,12 @@ mod tests {
                 .into_iter()
                 .map(SettingKey::as_str)
                 .collect::<HashSet<_>>(),
-            settable_via_config_keys().collect::<HashSet<_>>()
+            CONFIG_KEYS
+                .iter()
+                .filter(|spec| spec.write_surface == ConfigWriteSurface::Config)
+                .map(|spec| spec.path.canonical())
+                .collect::<HashSet<_>>()
         );
         assert_eq!(SettingKey::parse("git.exclude_patterns"), None);
-    }
-}
-
-impl ConfigFieldSpec {
-    #[must_use]
-    pub fn environment_override(&self) -> Option<String> {
-        match self.path {
-            ConfigPath::Setting(key) if key.supports_environment() => Some(key.environment_name()),
-            _ => None,
-        }
-    }
-}
-
-/// Wire-schema ownership is independent of command presentation metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigEntryKind {
-    Setting(SettingKey),
-    ResourceField,
-    ResourceDefault,
-    Generated,
-}
-impl ConfigFieldSpec {
-    #[must_use]
-    pub const fn kind(&self) -> ConfigEntryKind {
-        match self.path {
-            ConfigPath::Setting(key) => ConfigEntryKind::Setting(key),
-            ConfigPath::ResourceDefault(_) => ConfigEntryKind::ResourceDefault,
-            ConfigPath::ResourceField(ResourceField::MountRevisionLock) => {
-                ConfigEntryKind::Generated
-            }
-            ConfigPath::ResourceField(_) => ConfigEntryKind::ResourceField,
-        }
     }
 }

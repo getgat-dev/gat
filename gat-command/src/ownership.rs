@@ -36,13 +36,3 @@ pub(crate) fn assert_no_owned_entry(
     }
     Ok(())
 }
-
-pub(crate) fn assert_no_first_owned_match(
-    policy: &MountOwnership,
-    first_owned_match: Vec<Option<GatPath>>,
-) -> Result<(), OwnershipError> {
-    if let Some(path) = first_owned_match.into_iter().flatten().next() {
-        return assert_root_owned(policy, &path);
-    }
-    Ok(())
-}

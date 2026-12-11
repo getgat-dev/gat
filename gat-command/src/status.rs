@@ -3,7 +3,7 @@
 use super::selection::{self, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
 use gat_core::progress::{
-    ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress_typed,
+    ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
 use gat_core::selection::Selection;
 use gat_engine::{ChangedRow, CompareError, Repository, RowChange, Unchanged};
@@ -142,7 +142,7 @@ pub fn status(
         selection::resolve(request.selection.as_ref(), config)?;
     // Snapshot validation, comparison, and result preparation all scale with
     // tracked entries even when the desired-state mirror was already current.
-    let rows_by_path = with_progress_typed(
+    let rows_by_path = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComparingState),
         |_| -> Result<_, StatusError> {
@@ -160,7 +160,7 @@ pub fn status(
 
     let ownership = gat_engine::MountOwnership::new(&config.mounts)?;
     let cache = current.cache_presence();
-    let rows = with_progress_typed(
+    let rows = with_progress(
         progress,
         ProgressSpec::items(
             ProgressOperation::InspectingCache,
@@ -220,12 +220,6 @@ pub struct LsFilesRequest {
     pub selection: Option<Selection>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LsFilesOutcome {
-    pub scope: super::SelectionScope,
-    pub paths: Vec<GatPath>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum LsFilesError {
     #[error(transparent)]
@@ -234,27 +228,28 @@ pub enum LsFilesError {
     DesiredState(#[from] gat_engine::RepositoryStateError),
 }
 
-pub fn ls_files(
+/// Visit selected tracked paths in repository order.
+pub fn visit_ls_files(
     repo: &Repository,
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
-) -> Result<LsFilesOutcome, LsFilesError> {
+    mut visit: impl FnMut(GatPath),
+) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;
-    let mut paths = Vec::new();
-    with_progress_typed(
+    with_progress(
         progress,
         ProgressSpec::items(ProgressOperation::LoadingState, ProgressUnit::Entries, None),
         |task| -> Result<(), LsFilesError> {
             let handle = task.handle();
             repo.visit_current_desired_entries(&selection, |entry| {
-                paths.push(entry.path);
+                visit(entry.path);
                 handle.inc(1);
             })?;
             Ok(())
         },
     )?;
-    Ok(LsFilesOutcome { scope, paths })
+    Ok(scope)
 }
 
 #[cfg(test)]

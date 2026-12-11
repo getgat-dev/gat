@@ -83,7 +83,6 @@ pub fn parse_location(spec: &GitLocationSpec) -> Result<GitLocation, GitLocation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitCloneErrorKind {
     Cancelled,
-    PrepareDestination,
     PrepareClone,
     Fetch,
     Checkout,
@@ -93,7 +92,6 @@ impl std::fmt::Display for GitCloneErrorKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "cancelled",
-            Self::PrepareDestination => "preparing the clone destination",
             Self::PrepareClone => "preparing to clone",
             Self::Fetch => "fetching",
             Self::Checkout => "checking out",
@@ -181,6 +179,16 @@ fn check_interrupt(interrupt: &AtomicBool, destination: &Path) -> Result<(), Git
     }
 }
 
+/// Classifies a failed clone stage, preferring cancellation when the
+/// interrupt flag caused it.
+fn stage_or_cancelled(interrupt: &AtomicBool, stage: GitCloneErrorKind) -> GitCloneErrorKind {
+    if interrupt.load(Ordering::Acquire) {
+        GitCloneErrorKind::Cancelled
+    } else {
+        stage
+    }
+}
+
 fn clone_with_worktree_impl(
     location: &GitLocation,
     destination: &Path,
@@ -199,11 +207,7 @@ fn clone_with_worktree_impl(
         .fetch_then_checkout(gix::progress::Discard, interrupt)
         .map_err(|source| {
             GitCloneError::new(
-                if interrupt.load(Ordering::Acquire) {
-                    GitCloneErrorKind::Cancelled
-                } else {
-                    GitCloneErrorKind::Fetch
-                },
+                stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
                 destination,
                 source,
             )
@@ -212,11 +216,7 @@ fn clone_with_worktree_impl(
         .main_worktree(gix::progress::Discard, interrupt)
         .map_err(|source| {
             GitCloneError::new(
-                if interrupt.load(Ordering::Acquire) {
-                    GitCloneErrorKind::Cancelled
-                } else {
-                    GitCloneErrorKind::Checkout
-                },
+                stage_or_cancelled(interrupt, GitCloneErrorKind::Checkout),
                 destination,
                 source,
             )
@@ -300,7 +300,8 @@ pub fn prepare_worktree(
         });
     }
 
-    let temporary = tempfile::tempdir().map_err(PrepareGitWorktreeError::CreateTemporary)?;
+    let temporary = private_staging_dir("gat-clone-", None)
+        .map_err(PrepareGitWorktreeError::CreateTemporary)?;
     clone_with_worktree_impl(location, temporary.path(), interrupt)?;
     let root = std::fs::canonicalize(temporary.path()).map_err(|source| {
         PrepareGitWorktreeError::ResolveClone {
@@ -320,16 +321,6 @@ fn clone_bare_impl(
     interrupt: &AtomicBool,
 ) -> Result<(), GitCloneError> {
     check_interrupt(interrupt, destination)?;
-    if destination.exists() {
-        std::fs::remove_dir_all(destination).map_err(|source| {
-            GitCloneError::new(GitCloneErrorKind::PrepareDestination, destination, source)
-        })?;
-    }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| {
-            GitCloneError::new(GitCloneErrorKind::PrepareDestination, destination, source)
-        })?;
-    }
     let mut prepare = gix::clone::PrepareFetch::new(
         location.parsed.clone(),
         destination,
@@ -342,11 +333,7 @@ fn clone_bare_impl(
         .fetch_only(gix::progress::Discard, interrupt)
         .map_err(|source| {
             GitCloneError::new(
-                if interrupt.load(Ordering::Acquire) {
-                    GitCloneErrorKind::Cancelled
-                } else {
-                    GitCloneErrorKind::Fetch
-                },
+                stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
                 destination,
                 source,
             )
@@ -395,11 +382,25 @@ pub fn prepare_bare_repository(
     location: &GitLocation,
     interrupt: &AtomicBool,
 ) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
-    let temporary = tempfile::Builder::new()
-        .prefix("gat-bare-")
-        .tempdir()
+    let temporary = private_staging_dir("gat-bare-", None)
         .map_err(PrepareBareGitRepositoryError::CreateTemporary)?;
     prepare_bare_repository_in_owner(location, temporary, interrupt)
+}
+
+/// Creates an owner-only clone staging directory: clones may contain private
+/// repository contents and usually live in a shared temporary directory.
+fn private_staging_dir(prefix: &str, parent: Option<&Path>) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    match parent {
+        Some(parent) => builder.tempdir_in(parent),
+        None => builder.tempdir(),
+    }
 }
 
 fn prepare_bare_repository_in_owner(
@@ -413,18 +414,6 @@ fn prepare_bare_repository_in_owner(
         reader,
         _temporary: temporary,
     })
-}
-
-#[cfg(test)]
-fn prepare_bare_repository_in(
-    location: &GitLocation,
-    parent: &Path,
-) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
-    let temporary = tempfile::Builder::new()
-        .prefix("gat-bare-")
-        .tempdir_in(parent)
-        .map_err(PrepareBareGitRepositoryError::CreateTemporary)?;
-    prepare_bare_repository_in_owner(location, temporary, &AtomicBool::new(false))
 }
 
 fn repo_basename(path: &Path) -> Option<std::ffi::OsString> {
@@ -452,6 +441,15 @@ mod tests {
     }
 
     use test_support_git::file_remote_url as file_url;
+
+    fn prepare_bare_repository_in(
+        location: &GitLocation,
+        parent: &Path,
+    ) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
+        let temporary = private_staging_dir("gat-bare-", Some(parent))
+            .map_err(PrepareBareGitRepositoryError::CreateTemporary)?;
+        prepare_bare_repository_in_owner(location, temporary, &AtomicBool::new(false))
+    }
 
     #[test]
     fn classifies_local_paths_and_clone_locations() {
@@ -600,6 +598,15 @@ mod tests {
         let cloned_root = prepared.root().to_path_buf();
 
         assert!(cloned_root.join("tracked").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cloned_root)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         drop(prepared);
         assert!(!cloned_root.exists());
     }
@@ -624,6 +631,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
         drop(prepared);
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    /// The clone is written into the owner-only staging directory in place,
+    /// never into a recreated directory with default permissions.
+    #[cfg(unix)]
+    #[test]
+    fn bare_clone_keeps_its_private_temporary_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = test_support_git::empty_git_repo();
+        std::fs::write(source.path().join("tracked"), b"content").unwrap();
+        git(source.path(), &["add", "-A"]);
+        git(source.path(), &["commit", "-q", "-m", "initial"]);
+        let spec = GitLocationSpec::from_string(file_url(source.path()));
+        let location = parse_location(&spec).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+
+        let _prepared = prepare_bare_repository_in(&location, parent.path()).unwrap();
+
+        let owned = std::fs::read_dir(parent.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mode = owned.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

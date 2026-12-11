@@ -1,49 +1,33 @@
 //! `Failure` mapping for [`gat_engine::DesiredRevisionError`].
 
 use super::super::{Diagnostic, ErrorCode, Failure};
+use super::repository::repository_access_failure;
 use gat_engine::DesiredRevisionError;
+
+/// Next step after an optimistic-concurrency check observed a newer state.
+pub(super) const RERUN_HINT: &str = "Run the command again to observe the current state.";
+
+pub(super) fn desired_state_changed_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Conflict,
+        "The desired state (gat.lock) changed during this operation",
+    )
+    .with_hint(RERUN_HINT)
+}
 
 impl From<DesiredRevisionError> for Failure {
     fn from(err: DesiredRevisionError) -> Self {
         match err {
             DesiredRevisionError::Lock(source) => {
                 let kind = source.kind();
-                super::repository::repository_access_failure(
-                    kind,
-                    DesiredRevisionError::Lock(source),
-                )
+                repository_access_failure(kind, DesiredRevisionError::Lock(source))
             }
             DesiredRevisionError::Atomic(source) => {
                 let kind = source.kind();
-                super::repository::repository_access_failure(
-                    kind,
-                    DesiredRevisionError::Atomic(source),
-                )
+                repository_access_failure(kind, DesiredRevisionError::Atomic(source))
             }
-            DesiredRevisionError::Repository(source) => match source {
-                gat_engine::RepoError::Lock(source) => {
-                    let kind = source.kind();
-                    super::repository::repository_access_failure(
-                        kind,
-                        DesiredRevisionError::Repository(gat_engine::RepoError::Lock(source)),
-                    )
-                }
-                gat_engine::RepoError::Atomic(source) => {
-                    let kind = source.kind();
-                    super::repository::repository_access_failure(
-                        kind,
-                        DesiredRevisionError::Repository(gat_engine::RepoError::Atomic(source)),
-                    )
-                }
-                source => source.into(),
-            },
-            DesiredRevisionError::Stale(_) => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::Conflict,
-                    "The desired state (gat.lock) changed during this operation",
-                )
-                .with_hint("Run the command again to observe the current state."),
-            ),
+            DesiredRevisionError::Repository(source) => source.into(),
+            DesiredRevisionError::Stale(_) => Self::expected(desired_state_changed_diagnostic()),
         }
     }
 }

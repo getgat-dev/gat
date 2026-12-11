@@ -22,35 +22,49 @@ pub enum MountRequest {
     Show {
         name: MountName,
     },
-    Add {
-        name: MountName,
-        location: GitLocationSpec,
-        target: Option<GatPath>,
-        path: GatSubpath,
-        revision: Option<GitRevisionSpec>,
-        remote: Option<RemoteName>,
-        no_setup: bool,
-        include: Vec<GatGlobPattern>,
-        exclude: Vec<GatGlobPattern>,
-        scope: ConfigScope,
-    },
-    Update {
-        name: MountName,
-        location: Option<GitLocationSpec>,
-        target: Option<GatPath>,
-        path: Option<GatSubpath>,
-        revision: Option<GitRevisionSpec>,
-        remote: Option<RemoteName>,
-        no_setup: bool,
-        include: Option<Vec<GatGlobPattern>>,
-        exclude: Option<Vec<GatGlobPattern>>,
-        scope: ConfigScope,
-    },
+    Add(MountAddRequest),
+    Update(MountUpdateRequest),
     Remove {
         name: MountName,
         detach_only: bool,
         scope: ConfigScope,
     },
+}
+
+/// Defines a new mount at `scope` and imports its source rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountAddRequest {
+    pub name: MountName,
+    pub location: GitLocationSpec,
+    /// `None` infers the target from the source location.
+    pub target: Option<GatPath>,
+    pub path: GatSubpath,
+    pub revision: Option<GitRevisionSpec>,
+    /// Remote for the bootstrapped target route; `None` uses the default.
+    pub remote: Option<RemoteName>,
+    /// Skips bootstrapping a route for the mount target.
+    pub no_setup: bool,
+    pub include: Vec<GatGlobPattern>,
+    pub exclude: Vec<GatGlobPattern>,
+    pub scope: ConfigScope,
+}
+
+/// Changes an existing mount defined at `scope`; each `None` keeps the
+/// current value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountUpdateRequest {
+    pub name: MountName,
+    pub location: Option<GitLocationSpec>,
+    pub target: Option<GatPath>,
+    pub path: Option<GatSubpath>,
+    pub revision: Option<GitRevisionSpec>,
+    /// Remote for the bootstrapped target route; `None` uses the default.
+    pub remote: Option<RemoteName>,
+    /// Skips bootstrapping a route for the mount target.
+    pub no_setup: bool,
+    pub include: Option<Vec<GatGlobPattern>>,
+    pub exclude: Option<Vec<GatGlobPattern>>,
+    pub scope: ConfigScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,252 +211,228 @@ pub fn mount(
     progress: &dyn ProgressReporter,
 ) -> Result<MountOutcome> {
     match request {
-        MountRequest::List => {
-            let config = repo.load_config_layers()?.resource_view();
-            config
-                .mounts
-                .validate_effective()
-                .map_err(RepositoryError::InvalidEffectiveMounts)?;
-            Ok(MountOutcome::List(
-                config
-                    .mounts
-                    .by_name
-                    .into_iter()
-                    .map(|(name, mount)| MountRecord {
-                        name,
-                        target: mount.target,
-                        location: mount.url,
-                        revision: mount.rev,
-                    })
-                    .collect(),
-            ))
-        }
-        MountRequest::Show { name } => {
-            repo.mounts()
-                .with_locked_config(progress, |mount, layers, mut effective| {
-                    let source = effective
-                        .mounts
-                        .by_name
-                        .remove(&name)
-                        .ok_or_else(|| MountError::NotFound { name: name.clone() })?;
-                    let tracked_rows = mount.desired_count(&source.target)?;
-                    let route =
-                        effective
-                            .routes
-                            .route_for(&source.target)
-                            .map(|route| MatchedRoute {
-                                name: route.name.clone(),
-                                path: route.route.clone(),
-                                remote: route.remote.clone(),
-                            });
-                    let scope = layers
-                        .mount_defining_scope(&name)
-                        .unwrap_or(ConfigScope::Project);
-                    Ok(MountOutcome::Show(Box::new(MountDetails {
-                        name,
-                        location: source.url,
-                        path: source.path,
-                        target: source.target,
-                        revision: source.rev,
-                        revision_lock: source.rev_lock,
-                        include: source.include,
-                        exclude: source.exclude,
-                        tracked_rows,
-                        route,
-                        default_remote: effective.remotes.default,
-                        scope,
-                    })))
-                })
-        }
-        MountRequest::Add {
-            name,
-            location,
-            target,
-            path,
-            revision,
-            remote,
-            no_setup,
-            include,
-            exclude,
-            scope,
-        } => {
-            // Avoid source preparation for rejected names; recheck under the
-            // mutation lock below because configuration can change meanwhile.
-            {
-                let layers = repo.load_config_layers()?;
-                if layers.scoped(scope).mounts.by_name.contains_key(&name) {
-                    return Err(MountError::AlreadyExists { name });
-                }
-                ensure_add_not_shadowed(&layers, &name, scope)?;
-            }
-            let parsed = parse_source(location.clone(), revision.clone())?;
-            let target = match target {
-                Some(target) => target,
-                None => parsed
-                    .inferred_target()
-                    .map_err(|error| source_error(error, location.clone(), revision.clone()))?,
-            };
-            let prepared = parsed
-                .prepare(revision.as_ref(), progress, &repo.cancellation)
-                .map_err(|error| source_error(error, location.clone(), revision.clone()))?;
-
-            repo.mounts()
-                .with_locked_config(progress, |mount, layers, _effective_config| {
-                    let mut scoped = layers.scoped(scope).clone();
-                    if scoped.mounts.by_name.contains_key(&name) {
-                        return Err(MountError::AlreadyExists { name });
-                    }
-                    ensure_add_not_shadowed(&layers, &name, scope)?;
-
-                    let pre_config = scoped.clone();
-                    scoped.mounts.by_name.insert(
-                        name.clone(),
-                        MountConfig {
-                            url: location,
-                            target: target.clone(),
-                            path: path.clone(),
-                            rev: revision,
-                            rev_lock: Some(prepared.rev_lock()),
-                            include: include.clone(),
-                            exclude: exclude.clone(),
-                        },
-                    );
-                    let effective = layers.candidate_effective(scope, &scoped)?;
-                    check_no_root_owned_assets(mount, &target, None)?;
-                    let route = if no_setup {
-                        None
-                    } else {
-                        bootstrap_target_route(
-                            &layers,
-                            scope,
-                            &mut scoped,
-                            &effective,
-                            prepared.config(),
-                            remote.as_ref(),
-                            &target,
-                            &name,
-                        )?
-                    };
-                    let post_effective = if no_setup {
-                        effective
-                    } else {
-                        layers.candidate_effective(scope, &scoped)?
-                    };
-                    let selection =
-                        Selection::from_scope_patterns(path.into_path_scope(), include, exclude);
-                    let applied = mount.add(MountAdd::new(
-                        scope,
-                        name.clone(),
-                        target.clone(),
-                        pre_config,
-                        scoped,
-                        post_effective,
-                        prepared.rows(selection),
-                    ))?;
-                    Ok(MountOutcome::Added {
-                        name,
-                        target,
-                        entries: applied.imported,
-                        route,
-                    })
-                })
-        }
-        MountRequest::Update {
-            name,
-            location,
-            target,
-            path,
-            revision,
-            remote,
-            no_setup,
-            include,
-            exclude,
-            scope,
-        } => update_mount(
-            repo,
-            UpdateRequest {
-                name,
-                location,
-                target,
-                path,
-                revision,
-                remote,
-                no_setup,
-                include,
-                exclude,
-                scope,
-            },
-            progress,
-        ),
+        MountRequest::List => list_mounts(repo),
+        MountRequest::Show { name } => show_mount(repo, name, progress),
+        MountRequest::Add(request) => add_mount(repo, request, progress),
+        MountRequest::Update(request) => update_mount(repo, request, progress),
         MountRequest::Remove {
             name,
             detach_only,
             scope,
-        } => repo
-            .mounts()
-            .with_locked_config(progress, |mount, layers, _effective| {
-                let scoped = layers.scoped(scope);
-                let mut post_config = scoped.clone();
-                let existing = post_config
-                    .mounts
-                    .by_name
-                    .remove(&name)
-                    .ok_or_else(|| wrong_scope_or_not_found(&layers, &name, scope))?;
-                ensure_not_shadowed(&layers, &name, scope)?;
-
-                let post_effective = layers.candidate_effective(scope, &post_config)?;
-                ensure_removal_does_not_reveal_ownership_change(
-                    &layers,
-                    mount,
-                    &name,
-                    scope,
-                    &existing.target,
-                )?;
-                let route_remaining = find_route_by_path(&post_effective.routes, &existing.target)
-                    .map(|(name, _)| name.clone());
-                let owned_rows = if detach_only {
-                    let count = mount.desired_count(&existing.target)?;
-                    mount.detach(scope, &post_config)?;
-                    count
-                } else {
-                    mount
-                        .remove(MountRemove::new(
-                            scope,
-                            name.clone(),
-                            existing.target.clone(),
-                            scoped.clone(),
-                            post_config,
-                            post_effective,
-                        ))?
-                        .removed as u64
-                };
-                Ok(MountOutcome::Removed {
-                    name,
-                    target: existing.target,
-                    owned_rows,
-                    detach_only,
-                    route_remaining,
-                })
-            }),
+        } => remove_mount(repo, name, detach_only, scope, progress),
     }
 }
 
-struct UpdateRequest {
+fn list_mounts(repo: &Repository) -> Result<MountOutcome> {
+    let config = repo.load_config_layers()?.resource_view();
+    config
+        .mounts
+        .validate_effective()
+        .map_err(RepositoryError::InvalidEffectiveMounts)?;
+    Ok(MountOutcome::List(
+        config
+            .mounts
+            .by_name
+            .into_iter()
+            .map(|(name, mount)| MountRecord {
+                name,
+                target: mount.target,
+                location: mount.url,
+                revision: mount.rev,
+            })
+            .collect(),
+    ))
+}
+
+fn show_mount(
+    repo: &Repository,
     name: MountName,
-    location: Option<GitLocationSpec>,
-    target: Option<GatPath>,
-    path: Option<GatSubpath>,
-    revision: Option<GitRevisionSpec>,
-    remote: Option<RemoteName>,
-    no_setup: bool,
-    include: Option<Vec<GatGlobPattern>>,
-    exclude: Option<Vec<GatGlobPattern>>,
+    progress: &dyn ProgressReporter,
+) -> Result<MountOutcome> {
+    repo.mounts()
+        .with_locked_config(progress, |mount, layers, mut effective| {
+            let source = effective
+                .mounts
+                .by_name
+                .remove(&name)
+                .ok_or_else(|| MountError::NotFound { name: name.clone() })?;
+            let tracked_rows = mount.desired_count(&source.target)?;
+            let route = effective
+                .routes
+                .route_for(&source.target)
+                .map(|route| MatchedRoute {
+                    name: route.name.clone(),
+                    path: route.route.clone(),
+                    remote: route.remote.clone(),
+                });
+            let scope = mount_defining_scope(&layers, &name).unwrap_or(ConfigScope::Project);
+            Ok(MountOutcome::Show(Box::new(MountDetails {
+                name,
+                location: source.url,
+                path: source.path,
+                target: source.target,
+                revision: source.rev,
+                revision_lock: source.rev_lock,
+                include: source.include,
+                exclude: source.exclude,
+                tracked_rows,
+                route,
+                default_remote: effective.remotes.default,
+                scope,
+            })))
+        })
+}
+
+fn remove_mount(
+    repo: &Repository,
+    name: MountName,
+    detach_only: bool,
     scope: ConfigScope,
+    progress: &dyn ProgressReporter,
+) -> Result<MountOutcome> {
+    repo.mounts()
+        .with_locked_config(progress, |mount, layers, _effective| {
+            let scoped = layers.scoped(scope);
+            let mut post_config = scoped.clone();
+            let existing = post_config
+                .mounts
+                .by_name
+                .remove(&name)
+                .ok_or_else(|| wrong_scope_or_not_found(&layers, &name, scope))?;
+            ensure_not_shadowed(&layers, &name, scope)?;
+
+            let post_effective = layers.candidate_effective(scope, &post_config)?;
+            ensure_removal_does_not_reveal_ownership_change(
+                &layers,
+                mount,
+                &name,
+                scope,
+                &existing.target,
+            )?;
+            let route_remaining = find_route_by_path(&post_effective.routes, &existing.target)
+                .map(|(name, _)| name.clone());
+            let owned_rows = if detach_only {
+                let count = mount.desired_count(&existing.target)?;
+                mount.detach(scope, &post_config)?;
+                count
+            } else {
+                mount
+                    .remove(MountRemove::new(
+                        scope,
+                        name.clone(),
+                        existing.target.clone(),
+                        scoped.clone(),
+                        post_config,
+                        post_effective,
+                    ))?
+                    .removed as u64
+            };
+            Ok(MountOutcome::Removed {
+                name,
+                target: existing.target,
+                owned_rows,
+                detach_only,
+                route_remaining,
+            })
+        })
+}
+
+fn add_mount(
+    repo: &Repository,
+    request: MountAddRequest,
+    progress: &dyn ProgressReporter,
+) -> Result<MountOutcome> {
+    let MountAddRequest {
+        name,
+        location,
+        target,
+        path,
+        revision,
+        remote,
+        no_setup,
+        include,
+        exclude,
+        scope,
+    } = request;
+    // Avoid source preparation for rejected names; recheck under the
+    // mutation lock below because configuration can change meanwhile.
+    {
+        let layers = repo.load_config_layers()?;
+        if layers.scoped(scope).mounts.by_name.contains_key(&name) {
+            return Err(MountError::AlreadyExists { name });
+        }
+        ensure_add_not_shadowed(&layers, &name, scope)?;
+    }
+    let parsed = parse_source(location.clone(), revision.clone())?;
+    let target = match target {
+        Some(target) => target,
+        None => parsed
+            .inferred_target()
+            .map_err(|error| source_error(error, location.clone(), revision.clone()))?,
+    };
+    let prepared = parsed
+        .prepare(revision.as_ref(), progress, &repo.cancellation)
+        .map_err(|error| source_error(error, location.clone(), revision.clone()))?;
+
+    repo.mounts()
+        .with_locked_config(progress, |mount, layers, _effective_config| {
+            let mut scoped = layers.scoped(scope).clone();
+            if scoped.mounts.by_name.contains_key(&name) {
+                return Err(MountError::AlreadyExists { name });
+            }
+            ensure_add_not_shadowed(&layers, &name, scope)?;
+
+            let pre_config = scoped.clone();
+            scoped.mounts.by_name.insert(
+                name.clone(),
+                MountConfig {
+                    url: location,
+                    target: target.clone(),
+                    path: path.clone(),
+                    rev: revision,
+                    rev_lock: Some(prepared.rev_lock()),
+                    include: include.clone(),
+                    exclude: exclude.clone(),
+                },
+            );
+            let effective = layers.candidate_effective(scope, &scoped)?;
+            check_no_root_owned_assets(mount, &target, None)?;
+            let (route, post_effective) = if no_setup {
+                (None, effective)
+            } else {
+                bootstrap_target_route(
+                    &layers,
+                    scope,
+                    &mut scoped,
+                    &effective,
+                    prepared.config(),
+                    remote.as_ref(),
+                    &target,
+                    &name,
+                )?
+            };
+            let selection = Selection::from_scope_patterns(path, include, exclude);
+            let applied = mount.add(MountAdd::new(
+                scope,
+                name.clone(),
+                target.clone(),
+                pre_config,
+                scoped,
+                post_effective,
+                prepared.rows(selection),
+            ))?;
+            Ok(MountOutcome::Added {
+                name,
+                target,
+                entries: applied.imported,
+                route,
+            })
+        })
 }
 
 fn update_mount(
     repo: &Repository,
-    request: UpdateRequest,
+    request: MountUpdateRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<MountOutcome> {
     // Reject invalid requests before potentially cloning a source. The locked
@@ -543,8 +533,8 @@ fn update_mount(
                 if target != existing.target {
                     check_no_root_owned_assets(mount, &target, Some(&existing.target))?;
                 }
-                let route = if request.no_setup {
-                    None
+                let (route, post_effective) = if request.no_setup {
+                    (None, effective)
                 } else {
                     bootstrap_target_route(
                         &layers,
@@ -557,13 +547,7 @@ fn update_mount(
                         &request.name,
                     )?
                 };
-                let post_effective = if request.no_setup {
-                    effective
-                } else {
-                    layers.candidate_effective(request.scope, &scoped)?
-                };
-                let selection =
-                    Selection::from_scope_patterns(path.into_path_scope(), include, exclude);
+                let selection = Selection::from_scope_patterns(path, include, exclude);
                 let applied = mount.update(MountUpdate::new(
                     request.scope,
                     request.name.clone(),
@@ -644,36 +628,42 @@ fn check_no_root_owned_assets(
     }
 }
 
+fn mount_defining_scope(layers: &ConfigLayers, name: &MountName) -> Option<ConfigScope> {
+    mount_defining_scope_where(layers, name, |_| true)
+}
+
+/// The highest-precedence scope above `scope` that defines `name`.
 fn more_specific_scope(
     layers: &ConfigLayers,
     name: &MountName,
     scope: ConfigScope,
 ) -> Option<ConfigScope> {
-    let scopes = match scope {
-        ConfigScope::Global => [Some(ConfigScope::Local), Some(ConfigScope::Project)],
-        ConfigScope::Project => [Some(ConfigScope::Local), None],
-        ConfigScope::Local => [None, None],
-    };
-    scopes
-        .into_iter()
-        .flatten()
-        .find(|other| layers.scoped(*other).mounts.by_name.contains_key(name))
+    mount_defining_scope_where(layers, name, |other| {
+        other.precedence() > scope.precedence()
+    })
 }
 
+/// The highest-precedence scope below `scope` that defines `name`.
 fn less_specific_scope(
     layers: &ConfigLayers,
     name: &MountName,
     scope: ConfigScope,
 ) -> Option<ConfigScope> {
-    let scopes = match scope {
-        ConfigScope::Local => [Some(ConfigScope::Project), Some(ConfigScope::Global)],
-        ConfigScope::Project => [Some(ConfigScope::Global), None],
-        ConfigScope::Global => [None, None],
-    };
-    scopes
+    mount_defining_scope_where(layers, name, |other| {
+        other.precedence() < scope.precedence()
+    })
+}
+
+fn mount_defining_scope_where(
+    layers: &ConfigLayers,
+    name: &MountName,
+    eligible: impl Fn(ConfigScope) -> bool,
+) -> Option<ConfigScope> {
+    ConfigScope::ALL
         .into_iter()
-        .flatten()
-        .find(|other| layers.scoped(*other).mounts.by_name.contains_key(name))
+        .rev()
+        .filter(|scope| eligible(*scope))
+        .find(|scope| layers.scoped(*scope).mounts.by_name.contains_key(name))
 }
 
 fn ensure_add_not_shadowed(
@@ -711,7 +701,7 @@ fn wrong_scope_or_not_found(
     name: &MountName,
     requested_scope: ConfigScope,
 ) -> MountError {
-    match layers.mount_defining_scope(name) {
+    match mount_defining_scope(layers, name) {
         Some(actual_scope) if actual_scope != requested_scope => MountError::WrongScope {
             name: name.clone(),
             requested_scope,
@@ -751,6 +741,8 @@ fn find_route_by_path<'a>(
     routes.by_name.iter().find(|(_, route)| route.path == *path)
 }
 
+/// Bootstraps the mount target's route in `scoped` and returns the bootstrap
+/// together with the post-mutation effective configuration.
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_target_route(
     layers: &ConfigLayers,
@@ -761,27 +753,29 @@ fn bootstrap_target_route(
     explicit: Option<&RemoteName>,
     target: &GatPath,
     mount_name: &MountName,
-) -> Result<Option<MountRouteBootstrap>> {
+) -> Result<(Option<MountRouteBootstrap>, Config)> {
     let remote = if let Some(name) = explicit {
-        resolve_explicit_remote(scoped, effective, source, name)?
+        Some(resolve_explicit_remote(scoped, effective, source, name)?)
+    } else if find_route_by_path(&effective.routes, target).is_some() {
+        None
     } else {
-        if find_route_by_path(&effective.routes, target).is_some() {
-            return Ok(None);
-        }
-        let Some(remote) = resolve_default_remote(scoped, effective, source) else {
-            return Ok(None);
-        };
-        remote
+        resolve_default_remote(scoped, effective, source)
     };
-    write_route_if_changed(
-        layers,
-        write_scope,
-        scoped,
-        effective,
-        target,
-        &remote,
-        mount_name,
-    )
+    let route = match remote {
+        Some(remote) => write_route_if_changed(
+            layers,
+            write_scope,
+            scoped,
+            effective,
+            target,
+            &remote,
+            mount_name,
+        )?,
+        None => None,
+    };
+    // A reused or imported remote may have changed `scoped` even without a
+    // route change, so the effective configuration is always recomputed.
+    Ok((route, layers.candidate_effective(write_scope, scoped)?))
 }
 
 fn resolve_explicit_remote(

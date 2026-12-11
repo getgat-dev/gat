@@ -44,8 +44,11 @@ yourself. If a merge stops for conflicts, resolve them and sync explicitly.
     gat config --local sync.auto_fetch true
     ```
 
-    Allow manual and hook-triggered sync to fetch missing objects. Omit
-    `--local` and commit `gat.yaml` to share the setting with your team.
+    Allow manual and hook-triggered sync to download the objects they need
+    but the local cache lacks. A sync that needs nothing never contacts the
+    remote, and objects for files that are already up to date are not
+    downloaded: use `gat fetch` or `gat pull` to download every selected object.
+    Omit `--local` and commit `gat.yaml` to share the setting with your team.
   </Tab>
   <Tab title="Cache only">
     ```sh
@@ -88,6 +91,14 @@ gat sync --dry-run
     Add `--fetch` if the desired objects are missing locally.
   </Tab>
 </Tabs>
+
+Sync never removes data it does not manage. When a directory that still holds
+such data occupies a desired file's path, or a file occupies a path that a
+desired file needs as a parent directory, sync reports the path as obstructed.
+`--force` does not change this: move or remove what is in the way, then sync
+again. Sync and pull exit with an error while paths remain obstructed or in
+conflict, or while desired objects are missing or corrupted; Git hooks report
+these paths without failing.
 
 ## Working-tree validation
 

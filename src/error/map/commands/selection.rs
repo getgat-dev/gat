@@ -1,3 +1,5 @@
+//! `Failure` mapping for saved-selection and resource-scope errors.
+
 use crate::error::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::{ResourceScopeError, SavedSelectionError};
@@ -12,11 +14,14 @@ impl From<ResourceScopeError> for Failure {
             .with_subject(UserLine::identifier(&error.name))
             .with_detail(UserLine::compose([
                 UserLine::authored("Defined in: "),
-                UserLine::identifier(&error.actual.to_string()),
+                UserLine::authored(error.actual.as_str()),
                 UserLine::authored("; requested: "),
-                UserLine::identifier(&error.requested.to_string()),
+                UserLine::authored(error.requested.as_str()),
             ]))
-            .with_hint("Update the defining scope, or add a complete definition in a higher-priority scope."),
+            .with_hint(
+                "Update the defining scope, or add a complete definition in a higher-priority \
+                 scope.",
+            ),
         )
     }
 }

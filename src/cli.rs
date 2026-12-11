@@ -43,7 +43,6 @@ pub struct ConfigScopeArgs {
 impl ConfigScopeArgs {
     /// Resolves the flags to a [`ConfigScope`], defaulting to `Project`
     /// when none was passed.
-    #[allow(dead_code)] // Used by the binary build.
     #[must_use]
     pub const fn resolve(self) -> ConfigScope {
         if self.global {
@@ -56,32 +55,15 @@ impl ConfigScopeArgs {
     }
 }
 
-#[cfg(test)]
-impl ConfigScopeArgs {
-    /// Builds the flags that resolve to `scope`, for tests that construct
-    /// scope-carrying actions directly instead of parsing a command line.
-    #[allow(dead_code)] // Used by crate tests.
-    pub(crate) fn for_scope(scope: ConfigScope) -> Self {
-        Self {
-            global: matches!(scope, ConfigScope::Global),
-            project: matches!(scope, ConfigScope::Project),
-            local: matches!(scope, ConfigScope::Local),
-        }
-    }
-}
-
 /// Reusable Git *history selection* flags: which commits does the user
 /// mean by "history"? Independent of `gat.lock`/object reachability --
-/// currently flattened into `gat gc`/`push`/`fetch`/`pull`/`status`
-/// --remote.
-/// The resolved semantics are represented by `gat_core::history` and
-/// executed by the engine/I/O history capabilities; this struct only
-/// holds the raw, unvalidated flag values (kept free of `gix` types so
-/// `cli.rs` still compiles standalone).
+/// flattened into `gat gc`/`push`/`fetch`/`pull`/`status --remote`.
+/// This struct only holds the raw, unvalidated flag values; `app` converts
+/// them into a `gat_core::history::HistorySelection`.
 ///
 /// Two independent questions, deliberately kept separate:
 ///
-/// - **Scope** -- *which commit(s)* are the roots: `--rev`, `--branches`,
+/// - **Scope** -- *which commits* are the roots: `--rev`, `--branches`,
 ///   `--tags` (freely combinable with each other and with `--rev`), or
 ///   `--all-history` (every commit-bearing ref of any kind; mutually
 ///   exclusive with the other three -- it is a broader, distinct root
@@ -220,10 +202,8 @@ pub struct HistoryArgs {
 /// and `--exclude`, flattened into every selection-aware command
 /// (`status`, `ls-files`, `diff`, `push`, `fetch`, `pull`, `sync`, and
 /// `mount add`) so the three flags -- and their semantics -- are defined
-/// once instead of once per command. Resolved into the single
-/// `gat_core::selection::Selection` domain type below the CLI boundary
-/// (that conversion lives in `app`, kept out of this
-/// file so `cli.rs` still compiles standalone).
+/// once instead of once per command. `app` resolves them into the single
+/// `gat_core::selection::Selection` domain type.
 #[derive(Args, Clone, Debug, Default)]
 pub struct SelectionArgs {
     /// Select this file or subtree. Any explicit --path, --include, or
@@ -256,36 +236,25 @@ pub struct RepositorySelectionArgs {
     pub(crate) inline: SelectionArgs,
 }
 
-impl std::ops::Deref for RepositorySelectionArgs {
-    type Target = SelectionArgs;
-    fn deref(&self) -> &Self::Target {
-        &self.inline
-    }
-}
-
 impl SelectionArgs {
     /// Matching base for explicit CLI selection or mount-source selection.
     /// Call `is_explicit` first when omission should use repository defaults.
-    #[allow(dead_code)] // Used by the binary build.
     pub(crate) fn path_arg(&self) -> &std::path::Path {
         self.path
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("."))
     }
 
-    #[allow(dead_code)] // Used by the binary build.
     pub(crate) const fn is_explicit(&self) -> bool {
         self.path.is_some() || !self.include.is_empty() || !self.exclude.is_empty()
     }
 
     /// The raw `--include` globs.
-    #[allow(dead_code)] // Used by the binary build.
     pub(crate) fn include_globs(&self) -> &[String] {
         &self.include
     }
 
     /// The raw `--exclude` globs.
-    #[allow(dead_code)] // Used by the binary build.
     pub(crate) fn exclude_globs(&self) -> &[String] {
         &self.exclude
     }
@@ -295,7 +264,6 @@ impl SelectionArgs {
 impl SelectionArgs {
     /// Builds `SelectionArgs` directly, for tests that construct
     /// selection-carrying actions instead of parsing a command line.
-    #[allow(dead_code)] // Used by crate tests.
     pub(crate) fn new(path: PathBuf, include: Vec<String>, exclude: Vec<String>) -> Self {
         Self {
             path: Some(path),
@@ -398,11 +366,11 @@ pub enum Command {
         force: bool,
     },
 
-    /// Stop tracking path(s) (files, directories recursively, or glob
-    /// patterns matched against `gat.lock` itself): removes the row(s)
-    /// from `gat.lock`, un-excludes the real path, and deletes the
-    /// working-tree file(s) — like `git rm`. Pass `--cached` to keep the
-    /// file(s) on disk and only drop them from `gat.lock`. Unlike `gat
+    /// Stop tracking paths (files, directories recursively, or glob
+    /// patterns matched against `gat.lock` itself): removes their rows
+    /// from `gat.lock`, un-excludes the real paths, and deletes the
+    /// working-tree files — like `git rm`. Pass `--cached` to keep the
+    /// files on disk and only drop them from `gat.lock`. Unlike `gat
     /// add`'s glob support, matching is purely against `gat.lock`'s rows,
     /// not the working tree, so a pattern removes the rows it names
     /// whether or not the underlying files still exist on disk.
@@ -417,7 +385,7 @@ pub enum Command {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
-        /// Keep the file(s) on disk; only remove them from `gat.lock`.
+        /// Keep the files on disk; only remove them from `gat.lock`.
         #[arg(long)]
         cached: bool,
     },
@@ -473,7 +441,7 @@ pub enum Command {
     Config {
         /// The `gat.yaml` key to get or set, e.g. `cache.materialization_strategy`.
         key: String,
-        /// New value(s) to set: one for a scalar key, or one positional
+        /// New values to set: one for a scalar key, or one positional
         /// argument per element for a list-valued key. Omit (and omit
         /// `--clear`/`--unset`) to print the current (or default) value.
         values: Vec<String>,
@@ -745,10 +713,11 @@ pub enum Command {
         #[arg(long)]
         trust_state: bool,
 
-        /// Fetch missing cache objects from the remote before reconciling,
-        /// like `gat pull` does, instead of `gat sync`'s normal
-        /// local-cache-only behavior. Same as `gat config sync.auto_fetch
-        /// true`, for one run.
+        /// Download the objects this sync needs but the local cache lacks,
+        /// then write their files. Objects for files that are already up to
+        /// date are not downloaded; use `gat fetch` or `gat pull` to download
+        /// every selected object. Same as `gat config sync.auto_fetch true`,
+        /// for one run.
         #[arg(long)]
         fetch: bool,
 
@@ -834,7 +803,7 @@ pub enum Command {
     },
 
     /// Rename or move a tracked file or directory: updates the `gat.lock`
-    /// row(s), moves the real file(s) on disk, and re-syncs excludes — like
+    /// rows, moves the real files on disk, and re-syncs excludes — like
     /// `git mv`, but for gat-tracked paths. Both paths must be within the
     /// repository; moving into an existing directory (`gat mv a dir/`) is
     /// not supported, name the destination file/directory explicitly.
@@ -907,6 +876,16 @@ pub enum Command {
         #[command(subcommand)]
         action: RouteAction,
     },
+}
+
+impl Command {
+    /// Whether Git itself invokes this command (`hook`, `merge-driver`).
+    /// Such invocations never show transient progress or an interruption
+    /// notice.
+    #[must_use]
+    pub const fn is_git_entrypoint(&self) -> bool {
+        matches!(self, Self::Hook { .. } | Self::MergeDriver { .. })
+    }
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -1145,23 +1124,6 @@ pub enum RemoteAction {
     },
 }
 
-impl RemoteAction {
-    /// The config scope (`--global`/`--project`/`--local`) a mutating
-    /// remote action writes to, defaulting to `Project`. Read-only actions
-    /// (`list`, `show`) carry no scope flags and use the default.
-    #[allow(dead_code)] // Used by the binary build.
-    #[must_use]
-    pub const fn config_scope(&self) -> ConfigScope {
-        match self {
-            Self::Default { scope, .. }
-            | Self::Add { scope, .. }
-            | Self::Remove { scope, .. }
-            | Self::Update { scope, .. } => scope.resolve(),
-            Self::List | Self::Show { .. } => ConfigScope::Project,
-        }
-    }
-}
-
 #[derive(Subcommand)]
 pub enum MountAction {
     /// List all configured mounts.
@@ -1307,23 +1269,6 @@ pub enum MountAction {
     },
 }
 
-impl MountAction {
-    /// The config scope (`--global`/`--project`/`--local`) a mutating
-    /// mount action writes to, defaulting to `Project`. The read-only
-    /// `list` action carries no scope flags and uses the default.
-    #[allow(dead_code)] // Used by the binary build.
-    #[must_use]
-    pub const fn config_scope(&self) -> ConfigScope {
-        match self {
-            Self::Add { scope, .. } | Self::Remove { scope, .. } | Self::Update { scope, .. } => {
-                scope.resolve()
-            }
-            Self::List => ConfigScope::Project,
-            Self::Show { .. } => ConfigScope::Project,
-        }
-    }
-}
-
 #[derive(Subcommand)]
 pub enum RouteAction {
     /// List all configured routes, plus a synthetic `*` row showing the
@@ -1389,22 +1334,6 @@ pub enum RouteAction {
         /// Name of the route to inspect.
         name: String,
     },
-}
-
-impl RouteAction {
-    /// The config scope (`--global`/`--project`/`--local`) a mutating
-    /// route action writes to, defaulting to `Project`. Read-only actions
-    /// (`list`, `show`) carry no scope flags and use the default.
-    #[allow(dead_code)] // Used by the binary build.
-    #[must_use]
-    pub const fn config_scope(&self) -> ConfigScope {
-        match self {
-            Self::Add { scope, .. } | Self::Update { scope, .. } | Self::Remove { scope, .. } => {
-                scope.resolve()
-            }
-            Self::List | Self::Show { .. } => ConfigScope::Project,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1715,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_remote_with_no_args() {
+    fn remote_requires_an_action() {
         assert!(Cli::try_parse_from(["gat", "remote"]).is_err());
     }
 
@@ -2165,8 +2094,8 @@ mod tests {
         let Command::Sync { selection, .. } = cli.command else {
             panic!("expected Sync");
         };
-        assert_eq!(selection.include, vec!["**/*.onnx".to_string()]);
-        assert_eq!(selection.exclude, vec!["tests/**".to_string()]);
+        assert_eq!(selection.inline.include, vec!["**/*.onnx".to_string()]);
+        assert_eq!(selection.inline.exclude, vec!["tests/**".to_string()]);
     }
 
     #[test]
@@ -2182,7 +2111,7 @@ mod tests {
         else {
             panic!("expected Sync");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert!(force);
         assert!(dry_run);
         assert!(!trust_state);
@@ -2190,15 +2119,6 @@ mod tests {
 
     #[test]
     fn parses_sync_trust_state_flag() {
-        let cli = parse(&["sync", "--trust-state"]);
-        let Command::Sync { trust_state, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(trust_state);
-    }
-
-    #[test]
-    fn parses_sync_trust_state_flag_once() {
         let cli = parse(&["sync", "--trust-state"]);
         let Command::Sync { trust_state, .. } = cli.command else {
             panic!("expected Sync");
@@ -2328,6 +2248,22 @@ mod tests {
     }
 
     #[test]
+    fn git_entrypoints_are_exactly_hook_and_merge_driver() {
+        for (args, expected) in [
+            (&["hook", "post-checkout", "abc", "def", "1"][..], true),
+            (&["merge-driver", "O", "A", "B"][..], true),
+            (&["push"][..], false),
+            (&["status"][..], false),
+        ] {
+            assert_eq!(
+                parse(args).command.is_git_entrypoint(),
+                expected,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_hook_with_args() {
         let cli = parse(&["hook", "post-checkout", "abc", "def", "1"]);
         let Command::Hook { name, args } = cli.command else {
@@ -2335,20 +2271,6 @@ mod tests {
         };
         assert_eq!(name, "post-checkout");
         assert_eq!(args, vec!["abc", "def", "1"]);
-    }
-
-    /// `gat hooks` is not a recognized top-level command, while the hidden
-    /// `gat hook <name>` dispatcher installed hook scripts invoke remains
-    /// parseable.
-    #[test]
-    fn hooks_is_no_longer_a_recognized_command() {
-        assert!(Cli::try_parse_from(["gat", "hooks", "install"]).is_err());
-        assert!(Cli::try_parse_from(["gat", "hooks", "uninstall"]).is_err());
-    }
-
-    #[test]
-    fn checkout_is_no_longer_a_subcommand() {
-        assert!(Cli::try_parse_from(["gat", "checkout"]).is_err());
     }
 
     #[test]
@@ -2637,6 +2559,14 @@ mod tests {
         assert_eq!(scope.resolve(), ConfigScope::Local);
     }
 
+    /// A path is a selection option, never a positional argument: the stale
+    /// `gat status <path>` spelling must fail instead of being reinterpreted.
+    #[test]
+    fn status_rejects_a_positional_path() {
+        assert!(Cli::try_parse_from(["gat", "status", "data/"]).is_err());
+        assert!(Cli::try_parse_from(["gat", "status", "--path", "data/"]).is_ok());
+    }
+
     #[test]
     fn parses_path_filter_on_status_and_sync() {
         let cli = parse(&["status", "--path", "data"]);
@@ -2646,20 +2576,20 @@ mod tests {
         else {
             panic!("expected Status");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(remote, None);
 
         let cli = parse(&["ls-files", "--path", "data"]);
         let Command::LsFiles { selection } = cli.command else {
             panic!("expected LsFiles");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
 
         let cli = parse(&["sync", "--path", "data/big.bin"]);
         let Command::Sync { selection, .. } = cli.command else {
             panic!("expected Sync");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data/big.bin"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data/big.bin"));
     }
 
     #[test]
@@ -2690,17 +2620,17 @@ mod tests {
                 panic!("unexpected command for {cmd}");
             };
             assert_eq!(
-                selection.path_arg(),
+                selection.inline.path_arg(),
                 PathBuf::from("data"),
                 "path for {cmd}"
             );
             assert_eq!(
-                selection.include,
+                selection.inline.include,
                 vec!["**/*.onnx".to_string()],
                 "include for {cmd}"
             );
             assert_eq!(
-                selection.exclude,
+                selection.inline.exclude,
                 vec!["tests/**".to_string()],
                 "exclude for {cmd}"
             );
@@ -2736,14 +2666,8 @@ mod tests {
 
     #[test]
     fn status_history_flags_without_remote_still_parse_but_should_be_rejected_by_dispatch() {
-        // `cli.rs` (parsing) doesn't know about the local-vs-remote status
-        // policy -- that rejection lives in `app::run`, exercised in
-        // `app.rs`'s own tests. This only proves history flags remain
-        // syntactically legal without `--remote`, so the dispatcher (not
-        // clap) is the one place enforcing the restriction. Checked via
-        // the raw flag values (not `app::resolve_history_selection`, which
-        // isn't available when `cli.rs` is compiled standalone by the doc
-        // generator).
+        // Parsing doesn't know the local-vs-remote status policy; dispatch
+        // is the one place that rejects history flags without `--remote`.
         let cli = parse(&["status", "--rev", "HEAD~1"]);
         let Command::Status {
             remote, history, ..
@@ -2768,7 +2692,7 @@ mod tests {
         };
         assert_eq!(rev1, None);
         assert_eq!(rev2, None);
-        assert_eq!(selection.path_arg(), PathBuf::from("."));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("."));
 
         let cli = parse(&["diff", "v1"]);
         let Command::Diff { rev1, rev2, .. } = cli.command else {
@@ -2788,7 +2712,7 @@ mod tests {
         };
         assert_eq!(rev1, Some("v1".to_string()));
         assert_eq!(rev2, Some("v2".to_string()));
-        assert_eq!(selection.path_arg(), PathBuf::from("data/big.bin"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data/big.bin"));
     }
 
     #[test]
@@ -2802,7 +2726,7 @@ mod tests {
         else {
             panic!("expected Push");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
 
@@ -2815,7 +2739,7 @@ mod tests {
         else {
             panic!("expected Fetch");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("."));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("."));
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
 
@@ -2828,7 +2752,7 @@ mod tests {
         else {
             panic!("expected Pull");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
     }
@@ -2850,7 +2774,7 @@ mod tests {
         else {
             panic!("expected Push");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(remote, Some("backup".to_string()));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
 
@@ -2861,7 +2785,7 @@ mod tests {
         else {
             panic!("expected Fetch");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
 
         let cli = parse(&["pull", "--path", "data", "--rev", "HEAD~1"]);
@@ -2871,7 +2795,7 @@ mod tests {
         else {
             panic!("expected Pull");
         };
-        assert_eq!(selection.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
     }
 

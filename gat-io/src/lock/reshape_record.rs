@@ -110,7 +110,7 @@ pub(super) fn read_record(txn_dir: &Path) -> Result<Option<TxnRecord>> {
         crate::journal::read_text_if_present(&record_path).map_err(|error| match error {
             crate::journal::JournalReadError::NotRegular => LockError::UnsupportedOnDiskKind {
                 path: record_path.clone(),
-                detail: "not a regular transaction record".into(),
+                kind: crate::lock::OnDiskKind::NotRegularFile,
             },
             crate::journal::JournalReadError::Io(source) => {
                 LockError::io("reading", &record_path, source)

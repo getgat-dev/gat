@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use gat_command::{GcError, GcRequest, gc, gc_with_lifecycle_observer};
+use gat_command::{GcError, GcRequest, gc};
 use gat_core::history::{HistoryRequest, HistorySelection};
 use gat_core::lifecycle::Surface;
 use gat_core::name::RemoteName;
@@ -37,6 +37,7 @@ fn gc_maps_engine_report_into_command_outcome() {
             history: HistoryRequest::CommandDefault,
         },
         &NoopProgress,
+        &|_| {},
     )
     .unwrap();
 
@@ -52,7 +53,7 @@ fn gc_observes_its_lifecycle_surface_once() {
     let (_temp, repo) = repository();
     let observed = Mutex::new(Vec::new());
 
-    gc_with_lifecycle_observer(
+    gc(
         &repo,
         GcRequest {
             repositories: Vec::new(),
@@ -87,6 +88,7 @@ fn gc_preserves_typed_remote_errors() {
             history: HistoryRequest::CommandDefault,
         },
         &NoopProgress,
+        &|_| {},
     )
     .unwrap_err();
 

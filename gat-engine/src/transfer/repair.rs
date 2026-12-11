@@ -1,23 +1,19 @@
-use super::{cache_io_kind, diagnostic_remote};
+use super::ReceiveError;
+use super::receive::{ReceiveObject, WorkerError, receive};
 use crate::operation::Operation;
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
-use crate::remote_catalog::{RemoteCatalog, RemoteId};
+use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteJob;
-use crate::remote_session::RemoteSessionError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::RemoteError;
-use gat_io::{CacheError, CachePublication};
-use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
+use gat_io::CachePublication;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One route-resolved object in an already-bounded repair window.
+/// One route-resolved object to repair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepairObject {
-    oid: Oid,
-    representative_path: GatPath,
-    remote: ResolvedRemote,
+    object: ReceiveObject,
+    /// Desired entries referencing the object, counted as progress.
     entries: u64,
 }
 
@@ -30,101 +26,8 @@ impl RepairObject {
         entries: u64,
     ) -> Self {
         Self {
-            oid,
-            representative_path,
-            remote,
+            object: ReceiveObject::new(oid, representative_path, remote),
             entries,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RepairRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RepairCacheFailureKind {
-    PermissionDenied,
-    Unavailable,
-}
-
-/// One best-effort repair attempt's terminal failure.
-#[derive(Debug)]
-pub enum RepairError {
-    Identity(crate::RemoteIdentityError),
-    Cancelled,
-    RemoteOpen {
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Arc<RemoteSessionError>,
-    },
-    RemoteRead {
-        kind: RepairRemoteFailureKind,
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: Box<dyn Error + Send + Sync>,
-    },
-    Cache {
-        kind: RepairCacheFailureKind,
-        path: GatPath,
-        source: super::TransferCacheSource,
-    },
-    HashMismatch {
-        path: GatPath,
-        expected: Oid,
-        actual: Oid,
-    },
-    TaskFailed {
-        path: GatPath,
-        source: tokio::task::JoinError,
-    },
-}
-
-impl std::fmt::Display for RepairError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("repair cancelled"),
-            Self::RemoteOpen { path, .. } => {
-                write!(f, "could not open the remote to repair `{path}` from")
-            }
-            Self::RemoteRead { path, .. } => {
-                write!(f, "could not read the replacement object for `{path}`")
-            }
-            Self::Cache { path, .. } => {
-                write!(f, "could not cache the replacement object for `{path}`")
-            }
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "repaired object hash mismatch for `{path}`: expected {expected}, got {actual}"
-            ),
-            Self::TaskFailed { path, .. } => {
-                write!(f, "the repair task for `{path}` did not complete normally")
-            }
-        }
-    }
-}
-
-impl Error for RepairError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
-            Self::RemoteRead { source, .. } => Some(source.as_ref()),
-            Self::Cache { source, .. } => Some(source),
-            Self::HashMismatch { .. } => None,
-            Self::TaskFailed { source, .. } => Some(source),
         }
     }
 }
@@ -133,104 +36,18 @@ impl Error for RepairError {
 #[derive(Debug)]
 pub struct RepairResult {
     pub oid: Oid,
-    pub result: Result<(), RepairError>,
+    pub result: Result<(), ReceiveError>,
 }
 
-use super::receive::{ReceiveError as WorkerError, receive};
-
-const fn remote_kind(source: &RemoteError) -> RepairRemoteFailureKind {
-    match source {
-        RemoteError::PermissionDenied { .. } => RepairRemoteFailureKind::PermissionDenied,
-        RemoteError::NotFound { .. } => RepairRemoteFailureKind::NotFound,
-        RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
-            RepairRemoteFailureKind::Unavailable
-        }
-        RemoteError::MalformedUrl { .. }
-        | RemoteError::UnsupportedScheme { .. }
-        | RemoteError::InvalidFileRemotePath { .. }
-        | RemoteError::DisallowedScheme
-        | RemoteError::UnsupportedCapability { .. }
-        | RemoteError::PayloadLimitExceeded { .. }
-        | RemoteError::CleanupTimedOut
-        | RemoteError::OperationFailed { .. } => RepairRemoteFailureKind::OperationFailed,
-    }
-}
-
-fn cache_kind(source: &CacheError) -> RepairCacheFailureKind {
-    if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
-        RepairCacheFailureKind::PermissionDenied
-    } else {
-        RepairCacheFailureKind::Unavailable
-    }
-}
-
-fn worker_error(
-    catalog: &RemoteCatalog,
-    policy: &EffectivePathPolicy,
-    object: &RepairObject,
-    source: WorkerError,
-) -> RepairError {
-    match source {
-        WorkerError::Cancelled => RepairError::Cancelled,
-        WorkerError::Remote(source) => {
-            let kind = remote_kind(&source);
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            RepairError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(source),
-            }
-        }
-        WorkerError::Cache(CacheError::SourceUnreadable { source }) => {
-            let kind = match source.kind() {
-                std::io::ErrorKind::PermissionDenied => RepairRemoteFailureKind::PermissionDenied,
-                std::io::ErrorKind::NotFound => RepairRemoteFailureKind::NotFound,
-                std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::UnexpectedEof => RepairRemoteFailureKind::Unavailable,
-                _ => RepairRemoteFailureKind::OperationFailed,
-            };
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            RepairError::RemoteRead {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Box::new(CacheError::SourceUnreadable { source }),
-            }
-        }
-        WorkerError::Cache(source) => RepairError::Cache {
-            kind: cache_kind(&source),
-            path: object.representative_path.clone(),
-            source: super::TransferCacheSource::new(source),
-        },
-        WorkerError::HashMismatch { actual } => RepairError::HashMismatch {
-            path: object.representative_path.clone(),
-            expected: object.oid,
-            actual,
-        },
-        WorkerError::Task(source) => RepairError::TaskFailed {
-            path: object.representative_path.clone(),
-            source,
-        },
-    }
-}
-
-/// Attempts every object in one bounded window and returns identified results.
-/// Borrows the request buffer so callers can reuse its allocation between windows.
+/// Attempts every object, already deduplicated by the caller, and returns
+/// identified results in input order. The executor's transfer admission
+/// bounds concurrent work, and received objects' proofs are persisted in
+/// bounded batches as they arrive. What remains proportional to the input is
+/// one job and one result per object, alongside the caller's own list.
 ///
 /// Failures are values rather than a fail-fast return so a bad object or
 /// remote never prevents later repair candidates from being attempted.
-#[allow(
-    clippy::missing_panics_doc,
-    reason = "The executor produces a terminal result for every admitted object"
-)]
-pub fn repair_window(
+pub fn repair(
     operation: &mut Operation<'_>,
     objects: &[RepairObject],
     progress: &mut crate::ProgressUpdates,
@@ -238,78 +55,63 @@ pub fn repair_window(
     if objects.is_empty() {
         return Vec::new();
     }
-    debug_assert!(objects.len() <= operation.limits().transfer.window.get());
-
-    #[cfg(any(test, feature = "test-support"))]
-    test_support::record_window_size(objects.len());
-
-    if let Some(error) = objects.iter().find_map(|object| {
-        operation
-            .remotes_catalog()
-            .validate_id(object.remote.id())
-            .and_then(|()| operation.policy().validate_remote(&object.remote))
-            .err()
-    }) {
-        for object in objects {
-            progress.inc(object.entries);
-        }
-        progress.flush();
-        return objects
-            .iter()
-            .map(|object| RepairResult {
-                oid: object.oid,
-                result: Err(RepairError::Identity(error)),
-            })
-            .collect();
-    }
-    let services = operation.window_services();
+    let services = operation.transfer_services();
     let cache_writer = services.cache_root.writer();
-    let distinct_ids: BTreeSet<RemoteId> =
-        objects.iter().map(|object| object.remote.id()).collect();
-    let mut handles = BTreeMap::new();
-    let mut unavailable = BTreeMap::new();
-    for id in distinct_ids {
-        match services
-            .remotes
-            .open_handle(services.remotes_catalog, id, Some(progress.task()))
-        {
-            Ok(handle) => {
-                handles.insert(id, handle);
-            }
-            Err(source) => {
-                unavailable.insert(id, Arc::new(source));
-            }
-        }
-    }
-
-    let mut results: Vec<Option<Result<(), RepairError>>> = std::iter::repeat_with(|| None)
-        .take(objects.len())
-        .collect();
+    let mut remotes = BTreeMap::new();
     let mut jobs = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        if let Some(source) = unavailable.get(&object.remote.id()) {
-            let (remote_name, route) =
-                diagnostic_remote(services.remotes_catalog, services.policy, &object.remote);
-            progress.inc(object.entries);
-            results[index] = Some(Err(RepairError::RemoteOpen {
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source: Arc::clone(source),
-            }));
-        } else {
-            jobs.push(RemoteJob::new(handles[&object.remote.id()].clone(), index));
+    // Every object resolves to a job or an immediate error, in input order.
+    let mut results: Vec<Result<(), ReceiveError>> = Vec::with_capacity(objects.len());
+    for (index, repair) in objects.iter().enumerate() {
+        let object = &repair.object;
+        let opened = services
+            .validate_remote(&object.remote)
+            .map_err(ReceiveError::Identity)
+            .and_then(|()| {
+                remotes
+                    .entry(object.remote.id())
+                    .or_insert_with(|| {
+                        services
+                            .remotes
+                            .open_handle(
+                                services.remotes_catalog,
+                                object.remote.id(),
+                                Some(progress.task()),
+                            )
+                            .map_err(Arc::new)
+                    })
+                    .clone()
+                    .map_err(|source| {
+                        ReceiveError::remote_open(
+                            services.remotes_catalog,
+                            services.policy,
+                            object,
+                            source,
+                        )
+                    })
+            });
+        match opened {
+            Ok(handle) => {
+                jobs.push(RemoteJob::new(handle, index));
+                results.push(Ok(()));
+            }
+            Err(error) => {
+                progress.inc(repair.entries);
+                results.push(Err(error));
+            }
         }
     }
-
-    #[cfg(any(test, feature = "test-support"))]
-    test_support::record_attempts(jobs.len());
+    drop(remotes);
 
     progress.set_activity(gat_core::progress::ProgressActivity::Working);
-    let worker_results = services.remote_executor.run_repair_window(
+    let mut publications = Publications {
+        cache_session: services.cache_session,
+        cache_root: services.cache_root,
+        pending: Vec::new(),
+    };
+    services.remote_executor.run_best_effort(
         &jobs,
         |handle, index| {
-            let oid = objects[*index].oid;
+            let oid = objects[*index].object.oid;
             let client = handle.client().clone();
             let cache_writer = cache_writer.clone();
             async move { receive(services.remote_executor, client, cache_writer, oid).await }
@@ -317,62 +119,162 @@ pub fn repair_window(
         || WorkerError::Cancelled,
         &mut progress
             .observe(|index, _: &Result<_, WorkerError>| objects[jobs[index].payload].entries),
-    );
-
-    let mut publications = Vec::<CachePublication>::new();
-    for (job, result) in jobs.iter().zip(worker_results) {
-        results[job.payload] = Some(match result {
-            Ok(publication) => {
-                publications.push(publication);
-                Ok(())
+        |index, result| {
+            let position = jobs[index].payload;
+            match result {
+                Ok(publication) => publications.push(publication),
+                Err(source) => {
+                    results[position] = Err(ReceiveError::from_worker(
+                        services.remotes_catalog,
+                        services.policy,
+                        &objects[position].object,
+                        source,
+                    ));
+                }
             }
-            Err(source) => Err(worker_error(
-                services.remotes_catalog,
-                services.policy,
-                &objects[job.payload],
-                source,
-            )),
-        });
-    }
-    if !publications.is_empty() {
-        let _ = services
-            .cache_session
-            .apply_publications(services.cache_root, &publications);
-    }
+        },
+    );
+    drop(publications);
 
     progress.flush();
     objects
         .iter()
         .zip(results)
-        .map(|(object, result)| RepairResult {
-            oid: object.oid,
-            result: result.expect("every repair object reaches a terminal result"),
+        .map(|(repair, result)| RepairResult {
+            oid: repair.object.oid,
+            result,
         })
         .collect()
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    use std::cell::Cell;
+/// Collected proofs, persisted in bounded batches and whatever remains when
+/// dropped, including while a panic unwinds. Persistence is best-effort, as
+/// for downloads: the repaired objects are already durably cached.
+struct Publications<'op> {
+    cache_session: &'op mut crate::cache_session::CacheSession,
+    cache_root: &'op gat_io::CacheRoot,
+    pending: Vec<CachePublication>,
+}
 
-    thread_local! {
-        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
-        static WINDOW_HIGH_WATER: Cell<usize> = const { Cell::new(0) };
+impl Publications<'_> {
+    fn push(&mut self, publication: CachePublication) {
+        self.pending.push(publication);
+        if self.pending.len() >= gat_io::VERIFY_WINDOW {
+            self.persist();
+        }
     }
 
-    pub fn record_attempts(count: usize) {
-        ATTEMPTS.with(|attempts| attempts.set(attempts.get() + count));
+    fn persist(&mut self) {
+        self.cache_session
+            .record_publications(self.cache_root, &mut self.pending);
+    }
+}
+
+impl Drop for Publications<'_> {
+    fn drop(&mut self) {
+        self.persist();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::fixtures::{remote_objects, repository, resolved};
+    use gat_core::progress::{ActivityBackend, NoopProgress, ProgressActivity, ProgressTask};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Progress reporting that panics once `total` items were reported,
+    /// which happens only after every object was received and collected.
+    struct PanicOnceComplete {
+        total: u64,
+        reported: AtomicU64,
     }
 
-    pub fn attempts() -> usize {
-        ATTEMPTS.with(Cell::get)
+    impl ActivityBackend for PanicOnceComplete {
+        fn inc(&self, delta: u64) {
+            let reported = self.reported.fetch_add(delta, Ordering::SeqCst) + delta;
+            assert!(
+                reported < self.total,
+                "progress reporting fails after every object was received"
+            );
+        }
+
+        fn set_activity(&self, _activity: &ProgressActivity) {}
+
+        fn finish(&self) {}
     }
 
-    pub fn record_window_size(size: usize) {
-        WINDOW_HIGH_WATER.with(|high_water| high_water.set(high_water.get().max(size)));
+    fn proof_rows() -> usize {
+        gat_io::cache_proof_test_support::snapshot().proof_mutation_rows
     }
 
-    pub fn window_high_water() -> usize {
-        WINDOW_HIGH_WATER.with(Cell::get)
+    /// A panic unwinding through `repair` after objects were received still
+    /// records their proofs: fewer than a batch were collected, so only the
+    /// guard's drop can have persisted them.
+    #[test]
+    fn a_panic_unwinding_through_repair_still_records_received_proofs() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let remote = tempfile::tempdir().unwrap();
+        let oids = remote_objects(remote.path(), (0..3).map(|index| format!("repair-{index}")));
+        assert!(oids.len() < gat_io::VERIFY_WINDOW);
+        let (_tmp, repo) =
+            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let path = GatPath::parse_canonical("data").unwrap();
+        let objects: Vec<_> = oids
+            .iter()
+            .map(|oid| RepairObject::new(*oid, path.clone(), resolved(&operation, "origin"), 1))
+            .collect();
+        let task = ProgressTask::from_backend(Arc::new(PanicOnceComplete {
+            total: u64::try_from(objects.len()).unwrap(),
+            reported: AtomicU64::new(0),
+        }));
+        let mut progress = crate::ProgressUpdates::new(task.handle());
+        let rows = proof_rows();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            repair(&mut operation, &objects, &mut progress)
+        }));
+
+        assert!(
+            unwound.is_err(),
+            "the progress panic unwinds through repair"
+        );
+        let presence = repo.resolved_cache_root().unwrap().presence();
+        assert!(oids.iter().all(|oid| presence.contains(oid)));
+        assert_eq!(proof_rows() - rows, oids.len());
+    }
+
+    /// A persist that panics has already taken its proofs, so the guard's
+    /// drop while that panic unwinds records nothing again; a second panic
+    /// during unwinding would abort the process.
+    #[test]
+    fn a_panicking_persist_is_not_retried_by_the_guard() {
+        use crate::cache_session::test_support::{panic_on_next_record, record_calls};
+        let (_tmp, repo) = repository(&[]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let services = operation.transfer_services();
+        let (_, publication) = services
+            .cache_root
+            .writer()
+            .ingest(std::io::Cursor::new("repaired"))
+            .unwrap();
+        let calls = record_calls();
+        panic_on_next_record();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut publications = Publications {
+                cache_session: services.cache_session,
+                cache_root: services.cache_root,
+                pending: vec![publication],
+            };
+            publications.persist();
+        }));
+
+        assert!(unwound.is_err());
+        assert_eq!(record_calls() - calls, 1, "the guard did not persist again");
     }
 }

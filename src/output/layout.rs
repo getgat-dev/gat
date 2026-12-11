@@ -1,4 +1,4 @@
-//! Per-stream durable output policy; command outcomes remain complete.
+//! Per-stream durable output policy and report row budgets.
 
 /// Below this width, omit the secondary column to preserve readable labels.
 pub(crate) const MIN_TWO_COLUMN_WIDTH: usize = 40;
@@ -53,11 +53,7 @@ impl OutputLayout {
     /// Preserve physical width when selecting complete list output.
     #[must_use]
     pub const fn with_full_output(mut self, full: bool) -> Self {
-        self.mode = if full {
-            DetailMode::Full
-        } else {
-            DetailMode::Compact
-        };
+        self.mode = DetailMode::new(full);
         self
     }
 
@@ -66,15 +62,55 @@ impl OutputLayout {
     }
 
     pub(crate) const fn budget(self, total: usize) -> RowBudget {
-        let visible = if matches!(self.mode, DetailMode::Compact) && total > MAX_ROW_LINES {
-            MAX_ROW_LINES - 1
-        } else {
-            total
+        let visible = match self.mode.row_limit() {
+            Some(limit) if total > limit => limit - 1,
+            _ => total,
         };
         RowBudget {
             remaining: visible,
             omitted: total - visible,
         }
+    }
+}
+
+/// Paths streamed into a single-group list report: only the prefix that the
+/// report can show is retained, while the count stays complete.
+#[derive(Debug)]
+pub struct ReportPaths {
+    retained: Vec<gat_core::lexical_path::GatPath>,
+    total: usize,
+    limit: Option<usize>,
+}
+
+impl ReportPaths {
+    /// Collect for the same detail mode that `Output::set_full_output` selects.
+    #[must_use]
+    pub const fn new(full_output: bool) -> Self {
+        Self {
+            retained: Vec::new(),
+            total: 0,
+            limit: DetailMode::new(full_output).row_limit(),
+        }
+    }
+
+    /// Record the next path in report order.
+    pub fn push(&mut self, path: gat_core::lexical_path::GatPath) {
+        if self.limit.is_none_or(|limit| self.total < limit) {
+            self.retained.push(path);
+        }
+        self.total += 1;
+    }
+
+    /// The retained prefix, in report order.
+    #[must_use]
+    pub fn retained(&self) -> &[gat_core::lexical_path::GatPath] {
+        &self.retained
+    }
+
+    /// Every pushed path, including ones that were not retained.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.total
     }
 }
 
@@ -90,6 +126,20 @@ pub(crate) struct RowBudget {
 pub(crate) enum DetailMode {
     Compact,
     Full,
+}
+
+impl DetailMode {
+    const fn new(full: bool) -> Self {
+        if full { Self::Full } else { Self::Compact }
+    }
+
+    /// Report lines available to rows, including a final omission marker.
+    const fn row_limit(self) -> Option<usize> {
+        match self {
+            Self::Compact => Some(MAX_ROW_LINES),
+            Self::Full => None,
+        }
+    }
 }
 
 /// The result of consuming one group's share of a report budget. The omission
@@ -119,6 +169,39 @@ impl RowBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_paths_retain_the_visible_prefix_and_count_every_path() {
+        for (full, pushed, retained) in [
+            (false, 0, 0),
+            (false, 20, 20),
+            (false, 25, 20),
+            (true, 25, 25),
+        ] {
+            let mut paths = ReportPaths::new(full);
+            for index in 0..pushed {
+                paths.push(
+                    gat_core::lexical_path::GatPath::parse_canonical(&format!("{index:02}.bin"))
+                        .unwrap(),
+                );
+            }
+            assert_eq!(paths.total(), pushed);
+            assert_eq!(paths.retained().len(), retained);
+            assert!(
+                paths
+                    .retained()
+                    .iter()
+                    .enumerate()
+                    .all(|(index, path)| path.as_str() == format!("{index:02}.bin"))
+            );
+            let visible = OutputLayout::default()
+                .with_full_output(full)
+                .budget(pushed)
+                .take(pushed)
+                .visible;
+            assert!(visible <= retained);
+        }
+    }
 
     #[test]
     fn group_boundaries_preserve_totals_and_emit_one_omission_marker() {

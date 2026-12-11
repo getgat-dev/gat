@@ -51,7 +51,7 @@
 //!   otherwise verified: every store call it makes on the caller's
 //!   behalf is best-effort.
 //!
-//! Same-oid concurrent [`CacheState::upsert`] calls are benign: every
+//! Same-oid concurrent proof upserts are benign: every
 //! proof a caller ever persists must first come from a verified,
 //! coherent observation (see [`crate::file_state::coherent_observation`]),
 //! so two processes racing to write the same oid's proof either agree or
@@ -59,18 +59,14 @@
 //! no unsafe interleaving to guard against beyond `SQLite`'s own row-level
 //! atomicity.
 //!
-//! [`CacheState::lookup`]/[`CacheState::upsert`]/[`CacheState::remove`]
-//! are wired into [`crate::cache::object::finalize_tmp`]:
-//! verified publication seeds a proof without a
-//! second content hash, and a destination with no reusable proof is
-//! replaced by an already-verified temp rather than being re-hashed.
-//! [`ObjectVerification`] is consumed through the operation-scoped
-//! [`crate::CacheClient`] capability.
+//! Verified publication seeds a proof without a second content hash, and a
+//! destination with no reusable proof is replaced by an already-verified
+//! temp rather than being re-hashed. [`ObjectVerification`] is consumed
+//! through the operation-scoped [`crate::CacheClient`] capability.
 use crate::cache::object::{cache_path_oid, hash_file_oid};
 use crate::file_state::{StatProof, coherent_observation, decode_stat_proof, encode_stat_proof};
 use gat_core::oid::Oid;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
-use std::cell::RefCell;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -126,15 +122,6 @@ pub(crate) enum CacheStateError {
         #[source]
         source: rusqlite::Error,
     },
-    /// An oid failed hex validation while computing its cache path.
-    /// Virtually unreachable in practice -- see
-    /// [`gat_core::oid::OidFormatError`]'s own docs -- since every
-    /// real caller here already holds an oid validated on ingest.
-    #[error("could not compute a local cache path for an object identifier")]
-    InvalidObjectIdentifier {
-        #[source]
-        source: gat_core::oid::OidFormatError,
-    },
     /// A filesystem-level (not `SQLite`) failure verifying an
     /// already-published cache entry -- reuses
     /// [`crate::cache::object::CacheError`]'s own classification
@@ -154,7 +141,6 @@ pub enum CacheProofErrorKind {
     Unavailable,
     Incompatible,
     Corrupt,
-    InvalidObjectIdentifier,
 }
 
 #[derive(Debug)]
@@ -175,9 +161,6 @@ impl From<CacheStateError> for CacheProofError {
         let kind = match source {
             CacheStateError::UnsupportedSchemaVersion { .. } => CacheProofErrorKind::Incompatible,
             CacheStateError::IntegrityCheckFailed { .. } => CacheProofErrorKind::Corrupt,
-            CacheStateError::InvalidObjectIdentifier { .. } => {
-                CacheProofErrorKind::InvalidObjectIdentifier
-            }
             CacheStateError::ConnectionFailed { .. }
             | CacheStateError::QueryFailed { .. }
             | CacheStateError::Cache(_)
@@ -199,12 +182,6 @@ impl std::fmt::Display for CacheProofError {
 impl std::error::Error for CacheProofError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.source)
-    }
-}
-
-impl From<gat_core::oid::OidFormatError> for CacheStateError {
-    fn from(source: gat_core::oid::OidFormatError) -> Self {
-        Self::InvalidObjectIdentifier { source }
     }
 }
 
@@ -261,7 +238,7 @@ fn sql_placeholders(unit: &str, n: usize) -> String {
 
 /// A single pending change to the shared proof index, produced by the
 /// pure filesystem verifier (`verify_object_fs`) or a DB-free
-/// publication ([`crate::cache::object::publish_tmp`]) and applied later,
+/// publication and applied later,
 /// in bounded set-based batches, through [`CacheState::apply_many`]. This
 /// is what lets parallel filesystem/network workers decide *what* a
 /// proof row should become without any of them independently touching
@@ -313,7 +290,7 @@ impl CachePublication {
 /// every method below is a harmless, always-successful no-op, and every
 /// caller falls back to actually hashing instead of trusting anything.
 pub(crate) struct CacheState {
-    conn: RefCell<Option<Connection>>,
+    conn: Option<Connection>,
 }
 
 /// Per-connection pragmas, applied on every open.
@@ -339,6 +316,46 @@ fn configure(conn: &Connection) -> Result<()> {
 fn try_set_wal(conn: &Connection) {
     let _: rusqlite::Result<String> =
         conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
+}
+
+/// Upper bound on the proof database's memory-mapped region, in bytes. `SQLite`
+/// maps at most the current file size, so this limits address space, not
+/// memory. Each row holds a 32-byte OID key and a 21-byte encoded proof; with
+/// `SQLite`'s record and cell overhead and partly filled B-tree pages, an
+/// estimated 66 bytes per row puts the limit at about four million cached
+/// objects.
+const MMAP_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Apply the settings that are only safe once the connection is known to use
+/// WAL. Both are best-effort: failing to apply either leaves a correct, slower
+/// connection.
+///
+/// - `synchronous = NORMAL`: proof rows are an accelerator, and a proof commit
+///   is never atomic with the filesystem change it describes, so losing the
+///   newest commits on power loss is already a state the verifier tolerates
+///   (it only costs a hash). `NORMAL` is corruption-safe under WAL and skips
+///   the per-commit fsync; other journal modes keep `FULL`, where `NORMAL`
+///   could corrupt the file.
+/// - `mmap_size`: batched lookups visit nearly every leaf page in each window,
+///   so a page cache smaller than the file re-reads the whole database once
+///   per window. Mapping the file serves those pages from the OS page cache
+///   instead. WAL already maps its `-shm` index beside this file and requires
+///   every connection to be on the same host, so mapping adds no filesystem
+///   requirement. The trade-off is that an I/O error on a mapped page
+///   terminates the process (`SIGBUS`, or an in-page error on Windows) where a
+///   read would have returned a recoverable `SQLite` error. When WAL is
+///   unavailable (for example, a network filesystem without shared-memory
+///   support), the connection keeps plain reads.
+fn tune_under_wal(conn: &Connection) {
+    let wal = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+        .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+    if wal {
+        let _ = conn.execute_batch(&format!(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA mmap_size = {MMAP_LIMIT_BYTES};"
+        ));
+    }
 }
 
 fn create_schema(conn: &Connection) -> Result<()> {
@@ -393,24 +410,21 @@ fn try_open(db_path: &Path) -> Result<Connection> {
             source,
         })?;
     } else if version != SCHEMA_VERSION {
-        // Either newer than this build understands, or an older schema
-        // version this build does not support -- either way,
-        // never touch it: just refuse to use it for
-        // this invocation.
+        // Newer or older than this build supports: never touch it, just
+        // refuse to use it for this invocation.
         return Err(CacheStateError::UnsupportedSchemaVersion {
             path: db_path.to_path_buf(),
             found: version,
             supported: SCHEMA_VERSION,
         });
     }
+    tune_under_wal(&conn);
     Ok(conn)
 }
 
 impl CacheState {
     pub(crate) const fn disabled() -> Self {
-        Self {
-            conn: RefCell::new(None),
-        }
+        Self { conn: None }
     }
 
     /// Open the shared proof cache using evidence of prepared storage.
@@ -435,13 +449,12 @@ impl CacheState {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_cache_db_open();
         let db_path = objects_dir.join(CACHE_DB_FILENAME);
-        let conn = try_open(&db_path).ok();
         Self {
-            conn: RefCell::new(conn),
+            conn: try_open(&db_path).ok(),
         }
     }
 
-    /// Open `objects_dir`'s cache database *strictly*: unlike [`open`]
+    /// Open the cache database *strictly*: unlike [`Self::open_prepared`]
     /// (which degrades any open/configure/schema problem to a disabled,
     /// always-successful no-op cache), this propagates the underlying
     /// error instead. Also runs `PRAGMA integrity_check` so a rebuilt
@@ -452,9 +465,7 @@ impl CacheState {
     /// validation, where reporting success on a database that would
     /// silently degrade to "disabled" on the very next real use would be
     /// a false success -- never for the ordinary ingest/lookup path,
-    /// which must keep degrading gracefully via [`open`].
-    ///
-    /// [`open`]: CacheState::open_prepared
+    /// which must keep degrading gracefully.
     pub(crate) fn open_strict(directory: &super::root::PreparedCacheDirectory<'_>) -> Result<Self> {
         let objects_dir = directory.path();
         let db_path = objects_dir.join(CACHE_DB_FILENAME);
@@ -471,9 +482,7 @@ impl CacheState {
                 result,
             });
         }
-        Ok(Self {
-            conn: RefCell::new(Some(conn)),
-        })
+        Ok(Self { conn: Some(conn) })
     }
 
     /// Look up the persisted proof for `oid`, if any. A
@@ -483,19 +492,17 @@ impl CacheState {
     pub fn lookup(&self, oid: &Oid) -> Result<Option<StatProof>> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_proof_lookup_request();
-        let conn_ref = self.conn.borrow();
-        let Some(conn) = conn_ref.as_ref() else {
+        let Some(conn) = &self.conn else {
             return Ok(None);
         };
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_proof_lookup_statement();
         let bytes: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT proof FROM objects WHERE oid = ?1",
-                params![oid.as_bytes().as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
+            .prepare_cached("SELECT proof FROM objects WHERE oid = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![oid.as_bytes().as_slice()], |row| row.get(0))
+                    .optional()
+            })
             .map_err(|source| CacheStateError::QueryFailed {
                 operation: "looking up cache proof",
                 source,
@@ -522,8 +529,7 @@ impl CacheState {
         if oids.is_empty() {
             return Ok(found);
         }
-        let conn_ref = self.conn.borrow();
-        let Some(conn) = conn_ref.as_ref() else {
+        let Some(conn) = &self.conn else {
             return Ok(found);
         };
         for chunk in oids.chunks(sql_chunk_size(1)) {
@@ -531,15 +537,15 @@ impl CacheState {
             let sql = format!("SELECT oid, proof FROM objects WHERE oid IN ({placeholders})");
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_proof_lookup_statement();
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|source| CacheStateError::QueryFailed {
-                    operation: "preparing set-based cache proof lookup",
-                    source,
-                })?;
-            let params: Vec<Value> = chunk.iter().map(|o| o.as_bytes().to_vec().into()).collect();
+            let mut stmt =
+                conn.prepare_cached(&sql)
+                    .map_err(|source| CacheStateError::QueryFailed {
+                        operation: "preparing set-based cache proof lookup",
+                        source,
+                    })?;
+            let params = params_from_iter(chunk.iter().map(|oid| oid.as_bytes().as_slice()));
             let rows = stmt
-                .query_map(params_from_iter(params.iter()), |row| {
+                .query_map(params, |row| {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })
                 .map_err(|source| CacheStateError::QueryFailed {
@@ -593,6 +599,18 @@ impl CacheState {
         self.apply_many(&deltas)
     }
 
+    /// Test-only fault injection: makes every subsequent read/write on
+    /// this already-successfully-opened connection fail with a genuine
+    /// `SQLite` error (as opposed to `CacheState::open_prepared` itself never having
+    /// succeeded), so tests can verify degrade-gracefully behavior for a
+    /// DB that opens fine but then fails mid-operation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn break_for_test(&self) {
+        if let Some(conn) = &self.conn {
+            conn.execute_batch("DROP TABLE objects").unwrap();
+        }
+    }
+
     /// Apply `deltas` (upserts and removes intermixed) to the shared
     /// proof index in bounded, short transactions (at most
     /// `TRANSACTION_CHUNK` deltas each), mapped onto `O(N / SQL_CHUNK)`
@@ -610,52 +628,31 @@ impl CacheState {
     /// by a `Remove(X)` (or vice versa) resolves the same way whether
     /// both land in the same bounded transaction or straddle two of
     /// them.
-    /// Test-only fault injection: makes every subsequent read/write on
-    /// this already-successfully-opened connection fail with a genuine
-    /// `SQLite` error (as opposed to `CacheState::open_prepared` itself never having
-    /// succeeded), so tests can verify degrade-gracefully behavior for a
-    /// DB that opens fine but then fails mid-operation.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn break_for_test(&self) {
-        let conn_ref = self.conn.borrow();
-        if let Some(conn) = conn_ref.as_ref() {
-            conn.execute_batch("DROP TABLE objects").unwrap();
-        }
-    }
-
     pub fn apply_many(&self, deltas: &[CachePublication]) -> Result<()> {
         if deltas.is_empty() {
             return Ok(());
         }
-        let conn_ref = self.conn.borrow();
-        let Some(conn) = conn_ref.as_ref() else {
+        let Some(conn) = &self.conn else {
             return Ok(());
         };
-        // Coalesce to one final delta per oid -- keeping each oid's last
-        // occurrence in input order -- *before* partitioning into bounded
-        // transactions, so an oid whose last-write delta happens to fall
-        // in an earlier `TRANSACTION_CHUNK` group than an earlier-write
-        // delta for the same oid still resolves deterministically to the
-        // logically-last write, not to whichever chunk happens to commit
-        // last.
-        let mut coalesced: HashMap<Oid, CachePublication> = HashMap::with_capacity(deltas.len());
+        let mut coalesced = HashMap::with_capacity(deltas.len());
         for delta in deltas {
-            coalesced.insert(delta.oid(), delta.clone());
+            coalesced.insert(delta.oid(), delta);
         }
-        let deltas: Vec<CachePublication> = coalesced.into_values().collect();
-        // Bound each mutation to at most `TRANSACTION_CHUNK` deltas so a
-        // single transaction/commit never spans an entire unwindowed
-        // `deltas` slice -- a caller that already passes one
-        // bounded window (the common case) still commits in exactly one
-        // transaction, unchanged from before.
-        for group in deltas.chunks(TRANSACTION_CHUNK) {
-            let mut removes: Vec<&Oid> = Vec::new();
-            let mut upserts: Vec<(&Oid, &StatProof)> = Vec::new();
-            for delta in group {
+        let mut deltas = coalesced.into_values();
+        let mut removes: Vec<&Oid> = Vec::new();
+        let mut upserts: Vec<(&Oid, &StatProof)> = Vec::new();
+        loop {
+            removes.clear();
+            upserts.clear();
+            for delta in deltas.by_ref().take(TRANSACTION_CHUNK) {
                 match &delta.0 {
                     ProofMutation::Remove(oid) => removes.push(oid),
                     ProofMutation::Upsert(oid, proof) => upserts.push((oid, proof)),
                 }
+            }
+            if removes.is_empty() && upserts.is_empty() {
+                return Ok(());
             }
             let tx =
                 conn.unchecked_transaction()
@@ -669,12 +666,11 @@ impl CacheState {
                 let placeholders = sql_placeholders("?", chunk.len());
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_proof_mutation_statement();
-                let params: Vec<Value> =
-                    chunk.iter().map(|o| o.as_bytes().to_vec().into()).collect();
+                let params = params_from_iter(chunk.iter().map(|oid| oid.as_bytes().as_slice()));
                 let affected = tx
                     .execute(
                         &format!("DELETE FROM objects WHERE oid IN ({placeholders})"),
-                        params_from_iter(params.iter()),
+                        params,
                     )
                     .map_err(|source| CacheStateError::QueryFailed {
                         operation: "removing cache proofs",
@@ -688,18 +684,21 @@ impl CacheState {
                 let values = sql_placeholders("(?, ?)", chunk.len());
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_proof_mutation_statement();
-                let mut params: Vec<Value> = Vec::with_capacity(chunk.len() * 2);
-                for (oid, proof) in chunk {
-                    params.push(oid.as_bytes().to_vec().into());
-                    params.push(encode_stat_proof(proof).to_vec().into());
-                }
+                let encoded_proofs: Vec<_> = chunk
+                    .iter()
+                    .map(|(_, proof)| encode_stat_proof(proof))
+                    .collect();
+                let params =
+                    params_from_iter(chunk.iter().zip(&encoded_proofs).flat_map(
+                        |((oid, _), proof)| [oid.as_bytes().as_slice(), proof.as_slice()],
+                    ));
                 let affected = tx
                     .execute(
                         &format!(
                             "INSERT INTO objects (oid, proof) VALUES {values}
                              ON CONFLICT (oid) DO UPDATE SET proof = excluded.proof"
                         ),
-                        params_from_iter(params.iter()),
+                        params,
                     )
                     .map_err(|source| CacheStateError::QueryFailed {
                         operation: "upserting cache proofs",
@@ -714,7 +713,6 @@ impl CacheState {
                 source,
             })?;
         }
-        Ok(())
     }
 }
 
@@ -831,11 +829,8 @@ pub(super) fn verify_object_path_fs(
     // The stat cache couldn't prove identity on its own: perform exactly
     // one coherent hash of the object bytes. An observed pre/post change
     // fails closed immediately -- there is no retry.
-    let observation = coherent_observation(path, |_| {
-        #[cfg(any(test, feature = "test-support"))]
-        race_test_hooks::fire_before_hash(path);
-        hash_file_oid(path).map_err(CacheStateError::from)
-    })?;
+    let observation =
+        coherent_observation(path, |_| hash_file_oid(path).map_err(CacheStateError::from))?;
 
     if observation.value == *oid {
         Ok((
@@ -849,45 +844,6 @@ pub(super) fn verify_object_path_fs(
             CacheObservation::Corrupt,
             Some(CachePublication::remove(*oid)),
         ))
-    }
-}
-
-/// Test-only deterministic race injection for `verify_object_fs`'s
-/// content hash. It lets tests prove a cache object rewritten mid-hash fails
-/// `verify_object_fs` closed instead of reporting `Valid`, without
-/// depending on a real, inherently flaky thread-timing race.
-#[cfg(any(test, feature = "test-support"))]
-mod race_test_hooks {
-    use std::path::Path;
-    use std::sync::Mutex;
-
-    type Hook = Box<dyn FnMut(&Path) + Send>;
-
-    // Process-wide (not thread-local): `verify_object_fs`'s content hash
-    // may run on any Rayon worker thread, not necessarily the test's own
-    // thread.
-    static BEFORE_HASH: Mutex<Option<Hook>> = Mutex::new(None);
-
-    /// Install a hook that runs immediately before the content hash.
-    /// Tests must pair this with [`clear`] (a guard is recommended) so
-    /// the hook never leaks into an unrelated test running later in the
-    /// same process. Because this hook is process-wide, callers must
-    /// filter on the exact path they expect inside their closure.
-    #[allow(dead_code)]
-    pub(super) fn set(hook: impl FnMut(&Path) + Send + 'static) {
-        *BEFORE_HASH.lock().unwrap() = Some(Box::new(hook));
-    }
-
-    /// Remove any installed hook.
-    #[allow(dead_code)]
-    pub(super) fn clear() {
-        *BEFORE_HASH.lock().unwrap() = None;
-    }
-
-    pub(super) fn fire_before_hash(path: &Path) {
-        if let Some(hook) = BEFORE_HASH.lock().unwrap().as_mut() {
-            hook(path);
-        }
     }
 }
 
@@ -1036,8 +992,9 @@ pub mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::client::CacheClient;
     use crate::cache::object::{
-        CacheClient, cache_path_oid, hash_file_call_count, with_exclusive_hash_file_call_count,
+        cache_path_oid, hash_file_call_count, race_test_hooks, with_exclusive_hash_file_call_count,
     };
     use std::fs;
 
@@ -1165,18 +1122,9 @@ mod tests {
         assert_eq!(state.lookup(&oid).unwrap(), None);
         let status = verify_through_client(&objects_dir, &oid);
         assert_eq!(status, ObjectVerification::Valid);
-        // A stable hash must have persisted a reusable proof.
+        // A stable hash must have persisted a reusable proof; hash avoidance
+        // itself is asserted by `reusable_warm_cache_proof_avoids_rehashing`.
         assert!(state.lookup(&oid).unwrap().is_some());
-
-        // A second verification should be able to trust the stat proof
-        // alone -- confirm indirectly by making the exact-object bytes
-        // unreadable-as-content-but-still-present, which would only
-        // still report Valid if no re-hash happened. We instead assert
-        // behaviorally: corrupting the file *without* touching its
-        // stat proof would still (incorrectly) report Valid if reuse
-        // wasn't happening from a stat match; the strongest simple
-        // signal here is just that the proof round-trips and a repeat
-        // call remains Valid without erroring.
         let status2 = verify_through_client(&objects_dir, &oid);
         assert_eq!(status2, ObjectVerification::Valid);
     }
@@ -1304,8 +1252,7 @@ mod tests {
         legacy[0] = 1;
         for bytes in [b"not-a-real-proof".as_slice(), legacy.as_slice()] {
             {
-                let conn_ref = state.conn.borrow();
-                let conn = conn_ref.as_ref().unwrap();
+                let conn = state.conn.as_ref().unwrap();
                 conn.execute(
                     "INSERT OR REPLACE INTO objects (oid, proof) VALUES (?1, ?2)",
                     params![oid.as_bytes().as_slice(), bytes],
@@ -1442,66 +1389,102 @@ mod tests {
         assert_eq!(state.lookup(&oid).unwrap(), None);
     }
 
+    /// Each writer uses its own connection, as separate processes sharing a
+    /// cache would; the database is initialized first so every open succeeds.
+    fn upsert_from_concurrent_connections(objects_dir: &Path, writes: &[(Oid, StatProof)]) {
+        fs::create_dir_all(objects_dir).unwrap();
+        drop(CacheState::open_for_test(objects_dir));
+        let barrier = std::sync::Barrier::new(writes.len());
+        std::thread::scope(|scope| {
+            for (oid, proof) in writes {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let state = CacheState::open_for_test(objects_dir);
+                    assert!(state.conn.is_some(), "the initialized database must open");
+                    barrier.wait();
+                    state.upsert(oid, proof).unwrap();
+                });
+            }
+        });
+    }
+
     #[test]
     fn concurrent_same_oid_upserts_are_benign() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
-        fs::create_dir_all(&objects_dir).unwrap();
-        let state = std::sync::Arc::new(std::sync::Mutex::new(CacheState::open_for_test(
-            &objects_dir,
-        )));
         let oid = Oid::from_hex(&"11".repeat(32)).unwrap();
-
-        #[allow(
-            clippy::needless_collect,
-            reason = "Spawn every worker before joining any of them so the test exercises concurrent execution"
-        )]
-        let handles: Vec<_> = (0..8)
-            .map(|i| {
-                let state = state.clone();
-                std::thread::spawn(move || {
-                    let proof = StatProof::for_test(100 + i, 1000 + i as i64, 0);
-                    state.lock().unwrap().upsert(&oid, &proof).unwrap();
-                })
-            })
+        let writes: Vec<_> = (0..8u8)
+            .map(|i| (oid, StatProof::for_test(u64::from(i), i64::from(i), 0)))
             .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        // Some valid proof must remain -- no corruption/panic from the race.
-        assert!(state.lock().unwrap().lookup(&oid).unwrap().is_some());
+
+        upsert_from_concurrent_connections(&objects_dir, &writes);
+
+        let stored = CacheState::open_for_test(&objects_dir)
+            .lookup(&oid)
+            .unwrap()
+            .expect("one writer's proof remains");
+        assert!(writes.iter().any(|(_, proof)| *proof == stored));
     }
 
     #[test]
     fn concurrent_different_oid_upserts_remain_correct() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
-        fs::create_dir_all(&objects_dir).unwrap();
-        let state = std::sync::Arc::new(std::sync::Mutex::new(CacheState::open_for_test(
-            &objects_dir,
-        )));
-
-        #[allow(
-            clippy::needless_collect,
-            reason = "Spawn every worker before joining any of them so the test exercises concurrent execution"
-        )]
-        let handles: Vec<_> = (0..8u8)
+        let writes: Vec<_> = (0..8u8)
             .map(|i| {
-                let state = state.clone();
-                std::thread::spawn(move || {
-                    let oid = Oid::from_hex(&format!("{i:02x}").repeat(32)).unwrap();
-                    let proof = StatProof::for_test(u64::from(i), i64::from(i), 0);
-                    state.lock().unwrap().upsert(&oid, &proof).unwrap();
-                    oid
-                })
+                (
+                    Oid::from_hex(&format!("{i:02x}").repeat(32)).unwrap(),
+                    StatProof::for_test(u64::from(i), i64::from(i), 0),
+                )
             })
             .collect();
-        let oids: Vec<Oid> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let guard = state.lock().unwrap();
-        for (i, oid) in oids.iter().enumerate() {
-            let proof = guard.lookup(oid).unwrap().unwrap();
-            assert_eq!(proof.size, i as u64);
+
+        upsert_from_concurrent_connections(&objects_dir, &writes);
+
+        let state = CacheState::open_for_test(&objects_dir);
+        for (oid, proof) in &writes {
+            assert_eq!(state.lookup(oid).unwrap(), Some(*proof));
         }
+    }
+
+    #[test]
+    fn wal_connections_relax_fsync_and_map_the_file_while_other_journals_do_neither() {
+        let tmp = tempfile::tempdir().unwrap();
+        let objects_dir = tmp.path().join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let tuning = |state: &CacheState| -> (String, i64, i64) {
+            let conn = state.conn.as_ref().unwrap();
+            (
+                conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                    .unwrap(),
+                conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+                    .unwrap(),
+                conn.query_row("PRAGMA mmap_size", [], |row| row.get(0))
+                    .unwrap(),
+            )
+        };
+        let (mode, level, mmap) = tuning(&CacheState::open_for_test(&objects_dir));
+        if mode == "wal" {
+            assert_eq!(level, 1, "WAL connections use synchronous = NORMAL");
+            assert_eq!(
+                mmap,
+                i64::try_from(MMAP_LIMIT_BYTES).unwrap(),
+                "WAL connections map the file"
+            );
+        } else {
+            assert_eq!(level, 2, "{mode} connections keep synchronous = FULL");
+            assert_eq!(mmap, 0, "{mode} connections keep plain reads");
+        }
+
+        let conn = Connection::open(objects_dir.join(CACHE_DB_FILENAME)).unwrap();
+        let _: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            tuning(&CacheState::open_for_test(&objects_dir)),
+            ("delete".to_owned(), 2, 0)
+        );
     }
 
     fn oid_from_index(i: usize) -> Oid {

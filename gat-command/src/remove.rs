@@ -1,10 +1,8 @@
-use crate::ownership::{OwnershipError, assert_no_first_owned_match, assert_root_owned};
+use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
-use gat_core::lexical_path::{GatPath, LexicalPathError};
-use gat_core::path_scope::{self, PathScope};
+use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::progress::{
-    NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
-    with_progress_typed,
+    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
 use gat_engine::{
     DesiredScope, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
@@ -13,7 +11,7 @@ use gat_engine::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoveRequest {
-    pub paths: Vec<PathScope>,
+    pub paths: Vec<GatSubpath>,
     pub cached: bool,
 }
 
@@ -64,18 +62,14 @@ impl From<RepositoryMutationError> for RemoveError {
 
 type Result<T> = std::result::Result<T, RemoveError>;
 
-pub fn remove(repo: &Repository, request: RemoveRequest) -> Result<RemoveOutcome> {
-    remove_with_progress(repo, request, &NoopProgress)
-}
-
-pub fn remove_with_progress(
+pub fn remove(
     repo: &Repository,
     request: RemoveRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoveOutcome> {
     repo.with_desired_mutation(progress, |cfg, mut desired| {
         let policy = MountOwnership::new(&cfg.mounts)?;
-        let plan = with_progress_typed(
+        let plan = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |task| -> Result<RemovalPlan> {
@@ -83,13 +77,13 @@ pub fn remove_with_progress(
                 let mut selectors = Vec::with_capacity(request.paths.len());
                 for scope in request.paths {
                     let path = match scope {
-                        PathScope::Root => {
+                        GatSubpath::Root => {
                             selectors.push(RemoveSelector::Root);
                             continue;
                         }
-                        PathScope::Path(path) => path,
+                        GatSubpath::Path(path) => path,
                     };
-                    let is_glob = path_scope::has_glob_metacharacters(path.as_str())
+                    let is_glob = gat_core::globs::has_glob_metacharacters(path.as_str())
                         && !desired.desired_any_subtree(&path).map_err(Box::new)?;
                     let selector = if is_glob {
                         RemoveSelector::Glob(GatGlobPattern::from_path(&path)?)
@@ -102,30 +96,36 @@ pub fn remove_with_progress(
 
                 task.set_activity(ProgressActivity::ScanningDesiredState);
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
-                let mut first_owned_match = vec![None; selectors.len()];
+                let mut first_owned_match: Option<(usize, OwnershipError)> = None;
                 let scopes = selectors
                     .iter()
                     .map(RemoveSelector::desired_scope)
                     .collect::<Vec<_>>();
                 desired
                     .resolve_removals(scopes, |path| {
-                        let Some(index) =
-                            selectors.iter().position(|selector| selector.matches(path))
+                        // Rows arrive in path order, but errors use selector
+                        // order first. Only earlier selectors can replace it.
+                        let end = first_owned_match
+                            .as_ref()
+                            .map_or(selectors.len(), |(first, _)| *first);
+                        let Some(index) = selectors[..end]
+                            .iter()
+                            .position(|selector| selector.matches(path))
                         else {
                             return false;
                         };
-                        if first_owned_match[index].is_none()
-                            && policy.owner_for_path(path).is_some()
-                        {
-                            first_owned_match[index] = Some(path.clone());
+                        if let Err(error) = assert_root_owned(&policy, path) {
+                            first_owned_match = Some((index, error));
                             return false;
                         }
                         removed_by_arg[index].push(path.clone());
                         true
                     })
                     .map_err(Box::new)?;
-                assert_no_first_owned_match(&policy, first_owned_match)?;
-                let plan = RemovalPlan::new(&selectors, removed_by_arg);
+                if let Some((_, error)) = first_owned_match {
+                    return Err(error.into());
+                }
+                let plan = RemovalPlan::new(selectors, removed_by_arg);
                 if !request.cached {
                     validate_deletion_paths(repo, &plan.paths)?;
                 }
@@ -133,26 +133,23 @@ pub fn remove_with_progress(
             },
         )?;
 
-        let RemovalPlan {
-            paths: removed,
-            exact,
-            prefixes,
-        } = plan;
-        if removed.is_empty() {
+        if plan.paths.is_empty() {
             return Ok(RemoveOutcome { paths: Vec::new() });
         }
-        with_progress_typed(
+        let removed = &plan.paths;
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| -> Result<()> {
+                let (exact, prefixes) = plan.publication();
                 desired
-                    .publish_removals(&exact, &prefixes)
+                    .publish_removals(exact, prefixes)
                     .map_err(Box::new)?;
                 if !request.cached {
-                    remove_and_prune(repo, &removed)
+                    remove_and_prune(repo, removed)
                         .map_err(|source| RemoveError::Cleanup(Box::new(source)))?;
                 }
-                desired.forget_materialized(&removed).map_err(|source| {
+                desired.forget_materialized(removed).map_err(|source| {
                     RemoveError::ForgetMaterialized {
                         cached: request.cached,
                         source: Box::new(source),
@@ -164,7 +161,7 @@ pub fn remove_with_progress(
                 Ok(())
             },
         )?;
-        Ok(RemoveOutcome { paths: removed })
+        Ok(RemoveOutcome { paths: plan.paths })
     })
 }
 
@@ -173,31 +170,55 @@ fn validate_deletion_paths(repo: &Repository, entries: &[GatPath]) -> Result<()>
 }
 
 struct RemovalPlan {
+    /// Every removed path, grouped by selector in argument order.
     paths: Vec<GatPath>,
+    /// Paths of selectors not published as `prefixes`; only collected when
+    /// `prefixes` is non-empty.
     exact: Vec<GatPath>,
     prefixes: Vec<GatPath>,
 }
 
 impl RemovalPlan {
-    fn new(selectors: &[RemoveSelector], selected: Vec<Vec<GatPath>>) -> Self {
+    fn new(selectors: Vec<RemoveSelector>, selected: Vec<Vec<GatPath>>) -> Self {
+        let is_prefix_removal = |selector: &RemoveSelector, paths: &[GatPath]| {
+            matches!(selector, RemoveSelector::Prefix(_)) && paths.len() > 1
+        };
+        let has_prefix_removal = selectors
+            .iter()
+            .zip(&selected)
+            .any(|(selector, paths)| is_prefix_removal(selector, paths));
         let mut plan = Self {
             paths: Vec::new(),
             exact: Vec::new(),
             prefixes: Vec::new(),
         };
-        for (selector, paths) in selectors.iter().zip(selected) {
+        for (selector, paths) in selectors.into_iter().zip(selected) {
             if paths.is_empty() {
                 continue;
             }
             match selector {
                 RemoveSelector::Prefix(prefix) if paths.len() > 1 => {
-                    plan.prefixes.push(prefix.clone());
+                    plan.prefixes.push(prefix);
                 }
-                _ => plan.exact.extend(paths.iter().cloned()),
+                _ if has_prefix_removal => plan.exact.extend(paths.iter().cloned()),
+                _ => {}
             }
-            plan.paths.extend(paths);
+            if plan.paths.is_empty() {
+                plan.paths = paths;
+            } else {
+                plan.paths.extend(paths);
+            }
         }
         plan
+    }
+
+    /// Exact paths and subtree prefixes that publish this removal.
+    fn publication(&self) -> (&[GatPath], &[GatPath]) {
+        if self.prefixes.is_empty() {
+            (&self.paths, &[])
+        } else {
+            (&self.exact, &self.prefixes)
+        }
     }
 }
 
@@ -238,14 +259,16 @@ mod tests {
     #[test]
     fn deletion_validation_preserves_input_order() {
         let temp = tempfile::tempdir().unwrap();
-        // Windows can report a child of a regular file as missing, which is
-        // valid for deletion. Native drive prefixes fail before filesystem I/O.
+        // Native drive prefixes fail before filesystem I/O; elsewhere a
+        // symlinked ancestor is the portable way to make a path invalid.
         #[cfg(windows)]
         let invalid = ["Z:/child/leaf", "A:/child/leaf"];
         #[cfg(not(windows))]
         let invalid = {
-            std::fs::write(temp.path().join("a"), b"blocker").unwrap();
-            std::fs::write(temp.path().join("z"), b"blocker").unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            for link in ["a", "z"] {
+                std::os::unix::fs::symlink(outside.path(), temp.path().join(link)).unwrap();
+            }
             ["z/child/leaf", "a/child/leaf"]
         };
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
@@ -270,8 +293,8 @@ mod tests {
                 #[cfg(not(windows))]
                 assert!(matches!(
                     error,
-                    RemoveError::Path(WorktreePathError::Io { path, .. })
-                        if path == temp.path().join(first).parent().unwrap()
+                    RemoveError::Path(WorktreePathError::SymlinkAncestor { path, .. })
+                        if path == first
                 ));
             }
         }

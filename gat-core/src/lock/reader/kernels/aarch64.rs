@@ -1,3 +1,7 @@
+//! NEON row kernel. Every load is unaligned-tolerant (`vld1q_u8` requires
+//! only byte alignment) and bounded by the fixed digest width or by an
+//! explicit remaining-length check on `path`.
+
 use super::{DecodedRow, finish, tail};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::aarch64::{
@@ -6,9 +10,14 @@ use std::arch::aarch64::{
 };
 use std::borrow::Cow;
 
+/// # Safety
+///
+/// The running CPU must support NEON.
+#[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn decode_neon(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: the caller checked NEON before entering the entire parser.
+    // SAFETY: NEON support, the only obligation of `row_neon`, is this
+    // function's own precondition and holds for every row it decodes.
     ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_neon(hash, path) })
 }
 
@@ -30,11 +39,19 @@ fn pack(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
     vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(a, b)), vuzp2q_u8(a, b))
 }
 
+/// # Safety
+///
+/// The running CPU must support NEON.
+#[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn row_neon(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    // SAFETY: digest loads cover exactly hash; stores cover exactly oid.
-    // Every path load is guarded by at least 16 remaining initialized bytes.
+    // SAFETY: the four digest loads read `hash[0..64]` exactly; the two
+    // stores write the 32-byte `oid` exactly. The `indices` load reads the
+    // 16-byte array temporary, which lives until the end of its statement.
+    // Each path load runs only when `path.len() - pos >= 16`; `pos` starts
+    // at 0 and advances by 16 only under that condition, so it never exceeds
+    // `path.len()` and the subtraction cannot wrap.
     unsafe {
         let (n0, v0) = hex16(vld1q_u8(hash.as_ptr()));
         let (n1, v1) = hex16(vld1q_u8(hash.as_ptr().add(16)));

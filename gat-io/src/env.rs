@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// An owned, validated environment name retained in invocation diagnostics.
 pub type EnvironmentName = gat_core::name::EnvironmentName<'static>;
 
+/// Why an environment setting value was rejected. Values are never retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputValueReason {
     NonUnicode,
@@ -17,6 +18,7 @@ pub enum InputValueReason {
     InvalidValue,
 }
 
+/// Failure to capture invocation inputs from environment variables.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum InvocationInputError {
     #[error("invalid environment setting {key}")]
@@ -28,13 +30,17 @@ pub enum InvocationInputError {
     DuplicateName { name: EnvironmentName },
 }
 
+/// Resolves `${NAME}` references in remote templates against the captured
+/// environment without exposing the variables themselves.
 #[derive(Clone)]
 pub struct TemplateResolver(Arc<BTreeMap<String, OsString>>);
+
 impl std::fmt::Debug for TemplateResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TemplateResolver").finish_non_exhaustive()
     }
 }
+
 impl TemplateResolver {
     pub(crate) fn expand(&self, template: &str) -> Result<String, crate::InterpolateError> {
         crate::remote::interpolate_with(template, |name| {
@@ -60,16 +66,31 @@ pub struct InvocationInputs {
     home: Option<PathBuf>,
     templates: TemplateResolver,
 }
+
 impl std::fmt::Debug for InvocationInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InvocationInputs").finish_non_exhaustive()
     }
 }
+
 impl InvocationInputs {
+    /// Captures the current process environment.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::from_pairs`].
     pub fn capture_process() -> Result<Self, InvocationInputError> {
         Self::from_pairs(std::env::vars_os())
     }
 
+    /// Captures inputs from explicit environment pairs. Names that are not
+    /// valid environment names are ignored; on Windows names compare
+    /// case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvocationInputError`] when a name appears twice or a
+    /// recognized `GAT_*` setting has an invalid value.
     pub fn from_pairs<K: Into<OsString>, V: Into<OsString>>(
         pairs: impl IntoIterator<Item = (K, V)>,
     ) -> Result<Self, InvocationInputError> {
@@ -95,9 +116,6 @@ impl InvocationInputs {
         }
         let mut settings = SettingsLayer::default();
         for key in SettingKey::CANONICAL {
-            if !key.supports_environment() {
-                continue;
-            }
             if let Some(value) = variables.get(&key.environment_name()) {
                 settings.set(decode(key, value)?);
             }
@@ -113,19 +131,26 @@ impl InvocationInputs {
             templates: TemplateResolver(Arc::new(variables)),
         })
     }
+
+    /// Settings decoded from `GAT_*` environment variables.
     #[must_use]
     pub const fn settings(&self) -> &SettingsLayer {
         &self.settings
     }
+
+    /// The non-empty home directory (`HOME`, or `USERPROFILE` on Windows).
     #[must_use]
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref()
     }
+
+    /// A shared resolver for remote URL templates.
     #[must_use]
     pub fn templates(&self) -> TemplateResolver {
         self.templates.clone()
     }
 }
+
 fn normalize(name: &str) -> Cow<'_, str> {
     if cfg!(windows) && name.bytes().any(|byte| byte.is_ascii_lowercase()) {
         Cow::Owned(name.to_ascii_uppercase())
@@ -133,6 +158,7 @@ fn normalize(name: &str) -> Cow<'_, str> {
         Cow::Borrowed(name)
     }
 }
+
 fn decode(key: SettingKey, value: &OsStr) -> Result<SettingAssignment, InvocationInputError> {
     let invalid = |reason| InvocationInputError::Setting { key, reason };
     if key == SettingKey::CacheLocation {

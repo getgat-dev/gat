@@ -4,14 +4,14 @@
 //!
 //! This is the *only* place (besides `crate::error` itself) permitted to
 //! construct a `Diagnostic`/`Failure` -- `Diagnostic::new`,
-//! `Failure::expected`, `Failure::infrastructure`, and `Failure::internal`
+//! `Failure::expected`, `Failure::with_source`, and `Failure::internal`
 //! are all `pub(in crate::error)`, so lower layers cannot construct
 //! application diagnostics; that boundary is a compiler error, not just a
 //! lint finding.
 
 #[cfg(test)]
 mod adversarial_injection_tests;
-pub(crate) mod app;
+mod app;
 mod commands;
 mod config;
 mod desired_revision;
@@ -31,24 +31,43 @@ mod remote_session;
 mod repository;
 mod repository_mutation;
 pub mod runtime_bootstrap;
-#[cfg(test)]
-mod snapshot;
 mod sync;
 #[cfg(test)]
 mod ui_layout_tests;
 mod worktree_path;
 
+use super::ErrorCode;
+use crate::presentation::UserLine;
+use gat_core::config::ConfigScope;
+use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+
 // Classify the typed OS category only; raw messages and source chains are private.
-pub(super) fn io_code(source: &std::io::Error) -> super::ErrorCode {
+pub(super) fn io_code(source: &std::io::Error) -> ErrorCode {
     match source.kind() {
-        std::io::ErrorKind::PermissionDenied => super::ErrorCode::PermissionDenied,
-        std::io::ErrorKind::StorageFull => super::ErrorCode::StorageExhausted,
-        _ => super::ErrorCode::FilesystemUnavailable,
+        std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+        std::io::ErrorKind::StorageFull => ErrorCode::StorageExhausted,
+        _ => ErrorCode::FilesystemUnavailable,
     }
 }
 
-use super::ErrorCode;
-use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+/// `prefix`, the scope's word, then `suffix`, e.g. "Could not load the project gat.yaml".
+fn scoped_summary(prefix: &'static str, scope: ConfigScope, suffix: &'static str) -> UserLine {
+    UserLine::compose([
+        UserLine::authored(prefix),
+        UserLine::authored(scope.as_str()),
+        UserLine::authored(suffix),
+    ])
+}
+
+/// "Could not load the `<scope>` gat.yaml", or the repository-wide wording when
+/// the failing scope is unknown: the one summary for a configuration that
+/// could not be loaded, whichever workflow hit it.
+fn config_load_summary(scope: Option<ConfigScope>) -> UserLine {
+    match scope {
+        Some(scope) => scoped_summary("Could not load the ", scope, " gat.yaml"),
+        None => UserLine::authored("Could not load the repository configuration"),
+    }
+}
 
 pub(super) const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
     match kind {
@@ -66,7 +85,6 @@ pub(super) const fn state_code(kind: StateFailureKind) -> ErrorCode {
         StateFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
         StateFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
         StateFailureKind::Unavailable => ErrorCode::StateUnavailable,
-        StateFailureKind::InvalidObjectId => ErrorCode::Internal,
     }
 }
 
@@ -93,4 +111,43 @@ pub(super) const fn repository_access_code(
         gat_engine::RepositoryAccessFailureKind::Lock(kind) => lock_code(kind),
         gat_engine::RepositoryAccessFailureKind::RepositoryLocked => ErrorCode::RepositoryLocked,
     }
+}
+
+/// Asserts that `sentinel` reaches no rendered diagnostic field (summary,
+/// detail, subject, hints).
+#[cfg(test)]
+#[track_caller]
+fn assert_sentinel_hidden(failure: &super::Failure, sentinel: &str) {
+    let diagnostic = failure.diagnostic();
+    let rendered = format!(
+        "{} {:?} {:?} {:?}",
+        diagnostic.summary(),
+        diagnostic.detail(),
+        diagnostic.subject(),
+        diagnostic.hints()
+    );
+    assert!(
+        !rendered.contains(sentinel),
+        "`{sentinel}` leaked into rendered output: {rendered}"
+    );
+}
+
+/// Asserts that `sentinel`, planted only in a mapped error's technical
+/// source, stays hidden (see [`assert_sentinel_hidden`]) while the retained
+/// technical source chain still carries it.
+#[cfg(test)]
+#[track_caller]
+fn assert_sentinel_hidden_but_retained(failure: &super::Failure, sentinel: &str) {
+    assert_sentinel_hidden(failure, sentinel);
+    let technical = failure
+        .technical_source()
+        .expect("the mapped failure retains its technical source");
+    assert!(
+        std::iter::successors(
+            Some(technical as &(dyn std::error::Error + 'static)),
+            |error| error.source()
+        )
+        .any(|error| error.to_string().contains(sentinel)),
+        "`{sentinel}` is missing from the retained technical source chain"
+    );
 }

@@ -2,19 +2,16 @@
 //! ([`Surface`]), the three-state policy
 //! ([`Status`]), the descriptive value a policy decision produces
 //! ([`FeatureSpec`]), the runtime event it yields once observed
-//! ([`Notice`]/[`NoticeKind`]/[`notice_for`]), the shared factual wording
-//! used by lifecycle consumers
-//! ([`lifecycle_reason`]), and the invocation-scoped deduplicating event
-//! sink ([`Lifecycle`]).
+//! ([`Notice`]/[`NoticeKind`]/[`notice_for`]), and the invocation-scoped
+//! deduplicating event sink ([`Lifecycle`]).
 //!
 //! This module knows nothing about which concrete surfaces exist in the
 //! product (no command names, no config keys), how a [`Surface`] maps to
 //! a [`FeatureSpec`] (no registry/lookup table), Clap `--help` wording,
-//! documentation targets, or terminal rendering -- all of that
+//! documentation targets, notice wording, or terminal rendering -- all of that
 //! is root policy that stays in the `gat` crate's `lifecycle` module,
-//! which re-exports everything here and layers a concrete product
-//! registry, a registry-aware `observe` extension, and presentation on
-//! top of it.
+//! which layers a concrete product registry, a registry-aware `observe`
+//! extension, and presentation on top of these primitives.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -144,48 +141,6 @@ pub struct Notice {
     pub note: Option<&'static str>,
 }
 
-/// Lifecycle wording split around its optional replacement identity. Renderers
-/// can wrap prose while keeping the replacement intact, without owning a second
-/// copy of the wording decision. A note is authored registry prose in `suffix`.
-pub struct LifecycleReason<'a> {
-    pub prefix: &'static str,
-    pub replacement: Option<&'a str>,
-    pub suffix: &'a str,
-}
-
-#[must_use]
-pub const fn lifecycle_reason_parts<'a>(
-    kind: NoticeKind,
-    replacement: Option<&'a str>,
-    note: Option<&'a str>,
-) -> LifecycleReason<'a> {
-    let (prefix, replacement, suffix) = match kind {
-        NoticeKind::Experimental => ("its interface or behavior may change.", None, ""),
-        NoticeKind::Deprecated => match (replacement, note) {
-            (Some(replacement), _) => ("use `", Some(replacement), "` instead."),
-            (None, Some(note)) => ("", None, note),
-            (None, None) => ("retained for compatibility.", None, ""),
-        },
-    };
-    LifecycleReason {
-        prefix,
-        replacement,
-        suffix,
-    }
-}
-
-/// The same factual sentence used by terminal notices and documentation.
-#[must_use]
-pub fn lifecycle_reason(kind: NoticeKind, replacement: Option<&str>, note: Option<&str>) -> String {
-    let reason = lifecycle_reason_parts(kind, replacement, note);
-    format!(
-        "{}{}{}",
-        reason.prefix,
-        reason.replacement.unwrap_or_default(),
-        reason.suffix
-    )
-}
-
 /// Builds the [`Notice`] a [`FeatureSpec`] produces at runtime, or `None`
 /// for [`Status::Stable`] (nothing to notice about). Callers report a
 /// `spec` here only once they've actually observed the surface it
@@ -193,23 +148,18 @@ pub fn lifecycle_reason(kind: NoticeKind, replacement: Option<&str>, note: Optio
 /// function itself has no opinion on when that is.
 #[must_use]
 pub const fn notice_for(spec: &FeatureSpec) -> Option<Notice> {
-    match spec.status {
-        Status::Stable => None,
-        Status::Experimental => Some(Notice {
-            kind: NoticeKind::Experimental,
-            surface: spec.surface,
-            subject: spec.subject,
-            replacement: spec.replacement,
-            note: spec.note,
-        }),
-        Status::Deprecated => Some(Notice {
-            kind: NoticeKind::Deprecated,
-            surface: spec.surface,
-            subject: spec.subject,
-            replacement: spec.replacement,
-            note: spec.note,
-        }),
-    }
+    let kind = match spec.status {
+        Status::Stable => return None,
+        Status::Experimental => NoticeKind::Experimental,
+        Status::Deprecated => NoticeKind::Deprecated,
+    };
+    Some(Notice {
+        kind,
+        surface: spec.surface,
+        subject: spec.subject,
+        replacement: spec.replacement,
+        note: spec.note,
+    })
 }
 
 /// Invocation-scoped, deduplicating sink for lifecycle observations. This
@@ -234,13 +184,10 @@ impl Lifecycle {
 
     /// Records `notice`, deduplicated by [`Notice::surface`] -- a no-op
     /// if this exact surface has already been recorded once this
-    /// invocation. Returns whether it was newly recorded.
-    pub fn record(&self, notice: Notice) -> bool {
+    /// invocation.
+    pub fn record(&self, notice: Notice) {
         if self.seen.borrow_mut().insert(notice.surface) {
             self.notices.borrow_mut().push(notice);
-            true
-        } else {
-            false
         }
     }
 
@@ -272,15 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn experimental_notice_states_interface_may_change() {
+    fn experimental_status_produces_an_experimental_notice() {
         let spec = spec(Surface::Command("x"), Status::Experimental);
         let notice = notice_for(&spec).expect("produces a notice");
-        let reason = lifecycle_reason(notice.kind, notice.replacement, notice.note);
-        assert_eq!(reason, "its interface or behavior may change.");
+        assert_eq!(notice.kind, NoticeKind::Experimental);
+        assert_eq!(notice.surface, Surface::Command("x"));
+        assert_eq!(notice.subject, "x");
     }
 
     #[test]
-    fn deprecated_notice_names_replacement_when_present() {
+    fn deprecated_notice_carries_the_replacement() {
         let spec = FeatureSpec {
             replacement: Some("new.key"),
             ..spec(
@@ -293,32 +241,19 @@ mod tests {
         };
         let notice = notice_for(&spec).expect("deprecated produces a notice");
         assert_eq!(notice.kind, NoticeKind::Deprecated);
-        let reason = lifecycle_reason(notice.kind, notice.replacement, notice.note);
-        assert!(reason.contains("new.key"));
-    }
-
-    #[test]
-    fn deprecated_notice_without_replacement_or_note_stays_factual() {
-        let spec = spec(
-            Surface::ConfigAlias {
-                canonical: "y",
-                alias: "x",
-            },
-            Status::Deprecated,
-        );
-        let notice = notice_for(&spec).unwrap();
-        let reason = lifecycle_reason(notice.kind, notice.replacement, notice.note);
-        assert!(!reason.contains("use `"));
-        assert_eq!(reason, "retained for compatibility.");
+        assert_eq!(notice.replacement, Some("new.key"));
+        assert_eq!(notice.note, None);
     }
 
     #[test]
     fn lifecycle_record_deduplicates_by_surface() {
         let lifecycle = Lifecycle::new();
-        let notice = notice_for(&spec(Surface::Command("gc"), Status::Experimental)).unwrap();
-        assert!(lifecycle.record(notice.clone()));
-        assert!(!lifecycle.record(notice));
-        assert_eq!(lifecycle.take_notices().len(), 1);
+        let gc = notice_for(&spec(Surface::Command("gc"), Status::Experimental)).unwrap();
+        let route = notice_for(&spec(Surface::Command("route"), Status::Experimental)).unwrap();
+        lifecycle.record(gc.clone());
+        lifecycle.record(route.clone());
+        lifecycle.record(gc.clone());
+        assert_eq!(lifecycle.take_notices(), vec![gc, route]);
     }
 
     #[test]

@@ -28,25 +28,72 @@ pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteF
     Ok(())
 }
 
+/// Lifecycle wording split around its optional replacement identity. Renderers
+/// can wrap prose while keeping the replacement intact, without owning a second
+/// copy of the wording decision. A note is authored registry prose in `suffix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LifecycleReason<'a> {
+    prefix: &'static str,
+    replacement: Option<&'a str>,
+    suffix: &'a str,
+}
+
+/// Splits the [`lifecycle_reason`] sentence for `kind` around its replacement.
+const fn lifecycle_reason_parts<'a>(
+    kind: NoticeKind,
+    replacement: Option<&'a str>,
+    note: Option<&'a str>,
+) -> LifecycleReason<'a> {
+    let (prefix, replacement, suffix) = match kind {
+        NoticeKind::Experimental => ("its interface or behavior may change.", None, ""),
+        NoticeKind::Deprecated => match (replacement, note) {
+            (Some(replacement), _) => ("use `", Some(replacement), "` instead."),
+            (None, Some(note)) => ("", None, note),
+            (None, None) => ("retained for compatibility.", None, ""),
+        },
+    };
+    LifecycleReason {
+        prefix,
+        replacement,
+        suffix,
+    }
+}
+
+/// The factual lifecycle sentence shared by terminal notices and the
+/// generated documentation warnings (`crate::lifecycle`), so the two cannot
+/// drift apart.
+pub(crate) fn lifecycle_reason(
+    kind: NoticeKind,
+    replacement: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    let reason = lifecycle_reason_parts(kind, replacement, note);
+    format!(
+        "{}{}{}",
+        reason.prefix,
+        reason.replacement.unwrap_or_default(),
+        reason.suffix
+    )
+}
+
 /// Builds the approved logical notice text as a [`UserLine`], the only
 /// place this wording decision is made for stderr rendering.
 /// Preserve authored prose and replacement identities separately for wrapping.
-/// Lifecycle owns the shared wording, including the prose/identity boundary.
 fn notice_line(notice: &Notice) -> UserLine {
     let verb = match notice.kind {
         NoticeKind::Experimental => "Experimental: ",
         NoticeKind::Deprecated => "Deprecated: ",
     };
-    let reason =
-        gat_core::lifecycle::lifecycle_reason_parts(notice.kind, notice.replacement, notice.note);
-    UserLine::compose([
+    let reason = lifecycle_reason_parts(notice.kind, notice.replacement, notice.note);
+    let mut parts = vec![
         UserLine::authored(verb),
         UserLine::identifier(notice.subject),
         UserLine::authored(" - "),
         UserLine::authored(reason.prefix),
-        UserLine::identifier(reason.replacement.unwrap_or_default()),
-        UserLine::authored(reason.suffix),
-    ])
+    ];
+    parts.extend(reason.replacement.map(UserLine::identifier));
+    parts.push(UserLine::authored(reason.suffix));
+    UserLine::compose(parts)
 }
 
 #[cfg(test)]
@@ -71,8 +118,10 @@ mod tests {
             assert_eq!(plain.lines().count(), 1, "{plain}");
             assert!(stdout.is_empty());
         }
-        let notice =
-            gat_core::lifecycle::notice_for(crate::lifecycle::command("route").unwrap()).unwrap();
+        let notice = gat_core::lifecycle::notice_for(
+            crate::lifecycle::find(Surface::Command("route")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             notice_line(&notice).as_str(),
             "Experimental: `gat route` - its interface or behavior may change."
@@ -96,11 +145,10 @@ mod tests {
                     note,
                 };
                 let line = notice_line(&notice);
-                assert!(line.as_str().ends_with(&crate::lifecycle::lifecycle_reason(
-                    kind,
-                    replacement,
-                    note
-                )));
+                assert!(
+                    line.as_str()
+                        .ends_with(&lifecycle_reason(kind, replacement, note))
+                );
                 let words: Vec<_> = line.wrapping_words().collect();
                 assert!(words.len() > 1);
                 if kind == NoticeKind::Deprecated && replacement == Some("gat system clean") {
@@ -110,37 +158,38 @@ mod tests {
         }
     }
 
-    /// `emit` drains whatever `Lifecycle` actually recorded --
-    /// including deduplication, which is `Lifecycle::observe`'s job,
-    /// not this module's -- rather than reimplementing a separate
-    /// `HashSet` check here. Real stderr capture (that `emit` writes to
-    /// stderr, that dispatch calls it exactly once per invocation, and
-    /// that stdout/exit codes stay unchanged) is covered by the
-    /// process-level tests in `tests/cli_integration.rs`.
     #[test]
-    fn emit_drains_the_lifecycle_sink_it_was_given() {
-        let lifecycle = Lifecycle::new();
-        lifecycle.observe(Surface::Command("gc"));
-        lifecycle.observe(Surface::Command("gc"));
-        lifecycle.observe(Surface::ConfigAlias {
-            canonical: "git.ignore_patterns",
-            alias: "git.exclude_patterns",
-        });
+    fn lifecycle_reason_states_each_policy_factually() {
         assert_eq!(
-            lifecycle.take_notices().len(),
-            2,
-            "dedup + distinct surface survive"
+            lifecycle_reason(NoticeKind::Experimental, Some("ignored"), Some("Ignored.")),
+            "its interface or behavior may change."
         );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, Some("new.key"), Some("Ignored.")),
+            "use `new.key` instead."
+        );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, None, Some("`safe` is the default.")),
+            "`safe` is the default."
+        );
+        assert_eq!(
+            lifecycle_reason(NoticeKind::Deprecated, None, None),
+            "retained for compatibility."
+        );
+    }
 
-        // `take_notices()` above already drained it; observing again and
-        // emitting proves `emit` itself does drain (leaves the sink
-        // empty) rather than just peeking.
-        lifecycle.observe(Surface::Command("gc"));
-        emit(
-            &mut Output::new(&mut Vec::new(), &mut Vec::new()),
-            &lifecycle,
-        )
-        .unwrap();
+    /// `emit` renders every recorded notice to stderr only, leaving stdout
+    /// for the durable outcome, and drains the sink it was given.
+    #[test]
+    fn emit_writes_notices_to_stderr_only_and_drains_the_sink() {
+        let lifecycle = Lifecycle::new();
+        lifecycle.observe(Surface::Command("route"));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        emit(&mut Output::new(&mut stdout, &mut stderr), &lifecycle).unwrap();
+        assert!(stdout.is_empty());
+        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(plain.contains("Experimental: `gat route`"), "{plain}");
         assert!(
             lifecycle.take_notices().is_empty(),
             "emit must drain, not peek"

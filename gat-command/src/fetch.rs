@@ -1,7 +1,9 @@
-//! Bounded current- and history-aware fetch orchestration.
+//! Streaming current- and history-aware fetch orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
+use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
@@ -9,10 +11,12 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadError, DownloadObject, HistoryError, ProgressUpdates,
-    RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, StreamingWindow,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, Downloader, HistoryError, Operation, ProgressUpdates, ReceiveError,
+    ReceiveObject, RemoteCatalog, RemoteCatalogError, RemoteId, RemoteSessionError, Repository,
+    SelectedObject, SelectionOperation, UnknownRemoteOverrideError, visit_current_state_objects,
+    visit_history_objects,
 };
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub enum FetchSource<'a> {
@@ -57,7 +61,45 @@ pub enum FetchError {
     #[error(transparent)]
     MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
     #[error(transparent)]
-    Download(#[from] DownloadError),
+    Download(#[from] ReceiveError),
+}
+
+impl FetchError {
+    /// Whether the failure lies with a remote or its configuration (opening,
+    /// reading, or resolving a remote, or a remote serving bad bytes) rather
+    /// than with local state such as the cache, lock, or repository. A Git
+    /// hook may ignore remote failures and report the objects still missing;
+    /// local failures and cancellation always propagate.
+    #[must_use]
+    pub const fn is_remote_failure(&self) -> bool {
+        match self {
+            Self::RemoteCatalog(error) => match error {
+                RemoteCatalogError::UnknownDefault { .. }
+                | RemoteCatalogError::NoRemoteConfigured
+                | RemoteCatalogError::UnknownOverride(_) => true,
+                RemoteCatalogError::Identity(_) => false,
+            },
+            Self::RemoteSession(error) => match error {
+                RemoteSessionError::Open { .. } => true,
+                RemoteSessionError::Identity(_) => false,
+            },
+            Self::UnknownOverride(_) | Self::MissingRemoteConfig(_) => true,
+            Self::Download(error) => match error {
+                ReceiveError::RemoteOpen { .. }
+                | ReceiveError::RemoteRead { .. }
+                | ReceiveError::HashMismatch { .. } => true,
+                ReceiveError::Identity(_)
+                | ReceiveError::Cancelled
+                | ReceiveError::Cache { .. }
+                | ReceiveError::TaskFailed { .. } => false,
+            },
+            Self::Repository(_)
+            | Self::Acquisition(_)
+            | Self::DesiredState(_)
+            | Self::History(_)
+            | Self::Lock(_) => false,
+        }
+    }
 }
 
 impl From<gat_engine::RepoSnapshotError> for FetchError {
@@ -84,59 +126,50 @@ pub fn fetch_with_desired_operation(
     let repo = operation.repo();
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection, operation.config())?;
-    let history_selected = matches!(
-        request.source,
-        FetchSource::History(_) | FetchSource::CurrentAndHistory(Some(_))
-    );
+    let (include_current, history) = match request.source {
+        FetchSource::Current => (true, None),
+        FetchSource::History(history) => (false, Some(history)),
+        FetchSource::CurrentAndHistory(history) => (true, history),
+    };
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
         ProgressUnit::Objects,
         None,
     ));
     let task = fetching.handle();
-    task.set_activity(ProgressActivity::selection_or_state(history_selected));
+    task.set_activity(ProgressActivity::selection_or_state(history.is_some()));
 
-    let mut download_progress = ProgressUpdates::new(task);
-    let mut window: StreamingWindow<Oid, SelectedObject> =
-        StreamingWindow::new(operation.limits().transfer.window);
-    let mut fetched = 0usize;
-    let mut run_window = |batch: gat_engine::WindowBatch<'_, SelectedObject>| {
-        run_fetch_window(
-            &mut operation,
-            batch.drain(),
+    // The downloader borrows the operation; scope it so the borrow ends
+    // before the final remote validation.
+    let (walked, downloader, saw_any) = {
+        let mut downloads = Downloads::new(
+            operation.downloader(ProgressUpdates::new(task)),
             request.remote,
-            &mut fetched,
-            &mut download_progress,
-        )
-    };
-    let mut visit = |object: SelectedObject| -> Result<(), FetchError> {
-        window.record(object.oid, || object, &mut run_window)
-    };
-
-    let shallow = match request.source {
-        FetchSource::Current => {
-            visit_current_state_objects(desired_view, &selection, &mut visit)?;
-            false
-        }
-        FetchSource::History(history) => {
-            visit_history_objects(repo, history, &selection, &mut visit)?
-        }
-        FetchSource::CurrentAndHistory(history) => {
-            visit_current_state_objects(desired_view, &selection, &mut visit)?;
-            match history {
-                Some(history) => visit_history_objects(repo, history, &selection, &mut visit)?,
-                None => false,
+        );
+        let mut walk = || -> Result<bool, FetchError> {
+            if include_current {
+                visit_current_state_objects(desired_view, &selection, |object| {
+                    downloads.record(object)
+                })?;
             }
-        }
+            history.map_or(Ok(false), |history| {
+                visit_history_objects(repo, history, &selection, |object| downloads.record(object))
+            })
+        };
+        let walked = walk();
+        (walked, downloads.downloader, !downloads.seen.is_empty())
     };
-
-    let saw_any = window.unique_count() > 0;
-    window.finish(run_window)?;
+    // A failed downloader ended the walk with its failure. Otherwise drain
+    // started downloads even when the walk failed: an earlier object's
+    // download failure takes precedence over a later walk failure.
+    // Progress ends on every path once the pipeline drained.
+    let finished = downloader.map(Downloader::finish).transpose();
     fetching.finish();
+    let fetched = finished?.map_or(0, |outcome| outcome.downloaded);
+    let shallow = walked?;
 
     if !saw_any && let Some(name) = request.remote {
-        let id = operation.remotes_catalog().resolve(Some(name))?;
-        operation.validate_remote(id)?;
+        validate_remote_override(&operation, name)?;
     }
 
     Ok(FetchOutcome {
@@ -146,33 +179,113 @@ pub fn fetch_with_desired_operation(
     })
 }
 
-fn run_fetch_window(
-    operation: &mut gat_engine::SelectionOperation<'_, '_>,
-    objects: std::vec::Drain<'_, SelectedObject>,
-    remote: Option<&RemoteName>,
-    fetched: &mut usize,
-    task: &mut ProgressUpdates,
+/// Resolves and validates an explicit `--remote` override without opening it,
+/// so an unknown or unusable name fails even when nothing is transferred.
+pub(crate) fn validate_remote_override(
+    operation: &impl RemoteValidation,
+    name: &RemoteName,
 ) -> Result<(), FetchError> {
-    let downloads = {
-        let policy = operation.policy();
-        let catalog = operation.remotes_catalog();
-        objects
-            .map(|object| {
-                let resolved = policy
-                    .resolved_remote_for_path(catalog, remote, &object.representative_path)?
-                    .ok_or_else(|| super::MissingRemoteConfigError {
-                        path: object.representative_path.clone(),
-                    })?;
-                Ok(DownloadObject::new(
-                    object.oid,
-                    object.representative_path,
-                    resolved,
-                ))
-            })
-            .collect::<Result<Vec<_>, FetchError>>()?
-    };
-    *fetched += operation.download_window(downloads, task)?.downloaded;
+    let id = operation.remotes_catalog().resolve(Some(name))?;
+    operation.validate_remote(id)?;
     Ok(())
+}
+
+/// Fetches exactly `objects` through an operation the caller already holds:
+/// deduplicated by OID, routed by each object's first path (or `remote`), and
+/// downloaded only where the cache lacks a valid copy. No remote is opened
+/// when every object is already cached. Objects received before a failure
+/// stay cached.
+pub(crate) fn fetch_objects(
+    operation: &mut Operation<'_>,
+    objects: &[(GatPath, Oid)],
+    remote: Option<&RemoteName>,
+    progress: &dyn ProgressReporter,
+) -> Result<(), FetchError> {
+    let fetching = progress.begin(ProgressSpec::items(
+        ProgressOperation::Fetching,
+        ProgressUnit::Objects,
+        Some(objects.len() as u64),
+    ));
+    let mut downloads = Downloads::new(
+        operation.downloader(ProgressUpdates::new(fetching.handle())),
+        remote,
+    );
+    let walked = objects.iter().try_for_each(|(path, oid)| {
+        downloads.record(SelectedObject {
+            oid: *oid,
+            representative_path: path.clone(),
+        })
+    });
+    // Progress ends on every path once the pipeline drained.
+    let finished = downloads.downloader.map(Downloader::finish).transpose();
+    fetching.finish();
+    finished?;
+    walked
+}
+
+/// Remote validation shared by a full operation and desired-state selection.
+pub(crate) trait RemoteValidation {
+    fn remotes_catalog(&self) -> &RemoteCatalog;
+    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError>;
+}
+
+impl RemoteValidation for Operation<'_> {
+    fn remotes_catalog(&self) -> &RemoteCatalog {
+        Operation::remotes_catalog(self)
+    }
+    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
+        Operation::validate_remote(self, id)
+    }
+}
+
+impl RemoteValidation for SelectionOperation<'_, '_> {
+    fn remotes_catalog(&self) -> &RemoteCatalog {
+        SelectionOperation::remotes_catalog(self)
+    }
+    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
+        SelectionOperation::validate_remote(self, id)
+    }
+}
+
+/// Routes and globally deduplicates streamed objects into one downloader.
+struct Downloads<'op, 'a> {
+    /// Taken while admitting; absent once a failed download ended the walk.
+    downloader: Option<Downloader<'op>>,
+    routing: gat_engine::Routing<'op>,
+    routes: TransferRoutes<'a>,
+    seen: HashSet<Oid>,
+}
+
+impl<'op, 'a> Downloads<'op, 'a> {
+    fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
+        Self {
+            routing: downloader.routing(),
+            downloader: Some(downloader),
+            routes: TransferRoutes::new(remote),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn record(&mut self, object: SelectedObject) -> Result<(), FetchError> {
+        if !self.seen.insert(object.oid) {
+            return Ok(());
+        }
+        let remote = self.routes.resolve::<FetchError>(
+            self.routing.policy,
+            self.routing.remotes_catalog,
+            &object.representative_path,
+        )?;
+        let downloader = self
+            .downloader
+            .take()
+            .expect("a failed download ends the walk");
+        self.downloader = Some(downloader.download(ReceiveObject::new(
+            object.oid,
+            object.representative_path,
+            remote,
+        ))?);
+        Ok(())
+    }
 }
 
 impl From<gat_engine::RepositoryError> for FetchError {

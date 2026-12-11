@@ -149,7 +149,7 @@ pub struct InitializationService<'a> {
 
 impl Repository {
     pub fn initialization(&self) -> Result<InitializationService<'_>, InitializationError> {
-        let git = gat_io::GitIntegration::open(self.layout()).map_err(InitializationError::from)?;
+        let git = gat_io::GitIntegration::open(self.layout())?;
         Ok(InitializationService { repo: self, git })
     }
 }
@@ -186,11 +186,7 @@ impl InitializationService<'_> {
     pub fn install_hooks(&self) -> Result<HookChanges, InitializationError> {
         let mut changed = Vec::new();
         for hook in ManagedHook::ALL {
-            let existing = self
-                .git
-                .read_hook(hook)
-                .map_err(InitializationError::from)?
-                .unwrap_or_default();
+            let existing = self.git.read_hook(hook)?.unwrap_or_default();
             let body = format!("gat hook {} \"$@\" || exit $?\n", hook.as_str());
             let updated = managed_block::upsert(&existing, BEGIN, END, &body);
             let updated = if existing.is_empty() {
@@ -201,9 +197,7 @@ impl InitializationService<'_> {
             if updated == existing {
                 continue;
             }
-            self.git
-                .write_hook(hook, &updated)
-                .map_err(InitializationError::from)?;
+            self.git.write_hook(hook, &updated)?;
             changed.push(hook);
         }
         Ok(HookChanges { changed })
@@ -212,11 +206,7 @@ impl InitializationService<'_> {
     pub fn uninstall_hooks(&self) -> Result<HookChanges, InitializationError> {
         let mut changed = Vec::new();
         for hook in ManagedHook::ALL {
-            let Some(existing) = self
-                .git
-                .read_hook(hook)
-                .map_err(InitializationError::from)?
-            else {
+            let Some(existing) = self.git.read_hook(hook)? else {
                 continue;
             };
             let Some(updated) = managed_block::remove(&existing, BEGIN, END) else {
@@ -226,13 +216,9 @@ impl InitializationService<'_> {
                 .lines()
                 .all(|line| line.trim().is_empty() || line.trim() == "#!/bin/sh");
             if rest_is_empty {
-                self.git
-                    .remove_hook(hook)
-                    .map_err(InitializationError::from)?;
+                self.git.remove_hook(hook)?;
             } else {
-                self.git
-                    .write_hook(hook, &updated)
-                    .map_err(InitializationError::from)?;
+                self.git.write_hook(hook, &updated)?;
             }
             changed.push(hook);
         }

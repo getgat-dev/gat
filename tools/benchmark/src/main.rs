@@ -1,6 +1,6 @@
 //! Generates a tunable benchmark repository (many small files + a few large
 //! ones) for exercising/timing gat's own commands (`gat add`/`push`/`fetch`/
-//! `checkout`). Run via `task benchmark:generate -- [flags]`.
+//! `sync`). Run via `task benchmark:generate -- [flags]`.
 //!
 //! File generation runs in parallel across a rayon thread pool (tune with
 //! the standard `RAYON_NUM_THREADS` env var), with `indicatif::MultiProgress`
@@ -9,7 +9,7 @@
 //! seeded per-file so files are never byte-identical — otherwise gat's own
 //! content-addressed dedup would collapse every generated file into a
 //! single cache object, defeating the point of a benchmark repo that needs
-//! many *distinct* objects to push/fetch/checkout.
+//! many *distinct* objects to push/fetch/sync.
 //!
 //! This tool only scaffolds the fixture (and `git init`s it); it does not
 //! run `gat init`/`gat add` itself.

@@ -8,7 +8,7 @@ use gat_engine::{DesiredOperation, Repository as Repo};
 mod common;
 
 use common::RecordingProgress;
-use gat_core::path_scope::normalize_path_scope;
+use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::{NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter};
 use gat_engine::test_support as engine_test_support;
 use gat_io::object_key_oid;
@@ -27,7 +27,7 @@ fn layout(root: &Path) -> gat_io::RepositoryLayout {
 }
 
 fn scoped_selection(path: &Path) -> Selection {
-    Selection::from_scope_patterns(normalize_path_scope(path).unwrap(), Vec::new(), Vec::new())
+    Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
 }
 
 const fn request<'a>(
@@ -61,13 +61,9 @@ fn push(
 
 #[test]
 fn current_state_remote_status_reports_the_one_unpushed_object() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
@@ -87,16 +83,8 @@ fn current_state_remote_status_reports_the_one_unpushed_object() {
     push(&repo, Some(&selection), None, &NoopProgress).unwrap();
 
     let selection = Selection::root();
-    let outcome = gat_command::remote_status(
-        &repo,
-        gat_command::RemoteStatusRequest {
-            selection: Some(&selection),
-            remote: None,
-            history: None,
-        },
-        &NoopProgress,
-    )
-    .unwrap();
+    let outcome =
+        gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
     assert_eq!(outcome.checked, 2);
     assert_eq!(outcome.missing.len(), 1);
     assert_eq!(outcome.missing[0].object.representative_path, "b.bin");
@@ -105,13 +93,9 @@ fn current_state_remote_status_reports_the_one_unpushed_object() {
 
 #[test]
 fn current_state_remote_status_path_scope_restricts_the_selection() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
@@ -134,85 +118,42 @@ fn current_state_remote_status_path_scope_restricts_the_selection() {
     assert_eq!(outcome.missing[0].object.representative_path, "data/a.bin");
 }
 
-/// An explicit override is validated without initializing a remote when
-/// the selection contains no work.
+/// Route-consistent remote resolution: an empty selection performs no
+/// path-based remote work, so neither a bare `status --remote` (which routes
+/// each path independently) nor an explicit, validated `--remote NAME` may
+/// open a remote, even though a `remotes.default` remote is configured.
 #[test]
-fn remote_status_explicit_name_validates_without_opening_for_an_empty_selection() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+fn remote_status_never_opens_a_remote_for_an_empty_selection() {
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
     // Deliberately no `gat add`: the selection has nothing to check.
 
-    let before = engine_test_support::remote_open_count_for("origin");
-    let selection = Selection::root();
-    let remote = RemoteName::from_string("origin".to_string());
-    let outcome = gat_command::remote_status(
-        &repo,
-        request(&selection, Some(&remote), None),
-        &NoopProgress,
-    )
-    .unwrap();
-    let after = engine_test_support::remote_open_count_for("origin");
+    let origin = RemoteName::from_string("origin".to_string());
+    for remote in [None, Some(&origin)] {
+        let before = engine_test_support::remote_open_count_for("origin");
+        let selection = Selection::root();
+        let outcome =
+            gat_command::remote_status(&repo, request(&selection, remote, None), &NoopProgress)
+                .unwrap();
+        let after = engine_test_support::remote_open_count_for("origin");
 
-    assert_eq!(outcome.checked, 0);
-    assert_eq!(
-        after - before,
-        0,
-        "an explicit override with no work must stay on the network-free validation path"
-    );
-}
-
-/// Route-consistent remote resolution applied to `status`
-/// the same way it applies to `push`/`fetch`): a bare `--remote`
-/// routes each selected path independently and may need several
-/// remotes or none at all, so it must never eagerly open a remote before the selection is
-/// known to actually need one. An empty selection performs no
-/// path-based remote work and opens nothing, even though a
-/// `remotes.default` remote is configured.
-#[test]
-fn remote_status_bare_flag_never_opens_a_remote_for_an_empty_selection() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
-    let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    // Deliberately no `gat add`: the selection has nothing to check.
-
-    let before = engine_test_support::remote_open_count_for("origin");
-    let selection = Selection::root();
-    let outcome =
-        gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
-    let after = engine_test_support::remote_open_count_for("origin");
-
-    assert_eq!(outcome.checked, 0);
-    assert_eq!(
-        after, before,
-        "a bare `--remote` with nothing to route through any remote must not \
-         open any remote at all"
-    );
+        assert_eq!(outcome.checked, 0, "{remote:?}");
+        assert_eq!(
+            after, before,
+            "{remote:?}: a selection with no work must stay on the network-free path"
+        );
+    }
 }
 
 #[test]
 fn history_selection_reports_an_older_revision_missing_while_current_is_clean() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
@@ -258,13 +199,9 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
 
 #[test]
 fn duplicate_oid_across_selected_rows_produces_one_selected_object() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     let url = gat_io::remote_file_url_for_test(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
@@ -287,13 +224,9 @@ fn duplicate_oid_across_selected_rows_produces_one_selected_object() {
 
 #[test]
 fn remote_status_progress_reports_selection_resolution_and_remote_checks() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -339,21 +272,16 @@ fn remote_status_progress_reports_selection_resolution_and_remote_checks() {
 /// the shared `RemoteStatus` handle exactly once per object it
 /// actually checks, so the task's final position must equal the
 /// exact number of unique objects checked -- never doubled by an
-/// additional `checking_remote.inc(window_len)` per flushed window.
-/// Repeated across several tiny window sizes so no window size can
-/// hide an accidental double-count that only a production-sized
-/// window would happen to mask.
+/// additional batch-sized increment. Repeated across several tiny
+/// in-flight limits so no limit can hide an accidental double-count that
+/// only a production-sized limit would happen to mask.
 #[test]
 fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -363,10 +291,10 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     .unwrap();
 
     // Grow one repository between cases; each operation still checks the
-    // original number of objects across three full windows and a tail.
+    // three times the in-flight limit plus one object.
     let mut seeded = 0;
-    for window in [1usize, 2, 3, 5] {
-        let count = window * 3 + 1;
+    for in_flight in [1usize, 2, 3, 5] {
+        let count = in_flight * 3 + 1;
         let mut paths = Vec::new();
         for i in seeded..count {
             let path = format!("obj-{i}.bin");
@@ -376,13 +304,13 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         add(&repo, &paths, &NoopProgress).unwrap();
         seeded = count;
 
-        let limits = ExecutionLimits::for_test(window, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let config_loads_before = gat_engine::test_support::config_loads();
         let mut desired_op =
             DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
         let selection = Selection::root();
-        let outcome = gat_command::remote_status_with_desired_operation(
+        let outcome = gat_command::test_support::remote_status_with_desired_operation(
             &mut desired_op,
             request(&selection, None, None),
             &progress,
@@ -392,7 +320,7 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         let task = progress.only(ProgressOperation::RemoteStatus);
         assert_eq!(
             task.position, outcome.checked as u64,
-            "window size {window}: final position must equal the exact checked count, \
+            "in-flight limit {in_flight}: final position must equal the exact checked count, \
              never a multiple of it"
         );
         assert_eq!(
@@ -403,30 +331,25 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         assert_eq!(
             gat_engine::test_support::config_loads() - config_loads_before,
             1,
-            "window size {window}: one remote-status operation must load effective config once"
+            "in-flight limit {in_flight}: one remote-status operation must load effective config once"
         );
     }
 }
 
 /// An end-to-end `gat status --remote`,
 /// driven under deliberately tiny positive `ExecutionLimits` over a
-/// selection large enough to span several transfer-planning windows,
-/// with some objects present on the remote and some missing spread
-/// across window boundaries, must still report the exact correct
+/// selection several times the in-flight limit, with some objects present
+/// on the remote and some missing interleaved, must still report the exact
+/// correct
 /// missing set -- the same observable behavior a production-limits
-/// run produces -- proving the bounded-window consolidation preserves
-/// pre-consolidation command output across every window boundary.
+/// run produces.
 #[test]
-fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_windows() {
+fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_refills() {
     use gat_engine::ExecutionLimits;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -436,8 +359,8 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
     .unwrap();
 
     let limits = ExecutionLimits::tiny();
-    let window = limits.transfer.window.get();
-    let count = window * 2 + 1;
+    let in_flight = limits.transfer.in_flight.get();
+    let count = in_flight * 2 + 1;
     let mut paths = Vec::new();
     for i in 0..count {
         let path = format!("obj-{i}.bin");
@@ -449,8 +372,7 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
 
     // After the push, remove every other object's file straight from
     // the remote's storage directory, so "missing from remote"
-    // entries land on both sides of at least one window boundary
-    // rather than all being contiguous.
+    // entries are interleaved with present ones rather than contiguous.
     let expected_missing: std::collections::BTreeSet<usize> =
         (0..count).filter(|i| i % 2 != 0).collect();
     for i in &expected_missing {
@@ -468,7 +390,7 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
     let mut desired_op =
         DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     let selection = Selection::root();
-    let outcome = gat_command::remote_status_with_desired_operation(
+    let outcome = gat_command::test_support::remote_status_with_desired_operation(
         &mut desired_op,
         request(&selection, None, None),
         &NoopProgress,
@@ -491,24 +413,20 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
         .collect();
     assert_eq!(
         reported_missing, expected_missing,
-        "the exact missing set must be correctly reported across every tiny-limits window"
+        "the exact missing set must be reported under tiny limits"
     );
 }
 
 /// The engine scheduler can report results out of input order (covered by
 /// its deterministic reversed-completion unit test). This command-level
-/// test covers the other half of the contract: a concurrent status window
+/// test covers the other half of the contract: a concurrent status check
 /// still emits `missing` in original selection order, never callback order.
 #[test]
 fn remote_status_missing_output_preserves_selection_order_regardless_of_presence_completion_order()
 {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -568,13 +486,9 @@ fn remote_status_missing_output_preserves_selection_order_regardless_of_presence
 fn remote_status_resolves_a_route_only_repository_with_no_default_remote() {
     use gat_core::config::RouteConfig;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
         &repo,
@@ -612,13 +526,9 @@ fn remote_status_resolves_a_route_only_repository_with_no_default_remote() {
 /// surface, not a generic/blank failure.
 #[test]
 fn remote_status_errors_on_a_path_with_no_route_and_no_default_remote() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -642,13 +552,9 @@ fn remote_status_errors_on_a_path_with_no_route_and_no_default_remote() {
 fn remote_status_same_oid_on_two_routes_produces_two_distinct_checks() {
     use gat_core::config::RouteConfig;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let origin_dir = tempfile::tempdir().unwrap();
     let backup_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
@@ -707,13 +613,9 @@ fn remote_status_same_oid_on_two_routes_produces_two_distinct_checks() {
 /// --remote`, mirroring `push_never_opens_a_configured_remote_that_no_object_routes_to`.
 #[test]
 fn remote_status_never_opens_a_configured_remote_that_no_object_routes_to() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
@@ -756,13 +658,9 @@ fn remote_status_never_opens_a_configured_remote_that_no_object_routes_to() {
 /// as `push`/`fetch`'s explicit-name validation.
 #[test]
 fn remote_status_explicit_unknown_remote_name_errors() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let selection = Selection::root();
     let remote = RemoteName::from_string("does-not-exist".to_string());
@@ -786,13 +684,9 @@ fn remote_status_explicit_unknown_remote_name_errors() {
 fn remote_status_explicit_name_overrides_both_paths_configured_routes() {
     use gat_core::config::RouteConfig;
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    opendal::init_default_registry();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
 
     let first_route_dir = tempfile::tempdir().unwrap();
     let second_route_dir = tempfile::tempdir().unwrap();
@@ -889,4 +783,39 @@ fn remote_status_explicit_name_overrides_both_paths_configured_routes() {
         0,
         "b.bin's configured route must never be opened when --remote override wins"
     );
+}
+
+/// An earlier object's presence failure takes precedence over a later walk
+/// failure, and an earlier walk failure over a later object's presence
+/// failure, at every in-flight limit.
+#[test]
+fn remote_status_reports_the_earlier_of_a_walk_and_a_presence_failure() {
+    common::enter_remote_runtime!();
+    let selection = Selection::root();
+    for in_flight in [1, 8] {
+        let status = |files: &[&str]| {
+            let fixture = common::precedence_repo(files);
+            let limits = gat_engine::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let mut desired =
+                DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                    .unwrap();
+            gat_command::test_support::remote_status_with_desired_operation(
+                &mut desired,
+                request(&selection, None, None),
+                &NoopProgress,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let error = status(&["a-bad.bin", "b-good.bin", "m-unrouted.bin"]);
+        assert!(
+            error.contains("bad") && !error.contains("m-unrouted.bin"),
+            "limit {in_flight}: {error}"
+        );
+        let error = status(&["b-good.bin", "m-unrouted.bin", "z-bad.bin"]);
+        assert!(
+            error.contains("m-unrouted.bin"),
+            "limit {in_flight}: {error}"
+        );
+    }
 }

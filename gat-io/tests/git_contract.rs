@@ -256,7 +256,7 @@ fn existing_database_readers_protect_sqlite_sidecars_before_opening() {
             .maintenance()
             .rebuild_database()
             .unwrap();
-        // Model storage from an older Gat version without the self-ignore file.
+        // Model existing storage that lacks the self-ignore file.
         std::fs::remove_file(temp.path().join(".gat/.gitignore")).unwrap();
         let layout = layout(temp.path());
         match reader {

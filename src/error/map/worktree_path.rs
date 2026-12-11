@@ -2,52 +2,70 @@
 
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
+use gat_engine::WorktreePathError;
 
-impl From<gat_engine::WorktreePathError> for Failure {
-    fn from(err: gat_engine::WorktreePathError) -> Self {
-        use gat_engine::WorktreePathError as EngineError;
+pub(super) const STAY_INSIDE_REPOSITORY_HINT: &str =
+    "Pass a path that stays inside the repository root.";
 
-        match &err {
-            EngineError::NotMaterializable { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::PathOutsideRepository,
-                    "Path cannot be represented on this host",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Pass a path that stays inside the repository root."),
-            ),
-            EngineError::SymlinkAncestor { path, .. } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::PathOutsideRepository,
-                    "Path traverses a symlinked ancestor directory",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Remove or replace the symlinked ancestor directory before retrying."),
-            ),
-            EngineError::ForbiddenInfrastructurePath { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidPath,
-                    "This path is gat/git infrastructure and can never be tracked",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint(
-                    "Root `.git`, `.gat`, `gat.lock`, and `gat.yaml` paths can never be tracked.",
-                ),
-            ),
-            EngineError::UnsupportedLeafSymlink { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::UnsupportedFileType,
-                    "This path is a symlink; gat does not track symlinks",
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Pass the symlink's real target instead, if you want gat to track it."),
-            ),
-            EngineError::Io { path, source, .. } => Self::infrastructure(
-                Diagnostic::new(super::io_code(source), "Could not access this path")
-                    .with_subject(UserLine::path(path)),
-                err,
-            ),
-            EngineError::Internal { .. } => Self::internal(err),
+pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::InvalidPath,
+        "This path is gat/git infrastructure and can never be tracked",
+    )
+    .with_hint("Root `.git`, `.gat`, `gat.lock`, and `gat.yaml` paths can never be tracked.")
+}
+
+pub(super) fn symlink_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::UnsupportedFileType,
+        "This path is a symlink; gat does not track symlinks",
+    )
+    .with_hint("Pass the symlink's real target instead, if you want gat to track it.")
+}
+
+/// The diagnostic for a worktree path failure, and with it the failure's one
+/// error code; `None` for an internal invariant failure. The physical host
+/// path of an I/O failure stays technical, like every other physical path.
+fn worktree_path_diagnostic(err: &WorktreePathError) -> Option<Diagnostic> {
+    Some(match err {
+        WorktreePathError::NotMaterializable { path } => Diagnostic::new(
+            ErrorCode::PathOutsideRepository,
+            "Path cannot be represented on this host",
+        )
+        .with_subject(UserLine::path_text(path))
+        .with_hint(STAY_INSIDE_REPOSITORY_HINT),
+        WorktreePathError::SymlinkAncestor { path, .. } => Diagnostic::new(
+            ErrorCode::PathOutsideRepository,
+            "Path traverses a symlinked ancestor directory",
+        )
+        .with_subject(UserLine::path_text(path))
+        .with_hint("Remove or replace the symlinked ancestor directory before retrying."),
+        WorktreePathError::ForbiddenInfrastructurePath { path } => {
+            infrastructure_path_diagnostic().with_subject(UserLine::path_text(path))
+        }
+        WorktreePathError::UnsupportedLeafSymlink { path } => {
+            symlink_diagnostic().with_subject(UserLine::path_text(path))
+        }
+        WorktreePathError::Io { source, .. } => {
+            Diagnostic::new(super::io_code(source), "Could not access this path")
+        }
+        WorktreePathError::Internal { .. } => return None,
+    })
+}
+
+/// The product classification of a worktree path failure.
+pub(super) fn worktree_path_code(err: &WorktreePathError) -> ErrorCode {
+    worktree_path_diagnostic(err).map_or(ErrorCode::Internal, |diagnostic| diagnostic.code())
+}
+
+impl From<WorktreePathError> for Failure {
+    fn from(err: WorktreePathError) -> Self {
+        match worktree_path_diagnostic(&err) {
+            None => Self::internal(err),
+            Some(diagnostic) if matches!(err, WorktreePathError::Io { .. }) => {
+                Self::with_source(diagnostic, err)
+            }
+            Some(diagnostic) => Self::expected(diagnostic),
         }
     }
 }
@@ -57,7 +75,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn io_categories_and_safe_path_context_survive_without_source_text() {
+    fn io_categories_survive_while_the_physical_path_and_source_stay_technical() {
         for (kind, expected) in [
             (
                 std::io::ErrorKind::PermissionDenied,
@@ -71,17 +89,14 @@ mod tests {
         ] {
             let failure: Failure = gat_engine::WorktreePathError::Io {
                 operation: "SENTINEL_OPERATION",
-                path: "unsafe\n\u{1b}[31m.bin".into(),
+                path: "/host/SENTINEL_PATH.bin".into(),
                 source: std::io::Error::new(kind, "SENTINEL_SOURCE"),
             }
             .into();
-            let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), expected);
-            let subject = diagnostic.subject().unwrap();
-            assert!(!subject.contains('\n'));
-            assert!(!subject.contains('\u{1b}'));
-            assert!(!diagnostic.summary().contains("SENTINEL"));
-            assert!(failure.technical_source().is_some());
+            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().subject(), None);
+            super::super::assert_sentinel_hidden_but_retained(&failure, "SENTINEL_SOURCE");
+            super::super::assert_sentinel_hidden(&failure, "SENTINEL_PATH");
         }
     }
 }

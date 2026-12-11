@@ -5,7 +5,8 @@ cache. Preview updates, removals, conflicts, and missing objects before applying
 gat sync --dry-run
 ```
 
-Sync preserves conflicting local edits unless you pass `--force`.
+Sync preserves conflicting local edits unless you pass `--force`. It never
+removes unmanaged data that obstructs a desired path, even with `--force`.
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving conflicts](/concepts/automatic-sync#local-changes-and-conflicts).
 

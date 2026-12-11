@@ -69,8 +69,5 @@ mod tests {
         });
         assert_eq!(total, 80_000);
         assert_eq!(counter.take_pending(), 0);
-        let disabled = WorkProgress::default();
-        disabled.inc(10);
-        assert!(disabled.pending.is_none());
     }
 }

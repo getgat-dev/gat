@@ -1,8 +1,10 @@
-//! Hermetic Git subprocess fixtures shared by every workspace test layer.
+//! Hermetic Git subprocess and filesystem fixtures shared by every workspace
+//! test layer.
 //!
 //! This crate deliberately depends on no Gat crate, allowing `gat-io`,
 //! `gat-engine`, `gat-command`, root tests, benchmarks, and higher-level
-//! fixtures to share one Git process boundary without dependency cycles.
+//! fixtures to share one Git process boundary and one filesystem
+//! permission probe without dependency cycles.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -128,13 +130,14 @@ impl GitCommand {
         self.command
     }
 
+    /// Runs Git and returns its output whatever the exit status.
+    ///
+    /// # Panics
+    /// Panics if Git cannot be started or its output cannot be collected.
     #[allow(
         clippy::must_use_candidate,
         reason = "Running a command is useful even when its output is ignored"
     )]
-    ///
-    /// # Panics
-    /// Panics if Git cannot be started or its output cannot be collected.
     pub fn output(mut self) -> Output {
         self.collect_output()
     }
@@ -145,13 +148,14 @@ impl GitCommand {
             .unwrap_or_else(|error| panic!("running {:?}: {error}", self.command))
     }
 
+    /// Runs Git and requires it to succeed.
+    ///
+    /// # Panics
+    /// Panics if Git cannot be run or exits unsuccessfully.
     #[allow(
         clippy::must_use_candidate,
         reason = "Running a command is useful even when its output is ignored"
     )]
-    ///
-    /// # Panics
-    /// Panics if Git cannot be run or exits unsuccessfully.
     pub fn run(mut self) -> Output {
         let output = self.collect_output();
         assert!(
@@ -165,6 +169,10 @@ impl GitCommand {
     }
 }
 
+/// Runs an isolated Git command in `dir` and requires it to succeed.
+///
+/// # Panics
+/// Panics if Git cannot be run or exits unsuccessfully.
 #[allow(
     clippy::must_use_candidate,
     reason = "Running a command is useful even when its output is ignored"
@@ -202,9 +210,24 @@ pub fn commit_all(dir: &Path, message: &str) {
     run_git(dir, &["commit", "-q", "-m", message]);
 }
 
+/// Whether Unix permission bits actually deny access here. Root (and some
+/// sandboxes) bypass them, so every scenario that needs a `chmod`-based
+/// denial to fail must skip when this returns `false`.
+///
+/// # Panics
+/// Panics if the probe directory cannot be created or its mode changed.
+#[cfg(unix)]
 #[must_use]
-pub fn command(dir: &Path, args: &[&str]) -> Command {
-    GitCommand::new(dir, args).into_command()
+pub fn permission_denial_is_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::tempdir().expect("creating permission probe");
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555))
+        .expect("making the probe read-only");
+    let blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("restoring probe permissions");
+    blocked
 }
 
 #[cfg(test)]

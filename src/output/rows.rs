@@ -8,7 +8,6 @@
 use super::layout::DetailMode;
 use crate::error::UserProblem;
 use crate::presentation::UserLine;
-use std::error::Error as StdError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageKind {
@@ -52,7 +51,6 @@ impl Message {
 /// maps to one short symbol and one semantic color, so meaning survives
 /// with color stripped -- the symbols alone must remain unambiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Keep the full shared status vocabulary available.
 pub enum ListStatus {
     /// → cyan: about to happen / in progress.
     Pending,
@@ -68,31 +66,19 @@ pub enum ListStatus {
     Modified,
     /// D red: a removed item.
     Deleted,
-    /// R cyan: a renamed item.
-    Renamed,
-    /// C cyan: a copied item.
-    Copied,
-    /// ? yellow: not tracked/known.
-    Untracked,
-    /// i dim: excluded/ignored on purpose.
-    Ignored,
     /// ! red: needs attention before proceeding.
     Conflict,
     /// . dim: intentionally not processed.
     Skipped,
 }
 
-/// Approved row detail with an optional compact annotation and retained problem.
-/// Problem summaries keep their prose and identity boundaries through composition;
-/// their private technical sources remain available for inspection but never display.
-#[derive(Clone, Debug)]
+/// Approved row detail with an optional compact annotation. Problem summaries
+/// keep their prose and identity boundaries through composition; a problem's
+/// private technical source is never part of the detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowDetail {
     rendered: UserLine,
     annotation: Option<UserLine>,
-    /// Retain the mapped problem for technical-source inspection in tests.
-    /// Both display variants use approved text; neither formats this source.
-    #[cfg_attr(not(test), allow(dead_code))]
-    problem: Option<UserProblem>,
 }
 
 impl RowDetail {
@@ -109,12 +95,6 @@ impl RowDetail {
         }
     }
 
-    /// Full approved text for test assertions; renderers use `display_line()`.
-    #[cfg(test)]
-    pub(crate) const fn as_str(&self) -> &str {
-        self.rendered.as_str()
-    }
-
     /// The approved [`UserLine`] itself, for renderers that must carry
     /// the type guarantee all the way to the terminal instead of
     /// unwrapping to `&str` early.
@@ -128,7 +108,6 @@ impl RowDetail {
         Self {
             annotation: None,
             rendered: UserLine::authored(text),
-            problem: None,
         }
     }
 
@@ -138,25 +117,12 @@ impl RowDetail {
         Self {
             annotation: None,
             rendered: message,
-            problem: None,
         }
-    }
-
-    /// The retained technical source, if this detail was built from a
-    /// source-bearing `UserProblem` -- `pub(crate)` only, for tests, mirroring
-    /// [`UserProblem::technical_source`]'s own visibility and never used
-    /// to build user-facing text.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn technical_source(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
-        self.problem
-            .as_ref()
-            .and_then(UserProblem::technical_source)
     }
 
     /// Composes a `prefix`/`suffix` around `problem`'s summary (e.g.
     /// `RowDetail::composed("disabled (", problem, ")")` renders as
-    /// `"disabled (<problem summary>)"`) without ever discarding
-    /// `problem`'s own retained technical source. `prefix` takes
+    /// `"disabled (<problem summary>)"`). `prefix` takes
     /// `impl Into<UserLine>`, so a static authored literal and an
     /// already-composed dynamic [`UserLine`] both work naturally.
     /// `suffix` stays a `&'static str` literal since every call site's
@@ -175,26 +141,13 @@ impl RowDetail {
                 problem.summary_line().clone(),
                 UserLine::authored(suffix),
             ]),
-            problem: Some(problem),
         }
     }
 }
-
-impl PartialEq for RowDetail {
-    fn eq(&self, other: &Self) -> bool {
-        self.rendered == other.rendered && self.annotation == other.annotation
-    }
-}
-
-impl Eq for RowDetail {}
 
 impl From<UserProblem> for RowDetail {
     fn from(problem: UserProblem) -> Self {
-        Self {
-            annotation: None,
-            rendered: problem.summary_line().clone(),
-            problem: Some(problem),
-        }
+        Self::message(problem.summary_line().clone())
     }
 }
 
@@ -281,7 +234,7 @@ mod tests {
         }
     }
 
-    impl StdError for DistinctiveTechnicalError {}
+    impl std::error::Error for DistinctiveTechnicalError {}
 
     const SENTINEL: &str = "sqlite: disk I/O error at offset 0x4f2c (os error 13)";
 
@@ -313,13 +266,12 @@ mod tests {
             ]
         );
         for detail in [direct, composed] {
-            assert!(!detail.as_str().contains(SENTINEL));
-            assert_eq!(detail.technical_source().unwrap().to_string(), SENTINEL);
+            assert!(!detail.line().as_str().contains(SENTINEL));
         }
     }
 
     #[test]
-    fn row_detail_from_a_source_bearing_user_problem_retains_the_source_after_cloning() {
+    fn row_detail_keeps_both_display_variants_after_cloning() {
         let problem = crate::error::map::problem::with_source_for_test(
             "disk unreadable",
             DistinctiveTechnicalError(SENTINEL),
@@ -335,26 +287,22 @@ mod tests {
                 detail.display_line(DetailMode::Full).as_str(),
                 "desired (disk unreadable)"
             );
-            let source = detail
-                .technical_source()
-                .expect("both variants retain the technical source");
-            assert_eq!(source.to_string(), SENTINEL);
         }
     }
 
     #[test]
-    fn row_detail_rendering_never_exposes_the_retained_technical_source() {
+    fn row_detail_rendering_never_exposes_the_problem_technical_source() {
         let problem = crate::error::map::problem::with_source_for_test(
             "disk unreadable",
             DistinctiveTechnicalError(SENTINEL),
         );
         let detail = RowDetail::composed("desired (", problem, ")");
-        assert!(!detail.as_str().contains(SENTINEL));
-        assert_eq!(detail.as_str(), "desired (disk unreadable)");
+        assert!(!detail.line().as_str().contains(SENTINEL));
+        assert_eq!(detail.line().as_str(), "desired (disk unreadable)");
     }
 
     #[test]
-    fn row_detail_composed_with_a_dynamic_prefix_retains_the_source_and_sanitizes_the_prefix() {
+    fn row_detail_composed_with_a_dynamic_prefix_sanitizes_the_prefix() {
         let problem = crate::error::map::problem::with_source_for_test(
             "object corrupt",
             DistinctiveTechnicalError(SENTINEL),
@@ -364,18 +312,11 @@ mod tests {
             UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m: "),
         ]);
         let detail = RowDetail::composed(prefix, problem, "");
-        assert!(!detail.as_str().contains('\x1b'));
-        assert!(!detail.as_str().contains(SENTINEL));
-        let source = detail
-            .technical_source()
-            .expect("RowDetail::composed must retain the UserProblem's technical source");
-        assert_eq!(source.to_string(), SENTINEL);
-    }
-
-    #[test]
-    fn row_detail_from_plain_text_has_no_technical_source() {
-        let detail = RowDetail::authored("already valid");
-        assert!(detail.technical_source().is_none());
-        assert_eq!(detail.as_str(), "already valid");
+        assert!(!detail.line().as_str().contains('\x1b'));
+        assert!(!detail.line().as_str().contains(SENTINEL));
+        assert_eq!(
+            detail.line().as_str(),
+            "repair of object abc123 failed: \\u{1b}[31minjected\\u{1b}[0m: object corrupt"
+        );
     }
 }

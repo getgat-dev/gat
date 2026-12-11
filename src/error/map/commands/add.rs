@@ -13,7 +13,11 @@ impl From<AddError> for Failure {
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::compose([
                         UserLine::authored("run `"),
-                        UserLine::compose([UserLine::authored("git rm --cached "), UserLine::gat_path(path)]).unbroken(),
+                        UserLine::compose([
+                            UserLine::authored("git rm --cached "),
+                            UserLine::gat_path(path),
+                        ])
+                        .unbroken(),
                         UserLine::authored("` first if you want gat to manage it"),
                     ])),
             ),
@@ -21,41 +25,56 @@ impl From<AddError> for Failure {
                 Diagnostic::new(ErrorCode::Conflict, "This path is ignored by git")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(
-                        "adjust the ignore rule (or its precedence), or pass --force, if you want gat to track it",
+                        "adjust the ignore rule (or its precedence), or pass --force, if you \
+                         want gat to track it",
                     ),
             ),
             AddError::IgnoredByGatignore { ref path } => Self::expected(
                 Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
                     .with_subject(UserLine::gat_path(path))
-                    .with_hint("edit .gatignore first if you want gat to track it (or pass --force)"),
+                    .with_hint(
+                        "edit .gatignore first if you want gat to track it (or pass --force)",
+                    ),
             ),
             AddError::MountOwned(source) => source.into(),
             AddError::Path(source) => source.into(),
             AddError::Lexical(source) => source.into(),
             AddError::UnsupportedFileType { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::UnsupportedFileType, "This file type is not supported")
-                    .with_subject(UserLine::gat_path(path))
-                    .with_hint("gat only tracks regular files and directories of them"),
+                Diagnostic::new(
+                    ErrorCode::UnsupportedFileType,
+                    "This file type is not supported",
+                )
+                .with_subject(UserLine::gat_path(path))
+                .with_hint("gat only tracks regular files and directories of them"),
             ),
             AddError::NoMatch { ref pattern } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidArgumentValue, "This pattern matched no files")
-                    .with_subject(UserLine::identifier(pattern.as_str())),
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "This pattern matched no files",
+                )
+                .with_subject(UserLine::identifier(pattern.as_str())),
             ),
             AddError::Glob(source) => source.into(),
             AddError::Config(source) => (*source).into(),
             AddError::PathPolicy(source) => source.into(),
             AddError::RepositoryState(source) => (*source).into(),
             AddError::RepositoryMutation(source) => {
-                let published = matches!(*source,
+                let published = matches!(
+                    *source,
                     gat_engine::RepositoryMutationError::RecordMaterialized { .. }
-                    | gat_engine::RepositoryMutationError::RegenerateExcludes { .. });
-                let mut failure = Self::from(*source);
-                if published {
-                    *failure.diagnostic = failure.diagnostic.with_detail(
-                        "The added paths were already published to gat.lock; tracking completed but metadata cleanup is incomplete.");
+                        | gat_engine::RepositoryMutationError::RegenerateExcludes { .. }
+                );
+                let failure = Self::from(*source);
+                if !published {
+                    return failure;
                 }
-                failure
-            },
+                failure.map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(
+                        "The added paths were already published to gat.lock; tracking completed \
+                         but metadata cleanup is incomplete.",
+                    )
+                })
+            }
         }
     }
 }

@@ -6,7 +6,7 @@ use gat_engine::{HistoryError, HistoryErrorKind};
 
 impl From<gat_core::history::ReversedTimeWindow> for Failure {
     fn from(err: gat_core::history::ReversedTimeWindow) -> Self {
-        Self::expected_with_source(
+        Self::with_source(
             Diagnostic::new(
                 ErrorCode::InvalidArgumentValue,
                 "The history start date must not be later than the end date",
@@ -17,46 +17,55 @@ impl From<gat_core::history::ReversedTimeWindow> for Failure {
     }
 }
 
+pub(super) fn open_repository_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::RepositoryUnavailable,
+        "Could not open the git repository",
+    )
+}
+
+pub(super) fn unresolved_revision_diagnostic(revision: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::InvalidArgumentValue,
+        "Could not resolve that revision",
+    )
+    .with_subject(UserLine::identifier(revision))
+    .with_hint("Check the revision/branch/tag name and try again.")
+}
+
+pub(super) fn invalid_lock_snapshot_diagnostic(label: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::ObjectCorrupt,
+        "A persisted gat.lock is not valid",
+    )
+    .with_subject(UserLine::identifier(label))
+    .with_hint("This revision's gat.lock was written by an incompatible tool or is corrupt.")
+}
+
 impl From<HistoryError> for Failure {
     fn from(err: HistoryError) -> Self {
         match err.kind() {
             HistoryErrorKind::InvalidDate => {
-                let input = err.subject().to_string();
-                Self::infrastructure(
-                    Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
-                        "That date could not be parsed",
-                    )
-                    .with_subject(UserLine::identifier(&input)),
-                    err,
+                let diagnostic = Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "That date could not be parsed",
                 )
+                .with_subject(UserLine::identifier(err.subject()));
+                Self::with_source(diagnostic, err)
             }
             HistoryErrorKind::OpenRepository => {
-                let diagnostic = Diagnostic::new(
-                    ErrorCode::RepositoryUnavailable,
-                    "Could not open the git repository",
-                );
-                let diagnostic = if let Some(root) = err.root() {
-                    diagnostic.with_subject(UserLine::path(root))
-                } else {
-                    diagnostic
+                let diagnostic = match err.root() {
+                    Some(root) => open_repository_diagnostic().with_subject(UserLine::path(root)),
+                    None => open_repository_diagnostic(),
                 };
-                Self::infrastructure(diagnostic, err)
+                Self::with_source(diagnostic, err)
             }
             HistoryErrorKind::RevisionResolution => {
-                let revision = err.subject().to_string();
-                Self::infrastructure(
-                    Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
-                        "Could not resolve that revision",
-                    )
-                    .with_subject(UserLine::identifier(&revision))
-                    .with_hint("Check the revision/branch/tag name and try again."),
-                    err,
-                )
+                let diagnostic = unresolved_revision_diagnostic(err.subject());
+                Self::with_source(diagnostic, err)
             }
             HistoryErrorKind::Traversal | HistoryErrorKind::UnsupportedHashKind => {
-                Self::infrastructure(
+                Self::with_source(
                     Diagnostic::new(
                         ErrorCode::GitOperationFailed,
                         "Could not read the repository's commit history",
@@ -65,19 +74,8 @@ impl From<HistoryError> for Failure {
                 )
             }
             HistoryErrorKind::InvalidLockSnapshot => {
-                let label = err.subject().to_string();
-                Self::expected_with_source(
-                    Diagnostic::new(
-                        ErrorCode::ObjectCorrupt,
-                        "A persisted gat.lock is not valid",
-                    )
-                    .with_subject(UserLine::identifier(&label))
-                    .with_hint(
-                        "This revision's gat.lock was written by an incompatible tool or is \
-                         corrupt.",
-                    ),
-                    err,
-                )
+                let diagnostic = invalid_lock_snapshot_diagnostic(err.subject());
+                Self::with_source(diagnostic, err)
             }
         }
     }
@@ -106,9 +104,7 @@ mod tests {
     #[test]
     fn repository_open_failure_uses_the_production_history_chain() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         let error = repo
             .visit_history_commits::<HistoryError>(
                 &gat_core::history::HistorySelection::default(),
@@ -145,5 +141,69 @@ mod tests {
                 .is_some(),
             "the I/O history error must retain the physical Git open failure"
         );
+    }
+
+    /// A ref whose target object is missing fails history traversal; the
+    /// ref name the reader quotes in its technical text is not rendered.
+    #[test]
+    fn traversal_failure_hides_the_dangling_ref_but_retains_it() {
+        const SENTINEL: &str = "SENTINEL-history-dangling-ref";
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        std::fs::write(
+            tmp.path().join(".git/refs/heads").join(SENTINEL),
+            format!("{}\n", "0123456789".repeat(4)),
+        )
+        .unwrap();
+        let repo = ::test_support::repository(tmp.path());
+        let error = repo
+            .visit_history_commits::<HistoryError>(
+                &gat_core::history::HistorySelection::conservative_default(),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), HistoryErrorKind::Traversal);
+        let failure = Failure::from(error);
+
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not read the repository's commit history"
+        );
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    /// A historical `gat.lock` blob that is not UTF-8 names the snapshot,
+    /// while the decoder's explanation stays technical.
+    #[test]
+    fn invalid_historical_lock_names_the_snapshot_and_hides_the_decoder_detail() {
+        const TECHNICAL: &str = "not valid UTF-8";
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let mut lock = format!("{}\n", gat_core::lock::VERSION).into_bytes();
+        lock.extend_from_slice("a".repeat(64).as_bytes());
+        lock.extend_from_slice(b"\t\xffbad.bin\n");
+        tmp.write("gat.lock", lock);
+        tmp.commit_all("invalid lock");
+        let repo = ::test_support::repository(tmp.path());
+        let error = repo
+            .visit_history_lock_entries::<Box<dyn std::error::Error + Send + Sync>>(
+                &gat_core::history::HistorySelection::conservative_default(),
+                |_| true,
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .downcast::<HistoryError>()
+            .expect("an undecodable lock blob is a history failure");
+        assert_eq!(error.kind(), HistoryErrorKind::InvalidLockSnapshot);
+        let label = error.subject().to_owned();
+        assert!(label.starts_with("gat.lock blob "), "{label}");
+        let failure = Failure::from(*error);
+
+        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "A persisted gat.lock is not valid"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some(label.as_str()));
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, TECHNICAL);
     }
 }

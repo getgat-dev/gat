@@ -1,30 +1,17 @@
 //! Typed execution-resource limits. Public network settings derive every remote
-//! concurrency bound; internal memory windows remain subsystem-owned.
+//! concurrency bound; internal memory bounds remain subsystem-owned.
 //!
-//! Memory windows bound transfer obligations, repair objects and reconciliation
-//! actions independently of network concurrency. Retuning these windows must
-//! not change request admission, and they remain separate from the storage
+//! Memory bounds limit in-flight transfer obligations and reconciliation
+//! actions independently of network concurrency. Retuning them must not
+//! change request admission, and they remain separate from the storage
 //! layer's verification windows and proof transaction chunks. Global and
 //! per-remote admission limits derive together from the public request budget.
 //!
-//! Every field is a [`NonZeroUsize`]: each one
-//! is used somewhere as a `.chunks(n)`/`Semaphore::new(n)` divisor or
-//! capacity where a `0` would either panic or silently mean "unbounded" to
-//! one consumer and "nothing runs" to another. Making zero unrepresentable
-//! at the type level in the public fields removes
-//! the need for scattered `.max(1)` normalization at every call site that
-//! would otherwise have to defend against a caller-supplied zero.
-//!
-//! Fields are grouped by resource domain:
-//! [`TransferLimits`], [`SyncLimits`], [`RemoteLimits`]. With several
-//! identically-typed `NonZeroUsize` fields, a flat struct/constructor
-//! invites accidentally swapping two positional arguments of the same
-//! type (e.g. passing `remote_per_remote` where `remote_global` was
-//! meant); grouping by domain both makes such a swap a type error across
-//! groups and lets each consumer (the transfer/repair windowing code, the
-//! sync reconciliation loop, the remote executor) depend on only the
-//! narrow sub-struct it actually uses, while `Session` still keeps one
-//! top-level immutable `ExecutionLimits` value.
+//! Every field is a [`NonZeroUsize`] because each is used as a chunk size or
+//! semaphore capacity, where zero would panic or mean "nothing runs".
+//! Fields are grouped by resource domain ([`TransferLimits`], [`SyncLimits`],
+//! [`RemoteLimits`]) so identically typed bounds cannot be swapped across
+//! domains and each consumer depends only on the group it uses.
 use std::num::NonZeroUsize;
 
 /// Maximum blocking transfer tasks admitted by one operation. This overlaps
@@ -33,15 +20,16 @@ use std::num::NonZeroUsize;
 /// capacity for its blocking pool to avoid a second, smaller worker ceiling.
 pub const LOCAL_TRANSFER_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
-/// How many transfer obligations (push upload / fetch download / repair)
-/// or repair oids an operation windows through the object cache / remote
-/// executor at once, before flushing that window and moving on to the
-/// next.
+/// Bounds on streamed transfer coordination (push, fetch, remote status).
+/// Repair attempts a caller-supplied list instead: what it retains is
+/// proportional to that list, and it persists proofs in bounded batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferLimits {
-    /// Shared bound for transfer and repair windows. Both operations use the
-    /// same limit and remain independently bounded from other resources.
-    pub window: NonZeroUsize,
+    /// How many admitted obligations a transfer coordinator retains at once:
+    /// the span from the oldest unfinished obligation to the newest admitted
+    /// one. The selection walk admits another obligation whenever the oldest
+    /// ones retire, so this bounds retained metadata, not remote concurrency.
+    pub in_flight: NonZeroUsize,
 }
 
 /// Independently-tunable sync/reconciliation resource bounds.
@@ -153,17 +141,17 @@ impl Default for ExecutionLimits {
 }
 
 impl ExecutionLimits {
-    /// Test fixture convenience for window and concurrency bounds. Production
+    /// Test fixture convenience for memory and concurrency bounds. Production
     /// callers customize the named, nonzero fields instead. The global budget
     /// independently caps aggregate work, including when a per-remote limit
     /// is larger than the global limit.
     ///
     /// # Panics
-    /// Panics if any window or concurrency limit is zero.
+    /// Panics if any memory or concurrency limit is zero.
     #[must_use]
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
-        transfer_window: usize,
+        transfer_in_flight: usize,
         sync_dirty_window: usize,
         sync_merge_window: usize,
         remote_global: usize,
@@ -171,8 +159,8 @@ impl ExecutionLimits {
     ) -> Self {
         Self {
             transfer: TransferLimits {
-                window: NonZeroUsize::new(transfer_window)
-                    .expect("transfer_window must be positive"),
+                in_flight: NonZeroUsize::new(transfer_in_flight)
+                    .expect("transfer_in_flight must be positive"),
             },
             sync: SyncLimits {
                 dirty_window: NonZeroUsize::new(sync_dirty_window)
@@ -198,18 +186,18 @@ impl ExecutionLimits {
     }
 
     /// # Panics
-    /// Panics if any window size is zero.
+    /// Panics if any memory bound is zero.
     #[must_use]
     const fn with_remote_limits(
-        transfer_window: usize,
+        transfer_in_flight: usize,
         sync_dirty_window: usize,
         sync_merge_window: usize,
         remote: RemoteLimits,
     ) -> Self {
         Self {
             transfer: TransferLimits {
-                window: NonZeroUsize::new(transfer_window)
-                    .expect("transfer_window must be positive"),
+                in_flight: NonZeroUsize::new(transfer_in_flight)
+                    .expect("transfer_in_flight must be positive"),
             },
             sync: SyncLimits {
                 dirty_window: NonZeroUsize::new(sync_dirty_window)
@@ -221,14 +209,8 @@ impl ExecutionLimits {
         }
     }
 
-    /// Production defaults for each resource limit.
-    #[must_use]
-    pub fn production() -> Self {
-        Self::default()
-    }
-
     /// Deliberately tiny limits for structural tests that need to force
-    /// multiple windows / concurrency bounds without huge fixtures.
+    /// repeated refills / concurrency bounds without huge fixtures.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[allow(
@@ -295,9 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn production_defaults_match_the_configured_defaults() {
-        let limits = ExecutionLimits::production();
-        assert_eq!(limits.transfer.window.get(), 1024);
+    fn default_limits_match_the_configured_defaults() {
+        let limits = ExecutionLimits::default();
+        assert_eq!(limits.transfer.in_flight.get(), 1024);
         assert_eq!(limits.sync.dirty_window.get(), 10_000);
         assert_eq!(limits.sync.merge_window.get(), 4096);
         assert_eq!(limits.remote.presence.global.get(), 256);
@@ -310,21 +292,20 @@ mod tests {
     #[test]
     fn tiny_limits_are_small_and_distinct_per_field() {
         let limits = ExecutionLimits::tiny();
-        assert!(limits.transfer.window < ExecutionLimits::production().transfer.window);
+        assert!(limits.transfer.in_flight < ExecutionLimits::default().transfer.in_flight);
         assert!(limits.remote.presence.global.get() >= 1);
         assert!(limits.remote.presence.per_remote.get() >= 1);
         assert!(limits.remote.transfer.global.get() >= 1);
         assert!(limits.remote.transfer.per_remote.get() >= 1);
         assert!(
-            limits.remote.physical_requests
-                < ExecutionLimits::production().remote.physical_requests
+            limits.remote.physical_requests < ExecutionLimits::default().remote.physical_requests
         );
         assert!(GcLimits::default().repository_concurrency.get() >= 1);
     }
 
     #[test]
-    #[should_panic(expected = "transfer_window must be positive")]
-    fn fixture_rejects_a_zero_transfer_window_instead_of_silently_normalizing_it() {
+    #[should_panic(expected = "transfer_in_flight must be positive")]
+    fn fixture_rejects_a_zero_transfer_in_flight_limit_instead_of_silently_normalizing_it() {
         let _ = ExecutionLimits::for_test(0, 2, 2, 2, 1);
     }
 
@@ -332,85 +313,5 @@ mod tests {
     #[should_panic(expected = "remote_presence_per_remote must be positive")]
     fn fixture_rejects_a_zero_remote_per_remote_limit_instead_of_silently_normalizing_it() {
         let _ = ExecutionLimits::for_test(2, 2, 2, 2, 0);
-    }
-
-    /// Every
-    /// non-test call site of `ExecutionLimits::production()` in `src/` must
-    /// be either the one place a top-level operation session is actually
-    /// constructed ([`super::session::Session::new`]) or
-    /// a standalone, session-free entry point that has no
-    /// `Session`/`Operation` to source limits from at all
-    /// (`engine::workspace::sync::plan::plan`). A production call site that constructs
-    /// its own `ExecutionLimits::production()` *after* a session already
-    /// exists for the same operation would silently duplicate/diverge from
-    /// the session's own resolved limits -- this test greps the whole
-    /// source tree for `ExecutionLimits::production()` call sites and
-    /// fails if a new, unreviewed one appears outside the known-allowed
-    /// list, forcing a human to explicitly extend the allowlist (and think
-    /// about why) rather than silently growing a second source of limits.
-    #[test]
-    fn production_limits_are_constructed_only_at_known_session_free_or_session_construction_sites()
-    {
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("gat-engine is a workspace member");
-        let allowed_non_test_sites: &[&str] = &[
-            // The one production session-construction site.
-            "gat-engine/src/session.rs",
-            // Session-free standalone entry points/diagnostics that have no
-            // Session to source limits from.
-            "gat-engine/src/workspace/sync/plan.rs",
-        ];
-        let mut offending_files: Vec<String> = Vec::new();
-        for source_dir in [
-            workspace_root.join("src"),
-            workspace_root.join("gat-engine/src"),
-        ] {
-            for entry in walk_rs_files(&source_dir) {
-                let relative = entry
-                    .strip_prefix(workspace_root)
-                    .unwrap_or(&entry)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let relative = relative.trim_start_matches('/');
-                let contents = std::fs::read_to_string(&entry).unwrap_or_default();
-                if !contents.contains("ExecutionLimits::production()") {
-                    continue;
-                }
-                if relative == "gat-engine/src/limits.rs" {
-                    // This module's own definition/tests.
-                    continue;
-                }
-                if allowed_non_test_sites.contains(&relative) {
-                    continue;
-                }
-                offending_files.push(relative.to_string());
-            }
-        }
-        assert!(
-            offending_files.is_empty(),
-            "unexpected ExecutionLimits::production() call site(s) outside the \
-             known session-construction/session-free allowlist: {offending_files:?} \
-             -- either route this call site through an existing Session/ \
-             Operation instead, or add it to `allowed_non_test_sites` with a \
-             comment explaining why it has no session to read limits from"
-        );
-    }
-
-    #[cfg(test)]
-    fn walk_rs_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return out;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                out.extend(walk_rs_files(&path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                out.push(path);
-            }
-        }
-        out
     }
 }

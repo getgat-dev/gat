@@ -8,8 +8,8 @@
 //! has no `indicatif`/terminal dependency -- rendering (styles, TTY
 //! detection, terminal width, the concrete `indicatif`-backed
 //! reporters, and any redaction of security-sensitive values) lives in
-//! the root `gat` crate's `output::progress` module. `commands/**` must
-//! only ever depend on this protocol, never on the root renderer.
+//! the root `gat` crate's `output::progress` module. Command and engine
+//! code depend only on this protocol, never on the root renderer.
 //!
 //! ## Architectural rules
 //!
@@ -61,7 +61,7 @@ pub enum ProgressOperation {
     DiscoveringFiles,
     /// Resolving a user-selected set of objects/history.
     ResolvingSelection,
-    /// Hashing file(s) (e.g. `gat add` on a directory).
+    /// Hashing files (e.g. `gat add` on a directory).
     Hashing,
     /// Downloading missing objects from a remote (e.g. `gat fetch`).
     Fetching,
@@ -235,9 +235,9 @@ pub enum ProgressUnit {
 /// pre-counted/pre-materialized/internal-window value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgressSpec {
-    pub(crate) operation: ProgressOperation,
-    pub(crate) unit: Option<ProgressUnit>,
-    pub(crate) total: Option<u64>,
+    operation: ProgressOperation,
+    unit: Option<ProgressUnit>,
+    total: Option<u64>,
 }
 
 impl ProgressSpec {
@@ -295,12 +295,9 @@ impl ProgressSpec {
 
 /// The narrow capability a concrete renderer supplies for one running
 /// logical task: item increments, activity updates, and a finish
-/// signal. Implemented by the root crate's indicatif-backed task, its
-/// own test doubles -- never named
-/// directly by command code, only reached through [`ProgressHandle`]/
-/// [`ProgressTask`]. Kept `pub` (rather than `pub(crate)`) because
-/// concrete implementations necessarily live in the root `gat` crate,
-/// a separate workspace member.
+/// signal. Implemented by the root crate's indicatif-backed task and test
+/// doubles; command code reaches it only through [`ProgressHandle`]/
+/// [`ProgressTask`].
 pub trait ActivityBackend: Send + Sync {
     /// Whether this backend consumes progress, including test observers.
     fn is_enabled(&self) -> bool {
@@ -371,11 +368,8 @@ pub struct ProgressTask {
 }
 
 impl ProgressTask {
-    /// Construct a task from a concrete backend -- only
-    /// [`ProgressReporter`] implementations (in the root crate's
-    /// `output::progress` and its own test doubles) call this. Kept
-    /// `pub` (rather than `pub(crate)`) for the same cross-crate reason
-    /// as [`ActivityBackend`].
+    /// Construct a task from a concrete backend. Only [`ProgressReporter`]
+    /// implementations call this.
     pub fn from_backend(backend: std::sync::Arc<dyn ActivityBackend>) -> Self {
         Self {
             handle: ProgressHandle {
@@ -444,12 +438,13 @@ pub trait ProgressReporter: Send + Sync {
     fn finish_all(&self) {}
 }
 
-/// A progress-tracked step for a closure that already returns a concrete
-/// typed `Result<T, E>` rather than `anyhow::Result<T>` -- lets a fully
-/// migrated command or engine capability keep its own typed error
-/// end-to-end through the step, instead of round-tripping through
-/// `anyhow::Error` and recovering it afterwards via a downcast bridge.
-pub fn with_progress_typed<T, E>(
+/// Runs `f` inside one progress task for `spec`, finishing the task when `f`
+/// returns (the task's `Drop` also finishes it on error).
+///
+/// # Errors
+///
+/// Returns `f`'s error unchanged.
+pub fn with_progress<T, E>(
     progress: &dyn ProgressReporter,
     spec: ProgressSpec,
     f: impl FnOnce(&ProgressTask) -> std::result::Result<T, E>,
@@ -551,8 +546,7 @@ mod tests {
             ProgressUnit::Files,
             Some(3),
         ));
-        assert!(task.handle.backend.is_none());
-        assert!(task.handle().backend.is_none());
+        assert!(!task.handle().is_enabled());
         task.inc(1);
         task.set_activity(ProgressActivity::CheckingReuseStatus);
         let handle = task.handle();

@@ -264,9 +264,7 @@ mod tests {
 
     fn repository() -> (tempfile::TempDir, Repository) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(temp.path().to_path_buf());
+        let repo = crate::test_harness::repository(temp.path());
         (temp, repo)
     }
 

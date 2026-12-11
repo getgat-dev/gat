@@ -2,7 +2,7 @@
 
 use crate::limits::RemoteConcurrency;
 use crate::remote_catalog::RemoteId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -15,10 +15,67 @@ struct Usage {
     bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Waiter {
+    ticket: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
 struct State {
     total: Usage,
     remotes: HashMap<RemoteId, Usage>,
-    waiting: VecDeque<(RemoteId, usize)>,
+    waiting: HashMap<RemoteId, Waiter>,
+    eligible: BTreeSet<u64>,
+    next_ticket: u64,
+}
+
+impl State {
+    fn has_remote_room(&self, remote: RemoteId, bytes: usize, limits: RemoteConcurrency) -> bool {
+        self.remotes.get(&remote).is_none_or(|usage| {
+            usage.jobs < limits.per_remote.get() && usage.bytes + bytes <= REMOTE_BYTES
+        })
+    }
+
+    fn update_eligibility(&mut self, remote: RemoteId, limits: RemoteConcurrency) {
+        let Some(waiter) = self.waiting.get(&remote) else {
+            return;
+        };
+        if self.has_remote_room(remote, waiter.bytes, limits) {
+            self.eligible.insert(waiter.ticket);
+        } else {
+            self.eligible.remove(&waiter.ticket);
+        }
+    }
+
+    /// Registers or updates `remote`'s queue head and returns its ticket.
+    fn enqueue(&mut self, remote: RemoteId, bytes: usize, limits: RemoteConcurrency) -> u64 {
+        let next_ticket = &mut self.next_ticket;
+        let waiter = self.waiting.entry(remote).or_insert_with(|| {
+            let ticket = *next_ticket;
+            *next_ticket += 1;
+            Waiter { ticket, bytes }
+        });
+        // An error frontier can replace this remote's pending head. Changing
+        // one remote's queue head or lease count changes only its own
+        // eligibility. Locally blocked waiters keep their tickets so they
+        // resume their original place as soon as their own capacity is free.
+        waiter.bytes = bytes;
+        let ticket = waiter.ticket;
+        self.update_eligibility(remote, limits);
+        ticket
+    }
+
+    fn remove_waiter(&mut self, remote: RemoteId) -> bool {
+        let Some(waiter) = self.waiting.remove(&remote) else {
+            return false;
+        };
+        self.eligible.remove(&waiter.ticket);
+        if self.waiting.is_empty() {
+            self.next_ticket = 0;
+        }
+        true
+    }
 }
 
 pub(super) struct Admission {
@@ -44,6 +101,7 @@ impl Drop for TransferLease {
         if remote.jobs == 0 {
             state.remotes.remove(&self.remote);
         }
+        state.update_eligibility(self.remote, self.admission.limits);
         drop(state);
         self.admission.changed.notify_waiters();
     }
@@ -56,9 +114,7 @@ impl Admission {
 
     pub(super) fn forget_waiter(&self, remote: RemoteId) {
         let mut state = self.state.lock().unwrap();
-        let before = state.waiting.len();
-        state.waiting.retain(|(id, _)| *id != remote);
-        let removed = state.waiting.len() != before;
+        let removed = state.remove_waiter(remote);
         drop(state);
         if removed {
             self.changed.notify_waiters();
@@ -75,38 +131,29 @@ impl Admission {
             "prepared transfer must fit per-remote capacity"
         );
         let mut state = self.state.lock().unwrap();
-        if let Some((_, cost)) = state.waiting.iter_mut().find(|(id, _)| *id == remote) {
-            // An error frontier can replace this remote's pending queue head.
-            *cost = bytes;
-        } else {
-            state.waiting.push_back((remote, bytes));
+        let global_room = state.total.jobs < self.limits.global.get()
+            && state.total.bytes + bytes <= GLOBAL_BYTES;
+        let uncontended = state.waiting.is_empty()
+            && global_room
+            && state.has_remote_room(remote, bytes, self.limits);
+        if !uncontended {
+            // The oldest locally eligible waiter owns the next global
+            // opportunity while its full payload reservation cannot yet fit.
+            let ticket = state.enqueue(remote, bytes, self.limits);
+            if state.eligible.first() != Some(&ticket) || !global_room {
+                return None;
+            }
+            state.remove_waiter(remote);
         }
-        // Only a remote with local room can reserve the next global opportunity.
-        // Keeping its place while global capacity drains prevents small jobs
-        // from continually overtaking a large reservation.
-        let eligible = state
-            .waiting
-            .iter()
-            .find(|(id, cost)| {
-                state.remotes.get(id).is_none_or(|usage| {
-                    usage.jobs < self.limits.per_remote.get() && usage.bytes + cost <= REMOTE_BYTES
-                })
-            })
-            .copied();
-        if eligible != Some((remote, bytes))
-            || state.total.jobs >= self.limits.global.get()
-            || state.total.bytes + bytes > GLOBAL_BYTES
-        {
-            return None;
-        }
-        state.waiting.retain(|(id, _)| *id != remote);
         state.total.jobs += 1;
         state.total.bytes += bytes;
         let usage = state.remotes.entry(remote).or_default();
         usage.jobs += 1;
         usage.bytes += bytes;
         drop(state);
-        self.changed.notify_waiters();
+        if !uncontended {
+            self.changed.notify_waiters();
+        }
         Some(TransferLease {
             admission: Arc::clone(self),
             remote,
@@ -117,11 +164,7 @@ impl Admission {
     pub(super) fn new(limits: RemoteConcurrency) -> Arc<Self> {
         Arc::new(Self {
             limits,
-            state: Mutex::new(State {
-                total: Usage::default(),
-                remotes: HashMap::new(),
-                waiting: VecDeque::new(),
-            }),
+            state: Mutex::new(State::default()),
             changed: Notify::new(),
         })
     }
@@ -201,7 +244,8 @@ mod tests {
             assert!(state.remotes.is_empty());
             assert_eq!(state.total.jobs, 0);
             assert_eq!(state.total.bytes, 0);
-            assert_eq!(state.waiting.front(), Some(&(id, 1)));
+            assert_eq!(state.waiting[&id].bytes, 1);
+            assert_eq!(state.eligible.first(), Some(&state.waiting[&id].ticket));
         }
         let resumed = admission.try_acquire(id, 1).unwrap();
         assert!(admission.state.lock().unwrap().waiting.is_empty());
@@ -234,6 +278,37 @@ mod tests {
         assert_eq!(admission.state.lock().unwrap().total.bytes, 1);
         drop(tiny);
         assert_eq!(admission.state.lock().unwrap().total.bytes, 0);
+    }
+
+    #[test]
+    fn newly_eligible_waiter_keeps_its_place_ahead_of_newer_waiters() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a", "b", "c"]);
+        let [a, b, c] = [handles[0].id(), handles[1].id(), handles[2].id()];
+        let admission = Admission::new(RemoteConcurrency {
+            global: NonZeroUsize::new(8).unwrap(),
+            per_remote: NonZeroUsize::new(2).unwrap(),
+        });
+        let a_lease = admission.try_acquire(a, REMOTE_BYTES).unwrap();
+        let b_lease = admission.try_acquire(b, REMOTE_BYTES).unwrap();
+        assert!(admission.try_acquire(a, REMOTE_BYTES).is_none());
+        assert!(admission.try_acquire(c, REMOTE_BYTES).is_none());
+
+        // Replacing the oldest queue head can make it eligible without a
+        // release on that remote. The new head still needs global byte room.
+        assert!(admission.try_acquire(a, 0).is_some());
+        // Restore the original wait order for a lease-release transition.
+        admission.forget_waiter(c);
+        assert!(admission.try_acquire(a, REMOTE_BYTES).is_none());
+        assert!(admission.try_acquire(c, REMOTE_BYTES).is_none());
+
+        drop(a_lease);
+        assert!(admission.try_acquire(c, REMOTE_BYTES).is_none());
+        let next_a = admission.try_acquire(a, REMOTE_BYTES).unwrap();
+        drop(b_lease);
+        assert!(admission.try_acquire(c, REMOTE_BYTES).is_some());
+        drop(next_a);
     }
 
     #[test]

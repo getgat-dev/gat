@@ -3,8 +3,8 @@
 //! is needed), covering behavior that spans modules and process boundaries
 //! and therefore can't be fully characterized by unit tests alone:
 //! stream/exit-code behavior, running outside a Git repo, worktree `.git`
-//! files, add/rm/mv partial failure, hook-mode quietness, corrupt cache
-//! entries, missing remote objects, and paths with unusual characters.
+//! files, environment wiring, signals, corrupt cache entries, missing
+//! remote objects, and paths with unusual characters.
 //!
 //! This suite documents *existing* behavior (not idealized behavior), so a
 //! failing assertion here means a real, user-visible regression.
@@ -19,9 +19,6 @@
 #[path = "common/mod.rs"]
 mod common;
 
-#[path = "cli_integration/support.rs"]
-mod support;
-
 #[path = "cli_integration/blake3_layout.rs"]
 mod blake3_layout;
 #[path = "cli_integration/cache_corruption.rs"]
@@ -34,8 +31,6 @@ mod environment;
 mod error_leak_adversarial;
 #[path = "cli_integration/lifecycle_notices.rs"]
 mod lifecycle_notices;
-#[path = "cli_integration/mutation_failures.rs"]
-mod mutation_failures;
 #[path = "cli_integration/process_boundary.rs"]
 mod process_boundary;
 #[path = "cli_integration/release_artifact.rs"]

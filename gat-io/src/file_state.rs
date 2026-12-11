@@ -30,12 +30,7 @@ use std::time::UNIX_EPOCH;
 
 /// Everything `coherent_observation` itself can fail with -- distinct
 /// from whatever `op` (the caller-supplied read/hash) can fail with.
-/// Generic over the caller's own error type (`E`) via `From`, mirroring
-/// [`crate::state::desired::StateStore::
-/// with_desired_paths`]'s pattern: each caller's typed error gains a
-/// `#[from] FileStateError` variant instead of `coherent_observation`
-/// itself needing to know every caller's error type, and instead of a
-/// caller round-tripping through `anyhow` + `downcast` to recover it.
+/// Callers embed it in their own typed error through `From`.
 #[derive(Debug, thiserror::Error)]
 pub enum FileStateError {
     /// `path` did not resolve to an existing regular file (no-follow)
@@ -165,8 +160,7 @@ pub struct CoherentObservation<T> {
 ///
 /// Any pre/post disagreement -- a missing path, a symlink/directory/
 /// other non-regular object on either side, or two regular-file stats
-/// that differ -- fails with an error: unlike the `Stable`/`Racy`/
-/// `Unstable` model this replaces, there is no successful-but-proof-less
+/// that differ -- fails with an error; there is no successful-but-proof-less
 /// outcome. `op` runs only after the initial stat succeeds; its effects may
 /// already have happened when the post-operation stat rejects the observation.
 /// The callback receives the initial observation so it can reuse metadata
@@ -217,43 +211,6 @@ pub enum IdentityCheck {
     },
 }
 
-/// Something that can tell whether a freshly hashed native oid matches
-/// its own expected identity, without requiring that identity to already
-/// be typed as an [`gat_core::oid::Oid`]. [`check_known_oid`] only ever
-/// needs this comparison on its `Hashed` fallback path (see below) --
-/// its far more common stat-proven early return never inspects the
-/// expected oid at all -- so keeping the expected side generic over this
-/// trait lets a native caller (e.g. a SQLite-backed `Oid`) compare with
-/// zero allocation, while a caller that only holds a hex `&str` (a
-/// genuine text boundary) still pays
-/// nothing beyond the one hex decode this comparison already requires.
-pub trait ExpectedOid {
-    fn oid_eq(&self, computed: &gat_core::oid::Oid) -> bool;
-}
-
-impl ExpectedOid for &str {
-    fn oid_eq(&self, computed: &gat_core::oid::Oid) -> bool {
-        computed.eq_hex(self)
-    }
-}
-
-impl ExpectedOid for gat_core::oid::Oid {
-    fn oid_eq(&self, computed: &gat_core::oid::Oid) -> bool {
-        self == computed
-    }
-}
-
-impl ExpectedOid for &gat_core::oid::Oid {
-    /// Native compare -- lets [`check_known_oid`]'s callers pass a native
-    /// `&Oid` straight through without any hex-encoding at all, since the
-    /// far more common stat-proven early return never reaches this
-    /// comparison, and the fallback hash path now yields a native `Oid`
-    /// too.
-    fn oid_eq(&self, computed: &gat_core::oid::Oid) -> bool {
-        *self == computed
-    }
-}
-
 /// Decide whether `expected_oid` is still trustworthy for `path`,
 /// implementing the target rule "hash to establish identity, stat to
 /// preserve identity, re-hash only when the preservation proof is no
@@ -261,9 +218,12 @@ impl ExpectedOid for &gat_core::oid::Oid {
 ///
 /// `prior_proof` must only ever be the proof recorded alongside
 /// `expected_oid` itself -- passing a proof recorded for a different OID
-/// would defeat the whole point of this check. When no proof-only match
+/// would defeat the whole point of this check. `observed` is the caller's
+/// current no-follow observation of `path` (see
+/// [`stat_proof_from_metadata`]), so a caller that already inspected the
+/// path's metadata does not stat it a second time. When no proof-only match
 /// can be established, `hash` is invoked to actually (re-)read `path`
-/// (e.g. [`crate::cache::object::hash_file`]) through
+/// (e.g. [`crate::cache::object::hash_file_oid`]) through
 /// `coherent_observation`: a mutation observed while hashing fails
 /// this call outright rather than returning any `Hashed` result that
 /// could be mistaken for a confirmed identity.
@@ -276,15 +236,16 @@ impl ExpectedOid for &gat_core::oid::Oid {
 /// become unreadable.
 pub fn check_known_oid<E>(
     path: &Path,
-    expected_oid: impl ExpectedOid,
+    expected_oid: gat_core::oid::Oid,
     prior_proof: Option<&StatProof>,
+    observed: Option<StatProof>,
     hash: impl FnOnce(&Path) -> std::result::Result<gat_core::oid::Oid, E>,
 ) -> std::result::Result<IdentityCheck, E>
 where
     E: From<FileStateError>,
 {
     if let Some(prior) = prior_proof
-        && let Some(current) = observe_regular_file_no_follow(path)
+        && let Some(current) = observed
     {
         if current.matches(prior) {
             return Ok(IdentityCheck::Proven);
@@ -294,7 +255,7 @@ where
         }
     }
     let observation = coherent_observation(path, |_| hash(path))?;
-    let matches = expected_oid.oid_eq(&observation.value);
+    let matches = observation.value == expected_oid;
     Ok(IdentityCheck::Hashed {
         oid: observation.value,
         matches,
@@ -308,10 +269,7 @@ where
 /// fixed-endianness `u32` -- an explicit application wire format, not a
 /// serialization of Rust's in-memory struct layout, so it stays stable
 /// and architecture-independent across `gat` versions and platforms.
-/// Carries full sub-second resolution in the version-2 wire format. The
-/// format is decoded only when its version and length are recognized.
-/// Version 1 collapsed pre-epoch timestamps to zero; its proofs are discarded
-/// so that an old observation can never incorrectly match a file at the epoch.
+/// The format is decoded only when its version and length are recognized.
 const PROOF_VERSION: u8 = 2;
 
 /// The exact, fixed encoded length of a version-2 [`StatProof`].
@@ -417,14 +375,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_proofs_cannot_reuse_a_collapsed_timestamp() {
-        let proof = proof_from_timestamp(7, UNIX_EPOCH).unwrap();
-        let mut bytes = encode_stat_proof(&proof);
-        bytes[0] = 1;
-        assert_eq!(decode_stat_proof(&bytes), None);
-    }
-
     #[cfg(unix)]
     #[test]
     fn changed_pre_epoch_mtime_rehashes_same_size_content() {
@@ -441,10 +391,16 @@ mod tests {
         file.set_modified(UNIX_EPOCH - Duration::from_secs(10))
             .unwrap();
         let mut calls = 0;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert_eq!(calls, 1);
         assert!(matches!(result, IdentityCheck::Hashed { .. }));
@@ -458,10 +414,16 @@ mod tests {
         let prior = observe_regular_file_no_follow(&path).unwrap();
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert_eq!(result, IdentityCheck::Proven);
         assert_eq!(hash_calls, 0);
@@ -476,10 +438,16 @@ mod tests {
         prior.size += 1;
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(result, IdentityCheck::SizeMismatch));
         assert_eq!(
@@ -497,10 +465,16 @@ mod tests {
         prior.mtime_secs -= 1;
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), Some(&prior), |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            Some(&prior),
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(
             result,
@@ -516,10 +490,16 @@ mod tests {
         fs::write(&path, b"hello").unwrap();
 
         let mut hash_calls = 0u32;
-        let result = check_known_oid(&path, test_oid(), None, |_| {
-            hash_calls += 1;
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            |_| {
+                hash_calls += 1;
+                Ok::<_, FileStateError>(test_oid())
+            },
+        )
         .unwrap();
         assert!(matches!(
             result,
@@ -534,9 +514,13 @@ mod tests {
         let path = dir.path().join("f.txt");
         fs::write(&path, b"hello").unwrap();
 
-        let result = check_known_oid(&path, test_oid(), None, |_| {
-            Ok::<_, FileStateError>(test_oid())
-        })
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            |_| Ok::<_, FileStateError>(test_oid()),
+        )
         .unwrap();
         match result {
             IdentityCheck::Hashed { matches, proof, .. } => {
@@ -560,10 +544,16 @@ mod tests {
         let path = dir.path().join("f.txt");
         fs::write(&path, b"hello").unwrap();
         let path_clone = path.clone();
-        let result = check_known_oid(&path, test_oid(), None, move |_| {
-            fs::write(&path_clone, b"hello world, changed mid hash").unwrap();
-            Ok::<_, FileStateError>(test_oid())
-        });
+        let result = check_known_oid(
+            &path,
+            test_oid(),
+            None,
+            observe_regular_file_no_follow(&path),
+            move |_| {
+                fs::write(&path_clone, b"hello world, changed mid hash").unwrap();
+                Ok::<_, FileStateError>(test_oid())
+            },
+        );
         assert!(
             result.is_err(),
             "an observed pre/post mutation must fail the call, not return a confirmed match"
@@ -708,9 +698,11 @@ mod tests {
             mtime_secs: 1,
             mtime_nanos: 1,
         };
-        let mut encoded = encode_stat_proof(&proof);
-        encoded[0] = 3;
-        assert_eq!(decode_stat_proof(&encoded), None);
+        for version in [0, 1, 3, u8::MAX] {
+            let mut encoded = encode_stat_proof(&proof);
+            encoded[0] = version;
+            assert_eq!(decode_stat_proof(&encoded), None, "version {version}");
+        }
     }
 
     #[test]

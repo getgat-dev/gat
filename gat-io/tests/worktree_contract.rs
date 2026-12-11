@@ -10,24 +10,45 @@ const fn assert_copy<T: Copy>() {}
 #[test]
 fn removal_finishes_file_work_and_reports_the_first_input_order_error() {
     let temp = tempfile::tempdir().unwrap();
-    for directory in ["a", "z"] {
-        std::fs::create_dir(temp.path().join(directory)).unwrap();
-        std::fs::write(temp.path().join(directory).join("untracked"), b"keep").unwrap();
-    }
+    // Native drive prefixes fail before filesystem I/O; elsewhere a
+    // symlinked ancestor is the portable way to make a removal fail.
+    #[cfg(windows)]
+    let invalid = ["Z:/child/leaf", "A:/child/leaf"];
+    #[cfg(not(windows))]
+    let (outside, invalid) = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("child")).unwrap();
+        std::fs::write(outside.path().join("child/leaf"), b"keep").unwrap();
+        for link in ["a", "z"] {
+            std::os::unix::fs::symlink(outside.path(), temp.path().join(link)).unwrap();
+        }
+        (outside, ["z/child/leaf", "a/child/leaf"])
+    };
     std::fs::write(temp.path().join("file"), b"remove").unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
     let error = layout
         .worktree_client()
-        .remove_and_prune(&[path("z"), path("file"), path("a")])
+        .remove_and_prune(&[path(invalid[0]), path("file"), path(invalid[1])])
         .unwrap_err();
-    assert!(matches!(error, gat_io::RemovePathError::Delete { path, .. } if path == "z"));
-    assert!(!temp.path().join("file").exists());
-    for directory in ["a", "z"] {
+    #[cfg(windows)]
+    assert!(matches!(
+        error,
+        gat_io::RemovePathError::Path(WorktreePathError::NotMaterializable { path })
+            if path == invalid[0]
+    ));
+    #[cfg(not(windows))]
+    {
+        assert!(matches!(
+            error,
+            gat_io::RemovePathError::Path(WorktreePathError::SymlinkAncestor { path, .. })
+                if path == invalid[0]
+        ));
         assert_eq!(
-            std::fs::read(temp.path().join(directory).join("untracked")).unwrap(),
+            std::fs::read(outside.path().join("child/leaf")).unwrap(),
             b"keep"
         );
     }
+    assert!(!temp.path().join("file").exists());
 }
 
 #[test]

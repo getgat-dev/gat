@@ -55,11 +55,11 @@ impl<'cache> CacheMaintenance<'cache> {
     }
 
     pub fn count_temporary_objects(&self) -> Result<usize, CacheMaintenanceError> {
-        count_temporary_objects(&self.root.objects_dir)
+        temporary_entries(&self.root.objects_dir, false)
     }
 
     pub fn purge_temporary_objects(&self) -> Result<usize, CacheMaintenanceError> {
-        purge_temporary_objects(&self.root.objects_dir)
+        temporary_entries(&self.root.objects_dir, true)
     }
 
     pub fn purge_objects(&self) -> Result<usize, CacheMaintenanceError> {
@@ -157,14 +157,6 @@ fn rebuild_database(
     Ok(())
 }
 
-pub fn count_temporary_objects(objects_dir: &Path) -> Result<usize, CacheMaintenanceError> {
-    temporary_entries(objects_dir, false)
-}
-
-pub fn purge_temporary_objects(objects_dir: &Path) -> Result<usize, CacheMaintenanceError> {
-    temporary_entries(objects_dir, true)
-}
-
 fn temporary_entries(objects_dir: &Path, remove: bool) -> Result<usize, CacheMaintenanceError> {
     let entries = match std::fs::read_dir(objects_dir) {
         Ok(entries) => entries,
@@ -186,7 +178,7 @@ fn temporary_entries(objects_dir: &Path, remove: bool) -> Result<usize, CacheMai
     Ok(count)
 }
 
-pub fn purge_objects(objects_dir: &Path) -> Result<usize, CacheMaintenanceError> {
+fn purge_objects(objects_dir: &Path) -> Result<usize, CacheMaintenanceError> {
     purge_namespace(&super::object::object_namespace_dir(objects_dir))
 }
 

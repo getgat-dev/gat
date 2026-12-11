@@ -10,7 +10,8 @@ cache. Preview updates, removals, conflicts, and missing objects before applying
 gat sync --dry-run
 ```
 
-Sync preserves conflicting local edits unless you pass `--force`.
+Sync preserves conflicting local edits unless you pass `--force`. It never
+removes unmanaged data that obstructs a desired path, even with `--force`.
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving conflicts](/concepts/automatic-sync#local-changes-and-conflicts).
 
@@ -96,9 +97,11 @@ Options:
           validates with Git-style lazy stat-then-hash fallback
 
       --fetch
-          Fetch missing cache objects from the remote before reconciling, like
-          `gat pull` does, instead of `gat sync`'s normal local-cache-only
-          behavior. Same as `gat config sync.auto_fetch true`, for one run
+          Download the objects this sync needs but the local cache lacks, then
+          write their files. Objects for files that are already up to date are
+          not downloaded; use `gat fetch` or `gat pull` to download every
+          selected object. Same as `gat config sync.auto_fetch true`, for one
+          run
 
       --repair
           Re-fetch and re-materialize any cache object found corrupted during
@@ -153,7 +156,7 @@ gat sync --path data/
 </Tab>
 <Tab title="Fetch">
 
-Fetch missing objects before reconciliation.
+Download the objects this sync needs but the local cache lacks, then write their files.
 
 ```sh
 gat sync --fetch --remote backup

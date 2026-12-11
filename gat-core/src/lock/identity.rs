@@ -5,14 +5,8 @@
 //! `StatProof`-carrying types live in `gat-io`, since they require
 //! filesystem access.
 
+use crate::lock::VERSION;
 use crate::lock::shard::LockShardId;
-
-/// The lock format version string every [`ShardContentIdentity`]/
-/// [`CanonicalDesiredIdentity`] domain separation is keyed on. Kept as a
-/// single core-owned constant so [`crate::lock::VERSION`]
-/// (used for the on-disk header line as well) and this module's hashing
-/// always agree -- see `shard_identity_component`.
-pub const LOCK_VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
 /// One shard file's canonical content identity: `BLAKE3(raw shard file
 /// bytes)`, always computed the same way regardless of caller (refresh,
@@ -32,7 +26,7 @@ impl ShardContentIdentity {
     /// rehashing. Used by [`Self::hash`] and by callers that already hold
     /// validated 32 bytes (e.g. after [`Self::decode`]).
     #[must_use]
-    pub const fn from_array(bytes: [u8; 32]) -> Self {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
@@ -56,6 +50,11 @@ impl ShardContentIdentity {
     /// canonical XOR accumulator; this pure decoder only reports the
     /// length mismatch, leaving how that failure is classified (e.g. as
     /// a corrupted `SQLite` row) to the storage-boundary caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShardContentIdentityDecodeError::InvalidLength`] unless
+    /// `bytes` is exactly 32 bytes long.
     pub fn decode(bytes: &[u8]) -> Result<Self, ShardContentIdentityDecodeError> {
         let array: [u8; 32] =
             bytes
@@ -103,9 +102,8 @@ pub enum ShardContentIdentityDecodeError {
 /// persisted accumulator for a k-shard change costs O(k) --
 /// `k` calls to [`Self::toggle_shard`] -- never O(total shard count). A
 /// *full, from-scratch* recomputation is a different operation with a
-/// different cost, left to the root crate's live filesystem observation
-/// (embarrassingly parallel per-shard components combined by associative
-/// XOR reduction).
+/// different cost, left to `gat-io`'s live filesystem observation
+/// (per-shard components combined by associative XOR reduction).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CanonicalDesiredIdentity([u8; 32]);
 
@@ -188,7 +186,7 @@ impl std::fmt::Debug for CanonicalDesiredIdentity {
 /// which calls this, rather than any of them hashing shard identities
 /// independently.
 ///
-/// Domain-separating on the lock format version ([`LOCK_VERSION`]) keeps
+/// Domain-separating on the lock format version ([`VERSION`]) keeps
 /// shard layout/version implicit in the shard set itself rather than
 /// requiring separate whole-lock aggregate metadata: a lock-format
 /// version bump changes every shard's component, so it is expected (with
@@ -203,13 +201,60 @@ impl std::fmt::Debug for CanonicalDesiredIdentity {
 fn shard_identity_component(shard_id: LockShardId, identity: &ShardContentIdentity) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"gat.lock canonical desired identity shard component blake3 v1");
-    hasher.update(LOCK_VERSION.as_bytes());
+    hasher.update(VERSION.as_bytes());
     hasher.update(&[0u8]);
-    // Feeds the exact same length-prefixed canonical shard-ID text bytes
-    // the pre-`LockShardId` `String`-based hashing fed here -- moving
-    // this algorithm from the root crate must not change a single byte
-    // of this hash input.
+    // These input bytes define every persisted desired fingerprint; any
+    // change must come with a lock format version bump.
     shard_id.hash_into(&mut hasher);
     hasher.update(identity.as_bytes());
     *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock::LockShardLevels;
+
+    fn shard(path: &str) -> LockShardId {
+        LockShardId::for_validated_path(path, LockShardLevels::new(1).unwrap())
+    }
+
+    #[test]
+    fn toggling_is_order_independent_and_self_inverse() {
+        let a = (shard("a"), ShardContentIdentity::hash(b"a rows"));
+        let b = (shard("b"), ShardContentIdentity::hash(b"b rows"));
+        let empty = CanonicalDesiredIdentity::empty();
+        let ab = empty.toggle_shard(a.0, &a.1).toggle_shard(b.0, &b.1);
+        let ba = empty.toggle_shard(b.0, &b.1).toggle_shard(a.0, &a.1);
+        assert_eq!(ab, ba);
+        assert_ne!(ab, empty);
+        assert_eq!(ab.toggle_shard(a.0, &a.1).toggle_shard(b.0, &b.1), empty);
+    }
+
+    #[test]
+    fn shard_contributions_bind_both_shard_and_content() {
+        let content = ShardContentIdentity::hash(b"rows");
+        let empty = CanonicalDesiredIdentity::empty();
+        let here = empty.toggle_shard(shard("a"), &content);
+        let elsewhere = empty.toggle_shard(shard("b"), &content);
+        assert_ne!(shard("a"), shard("b"));
+        assert_ne!(here, elsewhere);
+        let changed = empty.toggle_shard(shard("a"), &ShardContentIdentity::hash(b"other"));
+        assert_ne!(here, changed);
+    }
+
+    #[test]
+    fn decode_accepts_exactly_32_bytes() {
+        let identity = ShardContentIdentity::hash(b"rows");
+        assert_eq!(
+            ShardContentIdentity::decode(identity.as_bytes()),
+            Ok(identity)
+        );
+        for len in [0, 31, 33] {
+            assert_eq!(
+                ShardContentIdentity::decode(&vec![0; len]),
+                Err(ShardContentIdentityDecodeError::InvalidLength { actual: len })
+            );
+        }
+    }
 }

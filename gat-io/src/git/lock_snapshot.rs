@@ -8,6 +8,7 @@ use gat_core::lock::Lock;
 use gat_core::lock::validated::FilteredRowCursor;
 use gat_core::lock::{LockShardId, LockShardLevels};
 use gat_core::selection::Selection;
+use gix::bstr::ByteSlice;
 
 use super::BoxedSource;
 use crate::RepositoryLayout;
@@ -26,7 +27,10 @@ pub enum LockSnapshotErrorKind {
 #[derive(Debug)]
 pub struct LockSnapshotError {
     kind: LockSnapshotErrorKind,
-    root: PathBuf,
+    // `Box<Path>` rather than `PathBuf`: the error is immutable, and `PathBuf`
+    // is 8 bytes larger on Windows (`Wtf8Buf`), which pushes this error past
+    // clippy's `result_large_err` threshold on that target only.
+    root: Box<Path>,
     label: String,
     operation: String,
     detail: Option<String>,
@@ -62,7 +66,7 @@ impl LockSnapshotError {
     fn open(root: &Path, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             kind: LockSnapshotErrorKind::OpenRepository,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: "gat.lock".to_string(),
             operation: "opening git repository".to_string(),
             detail: None,
@@ -77,7 +81,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::IndexLookup,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: "gat.lock".to_string(),
             operation: operation.into(),
             detail: None,
@@ -90,20 +94,13 @@ impl LockSnapshotError {
         revision: &str,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            kind: LockSnapshotErrorKind::RevisionResolution,
-            root: root.to_path_buf(),
-            label: format!("gat.lock at `{revision}`"),
-            operation: revision.to_string(),
-            detail: None,
-            source: Some(Box::new(source)),
-        }
+        Self::revision_with_boxed_source(root, revision, Box::new(source))
     }
 
     fn revision_with_boxed_source(root: &Path, revision: &str, source: BoxedSource) -> Self {
         Self {
             kind: LockSnapshotErrorKind::RevisionResolution,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: format!("gat.lock at `{revision}`"),
             operation: revision.to_string(),
             detail: None,
@@ -119,7 +116,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::ObjectRead,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: label.to_string(),
             operation: operation.into(),
             detail: None,
@@ -144,7 +141,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::InvalidSnapshot,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: label.to_string(),
             operation: "validating persisted lock snapshot".to_string(),
             detail: Some(detail.into()),
@@ -229,28 +226,6 @@ pub struct LockSnapshot {
     label: String,
 }
 
-#[cfg(test)]
-mod error_tests {
-    use super::*;
-    use std::error::Error as _;
-
-    #[test]
-    fn invalid_snapshot_retains_typed_source_and_repository_context() {
-        let root = Path::new("/repo");
-        let source = LockShardId::parse_canonical("gat.lock/not-a-shard").unwrap_err();
-        let error = LockSnapshotError::invalid(root, "gat.lock at `HEAD`", source);
-
-        assert_eq!(error.root(), root);
-        assert_eq!(error.label(), "gat.lock at `HEAD`");
-        assert!(
-            error
-                .source()
-                .and_then(|source| source.downcast_ref::<gat_core::lock::LockShardIdError>())
-                .is_some()
-        );
-    }
-}
-
 impl LockSnapshot {
     pub fn staged(layout: &RepositoryLayout) -> Result<Self, LockSnapshotError> {
         let root = layout.root_path();
@@ -267,7 +242,10 @@ impl LockSnapshot {
             .index_or_empty()
             .map_err(|source| LockSnapshotError::index(root, "opening git index", source))?;
         let mut shards = Vec::new();
-        for entry in index.entries() {
+        let candidates = index
+            .prefixed_entries(b"gat.lock".as_bstr())
+            .unwrap_or_default();
+        for entry in candidates {
             let path = entry.path(&index);
             if path == "gat.lock" || path.starts_with(b"gat.lock/") {
                 let text = std::str::from_utf8(path).map_err(|source| {
@@ -303,53 +281,7 @@ impl LockSnapshot {
     ) -> Result<Self, LockSnapshotError> {
         let revision = revision.as_str();
         let label = format!("gat.lock at `{revision}`");
-        let shards = {
-            let commit = super::resolve_commit_object(&repo, revision).map_err(|source| {
-                LockSnapshotError::revision_with_boxed_source(root, revision, source)
-            })?;
-            let tree = commit
-                .tree()
-                .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
-            let entry = tree
-                .lookup_entry_by_path("gat.lock")
-                .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
-            let mut shards = Vec::new();
-            if let Some(entry) = entry {
-                if entry.mode().is_tree() {
-                    let shard_tree = entry
-                        .object()
-                        .map_err(|source| LockSnapshotError::revision(root, revision, source))?
-                        .into_tree();
-                    let files = shard_tree
-                        .traverse()
-                        .breadthfirst
-                        .files()
-                        .map_err(|source| {
-                            LockSnapshotError::object(
-                                root,
-                                &label,
-                                format!("traversing gat.lock/ at `{revision}`"),
-                                source,
-                            )
-                        })?;
-                    for file in files {
-                        if file.mode.is_blob() {
-                            let text = format!("gat.lock/{}", file.filepath);
-                            let id = LockShardId::parse_canonical(&text).map_err(|source| {
-                                LockSnapshotError::invalid(root, &label, source)
-                            })?;
-                            shards.push(SnapshotShard { id, blob: file.oid });
-                        }
-                    }
-                } else {
-                    shards.push(SnapshotShard {
-                        id: LockShardId::flat(),
-                        blob: entry.object_id(),
-                    });
-                }
-            }
-            shards
-        };
+        let shards = committed_shards(&repo, root, revision, &label)?;
         Self::new(repo, root, shards, label)
     }
 
@@ -395,12 +327,22 @@ impl LockSnapshot {
         shard: &SnapshotShard,
         keep: impl FnMut(&str) -> bool,
     ) -> Result<Vec<Entry>, LockSnapshotError> {
+        let mut kept = Vec::new();
+        self.extend_with_shard_rows(shard, keep, &mut kept)?;
+        Ok(kept)
+    }
+
+    fn extend_with_shard_rows(
+        &self,
+        shard: &SnapshotShard,
+        keep: impl FnMut(&str) -> bool,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), LockSnapshotError> {
         self.with_shard_rows_matching(shard, keep, |pull| {
-            let mut kept = Vec::new();
             while let Some(entry) = pull()? {
-                kept.push(entry);
+                out.push(entry);
             }
-            Ok(kept)
+            Ok(())
         })
     }
 
@@ -467,9 +409,12 @@ impl LockSnapshot {
     pub fn rows_sorted(&self, selection: &Selection) -> Result<Vec<Entry>, LockSnapshotError> {
         let mut entries = Vec::new();
         for shard in &self.shards {
-            entries.extend(self.shard_rows_matching(shard, |path| selection.matches_str(path))?);
+            self.extend_with_shard_rows(shard, |path| selection.matches_str(path), &mut entries)?;
         }
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        // Each shard is certified in path order; only a sharded lock interleaves.
+        if self.shards.len() > 1 {
+            entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        }
         Ok(entries)
     }
 
@@ -493,7 +438,7 @@ impl LockSnapshot {
         if self.shard_levels.is_flat() {
             self.shards.first()
         } else {
-            let id = crate::lock::shard_id_for_path(path, self.shard_levels);
+            let id = crate::lock::LockShardId::for_path(path, self.shard_levels);
             self.shards
                 .binary_search_by(|shard| shard.id.cmp(&id))
                 .ok()
@@ -507,6 +452,55 @@ impl LockSnapshot {
             entries: self.rows_sorted(&Selection::root())?,
         })
     }
+}
+
+/// Lists the lock shards of `revision`'s committed `gat.lock` blob or tree.
+fn committed_shards(
+    repo: &gix::Repository,
+    root: &Path,
+    revision: &str,
+    label: &str,
+) -> Result<Vec<SnapshotShard>, LockSnapshotError> {
+    let commit = super::resolve_commit_object(repo, revision)
+        .map_err(|source| LockSnapshotError::revision_with_boxed_source(root, revision, source))?;
+    let tree = commit
+        .tree()
+        .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
+    let mut shards = Vec::new();
+    if let Some(entry) = tree.find_entry("gat.lock") {
+        if entry.mode().is_tree() {
+            let shard_tree = entry
+                .object()
+                .map_err(|source| LockSnapshotError::revision(root, revision, source))?
+                .into_tree();
+            let files = shard_tree
+                .traverse()
+                .breadthfirst
+                .files()
+                .map_err(|source| {
+                    LockSnapshotError::object(
+                        root,
+                        label,
+                        format!("traversing gat.lock/ at `{revision}`"),
+                        source,
+                    )
+                })?;
+            for file in files {
+                if file.mode.is_blob() {
+                    let text = format!("gat.lock/{}", file.filepath);
+                    let id = LockShardId::parse_canonical(&text)
+                        .map_err(|source| LockSnapshotError::invalid(root, label, source))?;
+                    shards.push(SnapshotShard { id, blob: file.oid });
+                }
+            }
+        } else {
+            shards.push(SnapshotShard {
+                id: LockShardId::flat(),
+                blob: entry.object_id(),
+            });
+        }
+    }
+    Ok(shards)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -530,10 +524,9 @@ pub mod test_support {
 mod ownership_tests {
     use super::*;
     use gat_core::git::GitRevisionSpec;
-    use gat_core::lexical_path::GatPath;
+    use gat_core::lexical_path::{GatPath, GatSubpath};
     use gat_core::lock::{Entry, Lock, LockShardLevels};
     use gat_core::oid::Oid;
-    use gat_core::path_scope::normalize_path_scope;
     use gat_core::selection::Selection;
 
     fn layout(root: &Path) -> crate::RepositoryLayout {
@@ -541,7 +534,7 @@ mod ownership_tests {
     }
 
     fn scoped_selection(path: &Path) -> Selection {
-        Selection::from_scope_patterns(normalize_path_scope(path).unwrap(), Vec::new(), Vec::new())
+        Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
     }
 
     fn git(root: &Path, args: &[&str]) {
@@ -786,7 +779,7 @@ mod ownership_tests {
             let shard = snapshot.shard_for_path(&gp(path)).unwrap();
             assert_eq!(
                 shard.id,
-                crate::lock::shard_id_for_path(&gp(path), LockShardLevels::new(2).unwrap())
+                crate::lock::LockShardId::for_path(&gp(path), LockShardLevels::new(2).unwrap())
             );
         }
         let before = test_support::shard_blob_reads();
@@ -886,6 +879,7 @@ mod ownership_tests {
             gat_core::lock::LockShardLevels::new(1).unwrap(),
         )
         .unwrap();
+        std::fs::write(root.join("gat.lock.backup"), b"not a shard").unwrap();
         git(&root, &["add", "-A"]);
 
         let gix_repo = root;
@@ -894,14 +888,13 @@ mod ownership_tests {
             staged.shard_levels(),
             gat_core::lock::LockShardLevels::new(1).unwrap()
         );
-        let mut paths: Vec<String> = staged
+        let paths: Vec<String> = staged
             .to_lock()
             .unwrap()
             .entries
             .into_iter()
             .map(|e| e.path.to_string())
             .collect();
-        paths.sort();
         assert_eq!(paths, vec!["a.bin", "c.bin", "data/b.bin"]);
         assert_eq!(
             staged.entry_for_path(&gp("c.bin")).unwrap().unwrap().oid,
@@ -1058,6 +1051,28 @@ mod ownership_tests {
         assert!(
             format!("{err:#}").contains("gat.lock is not a valid gat lock file"),
             "{err:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn invalid_snapshot_retains_typed_source_and_repository_context() {
+        let root = Path::new("/repo");
+        let source = LockShardId::parse_canonical("gat.lock/not-a-shard").unwrap_err();
+        let error = LockSnapshotError::invalid(root, "gat.lock at `HEAD`", source);
+
+        assert_eq!(error.root(), root);
+        assert_eq!(error.label(), "gat.lock at `HEAD`");
+        assert!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<gat_core::lock::LockShardIdError>())
+                .is_some()
         );
     }
 }

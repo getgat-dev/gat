@@ -1,7 +1,7 @@
 [package]
 name = "gat-bench"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 [[bin]]
@@ -9,11 +9,11 @@ name = "gat-bench"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-indicatif = "0.18"
-rayon = "1"
-tempfile = "3"
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+indicatif.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

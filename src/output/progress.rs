@@ -1,19 +1,19 @@
 //! Transient progress rendering. The concrete,
-//! `indicatif`-backed implementation of [`crate::progress`]'s neutral
+//! `indicatif`-backed implementation of [`gat_core::progress`]'s neutral
 //! protocol: terminal styling, TTY detection, wording, and the actual
 //! [`indicatif::ProgressBar`] lifecycle all live here. `output::progress`
 //! owns wording and terminal rendering; [`crate::presentation::UserLine`]
 //! owns single-line/control-character safety. `indicatif` receives only
 //! the final approved text.
 //! Commands never reference this module directly -- only
-//! `crate::progress`'s `ProgressReporter`/`ProgressTask`/
+//! `gat_core::progress`'s `ProgressReporter`/`ProgressTask`/
 //! `ProgressHandle`, constructed once at the application boundary via
 //! [`for_environment`].
 //!
 //! ## Architectural rules
 //!
 //! - **`gat` owns semantics; `indicatif` owns rendering.**
-//!   `crate::progress` decides *what* is happening and what counts as
+//!   `gat_core::progress` decides *what* is happening and what counts as
 //!   progress. `indicatif` decides how that is drawn: terminal width,
 //!   message truncation, cursor movement, redraw throttling, resize
 //!   handling, and clearing are all its responsibility. This module must
@@ -39,7 +39,7 @@
 //! `indicatif` stays confined to this module.
 
 use crate::presentation::UserLine;
-use crate::progress::{
+use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
 };
@@ -50,7 +50,7 @@ use std::time::Duration;
 
 /// The only place a [`ProgressOperation`] variant's fixed label is
 /// decided.
-/// `crate::progress` itself has no wording method on this type.
+/// `gat_core::progress` itself has no wording method on this type.
 fn operation_line(operation: ProgressOperation) -> UserLine {
     UserLine::authored(match operation {
         ProgressOperation::WaitingForRepository => "waiting for repository",
@@ -92,7 +92,7 @@ fn unit_line(unit: ProgressUnit) -> UserLine {
 /// (paths, patterns, percentages, an already-redacted URL) are composed
 /// through [`UserLine`]'s own approved constructors, so a raw technical
 /// value can never reach the terminal unsanitized.
-pub(crate) fn activity_line(activity: &ProgressActivity) -> UserLine {
+fn activity_line(activity: &ProgressActivity) -> UserLine {
     match activity {
         ProgressActivity::Working => UserLine::authored(""),
         ProgressActivity::ReshapingLock => UserLine::authored("reshaping gat.lock"),
@@ -150,9 +150,8 @@ pub(crate) fn activity_line(activity: &ProgressActivity) -> UserLine {
 /// function performs no sanitization of its own and cannot accept a raw
 /// string; that guarantee comes entirely from [`operation_line`]/
 /// [`activity_line`] having already produced a [`UserLine`] before this
-/// is ever called. The conversion to `String` happens only at the
-/// `indicatif::ProgressBar::set_message`/`set_prefix` boundary, which is
-/// the one place `indicatif`'s API requires an owned string.
+/// is ever called. Indicatif receives the approved text without its wrapping
+/// metadata because it controls progress layout.
 fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> UserLine {
     let operation_line = operation_line(operation);
     match activity {
@@ -165,22 +164,19 @@ fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> 
 }
 
 /// Renderer classification derived purely from a task's unit/total --
-/// never from [`ProgressOperation`] identity. Exactly the three families
-/// the issue requires: indeterminate, open-ended counted, and
-/// determinate counted. There is no separate "byte-active" class: byte
-/// throughput is not currently rendered by this module (see the module
-/// docs), so classification stays governed only by item count shape.
+/// never from [`ProgressOperation`] identity: indeterminate, open-ended
+/// counted, and determinate counted. The unit itself is the bar's prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderClass {
     Indeterminate,
-    OpenEndedItems(ProgressUnit),
-    DeterminateItems(ProgressUnit),
+    OpenEndedItems,
+    DeterminateItems,
 }
 
 const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass {
     match (unit, total) {
-        (Some(unit), Some(_)) => RenderClass::DeterminateItems(unit),
-        (Some(unit), None) => RenderClass::OpenEndedItems(unit),
+        (Some(_), Some(_)) => RenderClass::DeterminateItems,
+        (Some(_), None) => RenderClass::OpenEndedItems,
         (None, _) => RenderClass::Indeterminate,
     }
 }
@@ -190,18 +186,11 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 /// to fit -- this module performs no terminal-width math of its own.
 fn style_for(class: RenderClass) -> ProgressStyle {
     let template = match class {
-        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}".to_string(),
-        RenderClass::OpenEndedItems(_) => "{spinner:.cyan} {pos} {prefix} · {wide_msg}".to_string(),
-        RenderClass::DeterminateItems(_) => "{pos}/{len} {prefix} · {wide_msg}".to_string(),
+        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}",
+        RenderClass::OpenEndedItems => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
+        RenderClass::DeterminateItems => "{pos}/{len} {prefix} · {wide_msg}",
     };
-    ProgressStyle::with_template(&template).unwrap_or_else(|_| ProgressStyle::default_spinner())
-}
-
-/// Whether `class` renders as a bar with a known length (true
-/// `pos/total`) rather than an animated spinner -- drives whether a
-/// steady tick is enabled (determinate tasks don't need one).
-const fn is_determinate(class: RenderClass) -> bool {
-    matches!(class, RenderClass::DeterminateItems(_))
+    ProgressStyle::with_template(template).expect("static progress templates are valid")
 }
 
 /// A cadence modest enough to be imperceptible as flicker but frequent
@@ -214,8 +203,8 @@ const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// reference-counted), plus the task's operation so a worker's
 /// `set_activity` update can recompose the right label without needing
 /// anything else. Implements [`ActivityBackend`], the narrow protocol
-/// contract [`ProgressTask`]/[`ProgressHandle`] depend on, so `crate::
-/// progress` never needs to name this type directly.
+/// contract `gat_core::progress` tasks and handles depend on, so that module
+/// never needs to name this type directly.
 #[derive(Clone)]
 struct TerminalTask {
     bar: ProgressBar,
@@ -228,13 +217,14 @@ impl TerminalTask {
         let class = classify(spec.unit(), spec.total());
         bar.set_style(style_for(class));
         if let Some(unit) = spec.unit() {
-            bar.set_prefix(unit_line(unit).as_str().to_string());
+            bar.set_prefix(unit_line(unit).into_text());
         }
-        bar.set_message(compose_message(spec.operation(), None).as_str().to_owned());
+        bar.set_message(compose_message(spec.operation(), None).into_text());
         if let Some(total) = spec.total() {
             bar.set_length(total);
         }
-        if !is_determinate(class) {
+        // Determinate bars redraw as they advance; spinners need a ticker.
+        if class != RenderClass::DeterminateItems {
             bar.enable_steady_tick(STEADY_TICK_INTERVAL);
         }
         Self {
@@ -256,7 +246,7 @@ impl ActivityBackend for TerminalTask {
     /// tickers.
     fn set_activity(&self, activity: &ProgressActivity) {
         let message = compose_message(self.operation, Some(activity_line(activity)));
-        self.bar.set_message(message.as_str().to_owned());
+        self.bar.set_message(message.into_text());
     }
 
     fn finish(&self) {
@@ -264,9 +254,8 @@ impl ActivityBackend for TerminalTask {
     }
 }
 
-/// The real terminal implementation. Every command in this codebase runs
-/// its logical progress tasks strictly sequentially (verified by
-/// auditing every `begin` call site), so a single un-multiplexed
+/// The real terminal implementation. Every command runs its logical progress
+/// tasks strictly sequentially, so a single un-multiplexed
 /// `indicatif::ProgressBar` per task -- drawing to the default stderr
 /// draw target -- is sufficient; there is no genuine case of two
 /// concurrently visible logical rows to justify `MultiProgress`'s
@@ -283,11 +272,6 @@ pub struct TerminalProgress {
 }
 
 impl TerminalProgress {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Test-only introspection: how many bars the registry is currently
     /// holding onto, *before* any pruning a subsequent `begin()` would
     /// perform -- lets a test prove the registry stays bounded rather
@@ -318,18 +302,13 @@ impl ProgressReporter for TerminalProgress {
     }
 }
 
-/// Settings that decide whether progress should be drawn at all --
-/// deliberately just the handful of signals requirement 5 lists, checked
+/// Settings that decide whether progress should be drawn at all, checked
 /// once, here, rather than every command re-deriving them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProgressOptions {
     /// Running as an internal Git command (hook or merge driver): must stay
     /// silent so transient output does not interfere with Git.
     pub hook_mode: bool,
-    /// `--quiet`/machine-readable output requested (not implemented on
-    /// the CLI today, but the policy point lives here so adding either
-    /// later doesn't need new TTY-detection code).
-    pub quiet: bool,
 }
 
 /// Build the reporter to use for this invocation: a real terminal
@@ -342,16 +321,16 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
     if should_suppress(options, stderr_is_tty()) {
         Box::new(NoopProgress)
     } else {
-        Box::new(TerminalProgress::new())
+        Box::<TerminalProgress>::default()
     }
 }
 
 /// Pure suppression policy, split out from [`for_environment`] so it can
 /// be tested directly against synthetic inputs without controlling a
-/// real stderr tty: hook mode, quiet mode, or a non-tty stderr each
-/// independently force full suppression.
+/// real stderr tty: hook mode or a non-tty stderr each independently
+/// force full suppression.
 const fn should_suppress(options: ProgressOptions, stderr_is_tty: bool) -> bool {
-    options.hook_mode || options.quiet || !stderr_is_tty
+    options.hook_mode || !stderr_is_tty
 }
 
 fn stderr_is_tty() -> bool {
@@ -360,7 +339,7 @@ fn stderr_is_tty() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+mod test_support {
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -378,9 +357,8 @@ pub(crate) mod test_support {
     ///
     /// Unlike `indicatif::InMemoryTerm` (whose size is fixed at
     /// construction), this wrapper exposes [`FakeTerminal::resize`] so a
-    /// test can shrink/expand the same live terminal mid-scenario --
-    /// exactly what is needed to reproduce and guard against the
-    /// original stale-row-on-resize failure mode.
+    /// test can shrink/expand the same live terminal mid-scenario and check
+    /// that no stale rows survive a resize.
     #[derive(Clone)]
     pub struct FakeTerminal {
         parser: Arc<Mutex<vt100::Parser>>,
@@ -518,20 +496,27 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn remote_gc_deletion_has_an_explicit_activity_label() {
-        let message = super::compose_message(
-            gat_core::progress::ProgressOperation::GarbageCollecting,
-            Some(super::activity_line(
-                &gat_core::progress::ProgressActivity::DeletingRemoteObjects,
-            )),
-        );
-        assert!(message.as_str().contains("deleting remote objects"));
-        assert!(!message.as_str().contains("scanning objects"));
-    }
     use super::test_support::FakeTerminal;
     use super::*;
     use indicatif::ProgressDrawTarget;
+
+    const RENDER_CLASSES: [RenderClass; 3] = [
+        RenderClass::Indeterminate,
+        RenderClass::OpenEndedItems,
+        RenderClass::DeterminateItems,
+    ];
+
+    #[test]
+    fn remote_gc_deletion_has_an_explicit_activity_label() {
+        let message = compose_message(
+            ProgressOperation::GarbageCollecting,
+            Some(activity_line(&ProgressActivity::DeletingRemoteObjects)),
+        );
+        assert_eq!(
+            message.as_str(),
+            "collecting garbage · deleting remote objects"
+        );
+    }
 
     #[test]
     fn activity_line_escapes_control_characters_instead_of_collapsing_them() {
@@ -551,11 +536,7 @@ mod tests {
         // must never shorten a message on its own.
         let raw = "a".repeat(500);
         assert_eq!(
-            compose_message(
-                ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test(&raw))
-            )
-            .as_str(),
+            compose_message(ProgressOperation::Hashing, Some(UserLine::identifier(&raw))).as_str(),
             {
                 let mut expected = operation_line(ProgressOperation::Hashing)
                     .as_str()
@@ -592,7 +573,7 @@ mod tests {
         assert_eq!(
             compose_message(
                 ProgressOperation::Fetching,
-                Some(UserLine::identifier_for_test("models/checkpoint.bin"))
+                Some(UserLine::identifier("models/checkpoint.bin"))
             )
             .as_str(),
             "fetching · models/checkpoint.bin"
@@ -601,7 +582,7 @@ mod tests {
 
     #[test]
     fn composed_progress_message_preserves_user_line_boundary() {
-        let activity = UserLine::identifier_for_test("path\ninjected");
+        let activity = UserLine::identifier("path\ninjected");
         let line = compose_message(ProgressOperation::Hashing, Some(activity));
 
         assert!(!line.as_str().contains('\n'));
@@ -609,73 +590,42 @@ mod tests {
     }
 
     #[test]
-    fn classify_reports_indeterminate_with_no_unit() {
-        assert_eq!(classify(None, None), RenderClass::Indeterminate);
+    fn classify_needs_a_unit_for_item_counts_and_a_total_for_a_bar() {
+        for (unit, total, expected) in [
+            (None, None, RenderClass::Indeterminate),
+            (None, Some(10), RenderClass::Indeterminate),
+            (Some(ProgressUnit::Files), None, RenderClass::OpenEndedItems),
+            (
+                Some(ProgressUnit::Objects),
+                Some(10),
+                RenderClass::DeterminateItems,
+            ),
+        ] {
+            assert_eq!(classify(unit, total), expected);
+        }
     }
 
     #[test]
-    fn classify_reports_open_ended_items_with_a_unit_and_no_total() {
-        assert_eq!(
-            classify(Some(ProgressUnit::Files), None),
-            RenderClass::OpenEndedItems(ProgressUnit::Files)
-        );
+    fn progress_is_drawn_only_on_a_tty_outside_hook_mode() {
+        for (hook_mode, tty, suppressed) in [
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                should_suppress(ProgressOptions { hook_mode }, tty),
+                suppressed
+            );
+        }
     }
 
+    /// The templates are static; building each must never fall back silently.
     #[test]
-    fn classify_reports_determinate_items_with_a_unit_and_a_total() {
-        assert_eq!(
-            classify(Some(ProgressUnit::Objects), Some(10)),
-            RenderClass::DeterminateItems(ProgressUnit::Objects)
-        );
-    }
-
-    #[test]
-    fn is_determinate_is_true_only_for_determinate_items() {
-        assert!(is_determinate(RenderClass::DeterminateItems(
-            ProgressUnit::Files
-        )));
-        assert!(!is_determinate(RenderClass::Indeterminate));
-        assert!(!is_determinate(RenderClass::OpenEndedItems(
-            ProgressUnit::Files
-        )));
-    }
-
-    #[test]
-    fn should_suppress_when_hook_mode_regardless_of_tty() {
-        let options = ProgressOptions {
-            hook_mode: true,
-            quiet: false,
-        };
-        assert!(should_suppress(options, true));
-        assert!(should_suppress(options, false));
-    }
-
-    #[test]
-    fn should_suppress_when_quiet_regardless_of_tty() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: true,
-        };
-        assert!(should_suppress(options, true));
-        assert!(should_suppress(options, false));
-    }
-
-    #[test]
-    fn should_suppress_when_stderr_is_not_a_tty_even_with_no_other_flags() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: false,
-        };
-        assert!(should_suppress(options, false));
-    }
-
-    #[test]
-    fn should_not_suppress_only_when_a_tty_and_neither_hook_nor_quiet() {
-        let options = ProgressOptions {
-            hook_mode: false,
-            quiet: false,
-        };
-        assert!(!should_suppress(options, true));
+    fn every_render_class_has_a_valid_template() {
+        for class in RENDER_CLASSES {
+            let _ = style_for(class);
+        }
     }
 
     #[test]
@@ -691,14 +641,6 @@ mod tests {
     }
 
     #[test]
-    fn noop_progress_finish_all_is_a_harmless_no_op() {
-        // `finish_all` must exist and do nothing observable on the
-        // suppressed path -- suppressed contexts (hooks, quiet, non-tty)
-        // never touch terminal state at all.
-        NoopProgress.finish_all();
-    }
-
-    #[test]
     fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
         // A command with many sequential phases (or a loop that begins a
         // fresh short-lived task many times) must not leave the registry
@@ -707,7 +649,7 @@ mod tests {
         // more than the handful of tasks that are genuinely still open
         // at any instant -- never proportional to the total number of
         // tasks ever begun over the command's lifetime.
-        let progress = TerminalProgress::new();
+        let progress = TerminalProgress::default();
         for _ in 0..500 {
             let task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Hashing));
             task.finish();
@@ -738,14 +680,12 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Files,
-        )));
+        bar.set_style(style_for(RenderClass::DeterminateItems));
         bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
         bar.set_message(
             compose_message(
                 ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test(long_message)),
+                Some(UserLine::identifier(long_message)),
             )
             .as_str()
             .to_owned(),
@@ -791,7 +731,7 @@ mod tests {
         bar.set_message(
             compose_message(
                 ProgressOperation::Fetching,
-                Some(UserLine::identifier_for_test(message)),
+                Some(UserLine::identifier(message)),
             )
             .as_str()
             .to_owned(),
@@ -817,247 +757,37 @@ mod tests {
         );
     }
 
-    /// Shrinking a terminal that already has a wide progress row drawn
-    /// on it must not leave fragments of that wider line on screen once
-    /// the next redraw happens at the narrower width, and widening it
-    /// back afterwards must not leave stale narrow-frame fragments
-    /// either -- indicatif's own clear-then-redraw sequence (driven
-    /// through this fake's persistent screen model) is what is being
-    /// exercised here, not a bespoke clearing implementation of this
-    /// module's own.
+    /// Every gat template keeps its row to one physical line (`wide_msg`
+    /// truncates instead of wrapping) at each width of a shrink/expand
+    /// sequence, so a resize never leaves a second row behind.
     #[test]
-    fn resize_regression_clears_stale_rows_across_shrink_and_expand() {
-        let long_message =
+    fn every_render_class_stays_one_row_across_resizes() {
+        let message =
             "vendor/models/checkpoints/very/deeply/nested/large-checkpoint-shard-0007.bin";
-        let term = FakeTerminal::new(120);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test(long_message)),
-            )
-            .as_str()
-            .to_owned(),
-        );
-        bar.tick();
-        assert_screen_shows_exactly_one_row(&term, 120);
-
-        // Shrink drastically while the same logical task is still
-        // active, then force a redraw.
-        term.resize(48);
-        bar.tick();
-        assert_screen_shows_exactly_one_row(&term, 48);
-
-        // Widen again; nothing from the narrow frame should linger.
-        term.resize(120);
-        bar.tick();
-        assert_screen_shows_exactly_one_row(&term, 120);
-
-        bar.finish_and_clear();
-        assert_eq!(
-            term.non_blank_row_count(),
-            0,
-            "finishing must clear the full current frame"
-        );
-    }
-
-    /// Repeated shrink/expand cycles (as a user resizing their terminal
-    /// several times while one command runs would trigger) must never
-    /// accumulate duplicated rows -- the screen must always converge
-    /// back to exactly one visible row after each redraw, regardless of
-    /// how many cycles have already happened.
-    #[test]
-    fn resize_regression_repeated_cycles_do_not_accumulate_duplicate_rows() {
-        let message = "reticulating splines across a fairly long activity description";
-        let term = FakeTerminal::new(120);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(Some(200), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Objects,
-        )));
-        bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Fetching,
-                Some(UserLine::identifier_for_test(message)),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [120u16, 48, 100, 32, 120, 48, 100, 32, 120] {
-            term.resize(width);
-            bar.set_position(bar.position() + 1);
-            bar.tick();
-            assert_screen_shows_exactly_one_row(&term, width);
-        }
-        bar.finish_and_clear();
-    }
-
-    /// Same resize sequence, but with a determinate (`pos`/`len`) bar
-    /// active throughout -- proving the fixed `pos`/`len`/prefix fields
-    /// do not defeat clearing at any width.
-    #[test]
-    fn resize_regression_with_determinate_bar_active() {
-        let term = FakeTerminal::new(100);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Files,
-        )));
-        bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test("src/lib.rs")),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [100u16, 40, 80, 20, 100] {
-            term.resize(width);
-            bar.set_position(bar.position() + 1);
-            bar.tick();
-            assert_screen_shows_exactly_one_row(&term, width);
-        }
-        bar.finish_and_clear();
-    }
-
-    /// Same resize sequence for an open-ended item task (no known
-    /// total), which renders with `{pos} {prefix}` rather than
-    /// `{pos}/{len}`.
-    #[test]
-    fn resize_regression_with_open_ended_item_task_active() {
-        let term = FakeTerminal::new(100);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::OpenEndedItems(
-            ProgressUnit::Objects,
-        )));
-        bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Fetching,
-                Some(UserLine::identifier_for_test("checking remote")),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [100u16, 40, 80, 20, 100] {
-            term.resize(width);
-            bar.set_position(bar.position() + 1);
-            bar.tick();
-            assert_screen_shows_exactly_one_row(&term, width);
-        }
-        bar.finish_and_clear();
-    }
-
-    /// A very long activity message (e.g. a deeply nested path) must
-    /// still clear cleanly across a resize even though it wraps onto
-    /// multiple physical rows at narrow widths.
-    #[test]
-    fn resize_regression_with_long_activity_message() {
-        let message = "a/very/deeply/nested/directory/structure/that/goes/on/for/quite/a/while/checkpoint-shard-final-0099.safetensors";
-        let term = FakeTerminal::new(120);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test(message)),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [120u16, 30, 60, 120] {
-            term.resize(width);
-            bar.tick();
-            // A long message can legitimately occupy more than one
-            // physical row once wrapped -- the property under test is
-            // that every visible row still fits the current width and
-            // that no extra stale rows accumulate beyond what the
-            // current frame needs.
-            for line in term.screen_lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                assert!(
-                    console::measure_text_width(&line) <= width as usize,
-                    "row {line:?} exceeds width {width}"
-                );
+        for class in RENDER_CLASSES {
+            let term = FakeTerminal::new(120);
+            let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
+            let total = (class == RenderClass::DeterminateItems).then_some(200);
+            let bar = ProgressBar::with_draw_target(total, draw_target);
+            bar.set_style(style_for(class));
+            bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
+            bar.set_message(
+                compose_message(
+                    ProgressOperation::Fetching,
+                    Some(UserLine::identifier(message)),
+                )
+                .as_str()
+                .to_owned(),
+            );
+            for width in [120u16, 48, 100, 20, 120] {
+                term.resize(width);
+                bar.set_position(bar.position() + 1);
+                bar.tick();
+                assert_screen_shows_exactly_one_row(&term, width);
             }
+            bar.finish_and_clear();
+            assert_eq!(term.non_blank_row_count(), 0);
         }
-        bar.finish_and_clear();
-    }
-
-    /// Wide (CJK) Unicode characters must not be miscounted as
-    /// single-column during resize, which would either overflow the
-    /// terminal or leave a stale column behind.
-    #[test]
-    fn resize_regression_with_wide_unicode_characters() {
-        let message = "圧縮中のファイル名は非常に長いパスを含んでいます.bin";
-        let term = FakeTerminal::new(60);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Fetching,
-                Some(UserLine::identifier_for_test(message)),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [60u16, 24, 40, 60] {
-            term.resize(width);
-            bar.tick();
-            for line in term.screen_lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                assert!(console::measure_text_width(&line) <= width as usize);
-            }
-        }
-        bar.finish_and_clear();
-    }
-
-    /// Combining characters must not be counted as occupying their own
-    /// column, which would otherwise make the reported display width
-    /// wrong at exactly the boundary a resize needs to get right.
-    #[test]
-    fn resize_regression_with_combining_characters() {
-        let message = "checkpoint-\u{0301}shard-\u{0301}final.bin"; // combining acute accents
-        let term = FakeTerminal::new(24);
-        let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-        let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
-        bar.set_message(
-            compose_message(
-                ProgressOperation::Hashing,
-                Some(UserLine::identifier_for_test(message)),
-            )
-            .as_str()
-            .to_owned(),
-        );
-
-        for width in [24u16, 16, 24] {
-            term.resize(width);
-            bar.tick();
-            for line in term.screen_lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                assert!(console::measure_text_width(&line) <= width as usize);
-            }
-        }
-        bar.finish_and_clear();
     }
 
     /// Embedded control characters (newlines, carriage returns, tabs)

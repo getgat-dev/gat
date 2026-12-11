@@ -33,7 +33,6 @@ pub struct DesiredSnapshot {
 impl DesiredSnapshot {
     /// Wrap an already-opened, already-refreshed desired-state store. Side-
     /// effect free: this does not itself open or refresh anything.
-    #[doc(hidden)]
     pub(crate) const fn new(store: StateStore) -> Self {
         Self { store }
     }
@@ -52,25 +51,17 @@ impl DesiredSnapshot {
     }
 }
 
-/// A read-only view over one operation's desired-state mirror, exposing only
-/// the query operations selection and
-/// route/ownership planning legitimately need: visiting desired rows for a
-/// selection/scope, and reading the desired-generation fingerprint for
-/// diagnostics. Keeps [`StateStore`]'s materialized-ledger reads and
-/// every desired/materialized *write* API (`upsert_entries`, `apply_batch`,
-/// `move_prefix`, ...) unreachable through this type -- a caller that holds
-/// only a `DesiredView` cannot mutate or read unrelated state-store state,
-/// even though the underlying connection could.
+/// A read-only view over one operation's desired-state mirror that exposes
+/// only visiting desired rows for a selection. The state store's
+/// materialized-ledger reads and every write API stay unreachable through
+/// this type.
 #[derive(Clone, Copy)]
 pub struct DesiredView<'a> {
     store: &'a StateStore,
 }
 
 impl<'a> DesiredView<'a> {
-    /// Wrap an already-open store's desired-state reads. Exposed for the
-    /// few call sites (tests, `gat status`) that build a view directly
-    /// from a freshly refreshed store rather than through a
-    /// [`DesiredSnapshot`].
+    /// Wrap an already-open, freshly refreshed store's desired-state reads.
     const fn new(store: &'a StateStore) -> Self {
         Self { store }
     }
@@ -78,6 +69,10 @@ impl<'a> DesiredView<'a> {
     /// Streams semantic desired entries matching `selection` into `visit`
     /// in path order without exposing the state store's query or cursor
     /// row types.
+    ///
+    /// # Errors
+    /// Returns the first error from `visit` unchanged, or a state-read
+    /// failure converted from [`crate::RepositoryStateError`].
     pub fn visit_entries<E>(
         &self,
         selection: &Selection,
@@ -143,9 +138,7 @@ mod tests {
         use gat_core::lock::Entry;
 
         let tmp = crate::test_harness::git_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut store = StateStore::open(repo.layout()).expect("open store");
         store
             .upsert_desired_for_test(

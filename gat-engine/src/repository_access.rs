@@ -20,7 +20,6 @@ pub enum StateFailureKind {
     PermissionDenied,
     StorageExhausted,
     Unavailable,
-    InvalidObjectId,
 }
 
 /// Semantic `gat.lock` failure classes needed above the engine boundary.
@@ -76,7 +75,7 @@ impl RepositoryAccessError {
     }
 
     pub(crate) fn from_atomic(source: AtomicError) -> Self {
-        Self::new(classify_atomic(&source), source)
+        Self::new(classify_atomic(&source).into(), source)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -119,11 +118,36 @@ pub(crate) const fn classify_io_kind(kind: std::io::ErrorKind) -> FilesystemFail
     }
 }
 
-pub(crate) fn classify_atomic(source: &AtomicError) -> RepositoryAccessFailureKind {
-    match source.io_kind() {
-        Some(kind) => RepositoryAccessFailureKind::Filesystem(classify_io_kind(kind)),
-        None => RepositoryAccessFailureKind::RepositoryLocked,
+/// Failure class of an atomic write or repository-lock acquisition: never a
+/// `gat.lock` content failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicFailureKind {
+    Filesystem(FilesystemFailureKind),
+    RepositoryLocked,
+}
+
+impl From<AtomicFailureKind> for RepositoryAccessFailureKind {
+    fn from(kind: AtomicFailureKind) -> Self {
+        match kind {
+            AtomicFailureKind::Filesystem(kind) => Self::Filesystem(kind),
+            AtomicFailureKind::RepositoryLocked => Self::RepositoryLocked,
+        }
     }
+}
+
+pub(crate) fn classify_atomic(source: &AtomicError) -> AtomicFailureKind {
+    match source.io_kind() {
+        Some(kind) => AtomicFailureKind::Filesystem(classify_io_kind(kind)),
+        None => AtomicFailureKind::RepositoryLocked,
+    }
+}
+
+/// Classifies an atomic-write failure for callers that report a lock timeout
+/// as unavailable storage rather than as contention.
+pub(crate) fn classify_atomic_filesystem(source: &AtomicError) -> FilesystemFailureKind {
+    source
+        .io_kind()
+        .map_or(FilesystemFailureKind::Unavailable, classify_io_kind)
 }
 
 pub(crate) fn classify_lock(source: &LockError) -> RepositoryAccessFailureKind {
@@ -148,9 +172,8 @@ pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
         LockError::Io { source, .. } => lock_filesystem_kind(classify_io(source)),
         LockError::FileState(_) => LockFailureKind::RepairRequired,
         LockError::Atomic(source) => match classify_atomic(source) {
-            RepositoryAccessFailureKind::RepositoryLocked => LockFailureKind::RepositoryLocked,
-            RepositoryAccessFailureKind::Filesystem(kind) => lock_filesystem_kind(kind),
-            RepositoryAccessFailureKind::Lock(_) => unreachable!("atomic errors are not locks"),
+            AtomicFailureKind::RepositoryLocked => LockFailureKind::RepositoryLocked,
+            AtomicFailureKind::Filesystem(kind) => lock_filesystem_kind(kind),
         },
         LockError::RowSource(_) => LockFailureKind::Unavailable,
     }
@@ -184,7 +207,6 @@ pub(crate) fn classify_state(source: &gat_io::StateStoreError) -> StateFailureKi
         },
         StateStoreError::WalUnsupported { .. } => StateFailureKind::Unavailable,
         StateStoreError::UnsupportedSchemaVersion { .. } => StateFailureKind::Incompatible,
-        StateStoreError::InvalidOid { .. } => StateFailureKind::InvalidObjectId,
         StateStoreError::InvalidRow { .. } => StateFailureKind::Corrupt,
     }
 }
@@ -283,6 +305,23 @@ mod tests {
             assert_eq!(error.kind(), expected);
             assert!(!error.to_string().contains(SCRATCH));
         }
+    }
+
+    #[test]
+    fn atomic_filesystem_classification_reports_lock_timeouts_as_unavailable() {
+        assert_eq!(
+            classify_atomic_filesystem(&AtomicError::LockTimedOut {
+                path: PathBuf::from("sync.lock"),
+            }),
+            FilesystemFailureKind::Unavailable
+        );
+        assert_eq!(
+            classify_atomic_filesystem(&AtomicError::WriteFailed {
+                path: PathBuf::from("gat.yaml"),
+                source: std::io::Error::new(std::io::ErrorKind::StorageFull, "full"),
+            }),
+            FilesystemFailureKind::StorageExhausted
+        );
     }
 
     #[test]

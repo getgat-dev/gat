@@ -1,25 +1,12 @@
 //! `Failure` mapping for the engine repository's typed errors.
 
 use super::super::{Diagnostic, ErrorCode, Failure};
-use super::filesystem_code;
+use super::{filesystem_code, scoped_summary};
 use crate::presentation::UserLine;
-use gat_core::config::ConfigScope;
 use gat_engine::{
     RepoError, RepositoryAccessFailureKind, RepositoryAccessLockFailureKind as LockFailureKind,
     RepositoryError,
 };
-
-/// `ConfigScope`'s `Display` is already a closed set of static words
-/// ("global"/"project"/"local"); expose that as `&'static str` so mapper
-/// call sites can embed it in a [`UserLine`] fragment without going
-/// through `format!`/`Display`.
-const fn scope_word(scope: ConfigScope) -> &'static str {
-    match scope {
-        ConfigScope::Global => "global",
-        ConfigScope::Project => "project",
-        ConfigScope::Local => "local",
-    }
-}
 
 impl From<RepositoryError> for Failure {
     fn from(err: RepositoryError) -> Self {
@@ -28,25 +15,25 @@ impl From<RepositoryError> for Failure {
                 ErrorCode::Interrupted,
                 "Operation cancelled",
             )),
-            RepositoryError::PendingMountRecovery(source) => Self::infrastructure(
+            RepositoryError::PendingMountRecovery(source) => Self::with_source(
                 super::mount::recovery_diagnostic(source.recovery_failure_kind()),
                 err,
             ),
-            RepositoryError::ConfigurationChanged { .. } => Self::infrastructure(
+            RepositoryError::ConfigurationChanged { .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::RepositoryUnavailable,
                     "Configuration changed during the operation; retry the command",
                 ),
                 err,
             ),
-            RepositoryError::SettingLock { .. } => Self::infrastructure(
+            RepositoryError::SettingLock { .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::RepositoryUnavailable,
                     "Could not acquire configuration mutation authority",
                 ),
                 err,
             ),
-            RepositoryError::CurrentDirectory(source) => Self::infrastructure(
+            RepositoryError::CurrentDirectory(source) => Self::with_source(
                 Diagnostic::new(
                     super::io_code(source),
                     "Gat could not determine the current directory",
@@ -78,15 +65,12 @@ impl From<RepositoryError> for Failure {
                 )
                 .with_hint("Set $HOME/%USERPROFILE%, or use a project/local config scope instead."),
             ),
-            RepositoryError::ConfigLoad { scope, .. } => {
-                let message = UserLine::compose([
-                    UserLine::authored("Could not load the "),
-                    UserLine::authored(scope_word(*scope)),
-                    UserLine::authored(" gat.yaml"),
-                ]);
-                Self::infrastructure(config_diagnostic(&err, message), err)
+            RepositoryError::ConfigLoad { scope, .. }
+            | RepositoryError::ConfigLoadScoped { scope, .. } => {
+                let summary = super::config_load_summary(Some(*scope));
+                Self::with_source(config_diagnostic(&err, summary), err)
             }
-            RepositoryError::UndefinedResourceRemote { name } => Self::infrastructure(
+            RepositoryError::UndefinedResourceRemote { name } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "Configuration references an undefined remote",
@@ -97,26 +81,21 @@ impl From<RepositoryError> for Failure {
                 )),
                 err,
             ),
-            RepositoryError::InvalidEffectiveMounts(_) => Self::infrastructure(
+            RepositoryError::InvalidEffectiveMounts(_) => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "The effective mount configuration is invalid",
                 )
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat mount list`").unbroken(),
-                    UserLine::authored(" to inspect every configured mount across all scopes."),
-                ])),
+                .with_hint(super::config::inspect_mounts_hint()),
                 err,
             ),
             RepositoryError::InvalidEffectiveSelections(source) => {
                 let mut diagnostic =
                     Diagnostic::new(ErrorCode::InvalidConfig, "Default selection does not exist");
                 if let gat_core::config::ConfigError::UnknownSelection { name } = source {
-                    diagnostic = diagnostic
-                        .with_subject(crate::presentation::UserLine::identifier(name.as_str()));
+                    diagnostic = diagnostic.with_subject(UserLine::identifier(name.as_str()));
                 }
-                Self::infrastructure(
+                Self::with_source(
                     diagnostic.with_hint(UserLine::compose([
                         UserLine::authored("Choose an existing selection with "),
                         UserLine::authored("`gat selection default`").unbroken(),
@@ -125,7 +104,7 @@ impl From<RepositoryError> for Failure {
                     err,
                 )
             }
-            RepositoryError::InvalidEffectiveRoutes(_) => Self::infrastructure(
+            RepositoryError::InvalidEffectiveRoutes(_) => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "The effective route configuration is invalid",
@@ -137,43 +116,26 @@ impl From<RepositoryError> for Failure {
                 ])),
                 err,
             ),
-            RepositoryError::ConfigLoadScoped { scope, .. } => {
-                let message = UserLine::compose([
-                    UserLine::authored("Could not load the "),
-                    UserLine::authored(scope_word(*scope)),
-                    UserLine::authored(" gat.yaml"),
-                ]);
-                Self::infrastructure(config_diagnostic(&err, message), err)
-            }
             RepositoryError::ConfigDirectoryCreate { scope, .. } => {
-                let message = UserLine::compose([
-                    UserLine::authored("Could not create the directory for the "),
-                    UserLine::authored(scope_word(*scope)),
-                    UserLine::authored(" gat.yaml"),
-                ]);
-                Self::infrastructure(
-                    config_diagnostic(&err, message)
+                let summary = scoped_summary(
+                    "Could not create the directory for the ",
+                    *scope,
+                    " gat.yaml",
+                );
+                Self::with_source(
+                    config_diagnostic(&err, summary)
                         .with_hint("Check that the parent directory is writable."),
                     err,
                 )
             }
             RepositoryError::ConfigSerialize { scope, .. } => {
-                let message = UserLine::compose([
-                    UserLine::authored("Could not serialize the "),
-                    UserLine::authored(scope_word(*scope)),
-                    UserLine::authored(" gat.yaml"),
-                ]);
-                Self::infrastructure(Diagnostic::new(ErrorCode::InvalidConfig, message), err)
+                let summary = scoped_summary("Could not serialize the ", *scope, " gat.yaml");
+                Self::with_source(Diagnostic::new(ErrorCode::InvalidConfig, summary), err)
             }
             RepositoryError::ConfigWrite { scope, kind, .. } => {
-                let code = filesystem_code(*kind);
-                let message = UserLine::compose([
-                    UserLine::authored("Could not write the "),
-                    UserLine::authored(scope_word(*scope)),
-                    UserLine::authored(" gat.yaml"),
-                ]);
-                Self::infrastructure(
-                    Diagnostic::new(code, message)
+                let summary = scoped_summary("Could not write the ", *scope, " gat.yaml");
+                Self::with_source(
+                    Diagnostic::new(filesystem_code(*kind), summary)
                         .with_hint("Check that the file is writable and the disk is not full."),
                     err,
                 )
@@ -232,88 +194,48 @@ pub(super) fn repository_access_failure(
     kind: RepositoryAccessFailureKind,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> Failure {
-    let diagnostic = repository_access_diagnostic(kind);
-    match kind {
-        RepositoryAccessFailureKind::Lock(
-            LockFailureKind::Corrupt
-            | LockFailureKind::Incompatible
-            | LockFailureKind::InvalidPath
-            | LockFailureKind::UnsupportedFileType
-            | LockFailureKind::RepositoryLocked
-            | LockFailureKind::InvalidArgument,
-        )
-        | RepositoryAccessFailureKind::RepositoryLocked => {
-            Failure::expected_with_source(diagnostic, source)
-        }
-        RepositoryAccessFailureKind::Lock(
-            LockFailureKind::PermissionDenied
-            | LockFailureKind::StorageExhausted
-            | LockFailureKind::Unavailable
-            | LockFailureKind::RepairRequired,
-        )
-        | RepositoryAccessFailureKind::Filesystem(_) => Failure::infrastructure(diagnostic, source),
-    }
+    Failure::with_source(repository_access_diagnostic(kind), source)
 }
 
 pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) -> Diagnostic {
-    match kind {
-        RepositoryAccessFailureKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(kind),
-            "Could not acquire the repository lock",
-        ),
-        RepositoryAccessFailureKind::RepositoryLocked
-        | RepositoryAccessFailureKind::Lock(LockFailureKind::RepositoryLocked) => Diagnostic::new(
-            ErrorCode::RepositoryLocked,
-            "Another gat process is modifying this repository",
-        )
-        .with_detail("It will release the lock automatically when it finishes or exits."),
-        RepositoryAccessFailureKind::Lock(kind) => {
-            let (summary, hint) = match kind {
-                LockFailureKind::Corrupt => (
-                    "gat.lock is corrupted",
-                    Some(UserLine::authored(
-                        "Restore gat.lock from a trusted version-control revision before retrying.",
-                    )),
-                ),
-                LockFailureKind::Incompatible => (
-                    "Unsupported gat.lock format",
-                    Some(UserLine::authored(
-                        "Upgrade gat or restore gat.lock from a compatible version.",
-                    )),
-                ),
-                LockFailureKind::InvalidPath => (
-                    "gat.lock contains an invalid path",
-                    Some(UserLine::authored(
-                        "Restore gat.lock from version control, or remove the offending row.",
-                    )),
-                ),
-                LockFailureKind::UnsupportedFileType => (
-                    "gat.lock is not a regular file or directory",
-                    Some(UserLine::authored(
-                        "gat.lock must be a regular file or directory, not a symlink, FIFO, \
-                         socket, or device.",
-                    )),
-                ),
-                LockFailureKind::PermissionDenied => ("Could not access gat.lock", None),
-                LockFailureKind::StorageExhausted => ("Could not access gat.lock", None),
-                LockFailureKind::Unavailable => ("Could not access gat.lock", None),
-                LockFailureKind::RepairRequired => (
-                    "gat.lock was modified while being read",
-                    Some(UserLine::compose([
-                        UserLine::authored("Run the command again; if this recurs, run "),
-                        UserLine::authored("`gat system repair lock`").unbroken(),
-                        UserLine::authored("."),
-                    ])),
-                ),
-                LockFailureKind::InvalidArgument => ("Could not resolve a gat.lock pattern", None),
-                LockFailureKind::RepositoryLocked => unreachable!("handled above"),
-            };
-            let diagnostic = Diagnostic::new(super::lock_code(kind), summary);
-            match hint {
-                Some(hint) => diagnostic.with_hint(hint),
-                None => diagnostic,
-            }
+    let kind = match kind {
+        RepositoryAccessFailureKind::Filesystem(kind) => {
+            return Diagnostic::new(
+                filesystem_code(kind),
+                "Could not acquire the repository lock",
+            );
         }
+        RepositoryAccessFailureKind::RepositoryLocked => LockFailureKind::RepositoryLocked,
+        RepositoryAccessFailureKind::Lock(kind) => kind,
+    };
+    let diagnostic = |summary: &'static str| Diagnostic::new(super::lock_code(kind), summary);
+    match kind {
+        LockFailureKind::RepositoryLocked => {
+            diagnostic("Another gat process is modifying this repository")
+                .with_detail("It will release the lock automatically when it finishes or exits.")
+        }
+        LockFailureKind::Corrupt => diagnostic("gat.lock is corrupted")
+            .with_hint("Restore gat.lock from a trusted version-control revision before retrying."),
+        LockFailureKind::Incompatible => diagnostic("Unsupported gat.lock format")
+            .with_hint("Upgrade gat or restore gat.lock from a compatible version."),
+        LockFailureKind::InvalidPath => diagnostic("gat.lock contains an invalid path")
+            .with_hint(super::lock::RESTORE_LOCK_ROW_HINT),
+        LockFailureKind::UnsupportedFileType => {
+            diagnostic("gat.lock is not a regular file or directory").with_hint(
+                "gat.lock must be a regular file or directory, not a symlink, FIFO, socket, \
+                 or device.",
+            )
+        }
+        LockFailureKind::PermissionDenied
+        | LockFailureKind::StorageExhausted
+        | LockFailureKind::Unavailable => diagnostic("Could not access gat.lock"),
+        LockFailureKind::RepairRequired => diagnostic("gat.lock was modified while being read")
+            .with_hint(UserLine::compose([
+                UserLine::authored("Run the command again; if this recurs, run "),
+                UserLine::authored("`gat system repair lock`").unbroken(),
+                UserLine::authored("."),
+            ])),
+        LockFailureKind::InvalidArgument => diagnostic("Could not resolve a gat.lock pattern"),
     }
 }
 
@@ -330,8 +252,16 @@ mod tests {
         let failure = Failure::from(RepositoryError::NotRepository);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::NotRepository);
-        assert!(!diagnostic.summary().is_empty());
-        assert!(!diagnostic.hints().is_empty());
+        assert_eq!(diagnostic.summary(), "Not a gat/git repository");
+        assert_eq!(
+            diagnostic.detail().as_deref(),
+            Some("No `.git` was found in the current directory or any parent directory.")
+        );
+        assert_eq!(
+            diagnostic.hints(),
+            ["Run this from inside a git checkout, or `git init` first."]
+        );
+        assert!(failure.technical_source().is_none());
     }
 
     #[test]
@@ -376,11 +306,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(root)
-            .load_config()
-            .unwrap_err();
+        let error = ::test_support::repository(&root).load_config().unwrap_err();
         let failure = Failure::from(error);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::InvalidConfig);
@@ -442,6 +368,31 @@ mod tests {
 #[cfg(test)]
 mod access_classification_tests {
     use super::*;
+    use gat_core::config::ConfigScope;
+
+    /// Invalid effective configuration names its kind; the core config
+    /// error behind it stays technical.
+    #[test]
+    fn invalid_effective_configuration_hides_the_core_error_text() {
+        const SENTINEL: &str = "SENTINEL-effective-config";
+        let source = || gat_core::config::ConfigError::InvalidRoutePath {
+            name: SENTINEL.to_owned(),
+            path: SENTINEL.to_owned(),
+            source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
+                input: SENTINEL.to_owned(),
+            }),
+        };
+        for error in [
+            RepositoryError::InvalidEffectiveMounts(source()),
+            RepositoryError::InvalidEffectiveRoutes(source()),
+            RepositoryError::InvalidEffectiveSelections(source()),
+        ] {
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidConfig);
+            assert!(!failure.diagnostic().hints().is_empty());
+            super::super::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
 
     #[test]
     fn repository_and_snapshot_preserve_config_io_and_version_failures() {

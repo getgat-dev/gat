@@ -124,7 +124,7 @@ mod tests {
             ),
         ] {
             let cli = Selection::from_scope_patterns(
-                gat_core::path_scope::normalize_path_scope(std::path::Path::new(path)).unwrap(),
+                gat_core::lexical_path::GatSubpath::normalize(std::path::Path::new(path)).unwrap(),
                 include
                     .into_iter()
                     .map(|p| GatGlobPattern::parse(p).unwrap())

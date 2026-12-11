@@ -56,11 +56,16 @@ pub struct GitReader {
 
 impl GitReader {
     /// Opens one repository for reuse across related Git reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitOpenError`] when the layout root is not an openable Git
+    /// repository.
     pub fn open(layout: &RepositoryLayout) -> Result<Self, GitOpenError> {
         Self::open_at_path(layout.root_path())
     }
 
-    pub(super) fn open_at_path(root: &Path) -> Result<Self, GitOpenError> {
+    fn open_at_path(root: &Path) -> Result<Self, GitOpenError> {
         let repo = gix::open(root).map_err(|source| GitOpenError {
             path: root.to_path_buf(),
             source: Box::new(source),
@@ -74,11 +79,21 @@ impl GitReader {
     }
 
     /// Reads the staged `gat.lock` through this opened repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LockSnapshotError`] when the index cannot be read or its
+    /// `gat.lock` entries do not form one valid lock shape.
     pub fn staged_lock_snapshot(&self) -> Result<LockSnapshot, LockSnapshotError> {
         LockSnapshot::staged_with(Rc::clone(&self.repo), &self.root)
     }
 
     /// Reads `gat.lock` at one revision through this opened repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LockSnapshotError`] when the revision does not resolve to a
+    /// commit or its `gat.lock` tree does not form one valid lock shape.
     pub fn lock_snapshot_at(
         &self,
         revision: &GitRevisionSpec,
@@ -87,6 +102,11 @@ impl GitReader {
     }
 
     /// Visits each selected commit exactly once in deterministic ID order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the visitor's error, or a [`GitHistoryError`] converted into
+    /// `E` when the selection cannot be resolved or traversed.
     pub fn visit_history_commits<E>(
         &self,
         selection: &HistorySelection,
@@ -99,6 +119,14 @@ impl GitReader {
     }
 
     /// Visits selected entries from every distinct historical `gat.lock`.
+    ///
+    /// Each distinct lock blob is read and certified once per call; the
+    /// working-tree and staged locks are not included.
+    ///
+    /// # Errors
+    ///
+    /// Returns the visitor's error, a [`GitHistoryError`] when history cannot
+    /// be traversed, or a lock error when a historical lock is invalid.
     pub fn visit_history_lock_entries<E>(
         &self,
         selection: &HistorySelection,
@@ -211,6 +239,18 @@ impl std::error::Error for ResolveCommitError {
     }
 }
 
+/// Maps a Gix object ID to Gat's semantic commit ID, or `None` for a hash
+/// kind Gat does not support.
+const fn semantic_commit_id(id: gix::ObjectId) -> Option<GitCommitId> {
+    match id {
+        gix::ObjectId::Sha1(bytes) => Some(GitCommitId::Sha1(bytes)),
+        gix::ObjectId::Sha256(bytes) => Some(GitCommitId::Sha256(bytes)),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Strictly resolves `revision` and peels it to a commit.
 fn resolve_commit_object<'repo>(
     repo: &'repo gix::Repository,
     revision: &str,
@@ -227,6 +267,12 @@ fn resolve_commit_object<'repo>(
 ///
 /// The repository, revision object, commit, and concrete Gix errors remain
 /// private to this operation.
+///
+/// # Errors
+///
+/// Returns [`ResolveCommitError`] when the repository cannot be opened, the
+/// revision does not resolve to a commit, or the commit uses an unsupported
+/// hash kind.
 pub fn resolve_commit(
     layout: &RepositoryLayout,
     revision: &GitRevisionSpec,
@@ -234,7 +280,7 @@ pub fn resolve_commit(
     resolve_commit_at_path(layout.root_path(), revision)
 }
 
-pub fn resolve_commit_at_path(
+fn resolve_commit_at_path(
     root: &Path,
     revision: &GitRevisionSpec,
 ) -> Result<GitCommitId, ResolveCommitError> {
@@ -252,17 +298,12 @@ pub fn resolve_commit_at_path(
             revision: revision_text.to_string(),
             source: Some(source),
         })?;
-    match commit.id {
-        gix::ObjectId::Sha1(bytes) => Ok(GitCommitId::Sha1(bytes)),
-        gix::ObjectId::Sha256(bytes) => Ok(GitCommitId::Sha256(bytes)),
-        #[allow(unreachable_patterns)]
-        _ => Err(ResolveCommitError {
-            kind: ResolveCommitErrorKind::UnsupportedHashKind,
-            root: root.to_path_buf(),
-            revision: revision_text.to_string(),
-            source: None,
-        }),
-    }
+    semantic_commit_id(commit.id).ok_or_else(|| ResolveCommitError {
+        kind: ResolveCommitErrorKind::UnsupportedHashKind,
+        root: root.to_path_buf(),
+        revision: revision_text.to_string(),
+        source: None,
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]

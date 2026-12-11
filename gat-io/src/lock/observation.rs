@@ -1,21 +1,27 @@
+use super::persistence::corrupt_shard;
 use super::{
     Entry, Lock, LockError, LockShardId, Result, ShardContentIdentity, ShardIdentityResolution,
 };
 use crate::file_state::StatProof;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::Path;
 
+/// One live shard's state relative to the caller's prior record for it.
 #[derive(Debug)]
 pub struct ShardObservation {
     pub shard_id: LockShardId,
     pub change: ShardObservationChange,
 }
 
+/// How a live shard differs from the caller's prior identity and proof.
 #[derive(Debug)]
 pub enum ShardObservationChange {
+    /// The prior identity and proof still describe the shard.
     Unchanged,
+    /// The content identity is unchanged but the file has a new stat proof.
     StatOnly(StatProof),
+    /// The content changed (or had no prior record); `entries` are its
+    /// parsed rows.
     Content {
         prior_identity: Option<ShardContentIdentity>,
         identity: ShardContentIdentity,
@@ -28,13 +34,13 @@ pub enum ShardObservationChange {
 /// catalog without exposing shard filesystem paths to the caller.
 pub(super) fn observe_shards(
     root: &Path,
-    priors: &HashMap<LockShardId, (ShardContentIdentity, Option<StatProof>)>,
+    prior_for: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
 ) -> Result<Vec<ShardObservation>> {
     let shard_files = super::persistence::list_shard_files(root)?;
     shard_files
         .par_iter()
         .map(|shard| {
-            let prior = priors.get(&shard.shard_id).copied();
+            let prior = prior_for(shard.shard_id);
             let resolution =
                 super::identity::resolve_shard_identity(&shard.full_path, prior, || {
                     #[cfg(any(test, feature = "test-support"))]
@@ -43,20 +49,11 @@ pub(super) fn observe_shards(
                         .map_err(|source| LockError::io("reading", &shard.full_path, source))
                 })?;
             let change = match resolution {
-                ShardIdentityResolution::StatOnly { identity, .. }
-                    if prior.is_some_and(|(prior_identity, _)| prior_identity == identity) =>
-                {
-                    ShardObservationChange::Unchanged
-                }
-                ShardIdentityResolution::StatOnly { proof, .. } => {
-                    ShardObservationChange::StatOnly(proof)
-                }
+                // A stat-only resolution reuses the prior identity and proof.
+                ShardIdentityResolution::StatOnly { .. } => ShardObservationChange::Unchanged,
                 ShardIdentityResolution::Coherent {
-                    identity,
-                    proof,
-                    bytes,
+                    identity, proof, ..
                 } if prior.is_some_and(|(prior_identity, _)| prior_identity == identity) => {
-                    let _ = bytes;
                     ShardObservationChange::StatOnly(proof)
                 }
                 ShardIdentityResolution::Coherent {
@@ -79,14 +76,8 @@ pub(super) fn observe_shards(
 }
 
 fn parse_shard_bytes(bytes: &[u8], full_path: &Path) -> Result<Vec<Entry>> {
-    let text = std::str::from_utf8(bytes).map_err(|source| LockError::CorruptShard {
-        path: full_path.to_path_buf(),
-        source: Box::new(source),
-    })?;
+    let text = std::str::from_utf8(bytes).map_err(|err| corrupt_shard(full_path, err))?;
     Ok(Lock::parse(text)
-        .map_err(|source| LockError::CorruptShard {
-            path: full_path.to_path_buf(),
-            source: Box::new(source),
-        })?
+        .map_err(|err| corrupt_shard(full_path, err))?
         .entries)
 }

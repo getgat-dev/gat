@@ -28,16 +28,30 @@
 use std::fmt;
 use std::path::Path;
 
-/// Escapes every ASCII control character (anything below `0x20`, plus
-/// `DEL`) in `text`, replacing it with its Rust `\u{..}`/`\r`/`\n`/
-/// `\t`-style escape sequence so it can never reach a terminal as a raw
-/// control byte -- including `\n`, so only the renderer can introduce physical line breaks into an approved
-/// logical line.
+/// Whether `c` could change how a terminal lays out the text around it:
+/// a control character, a line or paragraph separator, or a bidirectional
+/// formatting character that can reorder what is displayed.
+pub(crate) fn alters_terminal_layout(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escapes every character of `text` that [`alters_terminal_layout`],
+/// replacing it with its Rust `\u{..}`/`\r`/`\n`/`\t`-style escape sequence so
+/// it can never reach a terminal raw -- including `\n`, so only the renderer
+/// can introduce physical line breaks into an approved logical line.
 fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
-            out.push_str(&c.escape_default().collect::<String>());
+        if alters_terminal_layout(c) {
+            out.extend(c.escape_default());
         } else {
             out.push(c);
         }
@@ -70,8 +84,8 @@ fn sanitize_line(text: &str) -> String {
 ///   `String` does not implement `Into<UserLine>`);
 /// - `UserLine::compose` -- an explicit, closed set of safe fragments
 ///   (static text, a sanitized identifier, a bounded number);
-/// - the narrow, domain-specific dynamic-identity constructors below
-///   ([`UserLine::path`], `UserLine::path_text`,
+/// - the narrow, domain-specific, crate-visible dynamic-identity
+///   constructors below (`UserLine::path`, `UserLine::path_text`,
 ///   `UserLine::identifier`, `UserLine::config_key`,
 ///   `UserLine::oid`, `UserLine::redacted_url`), each of which
 ///   documents exactly what kind of value it approves.
@@ -95,14 +109,19 @@ struct LineContent {
 impl UserLine {
     /// Sanitizes a dynamic value and protects it from prose wrapping.
     /// Authored prose is sanitized separately and allows whitespace breaks.
-    fn raw(text: impl AsRef<str>) -> Self {
-        Self(LineStorage::Identity(sanitize_line(text.as_ref()).into()))
+    fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+        let text = text.into();
+        let text = match text {
+            std::borrow::Cow::Owned(text) if !text.chars().any(alters_terminal_layout) => text,
+            text => sanitize_line(&text),
+        };
+        Self(LineStorage::Identity(text.into()))
     }
 
     /// Approved static product prose; borrows literals that need no sanitization.
     #[must_use]
     pub fn authored(text: &'static str) -> Self {
-        let text = if text.chars().any(char::is_control) {
+        let text = if text.chars().any(alters_terminal_layout) {
             std::borrow::Cow::Owned(sanitize_line(text))
         } else {
             std::borrow::Cow::Borrowed(text)
@@ -115,11 +134,7 @@ impl UserLine {
     /// This changes layout metadata only; it cannot approve new text.
     #[must_use]
     pub(crate) fn unbroken(self) -> Self {
-        let text = match self.0 {
-            LineStorage::Prose(text) | LineStorage::Identity(text) => text,
-            LineStorage::Mixed(content) => content.text.into(),
-        };
-        Self(LineStorage::Identity(text))
+        Self(LineStorage::Identity(self.into_text()))
     }
 
     /// Composes approved prose by concatenating already-approved
@@ -128,11 +143,10 @@ impl UserLine {
     /// boundary ([`UserLine::authored`], `UserLine::identifier`,
     /// [`UserLine::number`], ...) before it can appear here, so there is
     /// deliberately no way to hand this function an arbitrary
-    /// `Display`/`String`. Crate-visible (not `pub(in crate::presentation)`):
-    /// both `error::map` (mapper authors composing dynamic diagnostics)
-    /// and `output::render` (composing outcome-summary prose from
-    /// already safe, typed domain fields -- never a raw technical
-    /// error) are legitimate, trusted callers.
+    /// `Display`/`String`. Crate-visible (not `pub(in crate::presentation)`)
+    /// because both `error::map` (mapper authors composing dynamic
+    /// diagnostics) and `output` (composing outcome prose from already safe,
+    /// typed domain fields -- never a raw technical error) call it.
     pub(crate) fn compose(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut out = String::new();
         let mut protected = Vec::new();
@@ -177,16 +191,10 @@ impl UserLine {
         ])
     }
 
-    /// A filesystem path (repo-relative or absolute) that a diagnostic
-    /// is about. The only dynamic-identity `UserLine` constructor
-    /// callable from outside `crate::error::map`: paths are handed
-    /// around widely enough (worktree/config/lock/atomic mappers,
-    /// `commands`) that restricting it to the mapping layer alone isn't
-    /// practical, and a `&Path` is already a structured, non-`String`
-    /// domain value.
-    #[must_use]
-    pub fn path(path: &Path) -> Self {
-        Self::raw(path.display().to_string())
+    /// A filesystem path (repo-relative or absolute) that a diagnostic or
+    /// output row is about.
+    pub(crate) fn path(path: &Path) -> Self {
+        Self::raw(path.to_string_lossy())
     }
 
     /// A path-shaped value that is currently represented as `String`
@@ -219,16 +227,18 @@ impl UserLine {
     pub(crate) fn gat_subpath(path: &gat_core::lexical_path::GatSubpath) -> Self {
         match path.as_path() {
             Some(path) => Self::raw(path.as_str()),
-            None => Self::raw("."),
+            None => Self(LineStorage::Identity(".".into())),
         }
     }
 
     /// A remote/mount/route name, revision, or other short non-path
     /// domain identifier that a diagnostic or output row is about.
-    /// Crate-visible (not `pub`): only code within this crate (mapper
-    /// authors, `commands`, `output::render`) can construct one --
-    /// nothing outside the crate can turn arbitrary text into a
-    /// `UserLine` through this constructor.
+    /// Crate-visible (not `pub`): the compiler only guarantees that nothing
+    /// outside the root crate (in particular `gat-command`) can turn
+    /// arbitrary text into a `UserLine` through this constructor. Within the
+    /// crate, `error::map` and `output` are its production callers by
+    /// convention and review; Rust visibility cannot name two sibling
+    /// modules, and no checker rule enforces it.
     pub(crate) fn identifier(value: &str) -> Self {
         Self::raw(value)
     }
@@ -241,9 +251,8 @@ impl UserLine {
     }
 
     /// An object id (or object-id-shaped prefix) that a diagnostic or
-    /// output row is about. Crate-visible (like `UserLine::identifier`)
-    /// so `commands`/`output::render` can label rows by oid without
-    /// misclassifying it as an ordinary domain identifier.
+    /// output row is about, kept distinct from an ordinary domain
+    /// identifier. Crate-visible like `UserLine::identifier`.
     pub(crate) fn oid(value: &str) -> Self {
         Self::raw(value)
     }
@@ -265,6 +274,25 @@ impl UserLine {
         Self::raw(value.to_string())
     }
 
+    /// A count (items, lines, seconds, ...) rendered in decimal. Takes the
+    /// count's own unsigned type, so call sites never saturate or wrap it
+    /// through a signed conversion first.
+    pub(crate) fn count(value: impl Count) -> Self {
+        Self::raw(value.to_string())
+    }
+
+    /// A count followed by its noun in the matching grammatical number, e.g.
+    /// `1 entry` / `3 entries`. Both forms are explicit authored text, so
+    /// irregular plurals need no string surgery.
+    pub(crate) fn counted(value: impl Count, singular: &'static str, plural: &'static str) -> Self {
+        let noun = if value.is_one() { singular } else { plural };
+        Self::compose([
+            Self::count(value),
+            Self::authored(" "),
+            Self::authored(noun),
+        ])
+    }
+
     /// A remote URL that a diagnostic is about. Takes a
     /// `crate::redaction::RedactedUrl` rather than a raw `&str`/
     /// `String` -- the type itself is the proof that userinfo/query
@@ -282,6 +310,13 @@ impl UserLine {
             LineStorage::Prose(std::borrow::Cow::Owned(text))
             | LineStorage::Identity(std::borrow::Cow::Owned(text)) => text.as_str(),
             LineStorage::Mixed(content) => content.text.as_str(),
+        }
+    }
+
+    pub(crate) fn into_text(self) -> std::borrow::Cow<'static, str> {
+        match self.0 {
+            LineStorage::Prose(text) | LineStorage::Identity(text) => text,
+            LineStorage::Mixed(content) => content.text.into(),
         }
     }
 
@@ -319,16 +354,6 @@ impl UserLine {
             start = self.as_str().len();
             (!word.is_empty()).then_some(word)
         })
-    }
-
-    /// Test-only equivalent of `UserLine::compose`/`UserLine::identifier`
-    /// for modules outside `crate::error`/`crate::error::map` (test
-    /// fixtures, the renderer's own smoke tests, `app`'s policy tests)
-    /// that need a throwaway dynamic `UserLine` without going through
-    /// the closed fragment/identity API.
-    #[cfg(test)]
-    pub(crate) fn identifier_for_test(value: impl Into<String>) -> Self {
-        Self::raw(value.into())
     }
 }
 
@@ -374,6 +399,24 @@ impl From<&gat_core::oid::Oid> for UserLine {
     }
 }
 
+/// The unsigned integer types [`UserLine::count`] renders.
+pub(crate) trait Count: std::fmt::Display + Copy {
+    /// Whether the count takes the singular noun form.
+    fn is_one(self) -> bool;
+}
+
+impl Count for usize {
+    fn is_one(self) -> bool {
+        self == 1
+    }
+}
+
+impl Count for u64 {
+    fn is_one(self) -> bool {
+        self == 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,7 +456,6 @@ mod tests {
         let composed =
             UserLine::compose([UserLine::authored(""), identity, UserLine::authored("")]);
         assert_eq!(composed.wrapping_words().collect::<Vec<_>>(), [prose]);
-        assert_eq!(UserLine::authored("a\nb").as_str(), "a\\nb");
     }
 
     #[test]
@@ -437,31 +479,63 @@ mod tests {
         assert_eq!(UserLine::authored("   ").wrapping_words().next(), None);
     }
 
+    /// Every constructor shape sanitizes once: no control character, including
+    /// a line break, survives, and each is replaced by its printable escape.
     #[test]
-    fn user_message_authored_accepts_static_text() {
-        let message = UserLine::authored("Could not read the configuration");
-        assert_eq!(message.as_str(), "Could not read the configuration");
+    fn construction_escapes_every_control_character() {
+        let cases = [
+            (
+                UserLine::compose([
+                    UserLine::authored("repository "),
+                    UserLine::identifier("evil\x1b[31m\ninjected"),
+                ]),
+                "repository evil\\u{1b}[31m\\ninjected",
+            ),
+            (
+                UserLine::identifier("first\nsecond\nthird"),
+                "first\\nsecond\\nthird",
+            ),
+            (
+                UserLine::identifier("esc\x1bcr\rtab\tbel\x07del\x7f"),
+                "esc\\u{1b}cr\\rtab\\tbel\\u{7}del\\u{7f}",
+            ),
+            (UserLine::authored("a\nb"), "a\\nb"),
+            (
+                UserLine::identifier("txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}"),
+                "txt.\\u{202e}exe\\u{2028}next\\u{200f}\\u{2066}",
+            ),
+            (UserLine::identifier("café ✓ \\ ' \""), "café ✓ \\ ' \""),
+        ];
+        for (line, expected) in cases {
+            assert!(
+                !line.as_str().chars().any(alters_terminal_layout),
+                "{line:?}"
+            );
+            assert_eq!(line.as_str(), expected);
+        }
     }
 
     #[test]
-    fn user_message_still_escapes_embedded_control_characters() {
-        // `UserLine` adds provenance (was this ever meant to face a
-        // user?), it does not relax `UserLine`'s terminal-safety
-        // guarantee -- a composed fragment carrying a raw control
-        // character must still come out escaped.
-        let message = UserLine::compose([
-            UserLine::authored("repository "),
-            UserLine::identifier_for_test("evil\x1b[31m\ninjected"),
-        ]);
-        assert!(!message.as_str().contains('\x1b'));
-        assert!(!message.as_str().contains('\n'));
+    fn counted_chooses_the_noun_form_by_count() {
+        assert_eq!(
+            UserLine::counted(0_usize, "entry", "entries").as_str(),
+            "0 entries"
+        );
+        assert_eq!(
+            UserLine::counted(1_usize, "entry", "entries").as_str(),
+            "1 entry"
+        );
+        assert_eq!(
+            UserLine::counted(2_u64, "entry", "entries").as_str(),
+            "2 entries"
+        );
     }
 
     #[test]
-    fn user_message_compose_embeds_dynamic_identifiers_and_numbers_explicitly() {
+    fn user_line_compose_embeds_dynamic_identifiers_and_numbers_explicitly() {
         let message = UserLine::compose([
             UserLine::authored("mount "),
-            UserLine::identifier_for_test("cache"),
+            UserLine::identifier("cache"),
             UserLine::authored(" already has "),
             UserLine::number(3),
             UserLine::authored(" conflicting routes"),
@@ -470,35 +544,5 @@ mod tests {
             message.as_str(),
             "mount cache already has 3 conflicting routes"
         );
-    }
-
-    #[test]
-    fn user_message_construction_never_requires_a_raw_technical_source() {
-        // Every `UserLine` constructor (`authored`, `compose`) takes
-        // only `&'static str`/`UserLine`/`i64` fragments -- there is no
-        // constructor overload that accepts a `dyn Error`, a `Display`
-        // value, or an owned `String`, so a technical source is never
-        // needed (or accepted) to build one. This test exists as a
-        // This assertion guards the constructor's source-free contract.
-        let message = UserLine::authored("static, no source involved");
-        assert_eq!(message.as_str(), "static, no source involved");
-    }
-
-    #[test]
-    fn safe_line_containing_embedded_newlines_stays_exactly_one_line() {
-        let line = UserLine::identifier_for_test("first\nsecond\nthird");
-        assert!(!line.as_str().contains('\n'));
-        assert!(line.as_str().contains("\\n"));
-    }
-
-    #[test]
-    fn safe_line_escapes_every_control_character_at_construction() {
-        let line = UserLine::identifier_for_test("esc\x1bcr\rtab\tbel\x07del\x7f");
-        let rendered = line.as_str();
-        assert!(!rendered.contains('\x1b'));
-        assert!(!rendered.contains('\r'));
-        assert!(!rendered.contains('\t'));
-        assert!(!rendered.contains('\x07'));
-        assert!(!rendered.contains('\x7f'));
     }
 }

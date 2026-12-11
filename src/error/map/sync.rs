@@ -1,16 +1,20 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    SyncCacheFailureKind as CacheFailureKind, SyncError, SyncErrorKind,
-    SyncExcludesFailureKind as ExcludesFailureKind,
-    SyncFileStateFailureKind as FileStateFailureKind, SyncLockFailureKind as LockFailureKind,
+    RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind, SyncError,
+    SyncErrorKind, SyncExcludesFailureKind as ExcludesFailureKind,
+    SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncStateFailureKind as StateFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
 
 use super::super::{Diagnostic, ErrorCode, Failure};
+use super::repository::{configuration_diagnostic, repository_access_diagnostic};
+use super::{config_load_summary, filesystem_code, state_code};
 use crate::presentation::UserLine;
+
+const CONCURRENT_WRITER_HINT: &str = "Re-run the command; another process is writing to this file.";
 
 impl From<SyncError> for Failure {
     fn from(err: SyncError) -> Self {
@@ -18,57 +22,15 @@ impl From<SyncError> for Failure {
         if err.flush_failed() {
             diagnostic = diagnostic.with_hint(UserLine::compose([
                 UserLine::authored(
-                    "Additionally, Gat could not persist some already-applied state changes; \
-                 run ",
+                    "Additionally, Gat could not persist some already-applied state changes; run ",
                 ),
                 UserLine::authored("`gat sync`").unbroken(),
                 UserLine::authored(" again to retry."),
             ]));
         }
-        match err.kind() {
-            SyncErrorKind::WorktreePath {
-                kind:
-                    WorktreePathFailureKind::OutsideRepository
-                    | WorktreePathFailureKind::InfrastructurePath
-                    | WorktreePathFailureKind::UnsupportedFileType,
-                ..
-            }
-            | SyncErrorKind::FileState(_)
-            | SyncErrorKind::Excludes(
-                ExcludesFailureKind::UnsupportedFileType | ExcludesFailureKind::Conflict,
-            )
-            | SyncErrorKind::Lock(
-                LockFailureKind::Corrupt
-                | LockFailureKind::Incompatible
-                | LockFailureKind::InvalidPath
-                | LockFailureKind::UnsupportedFileType
-                | LockFailureKind::RepositoryLocked
-                | LockFailureKind::InvalidArgument,
-            )
-            | SyncErrorKind::Cache(
-                CacheFailureKind::StateIncompatible | CacheFailureKind::StateCorrupt,
-            )
-            | SyncErrorKind::MutationAuthority(
-                MutationAuthorityFailureKind::Cancelled
-                | MutationAuthorityFailureKind::RepositoryLocked
-                | MutationAuthorityFailureKind::InvalidArgument
-                | MutationAuthorityFailureKind::Conflict,
-            ) => Self::expected_with_source(diagnostic, err),
-            SyncErrorKind::InvalidObjectId
-            | SyncErrorKind::Filesystem(_)
-            | SyncErrorKind::State(_)
-            | SyncErrorKind::Cache(_)
-            | SyncErrorKind::WorktreePath { .. }
-            | SyncErrorKind::WorktreeMutation { .. }
-            | SyncErrorKind::Excludes(_)
-            | SyncErrorKind::Prune(_)
-            | SyncErrorKind::MutationAuthority(_)
-            | SyncErrorKind::Lock(_) => Self::infrastructure(diagnostic, err),
-        }
+        Self::with_source(diagnostic, err)
     }
 }
-
-use super::{filesystem_code, state_code};
 
 pub(super) fn classify(err: &SyncError) -> Diagnostic {
     classify_kind(err.kind())
@@ -80,48 +42,30 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             filesystem_code(*kind),
             "Could not synchronize the working tree",
         ),
-        SyncErrorKind::Lock(kind) => super::repository::repository_access_diagnostic(
-            gat_engine::RepositoryAccessFailureKind::Lock(*kind),
-        ),
-        SyncErrorKind::State(kind) => Diagnostic::new(state_code(*kind), state_summary(*kind)),
-        SyncErrorKind::InvalidObjectId => {
-            Diagnostic::new(ErrorCode::Internal, "An object identifier was malformed")
+        SyncErrorKind::Lock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
+        SyncErrorKind::State(kind) => state_diagnostic(*kind),
         SyncErrorKind::Cache(kind) => classify_cache(kind),
         SyncErrorKind::WorktreePath { kind, path } => {
-            let (code, summary, hint) = match kind {
-                WorktreePathFailureKind::OutsideRepository => (
+            let diagnostic = match kind {
+                WorktreePathFailureKind::OutsideRepository => Diagnostic::new(
                     ErrorCode::PathOutsideRepository,
                     "Path escapes the repository root",
-                    Some("Pass a path that stays inside the repository root."),
-                ),
-                WorktreePathFailureKind::InfrastructurePath => (
-                    ErrorCode::InvalidPath,
-                    "This path is gat/git infrastructure and can never be tracked",
-                    Some("gat's own `.git`/`.gat` directories can never be tracked."),
-                ),
-                WorktreePathFailureKind::UnsupportedFileType => (
-                    ErrorCode::UnsupportedFileType,
-                    "This path is a symlink; gat does not track symlinks",
-                    Some("Pass the symlink's real target instead, if you want gat to track it."),
-                ),
-                WorktreePathFailureKind::Filesystem(kind) => {
-                    (filesystem_code(*kind), "Could not access this path", None)
+                )
+                .with_hint(super::worktree_path::STAY_INSIDE_REPOSITORY_HINT),
+                WorktreePathFailureKind::InfrastructurePath => {
+                    super::worktree_path::infrastructure_path_diagnostic()
                 }
-                WorktreePathFailureKind::Internal => (
-                    ErrorCode::Internal,
-                    "Gat hit an unexpected internal error",
-                    None,
-                ),
+                WorktreePathFailureKind::UnsupportedFileType => {
+                    super::worktree_path::symlink_diagnostic()
+                }
+                WorktreePathFailureKind::Filesystem(kind) => {
+                    Diagnostic::new(filesystem_code(*kind), "Could not access this path")
+                }
+                WorktreePathFailureKind::Internal => super::super::internal_diagnostic(),
             };
-            let mut diagnostic = Diagnostic::new(code, summary);
-            if let Some(path) = path {
-                diagnostic = diagnostic.with_subject(UserLine::path_text(path));
-            }
-            if let Some(hint) = hint {
-                diagnostic = diagnostic.with_hint(hint);
-            }
-            diagnostic
+            with_optional_path(diagnostic, path.as_deref())
         }
         SyncErrorKind::FileState(kind) => match kind {
             FileStateFailureKind::UnsupportedFileType => Diagnostic::new(
@@ -130,19 +74,16 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             ),
             FileStateFailureKind::Conflict => {
                 Diagnostic::new(ErrorCode::Conflict, "A file was modified concurrently")
-                    .with_hint("re-run the command; another process is writing to this file")
+                    .with_hint(CONCURRENT_WRITER_HINT)
             }
         },
-        SyncErrorKind::WorktreeMutation { kind, path } => {
-            let mut diagnostic = Diagnostic::new(
+        SyncErrorKind::WorktreeMutation { kind, path } => with_optional_path(
+            Diagnostic::new(
                 filesystem_code(*kind),
                 "Could not synchronize the working tree",
-            );
-            if let Some(path) = path {
-                diagnostic = diagnostic.with_subject(UserLine::path_text(path));
-            }
-            diagnostic
-        }
+            ),
+            path.as_deref(),
+        ),
         SyncErrorKind::Excludes(kind) => classify_excludes(kind),
         SyncErrorKind::Prune(kind) => Diagnostic::new(
             filesystem_code(*kind),
@@ -152,16 +93,23 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
     }
 }
 
-const fn state_summary(kind: StateFailureKind) -> &'static str {
-    match kind {
+fn with_optional_path(diagnostic: Diagnostic, path: Option<&str>) -> Diagnostic {
+    match path {
+        Some(path) => diagnostic.with_subject(UserLine::path_text(path)),
+        None => diagnostic,
+    }
+}
+
+pub(super) fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {
+    let summary = match kind {
         StateFailureKind::Busy
         | StateFailureKind::PermissionDenied
         | StateFailureKind::StorageExhausted
         | StateFailureKind::Unavailable => "Could not read or write Gat's local state",
         StateFailureKind::Corrupt => "Gat's local state is corrupted",
         StateFailureKind::Incompatible => "Gat's local state uses an unsupported format version",
-        StateFailureKind::InvalidObjectId => "An object identifier was malformed",
-    }
+    };
+    Diagnostic::new(state_code(kind), summary)
 }
 
 fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
@@ -198,9 +146,6 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
             ErrorCode::CacheUnavailable,
             "Could not access the local object cache",
         ),
-        CacheFailureKind::InvalidObjectId => {
-            Diagnostic::new(ErrorCode::Internal, "An object identifier was malformed")
-        }
         CacheFailureKind::Materialization(modes) => Diagnostic::new(
             ErrorCode::CacheUnavailable,
             "Could not materialize a cached object",
@@ -215,9 +160,8 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
             UserLine::authored("`gat config cache.materialization_strategy <mode> [<mode>...]`")
                 .unbroken(),
             UserLine::authored(
-                " \
-                     to change the fallback chain (e.g. `copy` works on the widest range of \
-                     filesystems)",
+                " to change the fallback chain (e.g. `copy` works on the widest range of \
+                 filesystems)",
             ),
         ])),
     }
@@ -225,31 +169,14 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
 
 fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
     match kind {
-        ExcludesFailureKind::Repository => Diagnostic::new(
-            ErrorCode::NotRepository,
-            "Could not open the Git repository",
-        ),
-        ExcludesFailureKind::Lock(kind) => super::repository::repository_access_diagnostic(
-            gat_engine::RepositoryAccessFailureKind::Lock(*kind),
-        ),
+        ExcludesFailureKind::Repository => super::history::open_repository_diagnostic(),
+        ExcludesFailureKind::Lock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
+        }
         ExcludesFailureKind::Configuration(scope, kind) => {
-            let summary = match scope {
-                Some(gat_core::config::ConfigScope::Global) => {
-                    "Could not update global configuration"
-                }
-                Some(gat_core::config::ConfigScope::Project) => {
-                    "Could not update project configuration"
-                }
-                Some(gat_core::config::ConfigScope::Local) => {
-                    "Could not update local configuration"
-                }
-                None => "Could not load repository configuration",
-            };
-            super::repository::configuration_diagnostic(*kind, summary.into())
+            configuration_diagnostic(*kind, config_load_summary(*scope))
         }
-        ExcludesFailureKind::State(kind) => {
-            Diagnostic::new(state_code(*kind), state_summary(*kind))
-        }
+        ExcludesFailureKind::State(kind) => state_diagnostic(*kind),
         ExcludesFailureKind::Filesystem(kind) => Diagnostic::new(
             filesystem_code(*kind),
             "Could not regenerate .git/info/exclude",
@@ -263,7 +190,7 @@ fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
             ErrorCode::Conflict,
             ".git/info/exclude was modified concurrently",
         )
-        .with_hint("re-run the command; another process is writing to this file"),
+        .with_hint(CONCURRENT_WRITER_HINT),
     }
 }
 
@@ -273,42 +200,25 @@ fn classify_mutation_authority(kind: MutationAuthorityFailureKind) -> Diagnostic
             Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled")
         }
         MutationAuthorityFailureKind::Lock(kind) => {
-            super::repository::repository_access_diagnostic(
-                gat_engine::RepositoryAccessFailureKind::Lock(kind),
-            )
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind))
         }
-
-        MutationAuthorityFailureKind::RepositoryLocked => Diagnostic::new(
-            ErrorCode::RepositoryLocked,
-            "Another gat process is modifying this repository",
-        )
-        .with_detail("It will release the lock automatically when it finishes or exits."),
+        MutationAuthorityFailureKind::RepositoryLocked => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
+        }
         MutationAuthorityFailureKind::Filesystem(kind) => Diagnostic::new(
             filesystem_code(kind),
             "Could not confirm exclusive access to gat.lock for this sync",
         ),
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
-            let summary = match scope {
-                Some(gat_core::config::ConfigScope::Global) => {
-                    "Could not load global configuration"
-                }
-                Some(gat_core::config::ConfigScope::Project) => {
-                    "Could not load project configuration"
-                }
-                Some(gat_core::config::ConfigScope::Local) => "Could not load local configuration",
-                None => "Could not load repository configuration",
-            };
-            super::repository::configuration_diagnostic(kind, summary.into())
+            configuration_diagnostic(kind, config_load_summary(scope))
         }
         MutationAuthorityFailureKind::InvalidArgument => Diagnostic::new(
-            ErrorCode::InvalidArgumentValue,
+            ErrorCode::InvalidConfig,
             "Repository configuration is invalid",
         ),
-        MutationAuthorityFailureKind::Conflict => Diagnostic::new(
-            ErrorCode::Conflict,
-            "The desired state (gat.lock) changed during this operation",
-        )
-        .with_hint("Run the command again to observe the current state."),
+        MutationAuthorityFailureKind::Conflict => {
+            super::desired_revision::desired_state_changed_diagnostic()
+        }
     }
 }
 
@@ -367,6 +277,7 @@ mod tests {
                 .is_some()
         );
     }
+
     #[test]
     fn internal_failure_keeps_partial_state_flush_context() {
         let primary: gat_engine::SyncError = gat_io::WorktreePathError::Internal {

@@ -8,13 +8,13 @@
 
 use gat::app::{self, Context};
 use gat::cli::Cli;
-use gat::progress::NoopProgress;
 use gat_command::{
     ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome, RemoteOutcome,
-    RouteOutcome, StatusOutcome, StatusRequest,
+    RouteOutcome, StatusOutcome,
 };
 use gat_core::config::ConfigScope;
-use gat_core::path_scope;
+use gat_core::lexical_path::GatSubpath;
+use gat_core::progress::NoopProgress;
 use gat_engine::Repository as Repo;
 
 #[path = "common/mod.rs"]
@@ -31,7 +31,7 @@ fn parse(args: &[&str]) -> Cli {
 fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
     let paths = paths
         .iter()
-        .map(path_scope::normalize_path_scope)
+        .map(GatSubpath::normalize)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     gat_command::add(
@@ -41,6 +41,7 @@ fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
             force: false,
         },
         &NoopProgress,
+        &|_| {},
     )
     .unwrap();
 }
@@ -53,9 +54,7 @@ fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
 #[test]
 fn status_dispatches_to_status_outcome() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
     let cli = parse(&["status"]);
 
@@ -73,11 +72,7 @@ fn remote_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     let tmp = test_repo();
     let remote = tempfile::tempdir().unwrap();
     let url = test_support_git::file_remote_url(remote.path());
-    let context = Context::new(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf()),
-    );
+    let context = Context::new(::test_support::repository(tmp.path()));
 
     let outcome = app::run(
         parse(&["remote", "add", "origin", &url]),
@@ -102,12 +97,7 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
     let tmp = test_repo();
     let remote = tempfile::tempdir().unwrap();
     let url = test_support_git::file_remote_url(remote.path());
-    let root = tmp.path().to_path_buf();
-    let context = Context::new(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(root.clone()),
-    );
+    let context = Context::new(::test_support::repository(tmp.path()));
     app::run(
         parse(&["remote", "add", "archive", &url]),
         &context,
@@ -149,9 +139,7 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
         "route add should reuse the selected scope from its layer snapshot"
     );
     assert!(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(root)
+        ::test_support::repository(tmp.path())
             .load_config_scoped(ConfigScope::Local)
             .unwrap()
             .routes
@@ -163,11 +151,7 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
 #[test]
 fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     let tmp = test_repo();
-    let context = Context::new(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf()),
-    );
+    let context = Context::new(::test_support::repository(tmp.path()));
 
     let outcome = app::run(
         parse(&["config", "sync.auto_fetch", "true"]),
@@ -187,18 +171,12 @@ fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
 fn mount_dispatch_converts_cli_values_and_uses_typed_outcomes() {
     let source = test_repo();
     std::fs::write(source.path().join("model.bin"), b"payload").unwrap();
-    let source_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(source.path().to_path_buf());
+    let source_repo = ::test_support::repository(source.path());
     add(&source_repo, &[std::path::PathBuf::from("model.bin")]);
     commit_all(source.path(), "track source snapshot");
 
     let destination = test_repo();
-    let context = Context::new(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination.path().to_path_buf()),
-    );
+    let context = Context::new(::test_support::repository(destination.path()));
     let source_location = source.path().to_string_lossy().into_owned();
     let config_loads_before = gat_engine::test_support::config_loads();
     let outcome = app::run(
@@ -312,9 +290,7 @@ fn mount_dispatch_converts_cli_values_and_uses_typed_outcomes() {
 fn diff_dispatches_with_semantic_revision_targets() {
     let tmp = test_repo();
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     add(&repo, &[std::path::PathBuf::from("big.bin")]);
     commit_all(tmp.path(), "track big.bin");
     let context = Context::new(repo);
@@ -340,9 +316,7 @@ fn diff_dispatches_with_semantic_revision_targets() {
 fn add_then_status_round_trips_through_dispatch() {
     let tmp = test_repo();
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let add_result = app::run(parse(&["add", "big.bin"]), &context, &NoopProgress);
@@ -367,15 +341,12 @@ fn add_then_status_round_trips_through_dispatch() {
     }
 }
 
-/// `gat sync --trust-state` resolves to trust-state validation even when
-/// `gat.yaml` doesn't set `sync.trust_state` -- explicit CLI flags win
-/// over config, per `app::run`'s sync validation policy.
+/// `gat sync --trust-state` dispatches to sync. How the flag combines with
+/// `sync.trust_state` is unit-tested beside `gat-command`'s policy resolver.
 #[test]
-fn sync_trust_state_flag_overrides_unset_config() {
+fn sync_trust_state_flag_dispatches_to_sync() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["sync", "--trust-state"]), &context, &NoopProgress);
@@ -388,9 +359,7 @@ fn sync_trust_state_flag_overrides_unset_config() {
 #[test]
 fn clean_sync_has_a_successful_exit_code() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["sync"]), &context, &NoopProgress);
@@ -398,19 +367,13 @@ fn clean_sync_has_a_successful_exit_code() {
     assert_eq!(app::exit_code(&outcome), 0);
 }
 
-/// `gat push --remote <name>` with an unknown, explicitly-named remote
-/// fails inside `gat_command::push` (or the config lookup it does);
-/// `app::run` propagates that error unchanged rather than converting it
-/// into some other `Outcome` variant. (An empty-selection bare `push`
-/// with no remote configured at all succeeds; see
-/// route-consistent remote resolution, so this test exercises
-/// the still-erroring explicit-name case instead.)
+/// `gat push --remote <name>` with an unknown, explicitly named remote
+/// fails inside the push command; `app::run` propagates that error
+/// unchanged rather than converting it into some other `Outcome` variant.
 #[test]
 fn dispatch_propagates_command_errors() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(
@@ -421,7 +384,34 @@ fn dispatch_propagates_command_errors() {
     let Err(err) = result else {
         panic!("expected an error");
     };
-    assert!(!err.diagnostic().summary().is_empty());
+    let diagnostic = err.diagnostic();
+    assert_eq!(diagnostic.summary(), "Unknown remote", "{diagnostic:?}");
+}
+
+/// An unknown `--remote` for sync's transfers fails even when the tree needs
+/// no transfer at all.
+#[test]
+fn sync_rejects_unknown_transfer_remote_on_a_clean_tree() {
+    for flag in ["--fetch", "--repair"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let context = Context::new(repo);
+
+        let result = app::run(
+            parse(&["sync", flag, "--remote", "does-not-exist"]),
+            &context,
+            &NoopProgress,
+        );
+        let Err(err) = result else {
+            panic!("expected an error for {flag}");
+        };
+        let diagnostic = err.diagnostic();
+        assert_eq!(
+            diagnostic.summary(),
+            "Unknown remote",
+            "{flag}: {diagnostic:?}"
+        );
+    }
 }
 
 /// `gat sync --dry-run --fetch` is rejected before any fetch is attempted
@@ -432,9 +422,7 @@ fn dispatch_propagates_command_errors() {
 #[test]
 fn sync_dry_run_rejects_explicit_fetch() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(
@@ -457,9 +445,7 @@ fn sync_dry_run_rejects_explicit_fetch() {
 #[test]
 fn sync_dry_run_rejects_explicit_repair() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(
@@ -478,16 +464,13 @@ fn sync_dry_run_rejects_explicit_repair() {
 
 /// `gat status --rev <rev>` (any history-selection flag) without
 /// `--remote` is rejected as an app-level policy error: local `gat
-/// status` has no history concept. The resulting `Failure`'s diagnostic
-/// is specific and stable (the final
-/// user diagnostics are stable and low-level-free"), and mentions
-/// `--remote` as the fix, without ever needing a raw error string.
+/// status` has no history concept. The resulting diagnostic is specific
+/// and stable, and explains the history requirement without a raw error
+/// string.
 #[test]
 fn status_history_flag_without_remote_is_rejected() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["status", "--rev", "HEAD"]), &context, &NoopProgress);
@@ -513,9 +496,7 @@ fn status_history_flag_without_remote_is_rejected() {
 #[test]
 fn status_history_flag_diagnostic_has_an_actionable_hint() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["status", "--branches"]), &context, &NoopProgress);
@@ -536,9 +517,7 @@ fn status_history_flag_diagnostic_has_an_actionable_hint() {
 #[test]
 fn sync_dry_run_suppresses_auto_fetch() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     gat_command::config(
         &repo,
         gat_command::ConfigRequest::from_raw(
@@ -547,6 +526,7 @@ fn sync_dry_run_suppresses_auto_fetch() {
             gat_core::config::ConfigScope::Project,
         )
         .unwrap(),
+        &|_| {},
     )
     .unwrap();
     let context = Context::new(repo);
@@ -561,25 +541,6 @@ fn sync_dry_run_suppresses_auto_fetch() {
     assert!(synced.outcome.dry_run);
 }
 
-/// Sanity check that the extracted command API remains usable without
-/// going through `app::run`'s dispatch.
-#[test]
-fn status_command_is_reachable_without_app_run() {
-    let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-    let outcome = gat_command::status(
-        &repo,
-        StatusRequest {
-            selection: Some(gat_core::selection::Selection::root()),
-        },
-        &NoopProgress,
-    )
-    .unwrap();
-    assert_eq!(outcome, StatusOutcome::NoTrackedFiles);
-}
-
 /// `gat gc`, an experimental command, dispatches
 /// successfully to `Outcome::GarbageCollected` *and* returns exactly one
 /// experimental [`gat::lifecycle::Notice`] for `gat gc` -- the
@@ -589,9 +550,7 @@ fn gc_dispatch_returns_an_experimental_notice() {
     use gat::lifecycle::NoticeKind;
 
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["gc", "--dry-run"]), &context, &NoopProgress);
@@ -608,9 +567,7 @@ fn gc_dispatch_returns_an_experimental_notice() {
 #[test]
 fn status_dispatch_returns_no_notices() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
     let result = app::run(parse(&["status"]), &context, &NoopProgress);
@@ -620,27 +577,37 @@ fn status_dispatch_returns_no_notices() {
 }
 
 /// Setting `cache.ingest_strategy` to the experimental `hybrid` value
-/// produces exactly one experimental notice naming the value; setting it
-/// to the stable default `safe` produces none.
+/// produces exactly one experimental notice naming the value, the
+/// deprecated `mmap` value one deprecation notice without a replacement,
+/// and the stable default `safe` none.
 #[test]
-fn config_ingest_strategy_hybrid_and_safe_notices() {
+fn config_ingest_strategy_value_notices() {
     use gat::lifecycle::NoticeKind;
 
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
-    let result = app::run(
-        parse(&["config", "cache.ingest_strategy", "hybrid"]),
-        &context,
-        &NoopProgress,
-    );
-    result.unwrap();
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    for (value, kind) in [
+        ("hybrid", NoticeKind::Experimental),
+        ("mmap", NoticeKind::Deprecated),
+    ] {
+        let result = app::run(
+            parse(&["config", "cache.ingest_strategy", value]),
+            &context,
+            &NoopProgress,
+        );
+        result.unwrap();
+        let notices = context.lifecycle.take_notices();
+        assert_eq!(notices.len(), 1, "{value}");
+        assert_eq!(notices[0].kind, kind, "{value}");
+        assert_eq!(
+            notices[0].subject,
+            format!("`cache.ingest_strategy={value}`"),
+            "{value}"
+        );
+        assert_eq!(notices[0].replacement, None, "{value}");
+    }
 
     let result = app::run(
         parse(&["config", "cache.ingest_strategy", "safe"]),
@@ -651,36 +618,37 @@ fn config_ingest_strategy_hybrid_and_safe_notices() {
     assert!(context.lifecycle.take_notices().is_empty());
 }
 
-/// `gat config git.exclude_patterns <value>` produces a deprecation
-/// notice naming the canonical `git.ignore_patterns` replacement.
+/// Writing and reading `gat config git.exclude_patterns` each produce a
+/// deprecation notice naming the canonical `git.ignore_patterns`
+/// replacement.
 #[test]
 fn config_git_exclude_patterns_alias_produces_deprecation_notice() {
     use gat::lifecycle::NoticeKind;
 
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["config", "git.exclude_patterns", "/data/"]),
-        &context,
-        &NoopProgress,
-    );
-    result.unwrap();
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Deprecated);
-    assert_eq!(notices[0].replacement, Some("git.ignore_patterns"));
+    for args in [
+        &["config", "git.exclude_patterns", "/data/"][..],
+        &["config", "git.exclude_patterns"],
+    ] {
+        // One context per invocation: a context reports each notice once.
+        let context = Context::new(::test_support::repository(tmp.path()));
+        let result = app::run(parse(args), &context, &NoopProgress);
+        result.unwrap();
+        let notices = context.lifecycle.take_notices();
+        assert_eq!(notices.len(), 1, "{args:?}");
+        assert_eq!(notices[0].kind, NoticeKind::Deprecated, "{args:?}");
+        assert_eq!(
+            notices[0].replacement,
+            Some("git.ignore_patterns"),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
 fn gc_no_history_overrides_conservative_default() {
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let path = tmp.path().join("asset.bin");
     std::fs::write(&path, b"old").unwrap();
     add(&repo, &["asset.bin".into()]);
@@ -702,20 +670,14 @@ fn gc_no_history_overrides_conservative_default() {
 
 #[test]
 fn status_and_transfers_default_to_current_state() {
-    gat_engine::initialize_backends();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _guard = runtime.enter();
+    common::enter_remote_runtime!();
     let tmp = test_repo();
     let remote = tempfile::tempdir().unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("asset.bin"), b"current").unwrap();
     add(&repo, &["asset.bin".into()]);
     let context = Context::new(repo);
-    let url = url::Url::from_directory_path(remote.path())
-        .unwrap()
-        .to_string();
+    let url = test_support_git::file_remote_url(remote.path());
     app::run(
         parse(&["remote", "add", "origin", &url]),
         &context,
@@ -747,11 +709,7 @@ fn status_and_transfers_default_to_current_state() {
 #[test]
 fn local_mutation_dispatch_recovers_and_loads_config_once() {
     let tmp = test_repo();
-    let context = Context::new(
-        gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf()),
-    );
+    let context = Context::new(::test_support::repository(tmp.path()));
     std::fs::write(tmp.path().join("a.bin"), b"content").unwrap();
     add(&context.repo, &[std::path::PathBuf::from("a.bin")]);
     for args in [vec!["mv", "a.bin", "b.bin"], vec!["rm", "--cached", "."]] {
@@ -775,15 +733,13 @@ fn local_mutation_dispatch_recovers_and_loads_config_once() {
 #[test]
 fn internal_git_commands_suppress_supplied_progress_even_during_recovery() {
     struct RejectProgress;
-    impl gat::progress::ProgressReporter for RejectProgress {
-        fn begin(&self, _: gat::progress::ProgressSpec) -> gat::progress::ProgressTask {
+    impl gat_core::progress::ProgressReporter for RejectProgress {
+        fn begin(&self, _: gat_core::progress::ProgressSpec) -> gat_core::progress::ProgressTask {
             panic!("internal Git commands must not open a progress task");
         }
     }
     let tmp = test_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
     assert!(app::run(parse(&["hook", "post-checkout"]), &context, &RejectProgress).is_ok());
     // A directory input exercises merge-driver error handling after the shared

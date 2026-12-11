@@ -1,30 +1,39 @@
-//! Integration tests for the repository advisory lock, exercising real
-//! cross-process mutual exclusion and OS-level crash recovery.
+//! Integration tests for the repository mutation lock
+//! ([`gat_io::RepoLock`]), exercising real cross-process mutual exclusion
+//! and OS-level crash recovery.
 //!
 //! These tests spawn this integration-test executable in a dedicated ignored
-//! helper-test mode so that the OS file-description semantics are exercised
-//! exactly as they would be in production, rather than approximated by
-//! same-process file handles or threads. Keeping the helper here avoids adding
-//! a test-only binary or dependency to the root crate's production targets.
+//! helper-test mode that holds a real `RepoLock`, so the OS file-description
+//! semantics are exercised exactly as they would be in production, rather
+//! than approximated by same-process file handles or threads. Keeping the
+//! helper here avoids adding a test-only binary or dependency to the root
+//! crate's production targets.
 
 use std::io::{BufRead as _, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use test_support::ChildGuard;
 
-const LOCK_PATH_ENV: &str = "GAT_LOCK_INTEGRATION_HELPER_PATH";
+const REPOSITORY_ENV: &str = "GAT_LOCK_INTEGRATION_HELPER_REPOSITORY";
 const LOCKED_MARKER: &str = "gat-lock-integration-helper-locked";
 
 /// How long a readiness handshake may take before a test fails with a
-/// clear timeout message rather than hanging forever (see
-/// `test_support::read_line_within`). Only used for the pre-exit
-/// "lock holder has acquired the lock" handshake in [`spawn_holder`] --
-/// the post-exit lock-release assertion in
-/// [`assert_lock_released_after_exit`] is a single immediate check, not
-/// a poll, and doesn't use this constant: polling must never determine
-/// turn a post-exit immediate-release regression green.
+/// clear timeout message rather than hanging forever. Only used for the
+/// pre-exit "lock holder has acquired the lock" handshake in
+/// [`spawn_holder`]; the post-exit release assertion in
+/// [`assert_lock_released_after_exit`] is a single immediate check, so no
+/// poll can turn an immediate-release regression green.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn open_write(path: &std::path::Path) -> std::fs::File {
+/// The file `RepoLock` locks for `repository`. Probing it directly keeps
+/// the contention checks non-blocking; `RepoLock` itself would wait for its
+/// full acquisition timeout. If the lock moved, the contention assertions
+/// below fail instead of passing vacuously.
+fn repository_lock_file(repository: &Path) -> PathBuf {
+    repository.join(".gat").join("state").join("sync.lock")
+}
+
+fn open_write(path: &Path) -> std::fs::File {
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -35,15 +44,15 @@ fn open_write(path: &std::path::Path) -> std::fs::File {
 
 /// Spawn this test executable's ignored lock-holder case as a guarded child
 /// process and wait with a bounded timeout until it prints [`LOCKED_MARKER`],
-/// confirming that it has acquired the advisory lock.
+/// confirming that it holds `repository`'s `RepoLock`.
 /// The child's stdin is piped so the test can trigger a graceful exit by
 /// dropping (closing) the stdin handle. Wrapped in a [`ChildGuard`] so a
 /// failed assertion later in the test still kills/reaps the child rather
 /// than leaking it.
-fn spawn_holder(path: &std::path::Path) -> ChildGuard {
+fn spawn_holder(repository: &Path) -> ChildGuard {
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", "lock_holder_process", "--nocapture"])
-        .env(LOCK_PATH_ENV, path)
+        .env(REPOSITORY_ENV, repository)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     let mut guard = ChildGuard::spawn(cmd);
@@ -88,13 +97,10 @@ fn spawn_holder(path: &std::path::Path) -> ChildGuard {
 #[test]
 #[ignore = "spawned by the cross-process advisory-lock tests"]
 fn lock_holder_process() {
-    use fs2::FileExt as _;
-
-    let path = std::env::var_os(LOCK_PATH_ENV)
-        .expect("lock-holder test requires its lock-path environment variable");
-    let file = open_write(std::path::Path::new(&path));
-    file.try_lock_exclusive()
-        .unwrap_or_else(|err| panic!("lock {}: {err}", std::path::Path::new(&path).display()));
+    let repository = std::env::var_os(REPOSITORY_ENV)
+        .expect("lock-holder test requires its repository environment variable");
+    let layout = gat_io::RepositoryLayout::at(PathBuf::from(repository));
+    let _lock = gat_io::RepoLock::acquire_repository(&layout).expect("acquiring the RepoLock");
 
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{LOCKED_MARKER}").expect("write lock-holder readiness marker");
@@ -116,10 +122,7 @@ fn lock_holder_process() {
 /// in-between window to poll through, so this fails immediately (with
 /// the observed OS error) rather than retrying -- a poll loop here would
 /// only ever mask a real regression to eventual-rather-than-immediate
-/// release semantics as a passing test. If a concrete supported platform
-/// is ever observed to need a bounded eventual-release fallback instead,
-/// add it back deliberately, scoped to that platform and documented with
-/// the root cause, rather than reintroducing a generic timeout.
+/// release semantics as a passing test.
 fn assert_lock_released_after_exit(file_b: &std::fs::File) {
     use fs2::FileExt as _;
 
@@ -141,20 +144,19 @@ fn assert_lock_released_after_exit(file_b: &std::fs::File) {
 // Test: inter-process mutual exclusion with graceful exit
 // -------------------------------------------------------------------------
 
-/// While process A holds the advisory lock, process B cannot acquire it.
-/// After A exits gracefully (stdin closed), B can acquire the lock.
+/// While process A holds the `RepoLock`, process B cannot acquire it.
+/// After A exits gracefully (stdin closed, dropping the lock), B can.
 #[test]
 fn advisory_lock_mutual_exclusion_across_processes() {
     use fs2::FileExt as _;
 
     let tmp = tempfile::tempdir().unwrap();
-    let lock_path = tmp.path().join("sync.lock");
 
     // Process A: acquire the lock.
-    let mut holder = spawn_holder(&lock_path);
+    let mut holder = spawn_holder(tmp.path());
 
     // Process B (this process): the non-blocking attempt must fail.
-    let file_b = open_write(&lock_path);
+    let file_b = open_write(&repository_lock_file(tmp.path()));
     let contended = file_b.try_lock_exclusive();
     assert!(
         contended
@@ -177,7 +179,7 @@ fn advisory_lock_mutual_exclusion_across_processes() {
 // Test: crash recovery — OS releases lock on unexpected process exit
 // -------------------------------------------------------------------------
 
-/// Process A holds the advisory lock and is killed without any application-
+/// Process A holds the `RepoLock` and is killed without any application-
 /// level cleanup (simulating a crash).  Process B can subsequently acquire
 /// the lock because the OS released it when A's file descriptors closed.
 #[test]
@@ -185,13 +187,12 @@ fn advisory_lock_released_after_holder_process_is_killed() {
     use fs2::FileExt as _;
 
     let tmp = tempfile::tempdir().unwrap();
-    let lock_path = tmp.path().join("sync.lock");
 
     // Process A: acquire the lock.
-    let mut holder = spawn_holder(&lock_path);
+    let mut holder = spawn_holder(tmp.path());
 
     // Verify B cannot acquire while A is alive.
-    let file_b = open_write(&lock_path);
+    let file_b = open_write(&repository_lock_file(tmp.path()));
     assert!(
         file_b
             .try_lock_exclusive()

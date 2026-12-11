@@ -1,12 +1,12 @@
 [package]
 name = "test-support-git"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Isolated Git subprocess fixtures for gat workspace tests."
 
 [dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lib]
 name = "test_support_git"

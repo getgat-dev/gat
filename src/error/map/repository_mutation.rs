@@ -31,7 +31,7 @@ impl From<RepositoryStateError> for Failure {
                 stage_diagnostic(source, "Gat couldn't store the selected file content")
             }
         };
-        Self::infrastructure(diagnostic, err)
+        Self::with_source(diagnostic, err)
     }
 }
 
@@ -40,8 +40,9 @@ impl From<RepositoryMutationError> for Failure {
         let diagnostic = match &err {
             RepositoryMutationError::Stale => Diagnostic::new(
                 ErrorCode::Conflict,
-                "Tracked state changed during preparation; run the command again",
-            ),
+                "Tracked state changed during preparation",
+            )
+            .with_hint(super::desired_revision::RERUN_HINT),
             RepositoryMutationError::Acquire { source } => {
                 stage_diagnostic(source, "Gat couldn't start the repository update")
             }
@@ -62,13 +63,13 @@ impl From<RepositoryMutationError> for Failure {
                 stage_diagnostic(source, "Gat couldn't update Git's managed exclusions")
             }
         };
-        Self::infrastructure(diagnostic, err)
+        Self::with_source(diagnostic, err)
     }
 }
 
+/// Names the workflow stage in the summary and demotes the classified cause to a detail.
 fn stage_diagnostic(source: &gat_engine::SyncError, summary: &'static str) -> Diagnostic {
-    let mut diagnostic = super::sync::classify(source);
-    let cause = std::mem::replace(&mut diagnostic.summary, summary.into());
+    let (diagnostic, cause) = super::sync::classify(source).replace_summary(summary);
     diagnostic.with_detail(cause)
 }
 
@@ -97,7 +98,6 @@ mod tests {
             !failure
                 .diagnostic()
                 .summary()
-                .to_string()
                 .contains("SENTINEL_LOW_LEVEL_MUTATION_DETAIL")
         );
         assert!(failure.technical_source().is_some());
@@ -114,7 +114,6 @@ mod tests {
             !failure
                 .diagnostic()
                 .summary()
-                .to_string()
                 .contains("SENTINEL_LOW_LEVEL_MUTATION_DETAIL")
         );
         assert!(failure.technical_source().is_some());
@@ -134,19 +133,14 @@ mod tests {
             "Gat couldn't read this repository's .gatignore"
         );
         assert_eq!(failure.diagnostic().subject(), None);
-        assert!(
-            !failure
-                .diagnostic()
-                .summary()
-                .to_string()
-                .contains(SENTINEL_PATH)
-        );
+        assert!(!failure.diagnostic().summary().contains(SENTINEL_PATH));
         assert!(failure.technical_source().is_some_and(|source| {
             source
                 .source()
                 .is_some_and(|source| source.to_string().contains(SENTINEL_PATH))
         }));
     }
+
     #[test]
     fn mutation_stages_preserve_state_lock_and_filesystem_classifications() {
         fn causes() -> Vec<(gat_engine::SyncError, ErrorCode)> {
@@ -254,7 +248,7 @@ mod tests {
             };
             let failure: Failure = error.into();
             assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
-            assert!(!failure.diagnostic().detail().unwrap().contains("SENTINEL"));
+            crate::error::map::assert_sentinel_hidden_but_retained(&failure, "SENTINEL");
         }
     }
 }

@@ -1,7 +1,12 @@
+//! Shared fixtures for gat-command integration tests. Each test file is
+//! compiled as its own crate and uses only some of these helpers, hence
+//! `#![allow(dead_code)]`.
+#![allow(dead_code)]
+
 use gat_command::{AddRequest, ConfigAction, ConfigRequest, RemoveRequest, add, config, remove};
 use gat_core::config::ConfigScope;
 use gat_core::config_keys::SettingKey;
-use gat_core::path_scope::normalize_path_scope;
+use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
@@ -27,7 +32,6 @@ pub fn commit_all(root: &std::path::Path, message: &str) {
     test_support_git::commit_all(root, message);
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn git(root: &std::path::Path, args: &[&str]) {
     test_support_git::run_git(root, args);
 }
@@ -38,33 +42,33 @@ pub fn add_paths(repo: &Repository, paths: &[PathBuf]) {
         AddRequest {
             paths: paths
                 .iter()
-                .map(normalize_path_scope)
+                .map(GatSubpath::normalize)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             force: false,
         },
         &NoopProgress,
+        &|_| {},
     )
     .unwrap();
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn remove_paths(repo: &Repository, paths: &[PathBuf]) {
     remove(
         repo,
         RemoveRequest {
             paths: paths
                 .iter()
-                .map(normalize_path_scope)
+                .map(GatSubpath::normalize)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             cached: true,
         },
+        &NoopProgress,
     )
     .unwrap();
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn set_lock_shard_levels(repo: &Repository, levels: u8) {
     config(
         repo,
@@ -73,6 +77,7 @@ pub fn set_lock_shard_levels(repo: &Repository, levels: u8) {
             ConfigAction::Set(vec![levels.to_string()]),
             ConfigScope::Project,
         ),
+        &|_| {},
     )
     .unwrap();
 }
@@ -130,7 +135,6 @@ impl RecordingProgress {
         Self::default()
     }
 
-    #[allow(dead_code)] // Shared test module is compiled independently per integration test.
     pub fn operations(&self) -> Vec<ProgressOperation> {
         self.inner
             .tasks

@@ -1,11 +1,10 @@
-//! The only place outside `crate::error` itself permitted to construct a
+//! The constructors through which the rest of the crate builds a
 //! [`super::super::UserProblem`] -- `UserProblem::new`/`with_source` are
 //! `pub(in crate::error)`, so output renderers go through the semantic
-//! constructors below instead. This
-//! mirrors the `Diagnostic`/`Failure` boundary rule for the
-//! non-fatal counterpart: presentation text is authored at one reviewable
-//! seam, not scattered across every place a non-fatal finding is
-//! discovered.
+//! constructors below instead. This mirrors the `Diagnostic`/`Failure`
+//! boundary rule for the non-fatal counterpart: presentation text is
+//! authored at one reviewable seam, not scattered across every place a
+//! non-fatal finding is discovered.
 //!
 //! Each `*_problem` function below takes a typed reason (or a concrete
 //! `#[source]`-bearing error) and authors the summary text itself, rather
@@ -15,8 +14,9 @@
 
 use super::super::UserProblem;
 use crate::presentation::UserLine;
-use gat_command::DbUnreadableReason;
-use gat_command::{CandidateInvalidReason, LiveLockInvalidReason, TransactionMalformedReason};
+use gat_command::{
+    CandidateInvalidReason, DbUnreadableReason, LiveLockInvalidReason, TransactionMalformedReason,
+};
 use std::sync::Arc;
 
 /// Authors the CLI-facing summary for [`DbUnreadableReason`], retaining
@@ -110,25 +110,19 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
         }
         RepairError::MissingRemoteConfig(_) => "no remote is configured for this path",
         RepairError::DataPlane(source) => match source {
-            gat_engine::RepairError::Identity(_) => "remote or route belongs to another operation",
-            gat_engine::RepairError::Cancelled => "repair cancelled",
-            gat_engine::RepairError::RemoteOpen { source, .. } => match source.kind() {
-                Some(gat_engine::RemoteOpenFailureKind::ReadinessTimedOut { .. }) => {
-                    "the remote readiness check timed out; check the credential provider and network access"
-                }
-                Some(gat_engine::RemoteOpenFailureKind::PermissionDenied) => {
-                    "permission denied while checking the remote; credentials must permit listing its root"
-                }
-                _ => "the remote could not be opened",
-            },
-            gat_engine::RepairError::RemoteRead { .. } => {
+            gat_engine::ReceiveError::Identity(_) => "remote or route belongs to another operation",
+            gat_engine::ReceiveError::Cancelled => "repair cancelled",
+            gat_engine::ReceiveError::RemoteOpen { source, .. } => {
+                remote_open_problem(source.kind())
+            }
+            gat_engine::ReceiveError::RemoteRead { .. } => {
                 "the object could not be read from the remote"
             }
-            gat_engine::RepairError::Cache { .. } => "the re-fetched object could not be cached",
-            gat_engine::RepairError::HashMismatch { .. } => {
+            gat_engine::ReceiveError::Cache { .. } => "the re-fetched object could not be cached",
+            gat_engine::ReceiveError::HashMismatch { .. } => {
                 "the re-fetched object's content did not match its expected hash"
             }
-            gat_engine::RepairError::TaskFailed { .. } => {
+            gat_engine::ReceiveError::TaskFailed { .. } => {
                 "the repair task did not complete normally"
             }
         },
@@ -136,17 +130,35 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
     UserProblem::with_source(summary, err)
 }
 
-/// authored entirely from a caller-provided static string literal --
-/// reserved for genuinely short, unambiguous, non-error facts (test-only
-/// scaffolding, etc.) that don't warrant a dedicated reason enum. The
-/// `&'static str` signature is a compile-time guard, not merely a
-/// convention: `err.to_string()`/`format!(...)` produce an owned
-/// `String`, so it is impossible to pass one here -- any call site that
-/// needs to render dynamic/error-derived content must go through a typed
-/// reason enum and its dedicated `*_problem` function instead.
-#[must_use]
-pub fn authored(summary: &'static str) -> UserProblem {
-    UserProblem::new(summary)
+/// The repair clause for a remote that could not be opened; only readiness
+/// failures get specific wording, everything else is summarized generically.
+const fn remote_open_problem(kind: Option<&gat_engine::RemoteOpenFailureKind>) -> &'static str {
+    use gat_engine::RemoteOpenFailureKind;
+    match kind {
+        Some(RemoteOpenFailureKind::ReadinessTimedOut { .. }) => {
+            "the remote readiness check timed out; check the credential provider and network \
+             access"
+        }
+        Some(RemoteOpenFailureKind::PermissionDenied) => {
+            "permission denied while checking the remote; credentials must permit listing its \
+             root"
+        }
+        Some(
+            RemoteOpenFailureKind::NonUnicodeVariable { .. }
+            | RemoteOpenFailureKind::InvalidInterpolation
+            | RemoteOpenFailureKind::MissingVariable { .. }
+            | RemoteOpenFailureKind::MalformedUrl
+            | RemoteOpenFailureKind::UnsupportedBackend
+            | RemoteOpenFailureKind::InvalidFileRemote { .. }
+            | RemoteOpenFailureKind::FileOnlyOption
+            | RemoteOpenFailureKind::DisallowedScheme
+            | RemoteOpenFailureKind::UnsupportedCapability
+            | RemoteOpenFailureKind::NotFound
+            | RemoteOpenFailureKind::Unavailable
+            | RemoteOpenFailureKind::OperationFailed,
+        )
+        | None => "the remote could not be opened",
+    }
 }
 
 /// Test-only escape hatch for `output::rows`'s own `RowDetail` tests,
@@ -162,6 +174,9 @@ pub(crate) fn with_source_for_test(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gat_command::RepairError;
+
     #[test]
     fn integrity_problem_keeps_database_text_out_of_the_summary() {
         let sentinel = "SQLITE_INTERNAL_SENTINEL /private/database/path";
@@ -177,9 +192,6 @@ mod tests {
             .expect("retain the engine's opaque diagnostic");
         assert_eq!(retained.to_string(), sentinel);
     }
-
-    use super::*;
-    use gat_command::RepairError;
 
     /// The easiest way to construct a cancelled (never-panicked)
     /// `JoinError` synchronously in a unit test.
@@ -202,7 +214,7 @@ mod tests {
     #[test]
     fn task_failed_summary_never_renders_the_underlying_join_error_text() {
         let err = Arc::new(RepairError::DataPlane(
-            gat_engine::RepairError::TaskFailed {
+            gat_engine::ReceiveError::TaskFailed {
                 path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
                 source: cancelled_join_error(),
             },
@@ -214,16 +226,42 @@ mod tests {
         assert_eq!(summary, "the repair task did not complete normally");
     }
 
-    /// Every `RepairError` variant's mapped summary must be non-empty,
-    /// static, authored prose -- guards against a variant adding
-    /// a `format!`/`to_string()`-based summary that could leak a
-    /// third-party error's text.
+    /// A remote read failure's summary is fixed authored text: the backend
+    /// message planted in its source never renders, but stays retained.
+    #[test]
+    fn remote_read_summary_hides_the_backend_text_but_retains_it() {
+        const SENTINEL: &str = "SENTINEL-repair-backend-text";
+        let problem = repair_problem(Arc::new(RepairError::DataPlane(
+            gat_engine::ReceiveError::RemoteRead {
+                kind: gat_engine::ReceiveRemoteFailureKind::Unavailable,
+                remote_name: "origin".into(),
+                route: None,
+                path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
+                source: Box::new(std::io::Error::other(SENTINEL)),
+            },
+        )));
+        assert_eq!(
+            problem.summary(),
+            "the object could not be read from the remote"
+        );
+        let technical: &(dyn std::error::Error + 'static) = problem
+            .technical_source()
+            .expect("repair problems retain their source");
+        assert!(
+            std::iter::successors(Some(technical), |error| error.source())
+                .any(|error| error.to_string().contains(SENTINEL))
+        );
+    }
+
+    /// A hash mismatch's summary names the problem without echoing either
+    /// hash; the paths and object ids are appended by the caller from typed
+    /// fields.
     #[test]
     fn hash_mismatch_summary_never_renders_the_raw_expected_actual_hashes() {
         let expected = gat_core::oid::Oid::from_bytes([1; 32]);
         let actual = gat_core::oid::Oid::from_bytes([2; 32]);
         let err = Arc::new(RepairError::DataPlane(
-            gat_engine::RepairError::HashMismatch {
+            gat_engine::ReceiveError::HashMismatch {
                 path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
                 expected,
                 actual,
@@ -237,12 +275,12 @@ mod tests {
 
     /// The complete typed `RepairError` is retained as the problem's
     /// private technical source, not just discarded -- mirrors the same
-    /// source-retention contract `Failure::infrastructure` gives the
+    /// source-retention contract `Failure::with_source` gives the
     /// fatal path.
     #[test]
     fn repair_problem_retains_the_complete_repair_error_as_source() {
         let err = Arc::new(RepairError::DataPlane(
-            gat_engine::RepairError::HashMismatch {
+            gat_engine::ReceiveError::HashMismatch {
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
                 expected: gat_core::oid::Oid::from_bytes([1; 32]),
                 actual: gat_core::oid::Oid::from_bytes([2; 32]),

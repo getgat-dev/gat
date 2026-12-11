@@ -24,17 +24,17 @@ pub enum InterpolateError {
     /// secret content from elsewhere in the input.
     #[error("environment variable `{name}` is not set")]
     MissingVariable { name: crate::EnvironmentName },
+    /// A referenced environment variable's value is not valid Unicode.
     #[error("environment variable is not Unicode")]
     NonUnicodeVariable { name: crate::EnvironmentName },
 }
 
 pub(crate) type Result<T> = std::result::Result<T, InterpolateError>;
 
-/// Expands `${NAME}` using the process environment. Names must match
+/// Expands `${NAME}` with values from `lookup`. Names must match
 /// `[A-Za-z_][A-Za-z0-9_]*`; missing or non-Unicode values are errors.
 /// `$$` produces a literal dollar, and bare `$NAME` stays unchanged.
 /// Replacement values are never scanned for further references.
-/// Injected lookup keeps tests independent of process environment mutations.
 pub(crate) fn interpolate_with<V: AsRef<str>>(
     input: &str,
     lookup: impl Fn(&gat_core::name::EnvironmentName<'_>) -> Result<V>,
@@ -57,7 +57,7 @@ pub(crate) fn interpolate_with<V: AsRef<str>>(
                 let value = lookup(&name)?;
                 let value = value.as_ref();
                 // Only escape a substituted query value. Leave literal URL syntax
-                // and whole-URL references for OpenDAL to interpret as before.
+                // and whole-URL references for OpenDAL to interpret.
                 let in_query_value = url::Url::parse(&out).is_ok_and(|url| {
                     url.fragment().is_none()
                         && url

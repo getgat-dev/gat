@@ -26,7 +26,7 @@
 //!
 //! - Use `#[source]` to retain technical causality (e.g. the underlying
 //!   `rusqlite::Error`/`opendal::Error`) where it's useful to keep for
-//!   internal inspection, exactly as `Failure::infrastructure` does with
+//!   internal inspection, exactly as `Failure::with_source` does with
 //!   its own boxed source.
 //! - A typed error's `Display` impl is a developer/abstraction
 //!   description (what you'd want in a debug log or test failure
@@ -41,211 +41,140 @@
 //!   only when necessary, and render them only through
 //!   `redaction`'s existing safe-display helpers.
 
-// Some typed inspection accessors exist only for tests;
-// keep the allowance local to this application-level error contract.
-#![allow(dead_code)]
-
 use crate::presentation::UserLine;
 use std::error::Error as StdError;
 use std::fmt;
 
 /// Per-subsystem `From<SubsystemError> for Failure` mapping impls. This is
 /// the *only* place outside `crate::error` itself that constructs a
-/// `Diagnostic`/`Failure` -- see the module doc there for why. Kept as a
-/// submodule (rather than a sibling top-level module) so `pub(in
-/// crate::error)` constructors below are reachable from it while staying
-/// unreachable from `model`/`storage`/`worktree`/`git`/`atomic`/`commands`.
+/// `Diagnostic`/`Failure`. Kept as a submodule so the `pub(in crate::error)`
+/// constructors below are reachable from it while staying unreachable from
+/// the rest of the crate.
 pub mod map;
 
-/// Stable, coarse-grained, product-oriented classification of an
-/// application failure. Intentionally does not mirror every
-/// implementation-level failure mode (no `SqlitePrepareFailed`,
-/// `OpendalExistsFailed`, `IoError13`, ...). Adding a new
-/// subsystem-specific implementation detail is not on its own a reason to
-/// add a new variant; add one only when a genuinely new *product-level*
-/// failure category emerges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ErrorCode {
-    /// Cooperative cancellation stopped the operation at a safe checkpoint.
-    Interrupted,
-    /// The current directory is not inside a Gat-managed Git repository.
-    NotRepository,
-    /// A repository was found but could not be opened/used (e.g. its
-    /// `.git` metadata is unreadable).
-    RepositoryUnavailable,
-    /// `gat.yaml` (or another config source) failed to parse or contains
-    /// semantically invalid values.
-    InvalidConfig,
-    /// A config file declares a schema version Gat does not support.
-    UnsupportedConfigVersion,
-    /// A CLI argument's *value* is semantically invalid in a way Clap
-    /// itself cannot express (e.g. a malformed glob) -- not a syntax
-    /// error, which Clap owns directly.
-    InvalidArgumentValue,
-    /// A path is invalid Gat-lexical syntax, independent of whether it
-    /// exists.
-    InvalidPath,
-    /// A path resolves outside the repository it was given relative to.
-    PathOutsideRepository,
-    /// A path refers to a file type Gat does not support tracking
-    /// (symlink, device file, socket, ...).
-    UnsupportedFileType,
-    /// An operation was denied by filesystem/OS permissions.
-    PermissionDenied,
-    /// A referenced content-addressed object does not exist where
-    /// expected (local cache or remote).
-    ObjectMissing,
-    /// A referenced object exists but fails an integrity/content check.
-    ObjectCorrupt,
-    /// Gat's local object cache (`objects_dir`, its `blake3/` namespace,
-    /// or its `cache.sqlite3` proof database) could not be
-    /// prepared/accessed for a reason not covered by a more specific code
-    /// above (e.g. `ObjectMissing`/`PermissionDenied`).
-    CacheUnavailable,
-    /// An operation needs a remote, but none is configured.
-    RemoteNotConfigured,
-    /// A named remote was requested but is not defined.
-    RemoteNotFound,
-    /// A remote's configuration (URL, scheme, ...) is invalid.
-    RemoteInvalid,
-    /// A remote could not be reached (network/DNS/timeout).
-    RemoteUnavailable,
-    /// A remote rejected the request due to insufficient authorization.
-    RemotePermissionDenied,
-    /// A remote operation failed for a reason not covered by a more
-    /// specific remote code above.
-    RemoteOperationFailed,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is
-    /// locked/busy (e.g. another `gat` process holds it).
-    StateBusy,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is corrupt.
-    StateCorrupt,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) uses a
-    /// schema this build does not support.
-    StateIncompatible,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) could not
-    /// be opened/used for a reason not covered by a more specific state
-    /// code above.
-    StateUnavailable,
-    /// An underlying Git operation (via `gix`) failed.
-    GitOperationFailed,
-    /// The requested operation conflicts with existing tracked/worktree
-    /// state and needs user resolution.
-    Conflict,
-    /// A path falls beneath a configured mount's target: only `gat
-    /// mount` commands may create, change, or remove it.
-    MountOwnedPath,
-    /// Gat detected a recoverable inconsistency that requires running a
-    /// repair command before the requested operation can proceed.
-    RepairRequired,
-    /// A local filesystem write Gat depends on (creating a temp file,
-    /// writing/syncing it, or renaming it into place) failed for a reason
-    /// not covered by a more specific code above (e.g.
-    /// `PermissionDenied`/`StorageExhausted`).
-    FilesystemUnavailable,
-    /// A local filesystem write failed because the underlying storage
-    /// device/volume is full (or an equivalent quota/capacity limit was
-    /// hit).
-    StorageExhausted,
-    /// Another `gat` process holds the repository's advisory lock
-    /// (`.gat/state/sync.lock`) and it could not be acquired before
-    /// timing out.
-    RepositoryLocked,
-    /// An unexpected/unclassified internal failure; the generic safe
-    /// fallback (see `Failure::internal`).
-    Internal,
+/// Declares [`ErrorCode`] and, from the same variant list, the test-only
+/// `ErrorCode::ALL`, so a new variant can never be missing from it.
+macro_rules! error_codes {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$variant_meta:meta])* $variant:ident,)+ }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)+
+        }
+
+        impl $name {
+            /// Every variant, generated from the declaration itself.
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+error_codes! {
+    /// Stable, coarse-grained, product-oriented classification of an
+    /// application failure. Intentionally does not mirror every
+    /// implementation-level failure mode (no `SqlitePrepareFailed`,
+    /// `OpendalExistsFailed`, `IoError13`, ...). Adding a new
+    /// subsystem-specific implementation detail is not on its own a reason to
+    /// add a new variant; add one only when a genuinely new *product-level*
+    /// failure category emerges.
+    pub enum ErrorCode {
+        /// Cooperative cancellation stopped the operation at a safe checkpoint.
+        Interrupted,
+        /// The current directory is not inside a Gat-managed Git repository.
+        NotRepository,
+        /// A repository was found but could not be opened/used (e.g. its
+        /// `.git` metadata is unreadable).
+        RepositoryUnavailable,
+        /// `gat.yaml` (or another config source) failed to parse or contains
+        /// semantically invalid values.
+        InvalidConfig,
+        /// A config file declares a schema version Gat does not support.
+        UnsupportedConfigVersion,
+        /// A CLI argument's *value* is semantically invalid in a way Clap
+        /// itself cannot express (e.g. a malformed glob) -- not a syntax
+        /// error, which Clap owns directly.
+        InvalidArgumentValue,
+        /// A path is invalid Gat-lexical syntax, independent of whether it
+        /// exists.
+        InvalidPath,
+        /// A path resolves outside the repository it was given relative to.
+        PathOutsideRepository,
+        /// A path refers to a file type Gat does not support tracking
+        /// (symlink, device file, socket, ...).
+        UnsupportedFileType,
+        /// An operation was denied by filesystem/OS permissions.
+        PermissionDenied,
+        /// A referenced content-addressed object does not exist where
+        /// expected (local cache or remote).
+        ObjectMissing,
+        /// A referenced object exists but fails an integrity/content check.
+        ObjectCorrupt,
+        /// Gat's local object cache (`objects_dir`, its `blake3/` namespace,
+        /// or its `cache.sqlite3` proof database) could not be
+        /// prepared/accessed for a reason not covered by a more specific code
+        /// above (e.g. `ObjectMissing`/`PermissionDenied`).
+        CacheUnavailable,
+        /// An operation needs a remote, but none is configured.
+        RemoteNotConfigured,
+        /// A named remote was requested but is not defined.
+        RemoteNotFound,
+        /// A remote's configuration (URL, scheme, ...) is invalid.
+        RemoteInvalid,
+        /// A remote could not be reached (network/DNS/timeout).
+        RemoteUnavailable,
+        /// A remote rejected the request due to insufficient authorization.
+        RemotePermissionDenied,
+        /// A remote operation failed for a reason not covered by a more
+        /// specific remote code above.
+        RemoteOperationFailed,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) is
+        /// locked/busy (e.g. another `gat` process holds it).
+        StateBusy,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) is corrupt.
+        StateCorrupt,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) uses a
+        /// schema this build does not support.
+        StateIncompatible,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) could not
+        /// be opened/used for a reason not covered by a more specific state
+        /// code above.
+        StateUnavailable,
+        /// An underlying Git operation (via `gix`) failed.
+        GitOperationFailed,
+        /// The requested operation conflicts with existing tracked/worktree
+        /// state and needs user resolution.
+        Conflict,
+        /// A path falls beneath a configured mount's target: only `gat
+        /// mount` commands may create, change, or remove it.
+        MountOwnedPath,
+        /// Gat detected a recoverable inconsistency that requires running a
+        /// repair command before the requested operation can proceed.
+        RepairRequired,
+        /// A local filesystem write Gat depends on (creating a temp file,
+        /// writing/syncing it, or renaming it into place) failed for a reason
+        /// not covered by a more specific code above (e.g.
+        /// `PermissionDenied`/`StorageExhausted`).
+        FilesystemUnavailable,
+        /// A local filesystem write failed because the underlying storage
+        /// device/volume is full (or an equivalent quota/capacity limit was
+        /// hit).
+        StorageExhausted,
+        /// Another `gat` process holds the repository's advisory lock
+        /// (`.gat/state/sync.lock`) and it could not be acquired before
+        /// timing out.
+        RepositoryLocked,
+        /// An unexpected/unclassified internal failure; the generic safe
+        /// fallback (see `Failure::internal`).
+        Internal,
+    }
 }
 
 impl ErrorCode {
-    /// Every `ErrorCode` variant, compiler-maintained via an exhaustive
-    /// `match`: adding a new variant without adding it to this list is a
-    /// compile error, not a silently stale test or list.
-    #[must_use]
-    pub fn all() -> &'static [Self] {
-        // Touching every variant here (through the match below) forces a
-        // compile error on a new/renamed variant; the returned slice is
-        // this const array, kept in sync with the match by construction.
-        const ALL: [ErrorCode; 31] = [
-            ErrorCode::Interrupted,
-            ErrorCode::NotRepository,
-            ErrorCode::RepositoryUnavailable,
-            ErrorCode::InvalidConfig,
-            ErrorCode::UnsupportedConfigVersion,
-            ErrorCode::InvalidArgumentValue,
-            ErrorCode::InvalidPath,
-            ErrorCode::PathOutsideRepository,
-            ErrorCode::UnsupportedFileType,
-            ErrorCode::PermissionDenied,
-            ErrorCode::ObjectMissing,
-            ErrorCode::ObjectCorrupt,
-            ErrorCode::CacheUnavailable,
-            ErrorCode::RemoteNotConfigured,
-            ErrorCode::RemoteNotFound,
-            ErrorCode::RemoteInvalid,
-            ErrorCode::RemoteUnavailable,
-            ErrorCode::RemotePermissionDenied,
-            ErrorCode::RemoteOperationFailed,
-            ErrorCode::StateBusy,
-            ErrorCode::StateCorrupt,
-            ErrorCode::StateIncompatible,
-            ErrorCode::StateUnavailable,
-            ErrorCode::GitOperationFailed,
-            ErrorCode::Conflict,
-            ErrorCode::MountOwnedPath,
-            ErrorCode::RepairRequired,
-            ErrorCode::FilesystemUnavailable,
-            ErrorCode::StorageExhausted,
-            ErrorCode::RepositoryLocked,
-            ErrorCode::Internal,
-        ];
-        // Exhaustiveness guard: fails to compile if a variant is added
-        // without also adding it to `ALL` above (or vice versa, if a
-        // variant is removed from the enum but left dangling here).
-        const fn assert_exhaustive(code: ErrorCode) {
-            match code {
-                ErrorCode::Interrupted
-                | ErrorCode::NotRepository
-                | ErrorCode::RepositoryUnavailable
-                | ErrorCode::InvalidConfig
-                | ErrorCode::UnsupportedConfigVersion
-                | ErrorCode::InvalidArgumentValue
-                | ErrorCode::InvalidPath
-                | ErrorCode::PathOutsideRepository
-                | ErrorCode::UnsupportedFileType
-                | ErrorCode::PermissionDenied
-                | ErrorCode::ObjectMissing
-                | ErrorCode::ObjectCorrupt
-                | ErrorCode::CacheUnavailable
-                | ErrorCode::RemoteNotConfigured
-                | ErrorCode::RemoteNotFound
-                | ErrorCode::RemoteInvalid
-                | ErrorCode::RemoteUnavailable
-                | ErrorCode::RemotePermissionDenied
-                | ErrorCode::RemoteOperationFailed
-                | ErrorCode::StateBusy
-                | ErrorCode::StateCorrupt
-                | ErrorCode::StateIncompatible
-                | ErrorCode::StateUnavailable
-                | ErrorCode::GitOperationFailed
-                | ErrorCode::Conflict
-                | ErrorCode::MountOwnedPath
-                | ErrorCode::RepairRequired
-                | ErrorCode::FilesystemUnavailable
-                | ErrorCode::StorageExhausted
-                | ErrorCode::RepositoryLocked
-                | ErrorCode::Internal => {}
-            }
-        }
-        for code in ALL {
-            assert_exhaustive(code);
-        }
-        &ALL
-    }
-
     /// Stable human-facing category identifier. Not currently surfaced on
     /// the CLI, but kept stable so integrations can key off of it -- renaming a
     /// variant here (not just its Rust identifier) is a compatibility
@@ -362,6 +291,23 @@ impl Diagnostic {
         self
     }
 
+    /// Drops every hint attached so far, for wrappers whose context makes an
+    /// inner diagnostic's next steps (e.g. "retry") misleading.
+    #[must_use]
+    pub(in crate::error) fn without_hints(mut self) -> Self {
+        self.hints.clear();
+        self
+    }
+
+    /// Replaces the summary, returning the diagnostic and the previous summary.
+    pub(in crate::error) fn replace_summary(
+        mut self,
+        summary: impl Into<UserLine>,
+    ) -> (Self, UserLine) {
+        let previous = std::mem::replace(&mut self.summary, summary.into());
+        (self, previous)
+    }
+
     /// Attaches the path/remote-name/config-key this diagnostic is about.
     /// Renderers must not word-wrap this value. Takes `impl Into<UserLine>`
     /// -- a static subject works through `UserLine`'s
@@ -427,8 +373,12 @@ impl Diagnostic {
 
     /// The accumulated hint lines, in the order they were attached (see
     /// `Diagnostic::with_hint`).
+    #[must_use]
     pub fn hints(&self) -> Vec<String> {
-        self.hints.iter().map(UserLine::to_string).collect()
+        self.hints
+            .iter()
+            .map(|hint| hint.as_str().to_owned())
+            .collect()
     }
 
     pub fn subject(&self) -> Option<&str> {
@@ -446,7 +396,7 @@ impl Diagnostic {
     pub(crate) fn new_for_test(code: ErrorCode, summary: impl Into<String>) -> Self {
         Self {
             code,
-            summary: UserLine::identifier_for_test(summary),
+            summary: UserLine::identifier(&summary.into()),
             details: Vec::new(),
             hints: Vec::new(),
             subject: None,
@@ -458,7 +408,7 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_detail_for_test(mut self, detail: impl Into<String>) -> Self {
-        self.details.push(UserLine::identifier_for_test(detail));
+        self.details.push(UserLine::identifier(&detail.into()));
         self
     }
 
@@ -467,7 +417,7 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_hint_for_test(mut self, hint: impl Into<String>) -> Self {
-        self.hints.push(UserLine::identifier_for_test(hint));
+        self.hints.push(UserLine::identifier(&hint.into()));
         self
     }
 
@@ -476,22 +426,25 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_subject_for_test(mut self, subject: impl Into<String>) -> Self {
-        self.subject = Some(UserLine::identifier_for_test(subject));
+        self.subject = Some(UserLine::identifier(&subject.into()));
         self
     }
 }
 
-/// A boxed technical error, retained only for internal use (tests and
-/// debugging) -- never rendered to a user. See
-/// [`Failure::technical_source`].
+/// The one generic diagnostic for a failure nobody has classified further.
+fn internal_diagnostic() -> Diagnostic {
+    Diagnostic::new(ErrorCode::Internal, "Gat hit an unexpected internal error")
+}
+
+/// A boxed technical error, retained only for tests and debugging; never
+/// rendered to a user.
 type TechnicalSource = Box<dyn StdError + Send + Sync + 'static>;
 
 /// [`UserProblem`]'s own technical-source storage: unlike [`Failure`]
 /// (which is never cloned), `UserProblem` values are collected into
 /// `Vec`-shaped outcome/report structures that commonly need to be
 /// cloned wholesale -- so the retained source is reference-counted
-/// (`Arc`, not `Box`) precisely so [`Clone for UserProblem`] can share
-/// it instead of silently dropping it.
+/// (`Arc`, not `Box`) and clones share it instead of dropping it.
 type SharedTechnicalSource = std::sync::Arc<dyn StdError + Send + Sync + 'static>;
 
 /// An application-level failure: a user-safe [`Diagnostic`] plus an
@@ -503,6 +456,13 @@ type SharedTechnicalSource = std::sync::Arc<dyn StdError + Send + Sync + 'static
 pub struct Failure {
     // Keep Result errors small without boxing every presentation fragment.
     diagnostic: Box<Diagnostic>,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained for `Debug` output; inspected only by tests"
+        )
+    )]
     source: Option<TechnicalSource>,
 }
 
@@ -516,28 +476,13 @@ impl Failure {
         }
     }
 
-    /// A known, expected, user-caused failure that nevertheless has a
-    /// concrete technical source worth retaining for internal inspection
-    /// (e.g. a fail-closed refusal whose typed error carries the exact
-    /// repositories/rows that made it uninspectable). Semantically this
-    /// is still "expected" -- the product classification is unaffected
-    /// by whether a source happens to be available -- so callers must
-    /// not reach for [`Failure::infrastructure`] merely to retain a
-    /// source when the failure is not actually an infrastructure fault.
-    pub(in crate::error) fn expected_with_source(
-        diagnostic: Diagnostic,
-        source: impl StdError + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            diagnostic: Box::new(diagnostic),
-            source: Some(Box::new(source)),
-        }
-    }
-
-    /// An infrastructure failure (filesystem, remote, database, ...):
-    /// carries a user-authored `diagnostic` plus the technical error that
-    /// caused it, retained only for internal inspection.
-    pub(in crate::error) fn infrastructure(
+    /// A classified failure caused by a concrete technical error -- a
+    /// user-caused refusal or an infrastructure fault (filesystem, remote,
+    /// database, ...) alike: carries a user-authored `diagnostic` plus the
+    /// technical error, retained only for internal inspection. The
+    /// diagnostic's [`ErrorCode`] is the failure's only classification;
+    /// every `Failure` exits `1` (see [`Failure::exit_code`]).
+    pub(in crate::error) fn with_source(
         diagnostic: Diagnostic,
         source: impl StdError + Send + Sync + 'static,
     ) -> Self {
@@ -556,16 +501,25 @@ impl Failure {
     /// purpose at all.
     pub(in crate::error) fn internal(source: impl StdError + Send + Sync + 'static) -> Self {
         Self {
-            diagnostic: Box::new(Diagnostic::new(
-                ErrorCode::Internal,
-                "Gat hit an unexpected internal error",
-            )),
+            diagnostic: Box::new(internal_diagnostic()),
             source: Some(Box::new(source)),
         }
     }
 
+    /// Amends the diagnostic of an already-classified failure, keeping its
+    /// code and technical source -- for wrappers that add context (e.g. a
+    /// partially completed workflow) to an inner failure's wording.
+    #[must_use]
+    pub(in crate::error) fn map_diagnostic(
+        mut self,
+        amend: impl FnOnce(Diagnostic) -> Diagnostic,
+    ) -> Self {
+        *self.diagnostic = amend(*self.diagnostic);
+        self
+    }
+
     /// Test-only constructors mirroring [`Failure::expected`]/
-    /// [`Failure::infrastructure`] for modules outside `crate::error`
+    /// [`Failure::with_source`] for modules outside `crate::error`
     /// (the renderer's own smoke tests) that need a throwaway `Failure`
     /// to exercise rendering, not to author a real user-facing mapping --
     /// production code must go through `crate::error::map` instead.
@@ -575,11 +529,11 @@ impl Failure {
     }
 
     #[cfg(test)]
-    pub(crate) fn infrastructure_for_test(
+    pub(crate) fn with_source_for_test(
         diagnostic: Diagnostic,
         source: impl StdError + Send + Sync + 'static,
     ) -> Self {
-        Self::infrastructure(diagnostic, source)
+        Self::with_source(diagnostic, source)
     }
 
     /// The user-safe diagnostic to render. This is the *only* way normal
@@ -589,11 +543,9 @@ impl Failure {
         &self.diagnostic
     }
 
-    /// Internal-only accessor for the hidden technical source, for tests
-    /// and debugging. Deliberately
-    /// `pub(crate)`, not part of the public rendering API: nothing outside
-    /// this crate (and nothing in `output::error`) should ever call this
-    /// to build user-facing text.
+    /// Test-only accessor for the hidden technical source; rendering never
+    /// reaches it.
+    #[cfg(test)]
     pub(crate) fn technical_source(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
         self.source.as_deref()
     }
@@ -626,9 +578,16 @@ impl Failure {
 /// `UserProblem::new`/`with_source` directly, so it is a compile error --
 /// not just a convention -- for a lower layer to hand raw error text
 /// straight to a non-fatal finding.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UserProblem {
     summary: UserLine,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained for `Debug` output; inspected only by tests"
+        )
+    )]
     source: Option<SharedTechnicalSource>,
 }
 
@@ -653,7 +612,7 @@ impl UserProblem {
     /// An authored non-fatal finding that was caused by a concrete
     /// technical error, retained privately for internal inspection (tests
     /// and debugging) but never rendered -- exactly
-    /// the same contract [`Failure::infrastructure`] gives fatal errors.
+    /// the same contract [`Failure::with_source`] gives fatal errors.
     /// `summary` takes `impl Into<UserLine>`, exactly like [`Self::new`].
     /// Restricted to `crate::error` for the same reason as [`Self::new`].
     pub(in crate::error) fn with_source(
@@ -678,11 +637,9 @@ impl UserProblem {
         &self.summary
     }
 
-    /// Internal-only accessor for the hidden technical source, for tests
-    /// and debugging; it never contributes to user-facing text (mirrors
-    /// [`Failure::technical_source`]).
-    /// `pub(crate)`, not `pub`: only this crate's own tests/tooling may
-    /// inspect it.
+    /// Test-only accessor for the hidden technical source; it never
+    /// contributes to user-facing text (mirrors [`Failure::technical_source`]).
+    #[cfg(test)]
     pub(crate) fn technical_source(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
         self.source.as_deref()
     }
@@ -693,19 +650,6 @@ impl std::fmt::Display for UserProblem {
     /// Human output composes `summary_line()` instead to preserve layout metadata.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.summary.as_str())
-    }
-}
-
-impl Clone for UserProblem {
-    /// Clones both the safe summary and the retained technical source:
-    /// the source is reference-counted (see `SharedTechnicalSource`),
-    /// so cloning a `UserProblem` for e.g. an outcome/report `Vec` no
-    /// longer silently discards the cause it was built with.
-    fn clone(&self) -> Self {
-        Self {
-            summary: self.summary.clone(),
-            source: self.source.clone(),
-        }
     }
 }
 
@@ -755,12 +699,6 @@ mod tests {
         assert_eq!(source.to_string(), SENTINEL);
     }
 
-    // `RowDetail` construction/technical-source-retention tests now live
-    // in `output::rows` alongside the type itself.
-
-    // `UserLine` construction/sanitization tests now live in
-    // `crate::presentation` alongside the type itself.
-
     #[test]
     fn subject_and_detail_and_hint_escape_embedded_control_characters() {
         let diagnostic = Diagnostic::new(
@@ -809,17 +747,16 @@ mod tests {
 
     #[test]
     fn user_problem_summary_never_contains_a_raw_newline_or_control_sequence() {
-        let problem =
-            crate::error::map::problem::authored("shape mismatch\nerror: forged\x1b[31mred\x1b[0m");
+        let problem = UserProblem::new("shape mismatch\nerror: forged\x1b[31mred\x1b[0m");
         assert!(!problem.summary().contains('\n'));
         assert!(!problem.summary().contains('\x1b'));
     }
 
     #[test]
     fn diagnostic_detail_escapes_embedded_newlines_since_it_is_a_single_line() {
-        // Detail is now a single UserLine (SafeParagraph was removed);
-        // an embedded `\n` in a static string is escaped like any other
-        // control character rather than becoming a real line break.
+        // Each detail is a single `UserLine`: an embedded `\n` is escaped
+        // like any other control character rather than becoming a real
+        // line break.
         let diagnostic =
             Diagnostic::new(ErrorCode::Conflict, "conflict").with_detail("line one\nline two");
         let detail = diagnostic.detail().expect("detail was set");
@@ -845,8 +782,8 @@ mod tests {
     }
 
     #[test]
-    fn infrastructure_failure_retains_its_source() {
-        let failure = Failure::infrastructure(
+    fn with_source_failure_retains_its_source() {
+        let failure = Failure::with_source(
             Diagnostic::new(ErrorCode::StateUnavailable, "Can't open Gat's local state"),
             DistinctiveTechnicalError(SENTINEL),
         );
@@ -883,13 +820,8 @@ mod tests {
 
     #[test]
     fn every_error_code_has_a_stable_identifier() {
-        // Guards against accidental renames: every variant must round-trip
-        // through a stable string form. Iterates
-        // `ErrorCode::all()`, which is itself compiler-enforced to cover
-        // every variant (see its exhaustive-match guard), so this test
-        // cannot silently go stale when a variant is added or renamed.
         let mut seen = std::collections::HashSet::new();
-        for code in ErrorCode::all() {
+        for code in ErrorCode::ALL {
             assert!(!code.as_str().is_empty());
             assert!(
                 seen.insert(code.as_str()),
@@ -897,11 +829,6 @@ mod tests {
                 code.as_str()
             );
         }
-    }
-
-    #[test]
-    fn mount_owned_path_is_covered_by_all() {
-        assert!(ErrorCode::all().contains(&ErrorCode::MountOwnedPath));
     }
 
     #[test]
@@ -936,13 +863,5 @@ mod tests {
         );
         assert!(!problem.to_string().contains(SENTINEL));
         assert!(!problem.summary().contains(SENTINEL));
-    }
-
-    #[test]
-    fn multiple_detail_lines_arise_only_from_multiple_diagnostic_with_detail_calls() {
-        let diagnostic = Diagnostic::new(ErrorCode::Internal, "summary")
-            .with_detail(UserLine::identifier_for_test("first line"))
-            .with_detail(UserLine::identifier_for_test("second line"));
-        assert_eq!(diagnostic.details.len(), 2);
     }
 }

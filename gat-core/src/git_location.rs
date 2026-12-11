@@ -12,15 +12,12 @@
 //! completely unvalidated.
 //!
 //! Unlike [`crate::git::GitRevisionSpec`], this value may embed
-//! credentials (`******host/...`, an scp-like userinfo, ...), so -- like
-//! [`crate::endpoint::RemoteUrlTemplate`] -- it exposes its raw text only
-//! through an explicitly named accessor
-//! ([`GitLocationSpec::as_location_str`]) and never through a raw
-//! `Display`/derived `Debug`: this type's own `Debug` renders a fixed
-//! opaque `<redacted>` marker with no URL/Git parsing dependency; a rich,
-//! sanitized rendering is available only through
-//! `redaction::RedactedUrl::render`/`redaction::display_url` at a
-//! presentation boundary.
+//! credentials (`https://user:password@host/...`, an scp-like userinfo, ...),
+//! so -- like [`crate::endpoint::RemoteUrlTemplate`] -- it exposes its raw
+//! text only through an explicitly named accessor
+//! ([`GitLocationSpec::as_location_str`]) and has no `Display`; its `Debug`
+//! renders a fixed opaque `<redacted>` marker. A sanitized rendering belongs
+//! to the presentation boundary (`redaction::display_url`).
 
 use std::fmt;
 
@@ -64,16 +61,9 @@ impl From<&str> for GitLocationSpec {
     }
 }
 
-/// Fail-closed, opaque `Debug`: never touches the raw location text (and
-/// so never needs `redaction`'s `url`/Gix-aware rendering -- this type
-/// stays usable from a pure `gat-core`-style layer with no I/O
-/// dependency), so `MountConfig`/`RemotesConfig` (both of which derive
-/// `Debug`) can never leak a credential through a stray debug log/panic
-/// message/`assert!` failure. A caller that needs a rich, sanitized-but-
-/// informative rendering (scheme/host/path visible, only credentials
-/// redacted) must go through
-/// `redaction::RedactedUrl::render`/`redaction::display_url` explicitly,
-/// at a presentation boundary permitted to depend on URL/Git parsing.
+/// Fail-closed, opaque `Debug` that never touches the raw location text, so
+/// enclosing types that derive `Debug` (e.g. `MountConfig`) cannot leak a
+/// credential through a debug log, panic message, or `assert!` failure.
 impl fmt::Debug for GitLocationSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("GitLocationSpec")
@@ -82,8 +72,7 @@ impl fmt::Debug for GitLocationSpec {
     }
 }
 
-/// Serializes as the unchanged location text -- `gat.yaml`'s `mounts:`/
-/// `remotes:` format is unaffected by this type's introduction.
+/// Serializes as the unchanged location text.
 impl serde::Serialize for GitLocationSpec {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -118,7 +107,7 @@ mod tests {
     #[test]
     fn debug_redacts_embedded_userinfo() {
         // hygiene-ok: synthetic URL string used only to exercise redaction logic; never dialed.
-        let spec = GitLocationSpec::from_string("******host/repo.git".to_string());
+        let spec = GitLocationSpec::from_string("https://user:hunter2@host/repo.git".to_string());
         let rendered = format!("{spec:?}");
         assert!(!rendered.contains("hunter2"), "rendered = {rendered}");
     }

@@ -1,6 +1,6 @@
-//! Small terminal UX helpers: colors, symbols, wrapping, error diagnostics
-//! -- the one place gat's command output styling lives, so every command
-//! reads the same way instead of each inventing its own. Transient
+//! Small terminal UX helpers: colors, symbols, wrapped prose, headings, list
+//! rows and fields -- the one place gat's command output styling lives, so
+//! every command reads the same way instead of each inventing its own. Transient
 //! progress (spinners/bars) lives separately, under `output::progress`;
 //! commands never construct indicatif types directly.
 //!
@@ -105,29 +105,33 @@ impl Status {
             Self::Added => "A",
             Self::Modified => "M",
             Self::Deleted => "D",
-            Self::Renamed => "R",
-            Self::Copied => "C",
-            Self::Untracked => "?",
-            Self::Ignored => "i",
             Self::Conflict => "!",
             Self::Skipped => ".",
         }
     }
 
     /// The symbol colored according to its semantic meaning.
-    pub fn styled(self) -> String {
-        let style = self.style();
-        format!("{style}{}{style:#}", self.symbol())
+    const fn styled(self) -> StyledStatus {
+        StyledStatus(self)
     }
 
     const fn style(self) -> Style {
         match self {
-            Self::Pending | Self::Renamed | Self::Copied => CYAN,
+            Self::Pending => CYAN,
             Self::Success | Self::Added => GREEN,
-            Self::Warning | Self::Modified | Self::Untracked => YELLOW,
+            Self::Warning | Self::Modified => YELLOW,
             Self::Error | Self::Deleted | Self::Conflict => RED,
-            Self::Ignored | Self::Skipped => DIM,
+            Self::Skipped => DIM,
         }
+    }
+}
+
+struct StyledStatus(Status);
+
+impl std::fmt::Display for StyledStatus {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let style = self.0.style();
+        write!(out, "{style}{}{style:#}", self.0.symbol())
     }
 }
 
@@ -201,7 +205,7 @@ pub fn paragraph(
 
 /// The flow engine omits padding for prefix-only lines. Body whitespace belongs
 /// to approved text and must survive even when it begins with spaces.
-const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
+pub(super) const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
     if line.body.is_empty() { "" } else { " " }
 }
 
@@ -484,6 +488,15 @@ pub fn list_items<'a>(
 ) -> impl Iterator<Item = String> {
     let layout = RowColumns::measure(items.clone(), columns);
     items.map(move |item| layout.render(&item))
+}
+
+pub(super) fn list_label(path: &UserLine, status: Status, columns: Option<usize>) -> String {
+    RowColumns {
+        total: columns,
+        label: 0,
+        metadata: Some(0),
+    }
+    .render(&ListItem::new(status, path))
 }
 
 /// Align field values within a block; stack labels on narrow terminals.
@@ -771,10 +784,6 @@ mod tests {
             Status::Added,
             Status::Modified,
             Status::Deleted,
-            Status::Renamed,
-            Status::Copied,
-            Status::Untracked,
-            Status::Ignored,
             Status::Conflict,
             Status::Skipped,
         ] {
@@ -980,10 +989,6 @@ mod tests {
             Status::Added,
             Status::Modified,
             Status::Deleted,
-            Status::Renamed,
-            Status::Copied,
-            Status::Untracked,
-            Status::Ignored,
             Status::Conflict,
             Status::Skipped,
         ];

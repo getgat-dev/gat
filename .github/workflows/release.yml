@@ -15,6 +15,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - rust-toolchain.toml
       - .github/release-toolchain/**
       - tools/check/**
       - tests/cli_integration/release_artifact.rs
@@ -39,21 +40,17 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
-      rust-version: ${{ steps.toolchain.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Read pinned release compiler
-        id: toolchain
+      - name: Validate workspace Rust pin
         shell: bash
         run: |
-          set -euo pipefail
-          version="$(sed -n 's/^channel = "\(.*\)"/\1/p' .github/release-toolchain/rust-toolchain.toml)"
+          version="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::release compiler must be pinned to an exact stable version"
+            echo "::error::rust-toolchain.toml must pin an exact stable release"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Validate tag matches package version
         id: tag
@@ -82,8 +79,6 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: prepare
-    env:
-      RELEASE_RUST_VERSION: ${{ needs.prepare.outputs.rust-version }}
     permissions:
       contents: read
     strategy:
@@ -122,10 +117,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
-        with:
-          toolchain: ${{ env.RELEASE_RUST_VERSION }}
-          targets: ${{ matrix.target }}
+      - name: Install workspace Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install release target
+        run: rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

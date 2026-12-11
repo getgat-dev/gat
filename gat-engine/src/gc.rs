@@ -13,7 +13,7 @@ use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
-    ProgressUnit, with_progress_typed,
+    ProgressUnit, with_progress,
 };
 use gat_io::CacheSweepDecision;
 use rayon::prelude::*;
@@ -260,28 +260,38 @@ fn inspect_additional_repository(
     complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
 }
 
-fn inspect_in_bounded_batches<T, R>(
-    candidates: &[T],
-    batch_size: NonZeroUsize,
-    inspect: impl Fn(&T) -> R + Sync,
+/// Run `inspect` on at most `concurrency` Rayon workers, handing each result
+/// and its candidate's position to `consume` as soon as it completes.
+fn inspect_concurrently<T, R>(
+    candidates: impl Iterator<Item = T> + Send,
+    concurrency: NonZeroUsize,
+    inspect: impl Fn(T) -> R + Sync,
     consume: impl FnMut(usize, R) + Send,
 ) where
-    T: Sync,
-    R: Send,
+    T: Send,
 {
-    // Completed keep sets are merged immediately rather than retained until
-    // the slowest inspection in the batch finishes. Only the consumer is
-    // serialized; repository scans continue independently.
+    let worker_count = concurrency.get().min(rayon::current_num_threads());
+    let worker_count = candidates
+        .size_hint()
+        .1
+        .map_or(worker_count, |upper| upper.min(worker_count));
+    let candidates = std::sync::Mutex::new(candidates.enumerate());
     let consume = std::sync::Mutex::new(consume);
-    for (batch_index, batch) in candidates.chunks(batch_size.get()).enumerate() {
-        batch.par_iter().enumerate().for_each(|(index, candidate)| {
+    (0..worker_count).into_par_iter().for_each(|_| {
+        loop {
+            let next = candidates
+                .lock()
+                .expect("candidate iterator did not panic")
+                .next();
+            let Some((index, candidate)) = next else {
+                break;
+            };
             let result = inspect(candidate);
-            consume.lock().expect("inspection consumer did not panic")(
-                batch_index * batch_size.get() + index,
-                result,
-            );
-        });
-    }
+            // Merge each result before claiming another candidate so completed
+            // keep sets are bounded by the same limit as active inspections.
+            consume.lock().expect("inspection consumer did not panic")(index, result);
+        }
+    });
 }
 
 fn mark_bare_repository(
@@ -314,22 +324,20 @@ fn additional_repositories(
     };
     let selection = options.history.unwrap_or(&tips);
     let mut seen = HashSet::new();
-    let candidates: Vec<_> = options
+    let candidates = options
         .repositories
         .iter()
-        .filter(|location| seen.insert(location.as_location_str()))
-        .collect();
-    if !candidates.is_empty() {
-        inspect_in_bounded_batches(
-            &candidates,
-            limits.repository_concurrency,
-            |location| inspect_additional_repository(location, selection, cancellation),
-            |index, result| match result {
-                Ok(marked) => merge_keep_set(keep, marked),
-                Err(issue) => issues.push((index, issue)),
-            },
-        );
-    }
+        .take_while(|_| !cancellation.is_cancelled())
+        .filter(|location| seen.insert(location.as_location_str()));
+    inspect_concurrently(
+        candidates,
+        limits.repository_concurrency,
+        |location| inspect_additional_repository(location, selection, cancellation),
+        |index, result| match result {
+            Ok(marked) => merge_keep_set(keep, marked),
+            Err(issue) => issues.push((index, issue)),
+        },
+    );
     issues.sort_unstable_by_key(|(index, _)| *index);
     issues.into_iter().map(|(_, issue)| issue).collect()
 }
@@ -369,7 +377,7 @@ fn gc_local(
 ) -> Result<GcReport> {
     let cache_root = repo.resolved_cache_root_from(config);
     let cache = cache_root.maintenance();
-    let (keep, shallow, incomplete) = with_progress_typed(
+    let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, limits, "local cache"),
@@ -437,44 +445,48 @@ fn visit_remote_oids(
     record: &mut dyn FnMut(Oid),
 ) -> Result<()> {
     progress.set_activity(ProgressActivity::ListingRemoteObjects);
-    let runtime = tokio::runtime::Handle::current();
-    if let Some(file_gc) = remote.file_gc() {
-        let mut scan = file_gc.listing();
-        loop {
-            let (returned, batch) = runtime
-                .block_on(executor.local_transfer(move || {
-                    let batch = scan.next_batch();
-                    (scan, batch)
-                }))
-                .map_err(local_remote_failure)?;
-            scan = returned;
-            let Some(batch) = batch.map_err(|source| failure(GcFailureKind::Remote, source))?
-            else {
-                break;
-            };
-            for oid in batch {
-                record(oid);
+    tokio::runtime::Handle::current().block_on(async {
+        if let Some(file_gc) = remote.file_gc() {
+            let mut scan = file_gc.listing();
+            loop {
+                let (returned, batch) = executor
+                    .local_transfer(move || {
+                        let batch = scan.next_batch();
+                        (scan, batch)
+                    })
+                    .await
+                    .map_err(local_remote_failure)?;
+                scan = returned;
+                let Some(batch) = batch.map_err(|source| failure(GcFailureKind::Remote, source))?
+                else {
+                    break;
+                };
+                for oid in batch {
+                    record(oid);
+                    progress.inc(1);
+                }
+            }
+        } else {
+            let mut lister = executor
+                .cancellable(remote.enumerate_objects())
+                .await
+                .map_err(|()| GcError::Cancelled)?
+                .map_err(|source| failure(GcFailureKind::Remote, source))?;
+            while let Some(entry) = executor
+                .cancellable(lister.next())
+                .await
+                .map_err(|()| GcError::Cancelled)?
+            {
+                record(
+                    entry
+                        .map_err(|source| failure(GcFailureKind::Remote, source))?
+                        .oid(),
+                );
                 progress.inc(1);
             }
         }
-    } else {
-        let mut lister = runtime
-            .block_on(executor.cancellable(remote.enumerate_objects()))
-            .map_err(|()| GcError::Cancelled)?
-            .map_err(|source| failure(GcFailureKind::Remote, source))?;
-        while let Some(entry) = runtime
-            .block_on(executor.cancellable(lister.next()))
-            .map_err(|()| GcError::Cancelled)?
-        {
-            record(
-                entry
-                    .map_err(|source| failure(GcFailureKind::Remote, source))?
-                    .oid(),
-            );
-            progress.inc(1);
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn gc_remote_with_limits(
@@ -496,7 +508,7 @@ fn gc_remote_with_limits(
         limits.remote.physical_requests,
         limits.remote.physical_requests,
     );
-    let (keep, shallow, incomplete) = with_progress_typed(
+    let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, limits, "remote"),
@@ -506,20 +518,18 @@ fn gc_remote_with_limits(
         ProgressUnit::Objects,
         None,
     ));
-    let remote = RemoteSession::with_request_budget(
-        request_budget,
-        repo.inputs.templates(),
-        config.network.resolve(),
-    )
-    .open(&catalog, remote_id, Some(&listing.handle()))
-    .map_err(|source| GcError::RemoteOpen {
-        remote_name: catalog
-            .remote_name(remote_id)
-            .expect("remote resolved in this catalog"),
-        source,
-    })?;
+    let network = config.network.resolve();
+    let remote =
+        RemoteSession::with_request_budget(request_budget, repo.inputs.templates(), network)
+            .open(&catalog, remote_id, Some(&listing.handle()))
+            .map_err(|source| GcError::RemoteOpen {
+                remote_name: catalog
+                    .remote_name(remote_id)
+                    .expect("remote resolved in this catalog"),
+                source,
+            })?;
     let executor = crate::remote_executor::RemoteExecutor::with_cancellation(
-        crate::limits::ExecutionLimits::default().remote,
+        crate::limits::ExecutionLimits::from_network(network).remote,
         repo.cancellation.clone(),
     );
     let candidates = collect_remote_candidates(&keep, |record| {
@@ -543,13 +553,7 @@ fn gc_remote_with_limits(
         candidates.oids.len()
     } else {
         task.inc((candidates.listed - candidates.oids.len()) as u64);
-        delete_remote_candidates(
-            &remote,
-            &executor,
-            candidates.oids,
-            &task.handle(),
-            NonZeroUsize::new(10_000).unwrap(),
-        )?
+        delete_remote_candidates(&remote, &executor, candidates.oids, &task.handle())?
     };
     Ok(GcReport {
         deleted,
@@ -559,57 +563,50 @@ fn gc_remote_with_limits(
     })
 }
 
-/// Delete candidates from a completed inventory in bounded semantic windows.
+/// Delete candidates from a completed inventory one backend batch at a time.
 fn delete_remote_candidates(
     remote: &gat_io::RemoteClient,
     executor: &crate::remote_executor::RemoteExecutor,
-    candidates: impl IntoIterator<Item = Oid>,
+    candidates: impl IntoIterator<Item = Oid, IntoIter: ExactSizeIterator>,
     progress: &ProgressHandle,
-    window_size: NonZeroUsize,
 ) -> Result<usize> {
-    let runtime = tokio::runtime::Handle::current();
+    let mut candidates = candidates.into_iter();
+    if candidates.len() == 0 {
+        return Ok(0);
+    }
+    progress.set_activity(ProgressActivity::DeletingRemoteObjects);
     let file_gc = remote.file_gc();
     let mut deleted = 0;
-    let result = (|| {
-        let mut window = Vec::with_capacity(window_size.get());
-        let mut delete = |window: &[Oid]| {
-            // Finish each started deletion batch, then stop before the next one.
+    let result = tokio::runtime::Handle::current().block_on(async {
+        while candidates.len() != 0 {
+            // Finish any started batch, then stop before admitting another.
             if executor.is_cancelled() {
                 return Err(GcError::Cancelled);
             }
-            progress.set_activity(ProgressActivity::DeletingRemoteObjects);
             if let Some(file_gc) = &file_gc {
-                for prepared in file_gc.deletion_batches(window) {
-                    let outcome = runtime
-                        .block_on(executor.local_transfer(move || prepared.delete()))
-                        .map_err(local_remote_failure)?;
-                    deleted += outcome.confirmed;
-                    progress.inc(outcome.confirmed as u64);
-                    if let Some(source) = outcome.error {
-                        return Err(failure(GcFailureKind::Remote, source));
-                    }
+                let prepared = file_gc
+                    .prepare_delete_batch(&mut candidates)
+                    .expect("a candidate remains");
+                let outcome = executor
+                    .local_transfer(move || prepared.delete())
+                    .await
+                    .map_err(local_remote_failure)?;
+                deleted += outcome.confirmed;
+                progress.inc(outcome.confirmed as u64);
+                if let Some(source) = outcome.error {
+                    return Err(failure(GcFailureKind::Remote, source));
                 }
-                return Ok(());
+            } else {
+                let confirmed = remote
+                    .delete_batch(&mut candidates)
+                    .await
+                    .map_err(|source| failure(GcFailureKind::Remote, source))?;
+                deleted += confirmed;
+                progress.inc(confirmed as u64);
             }
-            runtime
-                .block_on(remote.delete_objects(window, |count| {
-                    deleted += count;
-                    progress.inc(count as u64);
-                }))
-                .map_err(|source| failure(GcFailureKind::Remote, source))
-        };
-        for candidate in candidates {
-            window.push(candidate);
-            if window.len() == window_size.get() {
-                delete(&window)?;
-                window.clear();
-            }
-        }
-        if !window.is_empty() {
-            delete(&window)?;
         }
         Ok(())
-    })();
+    });
     result.map_err(|mut error| {
         if let GcError::Failure(failure) = &mut error {
             failure.confirmed_deletions = Some(deleted);
@@ -634,11 +631,7 @@ impl Repository {
             },
             ..GcLimits::default()
         };
-        if options.remote.is_some() {
-            gc_remote_with_limits(self, &config, options, progress, limits)
-        } else {
-            gc_local(self, &config, options, progress, limits)
-        }
+        collect_garbage(self, &config, options, progress, limits)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -650,12 +643,22 @@ impl Repository {
     ) -> Result<GcReport> {
         let config = self
             .load_config()
-            .map_err(|source: crate::RepositoryError| failure(GcFailureKind::Repository, source))?;
-        if options.remote.is_some() {
-            gc_remote_with_limits(self, &config, options, progress, limits)
-        } else {
-            gc_local(self, &config, options, progress, limits)
-        }
+            .map_err(|source| failure(GcFailureKind::Repository, source))?;
+        collect_garbage(self, &config, options, progress, limits)
+    }
+}
+
+fn collect_garbage(
+    repo: &Repository,
+    config: &gat_core::config::Config,
+    options: &GcOptions<'_>,
+    progress: &dyn ProgressReporter,
+    limits: GcLimits,
+) -> Result<GcReport> {
+    if options.remote.is_some() {
+        gc_remote_with_limits(repo, config, options, progress, limits)
+    } else {
+        gc_local(repo, config, options, progress, limits)
     }
 }
 
@@ -809,16 +812,63 @@ mod tests {
         let task = gat_core::progress::ProgressTask::from_backend(Arc::new(CancelBeforeAdmission(
             executor.cancellation(),
         )));
-        let result = delete_remote_candidates(
-            handles[0].client(),
-            &executor,
-            [candidate],
-            &task.handle(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let result =
+            delete_remote_candidates(handles[0].client(), &executor, [candidate], &task.handle());
         assert!(matches!(result, Err(GcError::Cancelled)));
         assert_eq!(executor.local_submissions(), 0);
         assert_eq!(std::fs::read(path).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn cancellation_after_first_file_batch_stops_before_the_next_batch() {
+        struct CancelAfterConfirmation {
+            cancellation: crate::TransferCancellation,
+            candidates_read: AtomicUsize,
+            confirmed: AtomicUsize,
+        }
+
+        impl gat_core::progress::ActivityBackend for CancelAfterConfirmation {
+            fn inc(&self, count: u64) {
+                let read = self.candidates_read.load(Ordering::Relaxed);
+                assert_eq!(
+                    read as u64, count,
+                    "only the first native batch was consumed"
+                );
+                self.confirmed.fetch_add(read, Ordering::Relaxed);
+                self.cancellation.cancel();
+            }
+            fn set_activity(&self, _: &ProgressActivity) {}
+            fn finish(&self) {}
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (root, handles) =
+            crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
+        let last = root.path().join(gat_io::object_key_oid(&oid(256)));
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(&last, b"preserve").unwrap();
+        let executor = crate::remote_executor::RemoteExecutor::new(
+            crate::limits::ExecutionLimits::default().remote,
+        );
+        let backend = Arc::new(CancelAfterConfirmation {
+            cancellation: executor.cancellation(),
+            candidates_read: AtomicUsize::new(0),
+            confirmed: AtomicUsize::new(0),
+        });
+        let task = gat_core::progress::ProgressTask::from_backend(backend.clone());
+        let candidates = (0..257_u16)
+            .map(|index| oid(u64::from(index)))
+            .inspect(|_| {
+                backend.candidates_read.fetch_add(1, Ordering::Relaxed);
+            });
+        let result =
+            delete_remote_candidates(handles[0].client(), &executor, candidates, &task.handle());
+        assert!(matches!(result, Err(GcError::Cancelled)));
+        assert_eq!(executor.local_submissions(), 1);
+        assert_eq!(backend.confirmed.load(Ordering::Relaxed), 128);
+        assert_eq!(backend.candidates_read.load(Ordering::Relaxed), 128);
+        assert_eq!(std::fs::read(last).unwrap(), b"preserve");
     }
 
     #[test]
@@ -890,14 +940,8 @@ mod tests {
         assert_eq!(candidates.oids, (0..257).map(oid).collect::<HashSet<_>>());
         assert_eq!(progress.0.load(Ordering::Relaxed), 257);
         progress.0.store(0, Ordering::Relaxed);
-        let deleted = delete_remote_candidates(
-            remote,
-            &executor,
-            candidates.oids,
-            &task.handle(),
-            NonZeroUsize::new(10_000).unwrap(),
-        )
-        .unwrap();
+        let deleted =
+            delete_remote_candidates(remote, &executor, candidates.oids, &task.handle()).unwrap();
         assert_eq!(deleted, 257);
         assert_eq!(progress.0.load(Ordering::Relaxed), 257);
         assert_eq!(
@@ -933,9 +977,8 @@ mod tests {
             &crate::remote_executor::RemoteExecutor::new(
                 crate::limits::ExecutionLimits::default().remote,
             ),
-            (1..=3).map(oid),
+            [1, 2, 3].map(oid),
             &task.handle(),
-            NonZeroUsize::new(3).unwrap(),
         )
         .unwrap_err();
         let GcError::Failure(error) = error else {
@@ -950,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_inspection_is_consumed_before_its_batch_peer_finishes() {
+    fn inspection_consumption_refills_capacity_while_an_earlier_peer_is_pending() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -960,18 +1003,20 @@ mod tests {
         let receive = std::sync::Mutex::new(receive);
         let mut results = Vec::new();
         pool.install(|| {
-            inspect_in_bounded_batches(
-                &[0, 1],
+            inspect_concurrently(
+                [0, 1, 2].into_iter(),
                 NonZeroUsize::new(2).unwrap(),
                 |candidate| {
-                    ready.wait();
-                    if *candidate == 1 {
+                    if candidate < 2 {
+                        ready.wait();
+                    }
+                    if candidate == 1 {
                         receive.lock().unwrap().recv().unwrap();
                     }
-                    *candidate
+                    candidate
                 },
                 |index, result| {
-                    if index == 0 {
+                    if index == 2 {
                         consumed.send(()).unwrap();
                     }
                     results.push(result);
@@ -979,32 +1024,27 @@ mod tests {
             );
         });
         results.sort_unstable();
-        assert_eq!(results, [0, 1]);
+        assert_eq!(results, [0, 1, 2]);
     }
 
     #[test]
-    fn remote_repository_batches_bound_concurrent_inspections() {
-        let batch_size = NonZeroUsize::new(2).unwrap();
+    fn remote_repository_inspections_respect_the_concurrency_limit() {
+        let concurrency = NonZeroUsize::new(2).unwrap();
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let consumed = AtomicUsize::new(0);
-        let candidates: Vec<_> = (0..8).collect();
+        let candidates = 0..8;
         let mut results = Vec::new();
-        inspect_in_bounded_batches(
-            &candidates,
-            batch_size,
+        inspect_concurrently(
+            candidates.clone(),
+            concurrency,
             |candidate| {
-                assert!(consumed.load(Ordering::Acquire) >= candidate / 2 * 2);
                 let current = active.fetch_add(1, Ordering::AcqRel) + 1;
                 peak.fetch_max(current, Ordering::AcqRel);
                 std::thread::yield_now();
                 active.fetch_sub(1, Ordering::AcqRel);
                 candidate * 2
             },
-            |index, result| {
-                results.push((index, result));
-                consumed.fetch_add(1, Ordering::Release);
-            },
+            |index, result| results.push((index, result)),
         );
 
         results.sort_unstable_by_key(|(index, _)| *index);
@@ -1013,20 +1053,17 @@ mod tests {
         assert_eq!(
             results,
             candidates
-                .iter()
                 .map(|candidate| candidate * 2)
                 .collect::<Vec<_>>()
         );
-        assert!(peak.load(Ordering::Acquire) <= batch_size.get());
+        assert!(peak.load(Ordering::Acquire) <= concurrency.get());
         assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn local_gc_loads_config_and_resolves_cache_location_once() {
         let test = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(test.path().to_path_buf());
+        let repo = crate::test_harness::repository(test.path());
         let selection = HistorySelection::conservative_default();
         let config_before = crate::test_support::config_loads();
         let location_before = crate::test_support::cache_location_resolutions();
@@ -1053,9 +1090,7 @@ mod tests {
     #[test]
     fn remote_gc_loads_effective_config_once() {
         let test = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(test.path().to_path_buf());
+        let repo = crate::test_harness::repository(test.path());
         let remote_dir = tempfile::tempdir().unwrap();
         let remote_name = RemoteName::from_string("origin".to_string());
         let mut config = repo

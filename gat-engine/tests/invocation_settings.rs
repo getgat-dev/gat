@@ -76,9 +76,7 @@ fn environment_masking_never_persists_other_overrides_or_resources() {
 #[test]
 fn unrelated_dangling_default_does_not_block_resource_inspection_or_repair() {
     let directory = tempfile::tempdir().unwrap();
-    let repo = Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(directory.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(directory.path());
     let config = Config {
         selections: gat_core::config::SelectionsConfig {
             default: Some("missing".into()),

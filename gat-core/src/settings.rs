@@ -31,13 +31,9 @@ macro_rules! bounded {
         impl $name {
             pub const MAX: u32 = $max;
             pub const fn new(value: u32) -> Result<Self, SettingValueError> {
-                if value == 0 || value > Self::MAX {
-                    Err(SettingValueError::OutOfRange)
-                } else {
-                    match std::num::NonZeroUsize::new(value as usize) {
-                        Some(value) => Ok(Self(value)),
-                        None => Err(SettingValueError::OutOfRange),
-                    }
+                match std::num::NonZeroUsize::new(value as usize) {
+                    Some(nonzero) if value <= Self::MAX => Ok(Self(nonzero)),
+                    _ => Err(SettingValueError::OutOfRange),
                 }
             }
             const fn checked_default(value: u32) -> Self {
@@ -123,7 +119,7 @@ pub struct NetworkOptions {
 }
 
 macro_rules! settings {
-    ($( $key:ident, $field:ident: $ty:ty => $section:ident.$member:ident, $path:literal, $resolution:ident($default:expr), $environment:literal; )*) => {
+    ($( $key:ident, $field:ident: $ty:ty => $section:ident.$member:ident, $path:literal, $resolution:ident($default:expr); )*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum SettingKey { $( $key, )* }
 
@@ -136,10 +132,6 @@ macro_rules! settings {
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self { $( Self::$key => $path, )* }
-            }
-            #[must_use]
-            pub const fn supports_environment(self) -> bool {
-                match self { $( Self::$key => $environment, )* }
             }
             #[must_use]
             pub fn environment_name(self) -> String {
@@ -187,35 +179,16 @@ macro_rules! settings {
             $( pub(super) fn $field() -> settings!(@type $resolution, $ty) { $default } )*
         }
 
-        /// Resolved general settings; only the repository-derived cache location
-        /// may be absent. All scalar/list defaults are represented by values.
-        #[derive(Clone)]
-        pub struct EffectiveSettings { $( $field: settings!(@type $resolution, $ty), )* }
-        impl EffectiveSettings {
-            $( #[must_use] pub const fn $field(&self) -> &settings!(@type $resolution, $ty) { &self.$field } )*
-            #[must_use]
-            pub fn from_config(config: &Config) -> Self {
-                Self { $( $field: settings!(@resolve $resolution, config.$section.$member.clone(), defaults::$field), )* }
-            }
-        }
-        impl std::fmt::Debug for EffectiveSettings {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("EffectiveSettings").finish_non_exhaustive() }
+        /// Moves every setting present in `source` into `target`, transferring
+        /// owned lists instead of cloning them.
+        pub(crate) fn merge_settings(target: &mut Config, source: &mut Config) {
+            $( if let Some(value) = source.$section.$member.take() { target.$section.$member = Some(value); } )*
         }
 
         /// Partial general settings only; cannot contain a named resource.
         #[derive(Clone, Default, PartialEq, Eq)]
         pub struct SettingsLayer { $( $field: Option<$ty>, )* }
         impl SettingsLayer {
-            // Consuming configuration merges transfer owned lists instead of cloning
-            // them through a temporary SettingsLayer.
-            pub(crate) fn merge_config(target: &mut Config, source: &mut Config) {
-                $( if let Some(value) = source.$section.$member.take() { target.$section.$member = Some(value); } )*
-            }
-
-            #[must_use]
-            pub fn from_config(config: &Config) -> Self {
-                Self { $( $field: config.$section.$member.clone(), )* }
-            }
             #[must_use]
             pub fn get(&self, key: SettingKey) -> Option<SettingAssignment> {
                 match key { $( SettingKey::$key => self.$field.clone().map(SettingAssignment::$key), )* }
@@ -236,25 +209,23 @@ macro_rules! settings {
     (@type derived, $ty:ty) => { Option<$ty> };
     (@optional required, $value:expr) => { Some($value) };
     (@optional derived, $value:expr) => { $value };
-    (@resolve required, $value:expr, $default:path) => { $value.unwrap_or_else($default) };
-    (@resolve derived, $value:expr, $default:path) => { $value.or_else($default) };
     (@count $( $key:ident )*) => { <[()]>::len(&[$(settings!(@one $key)),*]) };
     (@one $key:ident) => { () };
 }
 
 settings! {
-    CacheLocation, cache_location: CacheLocation => cache.location, "cache.location", derived(None), true;
-    CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, "cache.materialization_strategy", required(MaterializationStrategy::default()), true;
-    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, "cache.ingest_strategy", required(crate::config::DEFAULT_INGEST_STRATEGY), true;
-    SyncTrustState, trust_state: bool => sync.trust_state, "sync.trust_state", required(false), true;
-    SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, "sync.auto_fetch", required(false), true;
-    SyncAutoRepair, auto_repair: bool => sync.auto_repair, "sync.auto_repair", required(false), true;
-    LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, "lock.shard_levels", required(LockShardLevels::FLAT), true;
-    GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, "git.ignore_patterns", required(Vec::new()), true;
-    NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, "network.readiness_timeout_seconds", required(const { TimeoutSeconds::checked_default(5) }), true;
-    NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, "network.operation_timeout_seconds", required(const { TimeoutSeconds::checked_default(30) }), true;
-    NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, "network.io_timeout_seconds", required(const { TimeoutSeconds::checked_default(60) }), true;
-    NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, "network.request_concurrency", required(const { ConcurrencyLimit::checked_default(256) }), true;
+    CacheLocation, cache_location: CacheLocation => cache.location, "cache.location", derived(None);
+    CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, "cache.materialization_strategy", required(MaterializationStrategy::default());
+    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, "cache.ingest_strategy", required(crate::config::DEFAULT_INGEST_STRATEGY);
+    SyncTrustState, trust_state: bool => sync.trust_state, "sync.trust_state", required(false);
+    SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, "sync.auto_fetch", required(false);
+    SyncAutoRepair, auto_repair: bool => sync.auto_repair, "sync.auto_repair", required(false);
+    LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, "lock.shard_levels", required(LockShardLevels::FLAT);
+    GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, "git.ignore_patterns", required(Vec::new());
+    NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, "network.readiness_timeout_seconds", required(const { TimeoutSeconds::checked_default(5) });
+    NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, "network.operation_timeout_seconds", required(const { TimeoutSeconds::checked_default(30) });
+    NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, "network.io_timeout_seconds", required(const { TimeoutSeconds::checked_default(60) });
+    NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, "network.request_concurrency", required(const { ConcurrencyLimit::checked_default(256) });
 }
 
 impl std::fmt::Display for SettingKey {
@@ -273,18 +244,6 @@ impl std::fmt::Debug for SettingsLayer {
 pub enum SettingChange {
     Set(SettingAssignment),
     Unset(SettingKey),
-}
-
-impl EffectiveSettings {
-    #[must_use]
-    pub const fn network(&self) -> NetworkOptions {
-        NetworkOptions {
-            readiness_timeout: self.readiness,
-            operation_timeout: self.operation,
-            io_timeout: self.io,
-            request_concurrency: self.requests,
-        }
-    }
 }
 
 impl NetworkConfig {
@@ -306,12 +265,7 @@ impl NetworkConfig {
 
 impl Default for NetworkOptions {
     fn default() -> Self {
-        Self {
-            readiness_timeout: defaults::readiness(),
-            operation_timeout: defaults::operation(),
-            io_timeout: defaults::io(),
-            request_concurrency: defaults::requests(),
-        }
+        NetworkConfig::default().resolve()
     }
 }
 

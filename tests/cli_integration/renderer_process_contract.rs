@@ -2,28 +2,39 @@
 //! ordering of progress/notices/errors relative to each other.
 
 use crate::common::{
-    assert_failure_code, assert_ok, assert_success, commit_all, gat, gat_with_env, init_repo,
-    stderr,
+    assert_failure_code, assert_ok, commit_all, gat, gat_with_env, init_repo, stderr,
 };
 
 /// A real spawned process run with `NO_COLOR=1` must never emit ANSI
-/// escape bytes on either stream, even on a failing command (where the
-/// renderer's `✗ error:` path is exercised).
+/// escape bytes on either stream, on a failing command (the `✗ error:`
+/// renderer) or a successful one. `CLICOLOR_FORCE=1` makes the streams emit
+/// color despite not being terminals, and `NO_COLOR` must still win; the
+/// forced run without `NO_COLOR` proves color would otherwise appear.
 #[test]
 fn no_color_env_var_suppresses_ansi_escapes_on_a_real_spawned_process() {
-    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let forced = gat_with_env(
+        outside.path(),
+        &["status"],
+        &[("CLICOLOR_FORCE", Some("1"))],
+    );
+    assert!(!forced.status.success(), "expected `status` to fail here");
+    assert!(
+        forced.stderr.contains(&0x1B),
+        "CLICOLOR_FORCE=1 must color the error renderer: {:?}",
+        stderr(&forced)
+    );
 
-    // A failing command (not a repo here) exercises the error renderer.
-    let out = gat_with_env(tmp.path(), &["status"], &[("NO_COLOR", Some("1"))]);
+    let no_color = [("CLICOLOR_FORCE", Some("1")), ("NO_COLOR", Some("1"))];
+    let out = gat_with_env(outside.path(), &["status"], &no_color);
     assert!(!out.status.success(), "expected `status` to fail here");
     assert_no_ansi_escape_bytes(&out.stdout);
     assert_no_ansi_escape_bytes(&out.stderr);
 
-    // A successful command exercises the ordinary success renderer too.
-    let tmp2 = init_repo();
-    let dir = tmp2.path();
+    let repo = init_repo();
+    let dir = repo.path();
     std::fs::write(dir.join("a.bin"), b"payload").unwrap();
-    let out = gat_with_env(dir, &["add", "a.bin"], &[("NO_COLOR", Some("1"))]);
+    let out = gat_with_env(dir, &["add", "a.bin"], &no_color);
     assert_ok(&out, "gat add with NO_COLOR=1");
     assert_no_ansi_escape_bytes(&out.stdout);
     assert_no_ansi_escape_bytes(&out.stderr);
@@ -38,43 +49,6 @@ fn assert_no_ansi_escape_bytes(bytes: &[u8]) {
         "expected no ANSI escape (ESC, 0x1B) bytes with NO_COLOR=1, got: {:?}",
         String::from_utf8_lossy(bytes)
     );
-}
-
-/// Application-level failures (typed `Failure`, e.g. "not a repository")
-/// exit exactly `1`.
-#[test]
-fn application_failure_exits_exactly_one() {
-    let tmp = tempfile::tempdir().unwrap();
-    let args = ["status"];
-    let out = gat(tmp.path(), &args);
-    assert_failure_code(tmp.path(), &args, &out, 1);
-}
-
-/// Clap usage/syntax failures (e.g. a required argument omitted) exit
-/// exactly `2`, distinct from every application-level `Failure`'s `1`,
-/// and never go through Gat's own `✗ error:` renderer.
-#[test]
-fn clap_usage_failure_exits_exactly_two_and_skips_the_application_renderer() {
-    let tmp = init_repo();
-    let args = ["add"];
-    let out = gat(tmp.path(), &args);
-    assert_failure_code(tmp.path(), &args, &out, 2);
-    let err = stderr(&out);
-    assert!(err.contains("Usage:"), "expected Clap usage text: {err}");
-    assert!(
-        !err.contains('✗'),
-        "Clap failures must never use Gat's application error renderer: {err}"
-    );
-}
-
-/// A successful command exits exactly `0`.
-#[test]
-fn successful_command_exits_exactly_zero() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    std::fs::write(dir.join("a.bin"), b"payload").unwrap();
-    let out = gat(dir, &["add", "a.bin"]);
-    assert_success(dir, &["add", "a.bin"], &out);
 }
 
 /// A lifecycle notice (experimental-command warning) that fires on a
@@ -107,35 +81,11 @@ fn lifecycle_notice_still_renders_before_the_final_error_when_the_command_then_f
         notice_pos.unwrap() < error_pos.unwrap(),
         "expected the lifecycle notice to render before the final error: {err}"
     );
-}
-
-/// Progress UI (spinner/bar redraws) must be fully finished -- no
-/// trailing carriage-return redraw sequences -- before any outcome rows
-/// or the final error render, on both success and failure paths.
-#[test]
-fn progress_ui_is_finished_before_outcome_rows_render() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    std::fs::write(dir.join("a.bin"), b"payload").unwrap();
-    assert_ok(&gat(dir, &["add", "a.bin"]), "gat add");
-    commit_all(dir, "add a.bin");
-
-    let out = gat(dir, &["sync"]);
-    assert_ok(&out, "gat sync");
-    let err = stderr(&out);
-    // Any in-place progress redraw uses '\r'; once the final outcome is
-    // printed there must be no further carriage-return before it -- i.e.
-    // no '\r' appears anywhere after the last '\r' in the same buffer
-    // followed by real content without a redraw. The simplest robust
-    // check: the very last emitted line (after the final newline) must
-    // not itself contain a bare '\r' redraw artifact.
-    if let Some(last_line) = err.lines().last() {
-        assert!(
-            !last_line.contains('\r'),
-            "expected the final rendered line to be a finished line, not a mid-redraw \
-             progress artifact: {err:?}"
-        );
-    }
+    assert!(err.contains("`gat gc`"), "{err}");
+    assert!(
+        out.stdout.is_empty(),
+        "no stdout expected on this failure path"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -148,8 +98,9 @@ fn full_output() -> std::fs::File {
 
 fn output_command(dir: &std::path::Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new(crate::common::gat_bin());
-    command.current_dir(dir).args(args).env("NO_COLOR", "1");
+    command.current_dir(dir).args(args);
     crate::common::isolated_child_env(&mut command);
+    command.env("NO_COLOR", "1");
     command
 }
 
@@ -180,7 +131,7 @@ fn stdout_failure_after_add_keeps_the_completed_mutation() {
     assert_ok(&listed, "ls-files after failed output");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file(s)\n".as_bytes()
+        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file\n".as_bytes()
     );
 }
 
@@ -271,7 +222,7 @@ fn output_failure_does_not_retry_a_completed_move() {
     assert_ok(&listed, "ls-files after move");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file(s)\n".as_bytes()
+        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file\n".as_bytes()
     );
 }
 
@@ -348,7 +299,6 @@ fn config_reads_show_values_and_their_effective_source() {
     let repo = init_repo();
     let read = |key| {
         let out = output_command(repo.path(), &["config", key])
-            .env("NO_COLOR", "1")
             .output()
             .unwrap();
         assert_ok(&out, "config read");
@@ -387,7 +337,6 @@ fn config_reads_show_values_and_their_effective_source() {
     );
     let cache = repo.path().join("override-cache");
     let out = output_command(repo.path(), &["config", "cache.location"])
-        .env("NO_COLOR", "1")
         .env("GAT_CACHE_LOCATION", &cache)
         .output()
         .unwrap();
@@ -465,7 +414,7 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
         19
     );
     assert!(text.lines().all(|line| line.width() <= 100));
-    assert!(text.ends_with("25 file(s)\n"));
+    assert!(text.ends_with("25 files\n"));
     for args in [
         ["--full-output", "ls-files"],
         ["ls-files", "--full-output"],

@@ -45,6 +45,22 @@ impl MaintenanceError {
         }
     }
 
+    fn lock(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::new(MaintenanceErrorKind::Lock, source)
+    }
+
+    fn state(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::new(MaintenanceErrorKind::State, source)
+    }
+
+    fn cache(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::new(MaintenanceErrorKind::Cache, source)
+    }
+
+    fn git(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::new(MaintenanceErrorKind::Git, source)
+    }
+
     #[must_use]
     pub const fn kind(&self) -> MaintenanceErrorKind {
         self.kind
@@ -71,14 +87,9 @@ impl std::error::Error for MaintenanceError {
     }
 }
 
+/// A database diagnostic forwarded transparently as a technical error source.
 #[derive(Debug)]
 pub struct DbErrorSource(Box<dyn std::error::Error + Send + Sync>);
-
-impl DbErrorSource {
-    fn boxed(source: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        Self(source)
-    }
-}
 
 impl std::fmt::Display for DbErrorSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,7 +99,7 @@ impl std::fmt::Display for DbErrorSource {
 
 impl std::error::Error for DbErrorSource {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
+        self.0.source()
     }
 }
 
@@ -277,21 +288,20 @@ impl Repository {
 
 impl MaintenanceService<'_> {
     pub fn inspect_lock(&self) -> Result<LockMaintenanceState, MaintenanceError> {
-        LockStore::inspect_repository(self.repo.layout())
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Lock, source))
+        LockStore::inspect_repository(self.repo.layout()).map_err(MaintenanceError::lock)
     }
 
     pub fn repair_lock(&self, request: &LockRepairRequest) -> Result<LockRepair, MaintenanceError> {
         let _guard = self
             .repo
             .acquire_configuration_lock()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Lock, source))?;
+            .map_err(MaintenanceError::lock)?;
         let state = self.inspect_lock()?;
         match build_lock_repair_plan(state, request) {
             LockRepairPlan::Report(report) => Ok(report),
             LockRepairPlan::Recover { txn_id, choice } => {
                 LockStore::recover_repository_reshape(self.repo.layout(), &txn_id, choice)
-                    .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Lock, source))?;
+                    .map_err(MaintenanceError::lock)?;
                 let state = self.inspect_lock()?;
                 Ok(LockRepair::Recovered {
                     txn_id,
@@ -306,7 +316,7 @@ impl MaintenanceService<'_> {
         let _guard = self
             .repo
             .acquire_configuration_lock()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Lock, source))?;
+            .map_err(MaintenanceError::lock)?;
         let state = self.inspect_lock()?;
         let removable = removable_transaction_count(&state);
         let unresolved = has_preserved_transaction_state(&state);
@@ -314,7 +324,7 @@ impl MaintenanceService<'_> {
             0
         } else {
             LockStore::clean_repository_reshape_scratch(self.repo.layout())
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Lock, source))?
+                .map_err(MaintenanceError::lock)?
         };
         Ok(LockClean {
             removed,
@@ -324,8 +334,8 @@ impl MaintenanceService<'_> {
 
     pub fn inspect_state(&self) -> Result<StateInspect, MaintenanceError> {
         let db = self.inspect_state_db()?;
-        let stale_sidecars = count_stale_sidecars(self.repo.layout())
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
+        let stale_sidecars =
+            count_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
         let validation_required = self.current_validation_required(&db)?;
         Ok(StateInspect {
             db,
@@ -338,7 +348,7 @@ impl MaintenanceService<'_> {
         let _guard = self
             .repo
             .acquire_configuration_lock()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
+            .map_err(MaintenanceError::state)?;
         let db = self.inspect_state_db()?;
         if let StateDbState::NewerVersion(version) = db {
             return Ok(StateRepair::NewerVersion { version });
@@ -348,8 +358,7 @@ impl MaintenanceService<'_> {
                 validation_required: self.current_validation_required(&db)?,
             });
         }
-        rebuild_atomically(self.repo.layout())
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
+        rebuild_atomically(self.repo.layout()).map_err(MaintenanceError::state)?;
         Ok(StateRepair::Rebuilt)
     }
 
@@ -357,42 +366,31 @@ impl MaintenanceService<'_> {
         let _guard = self
             .repo
             .acquire_configuration_lock()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
-        let removed = remove_stale_sidecars(self.repo.layout())
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
+            .map_err(MaintenanceError::state)?;
+        let removed = remove_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
         Ok(StateClean { removed })
     }
 
     pub fn inspect_cache(&self) -> Result<CacheInspect, MaintenanceError> {
         let cache_root = self.cache_root()?;
         let cache = cache_root.maintenance();
-        let db = map_cache_health(
-            cache
-                .inspect_database()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?,
-        );
+        let db = inspect_cache_db(&cache)?;
         let temporary = cache
             .count_temporary_objects()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
+            .map_err(MaintenanceError::cache)?;
         Ok(CacheInspect { db, temporary })
     }
 
     pub fn repair_cache(&self) -> Result<CacheRepair, MaintenanceError> {
         let cache_root = self.cache_root()?;
         let cache = cache_root.maintenance();
-        match map_cache_health(
-            cache
-                .inspect_database()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?,
-        ) {
+        match inspect_cache_db(&cache)? {
             CacheDbState::UnsupportedVersion(version) => {
                 Ok(CacheRepair::UnsupportedVersion { version })
             }
             CacheDbState::Healthy => Ok(CacheRepair::AlreadyValid),
             CacheDbState::Absent | CacheDbState::Unreadable(_) => {
-                cache
-                    .rebuild_database()
-                    .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
+                cache.rebuild_database().map_err(MaintenanceError::cache)?;
                 Ok(CacheRepair::Rebuilt)
             }
         }
@@ -406,11 +404,7 @@ impl MaintenanceService<'_> {
         let cache_root = self.cache_root()?;
         let cache = cache_root.maintenance();
         if purge_objects
-            && let CacheDbState::UnsupportedVersion(version) = map_cache_health(
-                cache
-                    .inspect_database()
-                    .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?,
-            )
+            && let CacheDbState::UnsupportedVersion(version) = inspect_cache_db(&cache)?
         {
             return Err(MaintenanceError::new(
                 MaintenanceErrorKind::UnsupportedCacheSchema { version },
@@ -418,30 +412,26 @@ impl MaintenanceService<'_> {
             ));
         }
 
-        let temporary = cache
-            .count_temporary_objects()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
-        let temporary = if !purge_temporary {
-            if temporary == 0 {
-                TemporaryCleanOutcome::NonePresent
-            } else {
-                TemporaryCleanOutcome::Preserved { count: temporary }
-            }
-        } else if temporary == 0 {
-            TemporaryCleanOutcome::NoneToPurge
-        } else {
-            let count = cache
+        let temporary = if purge_temporary {
+            match cache
                 .purge_temporary_objects()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
-            TemporaryCleanOutcome::Purged { count }
+                .map_err(MaintenanceError::cache)?
+            {
+                0 => TemporaryCleanOutcome::NoneToPurge,
+                count => TemporaryCleanOutcome::Purged { count },
+            }
+        } else {
+            match cache
+                .count_temporary_objects()
+                .map_err(MaintenanceError::cache)?
+            {
+                0 => TemporaryCleanOutcome::NonePresent,
+                count => TemporaryCleanOutcome::Preserved { count },
+            }
         };
         let objects_purged = if purge_objects {
-            let count = cache
-                .purge_objects()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
-            cache
-                .rebuild_database()
-                .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Cache, source))?;
+            let count = cache.purge_objects().map_err(MaintenanceError::cache)?;
+            cache.rebuild_database().map_err(MaintenanceError::cache)?;
             Some(count)
         } else {
             None
@@ -453,8 +443,7 @@ impl MaintenanceService<'_> {
     }
 
     pub fn inspect_git(&self) -> Result<GitInspect, MaintenanceError> {
-        let present = excludes::managed_block_present(self.repo)
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Git, source))?;
+        let present = excludes::managed_block_present(self.repo).map_err(MaintenanceError::git)?;
         match excludes::sync(self.repo, true) {
             Ok(status) if status.changed => Ok(GitInspect::Stale),
             Ok(_) => Ok(GitInspect::Current),
@@ -464,8 +453,7 @@ impl MaintenanceService<'_> {
     }
 
     pub fn repair_git(&self) -> Result<GitRepair, MaintenanceError> {
-        let status = excludes::sync(self.repo, false)
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Git, source))?;
+        let status = excludes::sync(self.repo, false).map_err(MaintenanceError::git)?;
         Ok(if status.changed {
             GitRepair::Rebuilt
         } else {
@@ -474,15 +462,13 @@ impl MaintenanceService<'_> {
     }
 
     pub fn clean_git(&self) -> Result<GitClean, MaintenanceError> {
-        let present = excludes::managed_block_present(self.repo)
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Git, source))?;
+        let present = excludes::managed_block_present(self.repo).map_err(MaintenanceError::git)?;
         if !present {
             return Ok(GitClean::NoManagedArtifacts);
         }
         match excludes::sync(self.repo, true) {
             Ok(status) if status.changed => {
-                excludes::remove_managed_block(self.repo)
-                    .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Git, source))?;
+                excludes::remove_managed_block(self.repo).map_err(MaintenanceError::git)?;
                 Ok(GitClean::RemovedStale)
             }
             Ok(_) => Ok(GitClean::NoStaleArtifacts),
@@ -499,8 +485,7 @@ impl MaintenanceService<'_> {
     }
 
     fn inspect_state_db(&self) -> Result<StateDbState, MaintenanceError> {
-        let health = inspect_database(self.repo.layout())
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))?;
+        let health = inspect_database(self.repo.layout()).map_err(MaintenanceError::state)?;
         Ok(map_state_health(health))
     }
 
@@ -510,7 +495,7 @@ impl MaintenanceService<'_> {
         }
         StateStore::open_if_exists(self.repo.layout())
             .map(|store| store.is_some_and(|store| store.validation_required()))
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::State, source))
+            .map_err(MaintenanceError::state)
     }
 }
 
@@ -564,7 +549,7 @@ fn select_explicit_transaction(
         .iter()
         .enumerate()
         .filter(|(_, transaction)| match &transaction.kind {
-            ReshapeTransactionKind::Prepared(prepared) if needs_explicit_recovery(transaction) => {
+            ReshapeTransactionKind::Prepared(prepared) if requires_recovery(prepared.status) => {
                 match choice {
                     ReshapeRecoveryChoice::RestoreBackup => prepared.backup.is_valid(),
                     ReshapeRecoveryChoice::PromoteStaged => prepared.staged.is_valid(),
@@ -613,26 +598,19 @@ fn has_preserved_transaction_state(state: &LockMaintenanceState) -> bool {
         .iter()
         .any(|transaction| match &transaction.kind {
             ReshapeTransactionKind::Malformed { .. } => true,
-            ReshapeTransactionKind::Prepared(prepared) => matches!(
-                prepared.status,
-                PreparedReshapeStatus::RecoveryRequired
-                    | PreparedReshapeStatus::AmbiguousRecovery
-                    | PreparedReshapeStatus::CorruptRecoveryState
-            ),
+            ReshapeTransactionKind::Prepared(prepared) => requires_recovery(prepared.status),
             ReshapeTransactionKind::ScratchOnly => false,
         })
 }
 
-fn needs_explicit_recovery(transaction: &TransactionState) -> bool {
+/// Prepared reshapes in these states are preserved until an explicit
+/// recovery choice resolves them.
+const fn requires_recovery(status: PreparedReshapeStatus) -> bool {
     matches!(
-        &transaction.kind,
-        ReshapeTransactionKind::Prepared(prepared)
-            if matches!(
-                prepared.status,
-                PreparedReshapeStatus::RecoveryRequired
-                    | PreparedReshapeStatus::AmbiguousRecovery
-                    | PreparedReshapeStatus::CorruptRecoveryState
-            )
+        status,
+        PreparedReshapeStatus::RecoveryRequired
+            | PreparedReshapeStatus::AmbiguousRecovery
+            | PreparedReshapeStatus::CorruptRecoveryState
     )
 }
 
@@ -645,19 +623,28 @@ fn map_state_health(health: StateDatabaseHealth) -> StateDbState {
         StateDatabaseHealth::Unreadable(reason) => StateDbState::Unreadable(match reason {
             StateDatabaseUnreadable::NotARegularFile => DbUnreadableReason::NotARegularFile,
             StateDatabaseUnreadable::OpenFailed(source) => {
-                DbUnreadableReason::OpenFailed(DbErrorSource::boxed(source))
+                DbUnreadableReason::OpenFailed(DbErrorSource(source))
             }
             StateDatabaseUnreadable::SchemaVersionUnreadable(source) => {
-                DbUnreadableReason::SchemaVersionUnreadable(DbErrorSource::boxed(source))
+                DbUnreadableReason::SchemaVersionUnreadable(DbErrorSource(source))
             }
             StateDatabaseUnreadable::IntegrityCheckFailed(detail) => {
                 DbUnreadableReason::IntegrityCheckFailed(DbIntegrityFailure(detail))
             }
             StateDatabaseUnreadable::IntegrityCheckUnrunnable(source) => {
-                DbUnreadableReason::IntegrityCheckUnrunnable(DbErrorSource::boxed(source))
+                DbUnreadableReason::IntegrityCheckUnrunnable(DbErrorSource(source))
             }
         }),
     }
+}
+
+fn inspect_cache_db(
+    cache: &gat_io::CacheMaintenance<'_>,
+) -> Result<CacheDbState, MaintenanceError> {
+    cache
+        .inspect_database()
+        .map(map_cache_health)
+        .map_err(MaintenanceError::cache)
 }
 
 fn map_cache_health(health: CacheDatabaseHealth) -> CacheDbState {
@@ -670,16 +657,16 @@ fn map_cache_health(health: CacheDatabaseHealth) -> CacheDbState {
         CacheDatabaseHealth::Unreadable(reason) => CacheDbState::Unreadable(match reason {
             CacheDatabaseUnreadable::NotARegularFile => DbUnreadableReason::NotARegularFile,
             CacheDatabaseUnreadable::OpenFailed(source) => {
-                DbUnreadableReason::OpenFailed(DbErrorSource::boxed(source))
+                DbUnreadableReason::OpenFailed(DbErrorSource(source))
             }
             CacheDatabaseUnreadable::SchemaVersionUnreadable(source) => {
-                DbUnreadableReason::SchemaVersionUnreadable(DbErrorSource::boxed(source))
+                DbUnreadableReason::SchemaVersionUnreadable(DbErrorSource(source))
             }
             CacheDatabaseUnreadable::IntegrityCheckFailed(detail) => {
                 DbUnreadableReason::IntegrityCheckFailed(DbIntegrityFailure(detail))
             }
             CacheDatabaseUnreadable::IntegrityCheckUnrunnable(source) => {
-                DbUnreadableReason::IntegrityCheckUnrunnable(DbErrorSource::boxed(source))
+                DbUnreadableReason::IntegrityCheckUnrunnable(DbErrorSource(source))
             }
             CacheDatabaseUnreadable::NotInitialized { version } => {
                 DbUnreadableReason::NotInitialized { version }
@@ -730,11 +717,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn database_error_sources_are_transparent_in_the_source_chain() {
+        let source = DbErrorSource(Box::new(std::io::Error::other("sqlite open sentinel")));
+        let chain = std::iter::successors(Some(&source as &dyn std::error::Error), |error| {
+            error.source()
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(chain, ["sqlite open sentinel"]);
+    }
+
     fn tracked_repo() -> (tempfile::TempDir, Repository) {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let lock = Lock {
             entries: vec![
                 Entry {
@@ -781,7 +777,10 @@ mod tests {
 
         let state = repo.maintenance().inspect_lock().unwrap();
 
-        assert!(state.transactions.iter().any(needs_explicit_recovery));
+        assert!(state.transactions.iter().any(|transaction| matches!(
+            &transaction.kind,
+            TransactionKind::Prepared(prepared) if requires_recovery(prepared.status)
+        )));
         assert!(!tmp.path().join("gat.lock").exists());
         assert_eq!(
             fs::metadata(transaction.join("backup")).unwrap().len(),
@@ -1101,9 +1100,7 @@ mod tests {
         let (attempted_tx, attempted_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             start_rx.recv().unwrap();
-            let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-                .unwrap()
-                .repository_at(root);
+            let repo = crate::test_harness::repository(&root);
             let report = repo.maintenance().clean_lock().unwrap();
             progressed_writer.store(true, std::sync::atomic::Ordering::SeqCst);
             report
@@ -1131,9 +1128,7 @@ mod tests {
     #[test]
     fn repair_state_refuses_to_rewrite_a_newer_schema_database() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let db_path = tmp.path().join(".gat/state/state.sqlite3");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let version = gat_io::state_current_schema_version_for_test() + 1;
@@ -1149,9 +1144,7 @@ mod tests {
     #[test]
     fn failed_state_rebuild_preserves_the_live_database_and_removes_its_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let db_path = tmp.path().join(".gat/state/state.sqlite3");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let version = gat_io::state_current_schema_version_for_test() - 1;
@@ -1170,9 +1163,7 @@ mod tests {
     #[test]
     fn inspect_state_reports_a_wrong_filesystem_type_as_unreadable() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         fs::create_dir_all(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
 
         let report = repo.maintenance().inspect_state().unwrap();
@@ -1183,9 +1174,7 @@ mod tests {
     #[test]
     fn repair_state_leaves_an_already_healthy_database_untouched() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let mut store = StateStore::open(repo.layout()).unwrap();
         crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
         drop(store);
@@ -1206,9 +1195,7 @@ mod tests {
     #[test]
     fn destructive_state_rebuild_marks_provenance_for_validation() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
 
         let report = repo.maintenance().repair_state().unwrap();
 
@@ -1226,9 +1213,7 @@ mod tests {
     #[test]
     fn clean_state_serializes_with_a_concurrent_repo_lock_holder() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let db_path = tmp.path().join(".gat/state/state.sqlite3");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         gat_io::state_create_stale_sidecar_for_test(repo.layout()).unwrap();
@@ -1240,9 +1225,7 @@ mod tests {
         let (attempted_tx, attempted_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             start_rx.recv().unwrap();
-            let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-                .unwrap()
-                .repository_at(root);
+            let repo = crate::test_harness::repository(&root);
             let report = repo.maintenance().clean_state().unwrap();
             progressed_writer.store(true, std::sync::atomic::Ordering::SeqCst);
             report

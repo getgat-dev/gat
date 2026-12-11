@@ -22,14 +22,6 @@ pub enum OidFormatError {
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Oid([u8; 32]);
 
-const fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
 impl Oid {
     /// Parses a lowercase hex oid (as stored in `gat.lock`/found in a
     /// fan-out key) into its raw bytes. Rejects
@@ -54,17 +46,11 @@ impl Oid {
                 actual: bytes.len(),
             });
         }
-        let mut out = [0u8; 32];
-        for (i, byte) in out.iter_mut().enumerate() {
-            let (Some(hi), Some(lo)) = (hex_value(bytes[i * 2]), hex_value(bytes[i * 2 + 1]))
-            else {
-                return Err(OidFormatError::NotLowercaseHex {
-                    hex: hex.to_string(),
-                });
-            };
-            *byte = (hi << 4) | lo;
-        }
-        Ok(Self(out))
+        crate::hex::decode(bytes)
+            .map(Self)
+            .ok_or_else(|| OidFormatError::NotLowercaseHex {
+                hex: hex.to_string(),
+            })
     }
 
     /// Wraps an already-validated raw 32-byte digest (e.g. a `BLOB` column
@@ -86,37 +72,10 @@ impl Oid {
         &self.0
     }
 
-    /// Compares against a hex-encoded oid without
-    /// allocating a `String` on either side -- cheaper than
-    /// `self.to_hex() == hex` for the common case of a comparison that
-    /// only needs a yes/no answer (e.g. deciding whether a row changed),
-    /// not the rendered text itself. Malformed/wrong-length hex compares
-    /// unequal rather than erroring, matching a plain `==` comparison's
-    /// behavior for already-untrusted input.
-    #[must_use]
-    pub fn eq_hex(&self, hex: &str) -> bool {
-        let hex = hex.as_bytes();
-        if hex.len() != 64 {
-            return false;
-        }
-        for (i, &byte) in self.0.iter().enumerate() {
-            let (Some(hi), Some(lo)) = (hex_value(hex[i * 2]), hex_value(hex[i * 2 + 1])) else {
-                return false;
-            };
-            if byte != (hi << 4) | lo {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Shared allocation-free encoding for owned strings, formatting, and serde.
-    pub(crate) fn encode_hex(&self, buf: &mut [u8; 64]) {
-        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-        for (i, byte) in self.0.iter().enumerate() {
-            buf[i * 2] = HEX_DIGITS[(byte >> 4) as usize];
-            buf[i * 2 + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
-        }
+    pub(crate) fn encode_hex<'b>(&self, buf: &'b mut [u8; 64]) -> &'b str {
+        crate::hex::encode_into(&self.0, buf);
+        std::str::from_utf8(buf).expect("hex digits are always valid UTF-8")
     }
 
     /// Renders back to the same lowercase hex string `gat.lock`/fan-out
@@ -132,16 +91,10 @@ impl Oid {
     /// instead, both of which encode straight into a stack buffer with no
     /// heap allocation at all.
     #[must_use]
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "Hex encoding only emits ASCII bytes"
-    )]
     pub fn to_hex(self) -> String {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_to_hex_call();
-        let mut out = [0u8; 64];
-        self.encode_hex(&mut out);
-        String::from_utf8(out.to_vec()).expect("hex digits are always valid UTF-8")
+        self.encode_hex(&mut [0; 64]).to_owned()
     }
 }
 
@@ -187,9 +140,7 @@ impl std::fmt::Display for Oid {
     /// serialization path (`gat.lock` row writing, in particular) formats
     /// an `Oid` this way once per row.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut buf = [0u8; 64];
-        self.encode_hex(&mut buf);
-        f.write_str(std::str::from_utf8(&buf).expect("hex digits are always valid UTF-8"))
+        f.write_str(self.encode_hex(&mut [0; 64]))
     }
 }
 
@@ -200,10 +151,7 @@ impl serde::Serialize for Oid {
     where
         S: serde::Serializer,
     {
-        let mut buf = [0u8; 64];
-        self.encode_hex(&mut buf);
-        serializer
-            .serialize_str(std::str::from_utf8(&buf).expect("hex digits are always valid UTF-8"))
+        serializer.serialize_str(self.encode_hex(&mut [0; 64]))
     }
 }
 
@@ -285,41 +233,5 @@ mod tests {
         // Uppercase hex is not the canonical form and is rejected.
         assert!(Oid::from_hex(&"ABCDEF01".repeat(8)).is_err());
         assert!(Oid::from_hex(&format!("A{}", "0".repeat(63))).is_err());
-    }
-
-    #[test]
-    fn eq_hex_matches_the_same_oid_encoded_as_lowercase_hex() {
-        let hex = "0123456789abcdef".repeat(4);
-        let oid = Oid::from_hex(&hex).unwrap();
-        assert!(oid.eq_hex(&hex));
-        assert_eq!(oid.to_hex(), hex);
-    }
-
-    #[test]
-    fn eq_hex_rejects_a_different_oid() {
-        let a = Oid::from_hex(&"0123456789abcdef".repeat(4)).unwrap();
-        let b_hex = "fedcba9876543210".repeat(4);
-        assert!(!a.eq_hex(&b_hex));
-    }
-
-    #[test]
-    fn eq_hex_rejects_wrong_length_hex_instead_of_panicking() {
-        let oid = Oid::from_hex(&"00".repeat(32)).unwrap();
-        assert!(!oid.eq_hex(""));
-        assert!(!oid.eq_hex("00"));
-        assert!(!oid.eq_hex(&"00".repeat(31)));
-        assert!(!oid.eq_hex(&"00".repeat(33)));
-    }
-
-    #[test]
-    fn eq_hex_rejects_malformed_hex_characters() {
-        let oid = Oid::from_hex(&"00".repeat(32)).unwrap();
-        let mut malformed = "00".repeat(31);
-        malformed.push_str("gg");
-        assert!(!oid.eq_hex(&malformed));
-
-        let mut multibyte = "00".repeat(31);
-        multibyte.push('é');
-        assert!(!oid.eq_hex(&multibyte));
     }
 }

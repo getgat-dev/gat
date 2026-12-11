@@ -43,9 +43,7 @@ mod tests {
     #[test]
     fn presence_checks_do_not_open_the_cache_proof_database() {
         let tmp = crate::test_harness::test_repo();
-        let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository(tmp.path());
         let before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
 
         let session = CachePresenceSession::new(&repo).unwrap();

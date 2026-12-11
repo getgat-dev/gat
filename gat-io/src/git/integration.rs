@@ -148,7 +148,11 @@ impl GitIntegration {
     /// }
     /// ```
     pub fn read_hook(&self, name: ManagedHook) -> Result<Option<String>, GitIntegrationError> {
-        read_optional_text(&self.common_dir.join("hooks").join(name.as_str()), true)
+        read_optional_text(&self.hook_path(name), true)
+    }
+
+    fn hook_path(&self, name: ManagedHook) -> PathBuf {
+        self.common_dir.join("hooks").join(name.as_str())
     }
 
     #[allow(
@@ -156,7 +160,7 @@ impl GitIntegration {
         reason = "Repository hook paths are constructed with a parent directory"
     )]
     pub fn write_hook(&self, name: ManagedHook, contents: &str) -> Result<(), GitIntegrationError> {
-        let path = self.common_dir.join("hooks").join(name.as_str());
+        let path = self.hook_path(name);
         let dir = path.parent().expect("hook path has a parent");
         std::fs::create_dir_all(dir).map_err(|source| {
             GitIntegrationError::io(
@@ -193,6 +197,8 @@ impl GitIntegration {
                 source,
             )
         })?;
+        // Windows has no executable bit; Git runs hooks there regardless.
+        #[cfg(unix)]
         make_executable(tmp.path())?;
         crate::atomic::persist_with_retry(tmp, &path).map_err(|source| {
             GitIntegrationError::io(
@@ -206,7 +212,7 @@ impl GitIntegration {
     }
 
     pub fn remove_hook(&self, name: ManagedHook) -> Result<(), GitIntegrationError> {
-        remove_file(&self.common_dir.join("hooks").join(name.as_str()))
+        remove_file(&self.hook_path(name))
     }
 
     pub fn install_merge_driver(&self) -> Result<GitIntegrationStatus, GitIntegrationError> {
@@ -438,11 +444,6 @@ fn make_executable(path: &Path) -> Result<(), GitIntegrationError> {
             source,
         )
     })
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<(), GitIntegrationError> {
-    Ok(())
 }
 
 #[cfg(test)]

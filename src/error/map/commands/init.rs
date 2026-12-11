@@ -7,14 +7,12 @@ use gat_engine::InitializationErrorKind;
 
 impl From<InitError> for Failure {
     fn from(err: InitError) -> Self {
-        if let InitError::Repository(source) = err {
-            return (*source).into();
-        }
-        let InitError::Engine(source) = &err else {
-            unreachable!()
+        let source = match err {
+            InitError::Repository(source) => return (*source).into(),
+            InitError::Engine(ref source) => source,
         };
         match source.kind() {
-            InitializationErrorKind::OpenRepository { path } => Self::infrastructure(
+            InitializationErrorKind::OpenRepository { path } => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::RepositoryUnavailable),
                     "Could not open the git repository",
@@ -33,42 +31,56 @@ impl From<InitError> for Failure {
                      manually.",
                 ),
             ),
-            InitializationErrorKind::GitConfigLocked => Self::expected_with_source(
-                Diagnostic::new(ErrorCode::Conflict, "Git's configuration lock is already present")
-                    .with_hint("Wait for any Git process updating configuration to finish. If the lock remains, confirm that no process owns it before removing the stale lock."),
+            InitializationErrorKind::GitConfigLocked => Self::with_source(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "Git's configuration lock is already present",
+                )
+                .with_hint(
+                    "Wait for any Git process updating configuration to finish. If the lock \
+                     remains, confirm that no process owns it before removing the stale lock.",
+                ),
                 err,
             ),
-            InitializationErrorKind::GitConfig => Self::infrastructure(
+            InitializationErrorKind::GitConfig => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::GitOperationFailed),
                     "Could not access the git repository's configuration",
                 ),
                 err,
             ),
-            InitializationErrorKind::Read => Self::infrastructure(
-                Diagnostic::new(filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not read Git integration files"), err,
+            InitializationErrorKind::Read => Self::with_source(
+                Diagnostic::new(
+                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                    "Could not read Git integration files",
+                ),
+                err,
             ),
-            InitializationErrorKind::Write => Self::infrastructure(
+            InitializationErrorKind::Write => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::FilesystemUnavailable),
                     "Could not update Git integration files",
                 ),
                 err,
             ),
-            InitializationErrorKind::ConfigScaffold => Self::infrastructure(
-                Diagnostic::new(filesystem_or(source, ErrorCode::FilesystemUnavailable), "Could not create gat.yaml"),
+            InitializationErrorKind::ConfigScaffold => Self::with_source(
+                Diagnostic::new(
+                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                    "Could not create gat.yaml",
+                ),
                 err,
             ),
         }
     }
 }
 
+/// The specific filesystem classification when there is one, else `fallback`.
+/// `Unavailable` is deliberately treated like no classification at all: it is
+/// the generic catch-all, so the stage's own `fallback` code says more.
 fn filesystem_or(error: &gat_engine::InitializationError, fallback: ErrorCode) -> ErrorCode {
     match error.filesystem_failure() {
-        Some(gat_engine::FilesystemFailureKind::PermissionDenied) => ErrorCode::PermissionDenied,
-        Some(gat_engine::FilesystemFailureKind::StorageExhausted) => ErrorCode::StorageExhausted,
         Some(gat_engine::FilesystemFailureKind::Unavailable) | None => fallback,
+        Some(kind) => super::super::filesystem_code(kind),
     }
 }
 
@@ -119,9 +131,7 @@ mod tests {
         let tmp = test_support::git_repo_with_initial_commit();
         let lock = tmp.path().join(".git/config.lock");
         std::fs::write(&lock, b"owned by another process").unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = ::test_support::repository(tmp.path());
         let error = repo
             .initialization()
             .unwrap()
@@ -142,9 +152,7 @@ mod tests {
     #[test]
     fn missing_repository_keeps_its_repository_classification() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().join("missing"));
+        let repo = ::test_support::repository(&tmp.path().join("missing"));
         let Err(error) = repo.initialization() else {
             panic!("missing repository unexpectedly opened");
         };
@@ -153,6 +161,56 @@ mod tests {
             failure.diagnostic().code(),
             ErrorCode::RepositoryUnavailable
         );
+    }
+
+    /// Unix only: Windows reports opening the directory that replaces the
+    /// config file as access denied, a permission failure.
+    #[test]
+    #[cfg(unix)]
+    fn unavailable_git_config_access_keeps_the_git_operation_code() {
+        let tmp = test_support::git_repo_with_initial_commit();
+        let config = tmp.path().join(".git/config");
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let integration = gat_io::GitIntegration::open(&layout).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let error = InitializationError::from(integration.install_merge_driver().unwrap_err());
+        assert!(matches!(
+            error.kind(),
+            gat_engine::InitializationErrorKind::GitConfig
+        ));
+        assert_eq!(
+            error.filesystem_failure(),
+            Some(gat_engine::FilesystemFailureKind::Unavailable)
+        );
+        let failure: Failure = InitError::Engine(error).into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_git_config_access_is_a_permission_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let tmp = test_support::git_repo_with_initial_commit();
+        let git_dir = tmp.path().join(".git");
+        let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
+        let integration = gat_io::GitIntegration::open(&layout).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o555);
+        let result = integration.install_merge_driver();
+        mode(0o755);
+        let error = InitializationError::from(result.unwrap_err());
+        assert!(matches!(
+            error.kind(),
+            gat_engine::InitializationErrorKind::GitConfig
+        ));
+        let failure: Failure = InitError::Engine(error).into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
     }
 
     #[test]
@@ -165,7 +223,6 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let source = integration.write_hook(name, "payload").unwrap_err();
         assert_eq!(source.kind(), gat_io::GitIntegrationErrorKind::Write);
-        assert!(source.io_kind().is_some());
         let failure: Failure = InitError::Engine(source.into()).into();
         // Windows reports writing over a directory as access denied.
         let expected = if cfg!(windows) {

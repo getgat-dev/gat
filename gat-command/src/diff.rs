@@ -2,7 +2,7 @@
 
 use super::selection::{self, ResolvedSelection};
 use gat_core::git::GitRevisionSpec;
-use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress_typed};
+use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
 use gat_core::selection::Selection;
 use gat_engine::{CompareError, Repository, Unchanged};
 
@@ -91,7 +91,7 @@ pub fn diff(
             let current = repo.comparisons().current(progress)?;
             let ResolvedSelection { selection, scope } =
                 selection::resolve(selection.as_ref(), current.config())?;
-            let rows = with_progress_typed(
+            let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
                 |_| -> Result<_, DiffError> {
@@ -105,7 +105,7 @@ pub fn diff(
             let config = repo.load_config()?;
             let ResolvedSelection { selection, scope } =
                 selection::resolve(selection.as_ref(), &config)?;
-            let rows = with_progress_typed(
+            let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
                 |_| -> Result<_, DiffError> {

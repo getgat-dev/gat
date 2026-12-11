@@ -1,6 +1,7 @@
-//! Bounded current- and history-aware push orchestration.
+//! Streaming current- and history-aware push orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{MountName, RemoteName};
@@ -12,10 +13,10 @@ use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, HistoryError, ProgressUpdates, PublishError, PublishObject, PublishStatus,
     RemoteCatalogError, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
-    ResolvedRemote, SelectedObject, StreamingWindow, UnknownRemoteOverrideError, UploadError,
-    visit_current_state_objects, visit_history_objects,
+    SelectedObject, UnknownRemoteOverrideError, UploadError, visit_current_state_objects,
+    visit_history_objects,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PushSource<'a> {
@@ -107,25 +108,23 @@ pub fn push(
     push_with_desired_operation(&mut desired, request, progress)
 }
 
-#[doc(hidden)]
 pub fn push_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: PushRequest<'_>,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
     let (mut operation, desired_view) = desired.split_for_selection();
-    let repo = operation.repo();
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection, operation.config())?;
+    let repo = operation.repo();
     let history_selected = matches!(request.source, PushSource::History(_));
     let allow_mount_owned = selection
         .scope_path()
         .is_some_and(|scope| operation.policy().owner_for_path(scope).is_some());
-    let mut window: StreamingWindow<(RemoteId, Oid), PushObligation> =
-        StreamingWindow::new(operation.limits().transfer.window);
-    let mut root_owned_oids = BTreeSet::new();
-    let mut skipped = Vec::<(usize, PushSkip)>::new();
-    let mut next_index = 0usize;
+    // A single destination makes the (remote, OID) count the exact object
+    // count. Only routed pushes can need a second membership set.
+    let can_route_to_multiple_remotes =
+        request.remote.is_none() && operation.policy().may_route_to_multiple_remotes();
 
     let pushing = progress.begin(ProgressSpec::items(
         ProgressOperation::Pushing,
@@ -135,15 +134,98 @@ pub fn push_with_desired_operation(
     let task = pushing.handle();
     task.set_activity(ProgressActivity::selection_or_state(history_selected));
 
-    let mut publication = ProgressUpdates::new(task);
-    let mut visit = |object: SelectedObject| -> Result<(), PushError> {
+    // The walk state borrows the operation; scope it so the borrow ends
+    // before the final remote validation.
+    let (walked, publisher, seen, routed_oids, mut retired) = {
+        let publisher = operation.publisher(ProgressUpdates::new(task));
+        let mut walk = PushWalk {
+            routing: publisher.routing(),
+            publisher: Some(publisher),
+            routes: TransferRoutes::new(request.remote),
+            allow_mount_owned,
+            seen: HashSet::new(),
+            routed_oids: can_route_to_multiple_remotes.then(HashSet::new),
+            retired: Retired {
+                skipped: Vec::new(),
+                cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
+            },
+            next_index: 0,
+        };
+        let walked = match request.source {
+            PushSource::Current => {
+                visit_current_state_objects(desired_view, &selection, &mut |object| {
+                    walk.visit(object)
+                })
+                .map(|()| false)
+            }
+            PushSource::History(history) => {
+                visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
+            }
+        };
+        (
+            walked,
+            walk.publisher,
+            walk.seen,
+            walk.routed_oids,
+            walk.retired,
+        )
+    };
+    // A failed publisher ended the walk with its failure. Otherwise drain
+    // started work even when the walk failed: an earlier object's
+    // publication failure takes precedence over a later walk failure.
+    // Progress ends on every path once the pipeline drained.
+    let finished = publisher
+        .map(|publisher| {
+            publisher.finish(&mut |obligation, status| retired.record(obligation, status))
+        })
+        .transpose();
+    pushing.finish();
+    finished?;
+    let shallow = walked?;
+    let total = routed_oids.map_or(seen.len(), |oids| oids.len());
+
+    if total == 0
+        && let Some(name) = request.remote
+    {
+        let id = operation.remotes_catalog().resolve(Some(name))?;
+        operation.validate_remote(id)?;
+    }
+
+    let mut skipped = retired.skipped;
+    skipped.sort_unstable_by_key(|(index, _)| *index);
+    Ok(PushOutcome {
+        scope,
+        total,
+        shallow,
+        skipped: skipped.into_iter().map(|(_, skip)| skip).collect(),
+    })
+}
+
+/// The selection walk's state: it routes and deduplicates selected objects
+/// and streams them into the publisher.
+struct PushWalk<'op, 'a> {
+    /// Taken while admitting; absent once a failed publication ended the walk.
+    publisher: Option<gat_engine::Publisher<'op, PushObligation>>,
+    routing: gat_engine::Routing<'op>,
+    routes: TransferRoutes<'a>,
+    allow_mount_owned: bool,
+    seen: HashSet<(RemoteId, Oid)>,
+    routed_oids: Option<HashSet<Oid>>,
+    retired: Retired,
+    next_index: usize,
+}
+
+impl PushWalk<'_, '_> {
+    fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
         let path = object.representative_path;
         let oid = object.oid;
-        let selected_index = next_index;
-        next_index += 1;
-        let policy = operation.policy();
-        if !allow_mount_owned && let Some(owner) = policy.owner_for_path(&path) {
-            skipped.push((
+        let selected_index = self.next_index;
+        self.next_index += 1;
+        let policy = self.routing.policy;
+        if !self.allow_mount_owned
+            && let Some(owner) = policy.owner_for_path(&path)
+        {
+            self.retired.skipped.push((
                 selected_index,
                 PushSkip {
                     path,
@@ -156,146 +238,80 @@ pub fn push_with_desired_operation(
             return Ok(());
         }
 
-        let remote = policy
-            .resolved_remote_for_path(operation.remotes_catalog(), request.remote, &path)?
-            .ok_or_else(|| super::MissingRemoteConfigError { path: path.clone() })?;
-        root_owned_oids.insert(oid);
-        let key = (remote.id(), oid);
-        window.record(
-            key,
-            || PushObligation {
-                oid,
-                representative_path: path,
-                remote,
-                selected_index,
-            },
-            |batch| {
-                run_push_window(
-                    &mut operation,
-                    batch.drain(),
-                    &mut skipped,
-                    &mut publication,
-                )
-            },
-        )
-    };
-
-    let shallow = match request.source {
-        PushSource::Current => {
-            visit_current_state_objects(desired_view, &selection, &mut visit)?;
-            false
+        let remote =
+            self.routes
+                .resolve::<PushError>(policy, self.routing.remotes_catalog, &path)?;
+        if !self.seen.insert((remote.id(), oid)) {
+            return Ok(());
         }
-        PushSource::History(history) => {
-            visit_history_objects(repo, history, &selection, &mut visit)?
+        if let Some(oids) = &mut self.routed_oids {
+            oids.insert(oid);
         }
-    };
-
-    window.finish(|batch| {
-        run_push_window(
-            &mut operation,
-            batch.drain(),
-            &mut skipped,
-            &mut publication,
-        )
-    })?;
-    // Keep progress active while ordering potentially large skipped results.
-
-    let total = root_owned_oids.len();
-    if total == 0
-        && let Some(name) = request.remote
-    {
-        let id = operation.remotes_catalog().resolve(Some(name))?;
-        operation.validate_remote(id)?;
+        let obligation = PushObligation {
+            object: PublishObject::new(oid, path, remote),
+            selected_index,
+        };
+        let retired = &mut self.retired;
+        let publisher = self
+            .publisher
+            .take()
+            .expect("a failed publication ends the walk");
+        self.publisher = Some(publisher.publish(obligation, &mut |obligation, status| {
+            retired.record(obligation, status);
+        })?);
+        Ok(())
     }
+}
 
-    skipped.sort_by_key(|(index, _)| *index);
-    Ok(PushOutcome {
-        scope,
-        total,
-        skipped: skipped.into_iter().map(|(_, skip)| skip).collect(),
-        shallow,
-    })
+/// Skips reported by retired obligations, which arrive in selection order.
+struct Retired {
+    skipped: Vec<(usize, PushSkip)>,
+    cache_skips: Option<HashSet<Oid>>,
+}
+
+impl Retired {
+    fn record(&mut self, obligation: PushObligation, status: PublishStatus) {
+        let PushObligation {
+            object,
+            selected_index,
+        } = obligation;
+        let reason = match status {
+            PublishStatus::AlreadyPresent | PublishStatus::Uploaded => return,
+            PublishStatus::CacheMissing => PushSkipReason::CacheMissing,
+            PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt,
+        };
+        // Obligations retire in selection order, so the first skip of an OID
+        // is the same regardless of the in-flight limit.
+        if self
+            .cache_skips
+            .as_mut()
+            .is_none_or(|seen| seen.insert(object.oid))
+        {
+            self.skipped.push((
+                selected_index,
+                PushSkip {
+                    path: object.representative_path,
+                    reason,
+                },
+            ));
+        }
+    }
 }
 
 struct PushObligation {
-    oid: Oid,
-    representative_path: GatPath,
-    remote: ResolvedRemote,
+    object: PublishObject,
     selected_index: usize,
 }
 
-fn run_push_window(
-    operation: &mut gat_engine::SelectionOperation<'_, '_>,
-    obligations: std::vec::Drain<'_, PushObligation>,
-    skipped: &mut Vec<(usize, PushSkip)>,
-    task: &mut ProgressUpdates,
-) -> Result<(), PushError> {
-    #[cfg(any(test, feature = "test-support"))]
-    test_support::record_push_window(obligations.len());
-
-    let (objects, metadata): (Vec<_>, Vec<_>) = obligations
-        .map(|obligation| {
-            let object = PublishObject::new(
-                obligation.oid,
-                obligation.representative_path.clone(),
-                obligation.remote,
-            );
-            (
-                object,
-                (
-                    obligation.oid,
-                    obligation.selected_index,
-                    obligation.representative_path,
-                ),
-            )
-        })
-        .unzip();
-    let outcome = operation.publish_window(objects, task)?;
-    debug_assert_eq!(metadata.len(), outcome.statuses.len());
-
-    let mut cache_skips = BTreeMap::<Oid, (usize, GatPath, PushSkipReason)>::new();
-    for ((oid, selected_index, path), status) in metadata.into_iter().zip(outcome.statuses) {
-        let reason = match status {
-            PublishStatus::AlreadyPresent | PublishStatus::Uploaded => None,
-            PublishStatus::CacheMissing => Some(PushSkipReason::CacheMissing),
-            PublishStatus::CacheCorrupt => Some(PushSkipReason::CacheCorrupt),
-        };
-        if let Some(reason) = reason {
-            // Obligations retain selection order, so the first skip is earliest.
-            cache_skips
-                .entry(oid)
-                .or_insert((selected_index, path, reason));
-        }
+impl gat_engine::RemotePresenceObligation for PushObligation {
+    fn oid(&self) -> Oid {
+        self.object.oid
     }
-    skipped.extend(
-        cache_skips
-            .into_values()
-            .map(|(selected_index, path, reason)| (selected_index, PushSkip { path, reason })),
-    );
-    Ok(())
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub mod test_support {
-    use std::cell::Cell;
-
-    thread_local! {
-        static PUSH_WINDOW_CALLS: Cell<usize> = const { Cell::new(0) };
-        static PUSH_WINDOW_HIGH_WATER: Cell<usize> = const { Cell::new(0) };
+    fn resolved_remote(&self) -> &gat_engine::ResolvedRemote {
+        &self.object.remote
     }
-
-    pub(super) fn record_push_window(size: usize) {
-        PUSH_WINDOW_CALLS.with(|count| count.set(count.get() + 1));
-        PUSH_WINDOW_HIGH_WATER.with(|high_water| high_water.set(high_water.get().max(size)));
-    }
-
-    pub fn push_window_calls() -> usize {
-        PUSH_WINDOW_CALLS.with(Cell::get)
-    }
-
-    pub fn push_window_high_water() -> usize {
-        PUSH_WINDOW_HIGH_WATER.with(Cell::get)
+    fn representative_path(&self) -> &GatPath {
+        &self.object.representative_path
     }
 }
 
