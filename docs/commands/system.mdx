@@ -51,16 +51,9 @@ Usage: gat system [OPTIONS] <COMMAND>
 Usage: gat system [OPTIONS] <COMMAND>
 
 Commands:
-  inspect  Read-only inspection of Gat-managed maintenance state. Never writes
-           or repairs anything; reports actionable findings only
-  repair   Restore invariants deliberately: recover authoritative `gat.lock`
-           state only via an explicit recovery choice, and rebuild derived state
-           (`SQLite` mirrors, cache metadata, managed Git excludes) when needed.
-           Omit the scope to target every domain
-  clean    Remove only state proven disposable: completed transaction scratch,
-           abandoned temporary cache files, stale Gat-managed Git artifacts, and
-           other cleanup that never makes an authoritative recovery choice. Omit
-           the scope to target every domain
+  inspect  Inspect Gat-managed maintenance state without changing anything
+  repair   Restore lock invariants and rebuild derived state
+  clean    Remove only state proven disposable
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -107,19 +100,23 @@ Options:
           Show all rows and complete details
 
       --purge-temporary
-          Also remove unverified `tmp-*` cache ingest scratch files, in addition
-          to the ordinary proven-safe cleanup `gat system clean` does by
-          default. Gat cannot tell an abandoned temp file apart from one an
-          in-progress `add`/`fetch` on this or another process sharing the cache
-          is still writing, so this is an explicit, destructive opt-in: it can
-          disrupt another process's in-progress ingest. Never implied by `all`
+          Also remove unverified `tmp-*` cache ingest scratch files
+
+          Runs in addition to the ordinary proven-safe cleanup `gat system
+          clean` does by default. Gat cannot tell an abandoned temp file apart
+          from one an in-progress `add`/`fetch` on this or another process
+          sharing the cache is still writing, so this is an explicit,
+          destructive opt-in: it can disrupt another process's in-progress
+          ingest. Never implied by `all`.
 
       --purge-objects
-          Also empty Gat's content-object fan-out namespace under the local
-          cache, in addition to the ordinary disposable temporary cache state
-          `gat system clean` removes by default. All locally cached objects are
+          Also remove every locally cached content object
+
+          Empties Gat's content-object fan-out namespace under the local cache,
+          in addition to the ordinary disposable temporary cache state `gat
+          system clean` removes by default. All locally cached objects are
           removed and may need to be fetched/rebuilt again. Never implied by
-          `all`; must be opted into explicitly
+          `all`; must be opted into explicitly.
 
   -h, --help
           Print help (see a summary with '-h')
@@ -239,20 +236,24 @@ Options:
           Show all rows and complete details
 
       --restore-backup
-          Explicitly restore the validated backup representation left by an
-          interrupted `gat.lock` reshape (`.gat/lock-reshape/<txn>/backup`)
-          instead of promoting the staged target. Only meaningful with `gat
-          system repair lock`
+          Restore the backup left by an interrupted `gat.lock` reshape
+
+          Explicitly restores the validated backup representation
+          (`.gat/lock-reshape/<txn>/backup`) instead of promoting the staged
+          target. Only meaningful with `gat system repair lock`.
 
       --promote-staged
-          Explicitly promote the validated staged `gat.lock` target left by an
-          interrupted reshape (`.gat/lock-reshape/<txn>/new`) instead of
-          restoring the backup. Only meaningful with `gat system repair lock`
+          Promote the staged target left by an interrupted `gat.lock` reshape
+
+          Explicitly promotes the validated staged `gat.lock` target
+          (`.gat/lock-reshape/<txn>/new`) instead of restoring the backup. Only
+          meaningful with `gat system repair lock`.
 
       --transaction <TRANSACTION>
-          Which interrupted `gat.lock` reshape transaction id to recover when
-          more than one exists under `.gat/lock-reshape/`. Only meaningful with
-          `gat system repair lock`
+          Interrupted `gat.lock` reshape transaction id to recover
+
+          Required when more than one exists under `.gat/lock-reshape/`. Only
+          meaningful with `gat system repair lock`.
 
   -h, --help
           Print help (see a summary with '-h')

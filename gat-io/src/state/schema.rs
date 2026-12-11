@@ -286,7 +286,7 @@ mod tests {
         let error = conn.execute_batch(sql).unwrap_err();
         assert!(
             matches!(error, rusqlite::Error::SqliteFailure(code, _)
-            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
             "{error}"
         );
     }

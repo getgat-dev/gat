@@ -113,7 +113,7 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
             gat_engine::ReceiveError::Identity(_) => "remote or route belongs to another operation",
             gat_engine::ReceiveError::Cancelled => "repair cancelled",
             gat_engine::ReceiveError::RemoteOpen { source, .. } => {
-                remote_open_problem(source.kind())
+                super::remote::remote_open_clause(source.kind())
             }
             gat_engine::ReceiveError::RemoteRead { .. } => {
                 "the object could not be read from the remote"
@@ -128,37 +128,6 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
         },
     };
     UserProblem::with_source(summary, err)
-}
-
-/// The repair clause for a remote that could not be opened; only readiness
-/// failures get specific wording, everything else is summarized generically.
-const fn remote_open_problem(kind: Option<&gat_engine::RemoteOpenFailureKind>) -> &'static str {
-    use gat_engine::RemoteOpenFailureKind;
-    match kind {
-        Some(RemoteOpenFailureKind::ReadinessTimedOut { .. }) => {
-            "the remote readiness check timed out; check the credential provider and network \
-             access"
-        }
-        Some(RemoteOpenFailureKind::PermissionDenied) => {
-            "permission denied while checking the remote; credentials must permit listing its \
-             root"
-        }
-        Some(
-            RemoteOpenFailureKind::NonUnicodeVariable { .. }
-            | RemoteOpenFailureKind::InvalidInterpolation
-            | RemoteOpenFailureKind::MissingVariable { .. }
-            | RemoteOpenFailureKind::MalformedUrl
-            | RemoteOpenFailureKind::UnsupportedBackend
-            | RemoteOpenFailureKind::InvalidFileRemote { .. }
-            | RemoteOpenFailureKind::FileOnlyOption
-            | RemoteOpenFailureKind::DisallowedScheme
-            | RemoteOpenFailureKind::UnsupportedCapability
-            | RemoteOpenFailureKind::NotFound
-            | RemoteOpenFailureKind::Unavailable
-            | RemoteOpenFailureKind::OperationFailed,
-        )
-        | None => "the remote could not be opened",
-    }
 }
 
 /// Test-only escape hatch for `output::rows`'s own `RowDetail` tests,

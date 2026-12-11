@@ -38,7 +38,7 @@ fn add_with_options(
 ) -> Result<gat_command::AddOutcome> {
     let paths = paths
         .iter()
-        .map(gat_core::lexical_path::GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     gat_command::add(
         repo,
@@ -263,14 +263,20 @@ fn add_hashing_progress_is_cumulative_across_windows_and_selectors() {
             .map(|index| {
                 let path = format!("data/{index}.bin");
                 std::fs::write(tmp.path().join(&path), path.as_bytes()).unwrap();
-                gat_core::lexical_path::GatSubpath::normalize(path).unwrap()
+                repo.pathspec_base()
+                    .pathspec(std::path::Path::new(&path))
+                    .unwrap()
             })
             .collect();
         let request = gat_command::AddRequest {
             paths: if explicit {
                 paths
             } else {
-                vec![gat_core::lexical_path::GatSubpath::normalize("data").unwrap()]
+                vec![
+                    repo.pathspec_base()
+                        .pathspec(std::path::Path::new("data"))
+                        .unwrap(),
+                ]
             },
             force: false,
         };

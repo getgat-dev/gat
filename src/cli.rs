@@ -26,16 +26,19 @@ pub struct Cli {
 /// determines where writes go; reads combine all applicable locations.
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub struct ConfigScopeArgs {
-    /// Write to the global config (`~/.gat/gat.yaml`), applying to every
-    /// repository for this user.
+    /// Write to the global config (`~/.gat/gat.yaml`)
+    ///
+    /// Applies to every repository for this user.
     #[arg(long, group = "config_scope")]
     global: bool,
-    /// Write to the project config (`<repo_root>/gat.yaml`), committed to
-    /// git and shared with everyone who clones the repo. The default.
+    /// Write to the project config (`<repo_root>/gat.yaml`), the default
+    ///
+    /// Committed to Git and shared with everyone who clones the repository.
     #[arg(long, group = "config_scope")]
     project: bool,
-    /// Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-    /// and never committed (`.gat/` isn't tracked).
+    /// Write to the local config (`<repo_root>/.gat/gat.yaml`)
+    ///
+    /// Repository-local and never committed (`.gat/` is not tracked).
     #[arg(long, group = "config_scope")]
     local: bool,
 }
@@ -94,20 +97,24 @@ impl ConfigScopeArgs {
 /// unless a traversal flag is also given.
 #[derive(Args, Clone, Debug, Default)]
 pub struct HistoryArgs {
-    /// Explicit revision/rev-spec to select (e.g. a commit, tag, or branch
-    /// name). Repeatable; each one is resolved strictly and becomes its
+    /// Select this revision (a commit, tag, or branch); repeatable
+    ///
+    /// Accepts any rev-spec. Each one is resolved strictly and becomes its
     /// own root. Alone (with no other history flag), selects only that
     /// revision itself -- add `--ancestors`/`--depth`/`--since`/`--until`
     /// to also walk its ancestry. Combinable with `--branches`/`--tags`;
     /// mutually exclusive with `--all-history`.
     #[arg(long = "rev", conflicts_with = "all_history")]
     pub(crate) rev: Vec<String>,
-    /// Select every branch tip: local (`refs/heads/**`) and remote-tracking
-    /// (`refs/remotes/**`), deduplicated by commit id. There is no
+    /// Select every local and remote-tracking branch tip
+    ///
+    /// Covers local (`refs/heads/**`) and remote-tracking
+    /// (`refs/remotes/**`) branches, deduplicated by commit id. There is no
     /// separate remote-tracking-only flag -- select a specific
     /// remote-tracking ref with `--rev origin/main`. Alone, selects only
     /// those tip commits themselves, not their ancestry -- combine with
     /// `--ancestors` (or `--depth`) to also walk backwards from each tip.
+    ///
     /// A branch that *validly* resolves to a non-commit object is
     /// silently skipped rather than erroring; but a branch ref that
     /// *fails* to resolve at all (dangling, corrupt, unreadable) makes
@@ -115,85 +122,96 @@ pub struct HistoryArgs {
     /// `--rev`/`--tags`; mutually exclusive with `--all-history`.
     #[arg(long, conflicts_with = "all_history")]
     pub(crate) branches: bool,
-    /// Select every tag, peeled to the commit it points at. Alone,
-    /// selects only those tagged commits themselves, not their ancestry
-    /// -- combine with `--ancestors` (or `--depth`) to also walk
-    /// backwards from each tag. A tag that *validly* resolves to a
-    /// non-commit object (e.g. a tag pointing at a blob or tree) is
-    /// silently skipped rather than erroring -- use an explicit `--rev`
-    /// if you need that case to fail loudly; but a tag ref that *fails*
-    /// to resolve at all makes resolution fail closed with an error
-    /// instead. Combinable with `--rev`/`--branches`; mutually exclusive
-    /// with `--all-history`.
+    /// Select every tag, peeled to the commit it points at
+    ///
+    /// Alone, selects only those tagged commits themselves, not their
+    /// ancestry -- combine with `--ancestors` (or `--depth`) to also walk
+    /// backwards from each tag.
+    ///
+    /// A tag that *validly* resolves to a non-commit object (e.g. a tag
+    /// pointing at a blob or tree) is silently skipped rather than
+    /// erroring -- use an explicit `--rev` if you need that case to fail
+    /// loudly; but a tag ref that *fails* to resolve at all makes
+    /// resolution fail closed with an error instead. Combinable with
+    /// `--rev`/`--branches`; mutually exclusive with `--all-history`.
     #[arg(long, conflicts_with = "all_history")]
     pub(crate) tags: bool,
-    /// Select every commit-bearing ref of any kind (branches, tags, and
-    /// anything else, e.g. notes/CI refs) as roots, and walk each one's
-    /// full, unbounded ancestry -- the only scope option that implicitly
-    /// enables ancestry; every other scope option stays `Tips` unless a
-    /// traversal flag is also given. A ref that *validly* resolves to a
-    /// non-commit object (e.g. one pointing at a blob or tree) is
-    /// silently skipped rather than erroring; but a ref that *fails* to
-    /// resolve at all (dangling, corrupt, unreadable) makes resolution
-    /// fail closed with an error instead. Combine with `--depth` to cap
-    /// the walked depth per root instead of walking unbounded ancestry.
-    /// Mutually exclusive with `--rev`/`--branches`/`--tags`: it is a
-    /// distinct, broader root set, not a shorthand for combining them.
+    /// Select every commit-bearing ref and walk its full ancestry
+    ///
+    /// Uses every ref of any kind (branches, tags, and anything else, e.g.
+    /// notes/CI refs) as roots and walks each one's full, unbounded
+    /// ancestry -- the only scope option that implicitly enables ancestry;
+    /// every other scope option stays `Tips` unless a traversal flag is
+    /// also given. Combine with `--depth` to cap the walked depth per root
+    /// instead of walking unbounded ancestry.
+    ///
+    /// A ref that *validly* resolves to a non-commit object (e.g. one
+    /// pointing at a blob or tree) is silently skipped rather than
+    /// erroring; but a ref that *fails* to resolve at all (dangling,
+    /// corrupt, unreadable) makes resolution fail closed with an error
+    /// instead. Mutually exclusive with `--rev`/`--branches`/`--tags`: it
+    /// is a distinct, broader root set, not a shorthand for combining them.
     #[arg(long = "all-history")]
     pub(crate) all_history: bool,
-    /// Walk each selected root's full, unbounded ancestry (closest
-    /// ancestors first, not commit-timestamp order) instead of selecting
-    /// only the roots themselves. With no scope selector given (`--rev`/
-    /// `--branches`/`--tags`/`--all-history`), the root defaults to
-    /// `HEAD` alone. Mutually exclusive with `--depth` (which already
+    /// Walk each selected root's full ancestry, not just the root itself
+    ///
+    /// The walk is unbounded and visits closest ancestors first, not in
+    /// commit-timestamp order. With no scope selector given
+    /// (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults
+    /// to `HEAD` alone. Mutually exclusive with `--depth` (which already
     /// implies walking ancestry, bounded).
     #[arg(long, conflicts_with = "depth")]
     pub(crate) ancestors: bool,
-    /// Limit ancestry traversal from each selected root to at most this
-    /// many *visited* commits (closest ancestors first, not
-    /// commit-timestamp order), then union/deduplicate across roots. This
+    /// Visit at most this many commits per selected root
+    ///
+    /// Counts *visited* commits (closest ancestors first, not
+    /// commit-timestamp order), then unions/deduplicates across roots. This
     /// bounds how far the walk goes, not how many commits end up in the
     /// result: combined with `--since`/`--until`, a commit outside the
     /// time window still consumes one unit of the depth budget, so
     /// `--depth 5 --since DATE` can return fewer than 5 commits per root
     /// (even zero) without walking further than 5 ancestors -- it never
-    /// means "keep walking until 5 commits match". With no scope
-    /// selector given (`--rev`/`--branches`/`--tags`/`--all-history`),
-    /// the root defaults to `HEAD` alone -- `--depth 5` alone visits
-    /// `HEAD` and its 4 closest ancestors, not 5 commits from every
-    /// branch/tag. `--branches --depth 5` means up to 5 commits visited
-    /// from *each* branch tip, not 5 total. `--all-history --depth 5`
-    /// keeps `--all-history`'s root set (every commit-bearing ref) and
+    /// means "keep walking until 5 commits match".
+    ///
+    /// With no scope selector given
+    /// (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults
+    /// to `HEAD` alone -- `--depth 5` alone visits `HEAD` and its 4 closest ancestors, not 5 commits from
+    /// every branch/tag. `--branches --depth 5` means up to 5 commits
+    /// visited from *each* branch tip, not 5 total. `--all-history --depth
+    /// 5` keeps `--all-history`'s root set (every commit-bearing ref) and
     /// only bounds that per-root walk to 5 commits each. Mutually
     /// exclusive with `--ancestors`.
     #[arg(long)]
     pub(crate) depth: Option<std::num::NonZeroUsize>,
-    /// Only include commits committed at/after this date. Accepts
-    /// Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`). Implies
-    /// walking ancestry from the selected roots to find commits in the
-    /// time window, even without `--ancestors`/`--depth`; with no scope
+    /// Only include commits committed at or after this date
+    ///
+    /// Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
+    /// Implies walking ancestry from the selected roots to find commits in
+    /// the time window, even without `--ancestors`/`--depth`; with no scope
     /// selector given, the root defaults to `HEAD` alone.
     #[arg(long)]
     pub(crate) since: Option<String>,
-    /// Only include commits committed at/before this date. Accepts
-    /// Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`). Implies
-    /// walking ancestry from the selected roots to find commits in the
-    /// time window, even without `--ancestors`/`--depth`; with no scope
+    /// Only include commits committed at or before this date
+    ///
+    /// Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
+    /// Implies walking ancestry from the selected roots to find commits in
+    /// the time window, even without `--ancestors`/`--depth`; with no scope
     /// selector given, the root defaults to `HEAD` alone.
     #[arg(long)]
     pub(crate) until: Option<String>,
-    /// Follow only the first parent of each commit instead of every
-    /// parent (excludes commits only reachable via a merged-in branch).
-    /// Only meaningful while walking ancestry -- implies walking it, even
+    /// Follow only the first parent of each commit
+    ///
+    /// Excludes commits only reachable via a merged-in branch. Only
+    /// meaningful while walking ancestry -- implies walking it, even
     /// without `--ancestors`/`--depth`/`--since`/`--until`; with no scope
     /// selector given, the root defaults to `HEAD` alone (not every ref).
     #[arg(long)]
     pub(crate) first_parent: bool,
-    /// Exclude this revision and its ancestors from the selection.
-    /// Repeatable. Only meaningful while walking ancestry -- implies
-    /// walking it, even without `--ancestors`/`--depth`/`--since`/
-    /// `--until`; with no scope selector given, the root defaults to
-    /// `HEAD` alone (not every ref).
+    /// Exclude this revision and its ancestors; repeatable
+    ///
+    /// Only meaningful while walking ancestry -- implies walking it, even
+    /// without `--ancestors`/`--depth`/`--since`/`--until`; with no scope
+    /// selector given, the root defaults to `HEAD` alone (not every ref).
     #[arg(long = "exclude-rev")]
     pub(crate) exclude_rev: Vec<String>,
 }
@@ -203,25 +221,31 @@ pub struct HistoryArgs {
 /// (`status`, `ls-files`, `diff`, `push`, `fetch`, `pull`, `sync`, and
 /// `mount add`) so the three flags -- and their semantics -- are defined
 /// once instead of once per command. `app` resolves them into the single
-/// `gat_core::selection::Selection` domain type.
+/// `gat_core::selection::Selection` domain type. Help text stays generic;
+/// command-specific meaning belongs in the owning command's long help.
 #[derive(Args, Clone, Debug, Default)]
 pub struct SelectionArgs {
-    /// Select this file or subtree. Any explicit --path, --include, or
-    /// --exclude replaces the complete configured selection.
-    /// Use --path . for the whole repository. For mount add, omission selects
-    /// the source root; repository selection defaults never apply to mounts.
+    /// Select this file or subtree
+    ///
+    /// When selecting from this repository, the path is relative to the
+    /// current directory, like Git, and is stored and displayed relative to
+    /// the repository root: `--path .` selects the current directory (the
+    /// whole repository when run from its root). Any explicit `--path`, `--include`, or `--exclude`
+    /// replaces the complete configured selection.
     #[arg(long)]
     path: Option<PathBuf>,
-    /// Glob pattern (matched relative to `--path`) selecting which paths to
-    /// include. Repeatable. Component-aware: `*.bin` matches only immediate
-    /// children, while `**/*.bin` matches recursively. Empty means
-    /// everything under `--path`.
+    /// Include paths matching this glob under `--path`; repeatable
+    ///
+    /// Matched relative to `--path`. Component-aware: `*.bin` matches only immediate children, while
+    /// `**/*.bin` matches recursively. Empty means everything under
+    /// `--path`.
     #[arg(long)]
     include: Vec<String>,
-    /// Glob pattern (matched relative to `--path`) excluded from `--include`
-    /// (or from everything under `--path`, if `--include` is empty).
-    /// Repeatable. Component-aware like `--include`; exclude always wins
-    /// over include.
+    /// Exclude paths matching this glob under `--path`; repeatable
+    ///
+    /// Matched relative to `--path`. Excludes from the `--include` matches (or from everything under
+    /// `--path`, if `--include` is empty). Component-aware like
+    /// `--include`; exclude always wins over include.
     #[arg(long)]
     exclude: Vec<String>,
 }
@@ -229,7 +253,9 @@ pub struct SelectionArgs {
 /// A repository operation uses either one named selection or inline selectors.
 #[derive(Args, Clone, Debug, Default)]
 pub struct RepositorySelectionArgs {
-    /// Use this saved selection for this operation without changing the default.
+    /// Use this saved selection without changing the default
+    ///
+    /// Applies to this operation only.
     #[arg(long = "selection", conflicts_with_all = ["path", "include", "exclude"])]
     pub(crate) name: Option<String>,
     #[command(flatten)]
@@ -237,12 +263,10 @@ pub struct RepositorySelectionArgs {
 }
 
 impl SelectionArgs {
-    /// Matching base for explicit CLI selection or mount-source selection.
-    /// Call `is_explicit` first when omission should use repository defaults.
-    pub(crate) fn path_arg(&self) -> &std::path::Path {
-        self.path
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("."))
+    /// The `--path` as typed, if given. Each consumer decides what omission
+    /// selects.
+    pub(crate) fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
     }
 
     pub(crate) const fn is_explicit(&self) -> bool {
@@ -299,27 +323,29 @@ pub enum Command {
         long_about
     )]
     Init {
-        /// Ensure gat's Git hooks are absent (removing gat's managed
-        /// `post-checkout`/`post-merge`/`post-rewrite` blocks if
-        /// present) instead of ensuring them installed. The merge driver
-        /// and attributes (unless `--no-merge-driver` is also passed)
-        /// still converge to installed, and the local cache dir is still
-        /// set up.
+        /// Ensure gat's Git hooks are absent instead of installed
+        ///
+        /// Removes gat's managed `post-checkout`/`post-merge`/`post-rewrite`
+        /// blocks if present. The merge driver and attributes (unless
+        /// `--no-merge-driver` is also passed) still converge to installed,
+        /// and the local cache dir is still set up.
         #[arg(long)]
         no_hooks: bool,
 
-        /// Ensure the `gat.lock` semantic merge driver is absent
-        /// (removing the `merge.gat-lock.*` Git config and gat's managed
-        /// `info/attributes` block if present) instead of ensuring it
-        /// installed. Hooks (unless `--no-hooks` is also passed) and the
-        /// local cache dir still converge to installed/set up.
+        /// Ensure the `gat.lock` merge driver is absent instead of installed
+        ///
+        /// Removes the `merge.gat-lock.*` Git config and gat's managed
+        /// `info/attributes` block if present. Hooks (unless `--no-hooks` is
+        /// also passed) and the local cache dir still converge to
+        /// installed/set up.
         #[arg(long)]
         no_merge_driver: bool,
 
-        /// Also write an example `gat.yaml` (every key commented out) if
-        /// the project doesn't have one yet. An already-present
-        /// `gat.yaml` is always left completely untouched; this only
-        /// opts into creating a fresh one when none exists.
+        /// Also write an example `gat.yaml` if the project has none yet
+        ///
+        /// Every key in the example is commented out. An already-present
+        /// `gat.yaml` is always left completely untouched; this only opts
+        /// into creating a fresh one when none exists.
         #[arg(long)]
         example_config: bool,
     },
@@ -349,13 +375,17 @@ pub enum Command {
         long_about
     )]
     Add {
-        /// Files, directories, or glob patterns to start tracking. `*.bin`
-        /// matches only the current directory; `**/*.bin` matches
-        /// recursively.
+        /// Files, directories, or glob patterns to track
+        ///
+        /// Relative to the current directory, like Git; tracked paths are
+        /// stored relative to the repository root. `*.bin` matches only the
+        /// current directory; `**/*.bin` matches recursively.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
-        /// Disable `.gatignore`/Git-ignore (`.gitignore`/`.git/info/exclude`
+        /// Include ignored paths within the selected scope
+        ///
+        /// Disables `.gatignore`/Git-ignore (`.gitignore`/`.git/info/exclude`
         /// /global excludes) filtering within the selection scope: an
         /// explicitly-named ignored path, or an ignored file that a
         /// directory or glob argument would otherwise skip, is
@@ -379,9 +409,10 @@ pub enum Command {
         long_about
     )]
     Rm {
-        /// Tracked files, directories, or glob patterns to stop tracking.
-        /// `*.bin` matches only the current directory; `**/*.bin` matches
-        /// recursively.
+        /// Tracked files, directories, or glob patterns to stop tracking
+        ///
+        /// Relative to the current directory, like Git. `*.bin` matches only
+        /// the current directory; `**/*.bin` matches recursively.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
@@ -441,18 +472,23 @@ pub enum Command {
     Config {
         /// The `gat.yaml` key to get or set, e.g. `cache.materialization_strategy`.
         key: String,
-        /// New values to set: one for a scalar key, or one positional
-        /// argument per element for a list-valued key. Omit (and omit
-        /// `--clear`/`--unset`) to print the current (or default) value.
+        /// New values: one for a scalar key, or one per list element
+        ///
+        /// A list-valued key takes one positional argument per element. Omit
+        /// (and omit `--clear`/`--unset`) to print the current (or default)
+        /// value.
         values: Vec<String>,
 
-        /// Persist an explicit empty list in the selected scope (list-valued
-        /// keys only). Mutually exclusive with `--unset` and with passing values.
+        /// Persist an explicit empty list (list-valued keys only)
+        ///
+        /// Writes to the selected scope. Mutually exclusive with `--unset`
+        /// and with passing values.
         #[arg(long, conflicts_with_all = ["unset", "values"])]
         clear: bool,
-        /// Remove the key from the selected scope and inherit from lower layers
-        /// or use its built-in default.
-        /// Mutually exclusive with `--clear` and with passing values.
+        /// Remove the key from the selected scope
+        ///
+        /// The key then inherits from lower layers or uses its built-in
+        /// default. Mutually exclusive with `--clear` and with passing values.
         #[arg(long, conflicts_with_all = ["clear", "values"])]
         unset: bool,
 
@@ -460,9 +496,15 @@ pub enum Command {
         scope: ConfigScopeArgs,
     },
 
-    /// Show tracked files: whether their content is fetched locally, and
-    /// whether their current lock entries differ from the staged Gat lock.
-    /// Payload file contents are not inspected. Run `gat add` to record edits.
+    /// Show tracked files: whether their content is fetched locally and
+    /// whether their `gat.lock` entries differ from the staged `gat.lock`.
+    ///
+    /// Status reads only `gat.lock`, Git's index, and the cache. It never
+    /// reads working files, so it stays fast in large repositories and does
+    /// not see a tracked file that was edited or deleted without `gat add`
+    /// or `gat rm`. Run `gat sync --dry-run` to check working files against
+    /// `gat.lock`, and `gat add` to record edits.
+    ///
     /// Path scopes are matched lexically against
     /// tracked paths: `./data` and `data/` mean the same thing;
     /// an exact file shows just that file, and a directory shows every
@@ -485,8 +527,9 @@ pub enum Command {
         #[command(flatten)]
         selection: RepositorySelectionArgs,
 
-        /// Check remote object presence instead of local status. Bare
-        /// `--remote` routes each selected path independently -- explicit
+        /// Check remote object presence instead of local status
+        ///
+        /// Bare `--remote` routes each selected path independently -- explicit
         /// override, then most-specific route, then repository default --
         /// same as `push`/`fetch`; `--remote <name>` ignores routing and
         /// checks every selected path against that one named remote.
@@ -501,23 +544,27 @@ pub enum Command {
     /// which tracked paths were added, removed, or changed size/content
     /// between two `gat.lock` revisions, instead of `gat.lock`'s raw
     /// (large, hash-only) text diff. With no revisions, compares `HEAD`
-    /// against the current working tree; with one revision, compares it
-    /// against the current working tree; with two, compares them directly
-    /// against each other. Every revision is resolved via `gix` the same
+    /// against the working `gat.lock`; with one revision, compares it
+    /// against the working `gat.lock`; with two, compares them directly
+    /// against each other. Working file contents are never inspected; use
+    /// `gat sync --dry-run` for those. Every revision is resolved via `gix` the same
     /// way `git rev-parse` would (a branch, tag, `HEAD~2`, a commit sha,
     /// ...). Path scopes use the same lexical exact-file / directory-prefix
     /// matching as `gat status`; a scope with no tracked matches simply shows
     /// no changes.
     #[command(
-        about = "Compare files across revisions or against the working tree.",
+        about = "Compare tracked files across revisions or against the working lock.",
         long_about
     )]
     Diff {
-        /// First revision to compare. Defaults to `HEAD`. When only this
-        /// is given, compares it against the current working tree.
+        /// First revision to compare (default: `HEAD`)
+        ///
+        /// When only this is given, compares it against the working
+        /// `gat.lock`.
         rev1: Option<String>,
-        /// Second revision to compare `rev1` against. Defaults to the
-        /// current (unstaged) working tree when omitted.
+        /// Second revision to compare `rev1` against
+        ///
+        /// Defaults to the working (unstaged) `gat.lock` when omitted.
         rev2: Option<String>,
 
         #[command(flatten)]
@@ -563,8 +610,10 @@ pub enum Command {
     Push {
         #[command(flatten)]
         selection: RepositorySelectionArgs,
-        /// Remote to push to. Overrides path routing; when omitted, routes
-        /// choose storage by path, with the configured default remote as fallback.
+        /// Remote to push to, overriding path routing
+        ///
+        /// When omitted, routes choose storage by path, with the configured
+        /// default remote as fallback.
         #[arg(long)]
         remote: Option<String>,
 
@@ -592,8 +641,10 @@ pub enum Command {
     Fetch {
         #[command(flatten)]
         selection: RepositorySelectionArgs,
-        /// Remote to fetch from. Overrides path routing; when omitted, routes
-        /// choose storage by path, with the configured default remote as fallback.
+        /// Remote to fetch from, overriding path routing
+        ///
+        /// When omitted, routes choose storage by path, with the configured
+        /// default remote as fallback.
         #[arg(long)]
         remote: Option<String>,
 
@@ -627,8 +678,10 @@ pub enum Command {
     Pull {
         #[command(flatten)]
         selection: RepositorySelectionArgs,
-        /// Remote to pull from. Overrides path routing; when omitted, routes
-        /// choose storage by path, with the configured default remote as fallback.
+        /// Remote to pull from, overriding path routing
+        ///
+        /// When omitted, routes choose storage by path, with the configured
+        /// default remote as fallback.
         #[arg(long)]
         remote: Option<String>,
 
@@ -646,23 +699,30 @@ pub enum Command {
         long_about
     )]
     Gc {
-        /// Keep only the current working lock and additional repositories' HEAD locks.
-        /// Conflicts with every history selection or traversal flag.
+        /// Keep only the working lock and `--repository` HEAD locks
+        ///
+        /// Keeps the current working lock and the HEAD locks of additional
+        /// repositories. Conflicts with every history selection or traversal flag.
         #[arg(long, conflicts_with_all = ["rev", "branches", "tags", "all_history", "ancestors", "depth", "since", "until", "first_parent", "exclude_rev"])]
         no_history: bool,
 
         /// Show what would be deleted without changing anything.
         #[arg(long)]
         dry_run: bool,
-        /// Allow remote deletion and override incomplete repository inspection.
-        /// WARNING: unlisted repositories sharing storage are not protected.
+        /// Allow remote deletion and override incomplete inspection
+        ///
+        /// Overrides incomplete repository inspection. WARNING: unlisted
+        /// repositories sharing storage are not protected.
         #[arg(long = "unsafe")]
         r#unsafe: bool,
-        /// Collect this remote instead of the local cache. Deletion requires --unsafe.
+        /// Collect this remote instead of the local cache
+        ///
+        /// Deleting remote objects requires `--unsafe`.
         #[arg(long)]
         remote: Option<String>,
 
-        /// Additional Git repository whose selected history is protected.
+        /// Additional Git repository whose selected history is protected
+        ///
         /// Repeat for multiple repositories. Local paths and Git URLs are cloned
         /// into temporary repositories; uncommitted peer changes are not included.
         #[arg(long = "repository", value_name = "LOCATION")]
@@ -691,8 +751,9 @@ pub enum Command {
     /// `gat.lock` entries and the last materialized sync state; a tracked
     /// file still matches even if it's currently missing on disk.
     /// With no path selectors, use the default named selection, or the whole repository if unset.
-    /// Any explicit --path, --include, or --exclude replaces both configured
-    /// lists. Use --path . to reconcile the whole repository.
+    /// Any explicit `--path`, `--include`, or `--exclude` replaces both
+    /// configured lists. `--path .` selects the current directory (the whole
+    /// repository when run from its root).
     #[command(
         about = "Reconcile the working tree and materialize files.",
         long_about
@@ -701,49 +762,60 @@ pub enum Command {
         #[command(flatten)]
         selection: RepositorySelectionArgs,
 
-        /// Overwrite or remove locally modified gat-managed files instead
-        /// of leaving them untouched as conflicts.
+        /// Overwrite or remove locally modified gat-managed files
+        ///
+        /// Without this flag, locally modified files are left untouched and
+        /// reported as conflicts.
         #[arg(long)]
         force: bool,
 
-        /// Show what would be materialized, replaced, removed, or flagged
-        /// as a conflict/missing object, without changing anything.
+        /// Show what would change without changing anything
+        ///
+        /// Reports what would be materialized, replaced, removed, or flagged
+        /// as a conflict/missing object.
         #[arg(long)]
         dry_run: bool,
 
-        /// Trust `gat.lock` plus recorded materialized state without
+        /// Trust recorded state instead of validating the working tree
+        ///
+        /// Trusts `gat.lock` plus recorded materialized state without
         /// touching the working tree. This opts into the fast path; by
         /// default `gat sync` validates with Git-style lazy stat-then-hash
         /// fallback.
         #[arg(long)]
         trust_state: bool,
 
-        /// Download the objects this sync needs but the local cache lacks,
-        /// then write their files. Objects for files that are already up to
-        /// date are not downloaded; use `gat fetch` or `gat pull` to download
-        /// every selected object. Same as `gat config sync.auto_fetch true`,
-        /// for one run.
+        /// Download missing objects this sync needs, then write their files
+        ///
+        /// Only objects the local cache lacks are downloaded. Objects for
+        /// files that are already up to date are not downloaded; use `gat
+        /// fetch` or `gat pull` to download every selected object. Same as
+        /// `gat config sync.auto_fetch true`, for one run.
         #[arg(long)]
         fetch: bool,
 
-        /// Re-fetch and re-materialize any cache object found corrupted
-        /// during this sync (a conflict where the cache object gat would
-        /// have used is itself bad, not just the working file) from a
-        /// remote, instead of only reporting it.
+        /// Re-fetch corrupted cache objects instead of only reporting them
+        ///
+        /// Applies to any cache object found corrupted during this sync (a
+        /// conflict where the cache object gat would have used is itself
+        /// bad, not just the working file); the object is re-fetched and
+        /// re-materialized from a remote.
         #[arg(long)]
         repair: bool,
 
-        /// Remote to fetch missing/repair corrupted cache objects from.
-        /// Overrides path routing; when omitted, routes choose storage by path,
-        /// with the configured default remote as fallback. Only meaningful
-        /// with `--fetch`/`--repair` (or `sync.auto_fetch`/
-        /// `sync.auto_repair`).
+        /// Remote for `--fetch`/`--repair`, overriding path routing
+        ///
+        /// Fetches missing and repairs corrupted cache objects from this
+        /// remote. When omitted, routes choose storage by path, with the
+        /// configured default remote as fallback. Only meaningful with
+        /// `--fetch`/`--repair` (or `sync.auto_fetch`/`sync.auto_repair`).
         #[arg(long)]
         remote: Option<String>,
 
-        /// Recreate already-correct managed files using the current
-        /// `cache.materialization_strategy`, even though their content is
-        /// already up to date. Unlike a plain `gat sync` (which leaves an
+        /// Recreate up-to-date files with the current materialization strategy
+        ///
+        /// Uses the current `cache.materialization_strategy`, even though
+        /// the files' content is already up to date. Unlike a plain `gat sync` (which leaves an
         /// already-correct file untouched no matter how
         /// `cache.materialization_strategy` changed), this may rewrite a
         /// large amount of working-tree data: every selected clean file is
@@ -814,15 +886,20 @@ pub enum Command {
     /// not supported, name the destination file/directory explicitly.
     #[command(about = "Move or rename files and update `gat.lock`.", long_about)]
     Mv {
-        /// Tracked file or directory to rename/move.
+        /// Tracked file or directory to rename or move
+        ///
+        /// Relative to the current directory, like Git.
         src: PathBuf,
-        /// New path for `src`. Must name the destination explicitly (not
-        /// an existing directory to move into).
+        /// New path for `src`
+        ///
+        /// Relative to the current directory, like Git. Must name the
+        /// destination explicitly (not an existing directory to move into).
         dst: PathBuf,
-        /// Replace an existing destination file (and, if it's Gat-tracked,
-        /// its `gat.lock`/materialized-state ownership) instead of failing
-        /// when `dst` already exists. Does not allow moving into an
-        /// existing directory.
+        /// Replace an existing destination file instead of failing
+        ///
+        /// If the destination is Gat-tracked, its `gat.lock`/materialized-state
+        /// ownership is replaced too. Does not allow moving into an existing
+        /// directory.
         #[arg(long)]
         force: bool,
     },
@@ -895,20 +972,26 @@ impl Command {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum SystemAction {
-    /// Read-only inspection of Gat-managed maintenance state. Never writes
-    /// or repairs anything; reports actionable findings only.
+    /// Inspect Gat-managed maintenance state without changing anything.
+    ///
+    /// Read-only: never writes or repairs anything; reports actionable
+    /// findings only.
     #[command(long_about)]
     Inspect(SystemInspectArgs),
-    /// Restore invariants deliberately: recover authoritative `gat.lock`
-    /// state only via an explicit recovery choice, and rebuild derived
+    /// Restore lock invariants and rebuild derived state.
+    ///
+    /// Restores invariants deliberately: recovers authoritative `gat.lock`
+    /// state only via an explicit recovery choice, and rebuilds derived
     /// state (`SQLite` mirrors, cache metadata, managed Git excludes) when
     /// needed. Omit the scope to target every domain.
     #[command(long_about)]
     Repair(SystemRepairArgs),
-    /// Remove only state proven disposable: completed transaction scratch,
-    /// abandoned temporary cache files, stale Gat-managed Git artifacts,
-    /// and other cleanup that never makes an authoritative recovery
-    /// choice. Omit the scope to target every domain.
+    /// Remove only state proven disposable.
+    ///
+    /// Covers completed transaction scratch, abandoned temporary cache
+    /// files, stale Gat-managed Git artifacts, and other cleanup that never
+    /// makes an authoritative recovery choice. Omit the scope to target
+    /// every domain.
     #[command(long_about)]
     Clean(SystemCleanArgs),
 }
@@ -948,21 +1031,24 @@ pub struct SystemRepairArgs {
     /// Maintenance domain to repair (`all` by default).
     #[arg(value_enum)]
     pub scope: Option<SystemScope>,
-    /// Explicitly restore the validated backup representation left by an
-    /// interrupted `gat.lock` reshape (`.gat/lock-reshape/<txn>/backup`)
-    /// instead of promoting the staged target. Only meaningful with
-    /// `gat system repair lock`.
+    /// Restore the backup left by an interrupted `gat.lock` reshape
+    ///
+    /// Explicitly restores the validated backup representation
+    /// (`.gat/lock-reshape/<txn>/backup`) instead of promoting the staged
+    /// target. Only meaningful with `gat system repair lock`.
     #[arg(long, conflicts_with = "promote_staged")]
     pub restore_backup: bool,
-    /// Explicitly promote the validated staged `gat.lock` target left by
-    /// an interrupted reshape (`.gat/lock-reshape/<txn>/new`) instead of
-    /// restoring the backup. Only meaningful with `gat system repair
-    /// lock`.
+    /// Promote the staged target left by an interrupted `gat.lock` reshape
+    ///
+    /// Explicitly promotes the validated staged `gat.lock` target
+    /// (`.gat/lock-reshape/<txn>/new`) instead of restoring the backup.
+    /// Only meaningful with `gat system repair lock`.
     #[arg(long, conflicts_with = "restore_backup")]
     pub promote_staged: bool,
-    /// Which interrupted `gat.lock` reshape transaction id to recover when
-    /// more than one exists under `.gat/lock-reshape/`. Only meaningful
-    /// with `gat system repair lock`.
+    /// Interrupted `gat.lock` reshape transaction id to recover
+    ///
+    /// Required when more than one exists under `.gat/lock-reshape/`. Only
+    /// meaningful with `gat system repair lock`.
     #[arg(long)]
     pub transaction: Option<String>,
 }
@@ -972,16 +1058,19 @@ pub struct SystemCleanArgs {
     /// Maintenance domain to clean (`all` by default).
     #[arg(value_enum)]
     pub scope: Option<SystemScope>,
-    /// Also remove unverified `tmp-*` cache ingest scratch files, in
-    /// addition to the ordinary proven-safe cleanup `gat system clean`
-    /// does by default. Gat cannot tell an abandoned temp file apart from
+    /// Also remove unverified `tmp-*` cache ingest scratch files
+    ///
+    /// Runs in addition to the ordinary proven-safe cleanup `gat system
+    /// clean` does by default. Gat cannot tell an abandoned temp file apart from
     /// one an in-progress `add`/`fetch` on this or another process
     /// sharing the cache is still writing, so this is an explicit,
     /// destructive opt-in: it can disrupt another process's in-progress
     /// ingest. Never implied by `all`.
     #[arg(long)]
     pub purge_temporary: bool,
-    /// Also empty Gat's content-object fan-out namespace under the local
+    /// Also remove every locally cached content object
+    ///
+    /// Empties Gat's content-object fan-out namespace under the local
     /// cache, in addition to the ordinary disposable temporary cache
     /// state `gat system clean` removes by default. All locally cached
     /// objects are removed and may need to be fetched/rebuilt again.
@@ -1003,15 +1092,17 @@ pub enum SelectionAction {
     },
     /// Save a complete selection without changing the default.
     ///
-    /// Supply --path, --include, or --exclude. Use --path . to explicitly
-    /// select all tracked paths. Filters may match no files yet.
+    /// Supply `--path`, `--include`, or `--exclude`. `--path .` selects the
+    /// current directory (the whole repository when run from its root).
+    /// Filters may match no files yet.
     #[command(
         long_about,
         group(clap::ArgGroup::new("definition")
             .args(["path", "include", "exclude"])
             .required(true)
             .multiple(true)),
-        after_help = "Use --path . to save an unrestricted selection (all tracked paths)."
+        after_help = "Use `--path .` from the repository root to save an unrestricted selection \
+                      (all tracked paths)."
     )]
     Add {
         /// Saved selection name.
@@ -1034,7 +1125,10 @@ pub enum SelectionAction {
     Update {
         /// Saved selection name.
         name: String,
-        /// New literal repository-root-relative path.
+        /// New path, relative to the current directory
+        ///
+        /// Saved relative to the repository root. `--path .` selects the
+        /// current directory (the whole repository when run from its root).
         #[arg(long)]
         path: Option<PathBuf>,
         /// Replace include patterns, relative to the saved path.
@@ -1097,9 +1191,9 @@ pub enum RemoteAction {
     Add {
         /// Name to add the remote under (`default` is reserved).
         name: String,
-        /// Remote URL (`file://`, `s3://`, `azblob://`, `gcs://`, or
-        /// `oss://`, subject to enabled build features); may contain
-        /// `${VAR}` references, expanded from the environment every time
+        /// Remote URL (`file://`, `s3://`, `azblob://`, `gcs://`, or `oss://`)
+        ///
+        /// May contain `${VAR}` references, expanded from the environment every time
         /// gat runs (quote the argument so your shell doesn't expand it
         /// first), instead of writing a secret-bearing URL (e.g. one with a
         /// SAS token or embedded credentials) into `gat.yaml`.
@@ -1109,6 +1203,7 @@ pub enum RemoteAction {
         scope: ConfigScopeArgs,
     },
     /// Update an existing remote, preserving its stable name.
+    ///
     /// Omitted flags keep their current values.
     #[command(long_about)]
     Update {
@@ -1130,6 +1225,7 @@ pub enum RemoteAction {
         scope: ConfigScopeArgs,
     },
     /// Show a remote's redacted URL, default status, and defining scope.
+    ///
     /// Reads the effective configuration merged across every scope.
     /// Whole `${VAR}` query references and sanitized Azure endpoints remain
     /// visible. Userinfo, literal query secrets, and fragments are hidden.
@@ -1146,49 +1242,59 @@ pub enum MountAction {
     /// List all configured mounts.
     #[command(long_about)]
     List,
-    /// Add a mount: imports `gat.lock` rows from another Git repository
-    /// under `TARGET`, which this mount then owns. `NAME` is the mount's
-    /// stable identity (its `mounts:` config key). `URL` is the upstream
-    /// Git repository: a local path, or a remote URL (`http://`, `https://`,
-    /// `ssh://`, `git://`, `file://`, or scp-like `[user@]host:path`) -- remote URLs
-    /// are cloned into a temporary directory for the duration of the
-    /// command. `TARGET` is the destination target this mount owns in this
-    /// repository; if omitted, Gat derives it from `URL`'s parsed source
-    /// repository path -- its repository name, with a terminal `.git`
-    /// stripped where applicable. It must not be `.`, must not overlap any
-    /// other mount's target, and must not already contain root-owned
-    /// `gat.lock` rows. `--path`
-    /// selects a subtree inside the source repository (default `.`), and
-    /// `--include`/`--exclude` filter within it (relative to `--path`),
-    /// before the selected rows are reparented under `TARGET`. Resolves
-    /// `--rev`'s `rev_lock` (via `gix`, from the other repository's local
-    /// git history). Automatically reuse or import the source default remote
-    /// and create a target route unless one already exists. Use --no-setup to
-    /// skip storage setup. The destination default remote is unchanged.
+    /// Add a mount that imports `gat.lock` rows from another Git repository.
+    ///
+    /// The imported rows are placed under `TARGET`, which this mount then
+    /// owns. `NAME` is the mount's stable identity (its `mounts:` config
+    /// key). `URL` is the upstream Git repository: a local path, or a remote
+    /// URL (`http://`, `https://`, `ssh://`, `git://`, `file://`, or
+    /// scp-like `[user@]host:path`) -- remote URLs are cloned into a
+    /// temporary directory for the duration of the command. `TARGET` is the
+    /// destination target this mount owns in this repository; if omitted,
+    /// Gat derives it from `URL`'s parsed source repository path -- its
+    /// repository name, with a terminal `.git` stripped where applicable.
+    /// It must not be `.`, must not overlap any other mount's target, and
+    /// must not already contain root-owned `gat.lock` rows.
+    ///
+    /// `--path` selects a subtree inside the source repository; omitting it
+    /// selects the source root. `--include`/`--exclude` filter within it
+    /// (relative to `--path`) before the selected rows are reparented under
+    /// `TARGET`. Repository selection defaults never apply to mounts.
+    ///
+    /// Resolves `--rev`'s `rev_lock` (via `gix`, from the other repository's
+    /// local git history). Automatically reuses or imports the source
+    /// default remote and creates a target route unless one already exists.
+    /// Use `--no-setup` to skip storage setup. The destination default
+    /// remote is unchanged.
     #[command(long_about)]
     Add {
         /// Stable mount identity and `mounts:` config key.
         name: String,
-        /// Upstream Git repository this mount pulls from: a local path, or
-        /// a remote URL (`http://`, `https://`, `ssh://`, `git://`, `file://`,
-        /// or scp-like `[user@]host:path`).
+        /// Upstream Git repository: a local path or a remote URL
+        ///
+        /// Remote URLs may use `http://`, `https://`, `ssh://`, `git://`,
+        /// `file://`, or scp-like `[user@]host:path`.
         url: String,
-        /// Destination target this mount owns in this repository. Cannot
-        /// be `.`, and cannot overlap another mount's target. If omitted,
-        /// Gat derives it from `URL`'s parsed source repository path --
-        /// its repository name, with a terminal `.git` stripped where
-        /// applicable.
+        /// Destination target this mount owns in this repository
+        ///
+        /// Cannot be `.`, and cannot overlap another mount's target. If
+        /// omitted, Gat derives it from `URL`'s parsed source repository
+        /// path -- its repository name, with a terminal `.git` stripped
+        /// where applicable.
         target: Option<PathBuf>,
 
         #[command(flatten)]
         selection: SelectionArgs,
 
-        /// Git ref (branch, tag, or commit) to track. Defaults to the
-        /// other repository's default branch.
+        /// Git ref (branch, tag, or commit) to track
+        ///
+        /// Defaults to the other repository's default branch.
         #[arg(long)]
         rev: Option<String>,
-        /// Route the target to this remote, resolving destination names first,
-        /// then importing or reusing the source repository's matching remote.
+        /// Route the target to this remote
+        ///
+        /// Resolves destination remote names first, then imports or reuses
+        /// the source repository's matching remote.
         #[arg(long, conflicts_with = "no_setup")]
         remote: Option<String>,
         /// Skip automatic remote and route setup for this operation.
@@ -1198,8 +1304,9 @@ pub enum MountAction {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Remove a mount by name. Removes its `mounts:` entry in `gat.yaml`
-    /// and deletes the `gat.lock` rows it owns (every row under its
+    /// Remove a mount and the `gat.lock` rows it owns.
+    ///
+    /// Removes the mount's `mounts:` entry in `gat.yaml` and deletes the `gat.lock` rows it owns (every row under its
     /// target, since mount targets never overlap). Pass `--detach-only` to
     /// keep those rows instead: they become root-owned. Never removes a
     /// `routes:` entry at the mount target -- routes are independent
@@ -1210,8 +1317,10 @@ pub enum MountAction {
         /// Name of the mount to remove.
         name: String,
 
-        /// Keep the mount's currently-owned `gat.lock` rows instead of
-        /// deleting them; only the `mounts:` config entry is removed.
+        /// Keep the mount's `gat.lock` rows as root-owned rows
+        ///
+        /// The currently-owned rows are kept instead of deleted; only the
+        /// `mounts:` config entry is removed.
         #[arg(long)]
         detach_only: bool,
 
@@ -1219,6 +1328,7 @@ pub enum MountAction {
         scope: ConfigScopeArgs,
     },
     /// Update an existing mount in place, preserving its stable `NAME`.
+    ///
     /// Recomputes the upstream snapshot (re-resolving `rev_lock` and
     /// re-importing rows), preserving omitted source and selection fields.
     /// Storage setup runs on each invocation unless --no-setup is supplied.
@@ -1235,31 +1345,34 @@ pub enum MountAction {
         /// omitted).
         #[arg(long)]
         url: Option<String>,
-        /// New destination target this mount owns (keeps the current
-        /// target if omitted). Cannot be `.`, and cannot overlap another
-        /// mount's target.
+        /// New destination target this mount owns (keeps the current one if omitted)
+        ///
+        /// Cannot be `.`, and cannot overlap another mount's target.
         #[arg(long)]
         target: Option<PathBuf>,
-        /// New subtree inside the source repository to pull from (keeps the
-        /// current `--path` if omitted).
+        /// New source-repository subtree to import (keeps the current one if omitted)
         #[arg(long)]
         path: Option<PathBuf>,
         /// New Git ref to track (keeps the current `--rev` if omitted).
         #[arg(long)]
         rev: Option<String>,
-        /// Route the target to this remote, resolving destination names first,
-        /// then importing or reusing the source repository's matching remote.
+        /// Route the target to this remote
+        ///
+        /// Resolves destination remote names first, then imports or reuses
+        /// the source repository's matching remote.
         #[arg(long, conflicts_with = "no_setup")]
         remote: Option<String>,
         /// Skip automatic remote and route setup for this operation.
         #[arg(long)]
         no_setup: bool,
-        /// Replace the mount's `--include` globs (keeps the current ones if
-        /// omitted). Repeatable.
+        /// Replace the mount's `--include` globs; repeatable
+        ///
+        /// Keeps the current globs if omitted.
         #[arg(long, conflicts_with = "clear_include")]
         include: Vec<String>,
-        /// Replace the mount's `--exclude` globs (keeps the current ones if
-        /// omitted). Repeatable.
+        /// Replace the mount's `--exclude` globs; repeatable
+        ///
+        /// Keeps the current globs if omitted.
         #[arg(long, conflicts_with = "clear_exclude")]
         exclude: Vec<String>,
         /// Clear the saved include filters, selecting all source paths not excluded.
@@ -1272,8 +1385,9 @@ pub enum MountAction {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Show everything about one configured mount: its upstream URL
-    /// (sanitized), source `--path`, tracked target, `--rev`/`rev_lock`,
+    /// Show everything about one configured mount.
+    ///
+    /// Reports its upstream URL (sanitized), source `--path`, tracked target, `--rev`/`rev_lock`,
     /// `--include`/`--exclude`, the count of `gat.lock` rows it owns, the
     /// effective route serving its target -- reported by stable name,
     /// matched path, and remote (or the repository default remote if no
@@ -1288,12 +1402,15 @@ pub enum MountAction {
 
 #[derive(Subcommand)]
 pub enum RouteAction {
-    /// List all configured routes, plus a synthetic `*` row showing the
-    /// repository default remote that applies when no route matches.
+    /// List all configured routes and the repository default remote.
+    ///
+    /// The default remote appears as a synthetic `*` row; it applies when no
+    /// route matches.
     #[command(long_about)]
     List,
-    /// Add a new named route: tracked paths at or beneath `PATH` are
-    /// served by `REMOTE`, unless a more specific route overrides it.
+    /// Add a named route that stores tracked paths under `PATH` on `REMOTE`.
+    ///
+    /// Tracked paths at or beneath `PATH` are served by `REMOTE`, unless a more specific route overrides it.
     /// `REMOTE` must already be a named remote (`gat remote add` it
     /// first). Fails if `NAME` already exists in the selected scope --
     /// use `route update` to change an existing route. A route selects
@@ -1306,34 +1423,41 @@ pub enum RouteAction {
         name: String,
         /// Name of an existing remote to route `PATH` to.
         remote: String,
-        /// Root-relative path this route applies to (and everything
-        /// beneath it, unless overridden by a more specific route).
+        /// Path this route applies to, relative to the current directory
+        ///
+        /// Saved relative to the repository root. The route covers everything
+        /// beneath the path, unless overridden by a more specific route.
         path: PathBuf,
 
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
     /// Update an existing route in place, preserving its stable `NAME`.
+    ///
     /// Any flag you omit keeps the route's current value.
     #[command(long_about)]
     Update {
         /// Name of the route to update (its stable `routes:` config
         /// key).
         name: String,
-        /// New remote to route to (keeps the current remote if
-        /// omitted). Must already be a named remote.
+        /// New remote to route to (keeps the current one if omitted)
+        ///
+        /// Must already be a named remote.
         #[arg(long)]
         remote: Option<String>,
-        /// New path this route applies to (keeps the current `path` if
-        /// omitted).
+        /// New path this route applies to (keeps the current one if omitted)
+        ///
+        /// Relative to the current directory, like Git, and saved relative
+        /// to the repository root.
         #[arg(long)]
         path: Option<PathBuf>,
 
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Remove a named route. Only removes that route definition from the
-    /// selected scope; never touches mount configuration, `gat.lock`
+    /// Remove a named route from the selected scope.
+    ///
+    /// Only removes that route definition; never touches mount configuration, `gat.lock`
     /// ownership, remotes, or other routes.
     #[command(long_about, alias = "rm")]
     Remove {
@@ -1343,9 +1467,10 @@ pub enum RouteAction {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Show everything about one configured route: its name, normalized
-    /// path, remote, and which config layer defines it. Reads the
-    /// effective config merged across every scope.
+    /// Show everything about one configured route.
+    ///
+    /// Reports its name, normalized path, remote, and which config layer
+    /// defines it. Reads the effective config merged across every scope.
     #[command(long_about)]
     Show {
         /// Name of the route to inspect.
@@ -1357,6 +1482,7 @@ pub enum RouteAction {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use std::path::Path;
 
     fn parse(args: &[&str]) -> Cli {
         let mut full = vec!["gat"];
@@ -1529,7 +1655,7 @@ mod tests {
             ("status", "Check file status locally or on remote storage."),
             (
                 "diff",
-                "Compare files across revisions or against the working tree.",
+                "Compare tracked files across revisions or against the working lock.",
             ),
             (
                 "ls-files",
@@ -1611,6 +1737,62 @@ mod tests {
             missing.is_empty(),
             "visible commands missing help:\n{}",
             missing.join("\n")
+        );
+    }
+
+    /// Short help (`-h`) must stay a concise one-line summary; details belong
+    /// in later doc paragraphs, which clap shows only in long help (`--help`).
+    #[test]
+    fn every_visible_short_help_is_one_concise_line() {
+        const MAX_SHORT_HELP: usize = 100;
+
+        fn check(label: &str, text: &str, problems: &mut Vec<String>) {
+            if text.trim().is_empty() || text.contains('\n') {
+                problems.push(format!("{label}: not a single line: {text:?}"));
+            } else if text.chars().count() > MAX_SHORT_HELP {
+                problems.push(format!(
+                    "{label}: {} chars (max {MAX_SHORT_HELP}): {text}",
+                    text.chars().count()
+                ));
+            }
+        }
+
+        fn collect(command: &clap::Command, path: &str, problems: &mut Vec<String>) {
+            for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                if matches!(
+                    arg.get_action(),
+                    clap::ArgAction::Help
+                        | clap::ArgAction::HelpShort
+                        | clap::ArgAction::HelpLong
+                        | clap::ArgAction::Version
+                ) {
+                    continue;
+                }
+                let label = format!("{path} {}", arg.get_id());
+                match arg.get_help() {
+                    Some(help) => check(&label, &help.to_string(), problems),
+                    None => problems.push(format!("{label}: missing short help")),
+                }
+            }
+            for subcommand in command
+                .get_subcommands()
+                .filter(|subcommand| subcommand.get_name() != "help" && !subcommand.is_hide_set())
+            {
+                let sub_path = format!("{path} {}", subcommand.get_name());
+                match subcommand.get_about() {
+                    Some(about) => check(&sub_path, &about.to_string(), problems),
+                    None => problems.push(format!("{sub_path}: missing about")),
+                }
+                collect(subcommand, &sub_path, problems);
+            }
+        }
+
+        let mut problems = Vec::new();
+        collect(&Cli::command(), "gat", &mut problems);
+        assert!(
+            problems.is_empty(),
+            "short help must be one line of at most {MAX_SHORT_HELP} chars:\n{}",
+            problems.join("\n")
         );
     }
 
@@ -2128,7 +2310,7 @@ mod tests {
         else {
             panic!("expected Sync");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert!(force);
         assert!(dry_run);
         assert!(!trust_state);
@@ -2346,7 +2528,7 @@ mod tests {
         // hygiene-ok: asserting the parser round-tripped the pure CLI-arg string above; never dialed as a real URL.
         assert_eq!(url, "https://github.com/acme/models");
         assert_eq!(target, Some(PathBuf::from("releases/resnet50")));
-        assert_eq!(selection.path_arg(), PathBuf::from("."));
+        assert_eq!(selection.path(), None);
         assert_eq!(rev, Some("main".to_string()));
         assert_eq!(selection.include, vec!["**/*.onnx".to_string()]);
         assert_eq!(selection.exclude, vec!["tests/**".to_string()]);
@@ -2379,7 +2561,7 @@ mod tests {
         assert_eq!(name, "tf");
         assert_eq!(url, "../my_models_repo");
         assert_eq!(target, Some(PathBuf::from("models/tf")));
-        assert_eq!(selection.path_arg(), PathBuf::from("models"));
+        assert_eq!(selection.path(), Some(Path::new("models")));
     }
 
     #[test]
@@ -2593,14 +2775,14 @@ mod tests {
         else {
             panic!("expected Status");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(remote, None);
 
         let cli = parse(&["ls-files", "--path", "data"]);
         let Command::LsFiles { selection, format } = cli.command else {
             panic!("expected LsFiles");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(format, ListFormat::Default);
 
         for (value, expected) in [
@@ -2624,7 +2806,7 @@ mod tests {
         let Command::Sync { selection, .. } = cli.command else {
             panic!("expected Sync");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data/big.bin"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data/big.bin")));
     }
 
     #[test]
@@ -2655,8 +2837,8 @@ mod tests {
                 panic!("unexpected command for {cmd}");
             };
             assert_eq!(
-                selection.inline.path_arg(),
-                PathBuf::from("data"),
+                selection.inline.path(),
+                Some(Path::new("data")),
                 "path for {cmd}"
             );
             assert_eq!(
@@ -2727,7 +2909,7 @@ mod tests {
         };
         assert_eq!(rev1, None);
         assert_eq!(rev2, None);
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("."));
+        assert_eq!(selection.inline.path(), None);
 
         let cli = parse(&["diff", "v1"]);
         let Command::Diff { rev1, rev2, .. } = cli.command else {
@@ -2747,7 +2929,7 @@ mod tests {
         };
         assert_eq!(rev1, Some("v1".to_string()));
         assert_eq!(rev2, Some("v2".to_string()));
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data/big.bin"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data/big.bin")));
     }
 
     #[test]
@@ -2761,7 +2943,7 @@ mod tests {
         else {
             panic!("expected Push");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
 
@@ -2774,7 +2956,7 @@ mod tests {
         else {
             panic!("expected Fetch");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("."));
+        assert_eq!(selection.inline.path(), None);
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
 
@@ -2787,7 +2969,7 @@ mod tests {
         else {
             panic!("expected Pull");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(remote, Some("backup".to_string()));
         assert!(history.rev.is_empty());
     }
@@ -2809,7 +2991,7 @@ mod tests {
         else {
             panic!("expected Push");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(remote, Some("backup".to_string()));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
 
@@ -2820,7 +3002,7 @@ mod tests {
         else {
             panic!("expected Fetch");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
 
         let cli = parse(&["pull", "--path", "data", "--rev", "HEAD~1"]);
@@ -2830,7 +3012,7 @@ mod tests {
         else {
             panic!("expected Pull");
         };
-        assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(selection.inline.path(), Some(Path::new("data")));
         assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
     }
 

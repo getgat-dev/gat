@@ -14,10 +14,13 @@ pub struct DiffRequest {
     pub selection: Option<Selection>,
 }
 
+/// The right side of a lock comparison. Diff compares `gat.lock` rows, never
+/// working-file contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffTarget {
     Revision(GitRevisionSpec),
-    WorkingTree,
+    /// The on-disk `gat.lock`, including uncommitted and unstaged edits.
+    WorkingLock,
 }
 
 /// A diff contains only paths whose content identity changed.
@@ -87,7 +90,7 @@ pub fn diff(
     } = request;
 
     let (scope, rows) = match &to {
-        DiffTarget::WorkingTree => {
+        DiffTarget::WorkingLock => {
             let current = repo.comparisons().current(progress)?;
             let ResolvedSelection { selection, scope } =
                 selection::resolve(selection.as_ref(), current.config())?;

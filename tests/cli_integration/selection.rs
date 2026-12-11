@@ -256,7 +256,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["selection", "add", "bad", "--path", "../escape"],
             1,
-            "escapes the repository root",
+            "This path is outside the repository",
         ),
         (
             vec!["selection", "add", "bad", "--include", "["],

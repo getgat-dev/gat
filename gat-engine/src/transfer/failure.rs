@@ -2,46 +2,88 @@
 
 use gat_core::oid::Oid;
 
-/// The failure of the lowest input index seen so far. Objects at or past it
-/// no longer matter: the pipeline only finishes work that could still fail
-/// earlier, so the reported failure is independent of completion order.
-pub(super) struct LowestFailure<E>(Option<(usize, E)>);
+/// Whether a failure outranks others when a pipeline chooses which one to
+/// report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Severity {
+    /// Must reach every caller, including one that tolerates remote
+    /// failures: local failures and cancellation.
+    Local,
+    /// Lies with a remote; a best-effort caller may ignore it.
+    Remote,
+}
+
+/// A stopping pipeline's failure bookkeeping.
+///
+/// The frontier is the lowest failing input index of any severity. Objects
+/// at or past it are no longer started, and the pipeline still finishes
+/// every object before it, so which objects fail before the frontier is
+/// independent of completion order.
+///
+/// The reported failure is the lowest-index failure of the most severe
+/// [`Severity`] recorded: a remote failure never hides a local one, even one
+/// past the frontier from an object that had already started. When every
+/// failure has one severity, it is the frontier's failure.
+pub(super) struct LowestFailure<E> {
+    frontier: Option<usize>,
+    reported: Option<(Severity, usize, E)>,
+}
 
 impl<E> Default for LowestFailure<E> {
     fn default() -> Self {
-        Self(None)
+        Self {
+            frontier: None,
+            reported: None,
+        }
     }
 }
 
 impl<E> LowestFailure<E> {
-    /// Records `error` for `index` unless an earlier failure is known, and
-    /// reports whether it became the earliest.
+    /// Records `error` for `index` for a pipeline that ranks every failure
+    /// alike, so the frontier's failure is reported; see
+    /// [`Self::record_ranked`].
     pub(super) fn record(&mut self, index: usize, error: E) -> bool {
-        let earlier = self.0.as_ref().is_none_or(|(current, _)| index < *current);
+        self.record_ranked(index, Severity::Local, error)
+    }
+
+    /// Records `error` for `index` and reports whether it moved the frontier
+    /// earlier.
+    pub(super) fn record_ranked(&mut self, index: usize, severity: Severity, error: E) -> bool {
+        let reported = self
+            .reported
+            .as_ref()
+            .is_none_or(|(current, at, _)| (severity, index) < (*current, *at));
+        if reported {
+            self.reported = Some((severity, index, error));
+        }
+        let earlier = self.frontier.is_none_or(|frontier| index < frontier);
         if earlier {
-            self.0 = Some((index, error));
+            self.frontier = Some(index);
         }
         earlier
     }
 
     /// The index of the earliest failure.
-    pub(super) fn frontier(&self) -> Option<usize> {
-        self.0.as_ref().map(|(index, _)| *index)
+    pub(super) const fn frontier(&self) -> Option<usize> {
+        self.frontier
     }
 
     pub(super) const fn is_set(&self) -> bool {
-        self.0.is_some()
+        self.frontier.is_some()
     }
 
     /// Whether `index` is at or past the earliest failure.
     pub(super) fn excludes(&self, index: usize) -> bool {
-        self.frontier().is_some_and(|frontier| index >= frontier)
+        self.frontier.is_some_and(|frontier| index >= frontier)
     }
 
-    /// The earliest failure, or `cancelled()` when the pipeline stopped
+    /// The reported failure, or `cancelled()` when the pipeline stopped
     /// because the operation was cancelled.
     pub(super) fn take_or(&mut self, cancelled: impl FnOnce() -> E) -> E {
-        self.0.take().map_or_else(cancelled, |(_, error)| error)
+        self.frontier = None;
+        self.reported
+            .take()
+            .map_or_else(cancelled, |(_, _, error)| error)
     }
 }
 
@@ -84,6 +126,53 @@ mod tests {
         assert!(failure.excludes(1) && !failure.excludes(0));
         assert_eq!(failure.take_or(|| "cancelled"), "first");
         assert_eq!(failure.take_or(|| "cancelled"), "cancelled");
+    }
+
+    /// A local failure is reported over a remote one at any index and in
+    /// either recording order, while the frontier stays the lowest failing
+    /// index of either severity.
+    #[test]
+    fn a_local_failure_outranks_remote_failures_in_any_order() {
+        type Recorded = (usize, Severity, &'static str);
+        let cases: [(&[Recorded], &str); 4] = [
+            (
+                &[
+                    (1, Severity::Remote, "remote"),
+                    (2, Severity::Local, "local"),
+                ],
+                "local",
+            ),
+            (
+                &[
+                    (2, Severity::Local, "local"),
+                    (1, Severity::Remote, "remote"),
+                ],
+                "local",
+            ),
+            (
+                &[
+                    (1, Severity::Remote, "remote"),
+                    (3, Severity::Local, "later local"),
+                    (2, Severity::Local, "earlier local"),
+                ],
+                "earlier local",
+            ),
+            (
+                &[
+                    (2, Severity::Remote, "later remote"),
+                    (1, Severity::Remote, "earlier remote"),
+                ],
+                "earlier remote",
+            ),
+        ];
+        for (recorded, reported) in cases {
+            let mut failure = LowestFailure::default();
+            for (index, severity, error) in recorded {
+                failure.record_ranked(*index, *severity, *error);
+            }
+            assert_eq!(failure.frontier(), Some(1), "{recorded:?}");
+            assert_eq!(failure.take_or(|| "cancelled"), reported, "{recorded:?}");
+        }
     }
 
     #[test]

@@ -8,9 +8,7 @@ use gat_engine::Repository;
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let temp = tempfile::tempdir().unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(temp.path());
     (temp, repo)
 }
 

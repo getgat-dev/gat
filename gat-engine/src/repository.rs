@@ -104,33 +104,64 @@ pub enum RepositoryError {
 }
 
 /// Safe classification of configuration access without exposing parser or OS text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigAccessFailureKind {
+    /// The configuration is invalid in a way not attributable to one file
+    /// (for example, the merged effective configuration).
     Invalid,
-    UnsupportedVersion { found: u32, expected: u32 },
+    /// Writing configuration failed at the filesystem layer.
     Filesystem(crate::FilesystemFailureKind),
+    /// One scope's `gat.yaml` could not be loaded.
+    Load(Box<ConfigLoadFailure>),
+}
+
+/// Why one `gat.yaml` file could not be loaded, with the file it concerns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigLoadFailure {
+    /// The configuration file that failed to load.
+    pub file: PathBuf,
+    pub cause: ConfigLoadCause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigLoadCause {
+    /// The file exists but could not be read.
+    Unreadable(crate::FilesystemFailureKind),
+    /// The file's contents were rejected.
+    Invalid {
+        problem: gat_core::config::ConfigDocumentProblem,
+        location: Option<gat_core::config::ConfigDocumentLocation>,
+    },
+}
+
+impl ConfigLoadFailure {
+    fn classify(error: &ConfigError) -> Self {
+        let cause = match error {
+            ConfigError::Unreadable { source, .. } => {
+                ConfigLoadCause::Unreadable(crate::repository_access::classify_io(source))
+            }
+            ConfigError::Invalid {
+                problem, location, ..
+            } => ConfigLoadCause::Invalid {
+                problem: problem.clone(),
+                location: *location,
+            },
+        };
+        Self {
+            file: error.path().to_path_buf(),
+            cause,
+        }
+    }
 }
 
 impl RepositoryError {
     #[must_use]
     pub fn config_failure_kind(&self) -> ConfigAccessFailureKind {
-        use crate::repository_access::{classify_atomic_filesystem, classify_io};
+        use crate::repository_access::classify_atomic_filesystem;
         match self {
-            Self::ConfigLoad { source, .. } | Self::ConfigLoadScoped { source, .. } => match source
-            {
-                ConfigError::Unreadable { source, .. } => {
-                    ConfigAccessFailureKind::Filesystem(classify_io(source))
-                }
-                ConfigError::UnsupportedVersion {
-                    found, expected, ..
-                } => ConfigAccessFailureKind::UnsupportedVersion {
-                    found: *found,
-                    expected: *expected,
-                },
-                ConfigError::InvalidUtf8 { .. }
-                | ConfigError::InvalidSyntax { .. }
-                | ConfigError::Domain { .. } => ConfigAccessFailureKind::Invalid,
-            },
+            Self::ConfigLoad { source, .. } | Self::ConfigLoadScoped { source, .. } => {
+                ConfigAccessFailureKind::Load(Box::new(ConfigLoadFailure::classify(source)))
+            }
             Self::ConfigDirectoryCreate {
                 source: ConfigWriteError::Write(source),
                 ..
@@ -192,6 +223,9 @@ impl From<gat_io::LayoutError> for RepositoryError {
 #[derive(Debug)]
 pub struct Repository {
     layout: gat_io::RepositoryLayout,
+    /// Where the invocation's path arguments are anchored. Worktree pruning
+    /// never removes the directory the invocation runs in.
+    pathspec_base: gat_core::pathspec::PathspecBase,
     pub(crate) inputs: std::sync::Arc<gat_io::InvocationInputs>,
     pub(crate) cancellation: crate::TransferCancellation,
 }
@@ -383,17 +417,30 @@ impl Repository {
         &self.layout
     }
 
+    /// Where this invocation's path arguments are anchored.
+    #[must_use]
+    pub const fn pathspec_base(&self) -> &gat_core::pathspec::PathspecBase {
+        &self.pathspec_base
+    }
+
     pub(crate) fn worktree_client(&self) -> gat_io::WorktreeClient<'_> {
-        self.layout.worktree_client()
+        let client = self.layout.worktree_client();
+        // Outside the work tree there is no directory pruning could remove.
+        match self.pathspec_base.working_directory() {
+            Some(working_directory) => client.in_directory(working_directory),
+            None => client,
+        }
     }
 
     pub(crate) const fn from_layout(
         layout: gat_io::RepositoryLayout,
+        pathspec_base: gat_core::pathspec::PathspecBase,
         inputs: std::sync::Arc<gat_io::InvocationInputs>,
         cancellation: crate::TransferCancellation,
     ) -> Self {
         Self {
             layout,
+            pathspec_base,
             inputs,
             cancellation,
         }
@@ -1072,12 +1119,12 @@ mod tests {
             panic!("expected RepositoryError::ConfigLoad, got {err:?}");
         };
         assert_eq!(scope, ConfigScope::Project);
-        let ConfigError::InvalidSyntax {
-            source: yaml_source,
+        let ConfigError::Invalid {
+            source: Some(gat_io::ConfigDecodeError::Yaml(yaml_source)),
             ..
         } = &source
         else {
-            panic!("expected ConfigError::InvalidSyntax, got {source:?}");
+            panic!("expected an invalid YAML document, got {source:?}");
         };
         assert!(format!("{yaml_source}").contains(SENTINEL));
     }

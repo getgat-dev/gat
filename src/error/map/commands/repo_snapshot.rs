@@ -9,46 +9,41 @@ use gat_engine::{
 
 impl From<RepoSnapshotError> for Failure {
     fn from(err: RepoSnapshotError) -> Self {
-        acquisition_failure(err.kind(), err)
+        match acquisition_diagnostic(err.kind()) {
+            Some(diagnostic) => Self::with_source(diagnostic, err),
+            None => Self::internal(err),
+        }
     }
 }
 
-fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> Failure {
-    match kind {
-        RepoSnapshotErrorKind::Cancelled => Failure::with_source(
-            Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled"),
-            err,
-        ),
-        RepoSnapshotErrorKind::Repository => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::RepositoryUnavailable,
-                "Could not prepare the repository",
-            ),
-            err,
-        ),
-        RepoSnapshotErrorKind::RepositoryLocked => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked),
-            err,
-        ),
-        RepoSnapshotErrorKind::RepositoryLock(kind) => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::Filesystem(kind)),
-            err,
-        ),
-        RepoSnapshotErrorKind::MountRecovery(kind) => {
-            Failure::with_source(super::super::mount::recovery_diagnostic(kind), err)
+/// The diagnostic for an acquisition failure; `None` for an internal one.
+fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
+    Some(match kind {
+        RepoSnapshotErrorKind::Cancelled => {
+            Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled")
         }
-        RepoSnapshotErrorKind::Configuration(scope, kind) => Failure::with_source(
-            super::super::repository::configuration_diagnostic(kind, config_load_summary(scope)),
-            err,
+        RepoSnapshotErrorKind::Repository => Diagnostic::new(
+            ErrorCode::RepositoryUnavailable,
+            "Could not prepare the repository",
         ),
-        RepoSnapshotErrorKind::State(kind) => Failure::with_source(
-            Diagnostic::new(state_code(kind), "Could not open Gat's local state"),
-            err,
-        ),
-        RepoSnapshotErrorKind::Lock(kind) => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind)),
-            err,
-        ),
+        RepoSnapshotErrorKind::RepositoryLocked => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
+        }
+        RepoSnapshotErrorKind::RepositoryLock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Filesystem(*kind))
+        }
+        RepoSnapshotErrorKind::MountRecovery(kind) => {
+            super::super::mount::recovery_diagnostic(*kind)
+        }
+        RepoSnapshotErrorKind::Configuration(scope, kind) => {
+            super::super::config::configuration_diagnostic(kind, config_load_summary(*scope))
+        }
+        RepoSnapshotErrorKind::State(kind) => {
+            Diagnostic::new(state_code(*kind), "Could not open Gat's local state")
+        }
+        RepoSnapshotErrorKind::Lock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
+        }
         RepoSnapshotErrorKind::Snapshot(kind) => {
             let summary = match kind {
                 SnapshotFailureKind::RemoteConfiguration => {
@@ -58,46 +53,31 @@ fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> F
                     "The effective path policy configuration is invalid"
                 }
             };
-            Failure::with_source(Diagnostic::new(ErrorCode::InvalidConfig, summary), err)
+            Diagnostic::new(ErrorCode::InvalidConfig, summary)
         }
-        RepoSnapshotErrorKind::Filesystem(kind) => Failure::with_source(
-            Diagnostic::new(
-                super::super::filesystem_code(kind),
-                "Could not access repository state files",
-            ),
-            err,
+        RepoSnapshotErrorKind::Filesystem(kind) => Diagnostic::new(
+            super::super::filesystem_code(*kind),
+            "Could not access repository state files",
         ),
-        RepoSnapshotErrorKind::Cache => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::CacheUnavailable,
-                "Could not access the local object cache",
-            ),
-            err,
+        RepoSnapshotErrorKind::Cache => Diagnostic::new(
+            ErrorCode::CacheUnavailable,
+            "Could not access the local object cache",
         ),
-        RepoSnapshotErrorKind::InvalidPath => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::InvalidPath,
-                "Repository state contains an invalid path",
-            ),
-            err,
+        RepoSnapshotErrorKind::InvalidPath => Diagnostic::new(
+            ErrorCode::InvalidPath,
+            "Repository state contains an invalid path",
         ),
-        RepoSnapshotErrorKind::InvalidArgument => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "Could not resolve the repository selection",
-            ),
-            err,
+        RepoSnapshotErrorKind::InvalidArgument => Diagnostic::new(
+            ErrorCode::InvalidArgumentValue,
+            "Could not resolve the repository selection",
         ),
-        RepoSnapshotErrorKind::Conflict => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::Conflict,
-                "The desired state changed during snapshot acquisition",
-            )
-            .with_hint(super::super::desired_revision::RERUN_HINT),
-            err,
-        ),
-        RepoSnapshotErrorKind::Internal => Failure::internal(err),
-    }
+        RepoSnapshotErrorKind::Conflict => Diagnostic::new(
+            ErrorCode::Conflict,
+            "The desired state changed during snapshot acquisition",
+        )
+        .with_hint(super::super::desired_revision::RERUN_HINT),
+        RepoSnapshotErrorKind::Internal => return None,
+    })
 }
 
 #[cfg(test)]
@@ -157,7 +137,7 @@ mod tests {
                 RepositoryError::ConfigLoad {
                     scope: gat_core::config::ConfigScope::Project,
                     source: gat_io::ConfigError::Unreadable {
-                        path: SENTINEL.into(),
+                        path: "repo/gat.yaml".into(),
                         source: io(std::io::ErrorKind::Other),
                     },
                 }

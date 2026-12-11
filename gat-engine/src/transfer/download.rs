@@ -17,7 +17,7 @@
 //! miss is unknown until it is verified, so no cheaper signal can start it
 //! earlier.
 
-use super::failure::{BatchFailure, LowestFailure};
+use super::failure::{BatchFailure, LowestFailure, Severity};
 use super::in_flight::InFlight;
 use super::receive::{ReceiveObject, WorkerError, receive};
 use super::spawned::Spawned;
@@ -52,10 +52,25 @@ type Received = (usize, Result<CachePublication, WorkerError>);
 /// the caller's walk. [`Self::download`] consumes the downloader and hands it
 /// back while the pipeline runs; on the first failure it instead drains
 /// started downloads, publishes every object received so far, and returns the
-/// failure of the lowest input index, leaving nothing to finish. Otherwise
-/// call [`Self::finish`] once the walk ends, even when the walk itself
-/// failed. A downloader dropped without finishing (a panic unwinding through
-/// the caller) aborts its downloads and publishes the proofs it already
+/// [reported failure](#reported-failure), leaving nothing to finish.
+/// Otherwise call [`Self::finish`] once the walk ends, even when the walk
+/// itself failed.
+///
+/// # Reported failure
+///
+/// After a failure no object at or past the lowest failing input index is
+/// started, while every object before it still completes. The returned
+/// failure is the lowest-index local failure (see
+/// [`ReceiveError::is_remote`]) if any object failed locally, and otherwise
+/// the lowest-index remote failure. A caller that tolerates remote failures
+/// therefore never loses a local one. Which failure is reported is
+/// independent of completion order, except that a local failure past the
+/// lowest failing index is seen only when its download had already started.
+///
+/// # Dropping
+///
+/// A downloader dropped without finishing (a panic unwinding through the
+/// caller) aborts its downloads and publishes the proofs it already
 /// collected. Aborting does not undo blocking work already running: a
 /// received object can still land in the cache without a proof.
 pub struct Downloader<'op> {
@@ -105,8 +120,9 @@ impl<'op> Downloader<'op> {
     /// downloader once fewer than the in-flight limit remain admitted.
     ///
     /// # Errors
-    /// Returns the lowest-index failure, or cancellation, once started
-    /// downloads drained and received objects were published.
+    /// Returns the [reported failure](Self#reported-failure), or
+    /// cancellation, once started downloads drained and received objects
+    /// were published.
     pub fn download(mut self, object: ReceiveObject) -> Result<Self, ReceiveError> {
         let index = self.in_flight.admit(object);
         if index == 0 {
@@ -131,8 +147,8 @@ impl<'op> Downloader<'op> {
     /// Downloads every admitted object.
     ///
     /// # Errors
-    /// Returns the lowest-index failure, or cancellation; objects received
-    /// before it are still published.
+    /// Returns the [reported failure](Self#reported-failure), or
+    /// cancellation; objects received before it are still published.
     pub fn finish(mut self) -> Result<DownloadOutcome, ReceiveError> {
         self.drain();
         if self.stopping() {
@@ -355,7 +371,12 @@ impl<'op> Downloader<'op> {
     }
 
     fn record_error(&mut self, index: usize, error: ReceiveError) {
-        self.error.record(index, error);
+        let severity = if error.is_remote() {
+            Severity::Remote
+        } else {
+            Severity::Local
+        };
+        self.error.record_ranked(index, severity, error);
     }
 
     /// Releases queued admission places and persists collected proofs.
@@ -601,6 +622,96 @@ mod tests {
             errors.iter().all(|error| *error == errors[0]),
             "the lowest-index failure is reported for every limit: {errors:?}"
         );
+    }
+
+    fn remote_failure() -> WorkerError {
+        WorkerError::HashMismatch {
+            actual: Oid::from_bytes([0xab; 32]),
+        }
+    }
+
+    fn local_failure() -> WorkerError {
+        WorkerError::Cache(gat_io::CacheError::TempFileUnavailable {
+            path: std::path::PathBuf::from("objects"),
+            source: std::io::Error::other("injected cache failure"),
+        })
+    }
+
+    /// Two started downloads fail, `failures[index]` for each input index,
+    /// completing in `order`: the first completion is collected before the
+    /// second download is released, so the order is exact.
+    fn two_failed_downloads(failures: [fn() -> WorkerError; 2], order: [usize; 2]) -> ReceiveError {
+        let fixture = fixture(0);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects: Vec<_> = [0x01, 0x02]
+            .map(|tag| object(&operation, "origin", Oid::from_bytes([tag; 32])))
+            .into();
+        let mut downloader = operation.downloader(updates());
+        let mut releases = Vec::new();
+        for (object, failure) in objects.into_iter().zip(failures) {
+            let index = downloader.in_flight.admit(object);
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            downloader.spawned.spawn(async move {
+                let _ = released.await;
+                (index, Err(failure()))
+            });
+            releases.push(Some(release));
+        }
+        let [first, second] = order;
+        releases[first].take().unwrap().send(()).unwrap();
+        let (index, result) = tokio::runtime::Handle::current()
+            .block_on(downloader.spawned.next())
+            .unwrap();
+        assert_eq!(index, first, "the released download completes first");
+        downloader.received(index, result);
+        releases[second].take().unwrap().send(()).unwrap();
+        downloader.finish().unwrap_err()
+    }
+
+    /// A local failure is reported over a remote one whether it belongs to
+    /// the lower or the higher input index, and whichever completes first,
+    /// so a caller that tolerates remote failures never loses it.
+    #[test]
+    fn a_local_failure_is_reported_over_a_concurrent_remote_failure() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let remote_then_local: [fn() -> WorkerError; 2] = [remote_failure, local_failure];
+        let local_then_remote: [fn() -> WorkerError; 2] = [local_failure, remote_failure];
+        for (name, failures) in [
+            ("remote at index 0", remote_then_local),
+            ("local at index 0", local_then_remote),
+        ] {
+            for order in [[0, 1], [1, 0]] {
+                let error = two_failed_downloads(failures, order);
+                assert!(
+                    matches!(error, ReceiveError::Cache { .. }),
+                    "{name}, completion order {order:?}: {error:?}"
+                );
+                assert!(!error.is_remote());
+            }
+        }
+    }
+
+    /// With remote failures only, the lowest-index one is reported in either
+    /// completion order.
+    #[test]
+    fn remote_failures_alone_report_the_lowest_index_in_either_completion_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let lower: fn() -> WorkerError = remote_failure;
+        let higher: fn() -> WorkerError = || {
+            WorkerError::Cache(gat_io::CacheError::SourceUnreadable {
+                source: std::io::Error::other("injected remote read failure"),
+            })
+        };
+        for order in [[0, 1], [1, 0]] {
+            let error = two_failed_downloads([lower, higher], order);
+            assert!(
+                matches!(error, ReceiveError::HashMismatch { .. }),
+                "completion order {order:?}: {error:?}"
+            );
+        }
     }
 
     /// Cancellation with downloads still queued starts none of them.

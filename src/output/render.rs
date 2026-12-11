@@ -231,7 +231,7 @@ mod tests {
                     Outcome::Diff(DiffOutcome::NoChanges {
                         scope,
                         from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),
-                        to: DiffTarget::WorkingTree,
+                        to: DiffTarget::WorkingLock,
                     }),
                     Stream::Stdout,
                 ),
@@ -239,7 +239,7 @@ mod tests {
                     Outcome::Diff(DiffOutcome::Changes {
                         scope,
                         from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),
-                        to: DiffTarget::WorkingTree,
+                        to: DiffTarget::WorkingLock,
                         rows: vec![gat_command::DiffRow {
                             path: GatPath::parse_canonical("data.bin").unwrap(),
                             change: gat_command::DiffChange::Removed,

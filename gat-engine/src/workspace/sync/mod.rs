@@ -18,6 +18,7 @@
 pub(crate) mod desired_index;
 mod error;
 mod execute;
+mod follow_up;
 pub(crate) mod plan;
 #[cfg(test)]
 mod test_fixtures;
@@ -38,6 +39,7 @@ pub use error::{
     LockFailureKind, MutationAuthorityFailureKind, StateFailureKind, SyncError, SyncErrorKind,
     WorktreePathFailureKind,
 };
+pub use follow_up::sync_unresolved;
 
 use gat_io::StateStore;
 
@@ -375,14 +377,22 @@ fn sync_in_session(
     opts: &SyncOptions,
     session: crate::session::Session,
 ) -> Result<SyncOutcome> {
+    sync_from_snapshot(&mut test_operation(repo, session), opts, None)
+}
+
+/// An operation over `repo`'s current config and desired revision.
+#[cfg(test)]
+fn test_operation(
+    repo: &Repo,
+    session: crate::session::Session,
+) -> crate::operation::Operation<'_> {
     let cfg = repo.load_config().expect("load test repository config");
     let desired_revision = repo
         .current_desired_revision()
         .expect("observe test desired revision");
     let snapshot = crate::snapshot::Snapshot::new(repo.snapshot_input(cfg, desired_revision))
         .expect("build test operation snapshot");
-    let mut operation = crate::operation::Operation::new(repo, snapshot, session);
-    sync_from_snapshot(&mut operation, opts, None)
+    crate::operation::Operation::new(repo, snapshot, session)
 }
 
 fn set_phase(progress: Option<&ProgressHandle>, activity: ProgressActivity) {
@@ -473,6 +483,26 @@ fn plan_dry_run(
     Ok(outcome)
 }
 
+/// Opens the state store, refreshes its desired mirror once, and proves the
+/// mirror matches the guard's revalidated revision before any working-tree
+/// or materialized-state mutation.
+fn open_revalidated_store(
+    guard: &crate::mutation::MutationGuard<'_, '_>,
+    progress: Option<&gat_core::progress::ProgressHandle>,
+) -> Result<StateStore> {
+    // `Operation::repo` returns the operation's `&'repo Repo`, independent
+    // of the guard borrow, so the guard stays free for the identity check.
+    let repo = guard.operation().repo();
+    set_phase(progress, ProgressActivity::LoadingMaterializedState);
+    let mut store = StateStore::open(repo.layout())?;
+    set_phase(progress, ProgressActivity::LoadingTrackedState);
+    let refreshed = desired_index::refresh(repo, &mut store)?;
+    guard
+        .require_desired_identity(refreshed.desired_identity)
+        .map_err(crate::repository_state::DesiredRevisionError::from)?;
+    Ok(store)
+}
+
 /// The mutating reconciliation phase. The lock-held, revision-validated
 /// `crate::mutation::MutationGuard` is its only source of configuration,
 /// cache, and limits.
@@ -481,20 +511,8 @@ fn execute_mutating_sync(
     opts: &SyncOptions,
     progress: Option<&gat_core::progress::ProgressHandle>,
 ) -> Result<SyncOutcome> {
-    // `Operation::repo` returns the operation's `&'repo Repo`, independent
-    // of the guard borrow, so the guard stays free for the identity check.
-    let repo = guard.operation().repo();
-    set_phase(progress, ProgressActivity::LoadingMaterializedState);
-    let mut store = StateStore::open(repo.layout())?;
-
-    // Both branches below stream from the desired mirror. Refresh it once
-    // and prove it matches the guard's revalidated revision before any
-    // working-tree or materialized-state mutation.
-    set_phase(progress, ProgressActivity::LoadingTrackedState);
-    let refreshed = desired_index::refresh(repo, &mut store)?;
-    guard
-        .require_desired_identity(refreshed.desired_identity)
-        .map_err(crate::repository_state::DesiredRevisionError::from)?;
+    // Both branches below stream from the desired mirror.
+    let mut store = open_revalidated_store(guard, progress)?;
 
     let (repo, snapshot, session) = guard.operation_mut().split_for_sync();
     let cfg = snapshot.config();
@@ -586,12 +604,21 @@ fn execute_mutating_sync(
         excludes::sync_from_store_fast_path(repo, &mut store, cfg).map_err(Box::new)?;
     outcome.excludes_changed = excludes_status.changed;
     outcome.excludes_count = excludes_status.count;
-    // Only a clean, unrestricted validated sync has proven every managed
-    // path, re-establishing the ledger as trustworthy.
+    trust_proven_ledger(opts, &outcome, &mut store)?;
+    Ok(outcome)
+}
+
+/// Marks a rebuilt ledger trustworthy again: only a clean, unrestricted
+/// validated sync has proven every managed path.
+fn trust_proven_ledger(
+    opts: &SyncOptions,
+    outcome: &SyncOutcome,
+    store: &mut StateStore,
+) -> Result<()> {
     if opts.selection.is_unrestricted() && outcome.is_clean() && store.validation_required() {
         store.set_validation_required(false)?;
     }
-    Ok(outcome)
+    Ok(())
 }
 
 /// Instrumentation for the trust-state dirty-row cursor.
@@ -1173,17 +1200,14 @@ mod tests {
         // A cache-path ELOOP is a verification/planner error, before the second
         // action ever reaches the execution sink.
         std::os::unix::fs::symlink(parent.file_name().unwrap(), parent).unwrap();
-        let cfg = repo.load_config().unwrap();
-        let revision = repo.current_desired_revision().unwrap();
-        let snapshot = crate::snapshot::Snapshot::new(repo.snapshot_input(cfg, revision)).unwrap();
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(1).unwrap();
-        let mut operation = crate::operation::Operation::new(
+        let error = sync_in_session(
             &repo,
-            snapshot,
+            &SyncOptions::default(),
             crate::session::Session::with_limits(limits),
-        );
-        let error = sync_from_snapshot(&mut operation, &SyncOptions::default(), None).unwrap_err();
+        )
+        .unwrap_err();
         assert!(matches!(error.kind(), SyncErrorKind::Cache(_)));
         assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"first");
         let materialized = crate::repository_mutation::load_materialized_for_test(&repo).unwrap();

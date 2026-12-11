@@ -12,7 +12,7 @@ Save <Tooltip tip="A named root path plus optional include and exclude glob patt
 configuration only; they do not fetch files, sync the working tree, or change tracking.
 
 Creation requires `--path`, `--include`, or `--exclude`. To save an unrestricted
-selection, make that choice explicit:
+selection, make that choice explicit from the repository root:
 
 ```sh
 gat selection add all --local --path .
@@ -29,7 +29,8 @@ A filter that currently matches no tracked paths is still valid. Preview it with
   default, supported commands select the whole repository.
 </Note>
 
-Paths start at the repository root; patterns start at the selected path.
+Paths start at the current directory and are saved relative to the repository
+root; patterns start at the selected path.
 Exclusions win. Named and inline selectors cannot be combined.
 [Mount source filters](/concepts/path-selection#mount-selection) are independent.
 
@@ -100,7 +101,7 @@ Options:
 
 ## gat selection add
 
-Save a complete definition with at least one of `--path`, `--include`, or `--exclude`. Use `--path .` for all tracked paths. Adding a selection never chooses a default.
+Save a complete definition with at least one of `--path`, `--include`, or `--exclude`. Use `--path .` from the repository root for all tracked paths. Adding a selection never chooses a default.
 
 ### Usage
 
@@ -122,39 +123,49 @@ Options:
           Show all rows and complete details
 
       --path <PATH>
-          Select this file or subtree. Any explicit --path, --include, or
-          --exclude replaces the complete configured selection. Use --path . for
-          the whole repository. For mount add, omission selects the source root;
-          repository selection defaults never apply to mounts
+          Select this file or subtree
+
+          When selecting from this repository, the path is relative to the
+          current directory, like Git, and is stored and displayed relative to
+          the repository root: `--path .` selects the current directory (the
+          whole repository when run from its root). Any explicit `--path`,
+          `--include`, or `--exclude` replaces the complete configured
+          selection.
 
       --include <INCLUDE>
-          Glob pattern (matched relative to `--path`) selecting which paths to
-          include. Repeatable. Component-aware: `*.bin` matches only immediate
-          children, while `**/*.bin` matches recursively. Empty means everything
-          under `--path`
+          Include paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Component-aware: `*.bin` matches only
+          immediate children, while `**/*.bin` matches recursively. Empty means
+          everything under `--path`.
 
       --exclude <EXCLUDE>
-          Glob pattern (matched relative to `--path`) excluded from `--include`
+          Exclude paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Excludes from the `--include` matches
           (or from everything under `--path`, if `--include` is empty).
-          Repeatable. Component-aware like `--include`; exclude always wins over
-          include
+          Component-aware like `--include`; exclude always wins over include.
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
 
-Use --path . to save an unrestricted selection (all tracked paths).
+Use `--path .` from the repository root to save an unrestricted selection (all
+tracked paths).
 ```
 
 </Accordion>
@@ -209,16 +220,19 @@ Options:
           Remove this scope's default pointer and restore inheritance
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -303,19 +317,22 @@ Arguments:
 
 Options:
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
   -o, --full-output
           Show all rows and complete details
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -392,7 +409,10 @@ Options:
           Show all rows and complete details
 
       --path <PATH>
-          New literal repository-root-relative path
+          New path, relative to the current directory
+
+          Saved relative to the repository root. `--path .` selects the current
+          directory (the whole repository when run from its root).
 
       --include <INCLUDE>
           Replace include patterns, relative to the saved path
@@ -407,16 +427,19 @@ Options:
           Remove all saved exclusions
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')

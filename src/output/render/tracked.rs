@@ -331,7 +331,7 @@ const fn diff_row_metadata(change: &gat_command::DiffChange) -> (rows::ListStatu
 fn diff_target_label(target: &DiffTarget) -> &str {
     match target {
         DiffTarget::Revision(revision) => revision.as_str(),
-        DiffTarget::WorkingTree => "working tree",
+        DiffTarget::WorkingLock => "working lock",
     }
 }
 
@@ -645,7 +645,7 @@ mod tests {
                 Outcome::Diff(DiffOutcome::Changes {
                     scope: gat_command::SelectionScope::Unrestricted,
                     from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),
-                    to: DiffTarget::WorkingTree,
+                    to: DiffTarget::WorkingLock,
                     rows: vec![gat_command::DiffRow {
                         path: GatPath::parse_canonical("data.bin").unwrap(),
                         change,

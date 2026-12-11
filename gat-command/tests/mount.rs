@@ -40,9 +40,7 @@ fn source_repo(entries: &[(&str, char)]) -> tempfile::TempDir {
     // Consumers need a committed source snapshot, not intermediate history.
     let dir = test_support_git::empty_git_repo();
     std::fs::write(dir.path().join("README"), "fixture").unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(dir.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(dir.path());
     repo.save_lock(&Lock {
         entries: entries
             .iter()
@@ -91,9 +89,7 @@ fn desired_paths(repo: &Repository) -> Vec<GatPath> {
 fn add_show_list_update_and_remove_share_the_authoritative_path() {
     let source = source_repo(&[("a.bin", 'a'), ("nested/b.bin", 'b')]);
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
 
     let added = mount(
         &repo,
@@ -187,9 +183,7 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
     use gat_core::globs::GatGlobPattern;
     let source = source_repo(&[("a.bin", 'a'), ("other.txt", 'b'), ("nested/b.bin", 'c')]);
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     let mut request = add_fields(source.path(), Some("vendor"), ConfigScope::Project);
     request
         .include
@@ -267,9 +261,7 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
     commit_all(&source_path, "source lock");
 
     let inferred_dir = git_repo();
-    let inferred_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(inferred_dir.path().to_path_buf());
+    let inferred_repo = gat_engine::test_support::repository(inferred_dir.path());
     let outcome = mount(
         &inferred_repo,
         add_request(&source_path, None, ConfigScope::Project),
@@ -282,9 +274,7 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
     ));
 
     let explicit_dir = git_repo();
-    let explicit_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(explicit_dir.path().to_path_buf());
+    let explicit_repo = gat_engine::test_support::repository(explicit_dir.path());
     let outcome = mount(
         &explicit_repo,
         add_request(&source_path, Some("chosen"), ConfigScope::Project),
@@ -301,9 +291,7 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
 fn add_rejects_root_owned_rows_without_mutating_config() {
     let source = source_repo(&[("asset.bin", 'd')]);
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     repo.save_lock(&Lock {
         entries: vec![Entry {
             path: gp("vendor/local.bin"),
@@ -336,9 +324,7 @@ fn add_rejects_root_owned_rows_without_mutating_config() {
 fn scope_precedence_errors_remain_typed_through_the_public_command() {
     let source = source_repo(&[("asset.bin", 'f')]);
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     let name = MountName::from_string("vendor".to_string());
     let mut project = Config::default();
     project
@@ -412,9 +398,7 @@ fn scope_precedence_errors_remain_typed_through_the_public_command() {
 #[test]
 fn invalid_additions_fail_before_preparing_the_source() {
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     let mut local = Config::default();
     local.mounts.by_name.insert(
         MountName::from_string("vendor".to_string()),
@@ -441,9 +425,7 @@ fn invalid_additions_fail_before_preparing_the_source() {
 #[test]
 fn invalid_updates_fail_before_preparing_the_source() {
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     let name = MountName::from_string("vendor".to_string());
     let mut project = Config::default();
     let mut local = Config::default();
@@ -511,9 +493,7 @@ fn invalid_updates_fail_before_preparing_the_source() {
 #[test]
 fn malformed_effective_mounts_fail_without_touching_desired_rows() {
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     let mut project = Config::default();
     project.mounts.by_name.insert(
         MountName::from_string("parent".to_string()),
@@ -539,9 +519,7 @@ fn malformed_effective_mounts_fail_without_touching_desired_rows() {
 fn detach_only_removes_configuration_but_preserves_owned_rows() {
     let source = source_repo(&[("asset.bin", '1')]);
     let destination = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(destination.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(destination.path());
     mount(
         &repo,
         add_request(source.path(), Some("vendor"), ConfigScope::Project),
@@ -580,9 +558,7 @@ fn detach_only_removes_configuration_but_preserves_owned_rows() {
 #[test]
 fn automatic_setup_imports_reuses_and_can_be_skipped() {
     let source = source_repo(&[("asset.bin", '2')]);
-    let source_repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(source.path().to_path_buf());
+    let source_repo = gat_engine::test_support::repository(source.path());
     let remote = RemoteName::from_string("archive".to_string());
     let mut source_config = Config::default();
     source_config.remotes.default = Some(remote.clone());
@@ -606,9 +582,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
         (None, true, "archive"),
     ] {
         let destination = git_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(destination.path().to_path_buf());
+        let repo = gat_engine::test_support::repository(destination.path());
         if let Some(name) = existing_name {
             let mut config = Config::default();
             config.remotes.by_name.insert(

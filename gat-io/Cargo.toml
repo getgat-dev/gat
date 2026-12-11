@@ -38,10 +38,11 @@ bytes = "1"
 futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "layers-concurrent-limit"] }
+# Classifies opendal's request-signing failures (e.g. missing credentials) by
+# their typed kind, never by message text.
+reqsign-core.workspace = true
 url.workspace = true
 gix.workspace = true
-gix-config = "0.61"
-gix-lock = "25"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

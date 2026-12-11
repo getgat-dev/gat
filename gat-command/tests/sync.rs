@@ -5,9 +5,7 @@ use gat_engine::Repository;
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let tmp = test_support_git::empty_git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     (tmp, repo)
 }
 

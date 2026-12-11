@@ -1,6 +1,7 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
 use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
+use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
@@ -11,7 +12,9 @@ use gat_engine::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoveRequest {
-    pub paths: Vec<GatSubpath>,
+    /// Resolved arguments: a tracked path or subtree, or a wildcard when
+    /// nothing is tracked at that literal path.
+    pub paths: Vec<Pathspec>,
     pub cached: bool,
 }
 
@@ -75,21 +78,27 @@ pub fn remove(
             |task| -> Result<RemovalPlan> {
                 task.set_activity(ProgressActivity::ClassifyingSelectors);
                 let mut selectors = Vec::with_capacity(request.paths.len());
-                for scope in request.paths {
-                    let path = match scope {
+                for spec in &request.paths {
+                    let path = match spec.path() {
                         GatSubpath::Root => {
                             selectors.push(RemoveSelector::Root);
                             continue;
                         }
                         GatSubpath::Path(path) => path,
                     };
-                    let is_glob = gat_core::globs::has_glob_metacharacters(path.as_str())
-                        && !desired.desired_any_subtree(&path).map_err(Box::new)?;
-                    let selector = if is_glob {
-                        RemoveSelector::Glob(GatGlobPattern::from_path(&path)?)
+                    // A tracked literal wins over the pattern it also spells.
+                    let glob = if spec.has_wildcard()
+                        && !desired.desired_any_subtree(path).map_err(Box::new)?
+                    {
+                        spec.wildcard()?
                     } else {
-                        assert_root_owned(&policy, &path)?;
-                        RemoveSelector::Prefix(path)
+                        None
+                    };
+                    let selector = if let Some(glob) = glob {
+                        RemoveSelector::Glob(glob)
+                    } else {
+                        assert_root_owned(&policy, path)?;
+                        RemoveSelector::Prefix(path.clone())
                     };
                     selectors.push(selector);
                 }

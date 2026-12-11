@@ -51,6 +51,20 @@ pub enum ReceiveError {
 }
 
 impl ReceiveError {
+    /// Whether the failure lies with a remote (opening or reading it, or
+    /// bytes it served that do not match their OID) rather than with local
+    /// state such as the cache, or with cancellation. A best-effort caller
+    /// may ignore remote failures; every other failure must propagate.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        match self {
+            Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
+            Self::Identity(_) | Self::Cancelled | Self::Cache { .. } | Self::TaskFailed { .. } => {
+                false
+            }
+        }
+    }
+
     /// A failure to open the remote `object` is routed to.
     pub(super) fn remote_open(
         catalog: &RemoteCatalog,

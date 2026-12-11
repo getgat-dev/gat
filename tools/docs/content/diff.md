@@ -1,7 +1,8 @@
 Compare tracked paths and content IDs across <Tooltip tip="Git commit identifiers such as a branch, tag, commit hash, or HEAD~2. Gat reads the lock at each selected commit to compare file versions." cta="Resolve ambiguous names" href="/concepts/history-selection#when-a-branch-and-tag-share-a-name">revisions</Tooltip>.
 This shows which file versions changed, not differences within binary contents.
-When comparing the current lock, run {{command:add}} first to include unrecorded
-file edits. Mount-owned entries show their mount name.
+With fewer than two revisions, the right side is the working lock: the current
+`gat.lock` on disk, shown as `working lock`. Diff never reads working files; run
+{{command:add}} first to include unrecorded edits, or `gat sync --dry-run` to find them. Mount-owned entries show their mount name.
 
 | Revisions supplied | Comparison |
 | --- | --- |

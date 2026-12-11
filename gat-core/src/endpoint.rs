@@ -6,8 +6,70 @@
 //!
 //! The I/O layer expands templates when validating or opening a remote;
 //! this type preserves the configured text without resolving it.
+//!
+//! [`RemoteScheme`] is the one definition of the remote schemes gat
+//! supports.
 
 use std::fmt;
+
+/// A remote storage provider gat supports, named by its URL scheme.
+///
+/// This is gat's own allowlist: a URL whose scheme is not listed here is
+/// rejected before it reaches the storage backend, so enabling another
+/// backend feature never implicitly makes its scheme a supported remote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteScheme {
+    /// `file://` local or mounted directories.
+    File,
+    /// `s3://` Amazon S3 and S3-compatible services.
+    S3,
+    /// `azblob://` Azure Blob Storage.
+    Azblob,
+    /// `gcs://` Google Cloud Storage.
+    Gcs,
+    /// `oss://` Alibaba Cloud Object Storage Service.
+    Oss,
+}
+
+impl RemoteScheme {
+    /// Every supported scheme, in documentation order.
+    pub const ALL: [Self; 5] = [Self::File, Self::S3, Self::Azblob, Self::Gcs, Self::Oss];
+
+    /// The scheme exactly as written before `:` in a remote URL.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::S3 => "s3",
+            Self::Azblob => "azblob",
+            Self::Gcs => "gcs",
+            Self::Oss => "oss",
+        }
+    }
+
+    /// The supported scheme an expanded remote URL names before its first
+    /// `:`, matched exactly as written. `None` when the URL has no scheme
+    /// separator or names any other scheme.
+    #[must_use]
+    pub fn of_url(url: &str) -> Option<Self> {
+        let (name, _) = url.split_once(':')?;
+        Self::ALL.into_iter().find(|scheme| scheme.as_str() == name)
+    }
+}
+
+/// What a [`RemoteUrlTemplate`]'s configured text says about its scheme,
+/// without reading the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateScheme {
+    /// The literal text names this supported scheme.
+    Supported(RemoteScheme),
+    /// The literal text names no supported scheme: it is missing,
+    /// misspelled, or not one gat supports.
+    Unsupported,
+    /// A `${VAR}` reference forms part of the scheme, so it is known only
+    /// after expansion.
+    Deferred,
+}
 
 /// A configured object-storage remote's endpoint, exactly as written in
 /// `gat.yaml`/passed to `gat remote add`/`gat remote update` -- still
@@ -29,6 +91,29 @@ impl RemoteUrlTemplate {
     #[must_use]
     pub fn as_template_str(&self) -> &str {
         &self.0
+    }
+
+    /// The scheme the configured text names, read without expansion: a
+    /// `${VAR}` reference before the first `:` (or anywhere, when there is
+    /// no `:`) defers it to expansion.
+    #[must_use]
+    pub fn scheme(&self) -> TemplateScheme {
+        let head = self
+            .0
+            .split_once(':')
+            .map_or(self.0.as_str(), |(head, _)| head);
+        let deferred = head.contains('$')
+            && tokenize_template(head).is_ok_and(|tokens| {
+                tokens
+                    .iter()
+                    .any(|token| matches!(token, TemplateToken::Reference(_)))
+            });
+        if deferred {
+            TemplateScheme::Deferred
+        } else {
+            RemoteScheme::of_url(&self.0)
+                .map_or(TemplateScheme::Unsupported, TemplateScheme::Supported)
+        }
     }
 }
 
@@ -165,6 +250,50 @@ mod tests {
         assert_eq!(json, "\"s3://bucket/${PREFIX}\"");
         let round_tripped: RemoteUrlTemplate = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, template);
+    }
+
+    #[test]
+    fn remote_scheme_round_trips_every_supported_name_exactly() {
+        for scheme in RemoteScheme::ALL {
+            let url = format!("{}://bucket/root", scheme.as_str());
+            assert_eq!(RemoteScheme::of_url(&url), Some(scheme), "{url}");
+        }
+        for url in [
+            "ftp://host/path",
+            "S3://bucket",
+            "s3s://bucket",
+            "just-a-path",
+            "",
+        ] {
+            assert_eq!(RemoteScheme::of_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn template_scheme_is_read_without_expansion_and_deferred_only_for_references() {
+        for (template, expected) in [
+            (
+                "s3://${BUCKET}/root?region=${REGION}",
+                TemplateScheme::Supported(RemoteScheme::S3),
+            ),
+            (
+                "azblob://container?endpoint=${ENDPOINT}",
+                TemplateScheme::Supported(RemoteScheme::Azblob),
+            ),
+            ("${REMOTE}", TemplateScheme::Deferred),
+            ("${SCHEME}://bucket", TemplateScheme::Deferred),
+            ("s3${SUFFIX}://bucket", TemplateScheme::Deferred),
+            ("$${SCHEME}://bucket", TemplateScheme::Unsupported),
+            ("${UNTERMINATED://bucket", TemplateScheme::Unsupported),
+            ("ftp://host", TemplateScheme::Unsupported),
+            ("no-scheme", TemplateScheme::Unsupported),
+        ] {
+            assert_eq!(
+                RemoteUrlTemplate::from(template).scheme(),
+                expected,
+                "{template}"
+            );
+        }
     }
 
     #[test]

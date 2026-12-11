@@ -116,11 +116,7 @@ pub enum GcError {
     #[error("garbage collection cancelled")]
     Cancelled,
     #[error("could not initialize remote for garbage collection")]
-    RemoteOpen {
-        remote_name: RemoteName,
-        #[source]
-        source: crate::remote_session::RemoteSessionError,
-    },
+    RemoteOpen(#[source] crate::remote_session::RemoteSessionError),
     #[error("remote deletion requires explicit unsafe acknowledgement")]
     RemoteDeletionRequiresUnsafe,
     #[error(transparent)]
@@ -522,12 +518,7 @@ fn gc_remote_with_limits(
     let remote =
         RemoteSession::with_request_budget(request_budget, repo.inputs.templates(), network)
             .open(&catalog, remote_id, Some(&listing.handle()))
-            .map_err(|source| GcError::RemoteOpen {
-                remote_name: catalog
-                    .remote_name(remote_id)
-                    .expect("remote resolved in this catalog"),
-                source,
-            })?;
+            .map_err(GcError::RemoteOpen)?;
     let executor = crate::remote_executor::RemoteExecutor::with_cancellation(
         crate::limits::ExecutionLimits::from_network(network).remote,
         repo.cancellation.clone(),

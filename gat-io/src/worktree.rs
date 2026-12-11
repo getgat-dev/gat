@@ -5,7 +5,7 @@ use crate::file_state::{
     IdentityCheck, StatProof, check_known_oid, observe_regular_file_no_follow,
 };
 use gat_core::config::MaterializationStrategy;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use std::collections::HashSet;
@@ -47,11 +47,28 @@ type PathResult<T> = std::result::Result<T, WorktreePathError>;
 #[derive(Clone, Copy)]
 pub struct WorktreeClient<'root> {
     root: &'root Path,
+    /// The directory the invocation runs in, or `None` at the root. Pruning
+    /// never removes it, as Git never removes the directory a command runs in.
+    working_directory: Option<&'root GatPath>,
 }
 
 impl<'root> WorktreeClient<'root> {
+    /// A capability for an invocation running at the root.
     pub(crate) const fn new(root: &'root Path) -> Self {
-        Self { root }
+        Self {
+            root,
+            working_directory: None,
+        }
+    }
+
+    /// This capability for an invocation running in `working_directory`,
+    /// which pruning keeps.
+    #[must_use]
+    pub const fn in_directory(self, working_directory: &'root GatSubpath) -> Self {
+        Self {
+            working_directory: working_directory.as_path(),
+            ..self
+        }
     }
 
     pub fn inspect(&self, path: &GatPath) -> PathResult<EntryKind> {
@@ -96,7 +113,7 @@ impl<'root> WorktreeClient<'root> {
     /// before returning the first input-order error, if any; a failure skips
     /// pruning and may leave a partially removed worktree.
     pub fn remove_and_prune(&self, paths: &[GatPath]) -> Result<(), RemovePathError> {
-        remove_and_prune(self.root, paths)
+        remove_and_prune(self.root, self.working_directory, paths)
     }
 
     pub fn file_status(
@@ -165,8 +182,12 @@ impl<'root> WorktreeClient<'root> {
     /// Read-only preview of whether removing exactly `removed` and pruning
     /// what that empties would clear the directory at `path`. Like
     /// [`Self::prune`], only a directory that contained a removed file is
-    /// pruned, so an untouched empty directory stays in the way.
+    /// pruned, so an untouched empty directory stays in the way. With nothing
+    /// removed, nothing can clear it, and the directory is not read.
     pub fn directory_clears(&self, path: &GatPath, removed: &[GatPath]) -> PathResult<bool> {
+        if removed.is_empty() {
+            return Ok(false);
+        }
         let removed = removed.iter().map(GatPath::as_str).collect();
         let dest = resolve_worktree_path(self.root, path)?;
         directory_clears(&dest, path.as_str(), &removed)
@@ -181,7 +202,11 @@ impl<'root> WorktreeClient<'root> {
     }
 
     pub fn prune(&self, removed: &[RemovalReceipt]) -> Result<(), PruneError> {
-        prune_touched_ancestor_dirs(self.root, removed.iter().map(|receipt| &receipt.path))
+        prune_touched_ancestor_dirs(
+            self.root,
+            self.working_directory,
+            removed.iter().map(|receipt| &receipt.path),
+        )
     }
 }
 
@@ -578,7 +603,11 @@ pub enum RemovePathError {
     Prune(#[from] PruneError),
 }
 
-fn remove_and_prune(root: &Path, paths: &[GatPath]) -> Result<(), RemovePathError> {
+fn remove_and_prune(
+    root: &Path,
+    working_directory: Option<&GatPath>,
+    paths: &[GatPath],
+) -> Result<(), RemovePathError> {
     use rayon::prelude::*;
 
     // Complete physical work before pruning; retain input-order error selection.
@@ -597,7 +626,7 @@ fn remove_and_prune(root: &Path, paths: &[GatPath]) -> Result<(), RemovePathErro
     for result in results {
         deleted.extend(result?);
     }
-    prune_touched_ancestor_dirs(root, deleted)?;
+    prune_touched_ancestor_dirs(root, working_directory, deleted)?;
     Ok(())
 }
 
@@ -644,9 +673,14 @@ pub mod test_support {
 }
 
 /// Removes the now-empty ancestor directories of `deleted` paths, deepest
-/// first, below `root`. A non-empty directory blocks its own ancestors.
+/// first, below `root`. A non-empty directory blocks its own ancestors, and
+/// so does `working_directory`, which is never removed. The working
+/// directory is matched without regard to letter case: on a case-insensitive
+/// filesystem its spelling may differ from the tracked path's, and on a
+/// case-sensitive one the worst outcome is an empty directory left behind.
 fn prune_touched_ancestor_dirs<'path>(
     root: &Path,
+    working_directory: Option<&GatPath>,
     deleted: impl IntoIterator<Item = &'path GatPath>,
 ) -> Result<(), PruneError> {
     let mut candidates = HashSet::new();
@@ -662,9 +696,14 @@ fn prune_touched_ancestor_dirs<'path>(
     let mut ordered: Vec<&str> = candidates.into_iter().collect();
     ordered.sort_by_cached_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
 
+    let kept = working_directory.map(|kept| kept.as_str().to_lowercase());
     let mut blocked = HashSet::new();
     for dir in ordered {
-        if blocked.contains(dir) {
+        if blocked.contains(dir)
+            || kept
+                .as_ref()
+                .is_some_and(|kept| dir.chars().flat_map(char::to_lowercase).eq(kept.chars()))
+        {
             blocked.extend(canonical_parent(dir));
             continue;
         }
@@ -1717,6 +1756,60 @@ mod tests {
             b"user data"
         );
         assert!(!root.path().join("vacated").exists());
+    }
+
+    #[test]
+    fn pruning_keeps_the_current_directory_and_removes_emptied_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("data/here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        for file in ["data/here/file", "data/here/nested/file", "data/gone/file"] {
+            let file = root.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"managed").unwrap();
+        }
+
+        client
+            .remove_and_prune(&[
+                path("data/here/file"),
+                path("data/here/nested/file"),
+                path("data/gone/file"),
+            ])
+            .unwrap();
+
+        assert!(root.path().join("data/here").is_dir());
+        assert!(!root.path().join("data/here/nested").exists());
+        assert!(!root.path().join("data/gone").exists());
+    }
+
+    /// A case-insensitive filesystem lets the invocation spell its directory
+    /// differently from the tracked path.
+    #[test]
+    fn pruning_keeps_a_current_directory_spelled_in_another_case() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("Data/Here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        std::fs::create_dir_all(root.path().join("data/here")).unwrap();
+        std::fs::write(root.path().join("data/here/file"), b"managed").unwrap();
+
+        client.remove_and_prune(&[path("data/here/file")]).unwrap();
+
+        assert!(root.path().join("data/here").is_dir());
+    }
+
+    #[test]
+    fn receipt_pruning_keeps_the_current_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        std::fs::create_dir_all(root.path().join("here/nested")).unwrap();
+        std::fs::write(root.path().join("here/nested/file"), b"managed").unwrap();
+
+        let removed = client.remove(&path("here/nested/file")).unwrap().unwrap();
+        client.prune(&[removed]).unwrap();
+
+        assert!(root.path().join("here").is_dir());
+        assert!(!root.path().join("here/nested").exists());
     }
 
     #[test]

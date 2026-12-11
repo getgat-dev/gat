@@ -627,16 +627,8 @@ fn sync_fetch_writes_objects_fetched_before_a_failure() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    track_unpushed(&repo, tmp.path(), "unpushed.bin");
     let root = cache_root(&repo);
-    let unpushed = root.writer().ingest(&b"unpushed"[..]).unwrap().0.oid;
-    root.make_object_writable_for_test(&unpushed).unwrap();
-    std::fs::remove_file(root.object_path_for_test(&unpushed)).unwrap();
-    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    lock.upsert(
-        gat_core::lexical_path::GatPath::parse_canonical("unpushed.bin").unwrap(),
-        unpushed,
-    );
-    repo.save_lock(&lock).unwrap();
 
     let result = gat_command::sync(
         &repo,
@@ -686,6 +678,216 @@ fn hook_auto_fetch_propagates_local_cache_failures() {
         panic!("expected a local fetch failure, got {result:?}");
     };
     assert!(!error.is_remote_failure(), "{error:?}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"new"
+    );
+}
+
+/// Adds a cached object at `path` to `gat.lock`, then evicts it from the
+/// cache without ever pushing it, so fetching it fails at the remote.
+fn track_unpushed(repo: &Repo, dir: &Path, path: &str) -> gat_core::oid::Oid {
+    let root = cache_root(repo);
+    let unpushed = root.writer().ingest(&b"unpushed"[..]).unwrap().0.oid;
+    root.make_object_writable_for_test(&unpushed).unwrap();
+    std::fs::remove_file(root.object_path_for_test(&unpushed)).unwrap();
+    let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
+        unpushed,
+    );
+    repo.save_lock(&lock).unwrap();
+    unpushed
+}
+
+/// A hook fetching two objects at once, one the remote lacks and one the
+/// cache cannot store, fails with the local failure whichever object has
+/// the lower index; a remote failure never hides it.
+#[cfg(unix)]
+#[test]
+fn hook_auto_fetch_propagates_a_local_failure_beside_a_remote_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+    common::enter_remote_runtime!();
+    // Missing objects are fetched in path order: `a-` sorts before and `z-`
+    // after `tracked.bin`, whose object the cache cannot store.
+    for unpushed_path in ["a-unpushed.bin", "z-unpushed.bin"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+        track_unpushed(&repo, tmp.path(), unpushed_path);
+        let shard = cache_root(&repo)
+            .object_path_for_test(&old)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
+        let result = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress);
+        set_mode(0o755);
+
+        let Err(SyncError::Fetch(error)) = result else {
+            panic!("{unpushed_path}: expected a local fetch failure, got {result:?}");
+        };
+        assert!(
+            matches!(
+                *error,
+                gat_command::FetchError::Download(gat_engine::ReceiveError::Cache { .. })
+            ),
+            "{unpushed_path}: {error:?}"
+        );
+    }
+}
+
+/// The remote-only counterpart: an object the remote lacks does not fail
+/// the hook, which still writes the object fetched beside it and reports
+/// the one still missing.
+#[test]
+fn hook_auto_fetch_ignores_a_remote_failure_beside_a_successful_download() {
+    common::enter_remote_runtime!();
+    for unpushed_path in ["a-unpushed.bin", "z-unpushed.bin"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let (_remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+        let unpushed = track_unpushed(&repo, tmp.path(), unpushed_path);
+
+        let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+
+        assert_eq!(hooked.fetched, 1, "{unpushed_path}");
+        assert_eq!(
+            hooked.outcome.missing,
+            vec![(
+                gat_core::lexical_path::GatPath::parse_canonical(unpushed_path).unwrap(),
+                unpushed
+            )]
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+            b"old",
+            "{unpushed_path}"
+        );
+    }
+}
+
+const UNCHANGED_FILES: usize = 60;
+
+/// [`checkout_needing_one_uncached_object`] among many unchanged files, one
+/// of them locally edited (a conflict), plus a desired path that a directory
+/// of unmanaged data occupies (an obstruction). Returns the remote, the
+/// object `tracked.bin` needs, and how many paths are tracked.
+fn large_checkout_needing_one_uncached_object(
+    dir: &Path,
+    repo: &Repo,
+) -> (tempfile::TempDir, gat_core::oid::Oid, usize) {
+    std::fs::create_dir(dir.join("files")).unwrap();
+    let files: Vec<_> = (0..UNCHANGED_FILES)
+        .map(|index| {
+            let file = PathBuf::from(format!("files/{index:03}.bin"));
+            std::fs::write(dir.join(&file), format!("unchanged {index}")).unwrap();
+            file
+        })
+        .collect();
+    add(repo, &files, &NoopProgress).unwrap();
+    let (remote, old, _) = checkout_needing_one_uncached_object(dir, repo);
+    std::fs::write(dir.join("files/000.bin"), b"edited").unwrap();
+    let blocked = cache_root(repo)
+        .writer()
+        .ingest(&b"blocked"[..])
+        .unwrap()
+        .0
+        .oid;
+    let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("blocked.bin").unwrap(),
+        blocked,
+    );
+    repo.save_lock(&lock).unwrap();
+    std::fs::create_dir(dir.join("blocked.bin")).unwrap();
+    std::fs::write(dir.join("blocked.bin/unmanaged"), b"data").unwrap();
+    (remote, old, lock.entries.len())
+}
+
+fn assert_first_pass_unresolved_paths_survive(outcome: &gat_engine::SyncOutcome) {
+    assert_eq!(
+        outcome.conflicts,
+        vec![gat_core::lexical_path::GatPath::parse_canonical("files/000.bin").unwrap()]
+    );
+    assert_eq!(
+        outcome.obstructed,
+        vec![(
+            gat_core::lexical_path::GatPath::parse_canonical("blocked.bin").unwrap(),
+            gat_engine::SyncObstruction::Directory
+        )]
+    );
+}
+
+/// A hook that fetches one object validates every tracked path once, then
+/// only the path that waited for the object, and reports the first pass's
+/// conflict and obstruction once each.
+#[test]
+fn hook_follow_up_inspects_only_the_path_whose_object_was_fetched() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, _, tracked) = large_checkout_needing_one_uncached_object(tmp.path(), &repo);
+
+    let before = gat_io::worktree_test_support::status_probes();
+    let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+    let probes = gat_io::worktree_test_support::status_probes() - before;
+
+    assert_eq!(
+        probes,
+        tracked + 1,
+        "one pass over the selection, then one path"
+    );
+    assert_eq!(hooked.fetched, 1);
+    assert_eq!(hooked.outcome.replaced, 1);
+    assert_eq!(hooked.outcome.materialized, 0);
+    assert!(hooked.outcome.missing.is_empty() && hooked.outcome.corrupted.is_empty());
+    assert_first_pass_unresolved_paths_survive(&hooked.outcome);
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
+}
+
+/// When the hook's fetch fails at the remote, the follow-up finds the object
+/// still missing and the report is the first pass's.
+#[test]
+fn hook_follow_up_after_a_failed_fetch_reports_the_first_pass() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (remote, old, tracked) = large_checkout_needing_one_uncached_object(tmp.path(), &repo);
+    drop(remote);
+
+    let before = gat_io::worktree_test_support::status_probes();
+    let hooked = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress).unwrap();
+    let probes = gat_io::worktree_test_support::status_probes() - before;
+
+    assert_eq!(probes, tracked + 1);
+    assert_eq!(hooked.fetched, 0);
+    assert_eq!(
+        (
+            hooked.outcome.materialized,
+            hooked.outcome.replaced,
+            hooked.outcome.removed
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        hooked.outcome.missing,
+        vec![(
+            gat_core::lexical_path::GatPath::parse_canonical("tracked.bin").unwrap(),
+            old
+        )]
+    );
+    assert_first_pass_unresolved_paths_survive(&hooked.outcome);
     assert_eq!(
         std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
         b"new"

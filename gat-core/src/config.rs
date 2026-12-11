@@ -166,6 +166,148 @@ impl From<crate::git_ignore::GitIgnorePatternError> for ConfigError {
     }
 }
 
+/// One step in a [`ConfigKeyPath`]: a mapping key or a list index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigKeySegment {
+    /// A mapping key exactly as authored in the document.
+    Key(String),
+    /// A zero-based list position.
+    Index(usize),
+}
+
+/// The location of a value inside a `gat.yaml` document, such as
+/// `remotes.origin.url` or `git.ignore_patterns[0]`. Key segments are
+/// user-authored document text, not validated identifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigKeyPath {
+    segments: Vec<ConfigKeySegment>,
+}
+
+impl ConfigKeyPath {
+    /// Builds a path from segments, outermost first.
+    #[must_use]
+    pub const fn from_segments(segments: Vec<ConfigKeySegment>) -> Self {
+        Self { segments }
+    }
+
+    /// `<namespace>.<name>`: one named entry of a resource section.
+    #[must_use]
+    pub fn resource(resource: crate::config_keys::ConfigResource, name: &str) -> Self {
+        Self::from_keys([resource.namespace(), name])
+    }
+
+    /// `<namespace>.<name>.<field>`: one field of a named entry.
+    #[must_use]
+    pub fn resource_field(field: crate::config_keys::ResourceField, name: &str) -> Self {
+        Self::from_keys([field.resource().namespace(), name, field.name()])
+    }
+
+    /// The document key of a setting.
+    #[must_use]
+    pub fn setting(key: crate::settings::SettingKey) -> Self {
+        Self::from_keys(key.as_str().split('.'))
+    }
+
+    /// A path of plain keys, outermost first.
+    #[must_use]
+    pub fn from_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::from_segments(
+            keys.into_iter()
+                .map(|key| ConfigKeySegment::Key(key.to_owned()))
+                .collect(),
+        )
+    }
+
+    #[must_use]
+    pub fn segments(&self) -> &[ConfigKeySegment] {
+        &self.segments
+    }
+
+    /// Whether this path names the whole document rather than one value.
+    #[must_use]
+    pub const fn is_root(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// The conventional `a.b[0].c` spelling used by `gat config`.
+    #[must_use]
+    pub fn dotted(&self) -> String {
+        let mut out = String::new();
+        for segment in &self.segments {
+            match segment {
+                ConfigKeySegment::Key(key) => {
+                    if !out.is_empty() {
+                        out.push('.');
+                    }
+                    out.push_str(key);
+                }
+                ConfigKeySegment::Index(index) => {
+                    out.push('[');
+                    out.push_str(&index.to_string());
+                    out.push(']');
+                }
+            }
+        }
+        out
+    }
+
+    /// The documented field this path addresses, if any. Trailing list
+    /// indexes address elements of the field before them, and the entry
+    /// name of a named resource matches any name.
+    #[must_use]
+    pub fn field_spec(&self) -> Option<&'static crate::config_keys::ConfigFieldSpec> {
+        use crate::config_keys::{CONFIG_KEYS, ConfigPath};
+        let field_end = self
+            .segments
+            .iter()
+            .rposition(|segment| matches!(segment, ConfigKeySegment::Key(_)))
+            .map_or(0, |last| last + 1);
+        let keys = self.segments[..field_end]
+            .iter()
+            .map(|segment| match segment {
+                ConfigKeySegment::Key(key) => Some(key.as_str()),
+                ConfigKeySegment::Index(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        CONFIG_KEYS.iter().find(|spec| match spec.path {
+            ConfigPath::ResourceField(field) => matches!(
+                keys.as_slice(),
+                [namespace, _name, name]
+                    if *namespace == field.resource().namespace() && *name == field.name()
+            ),
+            path => path.canonical().split('.').eq(keys.iter().copied()),
+        })
+    }
+}
+
+/// A 1-based line and column inside a `gat.yaml` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigDocumentLocation {
+    pub line: usize,
+    pub column: usize,
+}
+
+/// Why one `gat.yaml` document was rejected. This is the single typed
+/// account of a document's problem: the I/O layer classifies parser
+/// failures into it, and presentation renders it without consulting any
+/// parser message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigDocumentProblem {
+    /// The bytes are not UTF-8 text.
+    InvalidUtf8,
+    /// The text is not well-formed YAML.
+    InvalidYaml,
+    /// A mapping contains a key the schema does not define.
+    UnknownKey(ConfigKeyPath),
+    /// A required key is absent.
+    MissingKey(ConfigKeyPath),
+    /// A value has the wrong shape or is not accepted for its key. A root
+    /// path means the parser could not attribute the value to a key.
+    InvalidValue(ConfigKeyPath),
+    /// The document declares a version this build does not understand.
+    UnsupportedVersion { found: u32, expected: u32 },
+}
+
 /// Which of the (up to) three `gat.yaml` locations a `gat config`/`gat
 /// remote`/`gat mount` write targets, chosen with that command's
 /// `--global`/`--project`/`--local` flag (`--project` is the default when
@@ -308,12 +450,129 @@ pub struct Config {
 }
 
 /// Named object-storage endpoints and the default remote's name.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemotesConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<crate::name::RemoteName>,
-    #[serde(flatten)]
     pub by_name: BTreeMap<crate::name::RemoteName, RemoteConfig>,
+}
+
+impl Serialize for RemotesConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        defaulted_section::serialize(serializer, self.default.as_ref(), &self.by_name)
+    }
+}
+
+impl<'de> Deserialize<'de> for RemotesConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (default, by_name) = defaulted_section::deserialize(deserializer)?;
+        Ok(Self { default, by_name })
+    }
+}
+
+/// The persisted shape of a named-resource section with a default
+/// (`remotes:`, `selections:`): an optional `default` key naming one entry,
+/// and one key per named entry. Written out instead of derived with
+/// `#[serde(flatten)]`, which buffers the entries and so loses the key path
+/// and position of any error inside one.
+mod defaulted_section {
+    use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    use std::marker::PhantomData;
+
+    const DEFAULT_KEY: &str = "default";
+
+    /// The default entry's name and the entries by name.
+    type Section<N, E> = (Option<N>, BTreeMap<N, E>);
+
+    pub(super) fn serialize<S, N, E>(
+        serializer: S,
+        default: Option<&N>,
+        by_name: &BTreeMap<N, E>,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        N: Serialize,
+        E: Serialize,
+    {
+        let mut map =
+            serializer.serialize_map(Some(usize::from(default.is_some()) + by_name.len()))?;
+        if let Some(default) = default {
+            map.serialize_entry(DEFAULT_KEY, default)?;
+        }
+        for (name, entry) in by_name {
+            map.serialize_entry(name, entry)?;
+        }
+        map.end()
+    }
+
+    pub(super) fn deserialize<'de, D, N, E>(deserializer: D) -> Result<Section<N, E>, D::Error>
+    where
+        D: Deserializer<'de>,
+        N: Deserialize<'de> + Ord,
+        E: Deserialize<'de>,
+    {
+        deserializer.deserialize_map(SectionVisitor(PhantomData))
+    }
+
+    struct SectionVisitor<N, E>(PhantomData<(N, E)>);
+
+    impl<'de, N, E> Visitor<'de> for SectionVisitor<N, E>
+    where
+        N: Deserialize<'de> + Ord,
+        E: Deserialize<'de>,
+    {
+        type Value = Section<N, E>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of named entries and an optional default")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut default = None;
+            let mut by_name = BTreeMap::new();
+            while let Some(key) = map.next_key_seed(KeySeed::<N>(PhantomData))? {
+                match key {
+                    Key::Default => default = map.next_value()?,
+                    Key::Name(name) => {
+                        by_name.insert(name, map.next_value()?);
+                    }
+                }
+            }
+            Ok((default, by_name))
+        }
+    }
+
+    enum Key<N> {
+        Default,
+        Name(N),
+    }
+
+    struct KeySeed<N>(PhantomData<N>);
+
+    impl<'de, N: Deserialize<'de>> DeserializeSeed<'de> for KeySeed<N> {
+        type Value = Key<N>;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key<N>, D::Error> {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    impl<'de, N: Deserialize<'de>> Visitor<'de> for KeySeed<N> {
+        type Value = Key<N>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an entry name")
+        }
+
+        fn visit_str<Er: de::Error>(self, key: &str) -> Result<Key<N>, Er> {
+            if key == DEFAULT_KEY {
+                return Ok(Key::Default);
+            }
+            N::deserialize(key.into_deserializer()).map(Key::Name)
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -361,6 +620,7 @@ impl RemotesConfig {
 
 /// Local object cache settings, nested under `cache:` in `gat.yaml`.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     /// Where the local content-addressed cache lives: an absolute path, or
     /// relative to the repo root. Unset means `<repo>/.gat/objects`. The
@@ -418,6 +678,17 @@ impl MaterializationMode {
         }
     }
 }
+
+/// Valid materialization mode spellings, in [`MaterializationMode::ALL`] order.
+pub const MATERIALIZATION_MODES: &[&str] = &{
+    let mut names = [""; MaterializationMode::ALL.len()];
+    let mut index = 0;
+    while index < names.len() {
+        names[index] = MaterializationMode::ALL[index].as_str();
+        index += 1;
+    }
+    names
+};
 
 impl std::fmt::Display for MaterializationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -661,12 +932,23 @@ impl CacheConfig {
 
 /// Named selections merge by name, replacing complete definitions on collision.
 /// The optional default pointer inherits independently of the definitions.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SelectionsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<crate::name::SelectionName>,
-    #[serde(flatten)]
     pub by_name: BTreeMap<crate::name::SelectionName, SelectionConfig>,
+}
+
+impl Serialize for SelectionsConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        defaulted_section::serialize(serializer, self.default.as_ref(), &self.by_name)
+    }
+}
+
+impl<'de> Deserialize<'de> for SelectionsConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (default, by_name) = defaulted_section::deserialize(deserializer)?;
+        Ok(Self { default, by_name })
+    }
 }
 
 impl SelectionsConfig {
@@ -782,6 +1064,7 @@ impl SyncConfig {
 
 /// `gat.lock` on-disk layout, nested under `lock:` in `gat.yaml`.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct LockConfig {
     /// How many fan-out directory levels to shard `gat.lock` into, keyed
     /// by the first `shard_levels` bytes of `blake3(path)` (hex-encoded,
@@ -896,6 +1179,7 @@ pub struct GitConfig {
 /// its value as `Vec<String>`, so a present `null` fails with a type
 /// error instead of silently meaning "absent".
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct GitConfigRaw {
     #[serde(default, deserialize_with = "deserialize_present")]
     ignore_patterns: Option<Vec<String>>,
@@ -987,8 +1271,8 @@ pub fn validate_ignore_patterns(
 /// `target` a mount declares is what it owns in the working tree; mount
 /// targets must not overlap.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
 pub struct MountsConfig {
-    #[serde(flatten)]
     pub by_name: BTreeMap<crate::name::MountName, MountConfig>,
 }
 
@@ -1113,29 +1397,13 @@ impl MountsConfig {
 /// which is decided purely by `path` specificity (see
 /// [`RoutesConfig::route_for`]).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     /// Root-relative, `/`-separated tracked-path prefix this route
     /// applies to.
     pub path: crate::lexical_path::GatPath,
     /// Named remote (`remotes:` in `gat.yaml`) that serves `path`.
     pub remote: crate::name::RemoteName,
-}
-
-/// Canonicalizes a hand-authored or CLI-supplied route path using the
-/// same lexical, root-relative path rules already enforced for tracked
-/// paths ([`crate::lexical_path::GatPath::normalize`]): rejects
-/// absolute paths and `..` traversal, and collapses
-/// `./`, redundant separators, and a trailing slash so two
-/// differently-spelled paths that mean the same location compare equal.
-/// There is no route-specific path semantics -- a route path is just a
-/// tracked-path prefix.
-pub fn normalize_route_path<P: AsRef<std::path::Path>>(
-    path: P,
-) -> std::result::Result<crate::lexical_path::GatPath, ConfigError> {
-    crate::lexical_path::GatPath::normalize(&path).map_err(|source| ConfigError::InvalidPath {
-        input: path.as_ref().to_string_lossy().into_owned(),
-        source: Box::new(source),
-    })
 }
 
 /// Path-based storage routing policy (`routes:` in `gat.yaml`), keyed by
@@ -1152,8 +1420,8 @@ pub fn normalize_route_path<P: AsRef<std::path::Path>>(
 /// matching routes the most-specific `path` always wins regardless of
 /// name.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
 pub struct RoutesConfig {
-    #[serde(flatten)]
     pub by_name: BTreeMap<crate::name::RouteName, RouteConfig>,
 }
 
@@ -1245,6 +1513,7 @@ pub struct RouteMatch<'a> {
 /// A single named mount: `mounts.<NAME>` in `gat.yaml`. Owns every
 /// Gat-managed path beneath its `target`; mount targets must not overlap.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MountConfig {
     /// Upstream Git repository this mount pulls from (a local path or a
     /// remote URL).
@@ -1315,6 +1584,112 @@ impl Config {
 mod tests {
     use super::*;
     use crate::name::{MountName, RemoteName, RouteName};
+
+    #[test]
+    fn config_key_paths_render_dotted_and_resolve_documented_fields() {
+        use crate::config_keys::{
+            ConfigPath, ConfigResource, ResourceDefault, ResourceField, SettingKey,
+        };
+        let indexed = ConfigKeyPath::from_segments(vec![
+            ConfigKeySegment::Key("git".to_owned()),
+            ConfigKeySegment::Key("ignore_patterns".to_owned()),
+            ConfigKeySegment::Index(2),
+        ]);
+        assert_eq!(indexed.dotted(), "git.ignore_patterns[2]");
+        assert_eq!(ConfigKeyPath::default().dotted(), "");
+        assert!(ConfigKeyPath::default().is_root());
+        assert_eq!(
+            ConfigKeyPath::resource(ConfigResource::Route, "*"),
+            ConfigKeyPath::from_keys(["routes", "*"])
+        );
+        assert_eq!(
+            ConfigKeyPath::resource_field(ResourceField::MountTarget, "models"),
+            ConfigKeyPath::from_keys(["mounts", "models", "target"])
+        );
+        assert_eq!(
+            ConfigKeyPath::setting(SettingKey::LockShardLevels),
+            ConfigKeyPath::from_keys(["lock", "shard_levels"])
+        );
+        for (path, expected) in [
+            (
+                indexed,
+                Some(ConfigPath::Setting(SettingKey::GitIgnorePatterns)),
+            ),
+            (
+                ConfigKeyPath::from_keys(["remotes", "default"]),
+                Some(ConfigPath::ResourceDefault(ResourceDefault::Remote)),
+            ),
+            (
+                ConfigKeyPath::from_keys(["remotes", "origin", "urll"]),
+                None,
+            ),
+            (ConfigKeyPath::from_keys(["remotes", "origin"]), None),
+            (ConfigKeyPath::from_keys(["sync", "origin", "url"]), None),
+            (ConfigKeyPath::from_keys(["foo"]), None),
+            (ConfigKeyPath::default(), None),
+            (
+                ConfigKeyPath::from_segments(vec![
+                    ConfigKeySegment::Key("sync".to_owned()),
+                    ConfigKeySegment::Index(0),
+                    ConfigKeySegment::Key("auto_fetch".to_owned()),
+                ]),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                path.field_spec().map(|spec| spec.path),
+                expected,
+                "{}",
+                path.dotted()
+            );
+        }
+    }
+
+    /// Named sections keep their `default` key apart from the entries in
+    /// every format the model is stored in (YAML documents, JSON journals),
+    /// and a section without a default treats `default` as an entry name.
+    #[test]
+    fn named_sections_round_trip_their_default_and_entries() {
+        let yaml = "remotes:\n  default: origin\n  origin:\n    url: file:///storage\n\
+                    selections:\n  default: all\n  all: {}\n\
+                    routes:\n  default:\n    path: models\n    remote: origin\n";
+        let config: Config = yaml_serde::from_str(yaml).unwrap();
+        assert_eq!(config.remotes.default.as_ref().unwrap().as_str(), "origin");
+        assert_eq!(config.selections.default.as_ref().unwrap().as_str(), "all");
+        assert!(
+            config
+                .routes
+                .by_name
+                .contains_key(&RouteName::from("default"))
+        );
+        assert_eq!(yaml_serde::to_string(&config).unwrap(), yaml);
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+    }
+
+    /// Every documented field is found again from the document key that
+    /// spells it, whatever an entry is named.
+    #[test]
+    fn every_documented_field_resolves_from_its_document_key() {
+        use crate::config_keys::{CONFIG_KEYS, ConfigPath};
+        for spec in CONFIG_KEYS {
+            let path = match spec.path {
+                ConfigPath::ResourceField(field) => {
+                    ConfigKeyPath::resource_field(field, "any-name")
+                }
+                ConfigPath::Setting(key) => ConfigKeyPath::setting(key),
+                ConfigPath::ResourceDefault(_) => {
+                    ConfigKeyPath::from_keys(spec.path.canonical().split('.'))
+                }
+            };
+            assert_eq!(
+                path.field_spec().map(|found| found.path),
+                Some(spec.path),
+                "{}",
+                path.dotted()
+            );
+        }
+    }
 
     fn gp(path: &str) -> crate::lexical_path::GatPath {
         crate::lexical_path::GatPath::parse_canonical(path).unwrap()
@@ -2449,16 +2824,5 @@ mod tests {
             format!("{err:#}").contains("reserved"),
             "expected an actionable reserved-name diagnostic, got: {err:#}"
         );
-    }
-
-    /// A hand-authored, already-normalized route path
-    /// resolves identically to the equivalent route created via
-    /// `normalize_route_path` (what `gat route add` uses), proving both
-    /// surfaces share one canonical representation.
-    #[test]
-    fn hand_authored_normalized_route_matches_cli_created_route_equivalent() {
-        let hand_authored = normalize_route_path("./vendor//models/").unwrap();
-        let cli_created = normalize_route_path("vendor/models").unwrap();
-        assert_eq!(hand_authored, cli_created);
     }
 }

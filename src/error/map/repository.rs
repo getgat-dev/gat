@@ -145,32 +145,7 @@ impl From<RepositoryError> for Failure {
 }
 
 fn config_diagnostic(error: &RepositoryError, summary: UserLine) -> Diagnostic {
-    configuration_diagnostic(error.config_failure_kind(), summary)
-}
-
-pub(super) fn configuration_diagnostic(
-    kind: gat_engine::ConfigAccessFailureKind,
-    summary: UserLine,
-) -> Diagnostic {
-    match kind {
-        gat_engine::ConfigAccessFailureKind::Invalid => {
-            Diagnostic::new(ErrorCode::InvalidConfig, summary)
-        }
-        gat_engine::ConfigAccessFailureKind::Filesystem(kind) => {
-            Diagnostic::new(filesystem_code(kind), summary)
-        }
-        gat_engine::ConfigAccessFailureKind::UnsupportedVersion { found, expected } => {
-            Diagnostic::new(ErrorCode::UnsupportedConfigVersion, summary)
-                .with_detail(UserLine::compose([
-                    UserLine::authored("Found configuration version "),
-                    UserLine::number(i64::from(found)),
-                    UserLine::authored("; this gat supports version "),
-                    UserLine::number(i64::from(expected)),
-                    UserLine::authored("."),
-                ]))
-                .with_hint("Use a gat version compatible with this configuration.")
-        }
-    }
+    super::config::configuration_diagnostic(&error.config_failure_kind(), summary)
 }
 
 impl From<RepoError> for Failure {
@@ -293,46 +268,120 @@ mod tests {
         );
     }
 
+    /// The failing file is named and the typed cause explained; the parser's
+    /// own message (which echoes the rejected value) stays technical.
     #[test]
-    fn repository_config_failure_exposes_scope_but_keeps_path_and_parser_text_technical() {
-        const PATH_SENTINEL: &str = "gat-config-path-sentinel";
+    fn repository_config_failure_names_the_file_and_cause_but_keeps_parser_text_technical() {
         const PARSER_SENTINEL: &str = "gat-config-parser-sentinel";
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join(PATH_SENTINEL);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("gat.yaml");
         std::fs::write(
-            root.join("gat.yaml"),
+            &file,
             format!("git:\n  ignore_patterns: {PARSER_SENTINEL}\n"),
         )
         .unwrap();
 
-        let error = ::test_support::repository(&root).load_config().unwrap_err();
+        let error = ::test_support::repository(root.path())
+            .load_config()
+            .unwrap_err();
         let failure = Failure::from(error);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::InvalidConfig);
-        assert!(diagnostic.summary().contains("project"));
-        assert_eq!(diagnostic.subject(), None);
-        let rendered = format!(
-            "{}{}{:?}",
-            diagnostic.summary(),
-            diagnostic.detail().unwrap_or_default(),
+        assert_eq!(diagnostic.summary(), "Could not load the project gat.yaml");
+        assert_eq!(diagnostic.subject(), file.to_str());
+        assert_eq!(
+            diagnostic.detail().as_deref(),
+            Some(
+                "Invalid value for `git.ignore_patterns` at line 2, column 20; expected a list \
+                 of Git ignore patterns."
+            )
+        );
+        assert!(
+            diagnostic.hints()[0].contains("https://getgat.dev/references/configuration"),
+            "{:?}",
             diagnostic.hints()
         );
-        assert!(!rendered.contains(PATH_SENTINEL));
-        assert!(!rendered.contains(PARSER_SENTINEL));
+        super::super::assert_sentinel_hidden_but_retained(&failure, PARSER_SENTINEL);
+    }
 
-        let technical = failure
-            .technical_source()
-            .expect("repository config failure retains its source");
-        let chain = std::iter::successors(
-            Some(technical as &(dyn std::error::Error + 'static)),
-            |error| error.source(),
-        )
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-        assert!(chain.contains(PATH_SENTINEL));
-        assert!(chain.contains(PARSER_SENTINEL));
+    /// Every document problem renders its own typed explanation, whichever
+    /// workflow (direct repository access or snapshot acquisition) hit it.
+    #[test]
+    fn each_config_document_problem_has_specific_wording() {
+        for (text, code, detail) in [
+            (
+                "remotes:\n  origin:\n    urll: s3://x\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `remotes.origin.urll` at line 3, column 5.",
+            ),
+            (
+                "routes:\n  models:\n    path: models\n    remoet: bulk\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `routes.models.remoet` at line 4, column 5.",
+            ),
+            (
+                "cache:\n  materialization_strategy: [teleport]\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `cache.materialization_strategy[0]` at line 2, column 30; \
+                 expected one of reflink, hardlink, symlink, copy.",
+            ),
+            (
+                "foo: 1\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `foo` at line 1, column 1.",
+            ),
+            (
+                "remotes: [\n",
+                ErrorCode::InvalidConfig,
+                "Invalid YAML syntax at line 2, column 1.",
+            ),
+            (
+                "sync:\n  auto_fetch: sometimes\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `sync.auto_fetch` at line 2, column 15; expected true or false.",
+            ),
+            (
+                "routes:\n  models:\n    path: ../escape\n    remote: origin\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `routes.models.path`; expected a relative path.",
+            ),
+            (
+                "version: 7\n",
+                ErrorCode::UnsupportedConfigVersion,
+                "Found configuration version 7; this gat supports version 1.",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("gat.yaml"), text).unwrap();
+            let repository = ::test_support::repository(root.path());
+            for failure in [
+                Failure::from(repository.load_config().unwrap_err()),
+                Failure::from(gat_engine::RepoSnapshotError::from(
+                    repository.load_config().unwrap_err(),
+                )),
+            ] {
+                let diagnostic = failure.diagnostic();
+                assert_eq!(diagnostic.code(), code, "{text:?}");
+                assert_eq!(diagnostic.detail().as_deref(), Some(detail), "{text:?}");
+                assert!(!diagnostic.hints().is_empty(), "{text:?}");
+            }
+        }
+    }
+
+    /// Unknown keys are user-authored text: they render through the key
+    /// constructor, so terminal control sequences cannot reach the output.
+    #[test]
+    fn unknown_key_names_cannot_inject_terminal_control_sequences() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gat.yaml"), "\"evil\\e[31m\\nkey\": 1\n").unwrap();
+        let failure = Failure::from(
+            ::test_support::repository(root.path())
+                .load_config()
+                .unwrap_err(),
+        );
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.starts_with("Unknown key `evil"), "{detail}");
+        assert!(!detail.contains(['\u{1b}', '\n']), "{detail:?}");
     }
 
     #[test]
@@ -406,7 +455,7 @@ mod access_classification_tests {
             ] {
                 for snapshot in [false, true] {
                     let source = gat_io::ConfigError::Unreadable {
-                        path: "SENTINEL_PRIVATE_PATH".into(),
+                        path: "repo/gat.yaml".into(),
                         source: std::io::Error::new(kind, "SENTINEL_OS"),
                     };
                     let error = if scoped {
@@ -434,10 +483,14 @@ mod access_classification_tests {
         for snapshot in [false, true] {
             let error = RepositoryError::ConfigLoad {
                 scope: ConfigScope::Local,
-                source: gat_io::ConfigError::UnsupportedVersion {
-                    path: "SENTINEL".into(),
-                    found: 99,
-                    expected: 1,
+                source: gat_io::ConfigError::Invalid {
+                    path: "repo/.gat/gat.yaml".into(),
+                    problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
+                        found: 99,
+                        expected: 1,
+                    },
+                    location: None,
+                    source: None,
                 },
             };
             let failure: Failure = if snapshot {
@@ -450,7 +503,7 @@ mod access_classification_tests {
                 ErrorCode::UnsupportedConfigVersion
             );
             assert!(failure.diagnostic().detail().unwrap().contains("99"));
-            assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+            assert_eq!(failure.diagnostic().subject(), Some("repo/.gat/gat.yaml"));
         }
     }
 

@@ -10,7 +10,8 @@ use gat_engine::{
 };
 
 use super::super::{Diagnostic, ErrorCode, Failure};
-use super::repository::{configuration_diagnostic, repository_access_diagnostic};
+use super::config::configuration_diagnostic;
+use super::repository::repository_access_diagnostic;
 use super::{config_load_summary, filesystem_code, state_code};
 use crate::presentation::UserLine;
 
@@ -89,7 +90,7 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             filesystem_code(*kind),
             "Could not remove an empty directory",
         ),
-        SyncErrorKind::MutationAuthority(kind) => classify_mutation_authority(*kind),
+        SyncErrorKind::MutationAuthority(kind) => classify_mutation_authority(kind),
     }
 }
 
@@ -174,7 +175,7 @@ fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
         ExcludesFailureKind::Configuration(scope, kind) => {
-            configuration_diagnostic(*kind, config_load_summary(*scope))
+            configuration_diagnostic(kind, config_load_summary(*scope))
         }
         ExcludesFailureKind::State(kind) => state_diagnostic(*kind),
         ExcludesFailureKind::Filesystem(kind) => Diagnostic::new(
@@ -194,23 +195,23 @@ fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
     }
 }
 
-fn classify_mutation_authority(kind: MutationAuthorityFailureKind) -> Diagnostic {
+fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnostic {
     match kind {
         MutationAuthorityFailureKind::Cancelled => {
             Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled")
         }
         MutationAuthorityFailureKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind))
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
         MutationAuthorityFailureKind::RepositoryLocked => {
             repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
         }
         MutationAuthorityFailureKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(kind),
+            filesystem_code(*kind),
             "Could not confirm exclusive access to gat.lock for this sync",
         ),
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
-            configuration_diagnostic(kind, config_load_summary(scope))
+            configuration_diagnostic(kind, config_load_summary(*scope))
         }
         MutationAuthorityFailureKind::InvalidArgument => Diagnostic::new(
             ErrorCode::InvalidConfig,
@@ -315,10 +316,14 @@ mod tests {
             gat_engine::SyncError::from(gat_engine::DesiredRevisionError::Repository(
                 gat_engine::RepoError::Config(Box::new(gat_engine::RepositoryError::ConfigLoad {
                     scope: gat_core::config::ConfigScope::Project,
-                    source: gat_io::ConfigError::UnsupportedVersion {
-                        path: "SENTINEL_PATH".into(),
-                        found: 99,
-                        expected: 1,
+                    source: gat_io::ConfigError::Invalid {
+                        path: "repo/gat.yaml".into(),
+                        problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
+                            found: 99,
+                            expected: 1,
+                        },
+                        location: None,
+                        source: None,
                     },
                 })),
             ))
@@ -327,6 +332,6 @@ mod tests {
             failure.diagnostic().code(),
             ErrorCode::UnsupportedConfigVersion
         );
-        assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+        assert_eq!(failure.diagnostic().subject(), Some("repo/gat.yaml"));
     }
 }

@@ -50,6 +50,21 @@ pub(super) fn io_code(source: &std::io::Error) -> ErrorCode {
     }
 }
 
+/// "Use `command`" then `suffix`: a hint naming a command to run, with the
+/// command kept on one line.
+fn command_hint(command: &'static str, suffix: &'static str) -> UserLine {
+    UserLine::compose([
+        UserLine::authored("Use "),
+        UserLine::compose([
+            UserLine::authored("`"),
+            UserLine::authored(command),
+            UserLine::authored("`"),
+        ])
+        .unbroken(),
+        UserLine::authored(suffix),
+    ])
+}
+
 /// `prefix`, the scope's word, then `suffix`, e.g. "Could not load the project gat.yaml".
 fn scoped_summary(prefix: &'static str, scope: ConfigScope, suffix: &'static str) -> UserLine {
     UserLine::compose([

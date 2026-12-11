@@ -22,7 +22,7 @@ fn rm_with_progress(
 ) -> Result<RemoveOutcome> {
     let paths = paths
         .iter()
-        .map(gat_core::lexical_path::GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     gat_command::remove(repo, gat_command::RemoveRequest { paths, cached }, progress)
 }

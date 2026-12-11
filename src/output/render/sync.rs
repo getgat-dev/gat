@@ -103,23 +103,10 @@ pub(super) fn render(
         ]));
     }
     if !sync.obstructed.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored(
-                "Data gat does not manage blocks some files, and gat never removes it, \
-                 even with ",
-            ),
-            UserLine::authored("`--force`").unbroken(),
-            UserLine::authored(". Move or remove what is in the way, then run "),
-            UserLine::authored("`gat sync`").unbroken(),
-            UserLine::authored(" again."),
-        ]));
+        hints.push(obstruction_hint());
     }
     if !sync.corrupted.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::authored("`gat sync --repair`").unbroken(),
-            UserLine::authored(" to re-fetch corrupted objects from a remote."),
-        ]));
+        hints.push(corruption_hint());
     }
     if repair_count > 0 && output.layout(Stream::Stderr).detail_mode() == DetailMode::Compact {
         hints.push(UserLine::authored(
@@ -307,6 +294,29 @@ fn repair_failure_rows(
     })
 }
 
+/// The hint for files blocked by data gat does not manage.
+fn obstruction_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored(
+            "Data gat does not manage blocks some files, and gat never removes it, \
+             even with ",
+        ),
+        UserLine::authored("`--force`").unbroken(),
+        UserLine::authored(". Move or remove what is in the way, then run "),
+        UserLine::authored("`gat sync`").unbroken(),
+        UserLine::authored("."),
+    ])
+}
+
+/// The hint for corrupted cache objects.
+fn corruption_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored("Run "),
+        UserLine::authored("`gat sync --repair`").unbroken(),
+        UserLine::authored(" to re-fetch corrupted objects from a remote."),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::selection_scope_note;
@@ -491,7 +501,7 @@ mod tests {
                 text.contains("gat never removes it, even with `--force`"),
                 "{text}"
             );
-            assert!(text.contains("then run `gat sync` again."), "{text}");
+            assert!(text.contains("then run `gat sync`."), "{text}");
             assert!(!text.contains("Conflicts"));
             assert!(!text.contains("--force` to"));
             assert!(!text.contains("gat sync --force"));

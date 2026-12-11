@@ -73,6 +73,12 @@ impl LockStore {
         persistence::load(layout.root_path())
     }
 
+    /// Whether the working tree has a live `gat.lock` entry of any shape.
+    /// One `lstat`; neither reads nor validates the lock.
+    pub fn repository_lock_present(layout: &crate::RepositoryLayout) -> Result<bool> {
+        persistence::live_lock_present(layout.root_path())
+    }
+
     #[cfg(test)]
     pub(crate) fn load_all(root: &std::path::Path) -> Result<Lock> {
         persistence::load(root)

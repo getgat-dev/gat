@@ -23,6 +23,17 @@ pub enum LexicalPathError {
     /// A `..` component would escape the repository root.
     #[error("`{input}` escapes the repository root (contains `..`)")]
     ParentTraversal { input: String },
+    /// A path argument resolved against the invocation's current directory
+    /// (see [`crate::pathspec::PathspecBase`]) names a location outside the
+    /// working tree: `..` climbs above the root, or an absolute path lies
+    /// elsewhere.
+    #[error("`{input}` is outside the repository")]
+    OutsideRepository { input: String },
+    /// A relative path argument cannot be resolved because the invocation
+    /// runs inside repository infrastructure (such as the Git directory),
+    /// which is not part of the working tree.
+    #[error("the current directory `{directory}` is not in the working tree")]
+    WorkingDirectoryNotInWorkTree { directory: String },
 }
 
 pub type Result<T> = std::result::Result<T, LexicalPathError>;
@@ -512,28 +523,50 @@ pub(crate) fn normalize_relative_path<P: AsRef<Path>>(path: P) -> Result<Lexical
 /// Normalize separators and components using Gat's host-independent path rules.
 /// Returns an empty string when `raw` names the root itself.
 pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
-    if raw.starts_with(['/', '\\']) {
-        return Err(LexicalPathError::NotRelative {
-            input: raw.to_owned(),
-        });
-    }
+    reject_rooted(raw)?;
     let mut normalized = String::with_capacity(raw.len());
-    for component in raw.split(['/', '\\']) {
-        match component {
-            "" | "." => continue,
-            ".." => {
-                return Err(LexicalPathError::ParentTraversal {
-                    input: raw.to_owned(),
-                });
-            }
-            _ => {}
-        }
+    for component in lexical_components(raw) {
+        let LexicalComponent::Normal(component) = component else {
+            return Err(LexicalPathError::ParentTraversal {
+                input: raw.to_owned(),
+            });
+        };
         if !normalized.is_empty() {
             normalized.push('/');
         }
         normalized.push_str(component);
     }
     Ok(normalized)
+}
+
+/// Rejects a rooted spelling (`/...` or `\...`) of a user-supplied path.
+pub(crate) fn reject_rooted(raw: &str) -> Result<()> {
+    if raw.starts_with(['/', '\\']) {
+        return Err(LexicalPathError::NotRelative {
+            input: raw.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// A meaningful component of a user-supplied relative path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LexicalComponent<'a> {
+    /// `..`
+    Parent,
+    Normal(&'a str),
+}
+
+/// Splits user input into components under Gat's host-independent rules:
+/// `/` and `\` both separate components, and empty and `.` components
+/// vanish.
+pub(crate) fn lexical_components(raw: &str) -> impl Iterator<Item = LexicalComponent<'_>> {
+    raw.split(['/', '\\'])
+        .filter_map(|component| match component {
+            "" | "." => None,
+            ".." => Some(LexicalComponent::Parent),
+            component => Some(LexicalComponent::Normal(component)),
+        })
 }
 
 #[cfg(test)]

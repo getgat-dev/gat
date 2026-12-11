@@ -148,6 +148,7 @@ fn run_command(
         hook_mode: cli.command.is_git_entrypoint(),
     });
 
+    let offers_integration_hint = app::offers_integration_hint(&cli.command);
     let result = app::run(cli, &context, progress.as_ref());
     // Clear any transient progress UI before emitting notices/rendering the
     // durable outcome or error, so final output never interleaves with (or
@@ -168,5 +169,9 @@ fn run_command(
     let outcome = result?;
     let code = app::exit_code(&outcome);
     output_result(output::render::render(output, outcome))?;
+    // Probed only after success: the command itself may have created the lock.
+    if offers_integration_hint && context.repo.git_integration_missing() {
+        output_result(output::notices::integration_hint(output))?;
+    }
     Ok(code)
 }

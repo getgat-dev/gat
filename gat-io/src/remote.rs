@@ -10,6 +10,7 @@
 
 use crate::directory_sync::DirectorySync;
 use futures::StreamExt;
+use gat_core::endpoint::RemoteScheme;
 use mea::semaphore::{OwnedSemaphorePermit, Semaphore};
 use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Operator};
@@ -257,7 +258,7 @@ const _: () = assert!(
 /// and uses the invocation's operation and I/O timeouts.
 fn with_gat_defaults(
     op: Operator,
-    scheme: &str,
+    scheme: RemoteScheme,
     request_budget: Option<&RemoteRequestBudget>,
     options: gat_core::settings::NetworkOptions,
 ) -> Operator {
@@ -266,7 +267,7 @@ fn with_gat_defaults(
             .with_timeout(options.operation_timeout.duration())
             .with_io_timeout(options.io_timeout.duration()),
     );
-    if scheme == "file" {
+    if scheme == RemoteScheme::File {
         return op;
     }
     let op = op.layer(
@@ -327,6 +328,25 @@ pub enum RemoteCapability {
     MultipartChunkBounds,
 }
 
+/// Why a remote refused access ([`RemoteError::PermissionDenied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccessDenial {
+    /// Request signing found no usable credentials (missing, malformed, or
+    /// expired), so the request was never authorized.
+    CredentialsUnavailable,
+    /// The remote or its credential provider refused the request.
+    Refused,
+}
+
+/// Why a remote is temporarily unavailable ([`RemoteError::Unavailable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteUnavailability {
+    /// The remote or its credential provider is throttling requests.
+    RateLimited,
+    /// The remote could not be reached, timed out, or failed transiently.
+    Transient,
+}
+
 /// Typed remote/operator-construction failures, without URL display strings.
 /// The engine supplies original template or remote identity context. The
 /// `opendal::Error` itself is retained as a hidden `#[source]` -- never
@@ -367,12 +387,11 @@ pub enum RemoteError {
     #[error("remote option applies only to file remotes")]
     FileOnlyOption,
 
-    /// The URL's scheme is not one of gat's explicitly supported remote
-    /// schemes (`file`, `s3`, `azblob`, `gcs`, `oss`) -- checked *before*
-    /// the URL ever reaches opendal, so enabling an opendal Cargo feature
-    /// alone can never implicitly make a scheme a supported gat remote.
-    /// Gat's own validation (not an opendal error), so there is no opendal
-    /// source to retain.
+    /// The URL names no [`RemoteScheme`] -- checked *before* the URL ever
+    /// reaches opendal, so enabling an opendal Cargo feature alone can
+    /// never implicitly make a scheme a supported gat remote. Gat's own
+    /// validation (not an opendal error), so there is no opendal source to
+    /// retain.
     #[error("unsupported remote scheme")]
     DisallowedScheme,
 
@@ -392,9 +411,12 @@ pub enum RemoteError {
     /// `ErrorKind` for both HTTP 401 and 403-class backend responses --
     /// there is no reliable, backend-agnostic signal (short of parsing
     /// each backend's own error text, which this architecture
-    /// deliberately never does) to split them further.
+    /// deliberately never does) to split them further. A request that could
+    /// not be signed because no usable credentials were found is
+    /// distinguished by `denial`, from the signer's own typed error kind.
     #[error("remote permission denied")]
     PermissionDenied {
+        denial: RemoteAccessDenial,
         #[source]
         source: RemoteBackendError,
     },
@@ -411,6 +433,7 @@ pub enum RemoteError {
     /// `opendal::Error::is_temporary`).
     #[error("remote is unavailable")]
     Unavailable {
+        reason: RemoteUnavailability,
         #[source]
         source: RemoteBackendError,
     },
@@ -450,22 +473,63 @@ pub enum OpenRemoteError {
 }
 
 /// Classifies an `opendal::Error` into a [`RemoteError`] using only its
-/// structured [`opendal::ErrorKind`]/[`opendal::Error::is_temporary`] --
-/// never its `Display`/`Debug` text -- so the classification itself can
+/// structured [`opendal::ErrorKind`]/[`opendal::Error::is_temporary`] and,
+/// when request signing failed, the signer's typed [`reqsign_core::ErrorKind`]
+/// -- never any `Display`/`Debug` text -- so the classification itself can
 /// never depend on (or leak) backend-specific message content.
+///
+/// opendal reports every signing failure as `Unexpected`; the signer's own
+/// kind, where it is more specific, takes precedence. Kinds without a
+/// remote-level meaning (`Unexpected`, `IsADirectory`, `NotADirectory`,
+/// `AlreadyExists`, `IsSameFile`, `ConditionNotMatch`, `RangeNotSatisfied`,
+/// and any kind opendal adds later) are transient only while opendal marks
+/// them temporary. [`RetryLayer`] marks every error it finally returns
+/// persistent, exhausted temporary and permanent ones alike, with no typed
+/// way to tell them apart, so those surface as
+/// [`RemoteError::OperationFailed`].
 pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
-    let kind = source.kind();
+    use reqsign_core::ErrorKind as SigningKind;
     let temporary = source.is_temporary();
+    let kind = match signing_error_kind(&source) {
+        Some(SigningKind::CredentialInvalid) => {
+            return RemoteError::PermissionDenied {
+                denial: RemoteAccessDenial::CredentialsUnavailable,
+                source: RemoteBackendError(source),
+            };
+        }
+        Some(SigningKind::PermissionDenied) => ErrorKind::PermissionDenied,
+        Some(SigningKind::ConfigInvalid) => ErrorKind::ConfigInvalid,
+        Some(SigningKind::RateLimited) => ErrorKind::RateLimited,
+        Some(SigningKind::RequestInvalid | SigningKind::Unexpected) | None => source.kind(),
+    };
     let source = RemoteBackendError(source);
     match kind {
         ErrorKind::Unsupported => RemoteError::UnsupportedScheme { source },
         ErrorKind::ConfigInvalid => RemoteError::MalformedUrl { source },
         ErrorKind::NotFound => RemoteError::NotFound { source },
-        ErrorKind::PermissionDenied => RemoteError::PermissionDenied { source },
-        ErrorKind::RateLimited => RemoteError::Unavailable { source },
-        _ if temporary => RemoteError::Unavailable { source },
+        ErrorKind::PermissionDenied => RemoteError::PermissionDenied {
+            denial: RemoteAccessDenial::Refused,
+            source,
+        },
+        ErrorKind::RateLimited => RemoteError::Unavailable {
+            reason: RemoteUnavailability::RateLimited,
+            source,
+        },
+        _ if temporary => RemoteError::Unavailable {
+            reason: RemoteUnavailability::Transient,
+            source,
+        },
         _ => RemoteError::OperationFailed { source },
     }
+}
+
+/// The typed kind of the first request-signing failure in `error`'s cause
+/// chain, if signing is what failed. Only the type and its kind enum are
+/// inspected.
+fn signing_error_kind(error: &opendal::Error) -> Option<reqsign_core::ErrorKind> {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<reqsign_core::Error>())
+        .map(reqsign_core::Error::kind)
 }
 
 /// Classifies a local file remote I/O failure by its [`std::io::ErrorKind`]
@@ -479,21 +543,6 @@ fn classify_file_io_error(source: std::io::Error, context: &'static str) -> Remo
     classify_opendal_error(opendal::Error::new(kind, context).set_source(source))
 }
 
-/// The exactly five remote schemes gat itself supports -- checked before
-/// opendal's own scheme registry, so enabling an opendal Cargo feature
-/// (`services-s3`, ...) never implicitly makes a scheme a supported gat
-/// remote; removing/adding a supported provider is a change to this list
-/// (and the matching `Cargo.toml` features), not just to opendal's build.
-const SUPPORTED_SCHEMES: &[&str] = &["file", "s3", "azblob", "gcs", "oss"];
-
-/// Extracts the scheme (the part before the first `:`) from a remote URL,
-/// without fully parsing it -- used only for the allowlist check below, so
-/// a URL that's too malformed to even have a scheme separator is left to
-/// opendal's own parser to reject with a more specific [`RemoteError`].
-fn scheme_of(url: &str) -> Option<&str> {
-    url.split_once(':').map(|(scheme, _)| scheme)
-}
-
 /// Validate file remote URLs and separate gat's own remote options from the
 /// URI handed to `OpenDAL`.
 ///
@@ -502,7 +551,10 @@ fn scheme_of(url: &str) -> Option<&str> {
 /// there. File remotes accept only `root` and `dir_sync`. A drive-letter path
 /// (`file:///C:/...`) becomes a `root` query because `OpenDAL` prefixes the URL
 /// path with `/`. Malformed URLs pass through for `OpenDAL` to reject.
-fn operator_uri(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError> {
+fn operator_uri(
+    url: &str,
+    scheme: RemoteScheme,
+) -> Result<(Cow<'_, str>, DirectorySync), RemoteError> {
     // `file://path` (two slashes) parses as host `path` with an empty root,
     // which opendal rejects with an opaque "root is not specified" — the
     // three-slash form (`file:///abs/path`) is what's actually needed, so
@@ -510,9 +562,7 @@ fn operator_uri(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError>
     // The suggestion is a static example rather than `file:///{rest}`,
     // since `rest` (taken from the untrusted input) could itself carry a
     // query string or other unsanitized text.
-    if let Some(rest) = url.strip_prefix("file:")
-        && !rest.starts_with("///")
-    {
+    if scheme == RemoteScheme::File && !url.starts_with("file:///") {
         return Err(RemoteError::InvalidFileRemote {
             reason: InvalidFileRemoteReason::MissingAbsolutePath,
         });
@@ -520,7 +570,7 @@ fn operator_uri(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError>
     let Ok(parsed) = url::Url::parse(url) else {
         return Ok((url.into(), DirectorySync::Required));
     };
-    if parsed.scheme() != "file" {
+    if scheme != RemoteScheme::File {
         if parsed
             .query_pairs()
             .any(|(key, _)| key.eq_ignore_ascii_case("dir_sync"))
@@ -610,12 +660,8 @@ fn build_remote_with_request_budget(
     // an opendal Cargo feature being enabled (e.g. for a service another
     // opendal consumer needs) must never silently make that scheme a
     // supported gat remote.
-    let scheme = scheme_of(url);
-    if scheme.is_some_and(|scheme| !SUPPORTED_SCHEMES.contains(&scheme)) {
-        return Err(RemoteError::DisallowedScheme);
-    }
-    let scheme = scheme.unwrap_or_default();
-    let (operator_url, directory_sync) = operator_uri(url)?;
+    let scheme = RemoteScheme::of_url(url).ok_or(RemoteError::DisallowedScheme)?;
+    let (operator_url, directory_sync) = operator_uri(url, scheme)?;
     Operator::from_uri(operator_url.as_ref())
         .map(|op| with_gat_defaults(op, scheme, request_budget, options))
         .map_err(classify_opendal_error)
@@ -636,17 +682,17 @@ fn build_remote_with_request_budget(
 /// never chunked.
 fn check_capability_contract(
     op: Operator,
-    scheme: &str,
+    scheme: RemoteScheme,
 ) -> std::result::Result<Operator, RemoteError> {
     let cap = op.info().capability();
     let required = [
-        (cap.stat, RemoteCapability::Stat),
-        (cap.read, RemoteCapability::Read),
-        (cap.write, RemoteCapability::Write),
-        (cap.list, RemoteCapability::List),
-        (cap.delete, RemoteCapability::Delete),
+        (cap.stat(), RemoteCapability::Stat),
+        (cap.read(), RemoteCapability::Read),
+        (cap.write(), RemoteCapability::Write),
+        (cap.list(), RemoteCapability::List),
+        (cap.delete(), RemoteCapability::Delete),
         (
-            scheme == "file" || cap.write_can_multi,
+            scheme == RemoteScheme::File || cap.write_can_multi(),
             RemoteCapability::MultipartWrite,
         ),
     ];
@@ -812,7 +858,11 @@ impl RemoteClient {
         &self,
         oids: &mut impl Iterator<Item = gat_core::oid::Oid>,
     ) -> Result<usize, RemoteError> {
-        let batch_size = self.backend.capability.delete_max_size.unwrap_or(1).max(1);
+        let batch_size = self
+            .backend
+            .capability
+            .delete_max_size()
+            .map_or(1, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
         let mut batch = oids.take(batch_size).peekable();
         if batch.peek().is_none() {
             return Ok(0);
@@ -1091,12 +1141,11 @@ mod tests {
         let base =
             Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
                 .unwrap();
-        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
-            cap.stat = false;
-            cap
+        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
+            cap.with_stat(false)
         }));
         assert!(matches!(
-            check_capability_contract(op, "file"),
+            check_capability_contract(op, RemoteScheme::File),
             Err(RemoteError::UnsupportedCapability {
                 capability: RemoteCapability::Stat
             })
@@ -1109,12 +1158,11 @@ mod tests {
         let base =
             Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
                 .unwrap();
-        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
-            cap.write_can_multi = false;
-            cap
+        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
+            cap.with_write_can_multi(false)
         }));
         assert!(
-            check_capability_contract(op, "file").is_ok(),
+            check_capability_contract(op, RemoteScheme::File).is_ok(),
             "file:// must not require write_can_multi"
         );
     }
@@ -1125,12 +1173,11 @@ mod tests {
         let base =
             Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
                 .unwrap();
-        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
-            cap.write_can_multi = false;
-            cap
+        let op = base.layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
+            cap.with_write_can_multi(false)
         }));
         assert!(matches!(
-            check_capability_contract(op, "s3"),
+            check_capability_contract(op, RemoteScheme::S3),
             Err(RemoteError::UnsupportedCapability {
                 capability: RemoteCapability::MultipartWrite
             })
@@ -1170,6 +1217,13 @@ mod tests {
         }
     }
 
+    fn uri_of(url: &str) -> Result<(Cow<'_, str>, DirectorySync), RemoteError> {
+        operator_uri(
+            url,
+            RemoteScheme::of_url(url).expect("fixture names a supported scheme"),
+        )
+    }
+
     #[test]
     fn build_remote_accepts_windows_drive_letter_file_url() {
         // This is pure string handling on every host; real filesystem
@@ -1177,7 +1231,7 @@ mod tests {
         // hygiene-ok: pure Windows file-URL rewrite input; never opened or written.
         let url = "file:///C:/Users/example/cache";
         assert_eq!(
-            operator_uri(url).unwrap().0.as_ref(),
+            uri_of(url).unwrap().0.as_ref(),
             "file:///?root=C%3A%2FUsers%2Fexample%2Fcache"
         );
     }
@@ -1186,7 +1240,7 @@ mod tests {
     fn drive_remote_preserves_percent_encoded_names_and_ignores_fragment() {
         // hygiene-ok: parser-only fixture; no Windows path is opened.
         let (uri, mode) =
-            operator_uri("file:///C:/models/a%20b+c%23d?dir_sync=disabled#fragment").unwrap();
+            uri_of("file:///C:/models/a%20b+c%23d?dir_sync=disabled#fragment").unwrap();
         assert_eq!(mode, DirectorySync::Disabled);
         let parsed = url::Url::parse(&uri).unwrap();
         assert_eq!(parsed.query_pairs().next().unwrap().1, "C:/models/a b+c#d");
@@ -1196,7 +1250,7 @@ mod tests {
     fn operator_uri_strips_gat_options_and_rejects_them_on_network_remotes() {
         // hygiene-ok: parser-only fixtures; no path is opened and no URL is dialed.
         let network = "s3://bucket/prefix?region=eu-west-1";
-        let (uri, mode) = operator_uri(network).unwrap();
+        let (uri, mode) = uri_of(network).unwrap();
         assert_eq!(uri, network);
         assert_eq!(mode, DirectorySync::Required);
         for file_only in [
@@ -1206,7 +1260,7 @@ mod tests {
             "s3://bucket?DIR_SYNC=disabled",
         ] {
             assert!(matches!(
-                operator_uri(file_only),
+                uri_of(file_only),
                 Err(RemoteError::FileOnlyOption)
             ));
         }
@@ -1233,7 +1287,7 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                operator_uri(invalid),
+                uri_of(invalid),
                 Err(RemoteError::InvalidFileRemote { reason }) if reason == expected
             ));
         }
@@ -1242,7 +1296,7 @@ mod tests {
             ("file:///srv/gat?dir_sync=required", DirectorySync::Required),
             ("file:///srv/gat?dir_sync=disabled", DirectorySync::Disabled),
         ] {
-            let (uri, mode) = operator_uri(url).unwrap();
+            let (uri, mode) = uri_of(url).unwrap();
             assert_eq!(uri, "file:///srv/gat");
             assert_eq!(mode, expected);
         }
@@ -1261,7 +1315,7 @@ mod tests {
             .append_pair("root", "/first")
             .append_pair("root", root)
             .append_pair("dir_sync", "disabled");
-        let (uri, mode) = operator_uri(url.as_str()).unwrap();
+        let (uri, mode) = uri_of(url.as_str()).unwrap();
         let parsed = url::Url::parse(&uri).unwrap();
         assert_eq!(parsed.path(), "/");
         assert_eq!(
@@ -1274,69 +1328,159 @@ mod tests {
     #[test]
     fn relative_file_root_is_rejected_before_backend_construction() {
         assert!(matches!(
-            operator_uri("file:///?root=relative&dir_sync=disabled"),
+            uri_of("file:///?root=relative&dir_sync=disabled"),
             Err(RemoteError::InvalidFileRemote {
                 reason: InvalidFileRemoteReason::RelativeRoot
             })
         ));
     }
 
-    // `classify_opendal_error` tests: exercise every major `ErrorKind`
-    // mapping deterministically by constructing synthetic `opendal::Error`
-    // values directly (no real backend/network dependency needed).
-
-    #[test]
-    fn classify_maps_unsupported_to_unsupported_scheme() {
-        let err = opendal::Error::new(ErrorKind::Unsupported, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::UnsupportedScheme { .. }
-        ));
+    /// A stable label for each remote-level cause, so the classification
+    /// tables below read as data.
+    fn cause(error: &RemoteError) -> &'static str {
+        match error {
+            RemoteError::UnsupportedScheme { .. } => "unsupported",
+            RemoteError::MalformedUrl { .. } => "configuration",
+            RemoteError::NotFound { .. } => "not-found",
+            RemoteError::PermissionDenied {
+                denial: RemoteAccessDenial::CredentialsUnavailable,
+                ..
+            } => "credentials",
+            RemoteError::PermissionDenied {
+                denial: RemoteAccessDenial::Refused,
+                ..
+            } => "refused",
+            RemoteError::Unavailable {
+                reason: RemoteUnavailability::RateLimited,
+                ..
+            } => "rate-limited",
+            RemoteError::Unavailable {
+                reason: RemoteUnavailability::Transient,
+                ..
+            } => "transient",
+            RemoteError::OperationFailed { .. } => "failed",
+            _ => "other",
+        }
     }
 
+    /// Every opendal kind, permanent and temporary, has a deliberate cause:
+    /// only kinds without a remote-level meaning become transient when
+    /// opendal marks them temporary. A persistent error (what `RetryLayer`
+    /// returns once it gives up) is indistinguishable from a permanent one.
     #[test]
-    fn classify_maps_config_invalid_to_malformed_url() {
-        let err = opendal::Error::new(ErrorKind::ConfigInvalid, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::MalformedUrl { .. }
-        ));
+    fn classify_maps_every_opendal_kind_deliberately() {
+        const SECRET: &str = "SYNTHETIC-BACKEND-SECRET";
+        for (kind, permanent, temporary) in [
+            (ErrorKind::Unexpected, "failed", "transient"),
+            (ErrorKind::Unsupported, "unsupported", "unsupported"),
+            (ErrorKind::ConfigInvalid, "configuration", "configuration"),
+            (ErrorKind::NotFound, "not-found", "not-found"),
+            (ErrorKind::PermissionDenied, "refused", "refused"),
+            (ErrorKind::IsADirectory, "failed", "transient"),
+            (ErrorKind::NotADirectory, "failed", "transient"),
+            (ErrorKind::AlreadyExists, "failed", "transient"),
+            (ErrorKind::RateLimited, "rate-limited", "rate-limited"),
+            (ErrorKind::IsSameFile, "failed", "transient"),
+            (ErrorKind::ConditionNotMatch, "failed", "transient"),
+            (ErrorKind::RangeNotSatisfied, "failed", "transient"),
+        ] {
+            for (error, expected) in [
+                (opendal::Error::new(kind, SECRET), permanent),
+                (opendal::Error::new(kind, SECRET).set_temporary(), temporary),
+                (
+                    opendal::Error::new(kind, SECRET)
+                        .set_temporary()
+                        .set_persistent(),
+                    permanent,
+                ),
+            ] {
+                let error = classify_opendal_error(error);
+                assert_eq!(cause(&error), expected, "{kind:?}");
+                assert!(!error.to_string().contains(SECRET));
+                assert!(!format!("{error:?}").contains(SECRET));
+            }
+        }
     }
 
+    /// opendal reports a failed request signature as `Unexpected`; every
+    /// signer kind in the cause chain is mapped deliberately, and its
+    /// message never reaches the classification or the remote error's text.
     #[test]
-    fn classify_maps_not_found_to_not_found() {
-        let err = opendal::Error::new(ErrorKind::NotFound, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::NotFound { .. }
-        ));
+    fn classify_maps_every_signing_kind_deliberately() {
+        use reqsign_core::ErrorKind as SigningKind;
+        const SECRET: &str = "SYNTHETIC-SIGNING-SECRET";
+        for (kind, expected) in [
+            (SigningKind::CredentialInvalid, "credentials"),
+            (SigningKind::PermissionDenied, "refused"),
+            (SigningKind::ConfigInvalid, "configuration"),
+            (SigningKind::RateLimited, "rate-limited"),
+            (SigningKind::RequestInvalid, "failed"),
+            (SigningKind::Unexpected, "failed"),
+        ] {
+            let error = classify_opendal_error(
+                opendal::Error::new(ErrorKind::Unexpected, SECRET)
+                    .set_source(reqsign_core::Error::new(kind, SECRET)),
+            );
+            assert_eq!(cause(&error), expected, "{kind:?}");
+            assert!(!error.to_string().contains(SECRET));
+            assert!(!format!("{error:?}").contains(SECRET));
+        }
     }
 
-    #[test]
-    fn classify_maps_permission_denied_to_permission_denied() {
-        let err = opendal::Error::new(ErrorKind::PermissionDenied, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::PermissionDenied { .. }
-        ));
+    /// A transport that counts, and fails, every request opendal sends.
+    #[derive(Clone, Default)]
+    struct NoNetwork {
+        requests: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[test]
-    fn classify_maps_rate_limited_to_unavailable() {
-        let err = opendal::Error::new(ErrorKind::RateLimited, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::Unavailable { .. }
-        ));
+    impl opendal::HttpTransport for NoNetwork {
+        fn fetch(
+            &self,
+            _: http::Request<opendal::Buffer>,
+        ) -> impl Future<Output = opendal::Result<http::Response<opendal::HttpBody>>> + Send
+        {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Err(opendal::Error::new(
+                ErrorKind::Unexpected,
+                "a request was sent despite missing credentials",
+            )))
+        }
     }
 
-    #[test]
-    fn classify_maps_an_unclassified_kind_to_operation_failed() {
-        let err = opendal::Error::new(ErrorKind::AlreadyExists, "boom");
-        assert!(matches!(
-            classify_opendal_error(err),
-            RemoteError::OperationFailed { .. }
-        ));
+    /// Missing credentials surface through opendal's own S3 signing path,
+    /// gat's layers, and the typed signer error, so this fails if opendal
+    /// and gat-io ever resolve different `reqsign-core` copies and the
+    /// downcast in `signing_error_kind` silently stops matching. Signing
+    /// fails before any request: the transport sees nothing.
+    #[tokio::test]
+    async fn missing_credentials_from_opendal_signing_classify_as_unavailable_credentials() {
+        let transport = NoNetwork::default();
+        let operator = Operator::new(
+            opendal::services::S3::default()
+                .bucket("fixture")
+                .region("fixture")
+                .credential_provider(reqsign_core::ProvideCredentialChain::new()),
+        )
+        .unwrap()
+        .with_context(
+            opendal::OperationContext::new()
+                .with_http_transport(opendal::HttpTransporter::new(transport.clone())),
+        );
+        let operator = with_gat_defaults(
+            operator,
+            RemoteScheme::S3,
+            None,
+            gat_core::settings::NetworkOptions::default(),
+        );
+
+        let error = classify_opendal_error(operator.stat("object").await.unwrap_err());
+
+        assert_eq!(cause(&error), "credentials", "{error:?}");
+        assert_eq!(
+            transport.requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[test]

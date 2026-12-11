@@ -49,6 +49,13 @@ pub fn has_glob_metacharacters(s: &str) -> bool {
     s.contains(GLOB_METACHARACTERS)
 }
 
+/// Escapes `text` so [`GatGlobPattern`] matches it literally, character for
+/// character. The escape belongs to the same engine that compiles patterns;
+/// never hand-roll another.
+pub(crate) fn escape_literal(text: &str) -> String {
+    glob::Pattern::escape(text)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobBound<'a> {
     Any,

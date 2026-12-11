@@ -105,9 +105,21 @@ macro_rules! resource_fields {
             pub const fn name(self) -> &'static str {
                 match self { $( $( Self::$field => $name, )+ )+ }
             }
+
+            /// The named-resource section this field belongs to.
+            #[must_use]
+            pub const fn resource(self) -> ConfigResource {
+                match self { $( $( Self::$field => ConfigResource::$resource, )+ )+ }
+            }
         }
 
         impl ConfigResource {
+            /// The `gat.yaml` section key holding this resource's entries.
+            #[must_use]
+            pub const fn namespace(self) -> &'static str {
+                match self { $( Self::$resource => $namespace, )+ }
+            }
+
             /// Recognize namespaces, including unknown fields, without depending
             /// on the documentation registry.
             #[must_use]
@@ -164,6 +176,18 @@ pub enum ConfigElementSpec {
     Glob,
     GitIgnorePattern,
     MaterializationMode,
+}
+
+impl ConfigElementSpec {
+    /// The closed set of accepted spellings, when the element is an
+    /// enumeration.
+    #[must_use]
+    pub const fn values(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::MaterializationMode => Some(crate::config::MATERIALIZATION_MODES),
+            Self::String | Self::Glob | Self::GitIgnorePattern => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,6 +701,7 @@ mod tests {
             ("selections", ConfigResource::Selection),
         ] {
             assert_eq!(ConfigResource::from_key(namespace), Some(resource));
+            assert_eq!(resource.namespace(), namespace);
             assert_eq!(
                 ConfigResource::from_key(&format!("{namespace}.unknown.field")),
                 Some(resource)
@@ -732,6 +757,10 @@ mod tests {
         assert_eq!(
             ["reflink", "hardlink", "symlink", "copy"],
             crate::config::MaterializationMode::ALL.map(crate::config::MaterializationMode::as_str)
+        );
+        assert_eq!(
+            ConfigElementSpec::MaterializationMode.values(),
+            Some(&["reflink", "hardlink", "symlink", "copy"][..])
         );
     }
 

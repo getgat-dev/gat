@@ -21,9 +21,7 @@ pub(super) fn lexical_path_diagnostic(err: &LexicalPathError) -> Diagnostic {
         LexicalPathError::NotRelative { input } => {
             Diagnostic::new(ErrorCode::InvalidPath, "This path must be relative")
                 .with_subject(UserLine::path_text(input))
-                .with_hint(
-                    "Pass a path relative to the repository root, not an absolute or UNC path.",
-                )
+                .with_hint("Remove the leading separator or drive prefix.")
         }
         LexicalPathError::ParentTraversal { input } => Diagnostic::new(
             ErrorCode::PathOutsideRepository,
@@ -31,6 +29,18 @@ pub(super) fn lexical_path_diagnostic(err: &LexicalPathError) -> Diagnostic {
         )
         .with_subject(UserLine::path_text(input))
         .with_hint("Remove the `..` component; Gat paths must stay inside the repository."),
+        LexicalPathError::OutsideRepository { input } => Diagnostic::new(
+            ErrorCode::PathOutsideRepository,
+            "This path is outside the repository",
+        )
+        .with_subject(UserLine::path_text(input))
+        .with_hint("Paths are relative to the current directory and must stay inside the repository's working tree."),
+        LexicalPathError::WorkingDirectoryNotInWorkTree { directory } => Diagnostic::new(
+            ErrorCode::InvalidPath,
+            "Relative paths need a current directory in the working tree",
+        )
+        .with_subject(UserLine::path_text(directory))
+        .with_hint("Run Gat from the working tree, not from gat/git infrastructure, or pass an absolute path."),
     }
 }
 

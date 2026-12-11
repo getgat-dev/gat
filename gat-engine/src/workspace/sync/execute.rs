@@ -196,11 +196,16 @@ struct BlockedPreview {
 ///   as execution retries it: it clears, and the path counts as published,
 ///   only when every entry beneath it is a file this plan removes and pruning
 ///   then reaches every directory level (see
-///   [`WorktreeClient::directory_clears`]).
+///   [`WorktreeClient::directory_clears`]). Without any planned removal
+///   beneath it, nothing can clear it, so it is reported as obstructed
+///   without reading the directory, exactly as execution reports it.
 ///
-/// Only planned removals and blocked publications that can still relate to a
-/// later path are retained, so memory is bounded by path length rather than
-/// by the number of removals.
+/// Retained memory: planned removals that may still be an ancestor of a later
+/// path, bounded by the latest path's length; and, for each directory-blocked
+/// publication whose subtree has not streamed past (a chain of ancestors,
+/// bounded by path length), every planned removal beneath it. That last set
+/// is O(removals beneath the blocked path): replacing a directory of N
+/// tracked files with one file retains N paths until the subtree is decided.
 pub(crate) struct DryRunPlanSink<'a> {
     worktree: WorktreeClient<'a>,
     force: bool,
@@ -245,6 +250,13 @@ impl<'a> DryRunPlanSink<'a> {
     fn advance(&mut self, path: &GatPath) -> Result<()> {
         self.removed
             .retain(|removed| may_contain_later(removed, path));
+        if self
+            .blocked
+            .iter()
+            .all(|blocked| may_contain_later(blocked.action.path(), path))
+        {
+            return Ok(());
+        }
         let (open, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.blocked)
             .into_iter()
             .partition(|blocked| may_contain_later(blocked.action.path(), path));
@@ -1678,6 +1690,87 @@ mod tests {
         };
         assert_eq!(summary(&preview), summary(&executed), "{context}");
         executed
+    }
+
+    /// With nothing planned for removal beneath it, a directory in a desired
+    /// file's place cannot clear, so the preview reports it as obstructed
+    /// without reading it, exactly as execution does, even when it is
+    /// unreadable. `--rematerialize` previews through the same sink when it
+    /// follows a transfer.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_in_the_way_is_obstructed_in_preview_and_execution() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        for policy in [
+            crate::ReconciliationPolicy::default(),
+            crate::ReconciliationPolicy::Validate {
+                rematerialize: true,
+            },
+            crate::ReconciliationPolicy::TrustState,
+        ] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            track(&repo, "a", b"file");
+            let dir = tmp.path().join("a");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("user"), b"unmanaged").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let context = format!("{policy:?}");
+            let opts = SyncOptions {
+                policy,
+                ..Default::default()
+            };
+            let preview = sync(
+                &repo,
+                &SyncOptions {
+                    dry_run: true,
+                    ..opts.clone()
+                },
+            );
+            let executed = sync(&repo, &opts);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let expected = obstructed(&[("a", Obstruction::Directory)]);
+            assert_eq!(preview.unwrap().obstructed, expected, "{context}");
+            assert_eq!(executed.unwrap().obstructed, expected, "{context}");
+            assert_eq!(std::fs::read(dir.join("user")).unwrap(), b"unmanaged");
+        }
+    }
+
+    /// Replacing a large tracked directory with one file converges in one
+    /// sync, and the preview predicts it.
+    #[test]
+    fn a_large_directory_to_file_switch_converges_in_one_sync() {
+        const FILES: usize = 10_000;
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let oid = ingest(&repo, &b"nested"[..]).oid;
+        let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
+        for index in 0..FILES {
+            lock.upsert(
+                GatPath::parse_canonical(&format!("a/{:02}/f{index:05}", index % 100)).unwrap(),
+                oid,
+            );
+        }
+        repo.save_lock(&lock).unwrap();
+        sync(&repo, &SyncOptions::default()).unwrap();
+
+        untrack(&repo, "a");
+        track(&repo, "a", b"file");
+        let outcome = previewed_sync(
+            &repo,
+            &SyncOptions::default(),
+            crate::limits::ExecutionLimits::default(),
+            "large directory",
+        );
+
+        assert!(outcome.is_clean(), "{outcome:?}");
+        assert_eq!((outcome.removed, outcome.materialized), (FILES, 1));
+        assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"file");
+        assert_eq!(materialized_paths(&repo), ["a"]);
     }
 
     /// A branch switch from file `a` to nested `a/b` converges in one sync.

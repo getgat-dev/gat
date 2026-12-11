@@ -224,8 +224,8 @@ pub use repo_snapshot::{
     acquire_operation_without_desired_state,
 };
 pub use repository::{
-    CacheLocationOrigin, ConfigAccessFailureKind, ConfigLayers, RepoError, Repository,
-    RepositoryError,
+    CacheLocationOrigin, ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure,
+    RepoError, Repository, RepositoryError,
 };
 pub use repository_access::{
     FilesystemFailureKind as RepositoryAccessFilesystemFailureKind,
@@ -254,7 +254,7 @@ pub use workspace::sync::{
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, StateFailureKind as SyncStateFailureKind,
     SyncError, SyncErrorKind, SyncOptions, SyncOutcome, Validation,
-    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot, sync_unresolved,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,

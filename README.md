@@ -34,7 +34,7 @@ Alternatively, install from source with Cargo:
 cargo install --locked --bin gat --git https://github.com/getgat-dev/gat gat
 ```
 
-Building `gat` from source requires Rust 1.91 or newer (the minimum supported
+Building `gat` from source requires Rust 1.95 or newer (the minimum supported
 Rust version, or MSRV, tracked by `rust-version` in `Cargo.toml`). Bumping the
 MSRV is considered a breaking change.
 

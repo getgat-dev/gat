@@ -12,6 +12,230 @@ pub(super) fn inspect_mounts_hint() -> UserLine {
     ])
 }
 
+/// Where users look up every supported `gat.yaml` key and value.
+const CONFIGURATION_REFERENCE_HINT: &str =
+    "See https://getgat.dev/references/configuration for every supported key and value.";
+
+/// The diagnostic for a configuration access failure, under `summary`
+/// ("Could not load the project gat.yaml", ...). A failure that concerns
+/// one file names that file and explains its typed cause.
+pub(super) fn configuration_diagnostic(
+    kind: &gat_engine::ConfigAccessFailureKind,
+    summary: UserLine,
+) -> Diagnostic {
+    use gat_engine::{ConfigAccessFailureKind, ConfigLoadCause};
+    match kind {
+        ConfigAccessFailureKind::Invalid => Diagnostic::new(ErrorCode::InvalidConfig, summary),
+        ConfigAccessFailureKind::Filesystem(kind) => {
+            Diagnostic::new(super::filesystem_code(*kind), summary)
+        }
+        ConfigAccessFailureKind::Load(failure) => {
+            let diagnostic = match &failure.cause {
+                ConfigLoadCause::Unreadable(kind) => {
+                    Diagnostic::new(super::filesystem_code(*kind), summary)
+                        .with_detail(unreadable_detail(*kind))
+                        .with_hint("Check that the file exists and is readable.")
+                }
+                ConfigLoadCause::Invalid { problem, location } => {
+                    document_problem_diagnostic(problem, *location, summary)
+                }
+            };
+            diagnostic.with_subject(UserLine::path(&failure.file))
+        }
+    }
+}
+
+const fn unreadable_detail(kind: gat_engine::FilesystemFailureKind) -> &'static str {
+    match kind {
+        gat_engine::FilesystemFailureKind::PermissionDenied => {
+            "Could not read the file: permission denied."
+        }
+        gat_engine::FilesystemFailureKind::StorageExhausted => {
+            "Could not read the file: the storage device is full."
+        }
+        gat_engine::FilesystemFailureKind::Unavailable => "Could not read the file.",
+    }
+}
+
+fn document_problem_diagnostic(
+    problem: &gat_core::config::ConfigDocumentProblem,
+    location: Option<gat_core::config::ConfigDocumentLocation>,
+    summary: UserLine,
+) -> Diagnostic {
+    use gat_core::config::ConfigDocumentProblem;
+    let invalid = |detail: UserLine| {
+        Diagnostic::new(ErrorCode::InvalidConfig, summary.clone())
+            .with_detail(detail)
+            .with_hint(CONFIGURATION_REFERENCE_HINT)
+    };
+    let at = || located(location);
+    match problem {
+        ConfigDocumentProblem::InvalidUtf8 => {
+            Diagnostic::new(ErrorCode::InvalidConfig, summary.clone())
+                .with_detail("The file is not valid UTF-8 text.")
+                .with_hint("Save the file with UTF-8 encoding.")
+        }
+        ConfigDocumentProblem::InvalidYaml => invalid(UserLine::compose([
+            UserLine::authored("Invalid YAML syntax"),
+            at(),
+            UserLine::authored("."),
+        ])),
+        ConfigDocumentProblem::UnknownKey(key) => invalid(UserLine::compose([
+            UserLine::authored("Unknown key "),
+            quoted_key(key),
+            at(),
+            UserLine::authored("."),
+        ])),
+        ConfigDocumentProblem::MissingKey(key) => invalid(UserLine::compose([
+            UserLine::authored("Missing required key "),
+            quoted_key(key),
+            at(),
+            UserLine::authored("."),
+        ])),
+        ConfigDocumentProblem::InvalidValue(key) if key.is_root() => invalid(UserLine::compose([
+            UserLine::authored("Invalid value"),
+            at(),
+            UserLine::authored("."),
+        ])),
+        ConfigDocumentProblem::InvalidValue(key) => {
+            let element = matches!(
+                key.segments().last(),
+                Some(gat_core::config::ConfigKeySegment::Index(_))
+            );
+            let expected =
+                key.field_spec().map(|spec| {
+                    UserLine::compose([
+                        UserLine::authored("; expected "),
+                        match spec.value {
+                            gat_core::config_keys::ConfigValueSpec::List {
+                                element: spec, ..
+                            } if element => expected_element(spec),
+                            spec => expected_value(spec),
+                        },
+                    ])
+                });
+            invalid(UserLine::compose(
+                [
+                    UserLine::authored("Invalid value for "),
+                    quoted_key(key),
+                    at(),
+                ]
+                .into_iter()
+                .chain(expected)
+                .chain([UserLine::authored(".")]),
+            ))
+        }
+        ConfigDocumentProblem::UnsupportedVersion { found, expected } => {
+            Diagnostic::new(ErrorCode::UnsupportedConfigVersion, summary.clone())
+                .with_detail(UserLine::compose([
+                    UserLine::authored("Found configuration version "),
+                    UserLine::number(i64::from(*found)),
+                    UserLine::authored("; this gat supports version "),
+                    UserLine::number(i64::from(*expected)),
+                    UserLine::authored("."),
+                ]))
+                .with_hint("Use a gat version compatible with this configuration.")
+        }
+    }
+}
+
+/// `` `remotes.origin.url` ``: a user-authored document key.
+fn quoted_key(key: &gat_core::config::ConfigKeyPath) -> UserLine {
+    UserLine::compose([
+        UserLine::authored("`"),
+        UserLine::config_key(&key.dotted()),
+        UserLine::authored("`"),
+    ])
+}
+
+/// ` at line L, column C`, or nothing when the parser gave no position.
+fn located(location: Option<gat_core::config::ConfigDocumentLocation>) -> UserLine {
+    location.map_or_else(
+        || UserLine::authored(""),
+        |location| {
+            UserLine::compose([
+                UserLine::authored(" at line "),
+                UserLine::count(location.line),
+                UserLine::authored(", column "),
+                UserLine::count(location.column),
+            ])
+        },
+    )
+}
+
+/// The value form the configuration model documents for a key.
+fn expected_value(spec: gat_core::config_keys::ConfigValueSpec) -> UserLine {
+    use gat_core::config_keys::ConfigValueSpec;
+    match spec {
+        ConfigValueSpec::Boolean => UserLine::authored("true or false"),
+        ConfigValueSpec::String => UserLine::authored("a text value"),
+        ConfigValueSpec::Path => UserLine::authored("a relative path"),
+        ConfigValueSpec::GitLocation => UserLine::authored("a Git repository URL or path"),
+        ConfigValueSpec::RemoteUrl => UserLine::authored("a remote URL"),
+        ConfigValueSpec::Unsigned { min, max } => match (min, max) {
+            (Some(min), Some(max)) => UserLine::compose([
+                UserLine::authored("a whole number from "),
+                UserLine::count(min),
+                UserLine::authored(" to "),
+                UserLine::count(max),
+            ]),
+            (Some(min), None) => UserLine::compose([
+                UserLine::authored("a whole number of at least "),
+                UserLine::count(min),
+            ]),
+            (None, Some(max)) => UserLine::compose([
+                UserLine::authored("a whole number of at most "),
+                UserLine::count(max),
+            ]),
+            (None, None) => UserLine::authored("a whole number"),
+        },
+        ConfigValueSpec::Enum { values } => one_of(values),
+        ConfigValueSpec::List { element, .. } => {
+            let (_, plural) = element_nouns(element);
+            UserLine::compose(
+                [UserLine::authored("a list of "), UserLine::authored(plural)]
+                    .into_iter()
+                    .chain(element.values().map(|values| {
+                        UserLine::compose([
+                            UserLine::authored(" ("),
+                            enumerated(values),
+                            UserLine::authored(")"),
+                        ])
+                    })),
+            )
+        }
+    }
+}
+
+/// The form of one entry of a documented list value.
+fn expected_element(spec: gat_core::config_keys::ConfigElementSpec) -> UserLine {
+    spec.values()
+        .map_or_else(|| UserLine::authored(element_nouns(spec).0), one_of)
+}
+
+/// How one list entry and several are named: `(singular, plural)`.
+const fn element_nouns(
+    spec: gat_core::config_keys::ConfigElementSpec,
+) -> (&'static str, &'static str) {
+    use gat_core::config_keys::ConfigElementSpec;
+    match spec {
+        ConfigElementSpec::String => ("a text value", "text values"),
+        ConfigElementSpec::Glob => ("a glob pattern", "glob patterns"),
+        ConfigElementSpec::GitIgnorePattern => ("a Git ignore pattern", "Git ignore patterns"),
+        ConfigElementSpec::MaterializationMode => {
+            ("a materialization mode", "materialization modes")
+        }
+    }
+}
+
+fn one_of(values: &[&str]) -> UserLine {
+    UserLine::compose([UserLine::authored("one of "), enumerated(values)])
+}
+
+fn enumerated(values: &[&str]) -> UserLine {
+    UserLine::join(values.iter().map(|value| UserLine::identifier(value)), ", ")
+}
+
 /// `NAME (VALUE)`: a named route or mount and its offending value.
 fn named_value(name: &str, value: &str) -> UserLine {
     UserLine::compose([
@@ -116,12 +340,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                 .with_subject(UserLine::identifier(value))
                 .with_hint(UserLine::compose([
                     UserLine::authored("Valid modes are: "),
-                    UserLine::join(
-                        gat_core::config::MaterializationMode::ALL
-                            .into_iter()
-                            .map(|mode| UserLine::identifier(mode.as_str())),
-                        ", ",
-                    ),
+                    enumerated(gat_core::config::MATERIALIZATION_MODES),
                     UserLine::authored("."),
                 ])),
             ),
@@ -141,12 +360,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                     .with_subject(UserLine::identifier(value))
                     .with_hint(UserLine::compose([
                         UserLine::authored("Valid strategies are: "),
-                        UserLine::join(
-                            gat_core::config::IngestStrategy::ALL
-                                .into_iter()
-                                .map(|strategy| UserLine::identifier(strategy.as_str())),
-                            ", ",
-                        ),
+                        enumerated(gat_core::config::INGEST_STRATEGIES),
                         UserLine::authored("."),
                     ])),
             ),

@@ -1,6 +1,7 @@
 //! `Failure` mapping for `gat_command::ConfigError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::command_hint;
 use crate::presentation::UserLine;
 use gat_command::ConfigError;
 use gat_core::config_keys::ConfigResource;
@@ -146,19 +147,6 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         );
     }
     diagnostic
-}
-
-fn command_hint(command: &'static str, suffix: &'static str) -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Use "),
-        UserLine::compose([
-            UserLine::authored("`"),
-            UserLine::authored(command),
-            UserLine::authored("`"),
-        ])
-        .unbroken(),
-        UserLine::authored(suffix),
-    ])
 }
 
 #[cfg(test)]

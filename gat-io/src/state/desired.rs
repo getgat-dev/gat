@@ -7,6 +7,7 @@ use super::{
     sql_chunk_size_with_shared_binds, sql_placeholders,
 };
 use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard, SparseShardPublish};
+use rusqlite::types::ValueRef;
 
 /// One semantic desired-state removal to apply before publishing the
 /// resulting touched lock shards.
@@ -343,9 +344,9 @@ fn upsert_desired_entries_tx(
         );
         let params = chunk.iter().zip(&shard_bufs).flat_map(|(entry, shard)| {
             [
-                rusqlite::types::ToSqlOutput::from(entry.path.as_str()),
-                rusqlite::types::ToSqlOutput::from(entry.oid.as_bytes().as_slice()),
-                rusqlite::types::ToSqlOutput::from(shard.as_str()),
+                ValueRef::Text(entry.path.as_str().as_bytes()),
+                ValueRef::Blob(entry.oid.as_bytes()),
+                ValueRef::Text(shard.as_str().as_bytes()),
             ]
         });
         tx.prepare_cached(&sql)
@@ -673,11 +674,11 @@ where
              WHERE state.desired_oid IS NOT excluded.desired_oid
                 OR state.desired_shard_id IS NOT excluded.desired_shard_id"
         );
-        let params = std::iter::once(rusqlite::types::ToSqlOutput::from(shard_buf.as_str())).chain(
+        let params = std::iter::once(ValueRef::Text(shard_buf.as_str().as_bytes())).chain(
             chunk.iter().flat_map(|(path, oid)| {
                 [
-                    rusqlite::types::ToSqlOutput::from(*path),
-                    rusqlite::types::ToSqlOutput::from(oid.as_bytes().as_slice()),
+                    ValueRef::Text(path.as_bytes()),
+                    ValueRef::Blob(oid.as_bytes()),
                 ]
             }),
         );

@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
+use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::{
     GcEngineError, GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
@@ -48,16 +48,10 @@ impl From<GcError> for Failure {
                 ErrorCode::Interrupted,
                 "Garbage collection cancelled",
             )),
-            GcEngineError::RemoteOpen {
-                remote_name,
-                source,
-            } => match source {
+            GcEngineError::RemoteOpen(source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
-                    let diagnostic = readiness_diagnostic(source.kind(), remote_name.as_str())
-                        .unwrap_or_else(|| {
-                            remote_open_diagnostic(source.kind(), source.template())
-                        });
+                    let diagnostic = remote_open_diagnostic(source.kind(), source.template());
                     Self::with_source(diagnostic, err)
                 }
             },

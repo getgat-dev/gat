@@ -80,7 +80,10 @@ pub enum ShardIdentityResolution {
 ///
 /// - **Stat-only**: a prior proof that exactly matches the shard's current
 ///   no-follow stat reuses the prior identity with no content read
-///   ([`ShardIdentityResolution::StatOnly`]).
+///   ([`ShardIdentityResolution::StatOnly`]). This inherits the known limit
+///   of [`StatProof::matches`]: a shard rewritten at the same size and
+///   modification time keeps its prior identity, so every command reading
+///   the desired mirror sees the old rows until the shard's stat changes.
 /// - **Content read**: otherwise `read` runs exactly once inside
 ///   [`crate::file_state::coherent_observation`] and the bytes are hashed
 ///   once ([`ShardIdentityResolution::Coherent`]). A concurrent mutation

@@ -83,6 +83,17 @@ impl StatProof {
     /// an observed mutation. Every stat-only identity-preservation
     /// shortcut in the application must delegate to this same comparison
     /// rather than reimplementing it, or a subset of it, independently.
+    ///
+    /// # Known limit
+    ///
+    /// A match is evidence, not proof. Content rewritten at the same size
+    /// with the same modification time is indistinguishable: two writes
+    /// inside one timestamp tick on a filesystem with coarse timestamps, or
+    /// a tool that restores the modification time. Nothing compensates for
+    /// this (there is no change-time, inode, or recent-write check), so the
+    /// recorded identity stays trusted until the modification time or size
+    /// changes. Lock files are the exposed case, because a changed object ID
+    /// never changes their size.
     pub const fn matches(&self, prior: &Self) -> bool {
         self.size == prior.size
             && self.mtime_secs == prior.mtime_secs

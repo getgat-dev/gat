@@ -28,6 +28,21 @@ pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteF
     Ok(())
 }
 
+/// Renders the one-line suggestion to run `gat init` in a clone whose Git
+/// integration was never set up. Stderr only, after the durable outcome, so
+/// it never mixes with stdout a script might parse.
+pub fn integration_hint(output: &mut Output<'_>) -> Result<(), WriteFailure> {
+    ui::hints(output, Stream::Stderr, &[integration_hint_line()])
+}
+
+fn integration_hint_line() -> UserLine {
+    UserLine::compose([
+        UserLine::authored("Git integration is not set up in this clone. Run "),
+        UserLine::authored("`gat init`").unbroken(),
+        UserLine::authored(" to sync automatically after checkout and merge."),
+    ])
+}
+
 /// Lifecycle wording split around its optional replacement identity. Renderers
 /// can wrap prose while keeping the replacement intact, without owning a second
 /// copy of the wording decision. A note is authored registry prose in `suffix`.
@@ -175,6 +190,22 @@ mod tests {
         assert_eq!(
             lifecycle_reason(NoticeKind::Deprecated, None, None),
             "retained for compatibility."
+        );
+    }
+
+    #[test]
+    fn integration_hint_is_one_stderr_hint_naming_init() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        integration_hint(&mut Output::new(&mut stdout, &mut stderr)).unwrap();
+        assert!(stdout.is_empty());
+        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(plain.starts_with("\nhint: "), "{plain}");
+        assert_eq!(plain.matches("hint:").count(), 1, "{plain}");
+        assert_eq!(
+            plain.split_whitespace().collect::<Vec<_>>().join(" "),
+            "hint: Git integration is not set up in this clone. Run `gat init` to sync \
+             automatically after checkout and merge."
         );
     }
 

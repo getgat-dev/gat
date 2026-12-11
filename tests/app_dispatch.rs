@@ -13,7 +13,6 @@ use gat_command::{
     RouteOutcome, StatusOutcome,
 };
 use gat_core::config::ConfigScope;
-use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::NoopProgress;
 use gat_engine::Repository as Repo;
 
@@ -31,7 +30,7 @@ fn parse(args: &[&str]) -> Cli {
 fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
     let paths = paths
         .iter()
-        .map(GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     gat_command::add(
@@ -304,7 +303,7 @@ fn diff_dispatches_with_semantic_revision_targets() {
             }
             _ => panic!("expected Outcome::Diff(NoChanges)"),
         },
-        ("HEAD".to_owned(), DiffTarget::WorkingTree)
+        ("HEAD".to_owned(), DiffTarget::WorkingLock)
     );
 }
 
@@ -755,4 +754,27 @@ fn internal_git_commands_suppress_supplied_progress_even_during_recovery() {
         )
         .is_err()
     );
+}
+
+/// Only everyday user commands may carry the `gat init` suggestion; Git
+/// entrypoints, `init` itself, remote status, and listings never do.
+#[test]
+fn integration_hint_is_offered_only_by_everyday_commands() {
+    for (args, offered) in [
+        (&["status"][..], true),
+        (&["sync"], true),
+        (&["pull"], true),
+        (&["fetch"], true),
+        (&["add", "big.bin"], true),
+        (&["status", "--remote"], false),
+        (&["ls-files"], false),
+        (&["init"], false),
+        (&["hook", "post-checkout"], false),
+    ] {
+        assert_eq!(
+            app::offers_integration_hint(&parse(args).command),
+            offered,
+            "{args:?}"
+        );
+    }
 }

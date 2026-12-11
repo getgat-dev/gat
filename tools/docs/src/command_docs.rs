@@ -58,7 +58,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
     ),
     command!(
         "selection add",
-        "Save a complete definition with at least one of {{arg:selection add:path}}, {{arg:selection add:include}}, or {{arg:selection add:exclude}}. Use `--path .` for all tracked paths. Adding a selection never chooses a default.",
+        "Save a complete definition with at least one of {{arg:selection add:path}}, {{arg:selection add:include}}, or {{arg:selection add:exclude}}. Use `--path .` from the repository root for all tracked paths. Adding a selection never chooses a default.",
         [
             example!(
                 "Save model selection",
@@ -318,7 +318,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "Local",
                 ["status"],
-                "Compare tracked files with staged desired state."
+                "Compare the current lock with the staged lock and show cache presence."
             ),
             example!(
                 "Directory",

@@ -61,8 +61,8 @@ fn repository_config_scopes_are_layout_bound_and_keep_paths_technical() {
     let sentinel = repository.path().join("gat.yaml");
     std::fs::write(&sentinel, "git:\n  ignore_patterns: not-a-sequence\n").unwrap();
     let error = ConfigStore::load_scope(&layout, ConfigScope::Project, None).unwrap_err();
-    let ScopedConfigError::Read(ConfigError::InvalidSyntax { path, .. }) = error else {
-        panic!("expected scoped syntax error");
+    let ScopedConfigError::Read(ConfigError::Invalid { path, .. }) = error else {
+        panic!("expected scoped invalid-document error");
     };
     assert_eq!(path, sentinel);
 }

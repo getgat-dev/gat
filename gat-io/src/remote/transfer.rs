@@ -237,6 +237,10 @@ pub enum PreparedObjectRead {
 
 /// How one object is written: file remotes through an admitted local
 /// transfer, network remotes through async object I/O.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Returned once per object and unpacked at once; boxing adds a per-object allocation"
+)]
 pub enum PreparedObjectWrite {
     File(super::PreparedFileWrite),
     Network(PreparedRemoteWrite),
@@ -281,7 +285,7 @@ impl RemoteClient {
         let cap = self.backend.capability;
         let whole = size <= TRANSFER_CHUNK_SIZE as u64;
         let mut options = tuning::upload_write_options(size, cap)?;
-        options.if_not_exists = cap.write_with_if_not_exists;
+        options.if_not_exists = cap.write_with_if_not_exists();
         let envelope = |options: &opendal::options::WriteOptions| {
             if whole {
                 TRANSFER_CHUNK_SIZE
@@ -1122,7 +1126,7 @@ mod tests {
     fn download_reuses_the_supplied_buffer_and_rejects_oversized_capacity() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let size = 2 * TRANSFER_CHUNK_SIZE + 17;
-        let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
+        let fixture = HttpFixture::new(vec![42; size], "200 OK");
         let client = fixture.client(&runtime);
         runtime.block_on(async {
             let mut reader = client
@@ -1149,24 +1153,24 @@ mod tests {
         assert!(requests[0].starts_with("GET "));
     }
 
+    /// The S3 backend needs the object size from `Content-Length` or
+    /// `Content-Range`; a response carrying neither fails the read at once,
+    /// with no `HEAD` fallback and no retry.
     #[test]
-    fn missing_content_length_streams_empty_tiny_and_large_bodies_without_head() {
+    fn a_response_without_a_content_length_fails_after_one_get() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for size in [0, 7, 3 * TRANSFER_CHUNK_SIZE + 17] {
-            let payload = vec![42; size];
-            let fixture = HttpFixture::with_chunked_response(payload.clone(), "200 OK", true);
+            let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
             let client = fixture.client(&runtime);
             runtime.block_on(async {
-                let mut reader = client
+                let opened = client
                     .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
-                    .await
-                    .unwrap();
-                let mut received = Vec::new();
-                while let Some(chunk) = reader.next().await.unwrap() {
-                    assert!(chunk.len() <= TRANSFER_CHUNK_SIZE);
-                    received.extend(chunk);
-                }
-                assert_eq!(received, payload);
+                    .await;
+                let failed = match opened {
+                    Ok(mut reader) => reader.next().await.is_err(),
+                    Err(_) => true,
+                };
+                assert!(failed, "size {size}");
             });
             let requests = fixture.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);

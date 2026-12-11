@@ -165,19 +165,23 @@ impl GitOpenError {
     }
 }
 
-/// Returns the repository's common Git directory.
+/// Opens the repository at `root` for structural access.
 ///
 /// Opening is isolated from system, user, application, and environment
-/// configuration because common-directory discovery is purely structural.
-fn common_dir_at(root: &Path) -> Result<PathBuf, GitOpenError> {
+/// configuration: callers need only the repository layout and its local
+/// configuration.
+fn open_isolated(root: &Path) -> Result<gix::Repository, GitOpenError> {
     #[cfg(any(test, feature = "test-support"))]
-    test_support::record_common_dir_resolution();
-    let repo =
-        gix::open_opts(root, gix::open::Options::isolated()).map_err(|source| GitOpenError {
-            path: root.to_path_buf(),
-            source: Box::new(source),
-        })?;
-    Ok(repo.common_dir().to_path_buf())
+    test_support::record_isolated_open();
+    gix::open_opts(root, gix::open::Options::isolated()).map_err(|source| GitOpenError {
+        path: root.to_path_buf(),
+        source: Box::new(source),
+    })
+}
+
+/// Returns the repository's common Git directory.
+fn common_dir_at(root: &Path) -> Result<PathBuf, GitOpenError> {
+    Ok(open_isolated(root)?.common_dir().to_path_buf())
 }
 
 /// Semantic stage at which strict commit resolution failed.
@@ -312,7 +316,7 @@ pub mod test_support {
 
     thread_local! {
         static REPOSITORY_OPENS: Cell<usize> = const { Cell::new(0) };
-        static COMMON_DIR_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+        static ISOLATED_OPENS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn record_repository_open() {
@@ -323,12 +327,13 @@ pub mod test_support {
         REPOSITORY_OPENS.with(Cell::get)
     }
 
-    pub(crate) fn record_common_dir_resolution() {
-        COMMON_DIR_RESOLUTIONS.with(|counter| counter.set(counter.get() + 1));
+    pub(crate) fn record_isolated_open() {
+        ISOLATED_OPENS.with(|counter| counter.set(counter.get() + 1));
     }
 
-    pub fn common_dir_resolutions() -> usize {
-        COMMON_DIR_RESOLUTIONS.with(Cell::get)
+    /// Structural opens (common-directory and local-configuration access).
+    pub fn isolated_opens() -> usize {
+        ISOLATED_OPENS.with(Cell::get)
     }
 }
 
@@ -367,7 +372,7 @@ mod tests {
     fn git_integration_resolves_the_common_directory_once() {
         let tmp = test_support_git::empty_git_repo();
         let layout = RepositoryLayout::at(tmp.path().to_path_buf());
-        let before = test_support::common_dir_resolutions();
+        let before = test_support::isolated_opens();
 
         let integration = GitIntegration::open(&layout).unwrap();
         assert_eq!(
@@ -383,6 +388,36 @@ mod tests {
             None
         );
 
-        assert_eq!(test_support::common_dir_resolutions() - before, 1);
+        assert_eq!(test_support::isolated_opens() - before, 1);
+    }
+
+    #[test]
+    fn initialized_probe_opens_the_repository_once_and_reads_the_recorded_flag() {
+        let tmp = test_support_git::empty_git_repo();
+        let layout = RepositoryLayout::at(tmp.path().to_path_buf());
+
+        let before = test_support::isolated_opens();
+        assert!(!GitIntegration::initialized_at(&layout).unwrap());
+        assert_eq!(test_support::isolated_opens() - before, 1);
+
+        GitIntegration::open(&layout)
+            .unwrap()
+            .record_initialized()
+            .unwrap();
+        let before = test_support::isolated_opens();
+        assert!(GitIntegration::initialized_at(&layout).unwrap());
+        assert_eq!(test_support::isolated_opens() - before, 1);
+    }
+
+    #[test]
+    fn initialized_probe_treats_a_non_boolean_value_as_not_initialized() {
+        let tmp = test_support_git::empty_git_repo();
+        let layout = RepositoryLayout::at(tmp.path().to_path_buf());
+        let config = tmp.path().join(".git/config");
+        let mut contents = std::fs::read_to_string(&config).unwrap();
+        contents.push_str("[gat]\n\tinitialized = not-a-boolean\n");
+        std::fs::write(&config, contents).unwrap();
+
+        assert!(!GitIntegration::initialized_at(&layout).unwrap());
     }
 }

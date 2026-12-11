@@ -1,4 +1,4 @@
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::ValueRef;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
@@ -50,7 +50,7 @@ fn bulk_upsert_materialized<T>(
         });
         tx.prepare_cached(&sql)
             .state_context("preparing materialized-state upsert")?
-            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
+            .execute(params_from_iter(params))
             .with_state_context(|| {
                 format!("upserting materialized-state rows ({})", chunk.len())
             })?;
@@ -94,7 +94,7 @@ fn bulk_refresh_materialized_proofs<T>(
         });
         tx.prepare_cached(&sql)
             .state_context("preparing materialized stat-cache refresh")?
-            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
+            .execute(params_from_iter(params))
             .with_state_context(|| {
                 format!("refreshing materialized stat cache rows ({})", chunk.len())
             })?;

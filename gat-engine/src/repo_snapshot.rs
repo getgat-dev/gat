@@ -44,7 +44,7 @@ pub enum SnapshotFailureKind {
 }
 
 /// Application-facing category for a coherent repository-snapshot failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepoSnapshotErrorKind {
     Cancelled,
     Repository,
@@ -91,8 +91,8 @@ impl RepoSnapshotError {
     }
 
     #[must_use]
-    pub const fn kind(&self) -> RepoSnapshotErrorKind {
-        self.kind
+    pub const fn kind(&self) -> &RepoSnapshotErrorKind {
+        &self.kind
     }
 }
 
@@ -192,7 +192,7 @@ impl MountWorkflowError {
     }
 }
 
-const fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
+fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
     use crate::workspace::sync::{
         CacheFailureKind, ExcludesFailureKind, FileStateFailureKind, MutationAuthorityFailureKind,
         SyncErrorKind, WorktreePathFailureKind,
@@ -226,7 +226,7 @@ const fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
             ExcludesFailureKind::Repository => RepoSnapshotErrorKind::Repository,
             ExcludesFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
             ExcludesFailureKind::Configuration(scope, kind) => {
-                RepoSnapshotErrorKind::Configuration(*scope, *kind)
+                RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
             }
             ExcludesFailureKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
             ExcludesFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
@@ -243,7 +243,7 @@ const fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
                 RepoSnapshotErrorKind::Filesystem(*kind)
             }
             MutationAuthorityFailureKind::Configuration(scope, kind) => {
-                RepoSnapshotErrorKind::Configuration(*scope, *kind)
+                RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
             }
             MutationAuthorityFailureKind::InvalidArgument => RepoSnapshotErrorKind::InvalidArgument,
             MutationAuthorityFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
@@ -596,7 +596,7 @@ mod tests {
             path: marker.clone(),
         });
 
-        assert_eq!(err.kind(), RepoSnapshotErrorKind::RepositoryLocked);
+        assert_eq!(*err.kind(), RepoSnapshotErrorKind::RepositoryLocked);
         assert!(!err.to_string().contains(marker.to_string_lossy().as_ref()));
         assert!(
             err.source()
@@ -616,7 +616,7 @@ mod tests {
         });
 
         assert_eq!(
-            err.kind(),
+            *err.kind(),
             RepoSnapshotErrorKind::State(StateFailureKind::Corrupt)
         );
         assert!(!err.to_string().contains(marker));
@@ -636,7 +636,7 @@ mod tests {
         ));
 
         assert_eq!(
-            err.kind(),
+            *err.kind(),
             RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::RemoteConfiguration)
         );
         assert!(

@@ -5,6 +5,22 @@
 //! module only changes how that data is stored and mutated, never what it
 //! means.
 //!
+//! ## Derived data, never authoritative
+//!
+//! `gat.lock`, the working tree, and the cache hold the truth; this database
+//! only remembers conclusions drawn from them. The desired half is a mirror
+//! of `gat.lock`, reused while each lock file's size and modification time
+//! are unchanged and re-read otherwise. The materialized half records what
+//! Gat placed, so a later sync can prove a file by its metadata instead of
+//! hashing it. Both shortcuts share one comparison and its known limit (see
+//! `StatProof::matches`): a same-size rewrite that keeps the modification
+//! time goes unnoticed, and the stale row is then acted on. No command may
+//! read a row as a fact about the working tree without checking the file,
+//! unless the user opted in with trust-state.
+//! Deleting the database must cost only time: commands reach the same result
+//! from an empty one, except that a file Gat placed at a path since dropped
+//! from `gat.lock` is no longer known to be Gat's and is left in place.
+//!
 //! ## Schema and versioning
 //!
 //! ```sql

@@ -3,9 +3,12 @@ current `gat.lock` with the <Tooltip tip="The gat.lock version in Git’s index,
 Paths remain visible even when their working files are missing.
 
 <Note>
-Local status does not inspect file contents. Run {{command:add}} to record edits,
-or `gat sync --dry-run` to preview working-tree reconciliation. Cache presence
-does not verify cached bytes.
+Status reads only `gat.lock`, Git's index, and the cache. It never reads
+working files, so it costs the same however large they are, and it does not
+see a tracked file that was edited or deleted without {{command:add}} or
+{{command:rm}}: such a path is reported as unchanged. Run `gat sync --dry-run`
+to check working files against `gat.lock`, and {{command:add}} to record
+edits. Cache presence does not verify cached bytes.
 </Note>
 
 With `--remote`, check whether required objects exist. A bare

@@ -468,6 +468,35 @@ pub(crate) fn plan_into_sink(
     Ok(())
 }
 
+/// Like [`plan_into_sink`] over a selection matching exactly `paths`, from
+/// an already refreshed store. Desired and materialized rows both come from
+/// chunked exact-path lookups, so the cost is proportional to `paths` rather
+/// than to the repository or the selection.
+pub(crate) fn plan_paths_into_sink(
+    repo: &Repo,
+    cache: &CacheClient,
+    store: &StateStore,
+    paths: &[GatPath],
+    policy: crate::ReconciliationPolicy,
+    merge_window: NonZeroUsize,
+    sink: &mut dyn super::PlanSink,
+) -> Result<()> {
+    let mut prior = store.materialized_rows_for(paths)?;
+    prior.sort_unstable_by(|left, right| left.path().cmp(right.path()));
+    let mut prior = prior.into_iter();
+    store.with_desired_rows(DesiredQuery::exact(paths), |mut desired| {
+        merge_desired_with_prior(
+            repo,
+            cache,
+            policy,
+            &mut || Ok(desired.next()?.map(|row| Cow::Owned(row.into_entry()))),
+            &mut || Ok(prior.next()),
+            merge_window,
+            sink,
+        )
+    })
+}
+
 /// The streaming desired/materialized merge. Both cursors yield rows in
 /// strictly increasing path order; `next_prior` yields `None` once exhausted
 /// or when no materialized state exists. Borrowed lock entries are cloned

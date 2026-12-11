@@ -68,8 +68,11 @@ Usage: gat gc [OPTIONS]
 
 Options:
       --no-history
-          Keep only the current working lock and additional repositories' HEAD
-          locks. Conflicts with every history selection or traversal flag
+          Keep only the working lock and `--repository` HEAD locks
+
+          Keeps the current working lock and the HEAD locks of additional
+          repositories. Conflicts with every history selection or traversal
+          flag.
 
   -o, --full-output
           Show all rows and complete details
@@ -78,81 +81,100 @@ Options:
           Show what would be deleted without changing anything
 
       --unsafe
-          Allow remote deletion and override incomplete repository inspection.
-          WARNING: unlisted repositories sharing storage are not protected
+          Allow remote deletion and override incomplete inspection
+
+          Overrides incomplete repository inspection. WARNING: unlisted
+          repositories sharing storage are not protected.
 
       --remote <REMOTE>
-          Collect this remote instead of the local cache. Deletion requires
-          --unsafe
+          Collect this remote instead of the local cache
+
+          Deleting remote objects requires `--unsafe`.
 
       --repository <LOCATION>
-          Additional Git repository whose selected history is protected. Repeat
-          for multiple repositories. Local paths and Git URLs are cloned into
-          temporary repositories; uncommitted peer changes are not included
+          Additional Git repository whose selected history is protected
+
+          Repeat for multiple repositories. Local paths and Git URLs are cloned
+          into temporary repositories; uncommitted peer changes are not
+          included.
 
       --rev <REV>
-          Explicit revision/rev-spec to select (e.g. a commit, tag, or branch
-          name). Repeatable; each one is resolved strictly and becomes its own
-          root. Alone (with no other history flag), selects only that revision
-          itself -- add `--ancestors`/`--depth`/`--since`/`--until` to also walk
-          its ancestry. Combinable with `--branches`/`--tags`; mutually
-          exclusive with `--all-history`
+          Select this revision (a commit, tag, or branch); repeatable
+
+          Accepts any rev-spec. Each one is resolved strictly and becomes its
+          own root. Alone (with no other history flag), selects only that
+          revision itself -- add `--ancestors`/`--depth`/`--since`/`--until` to
+          also walk its ancestry. Combinable with `--branches`/`--tags`;
+          mutually exclusive with `--all-history`.
 
       --branches
-          Select every branch tip: local (`refs/heads/**`) and remote-tracking
-          (`refs/remotes/**`), deduplicated by commit id. There is no separate
+          Select every local and remote-tracking branch tip
+
+          Covers local (`refs/heads/**`) and remote-tracking (`refs/remotes/**`)
+          branches, deduplicated by commit id. There is no separate
           remote-tracking-only flag -- select a specific remote-tracking ref
           with `--rev origin/main`. Alone, selects only those tip commits
           themselves, not their ancestry -- combine with `--ancestors` (or
-          `--depth`) to also walk backwards from each tip. A branch that
-          *validly* resolves to a non-commit object is silently skipped rather
-          than erroring; but a branch ref that *fails* to resolve at all
-          (dangling, corrupt, unreadable) makes resolution fail closed with an
-          error instead. Combinable with `--rev`/`--tags`; mutually exclusive
-          with `--all-history`
+          `--depth`) to also walk backwards from each tip.
+
+          A branch that *validly* resolves to a non-commit object is silently
+          skipped rather than erroring; but a branch ref that *fails* to resolve
+          at all (dangling, corrupt, unreadable) makes resolution fail closed
+          with an error instead. Combinable with `--rev`/`--tags`; mutually
+          exclusive with `--all-history`.
 
       --tags
-          Select every tag, peeled to the commit it points at. Alone, selects
-          only those tagged commits themselves, not their ancestry -- combine
-          with `--ancestors` (or `--depth`) to also walk backwards from each
-          tag. A tag that *validly* resolves to a non-commit object (e.g. a tag
+          Select every tag, peeled to the commit it points at
+
+          Alone, selects only those tagged commits themselves, not their
+          ancestry -- combine with `--ancestors` (or `--depth`) to also walk
+          backwards from each tag.
+
+          A tag that *validly* resolves to a non-commit object (e.g. a tag
           pointing at a blob or tree) is silently skipped rather than erroring
           -- use an explicit `--rev` if you need that case to fail loudly; but a
           tag ref that *fails* to resolve at all makes resolution fail closed
           with an error instead. Combinable with `--rev`/`--branches`; mutually
-          exclusive with `--all-history`
+          exclusive with `--all-history`.
 
       --all-history
-          Select every commit-bearing ref of any kind (branches, tags, and
-          anything else, e.g. notes/CI refs) as roots, and walk each one's full,
-          unbounded ancestry -- the only scope option that implicitly enables
-          ancestry; every other scope option stays `Tips` unless a traversal
-          flag is also given. A ref that *validly* resolves to a non-commit
-          object (e.g. one pointing at a blob or tree) is silently skipped
-          rather than erroring; but a ref that *fails* to resolve at all
-          (dangling, corrupt, unreadable) makes resolution fail closed with an
-          error instead. Combine with `--depth` to cap the walked depth per root
-          instead of walking unbounded ancestry. Mutually exclusive with
-          `--rev`/`--branches`/`--tags`: it is a distinct, broader root set, not
-          a shorthand for combining them
+          Select every commit-bearing ref and walk its full ancestry
+
+          Uses every ref of any kind (branches, tags, and anything else, e.g.
+          notes/CI refs) as roots and walks each one's full, unbounded ancestry
+          -- the only scope option that implicitly enables ancestry; every other
+          scope option stays `Tips` unless a traversal flag is also given.
+          Combine with `--depth` to cap the walked depth per root instead of
+          walking unbounded ancestry.
+
+          A ref that *validly* resolves to a non-commit object (e.g. one
+          pointing at a blob or tree) is silently skipped rather than erroring;
+          but a ref that *fails* to resolve at all (dangling, corrupt,
+          unreadable) makes resolution fail closed with an error instead.
+          Mutually exclusive with `--rev`/`--branches`/`--tags`: it is a
+          distinct, broader root set, not a shorthand for combining them.
 
       --ancestors
-          Walk each selected root's full, unbounded ancestry (closest ancestors
-          first, not commit-timestamp order) instead of selecting only the roots
-          themselves. With no scope selector given (`--rev`/
-          `--branches`/`--tags`/`--all-history`), the root defaults to `HEAD`
-          alone. Mutually exclusive with `--depth` (which already implies
-          walking ancestry, bounded)
+          Walk each selected root's full ancestry, not just the root itself
+
+          The walk is unbounded and visits closest ancestors first, not in
+          commit-timestamp order. With no scope selector given
+          (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults to
+          `HEAD` alone. Mutually exclusive with `--depth` (which already implies
+          walking ancestry, bounded).
 
       --depth <DEPTH>
-          Limit ancestry traversal from each selected root to at most this many
-          *visited* commits (closest ancestors first, not commit-timestamp
-          order), then union/deduplicate across roots. This bounds how far the
-          walk goes, not how many commits end up in the result: combined with
-          `--since`/`--until`, a commit outside the time window still consumes
-          one unit of the depth budget, so `--depth 5 --since DATE` can return
-          fewer than 5 commits per root (even zero) without walking further than
-          5 ancestors -- it never means "keep walking until 5 commits match".
+          Visit at most this many commits per selected root
+
+          Counts *visited* commits (closest ancestors first, not
+          commit-timestamp order), then unions/deduplicates across roots. This
+          bounds how far the walk goes, not how many commits end up in the
+          result: combined with `--since`/`--until`, a commit outside the time
+          window still consumes one unit of the depth budget, so `--depth 5
+          --since DATE` can return fewer than 5 commits per root (even zero)
+          without walking further than 5 ancestors -- it never means "keep
+          walking until 5 commits match".
+
           With no scope selector given
           (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults to
           `HEAD` alone -- `--depth 5` alone visits `HEAD` and its 4 closest
@@ -160,35 +182,38 @@ Options:
           means up to 5 commits visited from *each* branch tip, not 5 total.
           `--all-history --depth 5` keeps `--all-history`'s root set (every
           commit-bearing ref) and only bounds that per-root walk to 5 commits
-          each. Mutually exclusive with `--ancestors`
+          each. Mutually exclusive with `--ancestors`.
 
       --since <SINCE>
-          Only include commits committed at/after this date. Accepts
-          Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`). Implies
-          walking ancestry from the selected roots to find commits in the time
-          window, even without `--ancestors`/`--depth`; with no scope selector
-          given, the root defaults to `HEAD` alone
+          Only include commits committed at or after this date
+
+          Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
+          Implies walking ancestry from the selected roots to find commits in
+          the time window, even without `--ancestors`/`--depth`; with no scope
+          selector given, the root defaults to `HEAD` alone.
 
       --until <UNTIL>
-          Only include commits committed at/before this date. Accepts
-          Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`). Implies
-          walking ancestry from the selected roots to find commits in the time
-          window, even without `--ancestors`/`--depth`; with no scope selector
-          given, the root defaults to `HEAD` alone
+          Only include commits committed at or before this date
+
+          Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
+          Implies walking ancestry from the selected roots to find commits in
+          the time window, even without `--ancestors`/`--depth`; with no scope
+          selector given, the root defaults to `HEAD` alone.
 
       --first-parent
-          Follow only the first parent of each commit instead of every parent
-          (excludes commits only reachable via a merged-in branch). Only
+          Follow only the first parent of each commit
+
+          Excludes commits only reachable via a merged-in branch. Only
           meaningful while walking ancestry -- implies walking it, even without
           `--ancestors`/`--depth`/`--since`/`--until`; with no scope selector
-          given, the root defaults to `HEAD` alone (not every ref)
+          given, the root defaults to `HEAD` alone (not every ref).
 
       --exclude-rev <EXCLUDE_REV>
-          Exclude this revision and its ancestors from the selection.
-          Repeatable. Only meaningful while walking ancestry -- implies walking
-          it, even without `--ancestors`/`--depth`/`--since`/ `--until`; with no
-          scope selector given, the root defaults to `HEAD` alone (not every
-          ref)
+          Exclude this revision and its ancestors; repeatable
+
+          Only meaningful while walking ancestry -- implies walking it, even
+          without `--ancestors`/`--depth`/`--since`/`--until`; with no scope
+          selector given, the root defaults to `HEAD` alone (not every ref).
 
   -h, --help
           Print help (see a summary with '-h')

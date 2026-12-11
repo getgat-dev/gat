@@ -32,6 +32,7 @@ use gat_core::history::{
 };
 use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
+use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::{NoopProgress, ProgressReporter};
 use gat_core::selection::Selection;
 use gat_engine::{DefaultAction, Repository, parse_cli_date};
@@ -81,11 +82,12 @@ fn reject_dry_run_conflicts(dry_run: bool, fetch: bool, repair: bool) -> Result<
     Ok(())
 }
 
-/// Normalize the CLI scope and compile its patterns. Mount-source selection
-/// uses this directly; repository commands preserve omission through
-/// `resolve_default_selection` until their configuration is available.
-fn resolve_selection(args: &SelectionArgs) -> Result<Selection> {
-    let scope = GatSubpath::normalize(args.path_arg())?;
+/// Resolve an explicit repository selection: `--path` against the current
+/// directory (the root when omitted), with patterns relative to it.
+/// Repository commands preserve omission through `resolve_default_selection`
+/// until their configuration is available.
+fn resolve_selection(args: &SelectionArgs, base: &PathspecBase) -> Result<Selection> {
+    let scope = resolve_scope(args, base)?;
     let include = selection_globs(args.include_globs())?;
     let exclude = selection_globs(args.exclude_globs())?;
     Ok(Selection::from_scope_patterns(scope, include, exclude))
@@ -98,6 +100,16 @@ fn selection_globs(values: &[String]) -> Result<Vec<GatGlobPattern>> {
         .collect::<std::result::Result<_, _>>()?)
 }
 
+/// A repository `--path` resolved against the current directory; omission
+/// selects the repository root, not the current directory.
+fn resolve_scope(args: &SelectionArgs, base: &PathspecBase) -> Result<GatSubpath> {
+    Ok(args
+        .path()
+        .map(|path| base.subpath(path))
+        .transpose()?
+        .unwrap_or_default())
+}
+
 /// Preserve omission until the command's effective configuration is available.
 fn resolve_default_selection(
     repo: &Repository,
@@ -108,14 +120,14 @@ fn resolve_default_selection(
     }
     args.inline
         .is_explicit()
-        .then(|| resolve_selection(&args.inline))
+        .then(|| resolve_selection(&args.inline, repo.pathspec_base()))
         .transpose()
 }
 
-fn normalize_paths(paths: &[std::path::PathBuf]) -> Result<Vec<GatSubpath>> {
+fn resolve_pathspecs(paths: &[std::path::PathBuf], base: &PathspecBase) -> Result<Vec<Pathspec>> {
     Ok(paths
         .iter()
-        .map(GatSubpath::normalize)
+        .map(|path| base.pathspec(path))
         .collect::<std::result::Result<_, _>>()?)
 }
 
@@ -131,7 +143,10 @@ where
     }
 }
 
-fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::SelectionRequest> {
+fn resolve_selection_request(
+    action: SelectionAction,
+    base: &PathspecBase,
+) -> Result<gat_command::SelectionRequest> {
     use SelectionAction as A;
     use gat_command::SelectionRequest as R;
     Ok(match action {
@@ -152,7 +167,7 @@ fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::Sel
         } => R::Add {
             name: name.into(),
             definition: gat_core::config::SelectionConfig {
-                path: GatSubpath::normalize(selection.path_arg())?,
+                path: resolve_scope(&selection, base)?,
                 include: selection_globs(selection.include_globs())?,
                 exclude: selection_globs(selection.exclude_globs())?,
             },
@@ -168,7 +183,7 @@ fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::Sel
             scope,
         } => R::Update {
             name: name.into(),
-            path: path.map(GatSubpath::normalize).transpose()?,
+            path: path.map(|path| base.subpath(&path)).transpose()?,
             include: if clear_include || !include.is_empty() {
                 Some(selection_globs(&include)?)
             } else {
@@ -245,8 +260,7 @@ fn resolve_system_request(action: SystemAction) -> gat_command::SystemRequest {
     }
 }
 
-fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
-    use gat_core::config::normalize_route_path;
+fn resolve_route_request(action: RouteAction, base: &PathspecBase) -> Result<RouteRequest> {
     use gat_core::name::RouteName;
 
     Ok(match action {
@@ -259,7 +273,7 @@ fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
         } => RouteRequest::Add {
             name: RouteName::from_string(name),
             remote: RemoteName::from_string(remote),
-            path: normalize_route_path(path)?,
+            path: base.path(&path)?,
             scope: scope.resolve(),
         },
         RouteAction::Update {
@@ -270,7 +284,7 @@ fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
         } => RouteRequest::Update {
             name: RouteName::from_string(name),
             remote: remote.map(RemoteName::from_string),
-            path: path.map(normalize_route_path).transpose()?,
+            path: path.map(|path| base.path(&path)).transpose()?,
             scope: scope.resolve(),
         },
         RouteAction::Remove { name, scope } => RouteRequest::Remove {
@@ -304,9 +318,10 @@ fn mount_globs(
         .collect()
 }
 
-fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
+/// Mount targets are repository paths resolved against the current
+/// directory; `--path` names a location inside the source repository.
+fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<MountRequest> {
     use gat_core::git_location::GitLocationSpec;
-    use gat_core::lexical_path::GatPath;
     use gat_core::name::MountName;
 
     Ok(match action {
@@ -328,8 +343,13 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             MountRequest::Add(MountAddRequest {
                 name: name.clone(),
                 location: GitLocationSpec::from_string(url),
-                target: target.map(GatPath::normalize).transpose()?,
-                path: GatSubpath::normalize(selection.path_arg())?,
+                target: target.map(|target| base.path(&target)).transpose()?,
+                // A location in the source repository; omission selects its root.
+                path: selection
+                    .path()
+                    .map(GatSubpath::normalize)
+                    .transpose()?
+                    .unwrap_or_default(),
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
@@ -356,7 +376,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             MountRequest::Update(MountUpdateRequest {
                 name: name.clone(),
                 location: url.map(GitLocationSpec::from_string),
-                target: target.map(GatPath::normalize).transpose()?,
+                target: target.map(|target| base.path(&target)).transpose()?,
                 path: path.map(GatSubpath::normalize).transpose()?,
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
@@ -491,6 +511,23 @@ impl Context {
     }
 }
 
+/// Whether a successful `command` may end by suggesting `gat init` when the
+/// clone never set up Gat's Git integration: the everyday commands a user
+/// runs in a fresh clone before discovering that hooks and the merge driver
+/// are missing. Git entrypoints, `init`, and machine-oriented listings never
+/// carry the hint.
+#[must_use]
+pub const fn offers_integration_hint(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Status { remote: None, .. }
+            | Command::Sync { .. }
+            | Command::Pull { .. }
+            | Command::Fetch { .. }
+            | Command::Add { .. }
+    )
+}
+
 /// The result of running a command, structured so a process adapter can
 /// render it without `app::run` (or the commands it calls) printing
 /// directly.
@@ -611,7 +648,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         Command::Add { paths, force } => Ok(Outcome::Added(gat_command::add(
             repo,
             AddRequest {
-                paths: normalize_paths(&paths)?,
+                paths: resolve_pathspecs(&paths, context.repo.pathspec_base())?,
                 force,
             },
             progress,
@@ -620,7 +657,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         Command::Rm { paths, cached } => Ok(Outcome::Removed(gat_command::remove(
             repo,
             RemoveRequest {
-                paths: normalize_paths(&paths)?,
+                paths: resolve_pathspecs(&paths, context.repo.pathspec_base())?,
                 cached,
             },
             progress,
@@ -629,7 +666,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             lifecycle_sink.observe(lifecycle::Surface::Command("selection"));
             Ok(Outcome::Selection(gat_command::saved_selection(
                 repo,
-                resolve_selection_request(action)?,
+                resolve_selection_request(action, context.repo.pathspec_base())?,
             )?))
         }
         Command::Remote { action } => Ok(Outcome::Remote(gat_command::remote(
@@ -706,7 +743,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             );
             let to = rev2
                 .map(GitRevisionSpec::from_string)
-                .map_or(DiffTarget::WorkingTree, DiffTarget::Revision);
+                .map_or(DiffTarget::WorkingLock, DiffTarget::Revision);
             let request = DiffRequest {
                 from,
                 to,
@@ -878,8 +915,8 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         Command::Mv { src, dst, force } => Ok(Outcome::Moved(gat_command::move_path(
             repo,
             MoveRequest {
-                src: gat_core::lexical_path::GatPath::normalize(&src)?,
-                dst: gat_core::lexical_path::GatPath::normalize(&dst)?,
+                src: context.repo.pathspec_base().path(&src)?,
+                dst: context.repo.pathspec_base().path(&dst)?,
                 force,
             },
             progress,
@@ -888,7 +925,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             lifecycle_sink.observe(lifecycle::Surface::Command("mount"));
             Ok(Outcome::Mount(gat_command::mount(
                 repo,
-                resolve_mount_request(action)?,
+                resolve_mount_request(action, context.repo.pathspec_base())?,
                 progress,
             )?))
         }
@@ -896,7 +933,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             lifecycle_sink.observe(lifecycle::Surface::Command("route"));
             Ok(Outcome::Route(gat_command::route(
                 repo,
-                resolve_route_request(action)?,
+                resolve_route_request(action, context.repo.pathspec_base())?,
             )?))
         }
     }
@@ -943,7 +980,7 @@ mod tests {
             };
             let MountRequest::Update(MountUpdateRequest {
                 include, exclude, ..
-            }) = resolve_mount_request(action).unwrap()
+            }) = resolve_mount_request(action, &PathspecBase::at_root("repo".into())).unwrap()
             else {
                 panic!("expected mount update");
             };
@@ -1000,12 +1037,9 @@ mod tests {
                         unreachable!()
                     };
                     assert_eq!(
-                        resolve_default_selection(
-                            &::test_support::repository(&std::env::temp_dir()),
-                            selection
-                        )
-                        .unwrap()
-                        .is_some(),
+                        resolve_default_selection(&repo(), selection)
+                            .unwrap()
+                            .is_some(),
                         !selectors.is_empty(),
                         "{command} {selectors:?}"
                     );
@@ -1016,22 +1050,18 @@ mod tests {
                 unreachable!()
             };
             assert!(
-                resolve_default_selection(
-                    &::test_support::repository(&std::env::temp_dir()),
-                    selection
-                )
-                .unwrap()
-                .is_none()
+                resolve_default_selection(&repo(), selection)
+                    .unwrap()
+                    .is_none()
             );
         }
 
         #[test]
         fn normalizes_scope_and_patterns_once_at_the_application_boundary() {
-            let selection = resolve_selection(&args(
-                r".\data",
-                &[r"nested\**\*.onnx"],
-                &[r"nested\skip\**"],
-            ))
+            let selection = resolve_selection(
+                &args(r".\data", &[r"nested\**\*.onnx"], &[r"nested\skip\**"]),
+                &root(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1045,9 +1075,46 @@ mod tests {
             assert!(!selection.matches_str("data/nested/skip/model.onnx"));
         }
 
+        fn root() -> PathspecBase {
+            PathspecBase::at_root(PathBuf::from("repo"))
+        }
+
+        fn repo() -> Repository {
+            ::test_support::repository(&std::env::temp_dir())
+        }
+
+        #[test]
+        fn explicit_paths_resolve_against_the_current_directory_but_omission_is_the_root() {
+            let repo = PathBuf::from(if cfg!(windows) { r"C:\repo" } else { "/repo" });
+            let base = PathspecBase::in_directory(repo, GatSubpath::normalize("data").unwrap());
+            let selection = resolve_selection(&args("sub", &["*.bin"], &[]), &base).unwrap();
+            assert_eq!(
+                selection
+                    .scope_path()
+                    .map(gat_core::lexical_path::GatPath::as_str),
+                Some("data/sub")
+            );
+            assert!(selection.matches_str("data/sub/a.bin"));
+
+            let cli = parse(&["status", "--include", "*.bin"]);
+            let Command::Status { selection, .. } = cli.command else {
+                panic!("expected status");
+            };
+            let selection = resolve_selection(&selection.inline, &base).unwrap();
+            assert_eq!(selection.scope_path(), None);
+            assert!(selection.matches_str("a.bin"));
+
+            let failure = resolve_selection(&args("../..", &[], &[]), &base).unwrap_err();
+            assert_eq!(
+                failure.diagnostic().code(),
+                ErrorCode::PathOutsideRepository
+            );
+            assert_eq!(failure.diagnostic().subject(), Some("../.."));
+        }
+
         #[test]
         fn rejects_the_path_before_attempting_to_parse_globs() {
-            let failure = resolve_selection(&args("../escape", &["["], &[])).unwrap_err();
+            let failure = resolve_selection(&args("../escape", &["["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("../escape"));
             assert_eq!(
                 failure.diagnostic().code(),
@@ -1057,7 +1124,7 @@ mod tests {
 
         #[test]
         fn preserves_invalid_glob_context_and_source_chain() {
-            let failure = resolve_selection(&args(".", &["data/["], &[])).unwrap_err();
+            let failure = resolve_selection(&args(".", &["data/["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("data/["));
             assert!(failure.technical_source().is_some());
         }
@@ -1067,11 +1134,14 @@ mod tests {
         fn rejects_non_utf8_scope_without_lossy_conversion() {
             use std::os::unix::ffi::OsStringExt;
 
-            let failure = resolve_selection(&SelectionArgs::new(
-                PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])),
-                Vec::new(),
-                Vec::new(),
-            ))
+            let failure = resolve_selection(
+                &SelectionArgs::new(
+                    PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                &root(),
+            )
             .unwrap_err();
             assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidPath);
         }

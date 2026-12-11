@@ -79,7 +79,7 @@ pub(super) fn render(
         }
         None => {}
     }
-    ui::action(output, &initialization_guidance())?;
+    ui::action(output, &initialization_guidance(outcome.tracks_content))?;
     Ok(())
 }
 
@@ -109,7 +109,14 @@ fn render_git_integration_step(
     )
 }
 
-fn initialization_guidance() -> UserLine {
+fn initialization_guidance(tracks_content: bool) -> UserLine {
+    if tracks_content {
+        return UserLine::compose([
+            UserLine::authored("Next: "),
+            UserLine::authored("`gat pull`").unbroken(),
+            UserLine::authored(" to download and restore tracked files."),
+        ]);
+    }
     UserLine::compose([
         UserLine::authored("Next: "),
         UserLine::authored("`gat add <path>`").unbroken(),
@@ -134,12 +141,26 @@ mod tests {
                 crate::output::OutputLayout::default(),
                 crate::output::OutputLayout::bounded(width),
             );
-            ui::action(&mut output, &initialization_guidance()).unwrap();
+            ui::action(&mut output, &initialization_guidance(false)).unwrap();
             assert!(stdout.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
             assert!(plain.contains("`gat add <path>`"));
             assert!(plain.contains("`gat remote add origin s3://bucket/prefix`"));
         }
+    }
+
+    #[test]
+    fn a_repository_that_already_tracks_content_is_pointed_at_pull() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        ui::action(
+            &mut Output::new(&mut stdout, &mut stderr),
+            &initialization_guidance(true),
+        )
+        .unwrap();
+        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(plain.contains("Next: `gat pull` to download and restore tracked files."));
+        assert!(!plain.contains("gat add"), "{plain}");
     }
 
     #[test]

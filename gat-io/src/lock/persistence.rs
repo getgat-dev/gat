@@ -113,6 +113,15 @@ fn no_follow_leaf_kind(path: &Path) -> Result<Option<LeafKind>> {
     }
 }
 
+pub(crate) fn live_lock_present(root: &Path) -> Result<bool> {
+    let path = root.join("gat.lock");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(LockError::io("reading", &path, e)),
+    }
+}
+
 /// Remove the managed object of `kind` at `path` without following links.
 fn remove_leaf(path: &Path, kind: LeafKind) -> Result<()> {
     match kind {

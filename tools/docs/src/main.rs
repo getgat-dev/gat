@@ -730,6 +730,11 @@ fn render_doc_value(value: ConfigDocValue) -> String {
     }
 }
 
+fn values_constraint(values: &[&str]) -> String {
+    let values: Vec<_> = values.iter().map(|value| format!("`{value}`")).collect();
+    format!("Values: {}", values.join(" | "))
+}
+
 fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
     match value {
         ConfigValueSpec::Boolean => ("boolean", vec!["Values: `true` | `false`".to_string()]),
@@ -749,17 +754,7 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
                 (!range.is_empty()).then_some(range).into_iter().collect(),
             )
         }
-        ConfigValueSpec::Enum { values } => (
-            "enum",
-            vec![format!(
-                "Values: {}",
-                values
-                    .iter()
-                    .map(|value| format!("`{value}`"))
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            )],
-        ),
+        ConfigValueSpec::Enum { values } => ("enum", vec![values_constraint(values)]),
         ConfigValueSpec::List {
             element,
             empty,
@@ -773,15 +768,8 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
                 ConfigElementSpec::MaterializationMode => "materialization mode",
             };
             let mut constraints = vec![format!("Elements: {element_name}")];
-            if element == ConfigElementSpec::MaterializationMode {
-                constraints.push(format!(
-                    "Values: {}",
-                    config::MaterializationMode::ALL
-                        .iter()
-                        .map(|mode| format!("`{}`", mode.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                ));
+            if let Some(values) = element.values() {
+                constraints.push(values_constraint(values));
             }
             constraints.push(match empty {
                 EmptyListPolicy::Allowed => "Empty list: allowed".to_string(),
@@ -1444,8 +1432,11 @@ mod tests {
         assert!(!guide.contains("{{command:"));
         assert!(guide.contains("[gat remote add](/commands/remote#gat-remote-add)"));
         assert!(guide.contains("/references/remote-providers#"));
-        for scheme in ["file://", "s3://", "azblob://", "gcs://", "oss://"] {
-            assert!(guide.contains(scheme), "missing provider: {scheme}");
+        for scheme in gat_core::endpoint::RemoteScheme::ALL {
+            assert!(
+                guide.contains(&format!("{}://", scheme.as_str())),
+                "missing provider: {scheme:?}"
+            );
         }
     }
 
@@ -1474,7 +1465,10 @@ mod tests {
         }
         assert_eq!(
             schemes,
-            BTreeSet::from(["file", "s3", "azblob", "gcs", "oss"])
+            gat_core::endpoint::RemoteScheme::ALL
+                .iter()
+                .map(|scheme| scheme.as_str())
+                .collect::<BTreeSet<_>>()
         );
     }
 

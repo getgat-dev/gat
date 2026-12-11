@@ -84,15 +84,7 @@ impl FetchError {
                 RemoteSessionError::Identity(_) => false,
             },
             Self::UnknownOverride(_) | Self::MissingRemoteConfig(_) => true,
-            Self::Download(error) => match error {
-                ReceiveError::RemoteOpen { .. }
-                | ReceiveError::RemoteRead { .. }
-                | ReceiveError::HashMismatch { .. } => true,
-                ReceiveError::Identity(_)
-                | ReceiveError::Cancelled
-                | ReceiveError::Cache { .. }
-                | ReceiveError::TaskFailed { .. } => false,
-            },
+            Self::Download(error) => error.is_remote(),
             Self::Repository(_)
             | Self::Acquisition(_)
             | Self::DesiredState(_)
