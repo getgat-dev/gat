@@ -20,7 +20,7 @@
 //! stay alive for the entire duration of a read-only streaming transfer.
 //! Read-only `push`, `fetch`, and `status --remote` hold it (via
 //! [`DesiredOperation::split_for_selection`]) across their whole bounded
-//! remote-window execution -- selection, remote I/O, and completion all
+//! streaming transfer -- selection, remote I/O, and completion all
 //! interleave with the desired cursor still pinned -- rather than being
 //! required to finish selection and discard the desired snapshot before
 //! any network I/O starts.
@@ -104,28 +104,23 @@ impl<'repo> SelectionOperation<'_, 'repo> {
     ) -> std::result::Result<(), crate::RemoteSessionError> {
         self.operation.validate_remote(id)
     }
-    pub fn check_remote_presence_streaming<T: crate::RemotePresenceObligation>(
+    /// Starts the operation's streaming publication pipeline.
+    pub fn publisher<T: crate::RemotePresenceObligation>(
         &mut self,
-        obligations: &[T],
-        on_result: impl FnMut(crate::RemotePresenceResult),
-        progress: &mut crate::ProgressUpdates,
-    ) -> std::result::Result<(), crate::RemotePresenceError> {
-        self.operation
-            .check_remote_presence_streaming(obligations, on_result, progress)
+        progress: crate::ProgressUpdates,
+    ) -> crate::Publisher<'_, T> {
+        self.operation.publisher(progress)
     }
-    pub fn download_window(
+    /// Starts the operation's streaming remote-presence check.
+    pub fn presence_check<T: crate::RemotePresenceObligation>(
         &mut self,
-        objects: &[crate::ReceiveObject],
-        progress: &mut crate::ProgressUpdates,
-    ) -> std::result::Result<crate::DownloadOutcome, crate::ReceiveError> {
-        self.operation.download_window(objects, progress)
+        progress: crate::ProgressUpdates,
+    ) -> crate::PresenceCheck<'_, T> {
+        self.operation.presence_check(progress)
     }
-    pub fn publish_window(
-        &mut self,
-        objects: &[impl crate::RemotePresenceObligation + Sync],
-        progress: &mut crate::ProgressUpdates,
-    ) -> std::result::Result<crate::PublishOutcome, crate::PublishError> {
-        crate::publish_window(self.operation, objects, progress)
+    /// Starts the operation's streaming download pipeline.
+    pub fn downloader(&mut self, progress: crate::ProgressUpdates) -> crate::Downloader<'_> {
+        self.operation.downloader(progress)
     }
 }
 
@@ -147,16 +142,14 @@ impl<'repo> DesiredOperation<'repo> {
     /// recovery, configuration, desired-state refresh, or snapshot
     /// compilation fails.
     pub fn acquire(repo: &'repo Repo, progress: &dyn ProgressReporter) -> Result<Self> {
-        let (snapshot, desired) =
-            crate::repo_snapshot::recover_and_open_coherent_snapshot(repo, progress)?;
-        let session = crate::session::Session::new(repo, snapshot.config());
-        let operation = Operation::new(repo, snapshot, session);
-        Ok(Self::new(operation, desired))
+        Self::acquire_with_session(repo, progress, |config| {
+            crate::session::Session::new(repo, config)
+        })
     }
 
     /// As [`Self::acquire`], but with deliberately tiny [`crate::limits::ExecutionLimits`]
     /// instead of production defaults -- for structural tests that need to
-    /// force multiple bounded windows without huge fixtures.
+    /// exceed bounded transfer and batch limits without huge fixtures.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn acquire_with_limits(
@@ -164,14 +157,26 @@ impl<'repo> DesiredOperation<'repo> {
         progress: &dyn ProgressReporter,
         limits: crate::limits::ExecutionLimits,
     ) -> Result<Self> {
+        Self::acquire_with_session(repo, progress, |config| {
+            crate::session::Session::configured(
+                limits,
+                repo.inputs.templates(),
+                config.network.resolve(),
+                repo.cancellation.clone(),
+            )
+        })
+    }
+
+    /// Crosses the coherent snapshot barrier and binds the session built
+    /// from the captured configuration.
+    fn acquire_with_session(
+        repo: &'repo Repo,
+        progress: &dyn ProgressReporter,
+        session: impl FnOnce(&gat_core::config::Config) -> crate::session::Session,
+    ) -> Result<Self> {
         let (snapshot, desired) =
             crate::repo_snapshot::recover_and_open_coherent_snapshot(repo, progress)?;
-        let session = crate::session::Session::configured(
-            limits,
-            repo.inputs.templates(),
-            snapshot.config().network.resolve(),
-            repo.cancellation.clone(),
-        );
+        let session = session(snapshot.config());
         let operation = Operation::new(repo, snapshot, session);
         Ok(Self::new(operation, desired))
     }
@@ -380,12 +385,7 @@ mod tests {
         for scope in ConfigScope::ALL {
             let home = tempfile::tempdir().unwrap();
             let tmp = crate::test_harness::test_repo();
-            let repo = crate::Invocation::from_pairs([(
-                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-                home.path().as_os_str(),
-            )])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+            let repo = crate::test_harness::repository_with_home(tmp.path(), home.path());
 
             let desired_op =
                 DesiredOperation::acquire(&repo, &gat_core::progress::NoopProgress).unwrap();

@@ -41,3 +41,26 @@ impl From<PathPolicyError> for Failure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::map::assert_sentinel_hidden;
+
+    /// The route's path is diagnostic context only: the route name and remote
+    /// are rendered, the path never is.
+    #[test]
+    fn unknown_route_remote_names_route_and_remote_but_not_the_route_path() {
+        const SENTINEL: &str = "SENTINEL-route-path";
+        let failure = Failure::from(PathPolicyError::UnknownRouteRemote {
+            route_name: "assets".to_string(),
+            route_path: SENTINEL.to_string(),
+            remote: "backup".to_string(),
+        });
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), ErrorCode::RemoteNotFound);
+        assert_eq!(diagnostic.subject(), Some("assets"));
+        assert!(diagnostic.hints()[0].contains("backup"));
+        assert_sentinel_hidden(&failure, SENTINEL);
+    }
+}

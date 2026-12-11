@@ -187,7 +187,7 @@ impl SystemGroup {
             let subject = if count == 1 {
                 row.label.clone()
             } else {
-                UserLine::compose([UserLine::count(count), UserLine::authored(" findings")])
+                UserLine::counted(count, "finding", "findings")
             };
             UserLine::compose([subject, UserLine::authored(": "), row.detail.line().clone()])
         })
@@ -258,23 +258,57 @@ fn explicit_recovery_command(txn_id: &str, choice: RecoveryChoice) -> UserLine {
         RecoveryChoice::PromoteStaged => "--promote-staged",
     };
     UserLine::compose([
-        UserLine::authored("Run `"),
+        UserLine::authored("Run "),
         UserLine::compose([
-            UserLine::authored("gat system repair lock "),
+            UserLine::authored("`gat system repair lock "),
             UserLine::authored(flag),
             UserLine::authored(" --transaction "),
             UserLine::identifier(txn_id),
+            UserLine::authored("`"),
         ])
         .unbroken(),
-        UserLine::authored("` to recover it."),
+        UserLine::authored(" to recover it."),
     ])
 }
 
 fn lock_recovery_guidance() -> UserLine {
     UserLine::compose([
-        UserLine::authored("Run `"),
-        UserLine::identifier("gat system repair lock"),
-        UserLine::authored("` to inspect recovery options."),
+        UserLine::authored("Run "),
+        UserLine::authored("`gat system repair lock`").unbroken(),
+        UserLine::authored(" to inspect recovery options."),
+    ])
+}
+
+/// Neither recovery candidate of an interrupted reshape can be adopted, so
+/// the trusted committed lock is the only way back; restoring it turns the
+/// transaction into disposable scratch.
+fn unrecoverable_lock_guidance() -> UserLine {
+    UserLine::compose([
+        UserLine::authored(
+            "Neither recovery candidate is usable: restore gat.lock from a trusted \
+             version-control revision, then run ",
+        ),
+        UserLine::authored("`gat system clean lock`").unbroken(),
+        UserLine::authored("."),
+    ])
+}
+
+fn candidate_problem_line(outcome: CandidateOutcome) -> UserLine {
+    match outcome {
+        CandidateOutcome::Valid { .. } => UserLine::authored("valid"),
+        CandidateOutcome::Invalid(reason) => problem::candidate_invalid_problem(reason)
+            .summary_line()
+            .clone(),
+    }
+}
+
+fn unrecoverable_candidates_line(backup: CandidateOutcome, staged: CandidateOutcome) -> UserLine {
+    UserLine::compose([
+        UserLine::authored("interrupted reshape has no usable recovery candidate (backup "),
+        candidate_problem_line(backup),
+        UserLine::authored(", staged "),
+        candidate_problem_line(staged),
+        UserLine::authored(")"),
     ])
 }
 
@@ -296,20 +330,16 @@ fn valid_candidate_line(shard_levels: gat_core::lock::LockShardLevels, entries: 
     } else {
         UserLine::compose([
             UserLine::authored("sharded ("),
-            UserLine::number(i64::from(shard_levels.get())),
-            UserLine::authored(if shard_levels.get() == 1 {
-                " level)"
-            } else {
-                " levels)"
-            }),
+            UserLine::counted(usize::from(shard_levels.get()), "level", "levels"),
+            UserLine::authored(")"),
         ])
     };
     UserLine::compose([
         UserLine::authored("validated "),
         shape_line,
         UserLine::authored(" lock ("),
-        UserLine::count(entries),
-        UserLine::authored(if entries == 1 { " entry)" } else { " entries)" }),
+        UserLine::counted(entries, "entry", "entries"),
+        UserLine::authored(")"),
     ])
 }
 
@@ -321,7 +351,7 @@ fn live_lock_row(live: LiveLockState) -> Option<SystemRow> {
             entries,
         } => Some(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("gat.lock"),
+            UserLine::authored("gat.lock"),
             "valid",
             RowDetail::message(valid_candidate_line(shard_levels, entries)),
         )),
@@ -329,7 +359,7 @@ fn live_lock_row(live: LiveLockState) -> Option<SystemRow> {
             let problem = problem::live_lock_invalid_problem(reason);
             Some(SystemRow::new(
                 SystemStatus::Error,
-                UserLine::identifier("gat.lock"),
+                UserLine::authored("gat.lock"),
                 "unreadable",
                 RowDetail::from(problem),
             ))
@@ -374,9 +404,19 @@ fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
                         RowDetail::authored("completed, scratch not yet cleaned"),
                     ));
                 }
-                PreparedTxnStatus::RecoveryRequired
-                | PreparedTxnStatus::AmbiguousRecovery
-                | PreparedTxnStatus::CorruptRecoveryState => {
+                PreparedTxnStatus::CorruptRecoveryState => {
+                    rows.push(SystemRow::new(
+                        SystemStatus::Error,
+                        UserLine::with_identifier("txn ", &id, ""),
+                        "unrecoverable",
+                        RowDetail::message(unrecoverable_candidates_line(
+                            prepared.backup.outcome,
+                            prepared.staged.outcome,
+                        )),
+                    ));
+                    footer.push(unrecoverable_lock_guidance());
+                }
+                PreparedTxnStatus::RecoveryRequired | PreparedTxnStatus::AmbiguousRecovery => {
                     rows.push(SystemRow::new(
                         SystemStatus::Warning,
                         UserLine::with_identifier("txn ", &id, ""),
@@ -391,7 +431,7 @@ fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
     if rows.is_empty() {
         rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("gat.lock"),
+            UserLine::authored("gat.lock"),
             "absent",
             RowDetail::authored("no lock present"),
         ));
@@ -407,7 +447,7 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
                 "Lock",
                 vec![SystemRow::new(
                     SystemStatus::Success,
-                    UserLine::identifier("gat.lock"),
+                    UserLine::authored("gat.lock"),
                     "current",
                     RowDetail::authored("no repair needed"),
                 )],
@@ -425,12 +465,14 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
                     "Lock",
                     vec![SystemRow::new(
                         SystemStatus::Success,
-                        UserLine::identifier("transactions"),
+                        UserLine::authored("transactions"),
                         count_annotation(count, "disposable"),
                         RowDetail::message(UserLine::compose([
-                            UserLine::count(count),
-                            UserLine::authored(" disposable transaction director"),
-                            UserLine::authored(if count == 1 { "y" } else { "ies" }),
+                            UserLine::counted(
+                                count,
+                                "disposable transaction directory",
+                                "disposable transaction directories",
+                            ),
                             UserLine::authored(" ready to clean"),
                         ])),
                     )],
@@ -495,17 +537,23 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
 
 /// Keep the complete inspection alongside recovery options: malformed or
 /// unrelated transactions must not disappear when another has a valid candidate.
+/// The inspection's own footer is replaced, not kept: it points back at
+/// `gat system repair lock`, which is the command being reported on.
 fn render_lock_recovery(state: LockState) -> (SystemGroup, Vec<UserLine>) {
     let mut choices = Vec::new();
     for txn in &state.transactions {
         let TransactionKind::Prepared(prepared) = &txn.kind else {
             continue;
         };
-        if matches!(
-            prepared.status,
-            PreparedTxnStatus::CleanablePrepared | PreparedTxnStatus::CompletedNotCleaned
-        ) {
-            continue;
+        match prepared.status {
+            PreparedTxnStatus::CleanablePrepared | PreparedTxnStatus::CompletedNotCleaned => {
+                continue;
+            }
+            PreparedTxnStatus::CorruptRecoveryState => {
+                choices.push(unrecoverable_lock_guidance());
+                continue;
+            }
+            PreparedTxnStatus::RecoveryRequired | PreparedTxnStatus::AmbiguousRecovery => {}
         }
         if matches!(prepared.backup.outcome, CandidateOutcome::Valid { .. }) {
             choices.push(explicit_recovery_command(
@@ -530,19 +578,21 @@ fn render_lock_clean(clean: &LockClean) -> (SystemGroup, Vec<UserLine>) {
     if clean.removed > 0 {
         rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("transactions"),
+            UserLine::authored("transactions"),
             count_annotation(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
-                UserLine::count(clean.removed),
-                UserLine::authored(" disposable transaction director"),
-                UserLine::authored(if clean.removed == 1 { "y" } else { "ies" }),
+                UserLine::counted(
+                    clean.removed,
+                    "disposable transaction directory",
+                    "disposable transaction directories",
+                ),
             ])),
         ));
     } else {
         rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("transactions"),
+            UserLine::authored("transactions"),
             "none",
             RowDetail::authored("no disposable reshape scratch"),
         ));
@@ -550,7 +600,7 @@ fn render_lock_clean(clean: &LockClean) -> (SystemGroup, Vec<UserLine>) {
     if clean.unresolved {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
-            UserLine::identifier("recovery"),
+            UserLine::authored("recovery"),
             "preserved",
             RowDetail::authored("preserved interrupted or ambiguous transaction state"),
         ));
@@ -579,7 +629,7 @@ fn state_db_rows(
         .map(|label| {
             SystemRow::new(
                 status,
-                UserLine::identifier(label),
+                UserLine::authored(label),
                 annotation,
                 detail.clone(),
             )
@@ -590,7 +640,7 @@ fn state_db_rows(
 fn unvalidated_materialized_row() -> SystemRow {
     SystemRow::new(
         SystemStatus::Warning,
-        UserLine::identifier("materialized"),
+        UserLine::authored("materialized"),
         "unvalidated",
         RowDetail::authored("provenance reset; validation required"),
     )
@@ -598,9 +648,9 @@ fn unvalidated_materialized_row() -> SystemRow {
 
 fn repair_state_guidance() -> UserLine {
     UserLine::compose([
-        UserLine::authored("Run `"),
-        UserLine::identifier("gat system repair state"),
-        UserLine::authored("` to rebuild state metadata."),
+        UserLine::authored("Run "),
+        UserLine::authored("`gat system repair state`").unbroken(),
+        UserLine::authored(" to rebuild state metadata."),
     ])
 }
 
@@ -610,7 +660,7 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
             vec![
                 SystemRow::new(
                     SystemStatus::Success,
-                    UserLine::identifier("desired"),
+                    UserLine::authored("desired"),
                     "current",
                     RowDetail::authored("current"),
                 ),
@@ -638,10 +688,7 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
             state_db_rows(
                 SystemStatus::Warning,
                 "outdated",
-                &RowDetail::message(UserLine::compose([
-                    UserLine::authored("outdated metadata format version "),
-                    UserLine::number(version),
-                ])),
+                &RowDetail::message(metadata_version_line(version, MetadataVersion::Outdated)),
             ),
             vec![repair_state_guidance()],
         ),
@@ -649,15 +696,9 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
             state_db_rows(
                 SystemStatus::Warning,
                 "newer schema",
-                &RowDetail::message(UserLine::compose([
-                    UserLine::authored("metadata format version "),
-                    UserLine::number(version),
-                    UserLine::authored(" is newer than this build supports"),
-                ])),
+                &RowDetail::message(metadata_version_line(version, MetadataVersion::Newer)),
             ),
-            vec![UserLine::authored(
-                "Newer-schema state metadata left untouched; upgrade `gat` to repair it.",
-            )],
+            vec![newer_state_schema_guidance()],
         ),
         StateDbState::Unreadable(reason) => (
             state_db_rows(
@@ -672,11 +713,11 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
 
 fn validation_required_footer() -> UserLine {
     UserLine::compose([
-        UserLine::authored("Run `"),
-        UserLine::identifier("gat sync"),
-        UserLine::authored("` (or `"),
-        UserLine::identifier("gat status"),
-        UserLine::authored("`) to validate the materialized worktree."),
+        UserLine::authored("Run "),
+        UserLine::authored("`gat sync`").unbroken(),
+        UserLine::authored(" (or "),
+        UserLine::authored("`gat status`").unbroken(),
+        UserLine::authored(") to validate the materialized worktree."),
     ])
 }
 
@@ -690,18 +731,18 @@ fn render_state_inspect(inspect: StateInspect) -> (SystemGroup, Vec<UserLine>) {
     if stale_sidecars > 0 {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
-            UserLine::identifier("sidecars"),
+            UserLine::authored("sidecars"),
             count_annotation(stale_sidecars, "stale"),
-            RowDetail::message(UserLine::compose([
-                UserLine::count(stale_sidecars),
-                UserLine::authored(" stale sidecar file"),
-                UserLine::authored(if stale_sidecars == 1 { "" } else { "s" }),
-            ])),
+            RowDetail::message(UserLine::counted(
+                stale_sidecars,
+                "stale sidecar file",
+                "stale sidecar files",
+            )),
         ));
         footer.push(UserLine::compose([
-            UserLine::authored("Run `"),
-            UserLine::identifier("gat system clean state"),
-            UserLine::authored("` to remove obsolete state sidecars."),
+            UserLine::authored("Run "),
+            UserLine::authored("`gat system clean state`").unbroken(),
+            UserLine::authored(" to remove obsolete state sidecars."),
         ]));
     }
     (SystemGroup::new("State", rows), footer)
@@ -711,28 +752,19 @@ fn render_state_repair(repair: &StateRepair) -> (SystemGroup, Vec<UserLine>) {
     let desired = |annotation, detail| {
         SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("desired"),
+            UserLine::authored("desired"),
             annotation,
             RowDetail::authored(detail),
         )
     };
     let (rows, footer) = match repair {
         StateRepair::NewerVersion { version } => (
-            vec![SystemRow::new(
+            state_db_rows(
                 SystemStatus::Warning,
-                UserLine::identifier("desired"),
                 "newer schema",
-                RowDetail::message(UserLine::compose([
-                    UserLine::authored("metadata format version "),
-                    UserLine::number(*version),
-                    UserLine::authored(
-                        " is newer than this build supports; refusing to rewrite it",
-                    ),
-                ])),
-            )],
-            vec![UserLine::authored(
-                "Upgrade `gat` to repair newer-schema state metadata.",
-            )],
+                &RowDetail::message(metadata_version_line(*version, MetadataVersion::Newer)),
+            ),
+            vec![newer_state_schema_guidance()],
         ),
         StateRepair::AlreadyValid {
             validation_required: true,
@@ -768,24 +800,50 @@ fn render_state_clean(clean: &StateClean) -> (SystemGroup, Vec<UserLine>) {
     let rows = if clean.removed == 0 {
         vec![SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("artifacts"),
+            UserLine::authored("artifacts"),
             "none",
             RowDetail::authored("no obsolete state artifacts"),
         )]
     } else {
         vec![SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("artifacts"),
+            UserLine::authored("artifacts"),
             count_annotation(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
-                UserLine::count(clean.removed),
-                UserLine::authored(" obsolete state sidecar file"),
-                UserLine::authored(if clean.removed == 1 { "" } else { "s" }),
+                UserLine::counted(
+                    clean.removed,
+                    "obsolete state sidecar file",
+                    "obsolete state sidecar files",
+                ),
             ])),
         )]
     };
     (SystemGroup::new("State", rows), Vec::new())
+}
+
+/// How a persisted metadata format version relates to this build.
+#[derive(Clone, Copy)]
+enum MetadataVersion {
+    Outdated,
+    Newer,
+    Unsupported,
+}
+
+fn metadata_version_line(version: i64, relation: MetadataVersion) -> UserLine {
+    UserLine::compose([
+        UserLine::authored("metadata format version "),
+        UserLine::number(version),
+        UserLine::authored(match relation {
+            MetadataVersion::Outdated => " is older than this build uses",
+            MetadataVersion::Newer => " is newer than this build supports",
+            MetadataVersion::Unsupported => " is not supported by this build",
+        }),
+    ])
+}
+
+fn newer_state_schema_guidance() -> UserLine {
+    UserLine::authored("Newer-schema state metadata left untouched; upgrade `gat` to repair it.")
 }
 
 fn compatible_cache_version_guidance() -> UserLine {
@@ -808,7 +866,7 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
         CacheDbState::Absent => (
             SystemRow::new(
                 SystemStatus::Success,
-                UserLine::identifier("cache metadata"),
+                UserLine::authored("cache metadata"),
                 "absent",
                 RowDetail::authored("absent"),
             ),
@@ -817,7 +875,7 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
         CacheDbState::Healthy => (
             SystemRow::new(
                 SystemStatus::Success,
-                UserLine::identifier("cache metadata"),
+                UserLine::authored("cache metadata"),
                 "healthy",
                 RowDetail::authored("healthy"),
             ),
@@ -826,13 +884,9 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
         CacheDbState::UnsupportedVersion(version) => (
             SystemRow::new(
                 SystemStatus::Warning,
-                UserLine::identifier("cache metadata"),
+                UserLine::authored("cache metadata"),
                 "unsupported",
-                RowDetail::message(UserLine::compose([
-                    UserLine::authored("metadata format version "),
-                    UserLine::number(version),
-                    UserLine::authored(" is not supported by this build"),
-                ])),
+                RowDetail::message(metadata_version_line(version, MetadataVersion::Unsupported)),
             ),
             vec![compatible_cache_version_guidance()],
         ),
@@ -841,14 +895,14 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
             (
                 SystemRow::new(
                     SystemStatus::Warning,
-                    UserLine::identifier("cache metadata"),
+                    UserLine::authored("cache metadata"),
                     "disabled",
                     RowDetail::composed("disabled (", problem, ")"),
                 ),
                 vec![UserLine::compose([
-                    UserLine::authored("Run `"),
-                    UserLine::identifier("gat system repair cache"),
-                    UserLine::authored("` to rebuild cache metadata."),
+                    UserLine::authored("Run "),
+                    UserLine::authored("`gat system repair cache`").unbroken(),
+                    UserLine::authored(" to rebuild cache metadata."),
                 ])],
             )
         }
@@ -870,20 +924,20 @@ fn render_cache_inspect(inspect: CacheInspect) -> (SystemGroup, Vec<UserLine>) {
     if temporary == 0 {
         rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("temporary objects"),
+            UserLine::authored("temporary objects"),
             "none",
             RowDetail::authored("none"),
         ));
     } else {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
-            UserLine::identifier("temporary objects"),
+            UserLine::authored("temporary objects"),
             count_annotation(temporary, "unverified"),
-            RowDetail::message(UserLine::compose([
-                UserLine::count(temporary),
-                UserLine::authored(" unverified temp file"),
-                UserLine::authored(if temporary == 1 { "" } else { "s" }),
-            ])),
+            RowDetail::message(UserLine::counted(
+                temporary,
+                "unverified temp file",
+                "unverified temp files",
+            )),
         ));
         footer.push(purge_temporary_guidance());
     }
@@ -894,23 +948,22 @@ fn render_cache_repair(repair: &CacheRepair) -> (SystemGroup, Vec<UserLine>) {
     let row = match repair {
         CacheRepair::UnsupportedVersion { version } => SystemRow::new(
             SystemStatus::Warning,
-            UserLine::identifier("cache metadata"),
+            UserLine::authored("cache metadata"),
             "unsupported",
-            RowDetail::message(UserLine::compose([
-                UserLine::authored("metadata format version "),
-                UserLine::number(*version),
-                UserLine::authored(" is not supported by this build; refusing to rewrite it"),
-            ])),
+            RowDetail::message(metadata_version_line(
+                *version,
+                MetadataVersion::Unsupported,
+            )),
         ),
         CacheRepair::AlreadyValid => SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("cache metadata"),
+            UserLine::authored("cache metadata"),
             "valid",
             RowDetail::authored("already valid"),
         ),
         CacheRepair::Rebuilt => SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("cache metadata"),
+            UserLine::authored("cache metadata"),
             "rebuilt",
             RowDetail::authored("rebuilt and verified"),
         ),
@@ -935,7 +988,7 @@ fn render_cache_clean(clean: &CacheClean) -> (SystemGroup, Vec<UserLine>) {
     match temporary {
         TemporaryCleanOutcome::NonePresent => rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("temporary"),
+            UserLine::authored("temporary"),
             "none",
             RowDetail::authored("no temporary objects"),
         )),
@@ -944,44 +997,38 @@ fn render_cache_clean(clean: &CacheClean) -> (SystemGroup, Vec<UserLine>) {
 
             rows.push(SystemRow::new(
                 SystemStatus::Warning,
-                UserLine::identifier("temporary"),
+                UserLine::authored("temporary"),
                 count_annotation(*count, "preserved"),
                 RowDetail::message(UserLine::compose([
-                    UserLine::count(*count),
-                    UserLine::authored(" temporary object"),
-                    UserLine::authored(if *count == 1 { "" } else { "s" }),
+                    UserLine::counted(*count, "temporary object", "temporary objects"),
                     UserLine::authored(" preserved"),
                 ])),
             ));
         }
         TemporaryCleanOutcome::NoneToPurge => rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("temporary"),
+            UserLine::authored("temporary"),
             "none",
             RowDetail::authored("no temporary objects to purge"),
         )),
         TemporaryCleanOutcome::Purged { count } => rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("temporary"),
+            UserLine::authored("temporary"),
             count_annotation(*count, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
-                UserLine::count(*count),
-                UserLine::authored(" temporary object"),
-                UserLine::authored(if *count == 1 { "" } else { "s" }),
+                UserLine::counted(*count, "temporary object", "temporary objects"),
             ])),
         )),
     }
     if let Some(purged) = objects_purged {
         rows.push(SystemRow::new(
             SystemStatus::Success,
-            UserLine::identifier("objects"),
+            UserLine::authored("objects"),
             count_annotation(*purged, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
-                UserLine::count(*purged),
-                UserLine::authored(" cached object"),
-                UserLine::authored(if *purged == 1 { "" } else { "s" }),
+                UserLine::counted(*purged, "cached object", "cached objects"),
             ])),
         ));
     }
@@ -1006,7 +1053,7 @@ fn git_group(
             "Git",
             vec![SystemRow::new(
                 status,
-                UserLine::identifier("excludes"),
+                UserLine::authored("excludes"),
                 annotation,
                 RowDetail::authored(detail),
             )],
@@ -1123,7 +1170,17 @@ mod tests {
         assert_eq!(report.status, SystemStatus::Error);
         assert_eq!(report.groups[0].status(), SystemStatus::Error);
         assert_eq!(report.summary.as_str(), "incomplete");
-        assert_eq!(report.groups[0].explanations().count(), 2);
+        let explanations: Vec<_> = report.groups[0]
+            .explanations()
+            .map(|line| line.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            explanations,
+            [
+                "gat.lock: live gat.lock path is neither a file nor a shard tree",
+                "recovery: no transaction matches the requested recovery choice",
+            ]
+        );
     }
 
     #[test]
@@ -1161,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_maintenance_reports_results_once_as_successes() {
+    fn completed_recovery_reports_one_success_row() {
         for choice in [RecoveryChoice::RestoreBackup, RecoveryChoice::PromoteStaged] {
             let (group, _) = render_lock_repair(LockRepair::Recovered {
                 txn_id: "recovery".into(),
@@ -1178,19 +1235,35 @@ mod tests {
             assert_eq!(group.rows[0].status, SystemStatus::Success);
             assert_eq!(group.rows[0].detail.line(), &recovery_result_text(choice));
         }
-        let (group, _) = render_lock_clean(&LockClean {
-            removed: 2,
-            unresolved: false,
-        });
-        assert_eq!(group.rows.len(), 1);
-        assert_eq!(group.rows[0].status, SystemStatus::Success);
-        assert_eq!(
-            group.rows[0].detail.as_str(),
-            "removed 2 disposable transaction directories"
-        );
-        let (group, _) = render_git_repair(&GitRepair::Rebuilt);
+    }
+
+    #[test]
+    fn completed_lock_cleanup_reports_its_count_as_a_success() {
+        for (removed, expected) in [
+            (1, "removed 1 disposable transaction directory"),
+            (2, "removed 2 disposable transaction directories"),
+        ] {
+            let (group, footer) = render_lock_clean(&LockClean {
+                removed,
+                unresolved: false,
+            });
+            assert_eq!(group.rows.len(), 1);
+            assert_eq!(group.rows[0].status, SystemStatus::Success);
+            assert_eq!(group.rows[0].detail.line().as_str(), expected);
+            assert!(footer.is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_git_repair_is_a_success() {
+        let (group, footer) = render_git_repair(&GitRepair::Rebuilt);
         assert_eq!(group.status(), SystemStatus::Success);
-        let (group, _) = render_cache_clean(&CacheClean {
+        assert!(footer.is_empty());
+    }
+
+    #[test]
+    fn completed_cache_purge_reports_its_count_as_a_success() {
+        let (group, footer) = render_cache_clean(&CacheClean {
             temporary: gat_command::TemporaryCleanOutcome::NonePresent,
             objects_purged: Some(2),
         });
@@ -1200,7 +1273,90 @@ mod tests {
                 .iter()
                 .all(|row| row.status == SystemStatus::Success)
         );
-        assert_eq!(group.rows[1].detail.as_str(), "purged 2 cached objects");
+        assert_eq!(
+            group.rows[1].detail.line().as_str(),
+            "purged 2 cached objects"
+        );
+        assert!(footer.is_empty());
+    }
+
+    fn corrupt_transaction() -> TransactionState {
+        use gat_command::CandidateInvalidReason;
+        TransactionState {
+            id: "txn-corrupt".into(),
+            kind: TransactionKind::Prepared(Box::new(gat_io::PreparedReshapeState {
+                backup: gat_io::RecoveryCandidateState {
+                    choice: RecoveryChoice::RestoreBackup,
+                    outcome: CandidateOutcome::Invalid(CandidateInvalidReason::Missing),
+                },
+                staged: gat_io::RecoveryCandidateState {
+                    choice: RecoveryChoice::PromoteStaged,
+                    outcome: CandidateOutcome::Invalid(CandidateInvalidReason::ShapeMismatch),
+                },
+                status: PreparedTxnStatus::CorruptRecoveryState,
+            })),
+        }
+    }
+
+    fn corrupt_lock_state() -> LockState {
+        LockState {
+            live: LiveLockState::Invalid {
+                reason: gat_command::LiveLockInvalidReason::NeitherFileNorShardTree,
+            },
+            transactions: vec![corrupt_transaction()],
+        }
+    }
+
+    /// An interrupted reshape whose backup and staged candidates are both
+    /// unusable cannot be recovered by `gat system repair lock`; inspect and
+    /// repair both name why and give the step that does work.
+    #[test]
+    fn unrecoverable_reshape_names_its_candidates_and_an_actionable_next_step() {
+        let guidance = unrecoverable_lock_guidance();
+        let (group, footer) = render_lock_inspect(corrupt_lock_state());
+        assert_eq!(group.status(), SystemStatus::Error);
+        assert!(group.explanations().any(|line| line.as_str()
+            == "txn txn-corrupt: interrupted reshape has no usable recovery candidate \
+                (backup missing, staged shape mismatch)"));
+        assert_eq!(footer, std::slice::from_ref(&guidance));
+        assert!(guidance.as_str().contains("`gat system clean lock`"));
+
+        for repair in [
+            LockRepair::Unresolved {
+                state: corrupt_lock_state(),
+            },
+            LockRepair::RecoveryNotSelected {
+                state: corrupt_lock_state(),
+                reason: gat_command::RecoverySelectionFailure::NoMatch,
+            },
+        ] {
+            let (group, footer) = render_lock_repair(repair);
+            assert_eq!(group.status(), SystemStatus::Error);
+            assert_eq!(footer, std::slice::from_ref(&guidance));
+        }
+    }
+
+    /// A schema-level state finding applies to both databases, the same in
+    /// repair as in inspect.
+    #[test]
+    fn newer_state_schema_reports_both_databases_in_inspect_and_repair() {
+        let (inspect, inspect_footer) = render_state_inspect(StateInspect {
+            db: StateDbState::NewerVersion(99),
+            stale_sidecars: 0,
+            validation_required: false,
+        });
+        let (repair, repair_footer) =
+            render_state_repair(&StateRepair::NewerVersion { version: 99 });
+        for group in [&inspect, &repair] {
+            let labels: Vec<_> = group.rows.iter().map(|row| row.label.as_str()).collect();
+            assert_eq!(labels, ["desired", "materialized"]);
+            assert_eq!(
+                group.rows[0].detail.line().as_str(),
+                "metadata format version 99 is newer than this build supports"
+            );
+        }
+        assert_eq!(inspect_footer, repair_footer);
+        assert_eq!(inspect_footer, [newer_state_schema_guidance()]);
     }
 
     #[test]
@@ -1259,11 +1415,7 @@ mod tests {
 
     #[test]
     fn temporary_cleanup_guidance_survives_narrow_and_omitted_rows() {
-        use gat_command::{
-            CacheClean, CacheDbState, CacheFact, CacheInspect, DomainFact, LiveLockState, LockFact,
-            LockState, SystemOutcome, SystemVerb, TemporaryCleanOutcome, TransactionKind,
-            TransactionState,
-        };
+        use gat_command::{SystemOutcome, SystemVerb, TemporaryCleanOutcome};
         let command = "`gat system clean cache --purge-temporary`";
         for width in [20, 40, 100] {
             for full in [false, true] {
@@ -1324,14 +1476,18 @@ mod tests {
 
     #[test]
     fn schema_recovery_prose_wraps_and_is_present_after_repair() {
-        use gat_command::{
-            CacheFact, CacheRepair, DomainFact, StateFact, StateRepair, SystemOutcome, SystemVerb,
-        };
-        for fact in [
-            DomainFact::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion {
-                version: 99,
-            })),
-            DomainFact::State(StateFact::Repair(StateRepair::NewerVersion { version: 99 })),
+        use gat_command::{SystemOutcome, SystemVerb};
+        for (fact, guidance) in [
+            (
+                DomainFact::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion {
+                    version: 99,
+                })),
+                compatible_cache_version_guidance(),
+            ),
+            (
+                DomainFact::State(StateFact::Repair(StateRepair::NewerVersion { version: 99 })),
+                newer_state_schema_guidance(),
+            ),
         ] {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -1348,20 +1504,21 @@ mod tests {
                 },
             )
             .unwrap();
+            assert!(stderr.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
-            assert!(plain.contains("`gat`"));
             assert!(
                 plain
                     .lines()
                     .all(|line| unicode_width::UnicodeWidthStr::width(line) <= 30)
             );
-            assert!(plain.contains("repair"));
+            let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.contains(guidance.as_str()), "{plain}");
         }
     }
 
     #[test]
     fn system_cleanup_advice_is_dim_but_required_recovery_remains_plain() {
-        use gat_command::{DomainFact, LockClean, LockFact, LockRepair, SystemOutcome, SystemVerb};
+        use gat_command::{SystemOutcome, SystemVerb};
         for (fact, optional) in [
             (
                 LockFact::Repair(LockRepair::CleanScratch { count: 2 }),
@@ -1390,8 +1547,9 @@ mod tests {
             ),
         ] {
             let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             render(
-                &mut Output::new(&mut stdout, &mut Vec::new()),
+                &mut Output::new(&mut stdout, &mut stderr),
                 SystemOutcome {
                     verb: if optional {
                         SystemVerb::Repair
@@ -1402,6 +1560,7 @@ mod tests {
                 },
             )
             .unwrap();
+            assert!(stderr.is_empty());
             let styled = String::from_utf8(stdout).unwrap();
             let advice = styled
                 .lines()
@@ -1471,7 +1630,7 @@ mod tests {
                     1
                 );
                 assert_eq!(text.contains("more rows"), !full);
-                assert!(text.contains("\n\n✗ Lock\n\n"));
+                assert!(text.lines().any(|line| line == "✗ Lock"), "{text}");
                 assert!(!text.contains("\n\n\n"));
                 assert!(
                     text.lines().all(|line| {

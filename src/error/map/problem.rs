@@ -226,6 +226,33 @@ mod tests {
         assert_eq!(summary, "the repair task did not complete normally");
     }
 
+    /// A remote read failure's summary is fixed authored text: the backend
+    /// message planted in its source never renders, but stays retained.
+    #[test]
+    fn remote_read_summary_hides_the_backend_text_but_retains_it() {
+        const SENTINEL: &str = "SENTINEL-repair-backend-text";
+        let problem = repair_problem(Arc::new(RepairError::DataPlane(
+            gat_engine::ReceiveError::RemoteRead {
+                kind: gat_engine::ReceiveRemoteFailureKind::Unavailable,
+                remote_name: "origin".into(),
+                route: None,
+                path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
+                source: Box::new(std::io::Error::other(SENTINEL)),
+            },
+        )));
+        assert_eq!(
+            problem.summary(),
+            "the object could not be read from the remote"
+        );
+        let technical: &(dyn std::error::Error + 'static) = problem
+            .technical_source()
+            .expect("repair problems retain their source");
+        assert!(
+            std::iter::successors(Some(technical), |error| error.source())
+                .any(|error| error.to_string().contains(SENTINEL))
+        );
+    }
+
     /// A hash mismatch's summary names the problem without echoing either
     /// hash; the paths and object ids are appended by the caller from typed
     /// fields.

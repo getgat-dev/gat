@@ -2,26 +2,33 @@
 
 mod cache_source;
 mod download;
-mod planner;
+mod failure;
+mod in_flight;
 mod presence;
 mod publish;
 mod receive;
 mod receive_error;
 mod repair;
 mod selection;
+mod spawned;
 mod upload;
 
+pub(crate) use crate::operation::TransferServices;
+
+/// How a coordinator's objects resolve to remotes: the path policy and
+/// remote catalog of the operation it borrows.
+#[derive(Clone, Copy)]
+pub struct Routing<'op> {
+    pub policy: &'op crate::EffectivePathPolicy,
+    pub remotes_catalog: &'op crate::RemoteCatalog,
+}
 pub use cache_source::TransferCacheSource;
-pub use download::DownloadOutcome;
-pub(crate) use download::download_window;
-#[doc(hidden)]
-pub use planner::{StreamingWindow, WindowBatch};
-pub(crate) use presence::check_remote_presence_streaming;
-pub use presence::{RemotePresenceError, RemotePresenceObligation, RemotePresenceResult};
-pub use publish::{PublishError, PublishObject, PublishOutcome, PublishStatus, publish_window};
+pub use download::{DownloadOutcome, Downloader};
+pub use presence::{RemotePresenceError, RemotePresenceObligation};
+pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Publisher};
 pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
-pub use repair::{RepairObject, RepairResult, repair_window};
+pub use repair::{RepairObject, RepairResult, repair};
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{
@@ -148,12 +155,76 @@ fn diagnostic_remote(
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    pub use super::presence::test_support::{
-        remote_check_window_sizes, reset_remote_check_window_sizes,
-    };
-    pub use super::repair::test_support::{
-        attempts as repair_attempts, window_high_water as repair_window_high_water,
-    };
+    use std::cell::Cell;
+
+    thread_local! {
+        static ADMISSIONS: Cell<usize> = const { Cell::new(0) };
+        static IN_FLIGHT_HIGH_WATER: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Records one admitted obligation and the resulting in-flight count.
+    pub(crate) fn record_admission(in_flight: usize) {
+        ADMISSIONS.with(|count| count.set(count.get() + 1));
+        IN_FLIGHT_HIGH_WATER.with(|high_water| high_water.set(high_water.get().max(in_flight)));
+    }
+
+    /// Obligations admitted by streaming coordinators on this thread.
+    #[must_use]
+    pub fn transfer_admissions() -> usize {
+        ADMISSIONS.with(Cell::get)
+    }
+
+    /// The most obligations a streaming coordinator on this thread retained
+    /// at once since the last reset.
+    #[must_use]
+    pub fn transfer_in_flight_high_water() -> usize {
+        IN_FLIGHT_HIGH_WATER.with(Cell::get)
+    }
+
+    pub fn reset_transfer_in_flight_high_water() {
+        IN_FLIGHT_HIGH_WATER.with(|high_water| high_water.set(0));
+    }
+}
+
+/// Fixtures shared by the coordinators' unit tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use crate::{ProgressUpdates, ResolvedRemote};
+    use gat_core::config::{Config, RemoteConfig};
+    use gat_core::name::RemoteName;
+    use gat_core::progress::{NoopProgress, ProgressOperation, ProgressReporter, ProgressSpec};
+
+    /// A repository whose configured remotes are `remotes` (name, URL).
+    pub(crate) fn repository(
+        remotes: &[(&str, String)],
+    ) -> (crate::test_harness::TestRepo, crate::Repository) {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut config = Config::default();
+        for (name, url) in remotes {
+            config
+                .remotes
+                .by_name
+                .insert(RemoteName::from(*name), RemoteConfig::from(url.clone()));
+        }
+        repo.write_config_fixture(&config).unwrap();
+        (tmp, repo)
+    }
+
+    /// The configured remote `name`, resolved as a route would.
+    pub(crate) fn resolved(operation: &crate::Operation<'_>, name: &str) -> ResolvedRemote {
+        ResolvedRemote::for_test(
+            operation
+                .remotes_catalog()
+                .id_of(&RemoteName::from(name))
+                .unwrap(),
+        )
+    }
+
+    pub(crate) fn updates() -> ProgressUpdates {
+        let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Fetching));
+        ProgressUpdates::new(task.handle())
+    }
 }
 
 #[cfg(test)]
@@ -220,7 +291,7 @@ mod tests {
             RepairObject::new(oid, path.clone(), objects[index], 1)
         });
         let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
-        let results = repair_window(
+        let results = repair(
             &mut operation,
             &objects,
             &mut ProgressUpdates::new(task.handle()),
@@ -245,7 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn foreign_obligations_fail_all_public_windows_before_io() {
+    fn foreign_obligations_fail_every_coordinator_before_io() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
         let mut operation =
@@ -263,46 +336,42 @@ mod tests {
         let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
         let progress = task.handle();
         let opens = crate::remote_session::test_support::remote_opens();
-        let downloads = [ReceiveObject::new(oid, path.clone(), remote)];
+        let updates = || ProgressUpdates::new(progress.clone());
+
         assert!(matches!(
-            download_window(
-                &mut operation,
-                &downloads,
-                &mut ProgressUpdates::new(progress.clone())
-            ),
+            operation
+                .downloader(updates())
+                .download(ReceiveObject::new(oid, path.clone(), remote)),
             Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
         ));
-        let objects = vec![PublishObject::new(oid, path.clone(), remote)];
+
+        let object = PublishObject::new(oid, path.clone(), remote);
         assert!(matches!(
-            operation.check_remote_presence_streaming(
-                &objects,
-                |_| panic!("foreign object reported"),
-                &mut ProgressUpdates::new(progress.clone())
-            ),
+            operation
+                .presence_check(updates())
+                .check(object.clone(), &mut |_, _| panic!(
+                    "foreign object reported"
+                )),
             Err(RemotePresenceError::Identity(
                 RemoteIdentityError::ForeignOwner
             ))
         ));
+
         assert!(matches!(
-            publish_window(
-                &mut operation,
-                &objects,
-                &mut ProgressUpdates::new(progress.clone())
-            ),
+            operation
+                .publisher(updates())
+                .publish(object, &mut |_, _| panic!("foreign object retired")),
             Err(PublishError::Presence(RemotePresenceError::Identity(
                 RemoteIdentityError::ForeignOwner
             )))
         ));
+
         let second_oid = Oid::from_bytes([17; 32]);
         let repairs = vec![
             RepairObject::new(oid, path.clone(), remote, 1),
             RepairObject::new(second_oid, path, remote, 1),
         ];
-        let outcome = repair_window(
-            &mut operation,
-            &repairs,
-            &mut ProgressUpdates::new(progress),
-        );
+        let outcome = repair(&mut operation, &repairs, &mut updates());
         assert_eq!(
             outcome.iter().map(|result| result.oid).collect::<Vec<_>>(),
             [oid, second_oid]

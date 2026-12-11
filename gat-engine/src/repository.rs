@@ -1335,12 +1335,7 @@ mod tests {
         repo.save_config_scoped(&local_cfg, ConfigScope::Local)
             .unwrap();
 
-        let repo = crate::Invocation::from_pairs([(
-            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-            fake_home.path().as_os_str(),
-        )])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+        let repo = crate::test_harness::repository_with_home(tmp.path(), fake_home.path());
         let merged = repo.load_config().unwrap();
         // project overrides global's `cache.location`...
         assert_eq!(
@@ -1502,12 +1497,7 @@ mod revision_tests {
     fn changed_global_dependency_invalidates_a_project_candidate() {
         let home = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let repo = crate::Invocation::from_pairs([(
-            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-            home.path().as_os_str(),
-        )])
-        .unwrap()
-        .repository_at(directory.path().to_path_buf());
+        let repo = crate::test_harness::repository_with_home(directory.path(), home.path());
         let edit = repo.begin_configuration_edit().unwrap();
         let layers = repo.load_config_layers().unwrap();
         let mut global = Config::default();

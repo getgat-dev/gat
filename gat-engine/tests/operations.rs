@@ -13,9 +13,7 @@ fn repository() -> (tempfile::TempDir, Repository) {
     let temp = test_support_git::empty_git_repo();
     std::fs::write(temp.path().join("README"), "fixture\n").expect("write initial file");
     test_support_git::commit_all(temp.path(), "initial");
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(temp.path());
     (temp, repo)
 }
 
@@ -166,9 +164,14 @@ fn public_acquisition_paths_load_config_once_without_reobserving_warm_desired_st
     assert_eq!(gat_engine::test_support::config_loads() - before, 1);
     assert_eq!(gat_engine::test_support::canonical_observations(), 0);
 
+    // Without a refresh identity to reuse, the desired-free path observes
+    // the revision exactly once; that read is warm (see
+    // `repository_revision_reuses_warm_state_without_reading_or_hashing_lock_content`).
+    gat_engine::test_support::reset_canonical_observations();
     let before = gat_engine::test_support::config_loads();
     let operation = acquire_operation_without_desired_state(&repo, &NoopProgress)
         .expect("acquire desired-free operation");
     assert_eq!(gat_engine::test_support::config_loads() - before, 1);
+    assert_eq!(gat_engine::test_support::canonical_observations(), 1);
     assert!(std::ptr::eq(operation.repo(), &raw const repo));
 }

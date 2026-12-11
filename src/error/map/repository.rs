@@ -67,7 +67,7 @@ impl From<RepositoryError> for Failure {
             ),
             RepositoryError::ConfigLoad { scope, .. }
             | RepositoryError::ConfigLoadScoped { scope, .. } => {
-                let summary = scoped_summary("Could not load the ", *scope, " gat.yaml");
+                let summary = super::config_load_summary(Some(*scope));
                 Self::with_source(config_diagnostic(&err, summary), err)
             }
             RepositoryError::UndefinedResourceRemote { name } => Self::with_source(
@@ -252,8 +252,16 @@ mod tests {
         let failure = Failure::from(RepositoryError::NotRepository);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::NotRepository);
-        assert!(!diagnostic.summary().is_empty());
-        assert!(!diagnostic.hints().is_empty());
+        assert_eq!(diagnostic.summary(), "Not a gat/git repository");
+        assert_eq!(
+            diagnostic.detail().as_deref(),
+            Some("No `.git` was found in the current directory or any parent directory.")
+        );
+        assert_eq!(
+            diagnostic.hints(),
+            ["Run this from inside a git checkout, or `git init` first."]
+        );
+        assert!(failure.technical_source().is_none());
     }
 
     #[test]
@@ -361,6 +369,30 @@ mod tests {
 mod access_classification_tests {
     use super::*;
     use gat_core::config::ConfigScope;
+
+    /// Invalid effective configuration names its kind; the core config
+    /// error behind it stays technical.
+    #[test]
+    fn invalid_effective_configuration_hides_the_core_error_text() {
+        const SENTINEL: &str = "SENTINEL-effective-config";
+        let source = || gat_core::config::ConfigError::InvalidRoutePath {
+            name: SENTINEL.to_owned(),
+            path: SENTINEL.to_owned(),
+            source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
+                input: SENTINEL.to_owned(),
+            }),
+        };
+        for error in [
+            RepositoryError::InvalidEffectiveMounts(source()),
+            RepositoryError::InvalidEffectiveRoutes(source()),
+            RepositoryError::InvalidEffectiveSelections(source()),
+        ] {
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidConfig);
+            assert!(!failure.diagnostic().hints().is_empty());
+            super::super::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
 
     #[test]
     fn repository_and_snapshot_preserve_config_io_and_version_failures() {

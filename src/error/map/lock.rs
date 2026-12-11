@@ -11,6 +11,10 @@ use gat_core::lock::{
 pub(super) const RESTORE_LOCK_ROW_HINT: &str =
     "Restore gat.lock from version control, or remove the offending row.";
 
+/// Next step for a path that `gat.lock` tracks more than once.
+const RESTORE_DUPLICATE_ROW_HINT: &str =
+    "Restore gat.lock from version control, or remove the duplicate row.";
+
 /// Authors safe, static CLI wording for [`MalformedRowReason`] instead of
 /// reusing the reason's own (developer-facing) `Display`.
 const fn malformed_row_problem(reason: &MalformedRowReason) -> &'static str {
@@ -115,13 +119,13 @@ fn lock_domain_diagnostic(err: &LockDomainError) -> Diagnostic {
             Some(line) => line_detail(*line, None),
             None => UserLine::authored("found while cross-checking shards"),
         })
-        .with_hint("Restore gat.lock from version control, or remove the duplicate row."),
+        .with_hint(RESTORE_DUPLICATE_ROW_HINT),
         LockDomainError::PathInMultipleShards { path } => Diagnostic::new(
             ErrorCode::StateCorrupt,
             "gat.lock tracks the same path more than once",
         )
         .with_subject(UserLine::path_text(path))
-        .with_hint("Restore gat.lock from version control, or remove the duplicate row."),
+        .with_hint(RESTORE_DUPLICATE_ROW_HINT),
         LockDomainError::DirectoryPrefixConflict {
             ancestor,
             descendant,

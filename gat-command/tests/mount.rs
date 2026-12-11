@@ -1,4 +1,6 @@
-use gat_command::{MountError, MountOutcome, MountRequest, mount};
+use gat_command::{
+    MountAddRequest, MountError, MountOutcome, MountRequest, MountUpdateRequest, mount,
+};
 use gat_core::config::{Config, ConfigScope, MountConfig};
 use gat_core::git_location::GitLocationSpec;
 use gat_core::lexical_path::{GatPath, GatSubpath};
@@ -56,7 +58,15 @@ fn source_repo(entries: &[(&str, char)]) -> tempfile::TempDir {
 }
 
 fn add_request(source: &std::path::Path, target: Option<&str>, scope: ConfigScope) -> MountRequest {
-    MountRequest::Add {
+    MountRequest::Add(add_fields(source, target, scope))
+}
+
+fn add_fields(
+    source: &std::path::Path,
+    target: Option<&str>,
+    scope: ConfigScope,
+) -> MountAddRequest {
+    MountAddRequest {
         name: MountName::from_string("vendor".to_string()),
         location: GitLocationSpec::from_string(source.display().to_string()),
         target: target.map(gp),
@@ -122,7 +132,7 @@ fn add_show_list_update_and_remove_share_the_authoritative_path() {
 
     let updated = mount(
         &repo,
-        MountRequest::Update {
+        MountRequest::Update(MountUpdateRequest {
             name: MountName::from_string("vendor".to_string()),
             location: None,
             target: Some(gp("third-party")),
@@ -133,7 +143,7 @@ fn add_show_list_update_and_remove_share_the_authoritative_path() {
             include: None,
             exclude: None,
             scope: ConfigScope::Project,
-        },
+        }),
         &NoopProgress,
     )
     .unwrap();
@@ -180,16 +190,14 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
     let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
         .unwrap()
         .repository_at(destination.path().to_path_buf());
-    let mut request = add_request(source.path(), Some("vendor"), ConfigScope::Project);
-    let MountRequest::Add {
-        include, exclude, ..
-    } = &mut request
-    else {
-        panic!("expected add request");
-    };
-    include.push(GatGlobPattern::parse("**/*.bin").unwrap());
-    exclude.push(GatGlobPattern::parse("nested/**").unwrap());
-    mount(&repo, request, &NoopProgress).unwrap();
+    let mut request = add_fields(source.path(), Some("vendor"), ConfigScope::Project);
+    request
+        .include
+        .push(GatGlobPattern::parse("**/*.bin").unwrap());
+    request
+        .exclude
+        .push(GatGlobPattern::parse("nested/**").unwrap());
+    mount(&repo, MountRequest::Add(request), &NoopProgress).unwrap();
     assert_eq!(desired_paths(&repo), vec![gp("vendor/a.bin")]);
 
     for (clear_include, clear_exclude, expected) in [
@@ -203,7 +211,7 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
     ] {
         mount(
             &repo,
-            MountRequest::Update {
+            MountRequest::Update(MountUpdateRequest {
                 name: "vendor".into(),
                 location: None,
                 target: None,
@@ -214,7 +222,7 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
                 include: clear_include.then(Vec::new),
                 exclude: clear_exclude.then(Vec::new),
                 scope: ConfigScope::Project,
-            },
+            }),
             &NoopProgress,
         )
         .unwrap();
@@ -349,7 +357,7 @@ fn scope_precedence_errors_remain_typed_through_the_public_command() {
 
     let error = mount(
         &repo,
-        MountRequest::Update {
+        MountRequest::Update(MountUpdateRequest {
             name: name.clone(),
             location: Some(GitLocationSpec::from_string(
                 source.path().display().to_string(),
@@ -362,7 +370,7 @@ fn scope_precedence_errors_remain_typed_through_the_public_command() {
             include: None,
             exclude: None,
             scope: ConfigScope::Project,
-        },
+        }),
         &NoopProgress,
     )
     .unwrap_err();
@@ -458,7 +466,7 @@ fn invalid_updates_fail_before_preparing_the_source() {
         }
         let error = mount(
             &repo,
-            MountRequest::Update {
+            MountRequest::Update(MountUpdateRequest {
                 name: name.clone(),
                 location: Some(GitLocationSpec::from_string(
                     destination
@@ -475,7 +483,7 @@ fn invalid_updates_fail_before_preparing_the_source() {
                 include: None,
                 exclude: None,
                 scope: ConfigScope::Project,
-            },
+            }),
             &NoopProgress,
         )
         .unwrap_err();
@@ -624,11 +632,11 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
         } else {
             1
         };
-        let mut request = add_request(source.path(), Some("vendor"), ConfigScope::Project);
-        if let MountRequest::Add { no_setup: skip, .. } = &mut request {
-            *skip = no_setup;
-        }
-        mount(&repo, request, &NoopProgress).unwrap();
+        let request = MountAddRequest {
+            no_setup,
+            ..add_fields(source.path(), Some("vendor"), ConfigScope::Project)
+        };
+        mount(&repo, MountRequest::Add(request), &NoopProgress).unwrap();
         let config = repo.load_config().unwrap();
         assert_eq!(config.remotes.default, expected_default);
         if no_setup {
@@ -644,7 +652,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
 
         mount(
             &repo,
-            MountRequest::Update {
+            MountRequest::Update(MountUpdateRequest {
                 name: "vendor".into(),
                 location: None,
                 target: None,
@@ -655,7 +663,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
                 include: None,
                 exclude: None,
                 scope: ConfigScope::Project,
-            },
+            }),
             &NoopProgress,
         )
         .unwrap();
@@ -670,7 +678,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
             // An opt-out is invocation-only: a later update can set storage up.
             mount(
                 &repo,
-                MountRequest::Update {
+                MountRequest::Update(MountUpdateRequest {
                     name: "vendor".into(),
                     location: None,
                     target: None,
@@ -681,7 +689,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
                     include: None,
                     exclude: None,
                     scope: ConfigScope::Project,
-                },
+                }),
                 &NoopProgress,
             )
             .unwrap();

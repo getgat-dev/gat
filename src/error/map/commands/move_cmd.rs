@@ -288,6 +288,26 @@ mod tests {
                 .downcast_ref::<MoveError>()
                 .is_some()
         );
+
+        let failure: Failure = MoveError::RollbackFailed {
+            src: path("original"),
+            dst: path("destination"),
+            save_source: Box::new(publication_failure()),
+            rollback_source: Box::new(WorktreeRollbackError::Path(
+                gat_engine::WorktreePathError::Io {
+                    operation: "SENTINEL_OPERATION",
+                    path: "SENTINEL_PHYSICAL_PATH".into(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "SENTINEL_ROLLBACK_PATH",
+                    ),
+                },
+            )),
+        }
+        .into();
+        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        assert_eq!(failure.diagnostic().subject(), Some("destination"));
+        assert_safe(&failure);
     }
 
     #[test]

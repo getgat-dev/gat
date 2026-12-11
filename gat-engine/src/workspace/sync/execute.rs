@@ -559,8 +559,9 @@ mod tests {
     use super::*;
     use crate::repository_mutation::record_materialized_for_test as record_materialized;
     use crate::test_harness::git_repo;
+    use crate::test_harness::repository;
     use crate::workspace::sync::error::FlushFailureComposite;
-    use crate::workspace::sync::test_fixtures::{ingest, repo_at, set_strategy, track, untrack};
+    use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track, untrack};
     use crate::workspace::sync::{
         PlanSink, StateFailureKind, SyncErrorKind, SyncOptions, Validation,
         WorktreePathFailureKind, sync, sync_with_limits,
@@ -576,7 +577,7 @@ mod tests {
     fn conflict_precedence_across_intents_cache_states_and_force() {
         for intent in ["replace", "rematerialize", "remove"] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             set_strategy(&repo, "copy");
             let cache = repo.resolved_cache_root().unwrap();
             let mut cases = Vec::new();
@@ -710,7 +711,7 @@ mod tests {
     fn preview_and_execution_account_for_every_action_with_and_without_force() {
         for force in [false, true] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             set_strategy(&repo, "copy");
             track(&repo, "replace.bin", b"old");
             let rematerialize = track(&repo, "rematerialize.bin", b"unchanged");
@@ -793,7 +794,7 @@ mod tests {
     fn actions_and_state_refreshes_share_the_batch_limit_and_finish_flushes_the_tail() {
         for last_is_action in [false, true] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             let first = track(&repo, "first.bin", b"first");
             let tail = track(&repo, "tail.bin", b"tail");
             let cache = repo.resolved_cache_root().unwrap().open_client();
@@ -850,7 +851,7 @@ mod tests {
     #[test]
     fn initial_sync_materializes_every_tracked_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
@@ -863,7 +864,7 @@ mod tests {
     #[test]
     fn lock_change_replaces_materialized_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -877,7 +878,7 @@ mod tests {
     #[test]
     fn removed_lock_entry_deletes_the_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -891,7 +892,7 @@ mod tests {
     #[test]
     fn default_validation_restores_missing_working_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
@@ -905,7 +906,7 @@ mod tests {
     #[test]
     fn trust_state_does_not_restore_missing_matching_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
@@ -926,7 +927,7 @@ mod tests {
     #[test]
     fn trust_state_does_not_report_local_modification_when_lock_matches_materialized() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -954,7 +955,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -984,7 +985,7 @@ mod tests {
     #[test]
     fn clean_validated_sync_hashes_zero_files() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -1004,7 +1005,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1029,7 +1030,7 @@ mod tests {
     #[test]
     fn validate_detects_same_size_content_changes_via_hash_fallback() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1049,7 +1050,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         assert!(materialized_has_proof(&repo, "a.bin"));
@@ -1087,7 +1088,7 @@ mod tests {
     #[test]
     fn dry_run_validate_does_not_persist_stat_refreshes() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         clear_materialized_stat(tmp.path(), "a.bin");
@@ -1109,7 +1110,7 @@ mod tests {
     #[test]
     fn path_scoped_sync_still_regenerates_excludes_from_the_full_lock() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "data/a.bin", b"a");
         track(&repo, "other.bin", b"b");
 
@@ -1135,7 +1136,7 @@ mod tests {
     #[test]
     fn force_overwrites_a_local_modification() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1159,7 +1160,7 @@ mod tests {
     #[test]
     fn dry_run_reports_without_touching_disk() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
 
         let outcome = sync(
@@ -1178,7 +1179,7 @@ mod tests {
     #[test]
     fn hardlink_mode_shares_the_cache_object() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "hardlink");
         let entry = track(&repo, "a.bin", b"hello");
 
@@ -1202,7 +1203,7 @@ mod tests {
     #[cfg(unix)]
     fn symlink_mode_materializes_a_symlink() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "symlink");
         track(&repo, "a.bin", b"hello");
 
@@ -1237,7 +1238,7 @@ mod tests {
     #[test]
     fn copy_mode_produces_a_writable_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
 
@@ -1254,7 +1255,7 @@ mod tests {
     #[test]
     fn paths_with_spaces_and_non_ascii_are_synced() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "dir with space/héllo 世界.bin", b"hi");
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
@@ -1266,7 +1267,7 @@ mod tests {
     #[test]
     fn force_does_not_fix_a_corrupted_cache_object() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1308,7 +1309,7 @@ mod tests {
     #[test]
     fn confine_rejects_traversal_for_remove() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
 
         // Bypass the `GatPath` boundary by writing the row directly; opening
         // the store first creates the schema.
@@ -1355,7 +1356,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "link/out.bin", b"hello");
 
         let outside = tempfile::tempdir().unwrap();
@@ -1386,7 +1387,7 @@ mod tests {
     #[test]
     fn producer_cancellation_flushes_successful_actions_before_returning() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let entry = track(&repo, "first.bin", b"first");
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mut store = StateStore::open(repo.layout()).unwrap();
@@ -1428,7 +1429,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let ok_entry = track(&repo, "ok.bin", b"hello");
 
         let outside = tempfile::tempdir().unwrap();
@@ -1480,7 +1481,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let leaf_entry = track(&repo, "a/leaf.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -1546,7 +1547,7 @@ mod tests {
     #[test]
     fn file_to_directory_transition_in_the_same_batch_persists_the_new_nested_path() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
 
         let a_entry = track(&repo, "a", b"old");
         let mut store = StateStore::open(repo.layout()).unwrap();
@@ -1603,7 +1604,7 @@ mod tests {
     #[test]
     fn directory_to_file_transition_in_the_same_batch_persists_the_new_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
 
         let ab_entry = track(&repo, "a/b", b"old");
         let mut store = StateStore::open(repo.layout()).unwrap();
@@ -1726,7 +1727,7 @@ mod tests {
     fn file_to_directory_switch_converges_in_one_sync() {
         for (policy, limits) in transition_cases() {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             track(&repo, "a", b"file");
             track(&repo, "a-sibling", b"sibling");
             sync(&repo, &SyncOptions::default()).unwrap();
@@ -1754,7 +1755,7 @@ mod tests {
     fn directory_to_file_switch_converges_in_one_sync() {
         for (policy, limits) in transition_cases() {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             track(&repo, "a/b", b"nested");
             track(&repo, "a/c/d", b"deeper");
             track(&repo, "a-sibling", b"sibling");
@@ -1786,7 +1787,7 @@ mod tests {
             for force in [false, true] {
                 for leftover in ["a/user.txt", "a/c/user.txt", "a/empty/"] {
                     let tmp = git_repo();
-                    let repo = repo_at(&tmp);
+                    let repo = repository(tmp.path());
                     track(&repo, "a/b", b"nested");
                     track(&repo, "a/c/d", b"deeper");
                     sync(&repo, &SyncOptions::default()).unwrap();
@@ -1836,7 +1837,7 @@ mod tests {
         for (policy, limits) in transition_cases() {
             for (user_files, desired, expected) in cases {
                 let tmp = git_repo();
-                let repo = repo_at(&tmp);
+                let repo = repository(tmp.path());
                 track(&repo, "a", b"file");
                 sync(&repo, &SyncOptions::default()).unwrap();
                 std::fs::remove_file(tmp.path().join("a")).unwrap();
@@ -1881,7 +1882,7 @@ mod tests {
     fn a_conflicting_managed_file_in_a_directory_obstructs_until_forced() {
         for force in [false, true] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             set_strategy(&repo, "copy");
             track(&repo, "a/b", b"nested");
             sync(&repo, &SyncOptions::default()).unwrap();
@@ -1926,7 +1927,7 @@ mod tests {
         for (policy, limits) in transition_cases() {
             for force in [false, true] {
                 let tmp = git_repo();
-                let repo = repo_at(&tmp);
+                let repo = repository(tmp.path());
                 std::fs::write(tmp.path().join("a"), b"user data").unwrap();
                 track(&repo, "a/b", b"nested");
                 track(&repo, "a/c/d", b"deeper");
@@ -1965,7 +1966,7 @@ mod tests {
     fn a_locally_modified_file_obstructs_a_desired_nested_path_until_forced() {
         for force in [false, true] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             set_strategy(&repo, "copy");
             track(&repo, "a", b"file");
             sync(&repo, &SyncOptions::default()).unwrap();
@@ -2010,7 +2011,7 @@ mod tests {
             for force in [false, true] {
                 for replacement in ["a/user.txt", "a/nested/user.txt"] {
                     let tmp = git_repo();
-                    let repo = repo_at(&tmp);
+                    let repo = repository(tmp.path());
                     track(&repo, "a", b"file");
                     track(&repo, "kept", b"kept");
                     sync(&repo, &SyncOptions::default()).unwrap();
@@ -2048,7 +2049,7 @@ mod tests {
     fn removing_a_managed_path_beneath_an_unmanaged_file_keeps_the_file() {
         for policy in both_policies() {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             track(&repo, "a/b", b"nested");
             sync(&repo, &SyncOptions::default()).unwrap();
             std::fs::remove_dir_all(tmp.path().join("a")).unwrap();
@@ -2083,7 +2084,7 @@ mod tests {
         for (policy, limits) in transition_cases() {
             for force in [false, true] {
                 let tmp = git_repo();
-                let repo = repo_at(&tmp);
+                let repo = repository(tmp.path());
                 track(&repo, "x/a", b"managed");
                 sync(&repo, &SyncOptions::default()).unwrap();
                 std::fs::remove_dir_all(tmp.path().join("x")).unwrap();
@@ -2122,7 +2123,7 @@ mod tests {
     #[test]
     fn a_file_created_after_planning_a_forgotten_path_survives_execution() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"managed");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
@@ -2169,7 +2170,7 @@ mod tests {
     #[test]
     fn directory_obstructed_publications_are_held_only_while_their_subtree_streams() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let entry = |path: &str| Entry {
             path: GatPath::parse_canonical(path).unwrap(),
             oid: ingest(&repo, b"data".as_slice()).oid,
@@ -2225,7 +2226,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("victim.bin");
         std::fs::write(&outside_file, b"outside").unwrap();
@@ -2269,7 +2270,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         // The target deliberately never exists (that's the "dangling"
         // under test), but it's still rooted under this test's own
@@ -2305,7 +2306,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -2343,7 +2344,7 @@ mod tests {
         // A destination that appeared after planning must survive when every
         // configured materialization strategy fails.
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         // Use hardlink-only so there is exactly one mode to fail.
         set_strategy(&repo, "hardlink");
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
@@ -2391,44 +2392,32 @@ mod tests {
     }
 
     #[test]
-    fn deep_chain_removal_prunes_all_empty_ancestors_under_validate() {
-        let tmp = git_repo();
-        let repo = repo_at(&tmp);
-        track(&repo, "a/b/c/file.bin", b"x");
-        sync(&repo, &SyncOptions::default()).unwrap();
+    fn deep_chain_removal_prunes_all_empty_ancestors() {
+        for policy in both_policies() {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            track(&repo, "a/b/c/file.bin", b"x");
+            sync(&repo, &SyncOptions::default()).unwrap();
 
-        untrack(&repo, "a/b/c/file.bin");
-        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+            untrack(&repo, "a/b/c/file.bin");
+            let outcome = sync(
+                &repo,
+                &SyncOptions {
+                    policy,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-        assert_eq!(outcome.removed, 1);
-        assert!(!tmp.path().join("a").exists());
-    }
-
-    #[test]
-    fn deep_chain_removal_prunes_all_empty_ancestors_under_trust_state() {
-        let tmp = git_repo();
-        let repo = repo_at(&tmp);
-        track(&repo, "a/b/c/file.bin", b"x");
-        sync(&repo, &SyncOptions::default()).unwrap();
-
-        untrack(&repo, "a/b/c/file.bin");
-        let outcome = sync(
-            &repo,
-            &SyncOptions {
-                policy: crate::ReconciliationPolicy::TrustState,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(outcome.removed, 1);
-        assert!(!tmp.path().join("a").exists());
+            assert_eq!(outcome.removed, 1, "{policy:?}");
+            assert!(!tmp.path().join("a").exists(), "{policy:?}");
+        }
     }
 
     #[test]
     fn untracked_sibling_file_blocks_pruning_above_it() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/c/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::write(tmp.path().join("a/b/keep.txt"), b"keep").unwrap();
@@ -2445,7 +2434,7 @@ mod tests {
     #[test]
     fn two_removes_sharing_a_parent_prune_it_once() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/one.bin", b"1");
         track(&repo, "a/b/two.bin", b"2");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2461,7 +2450,7 @@ mod tests {
     #[test]
     fn sibling_branches_are_both_pruned() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/left/file.bin", b"l");
         track(&repo, "a/right/file.bin", b"r");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2477,7 +2466,7 @@ mod tests {
     #[test]
     fn unrelated_empty_directory_is_never_touched_by_sync_pruning() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::create_dir_all(tmp.path().join("unrelated")).unwrap();
@@ -2492,7 +2481,7 @@ mod tests {
     #[test]
     fn repository_root_is_never_removed_when_the_last_root_file_is_deleted() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "root.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -2506,7 +2495,7 @@ mod tests {
     #[test]
     fn dry_run_removal_performs_no_pruning() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -2529,7 +2518,7 @@ mod tests {
     #[test]
     fn remove_conflict_without_force_leaves_file_and_directories_untouched() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a/b/file.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2546,7 +2535,7 @@ mod tests {
     #[test]
     fn remove_conflict_with_force_deletes_the_leaf_and_prunes_the_empty_chain() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a/b/file.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2570,7 +2559,7 @@ mod tests {
     #[test]
     fn absent_before_sync_path_is_never_removed_or_pruned() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         // Simulate the path already being gone from both `gat.lock` and
@@ -2603,7 +2592,7 @@ mod tests {
     #[test]
     fn trust_state_reconciles_a_materialized_row_whose_leaf_is_already_gone_without_pruning() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a/b/file.bin")).unwrap();
@@ -2625,7 +2614,7 @@ mod tests {
     #[test]
     fn mixed_batch_only_prunes_ancestors_of_the_actually_removed_leaf() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/file.bin", b"a");
         track(&repo, "b/file.bin", b"b");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2655,20 +2644,39 @@ mod tests {
     #[test]
     fn clean_repeated_sync_performs_zero_remove_dir_attempts() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
 
         gat_io::worktree_test_support::reset_remove_dir_attempts();
-        sync(&repo, &SyncOptions::default()).unwrap();
+        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
+        assert!(outcome.did_nothing());
         assert_eq!(gat_io::worktree_test_support::remove_dir_attempts(), 0);
+    }
+
+    /// Positive control for the zero-attempt tests: the counter observes the
+    /// pruning a removal performs on the same fixture.
+    #[test]
+    fn removal_sync_attempts_to_prune_emptied_directories() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        track(&repo, "a/b/file.bin", b"x");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        untrack(&repo, "a/b/file.bin");
+
+        gat_io::worktree_test_support::reset_remove_dir_attempts();
+        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+
+        assert_eq!(outcome.removed, 1);
+        assert!(gat_io::worktree_test_support::remove_dir_attempts() > 0);
+        assert!(!tmp.path().join("a").exists());
     }
 
     #[test]
     fn materialize_only_sync_performs_zero_remove_dir_attempts() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
 
         gat_io::worktree_test_support::reset_remove_dir_attempts();
@@ -2680,7 +2688,7 @@ mod tests {
     #[test]
     fn replace_only_sync_performs_zero_remove_dir_attempts() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let entry = track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         track(&repo, entry.path.as_str(), b"replaced");
@@ -2695,7 +2703,7 @@ mod tests {
     #[test]
     fn dry_run_with_planned_removal_performs_zero_remove_dir_attempts() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a/b/file.bin", b"x");
         sync(&repo, &SyncOptions::default()).unwrap();
         untrack(&repo, "a/b/file.bin");
@@ -2716,22 +2724,9 @@ mod tests {
     }
 
     #[test]
-    fn clean_repeated_sync_prunes_nothing() {
-        let tmp = git_repo();
-        let repo = repo_at(&tmp);
-        track(&repo, "a/b/file.bin", b"x");
-        sync(&repo, &SyncOptions::default()).unwrap();
-
-        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
-
-        assert!(outcome.did_nothing());
-        assert!(tmp.path().join("a/b/file.bin").exists());
-    }
-
-    #[test]
     fn plain_sync_after_a_strategy_change_leaves_an_already_correct_file_alone() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2756,9 +2751,9 @@ mod tests {
     #[test]
     fn rematerialize_recreates_an_already_correct_file_copy_to_symlink() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
-        let entry = track(&repo, "a.bin", b"hello");
+        track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         assert!(
             !std::fs::symlink_metadata(tmp.path().join("a.bin"))
@@ -2793,14 +2788,13 @@ mod tests {
             "--rematerialize must recreate the file using the new strategy"
         );
         assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"hello");
-        let _ = entry;
     }
 
     #[test]
     #[cfg(unix)]
     fn rematerialize_recreates_an_already_correct_file_copy_to_hardlink() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         let entry = track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2834,7 +2828,7 @@ mod tests {
     #[test]
     fn repeated_rematerialize_stays_clean_and_idempotent() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "symlink");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2868,7 +2862,7 @@ mod tests {
     #[test]
     fn rematerialize_reports_a_conflict_instead_of_overwriting_a_local_edit() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(
@@ -2906,7 +2900,7 @@ mod tests {
     #[test]
     fn rematerialize_force_restores_a_locally_modified_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2933,7 +2927,7 @@ mod tests {
     #[test]
     fn rematerialize_leaves_the_file_untouched_when_the_cache_object_is_missing() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         let entry = track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -2968,7 +2962,7 @@ mod tests {
     #[test]
     fn rematerialize_leaves_the_file_untouched_when_the_cache_object_is_corrupted() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         let entry = track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3004,7 +2998,7 @@ mod tests {
     #[test]
     fn rematerialize_changed_desired_oid_uses_ordinary_replace() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3029,7 +3023,7 @@ mod tests {
     #[test]
     fn rematerialize_removed_desired_path_uses_ordinary_remove() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3054,7 +3048,7 @@ mod tests {
     #[test]
     fn dry_run_rematerialize_reports_but_never_touches_disk_or_state() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3095,7 +3089,7 @@ mod tests {
     #[test]
     fn dry_run_rematerialize_reports_a_conflict_after_trust_state_sync() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(
@@ -3131,8 +3125,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_failed_rematerialize_attempt_leaves_the_original_file_intact() {
+        if !crate::test_harness::permission_denial_is_enforced() {
+            return;
+        }
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "dir/a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3179,16 +3176,13 @@ mod tests {
         );
     }
 
-    /// A stale (or maliciously placed) file at the *old*, pre-collision-safe
-    /// deterministic `<dest>.gat-rematerialize-tmp` sibling path must never be
-    /// touched: materialization builds its temp representation inside
-    /// a freshly created, uniquely named temp *directory*, so that old fixed
-    /// sibling name is just an ordinary, unrelated user path as far as
-    /// `--rematerialize` is concerned.
+    /// An untracked sibling whose name looks like a temp path
+    /// (`<dest>.gat-rematerialize-tmp`) is ordinary user data: rematerializing
+    /// the destination never touches it.
     #[test]
-    fn rematerialize_never_touches_a_preexisting_old_style_deterministic_tmp_sibling() {
+    fn rematerialize_leaves_an_untracked_temp_named_sibling_alone() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -3212,8 +3206,7 @@ mod tests {
         assert_eq!(
             std::fs::read(&sentinel_path).unwrap(),
             b"do not touch me",
-            "the old deterministic temp-sibling name must be treated as an \
-             ordinary, unrelated user file"
+            "a temp-named sibling must be treated as an ordinary user file"
         );
         // See the copy->symlink test above for why this is Unix-only.
         #[cfg(unix)]

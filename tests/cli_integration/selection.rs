@@ -57,14 +57,14 @@ fn named_selection_reuse_default_and_inline_replacement() {
     let saved = gat(&repo.path().join("datasets"), &["ls-files"]);
     assert_eq!(
         stdout(&saved),
-        "✓ Tracked files: 1\n\n✓  models/a.onnx\n\nhint: Configured path selection applied; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  models/a.onnx\n\nhint: Configured path selection applied; other paths were not checked.\n\n1 file\n"
     );
     assert!(!stderr(&saved).contains("Configured path selection applied"));
     let named = gat(repo.path(), &["ls-files", "--selection", "training"]);
     assert!(named.status.success(), "{}", stderr(&named));
     assert_eq!(
         stdout(&named),
-        "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
     );
     assert_eq!(stdout(&gat(repo.path(), &["ls-files"])), stdout(&saved));
     assert_eq!(
@@ -375,7 +375,7 @@ fn selection_updates_preserve_omitted_fields_and_clear_lists_explicitly() {
     }
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--selection", "runtime"])),
-        "✓ Tracked files: 1\n\n✓  archive/a.bin\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file(s)\n"
+        "✓ Tracked files: 1\n\n✓  archive/a.bin\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
     );
     assert!(
         gat(

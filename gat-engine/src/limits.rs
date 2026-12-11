@@ -1,9 +1,9 @@
 //! Typed execution-resource limits. Public network settings derive every remote
-//! concurrency bound; internal memory windows remain subsystem-owned.
+//! concurrency bound; internal memory bounds remain subsystem-owned.
 //!
-//! Memory windows bound transfer obligations, repair objects and reconciliation
-//! actions independently of network concurrency. Retuning these windows must
-//! not change request admission, and they remain separate from the storage
+//! Memory bounds limit in-flight transfer obligations and reconciliation
+//! actions independently of network concurrency. Retuning them must not
+//! change request admission, and they remain separate from the storage
 //! layer's verification windows and proof transaction chunks. Global and
 //! per-remote admission limits derive together from the public request budget.
 //!
@@ -20,15 +20,16 @@ use std::num::NonZeroUsize;
 /// capacity for its blocking pool to avoid a second, smaller worker ceiling.
 pub const LOCAL_TRANSFER_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
-/// How many transfer obligations (push upload / fetch download / repair)
-/// or repair oids an operation windows through the object cache / remote
-/// executor at once, before flushing that window and moving on to the
-/// next.
+/// Bounds on streamed transfer coordination (push, fetch, remote status).
+/// Repair attempts a caller-supplied list instead: what it retains is
+/// proportional to that list, and it persists proofs in bounded batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferLimits {
-    /// Shared bound for transfer and repair windows. Both operations use the
-    /// same limit and remain independently bounded from other resources.
-    pub window: NonZeroUsize,
+    /// How many admitted obligations a transfer coordinator retains at once:
+    /// the span from the oldest unfinished obligation to the newest admitted
+    /// one. The selection walk admits another obligation whenever the oldest
+    /// ones retire, so this bounds retained metadata, not remote concurrency.
+    pub in_flight: NonZeroUsize,
 }
 
 /// Independently-tunable sync/reconciliation resource bounds.
@@ -140,17 +141,17 @@ impl Default for ExecutionLimits {
 }
 
 impl ExecutionLimits {
-    /// Test fixture convenience for window and concurrency bounds. Production
+    /// Test fixture convenience for memory and concurrency bounds. Production
     /// callers customize the named, nonzero fields instead. The global budget
     /// independently caps aggregate work, including when a per-remote limit
     /// is larger than the global limit.
     ///
     /// # Panics
-    /// Panics if any window or concurrency limit is zero.
+    /// Panics if any memory or concurrency limit is zero.
     #[must_use]
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
-        transfer_window: usize,
+        transfer_in_flight: usize,
         sync_dirty_window: usize,
         sync_merge_window: usize,
         remote_global: usize,
@@ -158,8 +159,8 @@ impl ExecutionLimits {
     ) -> Self {
         Self {
             transfer: TransferLimits {
-                window: NonZeroUsize::new(transfer_window)
-                    .expect("transfer_window must be positive"),
+                in_flight: NonZeroUsize::new(transfer_in_flight)
+                    .expect("transfer_in_flight must be positive"),
             },
             sync: SyncLimits {
                 dirty_window: NonZeroUsize::new(sync_dirty_window)
@@ -185,18 +186,18 @@ impl ExecutionLimits {
     }
 
     /// # Panics
-    /// Panics if any window size is zero.
+    /// Panics if any memory bound is zero.
     #[must_use]
     const fn with_remote_limits(
-        transfer_window: usize,
+        transfer_in_flight: usize,
         sync_dirty_window: usize,
         sync_merge_window: usize,
         remote: RemoteLimits,
     ) -> Self {
         Self {
             transfer: TransferLimits {
-                window: NonZeroUsize::new(transfer_window)
-                    .expect("transfer_window must be positive"),
+                in_flight: NonZeroUsize::new(transfer_in_flight)
+                    .expect("transfer_in_flight must be positive"),
             },
             sync: SyncLimits {
                 dirty_window: NonZeroUsize::new(sync_dirty_window)
@@ -209,7 +210,7 @@ impl ExecutionLimits {
     }
 
     /// Deliberately tiny limits for structural tests that need to force
-    /// multiple windows / concurrency bounds without huge fixtures.
+    /// repeated refills / concurrency bounds without huge fixtures.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[allow(
@@ -278,7 +279,7 @@ mod tests {
     #[test]
     fn default_limits_match_the_configured_defaults() {
         let limits = ExecutionLimits::default();
-        assert_eq!(limits.transfer.window.get(), 1024);
+        assert_eq!(limits.transfer.in_flight.get(), 1024);
         assert_eq!(limits.sync.dirty_window.get(), 10_000);
         assert_eq!(limits.sync.merge_window.get(), 4096);
         assert_eq!(limits.remote.presence.global.get(), 256);
@@ -291,7 +292,7 @@ mod tests {
     #[test]
     fn tiny_limits_are_small_and_distinct_per_field() {
         let limits = ExecutionLimits::tiny();
-        assert!(limits.transfer.window < ExecutionLimits::default().transfer.window);
+        assert!(limits.transfer.in_flight < ExecutionLimits::default().transfer.in_flight);
         assert!(limits.remote.presence.global.get() >= 1);
         assert!(limits.remote.presence.per_remote.get() >= 1);
         assert!(limits.remote.transfer.global.get() >= 1);
@@ -303,8 +304,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "transfer_window must be positive")]
-    fn fixture_rejects_a_zero_transfer_window_instead_of_silently_normalizing_it() {
+    #[should_panic(expected = "transfer_in_flight must be positive")]
+    fn fixture_rejects_a_zero_transfer_in_flight_limit_instead_of_silently_normalizing_it() {
         let _ = ExecutionLimits::for_test(0, 2, 2, 2, 1);
     }
 

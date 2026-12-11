@@ -79,36 +79,31 @@ impl CacheSession {
     }
 
     /// Verifies callers' already globally deduplicated `oids` without
-    /// cross-window memoization -- an explicit, named unmemoized
-    /// verification operation instead of every such caller reaching for
-    /// the generic private cache escape hatch itself. The callback returns
-    /// any opaque cache publications produced while handling that window;
-    /// this session applies them immediately through the same client
-    /// before verification advances to the next window. That keeps proof
-    /// persistence coordinator-owned without exposing the client itself.
-    pub fn verify_windows_unmemoized<E: From<CacheError>>(
+    /// memoization -- an explicit, named unmemoized verification operation
+    /// instead of every such caller reaching for the private cache escape
+    /// hatch itself. Statuses align with `oids`.
+    pub(crate) fn verify_unmemoized(
         &mut self,
         cache_root: &CacheRoot,
         oids: &[Oid],
-        mut on_window: impl FnMut(
-            &[Oid],
-            &[ObjectVerification],
-        ) -> std::result::Result<Vec<CachePublication>, E>,
-    ) -> std::result::Result<(), E> {
-        let cache = self.cache(cache_root);
-        cache.verify_windows_unmemoized(oids, |oids, status| {
-            let publications = on_window(oids, status)?;
-            cache.record_publications(&publications);
-            Ok(())
-        })
+    ) -> Result<Vec<ObjectVerification>, CacheError> {
+        let mut statuses = Vec::with_capacity(oids.len());
+        self.cache(cache_root).verify_windows_unmemoized(
+            oids,
+            |_, window: &[ObjectVerification]| {
+                statuses.extend_from_slice(window);
+                Ok::<(), CacheError>(())
+            },
+        )?;
+        Ok(statuses)
     }
 
     /// Records a batch of coordinator-collected cache publications through
     /// this session's shared object cache, best-effort like
     /// [`gat_io::CacheClient::record_publications`]. Workers producing bytes
     /// never open the proof DB themselves; they return deltas for the
-    /// coordinator to apply here, in one bounded transaction per window.
-    pub fn record_publications(
+    /// coordinator to apply here, in one bounded transaction per batch.
+    pub(crate) fn record_publications(
         &mut self,
         cache_root: &CacheRoot,
         publications: &[CachePublication],

@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::{RemoteOpenDiagnostic, readiness_diagnostic};
+use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
 use crate::presentation::UserLine;
 use gat_command::{
     GcEngineError, GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
@@ -54,11 +54,11 @@ impl From<GcError> for Failure {
             } => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
-                    match readiness_diagnostic(source.kind(), remote_name.as_str()) {
-                        Some(diagnostic) => Self::with_source(diagnostic, err),
-                        None => RemoteOpenDiagnostic::new(source.kind(), source.template())
-                            .into_failure(err),
-                    }
+                    let diagnostic = readiness_diagnostic(source.kind(), remote_name.as_str())
+                        .unwrap_or_else(|| {
+                            remote_open_diagnostic(source.kind(), source.template())
+                        });
+                    Self::with_source(diagnostic, err)
                 }
             },
             GcEngineError::RemoteDeletionRequiresUnsafe => Self::expected(
@@ -94,10 +94,12 @@ impl From<GcError> for Failure {
                 if let Some(count) = failure.confirmed_deletions() {
                     diagnostic = diagnostic
                         .with_detail(UserLine::compose([
-                            count_line(count),
-                            UserLine::authored(
-                                " remote object deletion(s) were confirmed before the failure.",
+                            UserLine::counted(
+                                count,
+                                "remote object deletion",
+                                "remote object deletions",
                             ),
+                            UserLine::authored(" confirmed before the failure."),
                         ]))
                         .with_detail(if failure.kind() == GcFailureKind::Remote {
                             "Additional deletions may have completed in an unconfirmed batch."
@@ -114,10 +116,12 @@ impl From<GcError> for Failure {
                         UserLine::authored("Refusing destructive "),
                         UserLine::authored(scope),
                         UserLine::authored(" gc: "),
-                        count_line(issues.len()),
-                        UserLine::authored(
-                            " additional repository/repositories could not be inspected",
+                        UserLine::counted(
+                            issues.len(),
+                            "additional repository",
+                            "additional repositories",
                         ),
+                        UserLine::authored(" could not be inspected"),
                     ]),
                 )
                 .with_hint(
@@ -156,10 +160,6 @@ impl From<GcError> for Failure {
     }
 }
 
-fn count_line(count: usize) -> UserLine {
-    UserLine::count(count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +172,7 @@ mod tests {
         let failure: Failure = GcError::Engine(error).into();
         let diagnostic = failure.diagnostic();
         let detail = diagnostic.detail().unwrap();
-        assert!(detail.contains("17 remote object deletion(s) were confirmed"));
+        assert!(detail.contains("17 remote object deletions confirmed"));
         assert!(detail.contains("Additional deletions may have completed"));
         assert!(!detail.contains("SENTINEL_SECRET"));
         assert!(!diagnostic.summary().contains("SENTINEL_SECRET"));

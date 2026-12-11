@@ -1,3 +1,8 @@
+//! Shared fixtures for gat-command integration tests. Each test file is
+//! compiled as its own crate and uses only some of these helpers, hence
+//! `#![allow(dead_code)]`.
+#![allow(dead_code)]
+
 use gat_command::{AddRequest, ConfigAction, ConfigRequest, RemoveRequest, add, config, remove};
 use gat_core::config::ConfigScope;
 use gat_core::config_keys::SettingKey;
@@ -27,7 +32,6 @@ pub fn commit_all(root: &std::path::Path, message: &str) {
     test_support_git::commit_all(root, message);
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn git(root: &std::path::Path, args: &[&str]) {
     test_support_git::run_git(root, args);
 }
@@ -49,7 +53,6 @@ pub fn add_paths(repo: &Repository, paths: &[PathBuf]) {
     .unwrap();
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn remove_paths(repo: &Repository, paths: &[PathBuf]) {
     remove(
         repo,
@@ -66,7 +69,6 @@ pub fn remove_paths(repo: &Repository, paths: &[PathBuf]) {
     .unwrap();
 }
 
-#[allow(dead_code)] // Shared test module is compiled independently per integration test.
 pub fn set_lock_shard_levels(repo: &Repository, levels: u8) {
     config(
         repo,
@@ -133,7 +135,6 @@ impl RecordingProgress {
         Self::default()
     }
 
-    #[allow(dead_code)] // Shared test module is compiled independently per integration test.
     pub fn operations(&self) -> Vec<ProgressOperation> {
         self.inner
             .tasks

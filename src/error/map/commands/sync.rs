@@ -14,3 +14,64 @@ impl From<gat_command::SyncError> for Failure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::{ErrorCode, Failure};
+
+    const SENTINEL: &str = "SENTINEL-sync-technical";
+
+    fn io() -> std::io::Error {
+        std::io::Error::other(SENTINEL)
+    }
+
+    fn state() -> gat_io::StateStoreError {
+        gat_io::StateStoreError::InvalidRow {
+            detail: SENTINEL.into(),
+        }
+    }
+
+    fn lock_access() -> gat_engine::RepositoryAccessError {
+        gat_engine::RepositoryAccessError::for_test(
+            gat_engine::RepositoryAccessFailureKind::Lock(
+                gat_engine::RepositoryAccessLockFailureKind::Corrupt,
+            ),
+            io(),
+        )
+    }
+
+    #[test]
+    fn wrapped_sources_hide_their_technical_text_but_retain_it() {
+        use gat_command::SyncError;
+        let cases = [
+            (
+                SyncError::Acquisition(Box::new(state().into())),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                SyncError::Repository(Box::new(
+                    gat_engine::RepositoryError::CurrentDirectory(io()),
+                )),
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                SyncError::Repo(Box::new(gat_engine::RepoError::Lock(lock_access()))),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                SyncError::DesiredRevision(gat_engine::DesiredRevisionError::Lock(lock_access())),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                SyncError::Reconciliation(state().into()),
+                ErrorCode::StateCorrupt,
+            ),
+        ];
+        for (error, expected) in cases {
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), expected);
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
+}

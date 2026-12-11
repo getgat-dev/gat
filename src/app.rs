@@ -20,8 +20,9 @@ use crate::error::Failure;
 use crate::lifecycle::{self, Lifecycle, LifecycleObserve};
 use gat_command::{
     AddRequest, DiffRequest, DiffTarget, GcRequest, HookRequest, LsFilesRequest,
-    MergeDriverRequest, MountRequest, MoveRequest, PullRequest, RemoteRequest, RemoteStatusRequest,
-    RemoveRequest, RouteRequest, StatusRequest, SyncRequest,
+    MergeDriverRequest, MountAddRequest, MountRequest, MountUpdateRequest, MoveRequest,
+    PullRequest, RemoteRequest, RemoteStatusRequest, RemoveRequest, RouteRequest, StatusRequest,
+    SyncRequest,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
@@ -324,7 +325,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             scope,
         } => {
             let name = MountName::from_string(name);
-            MountRequest::Add {
+            MountRequest::Add(MountAddRequest {
                 name: name.clone(),
                 location: GitLocationSpec::from_string(url),
                 target: target.map(GatPath::normalize).transpose()?,
@@ -335,7 +336,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
                 include: mount_globs(&name, "include", selection.include_globs())?,
                 exclude: mount_globs(&name, "exclude", selection.exclude_globs())?,
                 scope: scope.resolve(),
-            }
+            })
         }
         MountAction::Update {
             name,
@@ -352,7 +353,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             scope,
         } => {
             let name = MountName::from_string(name);
-            MountRequest::Update {
+            MountRequest::Update(MountUpdateRequest {
                 name: name.clone(),
                 location: url.map(GitLocationSpec::from_string),
                 target: target.map(GatPath::normalize).transpose()?,
@@ -367,7 +368,7 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
                     .then(|| mount_globs(&name, "exclude", &exclude))
                     .transpose()?,
                 scope: scope.resolve(),
-            }
+            })
         }
         MountAction::Remove {
             name,
@@ -934,9 +935,9 @@ mod tests {
             let Command::Mount { action } = cli.command else {
                 panic!("expected mount command");
             };
-            let MountRequest::Update {
+            let MountRequest::Update(MountUpdateRequest {
                 include, exclude, ..
-            } = resolve_mount_request(action).unwrap()
+            }) = resolve_mount_request(action).unwrap()
             else {
                 panic!("expected mount update");
             };
@@ -1470,7 +1471,7 @@ mod tests {
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
             assert_eq!(text.contains("(... 6 more rows)"), omitted);
             assert_eq!(text.contains("data-24.bin"), full);
-            assert!(text.contains("25 file(s)"));
+            assert!(text.contains("25 files"));
             assert!(stderr.is_empty());
         }
     }

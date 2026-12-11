@@ -62,8 +62,10 @@ macro_rules! feature_spec {
 }
 
 /// The single lifecycle source of truth: every non-Stable product
-/// surface this repository currently describes, across every
-/// [`Surface`] kind in use. Both the CLI notice path
+/// surface, across every [`Surface`] kind in use, plus any Stable value whose
+/// status is worth stating beside non-Stable siblings (the generated
+/// configuration reference badges each listed `cache.ingest_strategy` value).
+/// A Stable entry never produces a notice or a documentation warning. Both the CLI notice path
 /// ([`LifecycleObserve::observe`] call sites below) and
 /// all lifecycle consumers read this one table instead of each re-encoding
 /// which things are experimental or deprecated; adding a new
@@ -171,18 +173,9 @@ pub fn experimental_commands() -> impl Iterator<Item = &'static FeatureSpec> {
     commands().filter(|spec| spec.status == Status::Experimental)
 }
 
-/// Looks up a command [`FeatureSpec`] by its top-level clap command name
-/// (e.g. `"gc"`, `"mount"`) -- used by tests; runtime dispatch
-/// (`app::run`) reports through `lifecycle_sink.observe(Surface::Command(name))`
-/// directly instead of looking the spec up itself.
-#[must_use]
-pub fn command(name: &str) -> Option<&'static FeatureSpec> {
-    find(Surface::Command(name))
-}
-
 /// Where a [`Surface`]'s warning is assigned -- a small, feature-agnostic
 /// enum consumers match on instead of
-/// interpreting [`Surface`]/[`Status`] itself. See [`doc_target_for`] for
+/// interpreting [`Surface`]/[`Status`] itself. See `doc_target_for` for
 /// the (exhaustive, per-[`Surface`]-variant) mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocTarget<'a> {
@@ -200,8 +193,7 @@ pub enum DocTarget<'a> {
 /// `Surface` variant forces a compile-time decision about where its
 /// warnings belong instead of silently falling back to bespoke generator
 /// logic.
-#[must_use]
-pub const fn doc_target_for(surface: Surface<'static>) -> DocTarget<'static> {
+const fn doc_target_for(surface: Surface<'static>) -> DocTarget<'static> {
     match surface {
         Surface::Command(command)
         | Surface::CommandAlias { command, .. }
@@ -379,50 +371,31 @@ mod tests {
     }
 
     #[test]
-    fn command_finds_gc_mount_route_selection_system_and_nothing_else() {
-        for name in ["gc", "mount", "route", "selection", "system"] {
-            assert!(command(name).is_some(), "missing spec for {name}");
-        }
-        assert!(command("status").is_none());
-        assert!(command("hooks").is_none());
-    }
-
-    #[test]
-    fn ingest_strategy_value_matches_all_three_values() {
-        assert_eq!(
+    fn every_ingest_strategy_value_is_registered_with_its_status() {
+        let status = |value| {
             find(Surface::ConfigValue {
                 key: "cache.ingest_strategy",
-                value: "safe",
+                value,
             })
-            .unwrap()
-            .status,
-            Status::Stable
-        );
-        assert_eq!(
-            find(Surface::ConfigValue {
-                key: "cache.ingest_strategy",
-                value: "hybrid",
+            .map(|spec| spec.status)
+        };
+        assert_eq!(status("safe"), Some(Status::Stable));
+        assert_eq!(status("hybrid"), Some(Status::Experimental));
+        assert_eq!(status("mmap"), Some(Status::Deprecated));
+        assert_eq!(status("teleport"), None);
+        let registered = REGISTRY
+            .iter()
+            .filter(|spec| {
+                matches!(
+                    spec.surface,
+                    Surface::ConfigValue {
+                        key: "cache.ingest_strategy",
+                        ..
+                    }
+                )
             })
-            .unwrap()
-            .status,
-            Status::Experimental
-        );
-        assert_eq!(
-            find(Surface::ConfigValue {
-                key: "cache.ingest_strategy",
-                value: "mmap",
-            })
-            .unwrap()
-            .status,
-            Status::Deprecated
-        );
-        assert!(
-            find(Surface::ConfigValue {
-                key: "cache.ingest_strategy",
-                value: "teleport",
-            })
-            .is_none()
-        );
+            .count();
+        assert_eq!(registered, 3);
     }
 
     /// A [`Surface::ConfigValue`] must never collide with a
@@ -442,31 +415,25 @@ mod tests {
         assert!(find(Surface::Command("gc")).is_some());
     }
 
+    /// The command subsets the integration tests enumerate: today every
+    /// registered command is Experimental, and nothing else is a command.
     #[test]
-    fn commands_iterator_yields_exactly_gc_mount_route_selection_system() {
-        let mut names: Vec<&str> = commands()
-            .map(|spec| match spec.surface {
-                Surface::Command(name) => name,
-                other => panic!("unexpected non-command surface in commands(): {other:?}"),
-            })
-            .collect();
-        names.sort_unstable();
-        assert_eq!(names, ["gc", "mount", "route", "selection", "system"]);
-    }
-
-    #[test]
-    fn experimental_commands_iterator_yields_only_experimental_status_commands() {
-        let mut names: Vec<&str> = experimental_commands()
-            .map(|spec| match spec.surface {
-                Surface::Command(name) => name,
-                other => {
-                    panic!("unexpected non-command surface in experimental_commands(): {other:?}")
-                }
-            })
-            .collect();
-        names.sort_unstable();
-        assert_eq!(names, ["gc", "mount", "route", "selection", "system"]);
-        assert!(experimental_commands().all(|spec| spec.status == Status::Experimental));
+    fn command_subsets_yield_exactly_the_registered_commands() {
+        let names = |specs: Vec<&FeatureSpec>| {
+            let mut names: Vec<&str> = specs
+                .into_iter()
+                .map(|spec| match spec.surface {
+                    Surface::Command(name) => name,
+                    other => panic!("unexpected non-command surface: {other:?}"),
+                })
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let expected = ["gc", "mount", "route", "selection", "system"];
+        assert_eq!(names(commands().collect()), expected);
+        assert_eq!(names(experimental_commands().collect()), expected);
+        assert!(find(Surface::Command("status")).is_none());
     }
 
     #[test]
@@ -572,7 +539,7 @@ mod tests {
 
         // `cache.ingest_strategy`'s non-Stable *values* must not force a
         // page-level tag on their own -- only a `Surface::SettingKey`
-        // entry for that key would (there is none registered today).
+        // entry for that key would.
         let ingest_strategy = config_key("cache.ingest_strategy");
         assert_eq!(ingest_strategy.tag, None);
         assert!(ingest_strategy.warnings.len() >= 2);
@@ -594,65 +561,25 @@ mod tests {
         );
     }
 
+    /// Root `observe` looks each surface up in the product registry: a
+    /// registered non-Stable surface records one notice however often it is
+    /// observed, while an unregistered or Stable surface records nothing.
     #[test]
-    fn ingest_strategy_values_iterator_yields_exactly_three_values() {
-        let mut values: Vec<&str> = REGISTRY
-            .iter()
-            .filter_map(|spec| match spec.surface {
-                Surface::ConfigValue {
-                    key: "cache.ingest_strategy",
-                    value,
-                } => Some(value),
-                _ => None,
-            })
-            .collect();
-        values.sort_unstable();
-        assert_eq!(values, ["hybrid", "mmap", "safe"]);
-    }
-
-    #[test]
-    fn lifecycle_observe_deduplicates_by_surface() {
+    fn observe_records_registered_non_stable_surfaces_once() {
         let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("gc"));
-        lifecycle.observe(Surface::Command("gc"));
-        assert_eq!(lifecycle.take_notices().len(), 1);
-    }
-
-    #[test]
-    fn lifecycle_observe_keeps_distinct_surfaces() {
-        let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("gc"));
         lifecycle.observe(Surface::Command("mount"));
-        assert_eq!(lifecycle.take_notices().len(), 2);
-    }
-
-    #[test]
-    fn lifecycle_observe_ignores_a_surface_with_no_registry_entry() {
-        let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("not-in-registry"));
-        assert!(lifecycle.take_notices().is_empty());
-    }
-
-    /// `observe` looks the registry entry's status up itself (not just
-    /// deduplication) -- a Stable surface must stay a no-op.
-    #[test]
-    fn lifecycle_observe_ignores_a_stable_surface() {
-        let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::ConfigValue {
             key: "cache.ingest_strategy",
             value: "safe",
         });
-        assert!(
-            lifecycle.take_notices().is_empty(),
-            "safe is Stable: no notice"
-        );
-    }
-
-    #[test]
-    fn lifecycle_take_notices_drains_and_resets() {
-        let lifecycle = Lifecycle::new();
-        lifecycle.observe(Surface::Command("gc"));
-        assert_eq!(lifecycle.take_notices().len(), 1);
-        assert!(lifecycle.take_notices().is_empty());
+        let subjects: Vec<_> = lifecycle
+            .take_notices()
+            .into_iter()
+            .map(|notice| notice.subject)
+            .collect();
+        assert_eq!(subjects, ["`gat gc`", "`gat mount`"]);
     }
 }

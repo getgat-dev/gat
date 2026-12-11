@@ -1,14 +1,8 @@
 //! Repository fixtures shared by the reconciliation unit tests.
 
 use crate::repository::Repository as Repo;
-use crate::test_harness::TestRepo;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
-
-/// Opens `tmp` as a repository with no invocation overrides.
-pub(super) fn repo_at(tmp: &TestRepo) -> Repo {
-    crate::test_harness::repository(tmp.path())
-}
 
 pub(super) fn ingest(repo: &Repo, content: impl std::io::Read) -> gat_io::Ingested {
     repo.resolved_cache_root()

@@ -130,11 +130,7 @@ pub fn remove_and_prune(repo: &Repository, paths: &[GatPath]) -> Result<(), Remo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_harness::test_repo;
-
-    fn repo_at(tmp: &crate::test_harness::TestRepo) -> Repository {
-        crate::test_harness::repository(tmp.path())
-    }
+    use crate::test_harness::{repository, test_repo};
 
     fn gp(path: &str) -> GatPath {
         GatPath::parse_canonical(path).unwrap()
@@ -143,7 +139,7 @@ mod tests {
     #[test]
     fn inspection_returns_semantic_kind_without_exposing_a_physical_path() {
         let tmp = test_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("file.bin"), b"payload").unwrap();
 
         assert_eq!(
@@ -159,7 +155,7 @@ mod tests {
     #[test]
     fn move_and_remove_delegate_through_repository_relative_paths() {
         let tmp = test_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
 
         move_path(&repo, &gp("a.bin"), &gp("nested/b.bin"))
@@ -178,7 +174,7 @@ mod tests {
     #[test]
     fn rollback_failure_preserves_engine_error_classification() {
         let tmp = test_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
 
         std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
         let pending = move_path(&repo, &gp("a.bin"), &gp("moved.bin")).unwrap();

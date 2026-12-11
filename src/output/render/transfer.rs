@@ -67,8 +67,8 @@ pub(super) fn render_pushed(
             UserLine::compose([
                 completion,
                 UserLine::authored(" ("),
-                UserLine::count(outcome.skipped.len()),
-                UserLine::authored(" item(s) skipped)."),
+                UserLine::counted(outcome.skipped.len(), "item", "items"),
+                UserLine::authored(" skipped)."),
             ]),
         )
     };
@@ -77,7 +77,8 @@ pub(super) fn render_pushed(
         .into_iter()
         .map(|((name, target), count)| {
             UserLine::compose([
-                count_line(count, " path(s) owned by mount '"),
+                UserLine::counted(count, "path", "paths"),
+                UserLine::authored(" owned by mount '"),
                 UserLine::identifier(name.as_str()),
                 UserLine::authored("' at target '"),
                 UserLine::gat_path(target),
@@ -159,8 +160,8 @@ pub(super) fn render_remote_status(
             &UserLine::authored("Remote status"),
             &UserLine::compose([
                 UserLine::authored("up to date ("),
-                UserLine::count(outcome.checked),
-                UserLine::authored(" object(s) checked)"),
+                UserLine::counted(outcome.checked, "object", "objects"),
+                UserLine::authored(" checked)"),
             ]),
         )?;
         render_shallow_caution(output, outcome.shallow)?;
@@ -173,8 +174,8 @@ pub(super) fn render_remote_status(
         &UserLine::compose([
             UserLine::count(outcome.missing.len()),
             UserLine::authored(" of "),
-            UserLine::count(outcome.checked),
-            UserLine::authored(" object(s) missing"),
+            UserLine::counted(outcome.checked, "object", "objects"),
+            UserLine::authored(" missing"),
         ]),
     )?;
     ui::section(output, Stream::Stdout)?;
@@ -202,7 +203,10 @@ pub(super) fn render_remote_status(
     ui::list_footer(
         output,
         Stream::Stdout,
-        &count_line(outcome.missing.len(), " object(s) missing"),
+        &UserLine::compose([
+            UserLine::counted(outcome.missing.len(), "object", "objects"),
+            UserLine::authored(" missing"),
+        ]),
     )?;
     render_shallow_caution(output, outcome.shallow)
 }
@@ -263,11 +267,11 @@ mod tests {
                 2 + usize::from(include_cache_problem)
             );
             assert!(styled.contains(&ui::list_hint_text(
-                &UserLine::authored("2 path(s) owned by mount 'vendor' at target 'vendor'"),
+                &UserLine::authored("2 paths owned by mount 'vendor' at target 'vendor'"),
                 100
             )));
             assert!(plain.contains(&format!(
-                "! Push complete ({} item(s) skipped).\n\nhint: 1 path(s) owned by mount 'assets' at target 'data assets'\nhint: 2 path(s) owned by mount 'vendor' at target 'vendor'\n",
+                "! Push complete ({} items skipped).\n\nhint: 1 path owned by mount 'assets' at target 'data assets'\nhint: 2 paths owned by mount 'vendor' at target 'vendor'\n",
                 if include_cache_problem { 4 } else { 3 }
             )));
             if include_cache_problem {

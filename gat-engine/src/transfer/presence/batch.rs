@@ -13,66 +13,49 @@ use std::{
 pub(super) type ProbeResult = (usize, Result<bool, PresenceProbeError>);
 pub(crate) type AdmittedPresence = (usize, Oid, PresenceLease);
 
-pub(crate) enum PresenceGroup {
-    Single(AdmittedPresence),
-    Batch(Vec<AdmittedPresence>),
-}
-
-impl PresenceGroup {
-    pub(super) const fn len(&self) -> usize {
-        match self {
-            Self::Single(_) => 1,
-            Self::Batch(entries) => entries.len(),
-        }
-    }
-
-    pub(super) fn into_entries(self) -> impl Iterator<Item = AdmittedPresence> {
-        let (single, batch) = match self {
-            Self::Single(entry) => (Some(entry), Vec::new()),
-            Self::Batch(entries) => (None, entries),
-        };
-        single.into_iter().chain(batch)
-    }
-}
-
-/// Groups admitted entries without allocating for the single-request path.
+/// Groups admitted entries per remote into physical probe batches of up to
+/// that remote's batch limit.
+///
+/// Invariant: a remote whose limit is 1 never buffers -- each entry is its
+/// own group immediately -- so single-request remotes never wait for a
+/// batch to fill.
 #[derive(Default)]
 pub(crate) struct PresenceGroups(BTreeMap<RemoteId, Vec<AdmittedPresence>>);
 
 impl PresenceGroups {
+    /// Adds `entry` and returns the group it completes, if any: exactly when
+    /// the remote's buffered entries reach `limit`.
     pub(crate) fn push(
         &mut self,
         id: RemoteId,
         limit: usize,
         entry: AdmittedPresence,
-    ) -> Option<PresenceGroup> {
+    ) -> Option<Vec<AdmittedPresence>> {
         if limit == 1 {
-            return Some(PresenceGroup::Single(entry));
+            return Some(vec![entry]);
         }
         let entries = self.0.entry(id).or_default();
         entries.push(entry);
-        (entries.len() == limit).then(|| PresenceGroup::Batch(self.0.remove(&id).unwrap()))
+        (entries.len() == limit).then(|| self.0.remove(&id).unwrap())
     }
 
-    pub(crate) fn remaining(self) -> impl Iterator<Item = (RemoteId, PresenceGroup)> {
-        self.0
-            .into_iter()
-            .map(|(id, entries)| (id, PresenceGroup::Batch(entries)))
+    /// The partial groups left over, once per remote in [`RemoteId`] order.
+    pub(crate) fn remaining(self) -> impl Iterator<Item = (RemoteId, Vec<AdmittedPresence>)> {
+        self.0.into_iter()
     }
 }
 
 /// Callers acquire one logical presence lease per entry before grouping. Only
 /// metadata capabilities and bounded typed sends run on the admitted worker.
 pub fn presence_stream(
-    executor: &RemoteExecutor,
+    executor: RemoteExecutor,
     client: gat_io::RemoteClient,
-    entries: PresenceGroup,
-) -> BoxStream<'_, ProbeResult> {
-    let count = entries.len();
+    entries: Vec<AdmittedPresence>,
+) -> BoxStream<'static, ProbeResult> {
     let limit = client.presence_batch_limit();
-    assert!(count > 0 && count <= limit);
+    assert!(!entries.is_empty() && entries.len() <= limit);
     if limit == 1 {
-        let (index, oid, lease) = entries.into_entries().next().unwrap();
+        let (index, oid, lease) = entries.into_iter().next().unwrap();
         return async move {
             let _lease = lease;
             (
@@ -86,18 +69,15 @@ pub fn presence_stream(
         .into_stream()
         .boxed();
     }
-    let prepared = PreparedBatch::new(
-        count,
-        entries.into_entries().map(|(index, oid, lease)| {
-            (
-                index,
-                client
-                    .prepare_file_presence(&oid)
-                    .expect("file batch capability"),
-                lease,
-            )
-        }),
-    );
+    let prepared = PreparedBatch::new(entries.into_iter().map(|(index, oid, lease)| {
+        (
+            index,
+            client
+                .prepare_file_presence(&oid)
+                .expect("file batch capability"),
+            lease,
+        )
+    }));
     file_stream(executor, prepared, gat_io::PreparedFilePresence::check)
 }
 
@@ -109,9 +89,9 @@ struct PreparedBatch {
 
 impl PreparedBatch {
     fn new(
-        count: usize,
-        entries: impl Iterator<Item = (usize, gat_io::PreparedFilePresence, PresenceLease)>,
+        entries: impl ExactSizeIterator<Item = (usize, gat_io::PreparedFilePresence, PresenceLease)>,
     ) -> Self {
+        let count = entries.len();
         let mut batch = Self {
             indices: VecDeque::with_capacity(count),
             checks: Vec::with_capacity(count),
@@ -127,10 +107,10 @@ impl PreparedBatch {
 }
 
 fn file_stream(
-    executor: &RemoteExecutor,
+    executor: RemoteExecutor,
     prepared: PreparedBatch,
     mut probe: impl FnMut(gat_io::PreparedFilePresence) -> std::io::Result<bool> + Send + 'static,
-) -> BoxStream<'_, ProbeResult> {
+) -> BoxStream<'static, ProbeResult> {
     // At most one send per admitted entry: try_send never waits for the reader,
     // including when no results have been consumed yet.
     let PreparedBatch {
@@ -249,19 +229,91 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn prepared(executor: &RemoteExecutor, handle: &RemoteHandle, count: usize) -> PreparedBatch {
-        PreparedBatch::new(
-            count,
-            (0..count).map(|index| {
-                (
-                    index * 3 + 1,
-                    handle
-                        .client()
-                        .prepare_file_presence(&Oid::from_bytes([u8::try_from(index).unwrap(); 32]))
-                        .unwrap(),
-                    executor.try_presence(handle.id()).unwrap(),
-                )
-            }),
+        PreparedBatch::new((0..count).map(|index| {
+            (
+                index * 3 + 1,
+                handle
+                    .client()
+                    .prepare_file_presence(&Oid::from_bytes([u8::try_from(index).unwrap(); 32]))
+                    .unwrap(),
+                executor.try_presence(handle.id()).unwrap(),
+            )
+        }))
+    }
+
+    fn admitted(executor: &RemoteExecutor, id: RemoteId, index: usize) -> AdmittedPresence {
+        (
+            index,
+            Oid::from_bytes([u8::try_from(index).unwrap(); 32]),
+            executor.try_presence(id).unwrap(),
         )
+    }
+
+    fn indices(group: &[AdmittedPresence]) -> Vec<usize> {
+        group.iter().map(|(index, _, _)| *index).collect()
+    }
+
+    #[test]
+    fn a_single_request_remote_never_buffers() {
+        let (_remote, handles) = crate::remote_session::test_support::open_handles(&["remote"]);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
+        let id = handles[0].id();
+        let mut groups = PresenceGroups::default();
+        for index in 0..3 {
+            let group = groups.push(id, 1, admitted(&executor, id, index)).unwrap();
+            assert_eq!(indices(&group), [index]);
+        }
+        assert_eq!(groups.remaining().count(), 0);
+    }
+
+    #[test]
+    fn a_batch_is_emitted_exactly_when_it_reaches_the_limit() {
+        let (_remote, handles) = crate::remote_session::test_support::open_handles(&["remote"]);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
+        let id = handles[0].id();
+        let mut groups = PresenceGroups::default();
+        assert!(groups.push(id, 3, admitted(&executor, id, 0)).is_none());
+        assert!(groups.push(id, 3, admitted(&executor, id, 1)).is_none());
+        let full = groups.push(id, 3, admitted(&executor, id, 2)).unwrap();
+        assert_eq!(indices(&full), [0, 1, 2]);
+        assert!(groups.push(id, 3, admitted(&executor, id, 3)).is_none());
+        let leftovers: Vec<_> = groups.remaining().collect();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(indices(&leftovers[0].1), [3]);
+    }
+
+    #[test]
+    fn leftovers_are_emitted_once_per_remote_in_remote_id_order() {
+        let (_remotes, handles) =
+            crate::remote_session::test_support::open_handles(&["a", "b", "c"]);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
+        let mut ids: Vec<_> = handles.iter().map(RemoteHandle::id).collect();
+        let mut groups = PresenceGroups::default();
+        // Interleave pushes in reverse id order; leftovers still sort by id.
+        for (index, id) in ids.iter().rev().cycle().take(5).enumerate() {
+            assert!(
+                groups
+                    .push(*id, 8, admitted(&executor, *id, index))
+                    .is_none()
+            );
+        }
+        ids.sort();
+        let leftovers: Vec<_> = groups
+            .remaining()
+            .map(|(id, group)| (id, indices(&group)))
+            .collect();
+        assert_eq!(
+            leftovers.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            ids,
+            "each remote is emitted once, in RemoteId order"
+        );
+        assert_eq!(
+            leftovers
+                .iter()
+                .map(|(_, group)| group.len())
+                .sum::<usize>(),
+            5
+        );
     }
 
     #[test]
@@ -283,12 +335,8 @@ mod tests {
                 .collect();
             let before = executor.local_submissions();
             let results = runtime.block_on(
-                presence_stream(
-                    &executor,
-                    handles[0].client().clone(),
-                    PresenceGroup::Batch(entries),
-                )
-                .collect::<Vec<_>>(),
+                presence_stream(executor.clone(), handles[0].client().clone(), entries)
+                    .collect::<Vec<_>>(),
             );
             assert_eq!(results.len(), count);
             for (index, (actual, result)) in results.into_iter().enumerate() {
@@ -313,7 +361,7 @@ mod tests {
         let (started, running) = tokio::sync::oneshot::channel();
         let mut started = Some(started);
         let (release, released) = std::sync::mpsc::channel();
-        let mut stream = file_stream(&executor, batch, move |check| {
+        let mut stream = file_stream(executor.clone(), batch, move |check| {
             if observed.fetch_add(1, Ordering::Relaxed) == 1 {
                 started.take().unwrap().send(()).unwrap();
                 let _ = released.recv();
@@ -359,7 +407,7 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let mut stream = file_stream(&executor, batch, move |check| {
+        let mut stream = file_stream(executor.clone(), batch, move |check| {
             if observed.fetch_add(1, Ordering::Relaxed) == 0 {
                 started.take().unwrap().send(()).unwrap();
                 let _ = released.recv();
@@ -380,8 +428,11 @@ mod tests {
         let _reusable = prepared(&executor, &handles[0], 128);
     }
 
+    /// A panic in the blocking worker is a bug: it resumes in the caller
+    /// instead of becoming a presence failure, and the batch's presence
+    /// leases are still released.
     #[test]
-    fn worker_failure_preserves_prior_results_and_marks_remaining_indices() {
+    fn a_worker_panic_resumes_in_the_caller_and_releases_leases() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let (_remote, handles) =
@@ -389,27 +440,20 @@ mod tests {
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
         let batch = prepared(&executor, &handles[0], 4);
         let mut called = 0;
-        let results = runtime.block_on(
-            file_stream(&executor, batch, move |check| {
-                called += 1;
-                assert!(called != 3, "fixture-owned task failure");
-                check.check()
-            })
-            .collect::<Vec<_>>(),
-        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(
+                file_stream(executor.clone(), batch, move |check| {
+                    called += 1;
+                    assert!(called != 3, "fixture-owned task failure");
+                    check.check()
+                })
+                .collect::<Vec<_>>(),
+            )
+        }))
+        .unwrap_err();
         assert_eq!(
-            results.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-            [1, 4, 7, 10]
-        );
-        assert!(
-            results[..2]
-                .iter()
-                .all(|(_, result)| matches!(result, Ok(false)))
-        );
-        assert!(
-            results[2..]
-                .iter()
-                .all(|(_, result)| matches!(result, Err(PresenceProbeError::Task(_))))
+            panicked.downcast_ref::<&str>(),
+            Some(&"fixture-owned task failure")
         );
         assert!(executor.try_presence(handles[0].id()).is_some());
     }
@@ -424,7 +468,7 @@ mod tests {
         let batch = prepared(&executor, &handles[0], 7);
         executor.cancellation().cancel();
         let results = runtime.block_on(
-            file_stream(&executor, batch, |_| {
+            file_stream(executor.clone(), batch, |_| {
                 panic!("cancelled check must not start")
             })
             .collect::<Vec<_>>(),
@@ -480,7 +524,7 @@ mod tests {
                 for handle in &handles {
                     let batch = prepared(&executor, handle, 128);
                     let calls = calls.clone();
-                    batches.push(file_stream(&executor, batch, move |check| {
+                    batches.push(file_stream(executor.clone(), batch, move |check| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         check.check()
                     }));

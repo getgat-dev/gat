@@ -42,8 +42,8 @@ impl From<MergeDriverError> for Failure {
                     ErrorCode::Conflict,
                     UserLine::compose([
                         UserLine::authored("gat.lock semantic merge conflict ("),
-                        UserLine::count(conflicts.len()),
-                        UserLine::authored(" path(s) changed incompatibly on both sides)"),
+                        UserLine::counted(conflicts.len(), "path", "paths"),
+                        UserLine::authored(" changed incompatibly on both sides)"),
                     ]),
                 );
                 let diagnostic = conflicts
@@ -105,15 +105,6 @@ mod tests {
     use gat_engine::MergeStage;
     use std::path::PathBuf;
 
-    fn access_source(sentinel: &'static str) -> gat_engine::RepositoryAccessError {
-        gat_engine::RepositoryAccessError::for_test(
-            gat_engine::RepositoryAccessFailureKind::Filesystem(
-                gat_engine::FilesystemFailureKind::Unavailable,
-            ),
-            std::io::Error::other(sentinel),
-        )
-    }
-
     fn gp(path: &str) -> GatPath {
         GatPath::parse_canonical(path).unwrap()
     }
@@ -166,34 +157,6 @@ mod tests {
         assert!(failure.technical_source().is_none());
     }
 
-    fn rendered_diagnostic(error: EngineError) -> String {
-        let failure: Failure = MergeDriverError::Engine(error).into();
-        let diagnostic = failure.diagnostic();
-        format!(
-            "{}{}",
-            diagnostic.summary(),
-            diagnostic.detail().unwrap_or_default()
-        )
-    }
-
-    #[test]
-    fn physical_sources_never_reach_rendered_diagnostics() {
-        let read_sentinel = "SENTINEL_MERGE_STAGE_READ_4be00be1";
-        let read = rendered_diagnostic(EngineError::Read {
-            stage: MergeStage::Ancestor,
-            path: PathBuf::from("O"),
-            source: Box::new(access_source(read_sentinel)),
-        });
-        assert!(!read.contains(read_sentinel));
-
-        let publish_sentinel = "SENTINEL_MERGE_PUBLISH_e3c6ce3b";
-        let publish = rendered_diagnostic(EngineError::Publish {
-            path: PathBuf::from("A"),
-            source: Box::new(access_source(publish_sentinel)),
-        });
-        assert!(!publish.contains(publish_sentinel));
-    }
-
     #[test]
     fn parse_failure_retains_the_core_lock_error_without_io_rewrapping() {
         let source = gat_core::lock::Lock::parse("not-a-lock").unwrap_err();
@@ -210,8 +173,12 @@ mod tests {
                 .is_some_and(|source| source.downcast_ref::<gat_core::lock::LockError>().is_some())
         );
     }
+
+    /// Physical read/publish failures keep their filesystem classification
+    /// (the generic `Unavailable` included) and never render their source.
     #[test]
-    fn physical_stage_failures_preserve_permission_and_capacity_classifications() {
+    fn physical_stage_failures_classify_and_hide_their_source() {
+        const SENTINEL: &str = "SENTINEL_MERGE_STAGE_4be00be1";
         for (kind, code) in [
             (
                 gat_engine::FilesystemFailureKind::PermissionDenied,
@@ -221,28 +188,31 @@ mod tests {
                 gat_engine::FilesystemFailureKind::StorageExhausted,
                 ErrorCode::StorageExhausted,
             ),
+            (
+                gat_engine::FilesystemFailureKind::Unavailable,
+                ErrorCode::FilesystemUnavailable,
+            ),
         ] {
             for publish in [false, true] {
                 let source = Box::new(gat_engine::RepositoryAccessError::for_test(
                     gat_engine::RepositoryAccessFailureKind::Filesystem(kind),
-                    std::io::Error::other("SENTINEL"),
+                    std::io::Error::other(SENTINEL),
                 ));
                 let error = if publish {
                     EngineError::Publish {
-                        path: "A".into(),
+                        path: PathBuf::from("A"),
                         source,
                     }
                 } else {
                     EngineError::Read {
-                        path: "O".into(),
+                        path: PathBuf::from("O"),
                         stage: MergeStage::Ancestor,
                         source,
                     }
                 };
                 let failure: Failure = MergeDriverError::Engine(error).into();
                 assert_eq!(failure.diagnostic().code(), code);
-                assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-                assert!(failure.technical_source().is_some());
+                crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
             }
         }
     }

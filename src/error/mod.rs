@@ -52,189 +52,129 @@ use std::fmt;
 /// the rest of the crate.
 pub mod map;
 
-/// Stable, coarse-grained, product-oriented classification of an
-/// application failure. Intentionally does not mirror every
-/// implementation-level failure mode (no `SqlitePrepareFailed`,
-/// `OpendalExistsFailed`, `IoError13`, ...). Adding a new
-/// subsystem-specific implementation detail is not on its own a reason to
-/// add a new variant; add one only when a genuinely new *product-level*
-/// failure category emerges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ErrorCode {
-    /// Cooperative cancellation stopped the operation at a safe checkpoint.
-    Interrupted,
-    /// The current directory is not inside a Gat-managed Git repository.
-    NotRepository,
-    /// A repository was found but could not be opened/used (e.g. its
-    /// `.git` metadata is unreadable).
-    RepositoryUnavailable,
-    /// `gat.yaml` (or another config source) failed to parse or contains
-    /// semantically invalid values.
-    InvalidConfig,
-    /// A config file declares a schema version Gat does not support.
-    UnsupportedConfigVersion,
-    /// A CLI argument's *value* is semantically invalid in a way Clap
-    /// itself cannot express (e.g. a malformed glob) -- not a syntax
-    /// error, which Clap owns directly.
-    InvalidArgumentValue,
-    /// A path is invalid Gat-lexical syntax, independent of whether it
-    /// exists.
-    InvalidPath,
-    /// A path resolves outside the repository it was given relative to.
-    PathOutsideRepository,
-    /// A path refers to a file type Gat does not support tracking
-    /// (symlink, device file, socket, ...).
-    UnsupportedFileType,
-    /// An operation was denied by filesystem/OS permissions.
-    PermissionDenied,
-    /// A referenced content-addressed object does not exist where
-    /// expected (local cache or remote).
-    ObjectMissing,
-    /// A referenced object exists but fails an integrity/content check.
-    ObjectCorrupt,
-    /// Gat's local object cache (`objects_dir`, its `blake3/` namespace,
-    /// or its `cache.sqlite3` proof database) could not be
-    /// prepared/accessed for a reason not covered by a more specific code
-    /// above (e.g. `ObjectMissing`/`PermissionDenied`).
-    CacheUnavailable,
-    /// An operation needs a remote, but none is configured.
-    RemoteNotConfigured,
-    /// A named remote was requested but is not defined.
-    RemoteNotFound,
-    /// A remote's configuration (URL, scheme, ...) is invalid.
-    RemoteInvalid,
-    /// A remote could not be reached (network/DNS/timeout).
-    RemoteUnavailable,
-    /// A remote rejected the request due to insufficient authorization.
-    RemotePermissionDenied,
-    /// A remote operation failed for a reason not covered by a more
-    /// specific remote code above.
-    RemoteOperationFailed,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is
-    /// locked/busy (e.g. another `gat` process holds it).
-    StateBusy,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is corrupt.
-    StateCorrupt,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) uses a
-    /// schema this build does not support.
-    StateIncompatible,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) could not
-    /// be opened/used for a reason not covered by a more specific state
-    /// code above.
-    StateUnavailable,
-    /// An underlying Git operation (via `gix`) failed.
-    GitOperationFailed,
-    /// The requested operation conflicts with existing tracked/worktree
-    /// state and needs user resolution.
-    Conflict,
-    /// A path falls beneath a configured mount's target: only `gat
-    /// mount` commands may create, change, or remove it.
-    MountOwnedPath,
-    /// Gat detected a recoverable inconsistency that requires running a
-    /// repair command before the requested operation can proceed.
-    RepairRequired,
-    /// A local filesystem write Gat depends on (creating a temp file,
-    /// writing/syncing it, or renaming it into place) failed for a reason
-    /// not covered by a more specific code above (e.g.
-    /// `PermissionDenied`/`StorageExhausted`).
-    FilesystemUnavailable,
-    /// A local filesystem write failed because the underlying storage
-    /// device/volume is full (or an equivalent quota/capacity limit was
-    /// hit).
-    StorageExhausted,
-    /// Another `gat` process holds the repository's advisory lock
-    /// (`.gat/state/sync.lock`) and it could not be acquired before
-    /// timing out.
-    RepositoryLocked,
-    /// An unexpected/unclassified internal failure; the generic safe
-    /// fallback (see `Failure::internal`).
-    Internal,
+/// Declares [`ErrorCode`] and, from the same variant list, the test-only
+/// `ErrorCode::ALL`, so a new variant can never be missing from it.
+macro_rules! error_codes {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$variant_meta:meta])* $variant:ident,)+ }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)+
+        }
+
+        impl $name {
+            /// Every variant, generated from the declaration itself.
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+error_codes! {
+    /// Stable, coarse-grained, product-oriented classification of an
+    /// application failure. Intentionally does not mirror every
+    /// implementation-level failure mode (no `SqlitePrepareFailed`,
+    /// `OpendalExistsFailed`, `IoError13`, ...). Adding a new
+    /// subsystem-specific implementation detail is not on its own a reason to
+    /// add a new variant; add one only when a genuinely new *product-level*
+    /// failure category emerges.
+    pub enum ErrorCode {
+        /// Cooperative cancellation stopped the operation at a safe checkpoint.
+        Interrupted,
+        /// The current directory is not inside a Gat-managed Git repository.
+        NotRepository,
+        /// A repository was found but could not be opened/used (e.g. its
+        /// `.git` metadata is unreadable).
+        RepositoryUnavailable,
+        /// `gat.yaml` (or another config source) failed to parse or contains
+        /// semantically invalid values.
+        InvalidConfig,
+        /// A config file declares a schema version Gat does not support.
+        UnsupportedConfigVersion,
+        /// A CLI argument's *value* is semantically invalid in a way Clap
+        /// itself cannot express (e.g. a malformed glob) -- not a syntax
+        /// error, which Clap owns directly.
+        InvalidArgumentValue,
+        /// A path is invalid Gat-lexical syntax, independent of whether it
+        /// exists.
+        InvalidPath,
+        /// A path resolves outside the repository it was given relative to.
+        PathOutsideRepository,
+        /// A path refers to a file type Gat does not support tracking
+        /// (symlink, device file, socket, ...).
+        UnsupportedFileType,
+        /// An operation was denied by filesystem/OS permissions.
+        PermissionDenied,
+        /// A referenced content-addressed object does not exist where
+        /// expected (local cache or remote).
+        ObjectMissing,
+        /// A referenced object exists but fails an integrity/content check.
+        ObjectCorrupt,
+        /// Gat's local object cache (`objects_dir`, its `blake3/` namespace,
+        /// or its `cache.sqlite3` proof database) could not be
+        /// prepared/accessed for a reason not covered by a more specific code
+        /// above (e.g. `ObjectMissing`/`PermissionDenied`).
+        CacheUnavailable,
+        /// An operation needs a remote, but none is configured.
+        RemoteNotConfigured,
+        /// A named remote was requested but is not defined.
+        RemoteNotFound,
+        /// A remote's configuration (URL, scheme, ...) is invalid.
+        RemoteInvalid,
+        /// A remote could not be reached (network/DNS/timeout).
+        RemoteUnavailable,
+        /// A remote rejected the request due to insufficient authorization.
+        RemotePermissionDenied,
+        /// A remote operation failed for a reason not covered by a more
+        /// specific remote code above.
+        RemoteOperationFailed,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) is
+        /// locked/busy (e.g. another `gat` process holds it).
+        StateBusy,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) is corrupt.
+        StateCorrupt,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) uses a
+        /// schema this build does not support.
+        StateIncompatible,
+        /// One of Gat's local SQLite-backed state stores (the materialized/
+        /// desired-state store, or the shared cache proof index) could not
+        /// be opened/used for a reason not covered by a more specific state
+        /// code above.
+        StateUnavailable,
+        /// An underlying Git operation (via `gix`) failed.
+        GitOperationFailed,
+        /// The requested operation conflicts with existing tracked/worktree
+        /// state and needs user resolution.
+        Conflict,
+        /// A path falls beneath a configured mount's target: only `gat
+        /// mount` commands may create, change, or remove it.
+        MountOwnedPath,
+        /// Gat detected a recoverable inconsistency that requires running a
+        /// repair command before the requested operation can proceed.
+        RepairRequired,
+        /// A local filesystem write Gat depends on (creating a temp file,
+        /// writing/syncing it, or renaming it into place) failed for a reason
+        /// not covered by a more specific code above (e.g.
+        /// `PermissionDenied`/`StorageExhausted`).
+        FilesystemUnavailable,
+        /// A local filesystem write failed because the underlying storage
+        /// device/volume is full (or an equivalent quota/capacity limit was
+        /// hit).
+        StorageExhausted,
+        /// Another `gat` process holds the repository's advisory lock
+        /// (`.gat/state/sync.lock`) and it could not be acquired before
+        /// timing out.
+        RepositoryLocked,
+        /// An unexpected/unclassified internal failure; the generic safe
+        /// fallback (see `Failure::internal`).
+        Internal,
+    }
 }
 
 impl ErrorCode {
-    /// Every `ErrorCode` variant. The exhaustive `match` below fails to
-    /// compile when a variant is added or renamed, pointing the author at
-    /// this list.
-    #[cfg(test)]
-    fn all() -> &'static [Self] {
-        const ALL: [ErrorCode; 31] = [
-            ErrorCode::Interrupted,
-            ErrorCode::NotRepository,
-            ErrorCode::RepositoryUnavailable,
-            ErrorCode::InvalidConfig,
-            ErrorCode::UnsupportedConfigVersion,
-            ErrorCode::InvalidArgumentValue,
-            ErrorCode::InvalidPath,
-            ErrorCode::PathOutsideRepository,
-            ErrorCode::UnsupportedFileType,
-            ErrorCode::PermissionDenied,
-            ErrorCode::ObjectMissing,
-            ErrorCode::ObjectCorrupt,
-            ErrorCode::CacheUnavailable,
-            ErrorCode::RemoteNotConfigured,
-            ErrorCode::RemoteNotFound,
-            ErrorCode::RemoteInvalid,
-            ErrorCode::RemoteUnavailable,
-            ErrorCode::RemotePermissionDenied,
-            ErrorCode::RemoteOperationFailed,
-            ErrorCode::StateBusy,
-            ErrorCode::StateCorrupt,
-            ErrorCode::StateIncompatible,
-            ErrorCode::StateUnavailable,
-            ErrorCode::GitOperationFailed,
-            ErrorCode::Conflict,
-            ErrorCode::MountOwnedPath,
-            ErrorCode::RepairRequired,
-            ErrorCode::FilesystemUnavailable,
-            ErrorCode::StorageExhausted,
-            ErrorCode::RepositoryLocked,
-            ErrorCode::Internal,
-        ];
-        const fn assert_exhaustive(code: ErrorCode) {
-            match code {
-                ErrorCode::Interrupted
-                | ErrorCode::NotRepository
-                | ErrorCode::RepositoryUnavailable
-                | ErrorCode::InvalidConfig
-                | ErrorCode::UnsupportedConfigVersion
-                | ErrorCode::InvalidArgumentValue
-                | ErrorCode::InvalidPath
-                | ErrorCode::PathOutsideRepository
-                | ErrorCode::UnsupportedFileType
-                | ErrorCode::PermissionDenied
-                | ErrorCode::ObjectMissing
-                | ErrorCode::ObjectCorrupt
-                | ErrorCode::CacheUnavailable
-                | ErrorCode::RemoteNotConfigured
-                | ErrorCode::RemoteNotFound
-                | ErrorCode::RemoteInvalid
-                | ErrorCode::RemoteUnavailable
-                | ErrorCode::RemotePermissionDenied
-                | ErrorCode::RemoteOperationFailed
-                | ErrorCode::StateBusy
-                | ErrorCode::StateCorrupt
-                | ErrorCode::StateIncompatible
-                | ErrorCode::StateUnavailable
-                | ErrorCode::GitOperationFailed
-                | ErrorCode::Conflict
-                | ErrorCode::MountOwnedPath
-                | ErrorCode::RepairRequired
-                | ErrorCode::FilesystemUnavailable
-                | ErrorCode::StorageExhausted
-                | ErrorCode::RepositoryLocked
-                | ErrorCode::Internal => {}
-            }
-        }
-        for code in ALL {
-            assert_exhaustive(code);
-        }
-        &ALL
-    }
-
     /// Stable human-facing category identifier. Not currently surfaced on
     /// the CLI, but kept stable so integrations can key off of it -- renaming a
     /// variant here (not just its Rust identifier) is a compatibility
@@ -433,8 +373,12 @@ impl Diagnostic {
 
     /// The accumulated hint lines, in the order they were attached (see
     /// `Diagnostic::with_hint`).
+    #[must_use]
     pub fn hints(&self) -> Vec<String> {
-        self.hints.iter().map(UserLine::to_string).collect()
+        self.hints
+            .iter()
+            .map(|hint| hint.as_str().to_owned())
+            .collect()
     }
 
     pub fn subject(&self) -> Option<&str> {
@@ -452,7 +396,7 @@ impl Diagnostic {
     pub(crate) fn new_for_test(code: ErrorCode, summary: impl Into<String>) -> Self {
         Self {
             code,
-            summary: UserLine::identifier_for_test(summary),
+            summary: UserLine::identifier(&summary.into()),
             details: Vec::new(),
             hints: Vec::new(),
             subject: None,
@@ -464,7 +408,7 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_detail_for_test(mut self, detail: impl Into<String>) -> Self {
-        self.details.push(UserLine::identifier_for_test(detail));
+        self.details.push(UserLine::identifier(&detail.into()));
         self
     }
 
@@ -473,7 +417,7 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_hint_for_test(mut self, hint: impl Into<String>) -> Self {
-        self.hints.push(UserLine::identifier_for_test(hint));
+        self.hints.push(UserLine::identifier(&hint.into()));
         self
     }
 
@@ -482,9 +426,14 @@ impl Diagnostic {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_subject_for_test(mut self, subject: impl Into<String>) -> Self {
-        self.subject = Some(UserLine::identifier_for_test(subject));
+        self.subject = Some(UserLine::identifier(&subject.into()));
         self
     }
+}
+
+/// The one generic diagnostic for a failure nobody has classified further.
+fn internal_diagnostic() -> Diagnostic {
+    Diagnostic::new(ErrorCode::Internal, "Gat hit an unexpected internal error")
 }
 
 /// A boxed technical error, retained only for tests and debugging; never
@@ -552,10 +501,7 @@ impl Failure {
     /// purpose at all.
     pub(in crate::error) fn internal(source: impl StdError + Send + Sync + 'static) -> Self {
         Self {
-            diagnostic: Box::new(Diagnostic::new(
-                ErrorCode::Internal,
-                "Gat hit an unexpected internal error",
-            )),
+            diagnostic: Box::new(internal_diagnostic()),
             source: Some(Box::new(source)),
         }
     }
@@ -875,7 +821,7 @@ mod tests {
     #[test]
     fn every_error_code_has_a_stable_identifier() {
         let mut seen = std::collections::HashSet::new();
-        for code in ErrorCode::all() {
+        for code in ErrorCode::ALL {
             assert!(!code.as_str().is_empty());
             assert!(
                 seen.insert(code.as_str()),

@@ -1,6 +1,5 @@
 //! Shared remote-to-cache byte movement; coordinators own failure policy.
 
-use crate::operation::Operation;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::RemoteExecutor;
 use gat_core::lexical_path::GatPath;
@@ -27,18 +26,6 @@ impl ReceiveObject {
             representative_path,
             remote,
         }
-    }
-
-    /// Checks the object's remote against the operation's catalog and path
-    /// policy without network I/O.
-    pub(super) fn validate_remote(
-        &self,
-        operation: &Operation<'_>,
-    ) -> Result<(), crate::RemoteIdentityError> {
-        operation
-            .remotes_catalog()
-            .validate_id(self.remote.id())
-            .and_then(|()| operation.policy().validate_remote(&self.remote))
     }
 }
 

@@ -12,8 +12,8 @@ pub use saved_selection::{
 };
 mod mount;
 pub use mount::{
-    MatchedRoute, MountDetails, MountError, MountOutcome, MountRecord, MountRequest,
-    MountRouteBootstrap, mount,
+    MatchedRoute, MountAddRequest, MountDetails, MountError, MountOutcome, MountRecord,
+    MountRequest, MountRouteBootstrap, MountUpdateRequest, mount,
 };
 mod resource;
 pub use resource::{ResourceKind, ResourceScopeError};

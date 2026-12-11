@@ -240,12 +240,12 @@ pub use repository_mutation::{
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
-    DownloadOutcome, FileUploadFailure, PublishError, PublishObject, PublishOutcome, PublishStatus,
-    ReceiveCacheFailureKind, ReceiveError, ReceiveObject, ReceiveRemoteFailureKind,
-    RemotePresenceError, RemotePresenceObligation, RemotePresenceResult, RepairObject,
-    RepairResult, SelectedObject, StreamingWindow, TransferCacheSource, TransferRoute,
-    UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind,
-    WindowBatch, publish_window, repair_window, visit_current_state_objects, visit_history_objects,
+    DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError, PublishObject,
+    PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
+    ReceiveRemoteFailureKind, RemotePresenceError, RemotePresenceObligation, RepairObject,
+    RepairResult, Routing, SelectedObject, TransferCacheSource, TransferRoute,
+    UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
+    visit_current_state_objects, visit_history_objects,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, ExcludesFailureKind as SyncExcludesFailureKind,
@@ -289,16 +289,36 @@ pub(crate) mod test_harness {
         TestRepo(test_support_git::empty_git_repo())
     }
 
-    /// Opens the repository at `root` through an invocation built from
-    /// explicit empty inputs, never from the ambient process environment.
-    pub fn repository(root: &Path) -> crate::Repository {
-        crate::Invocation::from_pairs([] as [(&str, &str); 0])
-            .expect("empty invocation inputs are valid")
-            .repository_at(root.to_path_buf())
+    pub use crate::test_support::repository;
+
+    /// Opens the repository at `root` with `home` as its only invocation
+    /// input, so global configuration resolves inside the fixture.
+    pub fn repository_with_home(root: &Path, home: &Path) -> crate::Repository {
+        crate::Invocation::from_pairs([(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+            home.as_os_str(),
+        )])
+        .expect("a home invocation input is valid")
+        .repository_at(root.to_path_buf())
     }
 
     pub fn git(dir: &Path, args: &[&str]) {
         test_support_git::run_git(dir, args);
+    }
+
+    /// Whether Unix permission bits actually deny writes here. Root (and some
+    /// sandboxes) bypass them, so permission-denial scenarios must skip there.
+    #[cfg(unix)]
+    pub fn permission_denial_is_enforced() -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        let probe = tempfile::tempdir().expect("creating permission probe");
+        std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555))
+            .expect("making the probe read-only");
+        let blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
+        std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("restoring probe permissions");
+        blocked
     }
 
     pub fn commit_all(dir: &Path, message: &str) {
@@ -315,6 +335,18 @@ pub(crate) mod test_harness {
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
+    /// Opens the repository at `root` through an invocation built from
+    /// explicit empty inputs, never from the ambient process environment.
+    ///
+    /// # Panics
+    /// Never in practice: empty invocation inputs are always valid.
+    #[must_use]
+    pub fn repository(root: &std::path::Path) -> crate::Repository {
+        crate::Invocation::from_pairs([] as [(&str, &str); 0])
+            .expect("empty invocation inputs are valid")
+            .repository_at(root.to_path_buf())
+    }
+
     #[must_use]
     pub fn sync_flush_failure(
         primary: crate::SyncError,
@@ -338,8 +370,7 @@ pub mod test_support {
         load_materialized_for_test, record_materialized_for_test,
     };
     pub use crate::transfer::test_support::{
-        remote_check_window_sizes, repair_attempts, repair_window_high_water,
-        reset_remote_check_window_sizes,
+        reset_transfer_in_flight_high_water, transfer_admissions, transfer_in_flight_high_water,
     };
     pub use crate::workspace::sync::plan::test_support::merge_buffer_high_water;
     pub use crate::workspace::sync::test_support::{dirty_rows_high_water, do_rematerialize_calls};
@@ -402,6 +433,15 @@ pub mod test_support {
     #[must_use]
     pub fn cache_db_opens() -> usize {
         gat_io::cache_proof_test_support::snapshot().cache_db_opens
+    }
+
+    /// Deletes the repository's state database and its sidecars, simulating
+    /// a lost database that `repair_state` must rebuild.
+    ///
+    /// # Panics
+    /// Panics when the database files cannot be removed.
+    pub fn reset_state_database(repo: &crate::Repository) {
+        gat_io::state_reset_database_for_test(repo.layout()).unwrap();
     }
 
     /// Resolves the repository's operational cache as an opaque capability.

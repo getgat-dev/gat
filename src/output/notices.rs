@@ -85,14 +85,15 @@ fn notice_line(notice: &Notice) -> UserLine {
         NoticeKind::Deprecated => "Deprecated: ",
     };
     let reason = lifecycle_reason_parts(notice.kind, notice.replacement, notice.note);
-    UserLine::compose([
+    let mut parts = vec![
         UserLine::authored(verb),
         UserLine::identifier(notice.subject),
         UserLine::authored(" - "),
         UserLine::authored(reason.prefix),
-        UserLine::identifier(reason.replacement.unwrap_or_default()),
-        UserLine::authored(reason.suffix),
-    ])
+    ];
+    parts.extend(reason.replacement.map(UserLine::identifier));
+    parts.push(UserLine::authored(reason.suffix));
+    UserLine::compose(parts)
 }
 
 #[cfg(test)]
@@ -117,8 +118,10 @@ mod tests {
             assert_eq!(plain.lines().count(), 1, "{plain}");
             assert!(stdout.is_empty());
         }
-        let notice =
-            gat_core::lifecycle::notice_for(crate::lifecycle::command("route").unwrap()).unwrap();
+        let notice = gat_core::lifecycle::notice_for(
+            crate::lifecycle::find(Surface::Command("route")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             notice_line(&notice).as_str(),
             "Experimental: `gat route` - its interface or behavior may change."
@@ -175,37 +178,18 @@ mod tests {
         );
     }
 
-    /// `emit` drains whatever `Lifecycle` actually recorded --
-    /// including deduplication, which is `Lifecycle::observe`'s job,
-    /// not this module's -- rather than reimplementing a separate
-    /// `HashSet` check here. Real stderr capture (that `emit` writes to
-    /// stderr, that dispatch calls it exactly once per invocation, and
-    /// that stdout/exit codes stay unchanged) is covered by the
-    /// process-level tests in `tests/cli_integration.rs`.
+    /// `emit` renders every recorded notice to stderr only, leaving stdout
+    /// for the durable outcome, and drains the sink it was given.
     #[test]
-    fn emit_drains_the_lifecycle_sink_it_was_given() {
+    fn emit_writes_notices_to_stderr_only_and_drains_the_sink() {
         let lifecycle = Lifecycle::new();
-        lifecycle.observe(Surface::Command("gc"));
-        lifecycle.observe(Surface::Command("gc"));
-        lifecycle.observe(Surface::ConfigAlias {
-            canonical: "git.ignore_patterns",
-            alias: "git.exclude_patterns",
-        });
-        assert_eq!(
-            lifecycle.take_notices().len(),
-            2,
-            "dedup + distinct surface survive"
-        );
-
-        // `take_notices()` above already drained it; observing again and
-        // emitting proves `emit` itself does drain (leaves the sink
-        // empty) rather than just peeking.
-        lifecycle.observe(Surface::Command("gc"));
-        emit(
-            &mut Output::new(&mut Vec::new(), &mut Vec::new()),
-            &lifecycle,
-        )
-        .unwrap();
+        lifecycle.observe(Surface::Command("route"));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        emit(&mut Output::new(&mut stdout, &mut stderr), &lifecycle).unwrap();
+        assert!(stdout.is_empty());
+        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(plain.contains("Experimental: `gat route`"), "{plain}");
         assert!(
             lifecycle.take_notices().is_empty(),
             "emit must drain, not peek"

@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::RemoteError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::RemoteOpenDiagnostic;
+use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::RemoteError;
 
@@ -9,7 +9,8 @@ impl From<RemoteError> for Failure {
     fn from(err: RemoteError) -> Self {
         match err {
             RemoteError::ValidateUrl(ref source) => {
-                RemoteOpenDiagnostic::new(source.kind(), source.template()).into_failure(err)
+                let diagnostic = remote_open_diagnostic(source.kind(), source.template());
+                Self::with_source(diagnostic, err)
             }
             RemoteError::DefaultWouldDangle { name } => Self::expected(
                 Diagnostic::new(
@@ -30,8 +31,7 @@ impl From<RemoteError> for Failure {
                     .with_hint("Choose a different name."),
             ),
             RemoteError::UnknownRemote { name } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "No remote with that name")
-                    .with_subject(UserLine::identifier(name.as_str())),
+                super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
             RemoteError::DuplicateRemote { name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidConfig, "That remote already exists")
@@ -147,11 +147,6 @@ mod tests {
                 .is_some()
         );
     }
-}
-
-#[cfg(test)]
-mod template_tests {
-    use crate::error::Failure;
 
     #[test]
     fn backend_failure_renders_original_azure_template_and_hides_source() {

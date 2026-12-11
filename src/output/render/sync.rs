@@ -43,8 +43,7 @@ pub(super) fn render(
         } else {
             UserLine::compose([
                 UserLine::authored("gat.lock/ sharded into "),
-                UserLine::number(i64::from(levels)),
-                UserLine::authored(" level(s)"),
+                UserLine::counted(usize::from(levels), "level", "levels"),
             ])
         };
         ui::success(
@@ -148,10 +147,14 @@ pub(super) fn render(
         parts.push(if sync.dry_run {
             UserLine::compose([
                 UserLine::authored("would update excludes ("),
-                count_line(sync.excludes_count, " path(s))"),
+                UserLine::counted(sync.excludes_count, "path", "paths"),
+                UserLine::authored(")"),
             ])
         } else {
-            count_line(sync.excludes_count, " path(s) excluded")
+            UserLine::compose([
+                UserLine::counted(sync.excludes_count, "path", "paths"),
+                UserLine::authored(" excluded"),
+            ])
         });
     }
     let summary = if parts.is_empty() {

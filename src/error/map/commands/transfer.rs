@@ -1,7 +1,7 @@
 //! `Failure` mapping for typed transfer command and engine errors.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::{RemoteOpenDiagnostic, readiness_diagnostic};
+use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
 use crate::presentation::UserLine;
 use gat_core::lexical_path::GatPath;
 use gat_engine::{RemoteSessionError, TransferRoute};
@@ -16,7 +16,7 @@ enum Presentation {
     /// A classified remote-open failure, reframed around the transfer
     /// that selected the remote.
     RemoteOpen {
-        open: RemoteOpenDiagnostic,
+        open: Diagnostic,
         summary: UserLine,
         subject: UserLine,
     },
@@ -36,11 +36,11 @@ impl Presentation {
             RemoteSessionError::Identity(identity) => return Self::Identity(*identity),
             RemoteSessionError::Open { source } => source,
         };
-        let subject = UserLine::path_text(path.as_str());
+        let subject = UserLine::gat_path(path);
         match readiness_diagnostic(open.kind(), remote_name) {
             Some(diagnostic) => Self::Infrastructure(diagnostic.with_subject(subject)),
             None => Self::RemoteOpen {
-                open: RemoteOpenDiagnostic::new(open.kind(), open.template()),
+                open: remote_open_diagnostic(open.kind(), open.template()),
                 summary: remote_action("Could not open ", remote_name, route),
                 subject,
             },
@@ -56,10 +56,19 @@ impl Presentation {
                 open,
                 summary,
                 subject,
-            } => open.into_failure(err).map_diagnostic(|diagnostic| {
-                let (diagnostic, cause) = diagnostic.replace_summary(summary);
-                diagnostic.with_detail(cause).with_subject(subject)
-            }),
+            } => {
+                // The open failure's own subject (the redacted endpoint or the
+                // offending variable) moves into the detail beside its cause,
+                // so the transfer's path can take the subject slot.
+                let (diagnostic, cause) = open.replace_summary(summary);
+                let cause = match diagnostic.subject_line() {
+                    Some(inner) => {
+                        UserLine::compose([cause, UserLine::authored(": "), inner.clone()])
+                    }
+                    None => cause,
+                };
+                Failure::with_source(diagnostic.with_detail(cause).with_subject(subject), err)
+            }
         }
     }
 }
@@ -67,7 +76,7 @@ impl Presentation {
 /// An infrastructure failure about the object that `path` selected.
 fn object_failure(code: ErrorCode, summary: impl Into<UserLine>, path: &GatPath) -> Presentation {
     Presentation::Infrastructure(
-        Diagnostic::new(code, summary).with_subject(UserLine::path_text(path.as_str())),
+        Diagnostic::new(code, summary).with_subject(UserLine::gat_path(path)),
     )
 }
 
@@ -96,7 +105,7 @@ fn remote_action(
             UserLine::authored(" via route `"),
             UserLine::identifier(route.name.as_str()),
             UserLine::authored("` (`"),
-            UserLine::path_text(route.path.as_str()),
+            UserLine::gat_path(&route.path),
             UserLine::authored("`)"),
         ]);
     }
@@ -187,7 +196,7 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                 ErrorCode::ObjectCorrupt,
                 "The downloaded object's content did not match its expected hash",
             )
-            .with_subject(UserLine::path_text(path.as_str()))
+            .with_subject(UserLine::gat_path(path))
             .with_hint("This may indicate a corrupted or tampered remote; try fetching again"),
         ),
         ReceiveError::TaskFailed { path, .. } => object_failure(
@@ -356,6 +365,54 @@ impl From<gat_engine::RemotePresenceError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+
+    fn object_path() -> GatPath {
+        GatPath::parse_canonical("assets/a.bin").unwrap()
+    }
+
+    /// Object-level transfer failures keep their classification and name the
+    /// object, while the I/O text behind them stays technical.
+    #[test]
+    fn object_failures_classify_and_hide_their_source_text() {
+        const SENTINEL: &str = "SENTINEL-transfer-io";
+        let cases: Vec<(Failure, ErrorCode)> = vec![
+            (
+                gat_engine::UploadError::CacheRead {
+                    kind: gat_engine::UploadCacheFailureKind::Missing,
+                    path: object_path(),
+                    source: std::io::Error::other(SENTINEL),
+                }
+                .into(),
+                ErrorCode::ObjectMissing,
+            ),
+            (
+                gat_engine::UploadError::WriterFinalize {
+                    remote_name: "origin".into(),
+                    route: None,
+                    path: object_path(),
+                    source: std::io::Error::other(SENTINEL),
+                }
+                .into(),
+                ErrorCode::RemoteOperationFailed,
+            ),
+        ];
+        for (failure, expected) in cases {
+            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().subject(), Some("assets/a.bin"));
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+
+        let mismatch: Failure = gat_engine::ReceiveError::HashMismatch {
+            path: object_path(),
+            expected: gat_core::oid::Oid::from_bytes([1; 32]),
+            actual: gat_core::oid::Oid::from_bytes([2; 32]),
+        }
+        .into();
+        assert_eq!(mismatch.diagnostic().code(), ErrorCode::ObjectCorrupt);
+        assert_eq!(mismatch.diagnostic().subject(), Some("assets/a.bin"));
+        assert!(!mismatch.diagnostic().hints().is_empty());
+    }
 
     #[test]
     fn file_receive_source_failure_keeps_context_without_rendering_physical_paths() {
@@ -395,29 +452,13 @@ mod tests {
             source: Box::new(source),
         }
         .into();
-        assert!(!failure.diagnostic().summary().contains("FILE-READ-SECRET"));
+        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectMissing);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not read the object from remote `origin` via route `assets` (`data files`)"
+        );
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
-        for width in [20, 39, 40, 60, 100, 120] {
-            let mut bytes = Vec::new();
-            let mut stdout = Vec::new();
-            let mut output = crate::output::Output::new(&mut stdout, &mut bytes);
-            output.set_layouts(
-                crate::output::OutputLayout::default(),
-                crate::output::OutputLayout::bounded(width),
-            );
-            crate::output::error::render(&mut output, failure.diagnostic()).unwrap();
-            let plain = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
-            assert!(plain.contains("`data files`"));
-            assert!(!plain.contains("FILE-READ-SECRET"));
-            for line in plain.lines() {
-                assert!(
-                    unicode_width::UnicodeWidthStr::width(line) <= width.min(100)
-                        || line.trim() == "(`data files`)",
-                    "{width}: {line}"
-                );
-            }
-        }
-
+        crate::error::map::assert_sentinel_hidden(&failure, "FILE-READ-SECRET");
         assert!(
             failure
                 .technical_source()
@@ -491,7 +532,11 @@ mod tests {
         assert_eq!(diagnostic.subject(), Some("assets/a.bin"));
         // The classified open failure survives as a detail, with its hints.
         let detail = diagnostic.detail().unwrap();
-        assert!(detail.contains("Unsupported remote scheme"), "{detail}");
+        // The open failure's own subject, the redacted endpoint, is kept.
+        assert!(
+            detail.starts_with("Unsupported remote scheme: unsupported://host/path?token="),
+            "{detail}"
+        );
         assert!(!diagnostic.hints().is_empty());
         for text in [diagnostic.summary(), &detail, &diagnostic.hints().join(" ")] {
             assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");

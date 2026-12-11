@@ -17,21 +17,6 @@ pub(super) fn begin_row_section(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn render_rows(
-    output: &mut Output<'_>,
-    rows: &[rows::ListRow],
-    stream: Stream,
-) -> Result<(), WriteFailure> {
-    let layout = output.layout(stream);
-    render_selected_items(
-        output,
-        row_items(rows, layout.detail_mode()),
-        stream,
-        layout.budget(rows.len()).take(rows.len()),
-    )
-}
-
 fn row_items(
     rows: &[rows::ListRow],
     mode: DetailMode,
@@ -259,7 +244,13 @@ mod tests {
                     crate::output::OutputLayout::full(),
                 );
             }
-            render_rows(&mut output, std::slice::from_ref(&row), Stream::Stdout).unwrap();
+            render_projected_rows(
+                &mut output,
+                std::iter::once(row.clone()),
+                Stream::Stdout,
+                |row| row,
+            )
+            .unwrap();
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
             assert_eq!(text.contains("complete explanation"), full);
             assert_eq!(text.contains("failed"), !full);

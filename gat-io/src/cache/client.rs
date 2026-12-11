@@ -19,11 +19,8 @@ use std::sync::Arc;
 /// of the `SQLite` bind budget, which only bounds how many physical
 /// statements a *single* logical lookup/mutation of one window maps to.
 ///
-/// Also reused by DB-free publication callers (`fetch`/`add`) as the
-/// bound on how many freshly-produced [`CachePublication`]s they accumulate
-/// before draining them into one `CacheState::apply_many` persist, so a
-/// very large operation never retains every proof delta it will ever
-/// produce, matching the same bounded-window intent.
+/// Fetch's DB-free publications follow these windows, so it persists
+/// freshly produced [`CachePublication`]s one window at a time.
 pub const VERIFY_WINDOW: usize = 4096;
 
 /// Test-only override for [`VERIFY_WINDOW`]:

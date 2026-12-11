@@ -28,9 +28,9 @@ pub struct Operation<'repo> {
     session: Session,
 }
 
-/// A disjoint borrow of every service one bounded transfer window needs,
-/// produced by [`Operation::window_services`].
-pub(crate) struct WindowServices<'op> {
+/// A disjoint borrow of every service a transfer coordinator needs,
+/// produced by [`Operation::transfer_services`].
+pub(crate) struct TransferServices<'op> {
     pub(crate) cache_root: &'op gat_io::CacheRoot,
     pub(crate) policy: &'op super::path_policy::EffectivePathPolicy,
     pub(crate) remotes_catalog: &'op super::remote_catalog::RemoteCatalog,
@@ -38,6 +38,26 @@ pub(crate) struct WindowServices<'op> {
     pub(crate) remote_executor: &'op super::remote_executor::RemoteExecutor,
     pub(crate) limits: &'op super::limits::ExecutionLimits,
     pub(crate) cache_session: &'op mut super::cache_session::CacheSession,
+}
+
+impl<'op> TransferServices<'op> {
+    pub(crate) const fn routing(&self) -> crate::transfer::Routing<'op> {
+        crate::transfer::Routing {
+            policy: self.policy,
+            remotes_catalog: self.remotes_catalog,
+        }
+    }
+
+    /// Checks a resolved remote against this operation's catalog and path
+    /// policy without network I/O.
+    pub(crate) fn validate_remote(
+        &self,
+        remote: &super::path_policy::ResolvedRemote,
+    ) -> Result<(), crate::RemoteIdentityError> {
+        self.remotes_catalog
+            .validate_id(remote.id())
+            .and_then(|()| self.policy.validate_remote(remote))
+    }
 }
 
 impl<'repo> Operation<'repo> {
@@ -84,12 +104,12 @@ impl<'repo> Operation<'repo> {
         self.session.limits()
     }
 
-    /// Splits this operation into disjoint borrows of every service one
-    /// bounded transfer window needs, so a window driver can open remotes and
-    /// dispatch through the executor from inside a cache-session closure.
-    pub(crate) const fn window_services(&mut self) -> WindowServices<'_> {
+    /// Splits this operation into disjoint borrows of every service a
+    /// transfer coordinator needs, so it can open remotes and dispatch
+    /// through the executor while holding the cache session.
+    pub(crate) const fn transfer_services(&mut self) -> TransferServices<'_> {
         let (remotes, remote_executor, limits, cache_session) = self.session.split_mut();
-        WindowServices {
+        TransferServices {
             cache_root: self.snapshot.cache_root(),
             policy: self.snapshot.policy(),
             remotes_catalog: self.snapshot.remotes_catalog(),
@@ -100,34 +120,26 @@ impl<'repo> Operation<'repo> {
         }
     }
 
-    /// Checks one caller-bounded window of objects against their resolved
-    /// remotes, calling `on_result` as soon as each individual check
-    /// completes instead of buffering every result until the whole window
-    /// finishes.
-    pub fn check_remote_presence_streaming<T: crate::transfer::RemotePresenceObligation>(
+    /// Starts this operation's streaming publication pipeline.
+    pub fn publisher<T: crate::RemotePresenceObligation>(
         &mut self,
-        obligations: &[T],
-        on_result: impl FnMut(crate::transfer::RemotePresenceResult),
-        progress: &mut crate::ProgressUpdates,
-    ) -> std::result::Result<(), crate::transfer::RemotePresenceError> {
-        crate::transfer::check_remote_presence_streaming(self, obligations, on_result, progress)
+        progress: crate::ProgressUpdates,
+    ) -> crate::Publisher<'_, T> {
+        crate::Publisher::new(self.transfer_services(), progress)
     }
 
-    /// Downloads one caller-bounded window of objects into the shared cache,
-    /// opening a remote only for objects the cache lacks a valid copy of.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the first failed object's [`crate::ReceiveError`] once
-    /// objects already received alongside it are published; no later batch is
-    /// downloaded. A cache verification failure is attributed to the window's
-    /// first object.
-    pub fn download_window(
+    /// Starts this operation's streaming remote-presence check.
+    pub fn presence_check<T: crate::RemotePresenceObligation>(
         &mut self,
-        objects: &[crate::ReceiveObject],
-        progress: &mut crate::ProgressUpdates,
-    ) -> Result<crate::DownloadOutcome, crate::ReceiveError> {
-        crate::transfer::download_window(self, objects, progress)
+        progress: crate::ProgressUpdates,
+    ) -> crate::PresenceCheck<'_, T> {
+        crate::PresenceCheck::new(self.transfer_services(), progress)
+    }
+
+    /// Starts this operation's streaming download pipeline into the shared
+    /// cache, which opens a remote only for objects the cache lacks.
+    pub fn downloader(&mut self, progress: crate::ProgressUpdates) -> crate::Downloader<'_> {
+        crate::Downloader::new(self.transfer_services(), progress)
     }
 
     /// Validates one already-resolved remote without network I/O.

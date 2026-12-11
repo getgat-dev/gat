@@ -13,9 +13,9 @@ use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, HistoryError, RemoteCatalogError, RemoteId, RemotePresenceError,
     RemotePresenceObligation, RemoteSessionError, Repository, ResolvedRemote, SelectedObject,
-    StreamingWindow, UnknownRemoteOverrideError, visit_current_state_objects,
-    visit_history_objects,
+    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteStatusRequest<'a> {
@@ -81,6 +81,13 @@ pub fn remote_status(
     remote_status_with_desired_operation(&mut desired, request, progress)
 }
 
+/// [`remote_status`] through a caller-acquired desired operation. The module
+/// is private: only the test-support re-export makes this reachable outside
+/// the crate.
+///
+/// # Panics
+/// Never in practice: a failed check ends the walk before another object
+/// could be admitted.
 pub fn remote_status_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: RemoteStatusRequest<'_>,
@@ -101,50 +108,67 @@ pub fn remote_status_with_desired_operation(
         let id = operation.remotes_catalog().resolve(Some(name))?;
         operation.validate_remote(id)?;
     }
-
-    let mut window: StreamingWindow<(RemoteId, Oid), StatusObligation> =
-        StreamingWindow::new(operation.limits().transfer.window);
-    let mut present = Vec::new();
-    let mut missing = Vec::new();
     task.set_activity(ProgressActivity::selection_or_state(
         request.history.is_some(),
     ));
 
-    let mut reporting = gat_engine::ProgressUpdates::new(task);
+    let check = operation.presence_check(gat_engine::ProgressUpdates::new(task));
+    let routing = check.routing();
+    // Taken while admitting; absent once a failed check ended the walk.
+    let mut check = Some(check);
     let mut routes = TransferRoutes::new(request.remote);
-    let mut run_window =
-        |operation: &mut gat_engine::SelectionOperation<'_, '_>,
-         batch: gat_engine::WindowBatch<'_, StatusObligation>| {
-            run_status_window(operation, batch, &mut present, &mut missing, &mut reporting)
-        };
+    let mut seen = HashSet::<(RemoteId, Oid)>::new();
+    // Obligations retire in selection order, so `missing` is ordered.
+    let mut absent = Vec::<StatusObligation>::new();
+    let mut retired = |obligation: StatusObligation, present: bool| {
+        if !present {
+            absent.push(obligation);
+        }
+    };
     let mut visit = |object: SelectedObject| -> Result<(), RemoteStatusError> {
         let remote = routes.resolve::<RemoteStatusError>(
-            operation.policy(),
-            operation.remotes_catalog(),
+            routing.policy,
+            routing.remotes_catalog,
             &object.representative_path,
         )?;
-        let key = (remote.id(), object.oid);
-        window.record(
-            key,
-            || StatusObligation { object, remote },
-            |batch| run_window(&mut operation, batch),
-        )
+        if !seen.insert((remote.id(), object.oid)) {
+            return Ok(());
+        }
+        let admitting = check.take().expect("a failed check ends the walk");
+        check = Some(admitting.check(StatusObligation { object, remote }, &mut retired)?);
+        Ok(())
     };
 
-    let shallow = if let Some(history) = request.history {
-        visit_history_objects(repo, history, &selection, &mut visit)?
+    let walked = if let Some(history) = request.history {
+        visit_history_objects(repo, history, &selection, &mut visit)
     } else {
-        visit_current_state_objects(desired_view, &selection, &mut visit)?;
-        false
+        visit_current_state_objects(desired_view, &selection, &mut visit).map(|()| false)
     };
-
-    let checked = window.unique_count();
-    window.finish(|batch| run_window(&mut operation, batch))?;
+    // A failed check ended the walk with its failure. Otherwise drain
+    // started checks even when the walk failed: an earlier object's check
+    // failure takes precedence over a later walk failure.
+    // Progress ends on every path once the pipeline drained.
+    let finished = check.map(|check| check.finish(&mut retired)).transpose();
     checking.finish();
+    finished?;
+    let shallow = walked?;
+
+    let catalog = operation.remotes_catalog();
+    let policy = operation.policy();
+    let missing = absent
+        .into_iter()
+        .map(|StatusObligation { object, remote }| {
+            Ok(MissingRemoteObject {
+                object,
+                remote_name: catalog.remote_name(remote.id())?,
+                route: policy.route_name(&remote)?.cloned(),
+            })
+        })
+        .collect::<Result<_, RemoteStatusError>>()?;
 
     Ok(RemoteStatusOutcome {
         scope,
-        checked,
+        checked: seen.len(),
         missing,
         shallow,
     })
@@ -168,40 +192,6 @@ impl RemotePresenceObligation for StatusObligation {
     fn representative_path(&self) -> &GatPath {
         &self.object.representative_path
     }
-}
-
-fn run_status_window(
-    operation: &mut gat_engine::SelectionOperation<'_, '_>,
-    batch: gat_engine::WindowBatch<'_, StatusObligation>,
-    present: &mut Vec<bool>,
-    missing: &mut Vec<MissingRemoteObject>,
-    reporting: &mut gat_engine::ProgressUpdates,
-) -> Result<(), RemoteStatusError> {
-    // Checks complete in executor order and report progress as they complete.
-    // Walk the filled slots in obligation order for stable output.
-    let obligations = batch.as_slice();
-    present.clear();
-    present.resize(obligations.len(), false);
-    operation.check_remote_presence_streaming(
-        obligations,
-        |result| present[result.request_index] = result.present,
-        reporting,
-    )?;
-
-    let catalog = operation.remotes_catalog();
-    let policy = operation.policy();
-    for (obligation, present) in batch.drain().zip(present.drain(..)) {
-        if !present {
-            let remote = obligation.remote;
-            let object = obligation.object;
-            missing.push(MissingRemoteObject {
-                object,
-                remote_name: catalog.remote_name(remote.id())?,
-                route: policy.route_name(&remote)?.cloned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 impl From<gat_engine::RepositoryError> for RemoteStatusError {

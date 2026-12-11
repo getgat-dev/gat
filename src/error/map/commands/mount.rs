@@ -291,12 +291,54 @@ mod tests {
             "rendered diagnostic must never contain the raw serde_json error text: {rendered}"
         );
     }
-}
 
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    use gat_engine::MountWorkflowError;
+    #[test]
+    fn source_failures_classify_and_hide_their_source_text() {
+        const SENTINEL: &str = "SENTINEL-mount-source-technical";
+        for (kind, expected) in [
+            (
+                MountSourceErrorKind::ResolveRevision,
+                ErrorCode::InvalidArgumentValue,
+            ),
+            (
+                MountSourceErrorKind::UnsupportedHashKind,
+                ErrorCode::GitOperationFailed,
+            ),
+            (
+                MountSourceErrorKind::InferredTarget,
+                ErrorCode::InvalidArgumentValue,
+            ),
+            (
+                MountSourceErrorKind::ResolvePath,
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountSourceErrorKind::CreateTemporary,
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountSourceErrorKind::OpenRepository,
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountSourceErrorKind::LoadConfig,
+                ErrorCode::FilesystemUnavailable,
+            ),
+        ] {
+            let source =
+                gat_engine::MountSourceError::test_error(kind, std::io::Error::other(SENTINEL));
+            let failure = Failure::from(MountError::Source {
+                kind,
+                location: gat_core::git_location::GitLocationSpec::from_string(
+                    "/srv/source".into(),
+                ),
+                revision: None,
+                source: Box::new(source),
+            });
+            assert_eq!(failure.diagnostic().code(), expected, "{kind:?}");
+            crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
 
     #[test]
     fn unreadable_recovery_journal_requires_repair_without_rendering_its_source() {

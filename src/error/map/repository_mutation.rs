@@ -40,8 +40,9 @@ impl From<RepositoryMutationError> for Failure {
         let diagnostic = match &err {
             RepositoryMutationError::Stale => Diagnostic::new(
                 ErrorCode::Conflict,
-                "Tracked state changed during preparation; run the command again",
-            ),
+                "Tracked state changed during preparation",
+            )
+            .with_hint(super::desired_revision::RERUN_HINT),
             RepositoryMutationError::Acquire { source } => {
                 stage_diagnostic(source, "Gat couldn't start the repository update")
             }
@@ -247,7 +248,7 @@ mod tests {
             };
             let failure: Failure = error.into();
             assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
-            assert!(!failure.diagnostic().detail().unwrap().contains("SENTINEL"));
+            crate::error::map::assert_sentinel_hidden_but_retained(&failure, "SENTINEL");
         }
     }
 }

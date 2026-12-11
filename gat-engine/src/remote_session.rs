@@ -7,11 +7,11 @@
 //! repair obligation routed to it. Network clients are returned only after a
 //! bounded readiness check succeeds; failures are shared and cached too.
 //!
-//! Operator initialization is coordinator-owned: a window's coordinator
-//! (the single thread driving
-//! `transfer`/`repair`/`status` for one bounded window) always calls
+//! Operator initialization is coordinator-owned: a transfer coordinator
+//! (the single thread driving `push`, `fetch`, `repair` or
+//! `status --remote`) calls
 //! [`RemoteSession::open`] (directly, or via [`RemoteSession::open_handle`])
-//! for every distinct remote id that window's jobs will need, *before*
+//! for every distinct remote id its jobs will need, *before*
 //! dispatching any of those jobs to the [`super::remote_executor::RemoteExecutor`].
 //! Worker closures only ever receive an already-open opaque client and
 //! perform data-plane I/O with it -- they never call [`RemoteSession::open`]
@@ -88,9 +88,8 @@ type Result<T> = std::result::Result<T, RemoteSessionError>;
 /// initialize remotes. `RemoteHandle` has no method that opens/builds an
 /// operator -- only [`RemoteSession::open`]/[`RemoteSession::open_handle`]
 /// do, and both require `&mut RemoteSession`. A worker closure passed to
-/// [`super::remote_executor::RemoteExecutor::run_download_window`] receives
-/// only `&RemoteHandle` (see that function's signature), never `&mut
-/// RemoteSession`, so there is no path from worker code to remote
+/// [`super::remote_executor::RemoteExecutor`] receives only `&RemoteHandle`,
+/// never `&mut RemoteSession`, so there is no path from worker code to remote
 /// initialization -- a compile error, not a runtime check, if attempted.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteHandle {
@@ -472,10 +471,10 @@ mod tests {
 
     /// Sequential coordinator-owned opens (never worker-side) still
     /// produce one shared operator instance per remote, reused across
-    /// however many times the coordinator calls `open_handle` for it
-    /// across many windows in the same operation.
+    /// however many times the coordinator calls `open_handle` for it in
+    /// the same operation.
     #[test]
-    fn operator_is_reused_across_many_sequential_windows() {
+    fn operator_is_reused_across_many_sequential_opens() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let dir = tempfile::tempdir().unwrap();
@@ -491,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_failure_is_shared_across_windows_and_other_candidates_can_open() {
+    fn readiness_failure_is_shared_across_opens_and_other_candidates_can_open() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let dir = tempfile::tempdir().unwrap();

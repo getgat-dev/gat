@@ -75,6 +75,8 @@ impl From<InitError> for Failure {
 }
 
 /// The specific filesystem classification when there is one, else `fallback`.
+/// `Unavailable` is deliberately treated like no classification at all: it is
+/// the generic catch-all, so the stage's own `fallback` code says more.
 fn filesystem_or(error: &gat_engine::InitializationError, fallback: ErrorCode) -> ErrorCode {
     match error.filesystem_failure() {
         Some(gat_engine::FilesystemFailureKind::Unavailable) | None => fallback,
@@ -220,7 +222,6 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let source = integration.write_hook(name, "payload").unwrap_err();
         assert_eq!(source.kind(), gat_io::GitIntegrationErrorKind::Write);
-        assert!(source.io_kind().is_some());
         let failure: Failure = InitError::Engine(source.into()).into();
         // Windows reports writing over a directory as access denied.
         let expected = if cfg!(windows) {

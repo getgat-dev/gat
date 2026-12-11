@@ -2,8 +2,7 @@
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use super::super::repository::repository_access_diagnostic;
-use super::super::{lock_code, scoped_summary, state_code};
-use crate::presentation::UserLine;
+use super::super::{config_load_summary, state_code};
 use gat_engine::{
     RepoSnapshotError, RepoSnapshotErrorKind, RepositoryAccessFailureKind, SnapshotFailureKind,
 };
@@ -38,22 +37,16 @@ fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> F
         RepoSnapshotErrorKind::MountRecovery(kind) => {
             Failure::with_source(super::super::mount::recovery_diagnostic(kind), err)
         }
-        RepoSnapshotErrorKind::Configuration(scope, kind) => {
-            let summary = match scope {
-                Some(scope) => scoped_summary("Could not load the ", scope, " gat.yaml"),
-                None => UserLine::authored("Could not load the repository configuration"),
-            };
-            Failure::with_source(
-                super::super::repository::configuration_diagnostic(kind, summary),
-                err,
-            )
-        }
+        RepoSnapshotErrorKind::Configuration(scope, kind) => Failure::with_source(
+            super::super::repository::configuration_diagnostic(kind, config_load_summary(scope)),
+            err,
+        ),
         RepoSnapshotErrorKind::State(kind) => Failure::with_source(
             Diagnostic::new(state_code(kind), "Could not open Gat's local state"),
             err,
         ),
         RepoSnapshotErrorKind::Lock(kind) => Failure::with_source(
-            Diagnostic::new(lock_code(kind), "Could not read gat.lock"),
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind)),
             err,
         ),
         RepoSnapshotErrorKind::Snapshot(kind) => {
@@ -109,51 +102,169 @@ fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> F
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-    use gat_io::AtomicError;
-    use gat_io::StateStoreError;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use gat_engine::{
+        DesiredRevisionError, MountWorkflowError, RepoError, RepositoryAccessError,
+        RepositoryAccessLockFailureKind as LockFailureKind, RepositoryError,
+    };
+    use gat_io::{AtomicError, CacheError, FileStateError, StateStoreError, WorktreePathError};
 
-    #[test]
-    fn repository_lock_path_is_hidden_while_the_engine_error_is_retained() {
-        let marker = "/private/repository/.gat/state/sync.lock";
-        let failure: Failure = RepoSnapshotError::from(AtomicError::LockTimedOut {
-            path: PathBuf::from(marker),
-        })
-        .into();
-        let diagnostic = failure.diagnostic();
+    const SENTINEL: &str = "SENTINEL-snapshot-technical-7c1e";
 
-        assert_eq!(diagnostic.code(), ErrorCode::RepositoryLocked);
-        assert!(!diagnostic.summary().contains(marker));
-        assert!(
-            diagnostic
-                .detail()
-                .is_none_or(|detail| !detail.contains(marker))
-        );
-        assert!(
-            failure
-                .technical_source()
-                .and_then(|source| source.downcast_ref::<RepoSnapshotError>())
-                .is_some()
-        );
+    fn io(kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, SENTINEL)
     }
 
-    #[test]
-    fn state_storage_details_are_hidden_but_semantic_classification_survives() {
-        let marker = "private-state-row-marker";
-        let failure: Failure = RepoSnapshotError::from(StateStoreError::InvalidRow {
-            detail: marker.to_string(),
-        })
-        .into();
-        let diagnostic = failure.diagnostic();
+    fn lock_error(kind: LockFailureKind) -> RepoSnapshotError {
+        DesiredRevisionError::Lock(RepositoryAccessError::for_test(
+            RepositoryAccessFailureKind::Lock(kind),
+            io(std::io::ErrorKind::Other),
+        ))
+        .into()
+    }
 
-        assert_eq!(diagnostic.code(), ErrorCode::StateCorrupt);
-        assert!(!diagnostic.summary().contains(marker));
+    /// Every snapshot kind whose source can carry dynamic technical text
+    /// keeps that text out of the rendered diagnostic but retains it.
+    /// `Cancelled`, `Repository`, and `Snapshot` are omitted: their only
+    /// constructible sources carry no dynamic text (or are engine-private).
+    #[test]
+    fn every_text_carrying_kind_hides_its_source_text_but_retains_it() {
+        let cases: Vec<(RepoSnapshotError, ErrorCode)> = vec![
+            (
+                AtomicError::LockTimedOut {
+                    path: SENTINEL.into(),
+                }
+                .into(),
+                ErrorCode::RepositoryLocked,
+            ),
+            (
+                AtomicError::WriteFailed {
+                    path: SENTINEL.into(),
+                    source: io(std::io::ErrorKind::PermissionDenied),
+                }
+                .into(),
+                ErrorCode::PermissionDenied,
+            ),
+            (
+                MountWorkflowError::ReadJournal {
+                    source: Box::new(io(std::io::ErrorKind::Other)),
+                }
+                .into(),
+                ErrorCode::RepairRequired,
+            ),
+            (
+                RepositoryError::ConfigLoad {
+                    scope: gat_core::config::ConfigScope::Project,
+                    source: gat_io::ConfigError::Unreadable {
+                        path: SENTINEL.into(),
+                        source: io(std::io::ErrorKind::Other),
+                    },
+                }
+                .into(),
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                StateStoreError::InvalidRow {
+                    detail: SENTINEL.into(),
+                }
+                .into(),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                RepositoryError::CurrentDirectory(io(std::io::ErrorKind::StorageFull)).into(),
+                ErrorCode::StorageExhausted,
+            ),
+            (
+                gat_engine::SyncError::from(CacheError::DirectoryUnavailable {
+                    path: SENTINEL.into(),
+                    source: io(std::io::ErrorKind::Other),
+                })
+                .into(),
+                ErrorCode::CacheUnavailable,
+            ),
+            (
+                gat_engine::SyncError::from(FileStateError::NotRegularFile {
+                    path: SENTINEL.into(),
+                })
+                .into(),
+                ErrorCode::InvalidPath,
+            ),
+            (
+                gat_engine::SyncError::from(DesiredRevisionError::Repository(
+                    RepoError::RemoteConfig(gat_core::config::ConfigError::InvalidPath {
+                        input: SENTINEL.into(),
+                        source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
+                            input: SENTINEL.into(),
+                        }),
+                    }),
+                ))
+                .into(),
+                ErrorCode::InvalidArgumentValue,
+            ),
+            (
+                gat_engine::SyncError::from(FileStateError::Observed {
+                    path: SENTINEL.into(),
+                })
+                .into(),
+                ErrorCode::Conflict,
+            ),
+            (
+                gat_engine::SyncError::from(WorktreePathError::Internal {
+                    detail: SENTINEL.into(),
+                })
+                .into(),
+                ErrorCode::Internal,
+            ),
+            (
+                lock_error(LockFailureKind::Corrupt),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                lock_error(LockFailureKind::RepairRequired),
+                ErrorCode::RepairRequired,
+            ),
+        ];
+        for (error, expected) in cases {
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), expected);
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
+
+    /// A lock failure reads the same through snapshot acquisition as through
+    /// direct repository access: one per-kind wording, never a bare summary.
+    #[test]
+    fn lock_failures_share_the_repository_access_wording() {
+        for kind in [
+            LockFailureKind::Corrupt,
+            LockFailureKind::Incompatible,
+            LockFailureKind::InvalidPath,
+            LockFailureKind::UnsupportedFileType,
+            LockFailureKind::PermissionDenied,
+            LockFailureKind::StorageExhausted,
+            LockFailureKind::Unavailable,
+            LockFailureKind::RepairRequired,
+            LockFailureKind::RepositoryLocked,
+            LockFailureKind::InvalidArgument,
+        ] {
+            let failure = Failure::from(lock_error(kind));
+            let expected = repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind));
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), expected.code());
+            assert_eq!(diagnostic.summary(), expected.summary());
+            assert_eq!(diagnostic.detail(), expected.detail());
+            assert_eq!(diagnostic.hints(), expected.hints());
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+        let corrupt = Failure::from(lock_error(LockFailureKind::Corrupt));
+        assert_eq!(corrupt.diagnostic().summary(), "gat.lock is corrupted");
+        assert!(!corrupt.diagnostic().hints().is_empty());
+        let repair = Failure::from(lock_error(LockFailureKind::RepairRequired));
         assert!(
-            diagnostic
-                .detail()
-                .is_none_or(|detail| !detail.contains(marker))
+            repair.diagnostic().hints()[0].contains("`gat system repair lock`"),
+            "{:?}",
+            repair.diagnostic().hints()
         );
     }
 }

@@ -131,7 +131,7 @@ fn stdout_failure_after_add_keeps_the_completed_mutation() {
     assert_ok(&listed, "ls-files after failed output");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file(s)\n".as_bytes()
+        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file\n".as_bytes()
     );
 }
 
@@ -222,7 +222,7 @@ fn output_failure_does_not_retry_a_completed_move() {
     assert_ok(&listed, "ls-files after move");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file(s)\n".as_bytes()
+        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file\n".as_bytes()
     );
 }
 
@@ -414,7 +414,7 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
         19
     );
     assert!(text.lines().all(|line| line.width() <= 100));
-    assert!(text.ends_with("25 file(s)\n"));
+    assert!(text.ends_with("25 files\n"));
     for args in [
         ["--full-output", "ls-files"],
         ["ls-files", "--full-output"],

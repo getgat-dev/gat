@@ -630,7 +630,8 @@ mod tests {
     use super::*;
     use crate::repository_mutation::record_materialized_for_test as record_materialized;
     use crate::test_harness::git_repo;
-    use crate::workspace::sync::test_fixtures::{ingest, repo_at, set_strategy, track};
+    use crate::test_harness::repository;
+    use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track};
     use crate::workspace::sync::{SyncOptions, sync, sync_with_limits};
     use gat_core::globs::GatGlobPattern;
     use gat_core::lexical_path::GatSubpath;
@@ -658,7 +659,7 @@ mod tests {
     #[test]
     fn owned_desired_path_moves_into_the_planned_action() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let path = GatPath::parse_canonical("data/file.bin").unwrap();
         let allocation = path.as_str().as_ptr();
@@ -690,7 +691,7 @@ mod tests {
     #[test]
     fn verification_slots_preserve_mixed_results_across_reused_windows() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let valid = ingest(&repo, b"valid".as_slice()).oid;
         let corrupt = ingest(&repo, b"corrupt".as_slice()).oid;
         let missing = Oid::from_bytes([42; 32]);
@@ -750,7 +751,7 @@ mod tests {
     #[test]
     fn dirty_planning_filters_once_and_uses_batch_results_without_point_lookups() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let valid = ingest(&repo, b"valid".as_slice()).oid;
         let missing = Oid::from_bytes([42; 32]);
         let path = |text: &str| GatPath::parse_canonical(text).unwrap();
@@ -899,7 +900,7 @@ mod tests {
             .map(|levels| gat_core::lock::LockShardLevels::new(levels).expect("valid shard depth"))
         {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             let (path_a, path_b) = shard_reordered_paths(levels);
 
             let entry_a = track(&repo, &path_a, b"content-a");
@@ -932,7 +933,7 @@ mod tests {
     #[test]
     fn validated_plan_over_an_unmodified_stat_proven_file_never_hex_encodes_its_oid() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -962,7 +963,7 @@ mod tests {
         use gat_io::cache_proof_test_support as test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"desired content");
         // A worktree file that differs from the desired content forces the
         // `FileStatus::Differs` branch, which classifies the conflict
@@ -1000,7 +1001,7 @@ mod tests {
         use gat_io::cache_proof_test_support as test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         for i in 0..16 {
             track(
                 &repo,
@@ -1037,7 +1038,7 @@ mod tests {
     #[test]
     fn local_modification_is_reported_even_when_gat_lock_did_not_change() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1059,7 +1060,7 @@ mod tests {
     #[test]
     fn validate_reports_local_modification_via_size_change_when_lock_is_unchanged() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1075,7 +1076,7 @@ mod tests {
     #[test]
     fn locally_modified_file_is_left_untouched_and_reported() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1101,7 +1102,7 @@ mod tests {
         let validation = Validation::Validate;
         for link in ["copy", "hardlink", "symlink"] {
             let tmp = git_repo();
-            let repo = repo_at(&tmp);
+            let repo = repository(tmp.path());
             set_strategy(&repo, link);
             let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
             let ingested = ingest(&repo, &b"desired content"[..]);
@@ -1134,7 +1135,7 @@ mod tests {
     #[test]
     fn missing_cache_object_is_reported_and_leaves_no_file() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut lock = Lock::default();
         lock.upsert(
             GatPath::parse_canonical("a.bin").unwrap(),
@@ -1157,7 +1158,7 @@ mod tests {
     #[test]
     fn partial_path_sync_only_touches_the_given_subtree() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "data/a.bin", b"a");
         track(&repo, "other.bin", b"b");
 
@@ -1178,7 +1179,7 @@ mod tests {
     #[test]
     fn include_glob_restricts_sync_to_matching_paths() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "models/a.onnx", b"a");
         track(&repo, "models/b.bin", b"b");
 
@@ -1199,7 +1200,7 @@ mod tests {
     #[test]
     fn exclude_glob_leaves_previously_materialized_excluded_files_untouched_on_removal() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"a");
         track(&repo, "tests/b.bin", b"b");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1230,7 +1231,7 @@ mod tests {
     #[test]
     fn invalid_lock_file_is_a_hard_error() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("gat.lock"), "not a gat lock\n").unwrap();
 
         assert!(sync(&repo, &SyncOptions::default()).is_err());
@@ -1243,7 +1244,7 @@ mod tests {
     #[test]
     fn malformed_row_mid_scan_fails_the_whole_plan_instead_of_a_partial_result() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"first");
         let entry_z = track(&repo, "z.bin", b"last");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1273,7 +1274,7 @@ mod tests {
     #[test]
     fn corrupted_cache_object_is_reported_distinctly_from_a_plain_conflict() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1309,7 +1310,7 @@ mod tests {
     #[test]
     fn corrupted_missing_object_is_still_reported_as_missing() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
@@ -1336,7 +1337,7 @@ mod tests {
     #[test]
     fn trust_state_treats_deleted_matching_file_as_unchanged() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
@@ -1355,7 +1356,7 @@ mod tests {
         // the filesystem. All strategies prepare their output privately before
         // publication, leaving a pre-existing destination intact on failure.
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let ingested = ingest(&repo, &b"desired content"[..]);
         let mut lock = Lock::default();
         // Each strategy gets a new unmaterialized path while sharing only the
@@ -1403,7 +1404,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let entry = track(&repo, "blocked/a.bin", b"hello");
         record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
         let blocked = tmp.path().join("blocked");
@@ -1436,7 +1437,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let entry = track(&repo, "blocked/a.bin", b"hello");
         record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
 
@@ -1478,7 +1479,7 @@ mod tests {
     #[cfg(unix)]
     fn desired_only_path_resolves_a_windows_drive_like_gat_path_below_root() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "C:/foo", b"hello");
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
@@ -1496,7 +1497,7 @@ mod tests {
     #[test]
     fn desired_only_path_between_two_materialized_rows_does_not_panic() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
 
         // Materialized state left over from a previous branch: a.bin,
         // c.bin, d.bin.
@@ -1544,7 +1545,7 @@ mod tests {
     #[test]
     fn merge_buffer_never_exceeds_one_bounded_batch_across_many_rows() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let merge_window = 4;
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1584,7 +1585,7 @@ mod tests {
     #[test]
     fn rematerialize_keeps_the_cache_verification_memo_bounded_across_many_unique_oids() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let verify_window = 4;
         let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
         let mut limits = crate::limits::ExecutionLimits::tiny();
@@ -1639,7 +1640,7 @@ mod tests {
         use gat_io::cache_proof_test_support as cache_state_test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let verify_window = 8;
         let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
         let mut limits = crate::limits::ExecutionLimits::tiny();
@@ -1697,7 +1698,7 @@ mod tests {
         use gat_io::cache_proof_test_support as cache_state_test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1755,7 +1756,7 @@ mod tests {
         use gat_io::cache_proof_test_support as cache_state_test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1812,7 +1813,7 @@ mod tests {
         use gat_io::cache_proof_test_support as cache_state_test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1851,7 +1852,7 @@ mod tests {
         use gat_io::cache_proof_test_support as cache_state_test_support;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1914,7 +1915,7 @@ mod tests {
     #[test]
     fn dry_run_rematerialize_keeps_the_merge_buffer_bounded_across_many_rows() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let merge_window = 4;
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
@@ -1972,7 +1973,7 @@ mod tests {
     #[test]
     fn dry_run_rematerialize_counts_match_a_subsequent_real_run() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let merge_window = 4;
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();

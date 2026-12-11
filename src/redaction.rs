@@ -133,20 +133,37 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
     if raw.chars().any(char::is_control) {
         return UNPARSEABLE_URL_PLACEHOLDER.to_string();
     }
-    let alternate = redacted_scp_like(raw);
+    if let Some(shown) = redacted_scp_like(raw, |query| template_query(query, false, references)) {
+        return shown;
+    }
     let Ok(mut parsed) = url::Url::parse(raw) else {
-        return alternate.unwrap_or_else(|| unparsed_url(raw));
+        return unparsed_url(raw);
     };
-    let pairs: Vec<_> = parsed
-        .query()
-        .unwrap_or_default()
+    let azblob = parsed.scheme() == "azblob";
+    let Some(query) = template_query(parsed.query().unwrap_or_default(), azblob, references) else {
+        return sanitize_url(parsed);
+    };
+    let fragment = if parsed.fragment().is_some() {
+        "#REDACTED"
+    } else {
+        ""
+    };
+    strip_userinfo(&mut parsed);
+    format!("{}?{query}{fragment}", &parsed[..url::Position::AfterPath])
+}
+
+/// Renders a typed template's raw query, keeping a value only when it is a
+/// whole template reference (or, for `azblob`, a sanitized nested endpoint).
+/// Returns `None` when the query has no non-empty pairs.
+fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<String> {
+    let pairs: Vec<_> = query
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             let safe = if references.iter().any(|reference| reference == value) {
                 value.to_string()
-            } else if parsed.scheme() == "azblob" && key == "endpoint" {
+            } else if azblob && key == "endpoint" {
                 let decoded = url::form_urlencoded::parse(format!("v={value}").as_bytes())
                     .next()
                     .map(|(_, v)| v.into_owned())
@@ -193,28 +210,7 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
             format!("{key}={}", safe.replace('&', "%26").replace('#', "%23"))
         })
         .collect();
-    if pairs.is_empty() {
-        return alternate.unwrap_or_else(|| sanitize_url(parsed));
-    }
-    let fragment = if parsed.fragment().is_some() {
-        "#REDACTED"
-    } else {
-        ""
-    };
-    let mut shown = if let Some(mut alternate) = alternate {
-        let Some(query) = alternate.find('?') else {
-            return alternate;
-        };
-        alternate.truncate(query);
-        alternate
-    } else {
-        strip_userinfo(&mut parsed);
-        parsed[..url::Position::AfterPath].to_string()
-    };
-    shown.push('?');
-    shown.push_str(&pairs.join("&"));
-    shown.push_str(fragment);
-    shown
+    (!pairs.is_empty()).then(|| pairs.join("&"))
 }
 
 /// Render a remote URL for humans (errors, `gat remote` output, verbose
@@ -243,7 +239,7 @@ fn display_url_impl(raw: &str) -> String {
     // Recognized through the presentation-only parser dependency, without
     // constructing an engine location value or crossing into `gat-io`.
     // Parse failures are discarded because they may retain the raw input.
-    if let Some(redacted) = redacted_scp_like(raw) {
+    if let Some(redacted) = redacted_scp_like(raw, redacted_query_keys) {
         return redacted;
     }
     let Ok(parsed) = url::Url::parse(raw) else {
@@ -276,19 +272,8 @@ fn strip_userinfo(parsed: &mut url::Url) {
 
 fn sanitize_url(mut parsed: url::Url) -> String {
     strip_userinfo(&mut parsed);
-    let query_keys: Vec<String> = parsed
-        .query_pairs()
-        .map(|(key, _)| key.into_owned())
-        .collect();
-
-    if query_keys.is_empty() {
-        parsed.set_query(None);
-    } else {
-        parsed
-            .query_pairs_mut()
-            .clear()
-            .extend_pairs(query_keys.iter().map(|key| (key.as_str(), "REDACTED")));
-    }
+    let query = parsed.query().and_then(redacted_query_keys);
+    parsed.set_query(query.as_deref());
 
     // A URL fragment (`#...`) is exactly as capable of carrying a secret
     // as a query value (e.g. an OAuth implicit-grant `#access_token=...`,
@@ -301,6 +286,21 @@ fn sanitize_url(mut parsed: url::Url) -> String {
     }
 
     parsed.into()
+}
+
+/// Keeps only the (form-decoded) keys of a raw query, re-serialized with
+/// every value replaced by `REDACTED`. Returns `None` when the query has no
+/// pairs, so an empty or `&&`-only query is dropped entirely.
+fn redacted_query_keys(query: &str) -> Option<String> {
+    let mut keys = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(key, _)| key)
+        .peekable();
+    keys.peek()?;
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for key in keys {
+        serializer.append_pair(&key, "REDACTED");
+    }
+    Some(serializer.finish())
 }
 
 /// Renders a scp-like Git location (`[user@]host:path`) for diagnostics:
@@ -325,24 +325,54 @@ fn sanitize_url(mut parsed: url::Url) -> String {
 /// sequence into diagnostic output), every non-printable/control
 /// character is rendered through `escape_debug` (`\n`, `\r`, `\u{1b}`,
 /// ...) -- ordinary printable characters are shown decoded and untouched.
-fn redacted_scp_like(raw: &str) -> Option<String> {
+///
+/// `gix` also keeps everything after the host's `:` in `location.path`,
+/// including a `?query` and `#fragment`. They get the same treatment as a
+/// URL's: the path is split at the first `?` or `#`, the raw query is
+/// rendered by `render_query` (`None` drops it), and any fragment becomes
+/// `#REDACTED`. An `@` left in the path fails closed: scp-like syntax has no
+/// userinfo after the host, so it is indistinguishable from a misparsed
+/// `user:password@host:path` (which `gix` reads as host `user`). Percent
+/// sequences stay literal, matching the URL policy of showing paths as encoded.
+fn redacted_scp_like(
+    raw: &str,
+    render_query: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
     let location = gix_url::parse(raw).ok()?;
     if location.scheme != gix_url::Scheme::Ssh || !location.serialize_alternative_form {
         return None;
     }
 
-    let host: String = location
-        .host
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .flat_map(char::escape_debug)
-        .collect();
-    let path: String = String::from_utf8_lossy(location.path.as_ref())
-        .chars()
-        .flat_map(char::escape_debug)
-        .collect();
-    Some(format!("{host}:{path}"))
+    let escape = |text: &str| -> String { text.chars().flat_map(char::escape_debug).collect() };
+    let full_path = String::from_utf8_lossy(location.path.as_ref());
+    let (path, suffix) = full_path
+        .find(['?', '#'])
+        .map_or((&*full_path, ""), |at| full_path.split_at(at));
+    if path.contains('@') {
+        return Some(UNPARSEABLE_URL_PLACEHOLDER.to_string());
+    }
+    let (query, fragment) = match suffix.strip_prefix('?') {
+        Some(rest) => rest
+            .split_once('#')
+            .map_or((Some(rest), None), |(query, fragment)| {
+                (Some(query), Some(fragment))
+            }),
+        None => (None, suffix.strip_prefix('#')),
+    };
+
+    let mut shown = format!(
+        "{}:{}",
+        escape(location.host.as_deref().unwrap_or_default()),
+        escape(path)
+    );
+    if let Some(query) = query.and_then(render_query) {
+        shown.push('?');
+        shown.push_str(&escape(&query));
+    }
+    if fragment.is_some() {
+        shown.push_str("#REDACTED");
+    }
+    Some(shown)
 }
 
 #[cfg(test)]
@@ -426,6 +456,20 @@ mod tests {
                 "azblob://bucket/path?endpoint=${SCHEME}://${HOST}/${PATH}",
                 "azblob://bucket/path?endpoint=${SCHEME}://${HOST}/${PATH}",
             ),
+            // gix-url keeps an scp-like query/fragment inside `path`.
+            ("git@host:repo.git", "host:repo.git"),
+            ("git@host:repo?token=SECRET", "host:repo?token=REDACTED"),
+            (
+                "git@host:repo.git?token=SECRET&ok=1",
+                "host:repo.git?token=REDACTED&ok=REDACTED",
+            ),
+            ("host:repo#SECRET", "host:repo#REDACTED"),
+            (
+                "git@host:repo?token=SECRET&ref=${REF}#SECRET?x=SECRET",
+                "host:repo?token=REDACTED&ref=${REF}#REDACTED",
+            ),
+            ("git@host:repo?&&#SECRET", "host:repo#REDACTED"),
+            ("user:SECRET@host:repo", UNPARSEABLE_URL_PLACEHOLDER),
         ];
         for (input, expected) in cases {
             assert_eq!(render_remote_template(&input.into()).as_str(), expected);
@@ -554,6 +598,42 @@ mod tests {
                 input: "git@github.com:/acme/models.git",
                 must_not_contain: &["git@"],
                 must_contain: &["github.com:/acme/models.git"],
+            },
+            Case {
+                name: "scp-like git url query value is redacted",
+                input: "git@host:repo?token=SECRET",
+                must_not_contain: &["SECRET", "git@"],
+                must_contain: &["host:repo?token=REDACTED"],
+            },
+            Case {
+                name: "scp-like git url with several query values redacts each",
+                input: "git@host:repo.git?token=SECRET&ok=1",
+                must_not_contain: &["SECRET", "ok=1"],
+                must_contain: &["host:repo.git?token=REDACTED&ok=REDACTED"],
+            },
+            Case {
+                name: "scp-like git url fragment is redacted",
+                input: "host:repo#SECRET",
+                must_not_contain: &["SECRET"],
+                must_contain: &["host:repo#REDACTED"],
+            },
+            Case {
+                name: "scp-like git url query and fragment are redacted independently",
+                input: "git@host:repo.git?token=SECRET#SECRET?x=SECRET",
+                must_not_contain: &["SECRET", "x="],
+                must_contain: &["host:repo.git?token=REDACTED#REDACTED"],
+            },
+            Case {
+                name: "scp-like git url with only empty query pairs drops the query",
+                input: "host:repo?&&",
+                must_not_contain: &["?"],
+                must_contain: &["host:repo"],
+            },
+            Case {
+                name: "userinfo misparsed as an scp-like host fails closed",
+                input: "user:SECRET@host:repo",
+                must_not_contain: &["SECRET", "user"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
             },
             Case {
                 name: "malformed url with secret=hunter2 fails closed",

@@ -272,10 +272,9 @@ fn remote_status_progress_reports_selection_resolution_and_remote_checks() {
 /// the shared `RemoteStatus` handle exactly once per object it
 /// actually checks, so the task's final position must equal the
 /// exact number of unique objects checked -- never doubled by an
-/// additional `checking_remote.inc(window_len)` per flushed window.
-/// Repeated across several tiny window sizes so no window size can
-/// hide an accidental double-count that only a production-sized
-/// window would happen to mask.
+/// additional batch-sized increment. Repeated across several tiny
+/// in-flight limits so no limit can hide an accidental double-count that
+/// only a production-sized limit would happen to mask.
 #[test]
 fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     use gat_engine::ExecutionLimits;
@@ -292,10 +291,10 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     .unwrap();
 
     // Grow one repository between cases; each operation still checks the
-    // original number of objects across three full windows and a tail.
+    // three times the in-flight limit plus one object.
     let mut seeded = 0;
-    for window in [1usize, 2, 3, 5] {
-        let count = window * 3 + 1;
+    for in_flight in [1usize, 2, 3, 5] {
+        let count = in_flight * 3 + 1;
         let mut paths = Vec::new();
         for i in seeded..count {
             let path = format!("obj-{i}.bin");
@@ -305,7 +304,7 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         add(&repo, &paths, &NoopProgress).unwrap();
         seeded = count;
 
-        let limits = ExecutionLimits::for_test(window, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let config_loads_before = gat_engine::test_support::config_loads();
         let mut desired_op =
@@ -321,7 +320,7 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         let task = progress.only(ProgressOperation::RemoteStatus);
         assert_eq!(
             task.position, outcome.checked as u64,
-            "window size {window}: final position must equal the exact checked count, \
+            "in-flight limit {in_flight}: final position must equal the exact checked count, \
              never a multiple of it"
         );
         assert_eq!(
@@ -332,20 +331,20 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         assert_eq!(
             gat_engine::test_support::config_loads() - config_loads_before,
             1,
-            "window size {window}: one remote-status operation must load effective config once"
+            "in-flight limit {in_flight}: one remote-status operation must load effective config once"
         );
     }
 }
 
 /// An end-to-end `gat status --remote`,
 /// driven under deliberately tiny positive `ExecutionLimits` over a
-/// selection large enough to span several transfer-planning windows,
-/// with some objects present on the remote and some missing spread
-/// across window boundaries, must still report the exact correct
+/// selection several times the in-flight limit, with some objects present
+/// on the remote and some missing interleaved, must still report the exact
+/// correct
 /// missing set -- the same observable behavior a production-limits
 /// run produces.
 #[test]
-fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_windows() {
+fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_refills() {
     use gat_engine::ExecutionLimits;
 
     common::enter_remote_runtime!();
@@ -360,8 +359,8 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
     .unwrap();
 
     let limits = ExecutionLimits::tiny();
-    let window = limits.transfer.window.get();
-    let count = window * 2 + 1;
+    let in_flight = limits.transfer.in_flight.get();
+    let count = in_flight * 2 + 1;
     let mut paths = Vec::new();
     for i in 0..count {
         let path = format!("obj-{i}.bin");
@@ -373,8 +372,7 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
 
     // After the push, remove every other object's file straight from
     // the remote's storage directory, so "missing from remote"
-    // entries land on both sides of at least one window boundary
-    // rather than all being contiguous.
+    // entries are interleaved with present ones rather than contiguous.
     let expected_missing: std::collections::BTreeSet<usize> =
         (0..count).filter(|i| i % 2 != 0).collect();
     for i in &expected_missing {
@@ -415,13 +413,13 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_wi
         .collect();
     assert_eq!(
         reported_missing, expected_missing,
-        "the exact missing set must be correctly reported across every tiny-limits window"
+        "the exact missing set must be reported under tiny limits"
     );
 }
 
 /// The engine scheduler can report results out of input order (covered by
 /// its deterministic reversed-completion unit test). This command-level
-/// test covers the other half of the contract: a concurrent status window
+/// test covers the other half of the contract: a concurrent status check
 /// still emits `missing` in original selection order, never callback order.
 #[test]
 fn remote_status_missing_output_preserves_selection_order_regardless_of_presence_completion_order()
@@ -785,4 +783,39 @@ fn remote_status_explicit_name_overrides_both_paths_configured_routes() {
         0,
         "b.bin's configured route must never be opened when --remote override wins"
     );
+}
+
+/// An earlier object's presence failure takes precedence over a later walk
+/// failure, and an earlier walk failure over a later object's presence
+/// failure, at every in-flight limit.
+#[test]
+fn remote_status_reports_the_earlier_of_a_walk_and_a_presence_failure() {
+    common::enter_remote_runtime!();
+    let selection = Selection::root();
+    for in_flight in [1, 8] {
+        let status = |files: &[&str]| {
+            let fixture = common::precedence_repo(files);
+            let limits = gat_engine::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let mut desired =
+                DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                    .unwrap();
+            gat_command::test_support::remote_status_with_desired_operation(
+                &mut desired,
+                request(&selection, None, None),
+                &NoopProgress,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let error = status(&["a-bad.bin", "b-good.bin", "m-unrouted.bin"]);
+        assert!(
+            error.contains("bad") && !error.contains("m-unrouted.bin"),
+            "limit {in_flight}: {error}"
+        );
+        let error = status(&["b-good.bin", "m-unrouted.bin", "z-bad.bin"]);
+        assert!(
+            error.contains("m-unrouted.bin"),
+            "limit {in_flight}: {error}"
+        );
+    }
 }

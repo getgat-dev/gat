@@ -17,17 +17,12 @@ use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask,
 };
+use gat_engine::test_support::repository;
 use gat_engine::{GcError, GcFailureKind, GcOptions, Repository};
 use gat_io::{CacheRoot, LockStore, RemoteClient, RepositoryLayout, object_key_oid};
 
 fn cache_root(repo: &Repository) -> CacheRoot {
     gat_engine::test_support::cache_root(repo)
-}
-
-fn repository(root: &Path) -> Repository {
-    gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(root.to_path_buf())
 }
 
 #[test]

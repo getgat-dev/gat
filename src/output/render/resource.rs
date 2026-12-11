@@ -353,8 +353,8 @@ pub(super) fn render_mount(
                     UserLine::authored("` added, owning `"),
                     UserLine::gat_path(target),
                     UserLine::authored("` with "),
-                    UserLine::count(*entries),
-                    UserLine::authored(" tracked file(s)."),
+                    UserLine::counted(*entries, "tracked file", "tracked files"),
+                    UserLine::authored("."),
                 ]),
             )?;
             if let Some(route) = route {
@@ -376,10 +376,10 @@ pub(super) fn render_mount(
                     UserLine::authored("` updated, owning `"),
                     UserLine::gat_path(target),
                     UserLine::authored("` ("),
-                    UserLine::count(*removed),
-                    UserLine::authored(" tracked file(s) removed, "),
-                    UserLine::count(*added),
-                    UserLine::authored(" tracked file(s) written)."),
+                    UserLine::counted(*removed, "tracked file", "tracked files"),
+                    UserLine::authored(" removed, "),
+                    UserLine::counted(*added, "tracked file", "tracked files"),
+                    UserLine::authored(" written)."),
                 ]),
             )?;
             if let Some(route) = route {
@@ -399,8 +399,8 @@ pub(super) fn render_mount(
                     UserLine::authored("Removed mount `"),
                     UserLine::identifier(name.as_str()),
                     UserLine::authored("`; retained "),
-                    UserLine::count(*owned_rows),
-                    UserLine::authored(" owned tracked path(s) under `"),
+                    UserLine::counted(*owned_rows, "owned tracked path", "owned tracked paths"),
+                    UserLine::authored(" under `"),
                     UserLine::gat_path(target),
                     UserLine::authored("` as root-owned where not claimed by another mount."),
                 ])
@@ -409,8 +409,8 @@ pub(super) fn render_mount(
                     UserLine::authored("Removed mount `"),
                     UserLine::identifier(name.as_str()),
                     UserLine::authored("` and "),
-                    UserLine::count(*owned_rows),
-                    UserLine::authored(" owned tracked path(s) under `"),
+                    UserLine::counted(*owned_rows, "owned tracked path", "owned tracked paths"),
+                    UserLine::authored(" under `"),
                     UserLine::gat_path(target),
                     UserLine::authored("`."),
                 ])

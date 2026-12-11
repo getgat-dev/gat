@@ -21,6 +21,7 @@ use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Failure while opening and refreshing an unlocked desired-state session.
 #[derive(Debug, thiserror::Error)]
@@ -305,7 +306,11 @@ impl<'repo> DesiredStateSession<'repo> {
         Ok((reused, to_hash))
     }
 
-    /// Ingest worktree files in deterministic bounded windows.
+    /// Ingest worktree files in one parallel pass.
+    ///
+    /// On failure, hashing stops soon after and the error of the failing
+    /// file with the lowest input index is returned. Proofs of every file
+    /// ingested before that are still recorded.
     ///
     /// Cache-publication receipts are consumed here and never cross the I/O
     /// boundary. The caller supplies its operation-scoped cache client so
@@ -324,43 +329,68 @@ impl<'repo> DesiredStateSession<'repo> {
             cache.prepare_write()?;
         }
         let objects_dir = cache.objects_dir();
-        let mut entries = Vec::with_capacity(files.len());
-        for window in files.chunks(crate::cache::VERIFY_WINDOW) {
-            let results = window
-                .par_iter()
-                .map(|path| {
-                    let result = worktree::ingest_file(
-                        self.layout.root_path(),
-                        objects_dir,
-                        path,
-                        strategy,
-                        large_file_threshold,
-                    )?;
-                    progress.inc(1);
-                    Ok((
-                        PreparedMaterialization::new(
-                            Entry {
-                                path: path.clone(),
-                                oid: result.ingested.oid,
-                            },
-                            Some(result.proof),
-                        ),
-                        result.receipt,
-                    ))
-                })
-                .collect::<Vec<Result<_, MaterializationPreparationError>>>();
+        // The lowest input index known to have failed. Files after it are
+        // skipped, so hashing stops soon after a failure, while every file
+        // before it still runs: the reported error is always the
+        // lowest-index failure, independent of scheduling.
+        let first_failure = AtomicUsize::new(usize::MAX);
+        let results = files
+            .par_iter()
+            .enumerate()
+            .map(|(index, path)| {
+                if index > first_failure.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let result = worktree::ingest_file(
+                    self.layout.root_path(),
+                    objects_dir,
+                    path,
+                    strategy,
+                    large_file_threshold,
+                );
+                match result {
+                    Ok(result) => {
+                        progress.inc(1);
+                        Some(Ok((
+                            PreparedMaterialization::new(
+                                Entry {
+                                    path: path.clone(),
+                                    oid: result.ingested.oid,
+                                },
+                                Some(result.proof),
+                            ),
+                            result.receipt,
+                        )))
+                    }
+                    Err(error) => {
+                        first_failure.fetch_min(index, Ordering::Relaxed);
+                        Some(Err(error))
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
 
-            let mut receipts = Vec::new();
-            for result in results {
-                let (entry, receipt) = result?;
-                entries.push(entry);
-                receipts.push(receipt);
-            }
-            if !receipts.is_empty() {
-                cache.record_publications(&receipts);
+        let mut entries = Vec::with_capacity(results.len());
+        let mut receipts = Vec::with_capacity(results.len());
+        let mut failure = None;
+        for result in results.into_iter().flatten() {
+            match result {
+                Ok((entry, receipt)) => {
+                    entries.push(entry);
+                    receipts.push(receipt);
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(entries)
+        // Every successful file published its object, failure or not, so its
+        // proof is worth recording. `record_publications` bounds transactions.
+        cache.record_publications(&receipts);
+        match failure {
+            Some(error) => Err(error.into()),
+            None => Ok(entries),
+        }
     }
 
     /// Discover add candidates with one Git open and one streamed desired
@@ -1122,6 +1152,71 @@ mod tests {
         }
         session.record_published_materialized().unwrap();
         assert_eq!(session.store.load_all().unwrap().entries.len(), 2);
+    }
+
+    fn ingest(
+        temp: &tempfile::TempDir,
+        layout: &RepositoryLayout,
+        files: &[GatPath],
+    ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
+        let cache = CacheClient::open(temp.path().join("objects"));
+        DesiredStateSession::open(layout)
+            .unwrap()
+            .ingest_materializations(
+                &cache,
+                files,
+                crate::cache::DEFAULT_INGEST_STRATEGY,
+                u64::MAX,
+                &gat_core::progress::WorkProgress::default(),
+            )
+    }
+
+    #[test]
+    fn ingest_returns_entries_in_input_order_and_records_every_proof() {
+        let (temp, layout) = layout();
+        let files = (0..64)
+            .map(|i| {
+                let path = format!("file-{i:02}");
+                std::fs::write(temp.path().join(&path), format!("payload-{i}")).unwrap();
+                gp(&path)
+            })
+            .collect::<Vec<_>>();
+
+        let before = crate::cache::proof_test_support::snapshot();
+        let entries = ingest(&temp, &layout, &files).unwrap();
+        let after = crate::cache::proof_test_support::snapshot();
+
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.entry().path.clone())
+                .collect::<Vec<_>>(),
+            files
+        );
+        assert_eq!(after.proof_mutation_rows - before.proof_mutation_rows, 64);
+    }
+
+    #[test]
+    fn ingest_reports_the_lowest_index_failure_and_records_earlier_proofs() {
+        let (temp, layout) = layout();
+        let files = (0..200)
+            .map(|i| {
+                let path = format!("file-{i:03}");
+                if i != 37 && i != 150 {
+                    std::fs::write(temp.path().join(&path), format!("payload-{i}")).unwrap();
+                }
+                gp(&path)
+            })
+            .collect::<Vec<_>>();
+
+        let before = crate::cache::proof_test_support::snapshot();
+        let error = ingest(&temp, &layout, &files).unwrap_err();
+        let after = crate::cache::proof_test_support::snapshot();
+
+        let message = format!("{error:?}");
+        assert!(message.contains("file-037"), "{message}");
+        assert!(!message.contains("file-150"), "{message}");
+        assert!(after.proof_mutation_rows - before.proof_mutation_rows >= 37);
     }
 
     #[test]

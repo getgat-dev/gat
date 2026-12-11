@@ -85,10 +85,14 @@ fn render_gc(
                 UserLine::compose([
                     UserLine::authored(verb),
                     UserLine::authored(" "),
-                    UserLine::count(outcome.deleted),
-                    UserLine::authored(" object(s) despite an incomplete keep set; "),
-                    UserLine::count(outcome.incomplete_repositories),
-                    UserLine::authored(" additional repository(s) could not be inspected."),
+                    UserLine::counted(outcome.deleted, "object", "objects"),
+                    UserLine::authored(" despite an incomplete keep set; "),
+                    UserLine::counted(
+                        outcome.incomplete_repositories,
+                        "additional repository",
+                        "additional repositories",
+                    ),
+                    UserLine::authored(" could not be inspected."),
                 ]),
             )
         } else {
@@ -96,12 +100,16 @@ fn render_gc(
                 rows::MessageKind::Caution,
                 UserLine::compose([
                     UserLine::authored(
-                        "Keep set incomplete: 0 object(s) are provably collectible, and ",
+                        "Keep set incomplete: no objects are provably collectible, leaving ",
                     ),
-                    UserLine::count(outcome.uncertain),
-                    UserLine::authored(" object(s) remain uncertain because "),
-                    UserLine::count(outcome.incomplete_repositories),
-                    UserLine::authored(" additional repository(s) could not be inspected."),
+                    UserLine::counted(outcome.uncertain, "uncertain object", "uncertain objects"),
+                    UserLine::authored(" because "),
+                    UserLine::counted(
+                        outcome.incomplete_repositories,
+                        "additional repository",
+                        "additional repositories",
+                    ),
+                    UserLine::authored(" could not be inspected."),
                 ]),
             )
         }
@@ -110,8 +118,12 @@ fn render_gc(
             rows::MessageKind::Action,
             UserLine::compose([
                 UserLine::authored("Would delete "),
-                UserLine::count(outcome.deleted),
-                UserLine::authored(" unreferenced object(s)."),
+                UserLine::counted(
+                    outcome.deleted,
+                    "unreferenced object",
+                    "unreferenced objects",
+                ),
+                UserLine::authored("."),
             ]),
         )
     } else {
@@ -119,16 +131,20 @@ fn render_gc(
             rows::MessageKind::Success,
             UserLine::compose([
                 UserLine::authored("Deleted "),
-                UserLine::count(outcome.deleted),
-                UserLine::authored(" unreferenced object(s)."),
+                UserLine::counted(
+                    outcome.deleted,
+                    "unreferenced object",
+                    "unreferenced objects",
+                ),
+                UserLine::authored("."),
             ]),
         )
     };
     render_message(output, &message)
 }
 
-/// Composes `<count><suffix>` (e.g. `24 file(s)`), the shared shape for
-/// count-style summaries, footers and headings.
+/// Composes `<count><suffix>` for a suffix that does not inflect with the
+/// count (e.g. `24 fetched`); nouns go through [`UserLine::counted`].
 fn count_line(count: usize, suffix: &'static str) -> UserLine {
     UserLine::compose([UserLine::count(count), UserLine::authored(suffix)])
 }

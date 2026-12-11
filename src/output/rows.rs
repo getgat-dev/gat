@@ -95,12 +95,6 @@ impl RowDetail {
         }
     }
 
-    /// Full approved text for test assertions; renderers use `display_line()`.
-    #[cfg(test)]
-    pub(crate) const fn as_str(&self) -> &str {
-        self.rendered.as_str()
-    }
-
     /// The approved [`UserLine`] itself, for renderers that must carry
     /// the type guarantee all the way to the terminal instead of
     /// unwrapping to `&str` early.
@@ -272,7 +266,7 @@ mod tests {
             ]
         );
         for detail in [direct, composed] {
-            assert!(!detail.as_str().contains(SENTINEL));
+            assert!(!detail.line().as_str().contains(SENTINEL));
         }
     }
 
@@ -303,8 +297,8 @@ mod tests {
             DistinctiveTechnicalError(SENTINEL),
         );
         let detail = RowDetail::composed("desired (", problem, ")");
-        assert!(!detail.as_str().contains(SENTINEL));
-        assert_eq!(detail.as_str(), "desired (disk unreadable)");
+        assert!(!detail.line().as_str().contains(SENTINEL));
+        assert_eq!(detail.line().as_str(), "desired (disk unreadable)");
     }
 
     #[test]
@@ -318,10 +312,10 @@ mod tests {
             UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m: "),
         ]);
         let detail = RowDetail::composed(prefix, problem, "");
-        assert!(!detail.as_str().contains('\x1b'));
-        assert!(!detail.as_str().contains(SENTINEL));
+        assert!(!detail.line().as_str().contains('\x1b'));
+        assert!(!detail.line().as_str().contains(SENTINEL));
         assert_eq!(
-            detail.as_str(),
+            detail.line().as_str(),
             "repair of object abc123 failed: \\u{1b}[31minjected\\u{1b}[0m: object corrupt"
         );
     }

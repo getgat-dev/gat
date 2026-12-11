@@ -1,4 +1,4 @@
-//! Bounded current- and history-aware fetch orchestration.
+//! Streaming current- and history-aware fetch orchestration.
 
 use super::selection::{self, ResolvedSelection};
 use super::transfer_routes::TransferRoutes;
@@ -7,17 +7,16 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
-    ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
-    ProgressUnit,
+    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadOutcome, EffectivePathPolicy, HistoryError, Operation,
-    ProgressUpdates, ReceiveError, ReceiveObject, RemoteCatalog, RemoteCatalogError, RemoteId,
-    RemoteSessionError, Repository, SelectedObject, SelectionOperation, StreamingWindow,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, Downloader, HistoryError, Operation, ProgressUpdates, ReceiveError,
+    ReceiveObject, RemoteCatalog, RemoteCatalogError, RemoteId, RemoteSessionError, Repository,
+    SelectedObject, SelectionOperation, UnknownRemoteOverrideError, visit_current_state_objects,
+    visit_history_objects,
 };
-use std::num::NonZeroUsize;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
 pub enum FetchSource<'a> {
@@ -140,24 +139,34 @@ pub fn fetch_with_desired_operation(
     let task = fetching.handle();
     task.set_activity(ProgressActivity::selection_or_state(history.is_some()));
 
-    let mut downloads =
-        WindowedDownloads::new(operation.limits().transfer.window, request.remote, task);
-    let mut visit = |object: SelectedObject| -> Result<(), FetchError> {
-        downloads.record(&mut operation, object)
+    // The downloader borrows the operation; scope it so the borrow ends
+    // before the final remote validation.
+    let (walked, downloader, saw_any) = {
+        let mut downloads = Downloads::new(
+            operation.downloader(ProgressUpdates::new(task)),
+            request.remote,
+        );
+        let mut walk = || -> Result<bool, FetchError> {
+            if include_current {
+                visit_current_state_objects(desired_view, &selection, |object| {
+                    downloads.record(object)
+                })?;
+            }
+            history.map_or(Ok(false), |history| {
+                visit_history_objects(repo, history, &selection, |object| downloads.record(object))
+            })
+        };
+        let walked = walk();
+        (walked, downloads.downloader, !downloads.seen.is_empty())
     };
-
-    if include_current {
-        visit_current_state_objects(desired_view, &selection, &mut visit)?;
-    }
-    let shallow = if let Some(history) = history {
-        visit_history_objects(repo, history, &selection, &mut visit)?
-    } else {
-        false
-    };
-
-    let saw_any = downloads.unique_count() > 0;
-    let fetched = downloads.finish(&mut operation)?;
+    // A failed downloader ended the walk with its failure. Otherwise drain
+    // started downloads even when the walk failed: an earlier object's
+    // download failure takes precedence over a later walk failure.
+    // Progress ends on every path once the pipeline drained.
+    let finished = downloader.map(Downloader::finish).transpose();
     fetching.finish();
+    let fetched = finished?.map_or(0, |outcome| outcome.downloaded);
+    let shallow = walked?;
 
     if !saw_any && let Some(name) = request.remote {
         validate_remote_override(&operation, name)?;
@@ -173,7 +182,7 @@ pub fn fetch_with_desired_operation(
 /// Resolves and validates an explicit `--remote` override without opening it,
 /// so an unknown or unusable name fails even when nothing is transferred.
 pub(crate) fn validate_remote_override(
-    operation: &impl DownloadAccess,
+    operation: &impl RemoteValidation,
     name: &RemoteName,
 ) -> Result<(), FetchError> {
     let id = operation.remotes_catalog().resolve(Some(name))?;
@@ -184,7 +193,7 @@ pub(crate) fn validate_remote_override(
 /// Fetches exactly `objects` through an operation the caller already holds:
 /// deduplicated by OID, routed by each object's first path (or `remote`), and
 /// downloaded only where the cache lacks a valid copy. No remote is opened
-/// when every object is already cached. Windows completed before a failure
+/// when every object is already cached. Objects received before a failure
 /// stay cached.
 pub(crate) fn fetch_objects(
     operation: &mut Operation<'_>,
@@ -197,167 +206,86 @@ pub(crate) fn fetch_objects(
         ProgressUnit::Objects,
         Some(objects.len() as u64),
     ));
-    let mut downloads = WindowedDownloads::new(
-        operation.limits().transfer.window,
+    let mut downloads = Downloads::new(
+        operation.downloader(ProgressUpdates::new(fetching.handle())),
         remote,
-        fetching.handle(),
     );
-    let result = objects
-        .iter()
-        .try_for_each(|(path, oid)| {
-            downloads.record(
-                operation,
-                SelectedObject {
-                    oid: *oid,
-                    representative_path: path.clone(),
-                },
-            )
+    let walked = objects.iter().try_for_each(|(path, oid)| {
+        downloads.record(SelectedObject {
+            oid: *oid,
+            representative_path: path.clone(),
         })
-        .and_then(|()| downloads.finish(operation).map(drop));
+    });
+    // Progress ends on every path once the pipeline drained.
+    let finished = downloads.downloader.map(Downloader::finish).transpose();
     fetching.finish();
-    result
+    finished?;
+    walked
 }
 
-/// Transfer access shared by a full operation and desired-state selection.
-pub(crate) trait DownloadAccess {
-    fn policy(&self) -> &EffectivePathPolicy;
+/// Remote validation shared by a full operation and desired-state selection.
+pub(crate) trait RemoteValidation {
     fn remotes_catalog(&self) -> &RemoteCatalog;
     fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError>;
-    fn download_window(
-        &mut self,
-        objects: &[ReceiveObject],
-        progress: &mut ProgressUpdates,
-    ) -> Result<DownloadOutcome, ReceiveError>;
 }
 
-impl DownloadAccess for Operation<'_> {
-    fn policy(&self) -> &EffectivePathPolicy {
-        Operation::policy(self)
-    }
+impl RemoteValidation for Operation<'_> {
     fn remotes_catalog(&self) -> &RemoteCatalog {
         Operation::remotes_catalog(self)
     }
     fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
         Operation::validate_remote(self, id)
     }
-    fn download_window(
-        &mut self,
-        objects: &[ReceiveObject],
-        progress: &mut ProgressUpdates,
-    ) -> Result<DownloadOutcome, ReceiveError> {
-        Operation::download_window(self, objects, progress)
-    }
 }
 
-impl DownloadAccess for SelectionOperation<'_, '_> {
-    fn policy(&self) -> &EffectivePathPolicy {
-        SelectionOperation::policy(self)
-    }
+impl RemoteValidation for SelectionOperation<'_, '_> {
     fn remotes_catalog(&self) -> &RemoteCatalog {
         SelectionOperation::remotes_catalog(self)
     }
     fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
         SelectionOperation::validate_remote(self, id)
     }
-    fn download_window(
-        &mut self,
-        objects: &[ReceiveObject],
-        progress: &mut ProgressUpdates,
-    ) -> Result<DownloadOutcome, ReceiveError> {
-        SelectionOperation::download_window(self, objects, progress)
-    }
 }
 
-/// Streams objects into bounded, globally deduplicated download windows.
-struct WindowedDownloads<'a> {
-    window: StreamingWindow<Oid, SelectedObject>,
+/// Routes and globally deduplicates streamed objects into one downloader.
+struct Downloads<'op, 'a> {
+    /// Taken while admitting; absent once a failed download ended the walk.
+    downloader: Option<Downloader<'op>>,
+    routing: gat_engine::Routing<'op>,
     routes: TransferRoutes<'a>,
-    downloads: Vec<ReceiveObject>,
-    progress: ProgressUpdates,
-    fetched: usize,
+    seen: HashSet<Oid>,
 }
 
-impl<'a> WindowedDownloads<'a> {
-    fn new(window: NonZeroUsize, remote: Option<&'a RemoteName>, task: ProgressHandle) -> Self {
+impl<'op, 'a> Downloads<'op, 'a> {
+    fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
         Self {
-            window: StreamingWindow::new(window),
+            routing: downloader.routing(),
+            downloader: Some(downloader),
             routes: TransferRoutes::new(remote),
-            downloads: Vec::new(),
-            progress: ProgressUpdates::new(task),
-            fetched: 0,
+            seen: HashSet::new(),
         }
     }
 
-    fn record(
-        &mut self,
-        operation: &mut impl DownloadAccess,
-        object: SelectedObject,
-    ) -> Result<(), FetchError> {
-        let Self {
-            window,
-            routes,
-            downloads,
-            progress,
-            fetched,
-        } = self;
-        window.record(
-            object.oid,
-            || object,
-            |batch| download_batch(operation, routes, downloads, progress, fetched, batch),
-        )
-    }
-
-    fn unique_count(&self) -> usize {
-        self.window.unique_count()
-    }
-
-    /// Downloads the final partial window and returns the total fetched.
-    fn finish(self, operation: &mut impl DownloadAccess) -> Result<usize, FetchError> {
-        let Self {
-            window,
-            mut routes,
-            mut downloads,
-            mut progress,
-            mut fetched,
-        } = self;
-        window.finish(|batch| {
-            download_batch(
-                operation,
-                &mut routes,
-                &mut downloads,
-                &mut progress,
-                &mut fetched,
-                batch,
-            )
-        })?;
-        Ok(fetched)
-    }
-}
-
-fn download_batch(
-    operation: &mut impl DownloadAccess,
-    routes: &mut TransferRoutes<'_>,
-    downloads: &mut Vec<ReceiveObject>,
-    progress: &mut ProgressUpdates,
-    fetched: &mut usize,
-    batch: gat_engine::WindowBatch<'_, SelectedObject>,
-) -> Result<(), FetchError> {
-    downloads.clear();
-    downloads.reserve(batch.as_slice().len());
-    for object in batch.drain() {
-        let remote = routes.resolve::<FetchError>(
-            operation.policy(),
-            operation.remotes_catalog(),
+    fn record(&mut self, object: SelectedObject) -> Result<(), FetchError> {
+        if !self.seen.insert(object.oid) {
+            return Ok(());
+        }
+        let remote = self.routes.resolve::<FetchError>(
+            self.routing.policy,
+            self.routing.remotes_catalog,
             &object.representative_path,
         )?;
-        downloads.push(ReceiveObject::new(
+        let downloader = self
+            .downloader
+            .take()
+            .expect("a failed download ends the walk");
+        self.downloader = Some(downloader.download(ReceiveObject::new(
             object.oid,
             object.representative_path,
             remote,
-        ));
+        ))?);
+        Ok(())
     }
-    *fetched += operation.download_window(downloads, progress)?.downloaded;
-    Ok(())
 }
 
 impl From<gat_engine::RepositoryError> for FetchError {

@@ -677,21 +677,3 @@ fn track_exclude_edit(
         _ => *edit = None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A failed or unenumerable publication forgets the baseline together
-    /// with the delta, so no later sync edits a block it cannot describe.
-    #[test]
-    fn unknown_publication_forgets_the_exclude_edit() {
-        let mut edit = Some(crate::excludes::ExcludeEdit::from_baseline([1; 32]));
-        track_exclude_edit(&mut edit, true, |edit| {
-            edit.insert([GatPath::parse_canonical("a").unwrap()]);
-        });
-        assert!(edit.is_some());
-        track_exclude_edit(&mut edit, false, |_| unreachable!());
-        assert!(edit.is_none());
-    }
-}

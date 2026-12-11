@@ -623,10 +623,11 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::plan::plan;
-    use super::test_fixtures::{repo_at, track};
+    use super::test_fixtures::track;
     use super::*;
     use crate::repository_mutation::load_materialized_for_test;
     use crate::test_harness::git_repo;
+    use crate::test_harness::repository;
     use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
     use std::path::Path;
@@ -647,7 +648,7 @@ mod tests {
     #[test]
     fn sync_dry_run_never_creates_the_materialized_state_database() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
 
         let outcome = sync(
@@ -678,7 +679,7 @@ mod tests {
     #[test]
     fn sync_dry_run_reads_but_never_mutates_an_existing_materialized_state_database() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let database = tmp.path().join(".gat/state/state.sqlite3");
@@ -711,7 +712,7 @@ mod tests {
     #[test]
     fn repeated_sync_is_a_no_op() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
 
@@ -729,7 +730,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -768,7 +769,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -814,7 +815,7 @@ mod tests {
     #[test]
     fn trust_state_is_downgraded_to_validate_while_validation_required_is_set() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -867,7 +868,7 @@ mod tests {
     #[test]
     fn standalone_planning_does_not_create_the_materialized_ledger() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "file.bin", b"data");
         assert!(StateStore::open_if_exists(repo.layout()).unwrap().is_none());
         let planned = plan(
@@ -891,7 +892,7 @@ mod tests {
     #[test]
     fn a_full_validated_sync_clears_the_validation_required_flag() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -918,7 +919,7 @@ mod tests {
     #[test]
     fn clean_sync_records_an_exclude_fingerprint_matching_current_desired_state() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
 
         sync(&repo, &trust_state_opts()).unwrap();
@@ -953,7 +954,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
 
@@ -974,7 +975,7 @@ mod tests {
     #[test]
     fn sync_regenerates_excludes_after_ignore_patterns_change_alone() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "data/a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let before = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1003,7 +1004,7 @@ mod tests {
     #[test]
     fn sync_rewrites_info_exclude_after_it_was_deleted_between_clean_syncs() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let exclude_path = tmp.path().join(".git/info/exclude");
@@ -1024,7 +1025,7 @@ mod tests {
     #[test]
     fn sync_repairs_an_externally_modified_managed_block() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
         let exclude_path = tmp.path().join(".git/info/exclude");
@@ -1043,7 +1044,7 @@ mod tests {
     #[test]
     fn concurrent_sync_attempts_do_not_corrupt_state() {
         let tmp = git_repo();
-        let repo = std::sync::Arc::new(repo_at(&tmp));
+        let repo = std::sync::Arc::new(repository(tmp.path()));
         for i in 0..20 {
             track(
                 &repo,
@@ -1134,7 +1135,7 @@ mod tests {
     #[test]
     fn fresh_sync_beyond_one_dirty_chunk_materializes_every_path() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let dirty_window = 3;
         limits.sync.dirty_window = std::num::NonZeroUsize::new(dirty_window).unwrap();
@@ -1181,7 +1182,7 @@ mod tests {
     #[test]
     fn planner_failure_flushes_mutations_from_an_earlier_window() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         track(&repo, "a.bin", b"first");
         let second = track(&repo, "z.bin", b"second");
         let object = repo
@@ -1225,7 +1226,7 @@ mod tests {
     #[test]
     fn sync_dirty_window_and_merge_window_tune_independently_under_trust_state() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(3).unwrap();
         limits.sync.merge_window = std::num::NonZeroUsize::new(11).unwrap();
@@ -1261,7 +1262,7 @@ mod tests {
     #[test]
     fn sync_dirty_window_high_water_never_exceeds_the_configured_window() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(4).unwrap();
         let count = limits.sync.dirty_window.get() * 5 + 1;
@@ -1291,7 +1292,7 @@ mod tests {
     #[test]
     fn sync_dirty_window_and_merge_window_tune_independently_under_validate() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         limits.sync.dirty_window = std::num::NonZeroUsize::new(11).unwrap();
         limits.sync.merge_window = std::num::NonZeroUsize::new(3).unwrap();
@@ -1322,7 +1323,7 @@ mod tests {
     #[test]
     fn fresh_validated_sync_beyond_one_merge_batch_materializes_every_path() {
         let tmp = git_repo();
-        let repo = repo_at(&tmp);
+        let repo = repository(tmp.path());
         let mut limits = crate::limits::ExecutionLimits::tiny();
         let merge_window = 3;
         limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();

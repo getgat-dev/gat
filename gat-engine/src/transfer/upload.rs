@@ -42,7 +42,7 @@ pub enum FileUploadFailure {
     Published,
 }
 
-/// Everything one bounded upload window can fail with.
+/// Everything an upload can fail with.
 #[derive(Debug)]
 pub enum UploadError {
     Identity(crate::RemoteIdentityError),
@@ -396,6 +396,7 @@ impl PreparedUpload {
             .map_or(0, PreparedWrite::buffer_bytes)
     }
 
+    #[cfg(test)]
     pub(crate) const fn index(&self) -> usize {
         self.result_index
     }
@@ -565,7 +566,9 @@ async fn upload_bytes(
     }
     .await;
     if let Err(primary) = result {
-        // The coordinator drains this future; the writer remains owned until cleanup finishes.
+        // Coordinators drain spawned uploads, so the writer stays owned until
+        // cleanup finishes. Only a task aborted while a panic unwinds the
+        // coordinator skips `abort`, leaving the remote's partial write to it.
         return match writer.abort().await {
             Ok(()) => Err(primary),
             Err(cleanup) => Err(WorkerError::Cleanup {

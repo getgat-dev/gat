@@ -29,6 +29,19 @@ pub(super) fn unknown_remote_diagnostic(name: &str) -> Diagnostic {
     ]))
 }
 
+/// No remote is configured for the operation, neither by route nor default.
+pub(super) fn no_remote_configured_diagnostic() -> Diagnostic {
+    Diagnostic::new(ErrorCode::RemoteNotConfigured, "No remote configured").with_hint(
+        UserLine::compose([
+            UserLine::authored("Run "),
+            UserLine::authored("`gat remote add <name> <url>`").unbroken(),
+            UserLine::authored(", or choose an already-configured remote with "),
+            UserLine::authored("`gat remote default <name>`").unbroken(),
+            UserLine::authored("."),
+        ]),
+    )
+}
+
 /// `remotes.default` names a remote that no configuration scope defines.
 pub(super) fn unknown_default_remote(name: &str) -> Failure {
     Failure::expected(
@@ -48,14 +61,9 @@ impl From<RemoteCatalogError> for Failure {
             RemoteCatalogError::Identity(source) => source.into(),
             RemoteCatalogError::UnknownOverride(source) => source.into(),
             RemoteCatalogError::UnknownDefault { name } => unknown_default_remote(&name),
-            RemoteCatalogError::NoRemoteConfigured => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "No remote configured").with_hint(
-                    UserLine::compose([
-                        UserLine::authored("run "),
-                        UserLine::authored("`gat remote add <name> <url>`").unbroken(),
-                    ]),
-                ),
-            ),
+            RemoteCatalogError::NoRemoteConfigured => {
+                Self::expected(no_remote_configured_diagnostic())
+            }
         }
     }
 }

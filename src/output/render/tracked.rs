@@ -1,7 +1,7 @@
 //! Tracked-file reports: `add`, `rm`, `status`, `diff` and `ls-files`.
 
 use super::resource::resource_heading;
-use super::{count_line, no_changes_summary, render_scope_note, selection_scope_note};
+use super::{no_changes_summary, render_scope_note, selection_scope_note};
 use crate::output::list::{render_paths, render_projected_rows};
 use crate::output::rows;
 use crate::output::rows::RowDetail;
@@ -18,7 +18,7 @@ pub(super) fn render_added(
         output,
         Stream::Stdout,
         &UserLine::authored("Added"),
-        &count_line(outcome.added_count, " file(s)"),
+        &UserLine::counted(outcome.added_count, "file", "files"),
     )?;
     let mut eligible = outcome
         .rows
@@ -34,7 +34,7 @@ pub(super) fn render_added(
             Some(count) => rows::ListRow::with_metadata(
                 rows::ListStatus::Added,
                 path,
-                RowDetail::message(count_line(count, " file(s)")),
+                RowDetail::message(UserLine::counted(count, "file", "files")),
             ),
             None => rows::ListRow::new(rows::ListStatus::Added, path),
         }
@@ -45,7 +45,7 @@ pub(super) fn render_added(
     ui::list_footer(
         output,
         Stream::Stdout,
-        &count_line(outcome.added_count, " file(s)"),
+        &UserLine::counted(outcome.added_count, "file", "files"),
     )?;
     Ok(())
 }
@@ -67,7 +67,8 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
         if exclusion.files != 0 {
             hints.push(UserLine::compose([
                 UserLine::authored("Skipped "),
-                count_line(exclusion.files, " file(s) "),
+                UserLine::counted(exclusion.files, "file", "files"),
+                UserLine::authored(" "),
                 UserLine::authored(reason),
                 UserLine::authored("."),
             ]));
@@ -80,14 +81,8 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
                 } else {
                     "Skipped "
                 }),
-                count_line(
-                    exclusion.directories,
-                    if exclusion.directories == 1 {
-                        " directory "
-                    } else {
-                        " directories "
-                    },
-                ),
+                UserLine::counted(exclusion.directories, "directory", "directories"),
+                UserLine::authored(" "),
                 UserLine::authored(reason),
                 UserLine::authored(if git_ignored {
                     " for additional files (may contain matches)."
@@ -120,7 +115,7 @@ pub(super) fn render_removed(
         output,
         Stream::Stdout,
         &UserLine::authored("Removed"),
-        &count_line(outcome.paths.len(), " file(s)"),
+        &UserLine::counted(outcome.paths.len(), "file", "files"),
     )?;
     if !outcome.paths.is_empty() {
         ui::section(output, Stream::Stdout)?;
@@ -136,7 +131,7 @@ pub(super) fn render_removed(
     ui::list_footer(
         output,
         Stream::Stdout,
-        &count_line(outcome.paths.len(), " file(s)"),
+        &UserLine::counted(outcome.paths.len(), "file", "files"),
     )?;
     Ok(())
 }
@@ -174,7 +169,7 @@ pub(super) fn render_status(
             output,
             Stream::Stdout,
             &UserLine::authored("Gat lock"),
-            &count_line(changes, " change(s)"),
+            &UserLine::counted(changes, "change", "changes"),
         )
     } else {
         ui::success_heading(
@@ -206,8 +201,9 @@ pub(super) fn render_status(
 
 fn changes_footer(changes: usize, files: usize) -> UserLine {
     UserLine::compose([
-        count_line(changes, " change(s) across "),
-        count_line(files, " file(s)"),
+        UserLine::counted(changes, "change", "changes"),
+        UserLine::authored(" across "),
+        UserLine::counted(files, "file", "files"),
     ])
 }
 
@@ -297,7 +293,7 @@ pub(super) fn render_diff(
         output,
         Stream::Stdout,
         &label,
-        &count_line(rows.len(), " change(s)"),
+        &UserLine::counted(rows.len(), "change", "changes"),
     )?;
     ui::section(output, Stream::Stdout)?;
     render_projected_rows(output, rows.iter(), Stream::Stdout, |row| {
@@ -364,7 +360,11 @@ pub(super) fn render_listed_files(
     hints.extend(selection_scope_note(scope));
     ui::hints(output, Stream::Stdout, &hints)?;
     ui::section(output, Stream::Stdout)?;
-    ui::list_footer(output, Stream::Stdout, &count_line(total, " file(s)"))?;
+    ui::list_footer(
+        output,
+        Stream::Stdout,
+        &UserLine::counted(total, "file", "files"),
+    )?;
     Ok(())
 }
 
@@ -372,7 +372,7 @@ pub(super) fn render_listed_files(
 mod tests {
     use super::*;
     use crate::app::Outcome;
-    use crate::output::list::render_rows;
+    use crate::output::list::render_projected_rows;
     use crate::output::render::render;
     use gat_core::lexical_path::GatPath;
 
@@ -411,7 +411,7 @@ mod tests {
         assert!(hints.iter().all(|line| line.starts_with("\x1b[2mhint:")));
         assert_eq!(
             crate::output::strip_ansi(&styled),
-            "✓ Added: 0 file(s)\n\nhint: Skipped 1000 file(s) ignored by Git.\nhint: Use --force to include ignored files.\n\n0 file(s)\n"
+            "✓ Added: 0 files\n\nhint: Skipped 1000 files ignored by Git.\nhint: Use --force to include ignored files.\n\n0 files\n"
         );
     }
 
@@ -526,11 +526,11 @@ mod tests {
                     added_count: 1,
                     exclusions: Vec::new(),
                 }),
-                "✓ Added: 1 file(s)\n\nA  data.bin\n\n1 file(s)\n",
+                "✓ Added: 1 file\n\nA  data.bin\n\n1 file\n",
             ),
             (
                 Outcome::Removed(gat_command::RemoveOutcome { paths: vec![path] }),
-                "✓ Removed: 1 file(s)\n\nD  data.bin\n\n1 file(s)\n",
+                "✓ Removed: 1 file\n\nD  data.bin\n\n1 file\n",
             ),
             (
                 Outcome::Added(gat_command::AddOutcome {
@@ -538,11 +538,11 @@ mod tests {
                     added_count: 0,
                     exclusions: Vec::new(),
                 }),
-                "✓ Added: 0 file(s)\n\nhint: No eligible files found.\n\n0 file(s)\n",
+                "✓ Added: 0 files\n\nhint: No eligible files found.\n\n0 files\n",
             ),
             (
                 Outcome::Removed(gat_command::RemoveOutcome { paths: Vec::new() }),
-                "✓ Removed: 0 file(s)\n\n0 file(s)\n",
+                "✓ Removed: 0 files\n\n0 files\n",
             ),
         ] {
             let mut stdout = Vec::new();
@@ -593,7 +593,7 @@ mod tests {
         assert!(text.contains("(... 6 more rows)"));
         assert!(!text.contains("file-24.bin"));
         assert_eq!(text.matches("Run `gat fetch`").count(), 1);
-        assert!(text.ends_with("3 change(s) across 25 file(s)\n"));
+        assert!(text.ends_with("3 changes across 25 files\n"));
     }
 
     #[test]
@@ -685,10 +685,11 @@ mod tests {
                 mount: Some("models".into()),
             });
             let mut stdout = Vec::new();
-            render_rows(
+            render_projected_rows(
                 &mut Output::new(&mut stdout, &mut Vec::new()),
-                &[row],
+                std::iter::once(row),
                 Stream::Stdout,
+                |row| row,
             )
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();

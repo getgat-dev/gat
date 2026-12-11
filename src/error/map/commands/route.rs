@@ -40,3 +40,40 @@ impl From<RouteError> for Failure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::{ErrorCode, Failure};
+
+    const SENTINEL: &str = "SENTINEL-route-technical";
+
+    fn io() -> std::io::Error {
+        std::io::Error::other(SENTINEL)
+    }
+
+    #[test]
+    fn repository_source_hides_its_technical_text_but_retains_it() {
+        let failure = Failure::from(gat_command::RouteError::Repository(Box::new(
+            gat_engine::RepositoryError::CurrentDirectory(io()),
+        )));
+        assert_eq!(
+            failure.diagnostic().code(),
+            ErrorCode::FilesystemUnavailable
+        );
+        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    #[test]
+    fn unknown_remote_shares_the_catalog_wording() {
+        let failure = Failure::from(gat_command::RouteError::UnknownRemote {
+            remote: gat_core::name::RemoteName::from_string("origin".to_string()),
+        });
+        let expected = super::super::super::remote_catalog::unknown_remote_diagnostic("origin");
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), expected.code());
+        assert_eq!(diagnostic.summary(), expected.summary());
+        assert_eq!(diagnostic.subject(), Some("origin"));
+        assert_eq!(diagnostic.hints(), expected.hints());
+    }
+}

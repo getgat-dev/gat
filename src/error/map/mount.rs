@@ -30,3 +30,36 @@ pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic 
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+
+    #[test]
+    fn workflow_sources_hide_their_technical_text_but_retain_it() {
+        const SENTINEL: &str = "SENTINEL-mount-workflow-technical";
+        let source = || -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::other(SENTINEL))
+        };
+        let cases = [
+            (
+                MountWorkflowError::ReadJournal { source: source() },
+                ErrorCode::RepairRequired,
+            ),
+            (
+                MountWorkflowError::WriteJournal { source: source() },
+                ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountWorkflowError::ReplayRows { source: source() },
+                ErrorCode::FilesystemUnavailable,
+            ),
+        ];
+        for (error, expected) in cases {
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), expected);
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
+    }
+}

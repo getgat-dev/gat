@@ -63,7 +63,7 @@ impl ConfigScopeArgs {
 ///
 /// Two independent questions, deliberately kept separate:
 ///
-/// - **Scope** -- *which commit(s)* are the roots: `--rev`, `--branches`,
+/// - **Scope** -- *which commits* are the roots: `--rev`, `--branches`,
 ///   `--tags` (freely combinable with each other and with `--rev`), or
 ///   `--all-history` (every commit-bearing ref of any kind; mutually
 ///   exclusive with the other three -- it is a broader, distinct root
@@ -366,11 +366,11 @@ pub enum Command {
         force: bool,
     },
 
-    /// Stop tracking path(s) (files, directories recursively, or glob
-    /// patterns matched against `gat.lock` itself): removes the row(s)
-    /// from `gat.lock`, un-excludes the real path, and deletes the
-    /// working-tree file(s) — like `git rm`. Pass `--cached` to keep the
-    /// file(s) on disk and only drop them from `gat.lock`. Unlike `gat
+    /// Stop tracking paths (files, directories recursively, or glob
+    /// patterns matched against `gat.lock` itself): removes their rows
+    /// from `gat.lock`, un-excludes the real paths, and deletes the
+    /// working-tree files — like `git rm`. Pass `--cached` to keep the
+    /// files on disk and only drop them from `gat.lock`. Unlike `gat
     /// add`'s glob support, matching is purely against `gat.lock`'s rows,
     /// not the working tree, so a pattern removes the rows it names
     /// whether or not the underlying files still exist on disk.
@@ -385,7 +385,7 @@ pub enum Command {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
 
-        /// Keep the file(s) on disk; only remove them from `gat.lock`.
+        /// Keep the files on disk; only remove them from `gat.lock`.
         #[arg(long)]
         cached: bool,
     },
@@ -441,7 +441,7 @@ pub enum Command {
     Config {
         /// The `gat.yaml` key to get or set, e.g. `cache.materialization_strategy`.
         key: String,
-        /// New value(s) to set: one for a scalar key, or one positional
+        /// New values to set: one for a scalar key, or one positional
         /// argument per element for a list-valued key. Omit (and omit
         /// `--clear`/`--unset`) to print the current (or default) value.
         values: Vec<String>,
@@ -803,7 +803,7 @@ pub enum Command {
     },
 
     /// Rename or move a tracked file or directory: updates the `gat.lock`
-    /// row(s), moves the real file(s) on disk, and re-syncs excludes — like
+    /// rows, moves the real files on disk, and re-syncs excludes — like
     /// `git mv`, but for gat-tracked paths. Both paths must be within the
     /// repository; moving into an existing directory (`gat mv a dir/`) is
     /// not supported, name the destination file/directory explicitly.

@@ -22,7 +22,7 @@ impl From<AppError> for Failure {
             .with_hint(UserLine::compose([
                 UserLine::authored("Add "),
                 UserLine::authored("`--remote <name>`").unbroken(),
-                UserLine::authored(", or remove the history flag(s)."),
+                UserLine::authored(", or remove the history selection flags."),
             ])),
             AppError::DryRunConflictsWithFetch => Diagnostic::new(
                 ErrorCode::InvalidArgumentValue,

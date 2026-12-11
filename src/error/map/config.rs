@@ -256,6 +256,41 @@ impl From<gat_engine::InvocationInputError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::map::assert_sentinel_hidden_but_retained;
+
+    /// Named route/mount values are the subject; the lexical or glob parser's
+    /// own explanation stays technical.
+    #[test]
+    fn named_value_failures_hide_their_parser_source_text() {
+        const SENTINEL: &str = "SENTINEL-config-parser";
+        let glob = gat_core::globs::GatGlobPattern::parse("data/[").unwrap_err();
+        let glob_text = match &glob {
+            gat_core::globs::GlobError::InvalidGlobSyntax { source, .. } => source.to_string(),
+            other @ gat_core::globs::GlobError::InvalidLexicalSyntax { .. } => {
+                panic!("expected InvalidGlobSyntax, got {other:?}")
+            }
+        };
+        let route = Failure::from(gat_core::config::ConfigError::InvalidRoutePath {
+            name: "assets".to_owned(),
+            path: "/abs".to_owned(),
+            source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
+                input: SENTINEL.to_owned(),
+            }),
+        });
+        assert_eq!(route.diagnostic().code(), ErrorCode::InvalidPath);
+        assert!(route.diagnostic().subject().unwrap().contains("assets"));
+        assert_sentinel_hidden_but_retained(&route, SENTINEL);
+
+        let mount = Failure::from(gat_core::config::ConfigError::InvalidMountGlobPattern {
+            name: "models".to_owned(),
+            field: "include",
+            pattern: "data/[".to_owned(),
+            source: Box::new(glob),
+        });
+        assert_eq!(mount.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+        assert!(mount.diagnostic().subject().unwrap().contains("models"));
+        assert_sentinel_hidden_but_retained(&mount, &glob_text);
+    }
 
     #[test]
     fn multiline_ignore_pattern_is_reported_without_injecting_output_lines() {

@@ -59,6 +59,16 @@ fn scoped_summary(prefix: &'static str, scope: ConfigScope, suffix: &'static str
     ])
 }
 
+/// "Could not load the `<scope>` gat.yaml", or the repository-wide wording when
+/// the failing scope is unknown: the one summary for a configuration that
+/// could not be loaded, whichever workflow hit it.
+fn config_load_summary(scope: Option<ConfigScope>) -> UserLine {
+    match scope {
+        Some(scope) => scoped_summary("Could not load the ", scope, " gat.yaml"),
+        None => UserLine::authored("Could not load the repository configuration"),
+    }
+}
+
 pub(super) const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
     match kind {
         FilesystemFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
@@ -101,4 +111,43 @@ pub(super) const fn repository_access_code(
         gat_engine::RepositoryAccessFailureKind::Lock(kind) => lock_code(kind),
         gat_engine::RepositoryAccessFailureKind::RepositoryLocked => ErrorCode::RepositoryLocked,
     }
+}
+
+/// Asserts that `sentinel` reaches no rendered diagnostic field (summary,
+/// detail, subject, hints).
+#[cfg(test)]
+#[track_caller]
+fn assert_sentinel_hidden(failure: &super::Failure, sentinel: &str) {
+    let diagnostic = failure.diagnostic();
+    let rendered = format!(
+        "{} {:?} {:?} {:?}",
+        diagnostic.summary(),
+        diagnostic.detail(),
+        diagnostic.subject(),
+        diagnostic.hints()
+    );
+    assert!(
+        !rendered.contains(sentinel),
+        "`{sentinel}` leaked into rendered output: {rendered}"
+    );
+}
+
+/// Asserts that `sentinel`, planted only in a mapped error's technical
+/// source, stays hidden (see [`assert_sentinel_hidden`]) while the retained
+/// technical source chain still carries it.
+#[cfg(test)]
+#[track_caller]
+fn assert_sentinel_hidden_but_retained(failure: &super::Failure, sentinel: &str) {
+    assert_sentinel_hidden(failure, sentinel);
+    let technical = failure
+        .technical_source()
+        .expect("the mapped failure retains its technical source");
+    assert!(
+        std::iter::successors(
+            Some(technical as &(dyn std::error::Error + 'static)),
+            |error| error.source()
+        )
+        .any(|error| error.to_string().contains(sentinel)),
+        "`{sentinel}` is missing from the retained technical source chain"
+    );
 }

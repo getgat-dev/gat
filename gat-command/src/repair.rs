@@ -1,4 +1,4 @@
-//! Bounded best-effort repair orchestration.
+//! Best-effort repair orchestration.
 
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
@@ -6,10 +6,9 @@ use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
 use gat_engine::{
-    Operation, ProgressUpdates, ReceiveError, RepairObject, StreamingWindow,
-    UnknownRemoteOverrideError, repair_window,
+    Operation, ProgressUpdates, ReceiveError, RepairObject, UnknownRemoteOverrideError, repair,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -54,35 +53,38 @@ pub fn repair_with_operation(
         return RepairOutcome::default();
     }
 
-    let mut window = StreamingWindow::new(operation.limits().transfer.window);
-    let mut pending = progress.is_enabled().then(|| {
-        let mut counts = HashMap::new();
+    // Work is per OID, attempted for its first path. Progress counts every
+    // original path entry, so entry counts exist only when it is shown.
+    let entries = progress.is_enabled().then(|| {
+        let mut entries = HashMap::<Oid, u64>::new();
         for (_, oid) in request.corrupted {
-            *counts.entry(*oid).or_insert(0) += 1;
+            *entries.entry(*oid).or_insert(0) += 1;
         }
-        counts
+        entries
     });
+    let mut seen = HashSet::new();
     let mut errors = HashMap::new();
     let mut reporting = ProgressUpdates::new(progress.clone());
-    let mut objects = Vec::new();
     let mut routes = TransferRoutes::new(request.remote);
-
-    let mut run_window = |batch: gat_engine::WindowBatch<'_, &(GatPath, Oid)>| {
-        run_repair_window(
-            operation,
-            batch.as_slice(),
-            &mut routes,
-            pending.as_mut(),
-            &mut errors,
-            &mut objects,
-            &mut reporting,
-        );
-        Ok::<(), std::convert::Infallible>(())
-    };
-    for candidate in request.corrupted {
-        let Ok(()) = window.record(candidate.1, || candidate, &mut run_window);
+    let mut objects = Vec::new();
+    for (path, oid) in request.corrupted {
+        if !seen.insert(*oid) {
+            continue;
+        }
+        let count = entries.as_ref().map_or(1, |entries| entries[oid]);
+        match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
+            Ok(remote) => objects.push(RepairObject::new(*oid, path.clone(), remote, count)),
+            Err(error) => {
+                reporting.inc(count);
+                errors.insert(*oid, Arc::new(error));
+            }
+        }
     }
-    let Ok(()) = window.finish(run_window);
+    for gat_engine::RepairResult { oid, result } in repair(operation, &objects, &mut reporting) {
+        if let Err(error) = result {
+            errors.insert(oid, Arc::new(error.into()));
+        }
+    }
 
     reporting.flush();
     if errors.is_empty() {
@@ -107,37 +109,5 @@ pub fn repair_with_operation(
     RepairOutcome {
         repaired: request.corrupted.len() - failures.len(),
         failures,
-    }
-}
-
-fn run_repair_window(
-    operation: &mut Operation<'_>,
-    window: &[&(GatPath, Oid)],
-    routes: &mut TransferRoutes<'_>,
-    mut pending: Option<&mut HashMap<Oid, u64>>,
-    errors: &mut HashMap<Oid, Arc<RepairError>>,
-    objects: &mut Vec<RepairObject>,
-    progress: &mut ProgressUpdates,
-) {
-    objects.clear();
-    objects.reserve(window.len());
-    for &(path, oid) in window {
-        let count = pending
-            .as_mut()
-            .and_then(|counts| counts.remove(oid))
-            .unwrap_or(1);
-        match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
-            Ok(remote) => objects.push(RepairObject::new(*oid, path.clone(), remote, count)),
-            Err(error) => {
-                progress.inc(count);
-                errors.insert(*oid, Arc::new(error));
-            }
-        }
-    }
-
-    for gat_engine::RepairResult { oid, result } in repair_window(operation, objects, progress) {
-        if let Err(error) = result {
-            errors.insert(oid, Arc::new(error.into()));
-        }
     }
 }

@@ -690,3 +690,53 @@ pub fn assert_no_low_level_error_leak(out: &Output, extra_sentinels: &[&str]) {
         );
     }
 }
+
+/// A repository for walk-versus-transfer failure precedence: `good` is a
+/// working file remote, `bad` a file remote whose root is a regular file,
+/// so every transfer through it fails. A `*-bad.bin` file routes to `bad`,
+/// a `*-good.bin` file to `good`, and any other file has no remote at all,
+/// so selecting it fails the walk. There is no default remote.
+pub struct PrecedenceRepo {
+    pub tmp: test_support::TestRepo,
+    pub repo: gat_engine::Repository,
+    _good: tempfile::TempDir,
+    _bad: tempfile::NamedTempFile,
+}
+
+pub fn precedence_repo(files: &[&str]) -> PrecedenceRepo {
+    let tmp = ::test_support::git_repo_with_initial_commit();
+    let repo = ::test_support::repository(tmp.path());
+    let good = tempfile::tempdir().unwrap();
+    let bad = tempfile::NamedTempFile::new().unwrap();
+    ::test_support::remote_add_with_default(
+        &repo,
+        "good",
+        gat_io::remote_file_url_for_test(good.path()),
+    )
+    .unwrap();
+    ::test_support::remote_add_with_default(
+        &repo,
+        "bad",
+        gat_io::remote_file_url_for_test(bad.path()),
+    )
+    .unwrap();
+    for file in files {
+        std::fs::write(tmp.path().join(file), format!("precedence {file}")).unwrap();
+        for remote in ["good", "bad"] {
+            if file.ends_with(&format!("-{remote}.bin")) {
+                ::test_support::route_add(&repo, file, remote, file).unwrap();
+            }
+        }
+    }
+    let paths: Vec<_> = files.iter().map(PathBuf::from).collect();
+    ::test_support::add(&repo, &paths, &gat_core::progress::NoopProgress).unwrap();
+    let mut config = repo.load_config().unwrap();
+    config.remotes.default = None;
+    repo.write_config_fixture(&config).unwrap();
+    PrecedenceRepo {
+        tmp,
+        repo,
+        _good: good,
+        _bad: bad,
+    }
+}

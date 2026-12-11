@@ -1781,9 +1781,21 @@ mod tests {
     }
 
     /// Prefix removals are not enumerated by the mutation, so they render in
-    /// full; so does a removal published without its resolution.
+    /// full; so does a removal published without its resolution, and one that
+    /// follows an edited publication, whose edit it must discard.
     #[test]
     fn unenumerated_removals_render_in_full() {
+        assert_mutation_renders(&SEED, Baseline::Recorded, false, &|repo, cfg, _| {
+            let mut mutation = repo.desired_mutation(cfg).unwrap();
+            mutation
+                .prepare_move(&path("z.bin"), &path("y.bin"))
+                .unwrap()
+                .unwrap()
+                .publish()
+                .unwrap();
+            mutation.publish_removals(&[], &[path("dir")]).unwrap();
+            mutation.sync_excludes().unwrap();
+        });
         assert_mutation_renders(&SEED, Baseline::Recorded, false, &|repo, cfg, _| {
             let mut mutation = repo.desired_mutation(cfg).unwrap();
             mutation
