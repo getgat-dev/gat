@@ -285,12 +285,35 @@ body:has(#gat-home) #content-area {
   background-color: var(--gat-home-surface);
 }
 
-#gat-home .gat-home-hero-example .code-block > :first-child:not([data-floating-buttons], [data-component-part="code-block-root"]) {
+#gat-home .gat-home-hero-example .code-block > [data-component-part="code-block-header"] {
   border-bottom-color: var(--gat-home-border);
   border-radius: 0.75rem 0.75rem 0 0;
   background-color: color-mix(in srgb, var(--gat-home-accent-ink) 6%, var(--gat-home-surface));
   color: var(--gat-home-ink);
   font-family: var(--gat-home-sans);
+}
+
+/* The example's native copy action should be visible without hover. */
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"] {
+  width: 2rem;
+  height: 2rem;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 10%, transparent);
+}
+
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"] svg {
+  color: var(--gat-home-accent-ink);
+}
+
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"]:hover {
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 18%, transparent);
+}
+
+@media (pointer: coarse) {
+  #gat-home .gat-home-hero-example [data-testid="copy-code-button"] {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
 }
 
 #gat-home .gat-home-hero-example [data-component-part="code-block-root"] {

@@ -3,7 +3,7 @@
 export const BranchSwitch = () => {
   const branches = ["main", "experiment"];
   const files = [
-    { path: "encoder.safetensors", size: "4.2 GB", main: "9f2c1a7", experiment: "c7e55d0" },
+    { path: "models/encoder.safetensors", size: "4.2 GB", main: "9f2c1a7", experiment: "c7e55d0" },
     { path: "decoder.safetensors", size: "3.9 GB", main: "41d08be", experiment: "b03a9e4" },
     { path: "vocab.json", size: "2 MB", main: "5a1e7f2", experiment: "5a1e7f2" },
   ];
