@@ -506,8 +506,8 @@ pub enum Outcome {
     Diff(gat_command::DiffOutcome),
     ListedFiles {
         scope: gat_command::SelectionScope,
-        /// Tracked paths in repository order, bounded for the output mode.
-        paths: crate::output::ReportPaths,
+        /// Tracked files in repository order, shaped for the output format.
+        listing: crate::output::FileListing,
     },
     Pushed(gat_command::PushOutcome),
     /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
@@ -714,14 +714,20 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             };
             Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
         }
-        Command::LsFiles { selection } => {
+        Command::LsFiles { format, selection } => {
             let request = LsFilesRequest {
                 selection: resolve_default_selection(repo, selection)?,
             };
-            let mut paths = crate::output::ReportPaths::new(cli.full_output);
+            use crate::cli::ListFormat;
+            use crate::output::{FileListing, RecordFormat};
+            let mut listing = match format {
+                ListFormat::Default => FileListing::report(cli.full_output),
+                ListFormat::Raw => FileListing::records(RecordFormat::Raw),
+                ListFormat::Jsonl => FileListing::records(RecordFormat::Jsonl),
+            };
             let scope =
-                gat_command::visit_ls_files(repo, request, progress, |path| paths.push(path))?;
-            Ok(Outcome::ListedFiles { scope, paths })
+                gat_command::visit_ls_files(repo, request, progress, |entry| listing.push(entry))?;
+            Ok(Outcome::ListedFiles { scope, listing })
         }
         Command::Push {
             selection,
@@ -986,7 +992,7 @@ mod tests {
                     let (Command::Sync { selection, .. }
                     | Command::Pull { selection, .. }
                     | Command::Fetch { selection, .. }
-                    | Command::LsFiles { selection }
+                    | Command::LsFiles { selection, .. }
                     | Command::Status { selection, .. }
                     | Command::Diff { selection, .. }
                     | Command::Push { selection, .. }) = parsed.command
@@ -1452,8 +1458,12 @@ mod tests {
             let cli = parse(args);
             let full = cli.full_output;
             let outcome = run(cli, &context, &NoopProgress).unwrap();
-            let Outcome::ListedFiles { paths, .. } = &outcome else {
-                panic!("expected listed files");
+            let Outcome::ListedFiles {
+                listing: crate::output::FileListing::Report(paths),
+                ..
+            } = &outcome
+            else {
+                panic!("expected a listed-files report");
             };
             assert_eq!((paths.total(), paths.retained().len()), (25, retained));
             let paths = paths.retained();
@@ -1472,6 +1482,35 @@ mod tests {
             assert_eq!(text.contains("(... 6 more rows)"), omitted);
             assert_eq!(text.contains("data-24.bin"), full);
             assert!(text.contains("25 files"));
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn ls_files_record_formats_emit_every_entry_beyond_the_report_row_limit() {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        for index in 0..25 {
+            std::fs::write(tmp.path().join(format!("data-{index:02}.bin")), b"data").unwrap();
+        }
+        ::test_support::add(&repo, &[".".into()], &NoopProgress).unwrap();
+        let context = Context::new(repo);
+        let oid = blake3::hash(b"data").to_hex();
+
+        for format in ["raw", "jsonl"] {
+            let expected: Vec<_> = (0..25)
+                .map(|index| match format {
+                    "raw" => format!("{oid}\tdata-{index:02}.bin"),
+                    _ => format!("{{\"path\":\"data-{index:02}.bin\",\"oid\":\"{oid}\"}}"),
+                })
+                .collect();
+            let outcome = run(parse(&["ls", "--format", format]), &context, &NoopProgress).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = crate::output::Output::new(&mut stdout, &mut stderr);
+            crate::output::render::render(&mut output, outcome).unwrap();
+            let text = String::from_utf8(stdout).unwrap();
+            assert_eq!(text, expected.join("\n") + "\n");
             assert!(stderr.is_empty());
         }
     }

@@ -530,10 +530,15 @@ pub enum Command {
     /// exists.
     #[command(
         name = "ls-files",
+        visible_alias = "ls",
         about = "List files with optional path and glob filters.",
         long_about
     )]
     LsFiles {
+        /// Output format
+        #[arg(long, value_enum, default_value_t)]
+        format: ListFormat,
+
         #[command(flatten)]
         selection: RepositorySelectionArgs,
     },
@@ -906,6 +911,18 @@ pub enum SystemAction {
     /// choice. Omit the scope to target every domain.
     #[command(long_about)]
     Clean(SystemCleanArgs),
+}
+
+/// How `gat ls-files` writes the selected tracked files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ListFormat {
+    /// Report with a heading, limited rows, hints, and a count
+    #[default]
+    Default,
+    /// Every file as a `gat.lock` row: `<oid><TAB><escaped path>`
+    Raw,
+    /// Every file as a JSON Lines object with `path` and `oid`
+    Jsonl,
 }
 
 /// Which `gat system` maintenance domain to target. `all` (or omitting the
@@ -2580,10 +2597,28 @@ mod tests {
         assert_eq!(remote, None);
 
         let cli = parse(&["ls-files", "--path", "data"]);
-        let Command::LsFiles { selection } = cli.command else {
+        let Command::LsFiles { selection, format } = cli.command else {
             panic!("expected LsFiles");
         };
         assert_eq!(selection.inline.path_arg(), PathBuf::from("data"));
+        assert_eq!(format, ListFormat::Default);
+
+        for (value, expected) in [
+            ("default", ListFormat::Default),
+            ("raw", ListFormat::Raw),
+            ("jsonl", ListFormat::Jsonl),
+        ] {
+            // `ls` is the same command as `ls-files`.
+            for command in ["ls-files", "ls"] {
+                let cli = parse(&[command, "--format", value]);
+                let Command::LsFiles { format, .. } = cli.command else {
+                    panic!("expected LsFiles");
+                };
+                assert_eq!(format, expected);
+            }
+        }
+        assert!(Cli::try_parse_from(["gat", "ls-files", "--format", "csv"]).is_err());
+        assert!(Cli::try_parse_from(["gat", "status", "--format", "raw"]).is_err());
 
         let cli = parse(&["sync", "--path", "data/big.bin"]);
         let Command::Sync { selection, .. } = cli.command else {
@@ -2610,7 +2645,7 @@ mod tests {
                 "tests/**",
             ]);
             let (Command::Status { selection, .. }
-            | Command::LsFiles { selection }
+            | Command::LsFiles { selection, .. }
             | Command::Diff { selection, .. }
             | Command::Push { selection, .. }
             | Command::Fetch { selection, .. }

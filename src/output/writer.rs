@@ -26,6 +26,7 @@ pub struct WriteFailure {
 pub struct Output<'a> {
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
+    records: Option<&'a mut dyn Write>,
     layouts: [super::OutputLayout; 2],
 }
 
@@ -34,8 +35,19 @@ impl<'a> Output<'a> {
         Self {
             stdout,
             stderr,
+            records: None,
             layouts: [super::OutputLayout::default(); 2],
         }
+    }
+
+    /// Route machine-readable records to `records` instead of the `stdout`
+    /// writer. The process boundary passes its unfiltered standard output
+    /// here: a presentation filter such as ANSI stripping would alter record
+    /// data (it drops DEL, which is a valid path character).
+    #[must_use]
+    pub fn with_record_stream(mut self, records: &'a mut dyn Write) -> Self {
+        self.records = Some(records);
+        self
     }
 
     /// Set per-stream policies at the process boundary; writers do not inspect terminals.
@@ -78,6 +90,25 @@ impl<'a> Output<'a> {
         args: fmt::Arguments<'_>,
     ) -> Result<(), WriteFailure> {
         self.write(stream, format_args!("{args}\n"))
+    }
+
+    /// Write machine-readable records to standard output through one buffered
+    /// pass, bypassing layout: records are data, not presentation.
+    pub(crate) fn stdout_records(
+        &mut self,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), WriteFailure> {
+        let destination = self.records.as_deref_mut().unwrap_or(&mut *self.stdout);
+        let mut buffered = io::BufWriter::new(destination);
+        let result = write(&mut buffered).and_then(|()| buffered.flush());
+        if result.is_err() {
+            // Stop at the first failure: dropping the buffer would retry it.
+            drop(buffered.into_parts());
+        }
+        result.map_err(|source| WriteFailure {
+            stream: Stream::Stdout,
+            source,
+        })
     }
 
     pub(crate) fn stderr(&mut self, args: fmt::Arguments<'_>) -> Result<(), WriteFailure> {
@@ -198,6 +229,45 @@ mod tests {
                 );
                 assert!(!mapped.diagnostic().summary().contains("SECRET"));
             }
+        }
+    }
+
+    #[test]
+    fn records_use_their_own_stream_and_report_its_failures_as_stdout() {
+        let mut stdout = Vec::new();
+        let mut records = Vec::new();
+        let mut unused = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut unused).with_record_stream(&mut records);
+        output
+            .stdout_records(|out| out.write_all(b"row\n"))
+            .unwrap();
+        assert_eq!(
+            (stdout.as_slice(), records.as_slice()),
+            (&b""[..], &b"row\n"[..])
+        );
+
+        // Without a dedicated stream, records share the stdout writer.
+        let mut stdout = Vec::new();
+        Output::new(&mut stdout, &mut unused)
+            .stdout_records(|out| out.write_all(b"row\n"))
+            .unwrap();
+        assert_eq!(stdout, b"row\n");
+
+        for fail_flush in [false, true] {
+            let mut writer = FailingWriter {
+                bytes: Vec::new(),
+                remaining: if fail_flush { usize::MAX } else { 0 },
+                kind: io::ErrorKind::BrokenPipe,
+                fail_flush,
+                failures: 0,
+            };
+            let failure = Output::new(&mut Vec::new(), &mut unused)
+                .with_record_stream(&mut writer)
+                .stdout_records(|out| out.write_all(b"row\n"))
+                .unwrap_err();
+            assert_eq!(failure.stream, Stream::Stdout);
+            assert_eq!(failure.source.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.failures, usize::from(!fail_flush));
         }
     }
 

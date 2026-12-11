@@ -395,6 +395,11 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
                 ["ls-files", "--path", "."],
                 "Replace the complete configured selection with an explicit repository-root selection."
             ),
+            example!(
+                "Scripting",
+                ["ls-files", "--format", "jsonl"],
+                "Write every selected file as a JSON Lines record."
+            ),
         ]
     ),
     command!(

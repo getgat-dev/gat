@@ -228,12 +228,12 @@ pub enum LsFilesError {
     DesiredState(#[from] gat_engine::RepositoryStateError),
 }
 
-/// Visit selected tracked paths in repository order.
+/// Visit selected tracked entries in repository order.
 pub fn visit_ls_files(
     repo: &Repository,
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(GatPath),
+    mut visit: impl FnMut(gat_core::lock::Entry),
 ) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;
@@ -243,7 +243,7 @@ pub fn visit_ls_files(
         |task| -> Result<(), LsFilesError> {
             let handle = task.handle();
             repo.visit_current_desired_entries(&selection, |entry| {
-                visit(entry.path);
+                visit(entry);
                 handle.inc(1);
             })?;
             Ok(())

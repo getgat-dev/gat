@@ -3,10 +3,11 @@
 use super::resource::resource_heading;
 use super::{no_changes_summary, render_scope_note, selection_scope_note};
 use crate::output::list::{render_paths, render_projected_rows};
+use crate::output::records::render_records;
 use crate::output::rows;
 use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
-use crate::output::{Output, Stream, WriteFailure};
+use crate::output::{FileListing, Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_command::{DiffOutcome, DiffTarget};
 
@@ -337,8 +338,17 @@ fn diff_target_label(target: &DiffTarget) -> &str {
 pub(super) fn render_listed_files(
     output: &mut Output<'_>,
     scope: gat_command::SelectionScope,
-    paths: &crate::output::ReportPaths,
+    listing: &FileListing,
 ) -> Result<(), WriteFailure> {
+    let paths = match listing {
+        FileListing::Report(paths) => paths,
+        FileListing::Records { format, entries } => {
+            render_records(output, *format, entries)?;
+            // Stdout carries only records; the coverage note still reaches
+            // the caller on stderr.
+            return render_scope_note(output, Stream::Stderr, scope);
+        }
+    };
     let total = paths.total();
     resource_heading(output, "Tracked files", UserLine::count(total))?;
     if total > 0 {

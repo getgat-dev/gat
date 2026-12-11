@@ -37,8 +37,8 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         Outcome::Status(outcome) => tracked::render_status(output, &outcome),
         Outcome::RemoteStatus(outcome) => transfer::render_remote_status(output, &outcome),
         Outcome::Diff(outcome) => tracked::render_diff(output, &outcome),
-        Outcome::ListedFiles { scope, paths } => {
-            tracked::render_listed_files(output, scope, &paths)
+        Outcome::ListedFiles { scope, listing } => {
+            tracked::render_listed_files(output, scope, &listing)
         }
         Outcome::Pushed(outcome) => transfer::render_pushed(output, &outcome),
         Outcome::Fetched {
@@ -251,10 +251,10 @@ mod tests {
                 (
                     Outcome::ListedFiles {
                         scope,
-                        paths: {
+                        listing: {
                             let mut paths = crate::output::ReportPaths::new(false);
                             paths.push(GatPath::parse_canonical("data.bin").unwrap());
-                            paths
+                            crate::output::FileListing::Report(paths)
                         },
                     },
                     Stream::Stdout,

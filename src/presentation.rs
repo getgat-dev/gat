@@ -21,7 +21,9 @@
 //!   `output::render`, `output::progress`).
 //! - **Structured/machine-readable command output** must come from a
 //!   specific validated or redacted domain representation, never an
-//!   arbitrary error-derived string. This is distinct from human
+//!   arbitrary error-derived string. `output::records` writes it through
+//!   `Output::stdout_records`, which bypasses `UserLine` and the
+//!   ANSI-stripping presentation stream. This is distinct from human
 //!   presentation: `gat config` reads are human-readable reports with
 //!   values and a dim source line, and therefore use `UserLine` too.
 

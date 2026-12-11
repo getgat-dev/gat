@@ -66,6 +66,22 @@ fn named_selection_reuse_default_and_inline_replacement() {
         stdout(&named),
         "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
     );
+    // Record formats carry only the selected rows: no heading, hint, or count.
+    let listed = gat(
+        repo.path(),
+        &["ls", "--selection", "training", "--format", "raw"],
+    );
+    assert!(stderr(&listed).contains("Results cover selected paths only"));
+    let raw = stdout(&listed);
+    let (oid, path) = raw.split_at(64);
+    assert_eq!(path, "\tdatasets/a.parquet\n");
+    assert_eq!(
+        stdout(&gat(
+            repo.path(),
+            &["ls", "--selection", "training", "--format", "jsonl"],
+        )),
+        format!("{{\"path\":\"datasets/a.parquet\",\"oid\":\"{oid}\"}}\n")
+    );
     assert_eq!(stdout(&gat(repo.path(), &["ls-files"])), stdout(&saved));
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--path", "."]))

@@ -11,7 +11,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut stdout = anstream::AutoStream::auto(std::io::stdout());
     let mut stderr = anstream::AutoStream::auto(std::io::stderr());
-    let mut output = output::Output::new(&mut stdout, &mut stderr);
+    // Records are data: they bypass the ANSI-stripping presentation stream.
+    let mut records = std::io::stdout();
+    let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
     refresh_output_layouts(&mut output, false);
     match run(&mut output) {
         Ok(code) => ExitCode::from(code),
