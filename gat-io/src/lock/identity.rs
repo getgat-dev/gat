@@ -176,10 +176,11 @@ pub fn current_desired_identity_with_prior(
         .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b)))
 }
 
-/// Test-only deterministic race injection immediately before a shard's
-/// content read during observation, so tests can land a concurrent rewrite
-/// between the read's pre- and post-read stats without relying on thread
-/// timing.
+/// Test-only hooks run immediately before every content read of a lock
+/// file, on whichever thread reads it: tests can land a concurrent rewrite
+/// between a read's pre- and post-read stats without relying on thread
+/// timing, or count a path's content reads. A lock file's text is parsed
+/// only after one of these reads, so the count also bounds its parses.
 #[cfg(any(test, feature = "test-support"))]
 pub mod race_test_hooks {
     use std::collections::HashMap;

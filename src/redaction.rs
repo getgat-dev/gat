@@ -133,6 +133,9 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
     if raw.chars().any(char::is_control) {
         return UNPARSEABLE_URL_PLACEHOLDER.to_string();
     }
+    if is_windows_drive_path(raw) {
+        return unparsed_url(raw);
+    }
     if let Some(shown) = redacted_scp_like(raw, |query| template_query(query, false, references)) {
         return shown;
     }
@@ -236,6 +239,9 @@ fn display_url(raw: &str) -> String {
 }
 
 fn display_url_impl(raw: &str) -> String {
+    if is_windows_drive_path(raw) {
+        return unparsed_url(raw);
+    }
     // Recognized through the presentation-only parser dependency, without
     // constructing an engine location value or crossing into `gat-io`.
     // Parse failures are discarded because they may retain the raw input.
@@ -253,6 +259,13 @@ fn display_url_impl(raw: &str) -> String {
         return unparsed_url(raw);
     };
     sanitize_url(parsed)
+}
+
+/// Whether `raw` is a Windows drive path (`C:\repo`, `C:/repo`): a local
+/// path, never a one-letter scp-like host or URL scheme, so it gets the
+/// local-path policy of [`unparsed_url`] on every platform.
+const fn is_windows_drive_path(raw: &str) -> bool {
+    matches!(raw.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 fn unparsed_url(raw: &str) -> String {
@@ -322,9 +335,10 @@ fn redacted_query_keys(query: &str) -> Option<String> {
 /// for this scheme either) that guarantees a safely escaped rendering.
 /// Rather than ever format `location.host`/`location.path` directly (which
 /// would let a crafted location inject a real newline or terminal escape
-/// sequence into diagnostic output), every non-printable/control
-/// character is rendered through `escape_debug` (`\n`, `\r`, `\u{1b}`,
-/// ...) -- ordinary printable characters are shown decoded and untouched.
+/// sequence into diagnostic output), every control character is rendered
+/// through `escape_debug` (`\n`, `\r`, `\u{1b}`, ...) -- every other
+/// character, including `\`, `'` and `"`, is shown untouched. An IPv6 host
+/// is shown bracketed (`[::1]:repo`).
 ///
 /// `gix` also keeps everything after the host's `:` in `location.path`,
 /// including a `?query` and `#fragment`. They get the same treatment as a
@@ -343,7 +357,17 @@ fn redacted_scp_like(
         return None;
     }
 
-    let escape = |text: &str| -> String { text.chars().flat_map(char::escape_debug).collect() };
+    let escape = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_debug().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    };
     let full_path = String::from_utf8_lossy(location.path.as_ref());
     let (path, suffix) = full_path
         .find(['?', '#'])
@@ -360,11 +384,14 @@ fn redacted_scp_like(
         None => (None, suffix.strip_prefix('#')),
     };
 
-    let mut shown = format!(
-        "{}:{}",
-        escape(location.host.as_deref().unwrap_or_default()),
-        escape(path)
-    );
+    let host = escape(location.host.as_deref().unwrap_or_default());
+    // An IPv6 host keeps its brackets, or its colons would read as the
+    // host/path separator.
+    let mut shown = if host.contains(':') {
+        format!("[{host}]:{}", escape(path))
+    } else {
+        format!("{host}:{}", escape(path))
+    };
     if let Some(query) = query.and_then(render_query) {
         shown.push('?');
         shown.push_str(&escape(&query));
@@ -470,9 +497,44 @@ mod tests {
             ),
             ("git@host:repo?&&#SECRET", "host:repo#REDACTED"),
             ("user:SECRET@host:repo", UNPARSEABLE_URL_PLACEHOLDER),
+            (r"host:dir\sub", r"host:dir\sub"),
+            ("[::1]:repo?ref=${REF}", "[::1]:repo?ref=${REF}"),
+            (r"C:\repo\${NAME}", r"C:\repo\${NAME}"),
+            ("C:/repo?x=${X}", UNPARSEABLE_URL_PLACEHOLDER),
         ];
         for (input, expected) in cases {
             assert_eq!(render_remote_template(&input.into()).as_str(), expected);
+        }
+    }
+
+    /// Scp-like locations show printable characters as written and escape
+    /// only control characters; a Windows drive path is a local path, shown
+    /// verbatim with its case and separators unless it carries
+    /// secret-shaped punctuation, like any other local path.
+    #[test]
+    fn scp_like_locations_and_drive_paths_render_exactly() {
+        let cases = [
+            (r"host:dir\sub", r"host:dir\sub"),
+            (
+                r#"git@host:it's/"quoted"\repo"#,
+                r#"host:it's/"quoted"\repo"#,
+            ),
+            ("host:a\nb\u{1b}c", r"host:a\nb\u{1b}c"),
+            ("[::1]:repo", "[::1]:repo"),
+            // `gix` rejects userinfo before a bracketed host: fails closed.
+            ("git@[::1]:repo", UNPARSEABLE_URL_PLACEHOLDER),
+            ("[::1]:repo?token=SECRET", "[::1]:repo?token=REDACTED"),
+            ("[fe80::1]:/abs/repo#SECRET", "[fe80::1]:/abs/repo#REDACTED"),
+            (r"C:\repo", r"C:\repo"),
+            ("C:/repo", "C:/repo"),
+            (r"d:\Repo\Sub", r"d:\Repo\Sub"),
+            (r"C:\repo?x=1", UNPARSEABLE_URL_PLACEHOLDER),
+            ("C:/repo?x=1", UNPARSEABLE_URL_PLACEHOLDER),
+            (r"C:\repo#frag", UNPARSEABLE_URL_PLACEHOLDER),
+            ("C:/repo#frag", UNPARSEABLE_URL_PLACEHOLDER),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(display_url(input), expected, "input {input:?}");
         }
     }
 

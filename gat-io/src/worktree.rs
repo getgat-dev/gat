@@ -617,6 +617,17 @@ pub mod test_support {
 
     thread_local! {
         static REMOVE_DIR_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static STATUS_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record_status_probe() {
+        STATUS_PROBES.with(|counter| counter.set(counter.get() + 1));
+    }
+
+    /// Worktree paths this thread inspected for a file status: every stat
+    /// or read a status check performs goes through one recorded probe.
+    pub fn status_probes() -> usize {
+        STATUS_PROBES.with(Cell::get)
     }
 
     pub fn record_remove_dir_attempt() {
@@ -757,6 +768,8 @@ fn file_status(
     if trust_state {
         return Ok(WorktreeFileStatus::matches(None));
     }
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record_status_probe();
 
     // Ancestors are deliberately not checked for symlinks on this hot path:
     // status only compares bytes with a known OID, and every mutation it

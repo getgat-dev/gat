@@ -233,6 +233,20 @@ mod contract_tests {
     }
 
     #[test]
+    fn lock_shard_content_access_counts_full_reads_and_parses_on_other_threads() {
+        let (tmp, repo) = tracked_repo();
+        let access =
+            crate::test_harness::observe_lock_shard_content_access(&tmp.path().join("gat.lock"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| gat_io::LockStore::load_repository(repo.layout()).unwrap());
+        });
+        assert!(
+            access.count() > 0,
+            "a full read and parse on another thread counts"
+        );
+    }
+
+    #[test]
     fn current_desired_revision_reuses_a_safe_stat_cache_hit_without_reading_shard_content() {
         let (tmp, repo) = tracked_repo();
         let mut store = StateStore::open(repo.layout()).unwrap();

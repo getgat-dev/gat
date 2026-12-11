@@ -7,12 +7,19 @@ use gat_core::oid::Oid;
 
 pub const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
 
-/// Payload one network download retains, whatever the object's size. The
-/// reader streams one GET without read-ahead, and the receiver moves one chunk
-/// buffer between it and the cache without overlapping a second. While that
-/// chunk is staged, the reader retains at most the unconsumed tail of one
-/// transport frame, which is itself limited to one chunk. Inline
-/// incremental hash/ingest storage is included as for file receives.
+/// Payload one network download retains across suspension points, whatever
+/// the object's size. The reader streams one GET without read-ahead, and the
+/// receiver moves one chunk buffer between it and the cache without
+/// overlapping a second. While that chunk is staged, the reader retains at
+/// most the unconsumed tail of one transport frame, which is itself limited
+/// to one chunk, so less than one chunk. Inline incremental hash/ingest
+/// storage is included as for file receives.
+///
+/// Between suspension points the peak is higher: detaching a frame's tail
+/// copies it while the frame and the filled chunk are still alive, with no
+/// await in between, so momentarily the chunk, the frame (whose transport
+/// allocation Gat does not control) and a copy of almost a whole frame
+/// coexist, close to three chunks of Gat-visible payload.
 pub const DOWNLOAD_BUFFER_BYTES: usize =
     2 * TRANSFER_CHUNK_SIZE + std::mem::size_of::<crate::CacheIngest>();
 
@@ -42,14 +49,19 @@ impl PreparedRemoteWrite {
     }
 }
 
-pub struct RemoteRead {
-    stream: opendal::BufferStream,
+/// One object's body, read from its transport frames. Production reads an
+/// [`opendal::BufferStream`]; tests supply their own frames.
+pub struct RemoteRead<S = opendal::BufferStream> {
+    stream: S,
     pending: opendal::Buffer,
     emitted_full_chunk: bool,
     eof: bool,
 }
 
-impl RemoteRead {
+impl<S> RemoteRead<S>
+where
+    S: futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin,
+{
     #[cfg(any(test, feature = "test-support"))]
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, RemoteError> {
         self.next_into(Vec::new()).await
@@ -393,39 +405,72 @@ mod tests {
         });
     }
 
-    #[test]
-    fn reserved_download_buffer_covers_the_chunk_and_the_retained_frame_tail() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fixture = HttpFixture::with_chunked_response(
-            vec![42; 3 * TRANSFER_CHUNK_SIZE + 17],
-            "200 OK",
-            true,
-        );
-        let client = fixture.client(&runtime);
+    /// A reader over `frames`, each of the given length, as the transport
+    /// would deliver them.
+    fn framed(
+        frames: &[usize],
+    ) -> RemoteRead<impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin> {
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|length| Ok(opendal::Buffer::from(vec![42; *length])))
+            .collect();
+        RemoteRead {
+            stream: futures::stream::iter(frames),
+            pending: opendal::Buffer::new(),
+            emitted_full_chunk: false,
+            eof: false,
+        }
+    }
+
+    /// Reads every chunk the way the receiver does, handing each chunk back
+    /// as the next read's buffer, and returns the chunk lengths and the peak
+    /// payload retained across a suspension point.
+    fn receive_all(
+        mut reader: RemoteRead<
+            impl futures::Stream<Item = opendal::Result<opendal::Buffer>> + Unpin,
+        >,
+    ) -> (Vec<usize>, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         runtime.block_on(async {
-            let mut reader = client
-                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
-                .await
-                .unwrap();
-            // The worst straddle: a chunk one byte short of full, then a frame
-            // of the largest accepted size, leaves almost a whole frame behind.
-            reader.pending = vec![
-                bytes::Bytes::from(vec![7; TRANSFER_CHUNK_SIZE - 1]),
-                bytes::Bytes::from(vec![7; TRANSFER_CHUNK_SIZE]),
-            ]
-            .into();
             let mut buffer = Vec::new();
+            let mut lengths = Vec::new();
             let mut peak = 0;
             while let Some(chunk) = reader.next_into(buffer).await.unwrap() {
-                // Across every suspension the receiver stages this chunk while
-                // the reader keeps only its pending tail; nothing else is
-                // buffered for the download on Gat's side.
+                // The receiver stages this chunk while the reader keeps only
+                // its pending tail, part of a single frame.
+                assert!(reader.pending.len() < TRANSFER_CHUNK_SIZE);
                 peak = peak.max(chunk.capacity() + reader.pending.len());
-                assert!(chunk.capacity() + reader.pending.len() <= DOWNLOAD_BUFFER_BYTES);
+                lengths.push(chunk.len());
                 buffer = chunk;
             }
-            assert_eq!(peak, 2 * TRANSFER_CHUNK_SIZE - 1);
-        });
+            assert!(reader.next().await.unwrap().is_none());
+            (lengths, peak)
+        })
+    }
+
+    /// The worst reachable straddle: a frame one byte short of a chunk, then
+    /// a frame of the largest accepted size, leaves all but one byte of that
+    /// frame pending while the receiver stages the full chunk.
+    #[test]
+    fn reserved_download_buffer_covers_the_worst_reachable_straddle() {
+        let chunk = TRANSFER_CHUNK_SIZE;
+        let (lengths, peak) = receive_all(framed(&[chunk - 1, chunk, chunk, 17]));
+        assert_eq!(lengths, [chunk, chunk, chunk, 16]);
+        assert_eq!(peak, 2 * chunk - 1);
+        assert!(peak <= DOWNLOAD_BUFFER_BYTES);
+    }
+
+    /// An object of exactly whole chunks ends with an empty read, which the
+    /// receiver publishes without a tail.
+    #[test]
+    fn an_object_of_whole_chunks_ends_with_an_empty_read() {
+        let chunk = TRANSFER_CHUNK_SIZE;
+        for frames in [vec![chunk, chunk], vec![chunk / 2, chunk, chunk / 2]] {
+            let (lengths, _) = receive_all(framed(&frames));
+            assert_eq!(lengths, [chunk, chunk], "frames {frames:?}");
+        }
     }
 
     #[test]

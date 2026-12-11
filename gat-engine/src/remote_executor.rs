@@ -12,6 +12,13 @@
 //! and payload bytes atomically, with per-remote FIFO queues and rotation across
 //! remotes. Completion-driven dispatch retains input-aligned results and drains
 //! started work before returning. Local tasks have their own bounded admission.
+//!
+//! A panic in remote or local work, including one inside a backend library
+//! (`opendal`, `hyper`, `SQLite`), is a bug wherever it originates and is never
+//! reported as a per-object failure: it resumes on the awaiting coordinator,
+//! so the process ends with the panic message, printed once by the thread
+//! that panicked, and Rust's panic exit code (101). Blocking work already
+//! handed to the blocking pool runs to completion regardless.
 
 #![allow(
     clippy::future_not_send,

@@ -427,6 +427,8 @@ fn existing_content_proof(
     let observation = coherent_read_to_string(path, || {
         #[cfg(test)]
         race_test_hooks::fire_before_read(path);
+        #[cfg(any(test, feature = "test-support"))]
+        super::identity::race_test_hooks::fire_before_read(path);
         std::fs::read_to_string(path).map_err(|source| LockError::io("reading", path, source))
     })?;
     Ok((observation.value == rendered).then_some(observation.proof))
@@ -633,6 +635,8 @@ fn read_resident_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<
         .par_iter()
         .map(|file| {
             let observation = coherent_read_to_string(&file.full_path, || {
+                #[cfg(any(test, feature = "test-support"))]
+                super::identity::race_test_hooks::fire_before_read(&file.full_path);
                 std::fs::read_to_string(&file.full_path)
                     .map_err(|source| LockError::io("reading", &file.full_path, source))
             })?;
@@ -1413,6 +1417,8 @@ pub(super) fn load_file(path: &Path) -> Result<Lock> {
 /// represented explicitly so protocol layers can apply their own semantics
 /// without a separate existence probe.
 pub(super) fn read_file_if_present(path: &Path) -> Result<Option<String>> {
+    #[cfg(any(test, feature = "test-support"))]
+    super::identity::race_test_hooks::fire_before_read(path);
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),

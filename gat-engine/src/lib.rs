@@ -322,19 +322,16 @@ pub(crate) mod test_harness {
     pub struct LockShardContentAccess {
         _hook: gat_io::lock_race_test_hooks::HookGuard,
         observed_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        full_reads_before: usize,
-        parses_before: usize,
     }
 
     impl LockShardContentAccess {
-        /// Content accesses since creation: stat-first shard reads of the
-        /// observed path on any thread, plus full shard reads and lock-file
-        /// parses on the current thread (paths without a per-path hook).
+        /// Content reads of the observed path since creation, on any
+        /// thread. Every lock-file content read runs the path's hook first,
+        /// and the shard is parsed only from text one of them read, so
+        /// parses on worker threads are covered too.
         pub fn count(&self) -> usize {
             self.observed_reads
                 .load(std::sync::atomic::Ordering::SeqCst)
-                + (gat_io::lock_test_support::full_shard_text_reads() - self.full_reads_before)
-                + (gat_io::lock_test_support::file_validation_parses() - self.parses_before)
         }
     }
 
@@ -347,8 +344,6 @@ pub(crate) mod test_harness {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }),
             observed_reads,
-            full_reads_before: gat_io::lock_test_support::full_shard_text_reads(),
-            parses_before: gat_io::lock_test_support::file_validation_parses(),
         }
     }
 }

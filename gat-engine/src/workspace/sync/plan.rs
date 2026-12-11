@@ -1398,82 +1398,62 @@ mod tests {
         }
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn trust_state_skips_inaccessible_worktree_paths_entirely() {
-        if !test_support_git::permission_denial_is_enforced() {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = git_repo();
-        let repo = repository(tmp.path());
-        let entry = track(&repo, "blocked/a.bin", b"hello");
-        record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
-        let blocked = tmp.path().join("blocked");
-        std::fs::create_dir_all(&blocked).unwrap();
-        let original = std::fs::metadata(&blocked).unwrap().permissions().mode();
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-        let none_result = plan(&repo, &Selection::root(), Validation::TrustState);
-        let size_result = plan(&repo, &Selection::root(), Validation::Validate);
-
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(original)).unwrap();
-
-        let none_plan = none_result.unwrap();
-        assert!(none_plan.actions.is_empty());
-        assert!(size_result.is_err());
+    /// Plans the whole repository and counts the worktree status probes
+    /// planning made on this thread.
+    fn plan_counting_probes(repo: &Repo, validation: Validation) -> (CollectPlanSink, usize) {
+        let before = gat_io::worktree_test_support::status_probes();
+        let planned = plan(repo, &Selection::root(), validation).unwrap();
+        let probes = gat_io::worktree_test_support::status_probes() - before;
+        (planned, probes)
     }
 
-    /// `prior_only_action`'s `TrustState` branch must skip resolving a
-    /// native path/touching the working tree entirely (see
-    /// the private `gat-io` worktree resolver),
-    /// not merely avoid *following through* on an inaccessible directory:
-    /// prove this with a materialized-only path (dropped from `gat.lock`)
-    /// whose ancestor is inaccessible, and confirm `TrustState` planning
-    /// still succeeds and schedules the plain removal, while `Validate`
-    /// planning of the same state errors out from the actual filesystem
-    /// probe.
+    /// `TrustState` planning of a materialized path never inspects the
+    /// working tree, while `Validate` planning of the same state does.
     #[test]
-    #[cfg(unix)]
-    fn prior_only_action_under_trust_state_never_touches_the_filesystem() {
-        if !test_support_git::permission_denial_is_enforced() {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-
+    fn trust_state_never_probes_a_materialized_worktree_path() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        let entry = track(&repo, "blocked/a.bin", b"hello");
+        let entry = track(&repo, "tracked/a.bin", b"hello");
         record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
+        std::fs::create_dir_all(tmp.path().join("tracked")).unwrap();
+        std::fs::write(tmp.path().join("tracked/a.bin"), b"hello").unwrap();
+
+        let (trusted, trusted_probes) = plan_counting_probes(&repo, Validation::TrustState);
+        let (validated, validated_probes) = plan_counting_probes(&repo, Validation::Validate);
+
+        assert!(trusted.actions.is_empty());
+        assert!(validated.actions.is_empty());
+        assert_eq!(trusted_probes, 0, "TrustState must not inspect the path");
+        assert!(validated_probes > 0, "Validate inspects the same path");
+    }
+
+    /// `prior_only_action`'s `TrustState` branch plans the plain removal of
+    /// a materialized-only path (dropped from `gat.lock`) without inspecting
+    /// the working tree, while `Validate` planning of the same state does.
+    #[test]
+    fn prior_only_action_under_trust_state_never_probes_the_worktree() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entry = track(&repo, "tracked/a.bin", b"hello");
+        record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
+        std::fs::create_dir_all(tmp.path().join("tracked")).unwrap();
+        std::fs::write(tmp.path().join("tracked/a.bin"), b"hello").unwrap();
 
         // Drop the path from `gat.lock` so it becomes materialized-only.
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        lock.entries.retain(|e| e.path != "blocked/a.bin");
+        lock.entries.retain(|e| e.path != "tracked/a.bin");
         repo.save_lock(&lock).unwrap();
 
-        let blocked = tmp.path().join("blocked");
-        std::fs::create_dir_all(&blocked).unwrap();
-        let original = std::fs::metadata(&blocked).unwrap().permissions().mode();
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (trusted, trusted_probes) = plan_counting_probes(&repo, Validation::TrustState);
+        let (validated, validated_probes) = plan_counting_probes(&repo, Validation::Validate);
 
-        let trust_result = plan(&repo, &Selection::root(), Validation::TrustState);
-        let validate_result = plan(&repo, &Selection::root(), Validation::Validate);
-
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(original)).unwrap();
-
-        let trust_plan = trust_result.unwrap();
-        assert_eq!(
-            trust_plan.actions,
-            vec![SyncAction::Remove(
-                gat_core::lexical_path::GatPath::parse_canonical("blocked/a.bin").unwrap(),
-            )],
-            "TrustState must schedule the plain removal without probing the filesystem"
-        );
-        assert!(
-            validate_result.is_err(),
-            "Validate must still hit the actual (inaccessible) directory"
-        );
+        let removal = vec![SyncAction::Remove(
+            gat_core::lexical_path::GatPath::parse_canonical("tracked/a.bin").unwrap(),
+        )];
+        assert_eq!(trusted.actions, removal);
+        assert_eq!(validated.actions, removal, "the file still matches");
+        assert_eq!(trusted_probes, 0, "TrustState must not inspect the path");
+        assert!(validated_probes > 0, "Validate inspects the same path");
     }
 
     /// Sync planning must resolve a canonical Gat path such as `C:/foo`

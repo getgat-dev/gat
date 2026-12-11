@@ -165,11 +165,8 @@ impl Publications<'_> {
     }
 
     fn persist(&mut self) {
-        if !self.pending.is_empty() {
-            self.cache_session
-                .record_publications(self.cache_root, &self.pending);
-            self.pending.clear();
-        }
+        self.cache_session
+            .record_publications(self.cache_root, &mut self.pending);
     }
 }
 
@@ -248,5 +245,36 @@ mod tests {
         let presence = repo.resolved_cache_root().unwrap().presence();
         assert!(oids.iter().all(|oid| presence.contains(oid)));
         assert_eq!(proof_rows() - rows, oids.len());
+    }
+
+    /// A persist that panics has already taken its proofs, so the guard's
+    /// drop while that panic unwinds records nothing again; a second panic
+    /// during unwinding would abort the process.
+    #[test]
+    fn a_panicking_persist_is_not_retried_by_the_guard() {
+        use crate::cache_session::test_support::{panic_on_next_record, record_calls};
+        let (_tmp, repo) = repository(&[]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let services = operation.transfer_services();
+        let (_, publication) = services
+            .cache_root
+            .writer()
+            .ingest(std::io::Cursor::new("repaired"))
+            .unwrap();
+        let calls = record_calls();
+        panic_on_next_record();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut publications = Publications {
+                cache_session: services.cache_session,
+                cache_root: services.cache_root,
+                pending: vec![publication],
+            };
+            publications.persist();
+        }));
+
+        assert!(unwound.is_err());
+        assert_eq!(record_calls() - calls, 1, "the guard did not persist again");
     }
 }

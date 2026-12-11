@@ -10,6 +10,12 @@
 //! completions: without waiting while it can still admit, and blocking only
 //! when it must.
 //!
+//! A panic in spawned work is a bug wherever it originates, including inside
+//! a backend library (`opendal`, `hyper`, `SQLite`), and is never reported as that
+//! object's failure: the coordinator resumes it when it collects the task, so
+//! the operation unwinds and the process ends with the panic message, printed
+//! once by the thread that panicked, and Rust's panic exit code (101).
+//!
 //! Coordinators drain their spawned work before they finish. Dropping a
 //! [`Spawned`] early, which happens only while a panic unwinds, aborts its
 //! tasks, with these limits: a task releases its admission leases only when

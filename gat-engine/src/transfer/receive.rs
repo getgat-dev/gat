@@ -131,6 +131,9 @@ async fn receive_network(
     let tail = loop {
         match next {
             Some(bytes) if bytes.len() == gat_io::TRANSFER_CHUNK_SIZE => {
+                // If cancellation refuses admission, the closure and the
+                // staged ingest it owns drop here, on a runtime worker:
+                // unlinking one temporary file is the only blocking work.
                 let (staged, returned) = executor
                     .local_transfer(move || {
                         let staged = body.append(&bytes)?;
@@ -140,7 +143,17 @@ async fn receive_network(
                     .map_err(WorkerError::from)?
                     .map_err(WorkerError::Cache)?;
                 body = staged;
-                next = read_chunk(executor, &mut reader, returned).await?;
+                next = match read_chunk(executor, &mut reader, returned).await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        drop(reader);
+                        // Unlinking the staged temporary file blocks, so it
+                        // runs on the blocking pool, drained even after
+                        // cancellation; it fails only at runtime shutdown.
+                        if let Err(_shutdown) = executor.local(move || drop(body)).await {}
+                        return Err(error);
+                    }
+                };
             }
             // A short chunk has already consumed EOF. Publish it in the same
             // local task that stages it, without scheduling another read.
@@ -294,6 +307,33 @@ mod tests {
                 gat_io::ObjectVerification::Valid
             );
         }
+    }
+
+    /// A body of exactly whole chunks has staged all of them when the
+    /// reader reports EOF, so publication runs without a tail.
+    #[test]
+    fn whole_chunks_publish_without_a_tail_in_one_worker() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
+        let chunk = vec![42; gat_io::TRANSFER_CHUNK_SIZE];
+        let mut hasher = blake3::Hasher::new();
+        let mut body = ReceiveBody::Unstaged(cache.writer());
+        for _ in 0..2 {
+            hasher.update(&chunk);
+            body = body.append(&chunk).unwrap();
+        }
+        let oid = Oid::from_bytes(*hasher.finalize().as_bytes());
+        let before = executor.local_submissions();
+        runtime
+            .block_on(publish_received(&executor, oid, body, None))
+            .unwrap();
+        assert_eq!(executor.local_submissions() - before, 1);
+        assert_eq!(
+            cache.open_client().verify(&oid).unwrap(),
+            gat_io::ObjectVerification::Valid
+        );
     }
 
     #[test]

@@ -584,14 +584,18 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
             .expect("a verification batch has at least one waiting obligation")
     }
 
-    /// Queues a failed batch's OIDs for verification one at a time.
+    /// Queues a failed batch's OIDs for verification one at a time, lowest
+    /// waiting obligation first, so the first single that fails lets the
+    /// frontier drop the rest of the pass.
     fn retry_singly(&mut self, oids: Vec<Oid>) {
         let frontier = self.error.frontier().unwrap_or(usize::MAX);
         let verification = &mut self.verification;
-        self.single_verification.extend(
-            oids.into_iter()
-                .filter(|oid| Self::keep_eligible(verification, *oid, frontier)),
-        );
+        let mut retries: Vec<_> = oids
+            .into_iter()
+            .filter(|oid| Self::keep_eligible(verification, *oid, frontier))
+            .collect();
+        retries.sort_by_cached_key(|oid| verification[oid].minimum());
+        self.single_verification.extend(retries);
     }
 
     fn retry_earlier_verification(&mut self, oids: Vec<Oid>, error_index: usize) {
@@ -1854,7 +1858,11 @@ mod tests {
                         assert_eq!(single.len(), 1);
                         singles.extend(single);
                     }
-                    assert_eq!(singles.len(), 2);
+                    assert_eq!(
+                        singles,
+                        [oid(1), oid(3)],
+                        "singles start lowest waiting obligation first"
+                    );
                     for index in retry_order {
                         if !pipeline.state.verification.contains_key(&oid(index)) {
                             continue;

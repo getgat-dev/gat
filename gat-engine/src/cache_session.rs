@@ -98,17 +98,29 @@ impl CacheSession {
         Ok(statuses)
     }
 
-    /// Records a batch of coordinator-collected cache publications through
-    /// this session's shared object cache, best-effort like
-    /// [`gat_io::CacheClient::record_publications`]. Workers producing bytes
-    /// never open the proof DB themselves; they return deltas for the
+    /// Records and empties a batch of coordinator-collected cache
+    /// publications through this session's shared object cache, best-effort
+    /// like [`gat_io::CacheClient::record_publications`]. Workers producing
+    /// bytes never open the proof DB themselves; they return deltas for the
     /// coordinator to apply here, in one bounded transaction per batch.
+    ///
+    /// The batch is taken before recording, so if recording panics, a drop
+    /// guard persisting again while that panic unwinds finds nothing to
+    /// retry instead of panicking a second time and aborting the process.
     pub(crate) fn record_publications(
         &mut self,
         cache_root: &CacheRoot,
-        publications: &[CachePublication],
+        publications: &mut Vec<CachePublication>,
     ) {
-        self.cache(cache_root).record_publications(publications);
+        if publications.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(publications);
+        #[cfg(test)]
+        test_support::record_publications_call();
+        self.cache(cache_root).record_publications(&batch);
+        batch.clear();
+        *publications = batch;
     }
 
     /// Ingest one bounded add batch through this operation's shared proof
@@ -175,5 +187,34 @@ mod tests {
             1,
             "one session must open cache.sqlite3 exactly once regardless of how many phases use it"
         );
+    }
+}
+
+/// Observes proof persistence on the calling thread.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RECORD_CALLS: Cell<usize> = const { Cell::new(0) };
+        static PANIC_ON_NEXT_RECORD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn record_publications_call() {
+        RECORD_CALLS.with(|calls| calls.set(calls.get() + 1));
+        assert!(
+            !PANIC_ON_NEXT_RECORD.with(|panic| panic.replace(false)),
+            "injected proof persistence panic"
+        );
+    }
+
+    /// Calls to persist publications on this thread so far.
+    pub(crate) fn record_calls() -> usize {
+        RECORD_CALLS.with(Cell::get)
+    }
+
+    /// Makes the next persistence on this thread panic before recording.
+    pub(crate) fn panic_on_next_record() {
+        PANIC_ON_NEXT_RECORD.with(|panic| panic.set(true));
     }
 }

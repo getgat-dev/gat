@@ -1128,8 +1128,13 @@ mod tests {
         assert!(!tmp.path().join("a.bin").exists());
     }
 
+    /// Unix only: a copy fallback would also match by content, and std
+    /// exposes file identity (`number_of_links`, `file_index`) on Windows
+    /// only behind an unstable feature.
     #[test]
+    #[cfg(unix)]
     fn hardlink_mode_shares_the_cache_object() {
+        use std::os::unix::fs::MetadataExt;
         let tmp = git_repo();
         let repo = repository(tmp.path());
         set_strategy(&repo, "hardlink");
@@ -1142,17 +1147,9 @@ mod tests {
             .unwrap()
             .object_path_for_test(&entry.oid);
         assert_eq!(
-            std::fs::read(tmp.path().join("a.bin")).unwrap(),
-            std::fs::read(&obj).unwrap()
+            std::fs::metadata(tmp.path().join("a.bin")).unwrap().ino(),
+            std::fs::metadata(&obj).unwrap().ino()
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(
-                std::fs::metadata(tmp.path().join("a.bin")).unwrap().ino(),
-                std::fs::metadata(&obj).unwrap().ino()
-            );
-        }
     }
 
     #[test]

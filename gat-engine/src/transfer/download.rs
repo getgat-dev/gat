@@ -368,12 +368,9 @@ impl<'op> Downloader<'op> {
     /// Persists collected proofs, best-effort: the objects are already
     /// durably cached.
     fn publish(&mut self) {
-        if !self.publications.is_empty() {
-            self.services
-                .cache_session
-                .record_publications(self.services.cache_root, &self.publications);
-            self.publications.clear();
-        }
+        self.services
+            .cache_session
+            .record_publications(self.services.cache_root, &mut self.publications);
     }
 }
 
@@ -833,5 +830,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A publish that panics has already taken its proofs, so the drop
+    /// guard's release while that panic unwinds records nothing again; a
+    /// second panic during unwinding would abort the process.
+    #[test]
+    fn a_panicking_publish_is_not_retried_by_the_drop_guard() {
+        use crate::cache_session::test_support::{panic_on_next_record, record_calls};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(0);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let mut downloader = operation.downloader(updates());
+        let (_, publication) = downloader
+            .cache_writer
+            .ingest(std::io::Cursor::new("downloaded"))
+            .unwrap();
+        downloader.publications.push(publication);
+        let calls = record_calls();
+        panic_on_next_record();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            downloader.publish();
+        }));
+
+        assert!(unwound.is_err());
+        assert_eq!(record_calls() - calls, 1, "the guard did not publish again");
     }
 }
