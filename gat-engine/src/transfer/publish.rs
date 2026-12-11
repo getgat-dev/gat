@@ -459,6 +459,8 @@ struct PipelineState<T, M: Mode> {
     /// again one at a time before any other batch.
     single_verification: VecDeque<Oid>,
     active_verifications: usize,
+    /// Admitted presence entries waiting to share a physical probe batch.
+    presence_groups: PresenceGroups,
     error: LowestFailure<M::Error>,
 }
 
@@ -481,15 +483,17 @@ impl<T, M: Mode> Default for PipelineState<T, M> {
             pending_verification: VecDeque::new(),
             single_verification: VecDeque::new(),
             active_verifications: 0,
+            presence_groups: PresenceGroups::default(),
             error: LowestFailure::default(),
         }
     }
 }
 
 impl<T, M: Mode> PipelineState<T, M> {
-    /// Drops uploads that will never be admitted, so their remotes do not keep
-    /// a transfer-admission place after the pipeline ends.
-    fn abandon_queued_uploads(&mut self) {
+    /// Drops buffered presence entries and uploads that will never start, so
+    /// their remotes keep no admission place after the pipeline ends.
+    fn abandon_queued_work(&mut self) {
+        self.presence_groups.clear_buffered();
         for (id, queue) in &mut self.queues {
             if !queue.uploads.is_empty() {
                 queue.uploads.clear();
@@ -532,6 +536,7 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
         if self.error.record(index, error) {
             // Only a newly earlier failure changes eligibility. Do not rescan
             // every queue on every successful admission.
+            self.presence_groups.retain_before(index);
             self.scheduled.retain(|position| {
                 let (id, queue) = &mut self.queues[*position];
                 queue.presence.retain(|pending| *pending < index);
@@ -801,7 +806,9 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                 // and admission never refuses work while nothing is held, so
                 // with nothing running every queued request was just started.
                 debug_assert!(
-                    self.stopping() || self.state.queues.iter().all(|(_, queue)| queue.is_empty()),
+                    self.stopping()
+                        || (self.state.queues.iter().all(|(_, queue)| queue.is_empty())
+                            && !self.state.presence_groups.has_buffered()),
                     "an idle pipeline leaves no admissible request queued"
                 );
                 break;
@@ -827,7 +834,6 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         for id in self.state.pruned_waiters.drain(..) {
             executor.forget_transfer_waiter(id);
         }
-        let mut presence = PresenceGroups::default();
         while let Some(work) = self.state.next_admissible_work(executor) {
             match work {
                 AdmittedWork::Upload { upload, lease } => M::spawn_upload(self, upload, lease),
@@ -838,15 +844,20 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                 } => {
                     let oid = self.state.in_flight.get(index).oid();
                     let limit = self.handles[&remote_id].client().presence_batch_limit();
-                    if let Some(group) = presence.push(remote_id, limit, (index, oid, lease)) {
+                    if let Some(group) =
+                        self.state
+                            .presence_groups
+                            .push(remote_id, limit, (index, oid, lease))
+                    {
                         self.spawn_presence(remote_id, group);
                     }
                 }
             }
         }
-        // Partial batches start immediately; admission keeps its fair
-        // remote/work-class order rather than filling one remote first.
-        for (id, group) in presence.remaining() {
+        // Obligations arrive one at a time; a partial batch starts only once
+        // its remote has no started probe, so batches fill while one runs.
+        let idle: Vec<_> = self.state.presence_groups.start_idle().collect();
+        for (id, group) in idle {
             self.spawn_presence(id, group);
         }
     }
@@ -861,19 +872,23 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
 
     fn process(&mut self, completion: RemoteCompletion<M::Work>) {
         match completion {
-            RemoteCompletion::Presence { index, result } => match result {
-                Ok(true) => self.complete(index, M::PRESENT),
-                Ok(false) => M::absent(self, index),
-                Err(source) => {
-                    let error = RemotePresenceError::presence_check(
-                        self.services.remotes_catalog,
-                        self.services.policy,
-                        self.state.in_flight.get(index),
-                        source,
-                    );
-                    self.state.record_error(index, error.into());
+            RemoteCompletion::Presence { index, result } => {
+                let remote = self.state.in_flight.get(index).resolved_remote().id();
+                self.state.presence_groups.finished(remote);
+                match result {
+                    Ok(true) => self.complete(index, M::PRESENT),
+                    Ok(false) => M::absent(self, index),
+                    Err(source) => {
+                        let error = RemotePresenceError::presence_check(
+                            self.services.remotes_catalog,
+                            self.services.policy,
+                            self.state.in_flight.get(index),
+                            source,
+                        );
+                        self.state.record_error(index, error.into());
+                    }
                 }
-            },
+            }
             RemoteCompletion::Work(work) => M::process(self, work),
         }
     }
@@ -887,7 +902,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
 impl<T: RemotePresenceObligation, M: Mode> Pipeline<'_, T, M> {
     /// Releases admission places of uploads that will never start.
     fn release_queued(&mut self) {
-        self.state.abandon_queued_uploads();
+        self.state.abandon_queued_work();
         for id in self.state.pruned_waiters.drain(..) {
             self.services.remote_executor.forget_transfer_waiter(id);
         }
@@ -993,49 +1008,48 @@ mod tests {
     use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
     use std::sync::{Arc, Mutex};
 
+    /// Obligations stream in one at a time. File presence still shares
+    /// workers instead of starting one per obligation: a partial batch only
+    /// starts while its remote has no started probe.
     #[test]
-    fn push_refill_groups_admitted_file_presence_into_one_worker() {
+    fn streamed_file_presence_shares_workers_instead_of_one_per_obligation() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let (_remote, handles) =
-            crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
-        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        let objects: Vec<_> = (0..128)
-            .map(|tag| publish_object(handles[0].id(), tag))
-            .collect();
-        let handles = BTreeMap::from([(handles[0].id(), handles[0].clone())]);
-        let mut state = admitted_state(&objects);
-        let mut spawned = Spawned::default();
-        let mut presence = PresenceGroups::default();
-        while let Some(work) = state.next_admissible_work(&executor) {
-            let AdmittedWork::Presence {
-                remote,
-                index,
-                lease,
-            } = work
-            else {
-                panic!("only presence is queued");
-            };
-            let entry = (index, state.in_flight.get(index).oid(), lease);
-            let client = handles[&remote].client();
-            if let Some(group) = presence.push(remote, client.presence_batch_limit(), entry) {
-                spawned.spawn_stream(presence_stream(executor.clone(), client.clone(), group));
-            }
+        let remote = tempfile::tempdir().unwrap();
+        let (_tmp, repo) = crate::transfer::fixtures::repository(&[(
+            "origin",
+            gat_io::remote_file_url_for_test(remote.path()),
+        )]);
+        let mut operation = crate::acquire_operation_without_desired_state(
+            &repo,
+            &gat_core::progress::NoopProgress,
+        )
+        .unwrap();
+        let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
+        let mut pipeline = Pipeline::<PublishObject, Check>::new(
+            operation.transfer_services(),
+            crate::transfer::fixtures::updates(),
+        );
+        let count = 200;
+        let mut retired = 0;
+        let mut record = |_: PublishObject, present: bool| {
+            assert!(!present);
+            retired += 1;
+        };
+        for tag in 0..count {
+            pipeline
+                .admit(publish_object(resolved.id(), tag), &mut record)
+                .unwrap();
         }
-        for (id, group) in presence.remaining() {
-            let client = handles[&id].client().clone();
-            spawned.spawn_stream(presence_stream(executor.clone(), client, group));
-        }
-
-        let mut results = Vec::new();
-        while !spawned.is_idle() {
-            results.extend(runtime.block_on(spawned.next()));
-        }
-        assert_eq!(results.len(), 128);
-        for (expected, result) in results.into_iter().enumerate() {
-            assert!(matches!(result, (index, Ok(false)) if index == expected));
-        }
-        assert_eq!(executor.local_submissions(), 1);
+        pipeline.conclude(&mut record).unwrap();
+        assert_eq!(retired, usize::from(count));
+        let submissions = pipeline.services.remote_executor.local_submissions();
+        // Exact grouping depends on worker timing; one worker per obligation
+        // would be `count`.
+        assert!(
+            submissions <= usize::from(count) / 4,
+            "{submissions} workers for {count} obligations"
+        );
     }
 
     #[derive(Default)]
@@ -1320,7 +1334,7 @@ mod tests {
         assert!(executor.try_transfer(b, 1).is_none());
 
         executor.cancellation().cancel();
-        state.abandon_queued_uploads();
+        state.abandon_queued_work();
         for id in state.pruned_waiters.drain(..) {
             executor.forget_transfer_waiter(id);
         }
@@ -1592,11 +1606,15 @@ mod tests {
         test(&mut pipeline, &mut retired);
     }
 
-    fn presence(index: usize, present: Option<bool>) -> RemoteCompletion<std::convert::Infallible> {
-        RemoteCompletion::Presence {
-            index,
-            result: present.ok_or(PresenceProbeError::Incomplete),
-        }
+    /// Delivers a presence outcome as if its probe had been started.
+    fn complete_presence<M: Mode>(
+        pipeline: &mut Pipeline<'_, PublishObject, M>,
+        index: usize,
+        result: Result<bool, PresenceProbeError>,
+    ) {
+        let remote = pipeline.state.in_flight.get(index).resolved_remote().id();
+        pipeline.state.presence_groups.mark_started_for_test(remote);
+        pipeline.process(RemoteCompletion::Presence { index, result });
     }
 
     fn error_index<M: Mode>(pipeline: &Pipeline<'_, PublishObject, M>) -> Option<usize> {
@@ -1625,7 +1643,11 @@ mod tests {
         for order in orders {
             with_pipeline::<Check>(4, |pipeline, retired| {
                 for &index in &order {
-                    pipeline.process(presence(index, outcomes[index]));
+                    complete_presence(
+                        pipeline,
+                        index,
+                        outcomes[index].ok_or(PresenceProbeError::Incomplete),
+                    );
                     pipeline.state.in_flight.retire(|object, present| {
                         retired.push((object.oid.as_bytes()[0], present));
                     });
@@ -1650,20 +1672,14 @@ mod tests {
         with_pipeline::<Publish>(3, |pipeline, retired| {
             // Obligation 0 is absent and waits for verification of an object
             // the cache does not hold; obligation 2's upload fails first.
-            pipeline.process(RemoteCompletion::Presence {
-                index: 0,
-                result: Ok(false),
-            });
+            complete_presence(pipeline, 0, Ok(false));
             pipeline.process(RemoteCompletion::Work(PublishWork::Upload(
                 ExecutedUpload {
                     result_index: 2,
                     result: Err(crate::transfer::upload::WorkerError::Cancelled),
                 },
             )));
-            pipeline.process(RemoteCompletion::Presence {
-                index: 1,
-                result: Ok(true),
-            });
+            complete_presence(pipeline, 1, Ok(true));
             assert_eq!(error_index(pipeline), Some(2));
             let mut record = |object: PublishObject, status| {
                 retired.push((object.oid.as_bytes()[0], status));
@@ -1693,15 +1709,9 @@ mod tests {
                     result: Err(crate::transfer::upload::WorkerError::Cancelled),
                 },
             )));
-            pipeline.process(RemoteCompletion::Presence {
-                index: 1,
-                result: Err(PresenceProbeError::Incomplete),
-            });
+            complete_presence(pipeline, 1, Err(PresenceProbeError::Incomplete));
             assert_eq!(error_index(pipeline), Some(1));
-            pipeline.process(RemoteCompletion::Presence {
-                index: 0,
-                result: Ok(true),
-            });
+            complete_presence(pipeline, 0, Ok(true));
             assert!(matches!(
                 pipeline.conclude(&mut |_, _| {}),
                 Err(PublishError::Presence(
@@ -1776,10 +1786,7 @@ mod tests {
     fn cancellation_during_verification_starts_no_upload() {
         with_pipeline::<Publish>(1, |pipeline, retired| {
             pipeline.open_remote(0).unwrap();
-            pipeline.process(RemoteCompletion::Presence {
-                index: 0,
-                result: Ok(false),
-            });
+            complete_presence(pipeline, 0, Ok(false));
             Publish::start(pipeline);
             assert!(!pipeline.spawned.is_idle());
             pipeline.services.remote_executor.cancellation().cancel();
