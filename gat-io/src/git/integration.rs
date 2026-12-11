@@ -197,6 +197,8 @@ impl GitIntegration {
                 source,
             )
         })?;
+        // Windows has no executable bit; Git runs hooks there regardless.
+        #[cfg(unix)]
         make_executable(tmp.path())?;
         crate::atomic::persist_with_retry(tmp, &path).map_err(|source| {
             GitIntegrationError::io(
@@ -442,11 +444,6 @@ fn make_executable(path: &Path) -> Result<(), GitIntegrationError> {
             source,
         )
     })
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<(), GitIntegrationError> {
-    Ok(())
 }
 
 #[cfg(test)]

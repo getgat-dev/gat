@@ -585,24 +585,21 @@ mod tests {
         assert!(!cache_has_proof_for_test(temp.path(), &deleted));
     }
 
-    #[cfg(unix)]
+    /// A directory at the database path makes the proof store unopenable
+    /// for every user and platform, so `SQLite` never touches the sidecars
+    /// and only the sweep itself could remove them.
     #[test]
     fn sweep_ignores_database_sidecars_outside_the_object_namespace() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let root = super::super::root::CacheRootInner::new(temp.path().to_path_buf(), None);
         let deleted = ingest(temp.path(), std::io::Cursor::new(b"deleted"))
             .unwrap()
             .oid;
         let database = temp.path().join("cache.sqlite3");
-        std::fs::write(&database, "sentinel:cache.sqlite3").unwrap();
-        let original_mode = std::fs::metadata(&database).unwrap().permissions().mode();
-        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o000)).unwrap();
-        for name in ["cache.sqlite3", "cache.sqlite3-wal", "cache.sqlite3-shm"] {
-            if name != "cache.sqlite3" {
-                std::fs::write(temp.path().join(name), format!("sentinel:{name}")).unwrap();
-            }
+        std::fs::remove_file(&database).unwrap();
+        std::fs::create_dir(&database).unwrap();
+        for name in ["cache.sqlite3-wal", "cache.sqlite3-shm"] {
+            std::fs::write(temp.path().join(name), format!("sentinel:{name}")).unwrap();
         }
 
         sweep_objects::<std::convert::Infallible>(&root, false, |_| Ok(CacheSweepDecision::Delete))
@@ -610,9 +607,8 @@ mod tests {
             .unwrap();
 
         assert!(!has_object_oid(temp.path(), &deleted));
-        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(original_mode))
-            .unwrap();
-        for name in ["cache.sqlite3", "cache.sqlite3-wal", "cache.sqlite3-shm"] {
+        assert!(database.is_dir());
+        for name in ["cache.sqlite3-wal", "cache.sqlite3-shm"] {
             assert_eq!(
                 std::fs::read_to_string(temp.path().join(name)).unwrap(),
                 format!("sentinel:{name}")

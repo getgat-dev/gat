@@ -1,4 +1,4 @@
-use gat_core::lexical_path::{GatPath, LexicalPathError};
+use gat_core::lexical_path::GatPath;
 
 #[test]
 fn gat_path_normalizes_every_supported_user_spelling() {
@@ -65,6 +65,8 @@ fn gat_path_rejects_non_utf8_input() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
+
+    use gat_core::lexical_path::LexicalPathError;
 
     let path = OsString::from_vec(b"invalid-\xFF-path".to_vec());
     assert!(matches!(

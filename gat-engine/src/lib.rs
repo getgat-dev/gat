@@ -316,6 +316,41 @@ pub(crate) mod test_harness {
         commit_all(repo.path(), "initial");
         repo
     }
+
+    /// Observes content access to one lock shard from creation until drop,
+    /// independent of filesystem permissions or the running user.
+    pub struct LockShardContentAccess {
+        _hook: gat_io::lock_race_test_hooks::HookGuard,
+        observed_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        full_reads_before: usize,
+        parses_before: usize,
+    }
+
+    impl LockShardContentAccess {
+        /// Content accesses since creation: stat-first shard reads of the
+        /// observed path on any thread, plus full shard reads and lock-file
+        /// parses on the current thread (paths without a per-path hook).
+        pub fn count(&self) -> usize {
+            self.observed_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                + (gat_io::lock_test_support::full_shard_text_reads() - self.full_reads_before)
+                + (gat_io::lock_test_support::file_validation_parses() - self.parses_before)
+        }
+    }
+
+    /// Starts observing content access to the lock shard at `path`.
+    pub fn observe_lock_shard_content_access(path: &Path) -> LockShardContentAccess {
+        let observed_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&observed_reads);
+        LockShardContentAccess {
+            _hook: gat_io::lock_race_test_hooks::install(path.to_path_buf(), move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            observed_reads,
+            full_reads_before: gat_io::lock_test_support::full_shard_text_reads(),
+            parses_before: gat_io::lock_test_support::file_validation_parses(),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

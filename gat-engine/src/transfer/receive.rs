@@ -55,26 +55,24 @@ impl From<crate::remote_executor::LocalTransferError> for WorkerError {
     reason = "One body moves through the already-boxed network future; boxing the ingest adds a per-object allocation"
 )]
 enum ReceiveBody {
-    Buffered { cache: CacheWriter, prefix: Vec<u8> },
-    Streaming(CacheIngest),
+    /// Nothing is staged yet; a body that ends within its first chunk is
+    /// staged and published by one local task.
+    Unstaged(CacheWriter),
+    Staged(CacheIngest),
 }
 
 impl ReceiveBody {
     fn into_ingest(self) -> Result<CacheIngest, CacheError> {
         match self {
-            Self::Buffered { cache, prefix } => {
-                let mut ingest = cache.begin_ingest()?;
-                ingest.append(&prefix)?;
-                Ok(ingest)
-            }
-            Self::Streaming(ingest) => Ok(ingest),
+            Self::Unstaged(cache) => cache.begin_ingest(),
+            Self::Staged(ingest) => Ok(ingest),
         }
     }
 
     fn append(self, bytes: &[u8]) -> Result<Self, CacheError> {
         let mut ingest = self.into_ingest()?;
         ingest.append(bytes)?;
-        Ok(Self::Streaming(ingest))
+        Ok(Self::Staged(ingest))
     }
 
     fn finish(self, oid: Oid) -> Result<ExpectedIngest, CacheError> {
@@ -91,7 +89,7 @@ pub(super) async fn receive(
     let prepared = match client.prepare_read(oid) {
         gat_io::PreparedObjectRead::File(prepared) => prepared,
         // Box the network state machine once per object, rather than its
-        // overlap future once per chunk. The file path needs neither allocation.
+        // chunk futures once per chunk. The file path needs neither allocation.
         gat_io::PreparedObjectRead::Network(read) => {
             return Box::pin(receive_network(executor, client, cache, read, oid)).await;
         }
@@ -125,46 +123,30 @@ async fn receive_network(
         .await
         .map_err(|()| WorkerError::Cancelled)?
         .map_err(WorkerError::Remote)?;
-    // A short first chunk already reached EOF. Otherwise keep the first
-    // chunk in memory until a second chunk proves staging is needed.
-    let first = read_chunk(executor, &mut reader, Vec::new())
-        .await?
-        .unwrap_or_default();
-    let mut next = if first.len() == gat_io::TRANSFER_CHUNK_SIZE {
-        read_chunk(executor, &mut reader, Vec::new()).await?
-    } else {
-        None
-    };
-    let mut body = ReceiveBody::Buffered {
-        cache,
-        prefix: first,
-    };
-    let mut spare = Vec::new();
-    let mut tail = None;
-    while let Some(bytes) = next {
-        // A short chunk has already consumed EOF. Publish it in the same
-        // local task that appends it, without scheduling another read.
-        if bytes.len() < gat_io::TRANSFER_CHUNK_SIZE {
-            tail = Some(bytes);
-            break;
-        }
-        let (read, (appended, returned)) =
-            RemoteExecutor::overlap_transfer(read_chunk(executor, &mut reader, spare), async {
-                executor
+    // One chunk buffer moves between the reader and the cache, and is never
+    // read into while it is staged. With the reader's retained frame tail,
+    // this is all the payload `gat_io::DOWNLOAD_BUFFER_BYTES` reserves.
+    let mut body = ReceiveBody::Unstaged(cache);
+    let mut next = read_chunk(executor, &mut reader, Vec::new()).await?;
+    let tail = loop {
+        match next {
+            Some(bytes) if bytes.len() == gat_io::TRANSFER_CHUNK_SIZE => {
+                let (staged, returned) = executor
                     .local_transfer(move || {
-                        let appended = body.append(&bytes)?;
-                        Ok::<_, CacheError>((appended, bytes))
+                        let staged = body.append(&bytes)?;
+                        Ok::<_, CacheError>((staged, bytes))
                     })
                     .await
                     .map_err(WorkerError::from)?
-                    .map_err(WorkerError::Cache)
-            })
-            .await?;
-        body = appended;
-        spare = returned;
-        next = read;
-    }
-    drop(spare);
+                    .map_err(WorkerError::Cache)?;
+                body = staged;
+                next = read_chunk(executor, &mut reader, returned).await?;
+            }
+            // A short chunk has already consumed EOF. Publish it in the same
+            // local task that stages it, without scheduling another read.
+            tail => break tail,
+        }
+    };
     drop(reader);
     publish_received(executor, oid, body, tail).await
 }
@@ -220,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn received_body_preserves_bytes_across_the_buffer_to_stream_transition() {
+    fn received_body_preserves_bytes_across_the_unstaged_to_staged_transition() {
         for size in [
             0,
             gat_io::TRANSFER_CHUNK_SIZE - 1,
@@ -233,15 +215,11 @@ mod tests {
                 gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
             let bytes: Vec<u8> = (0..=250).cycle().take(size).collect();
             let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
-            let mut chunks = bytes.chunks(gat_io::TRANSFER_CHUNK_SIZE);
-            let mut body = ReceiveBody::Buffered {
-                cache: cache.writer(),
-                prefix: chunks.next().unwrap_or_default().to_vec(),
-            };
+            let mut body = ReceiveBody::Unstaged(cache.writer());
             assert!(!cache.display_path().exists());
-            for chunk in chunks {
+            for chunk in bytes.chunks(gat_io::TRANSFER_CHUNK_SIZE) {
                 body = body.append(chunk).unwrap();
-                assert!(matches!(body, ReceiveBody::Streaming(_)));
+                assert!(matches!(body, ReceiveBody::Staged(_)));
             }
             assert!(matches!(
                 body.finish(oid).unwrap(),
@@ -255,31 +233,29 @@ mod tests {
     }
 
     #[test]
-    fn buffered_body_checks_identity_before_syncing_or_publishing() {
+    fn received_body_checks_identity_before_syncing_or_publishing() {
         let dir = tempfile::tempdir().unwrap();
         let cache = gat_io::RepositoryLayout::at(dir.path().to_owned()).resolve_cache_root(None);
         let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
         let before = gat_io::cache_sync_all_call_count();
 
         assert!(matches!(
-            ReceiveBody::Buffered {
-                cache: cache.writer(),
-                prefix: b"wrong".to_vec(),
-            }
-            .finish(oid)
-            .unwrap(),
+            ReceiveBody::Unstaged(cache.writer())
+                .append(b"wrong")
+                .unwrap()
+                .finish(oid)
+                .unwrap(),
             ExpectedIngest::HashMismatch { .. }
         ));
         assert_eq!(gat_io::cache_sync_all_call_count(), before);
         assert!(!cache.presence().contains(&oid));
 
         assert!(matches!(
-            ReceiveBody::Buffered {
-                cache: cache.writer(),
-                prefix: b"payload".to_vec(),
-            }
-            .finish(oid)
-            .unwrap(),
+            ReceiveBody::Unstaged(cache.writer())
+                .append(b"payload")
+                .unwrap()
+                .finish(oid)
+                .unwrap(),
             ExpectedIngest::Published { .. }
         ));
         assert_eq!(gat_io::cache_sync_all_call_count(), before + 1);
@@ -294,27 +270,30 @@ mod tests {
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
         let prefix = vec![42; gat_io::TRANSFER_CHUNK_SIZE];
         let tail = b"final bytes";
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&prefix);
-        hasher.update(tail);
-        let oid = Oid::from_bytes(*hasher.finalize().as_bytes());
-
-        runtime
-            .block_on(publish_received(
-                &executor,
-                oid,
-                ReceiveBody::Buffered {
-                    cache: cache.writer(),
-                    prefix,
-                },
-                Some(tail.to_vec()),
-            ))
-            .unwrap();
-        assert_eq!(executor.local_submissions(), 1);
-        assert_eq!(
-            cache.open_client().verify(&oid).unwrap(),
-            gat_io::ObjectVerification::Valid
-        );
+        // A body that ends within its first chunk is unstaged until then; a
+        // longer one has staged its full chunks before the short tail.
+        for staged in [false, true] {
+            let mut hasher = blake3::Hasher::new();
+            let body = if staged {
+                hasher.update(&prefix);
+                ReceiveBody::Unstaged(cache.writer())
+                    .append(&prefix)
+                    .unwrap()
+            } else {
+                ReceiveBody::Unstaged(cache.writer())
+            };
+            hasher.update(tail);
+            let oid = Oid::from_bytes(*hasher.finalize().as_bytes());
+            let before = executor.local_submissions();
+            runtime
+                .block_on(publish_received(&executor, oid, body, Some(tail.to_vec())))
+                .unwrap();
+            assert_eq!(executor.local_submissions() - before, 1);
+            assert_eq!(
+                cache.open_client().verify(&oid).unwrap(),
+                gat_io::ObjectVerification::Valid
+            );
+        }
     }
 
     #[test]
@@ -377,16 +356,14 @@ mod tests {
                         }
                     ];
                     let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
-                    let body = if streaming {
-                        let mut ingest = cache.writer().begin_ingest().unwrap();
-                        ingest.append(&bytes).unwrap();
+                    let (body, tail) = if streaming {
+                        let body = ReceiveBody::Unstaged(cache.writer())
+                            .append(&bytes)
+                            .unwrap();
                         assert_eq!(std::fs::read_dir(cache.display_path()).unwrap().count(), 1);
-                        ReceiveBody::Streaming(ingest)
+                        (body, None)
                     } else {
-                        ReceiveBody::Buffered {
-                            cache: cache.writer(),
-                            prefix: bytes,
-                        }
+                        (ReceiveBody::Unstaged(cache.writer()), Some(bytes))
                     };
                     let (started, running) = tokio::sync::oneshot::channel();
                     let (release, released) = std::sync::mpsc::channel();
@@ -395,7 +372,7 @@ mod tests {
                         released.recv().unwrap();
                     });
                     running.await.unwrap();
-                    let publication = publish_received(&executor, oid, body, None);
+                    let publication = publish_received(&executor, oid, body, tail);
                     tokio::pin!(publication);
                     if queued {
                         assert!(futures::poll!(&mut publication).is_pending());

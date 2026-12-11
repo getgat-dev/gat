@@ -216,7 +216,8 @@ fn rm_exclude_failure_is_post_publication_and_retry_does_not_repair_it() {
 /// An `rm` whose selectors match nothing tracked must not
 /// republish `gat.lock` (or touch materialized state/excludes) with
 /// otherwise-identical content -- verified here by asserting the file
-/// isn't rewritten at all (permissions stripped so a write would fail).
+/// isn't rewritten at all: its modification time is pinned to a fixed past
+/// instant that any in-place write or atomic replacement would change.
 #[test]
 fn rm_on_an_untracked_path_does_not_rewrite_gat_lock() {
     let tmp = test_repo();
@@ -225,25 +226,22 @@ fn rm_on_an_untracked_path_does_not_rewrite_gat_lock() {
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     let lock_path = tmp.path().join("gat.lock");
     let before = std::fs::read(&lock_path).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&lock_path).unwrap().permissions();
-        perms.set_mode(0o400);
-        std::fs::set_permissions(&lock_path, perms).unwrap();
-    }
+    let pinned = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(pinned)
+        .unwrap();
 
     let outcome = rm(&repo, &[PathBuf::from("not-tracked.bin")], false).unwrap();
     assert!(outcome.paths.is_empty());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&lock_path).unwrap().permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&lock_path, perms).unwrap();
-    }
+    assert_eq!(
+        std::fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        pinned,
+        "gat.lock must not be rewritten or replaced when nothing matched"
+    );
     assert_eq!(
         std::fs::read(&lock_path).unwrap(),
         before,

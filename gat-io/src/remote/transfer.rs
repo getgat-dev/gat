@@ -6,7 +6,15 @@ use futures::StreamExt;
 use gat_core::oid::Oid;
 
 pub const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
-pub const DOWNLOAD_BUFFER_BYTES: usize = 4 * TRANSFER_CHUNK_SIZE;
+
+/// Payload one network download retains, whatever the object's size. The
+/// reader streams one GET without read-ahead, and the receiver moves one chunk
+/// buffer between it and the cache without overlapping a second. While that
+/// chunk is staged, the reader retains at most the unconsumed tail of one
+/// transport frame, which is itself limited to one chunk. Inline
+/// incremental hash/ingest storage is included as for file receives.
+pub const DOWNLOAD_BUFFER_BYTES: usize =
+    2 * TRANSFER_CHUNK_SIZE + std::mem::size_of::<crate::CacheIngest>();
 
 // Locked OpenDAL 0.58.2 MultipartWriter retains completed task inputs (including
 // payloads) until collection, with this prefetch ceiling in ConcurrentTasks.
@@ -382,6 +390,41 @@ mod tests {
             expected.extend(payload);
             assert_eq!(actual, expected);
             assert!(reader.next().await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn reserved_download_buffer_covers_the_chunk_and_the_retained_frame_tail() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixture = HttpFixture::with_chunked_response(
+            vec![42; 3 * TRANSFER_CHUNK_SIZE + 17],
+            "200 OK",
+            true,
+        );
+        let client = fixture.client(&runtime);
+        runtime.block_on(async {
+            let mut reader = client
+                .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
+                .await
+                .unwrap();
+            // The worst straddle: a chunk one byte short of full, then a frame
+            // of the largest accepted size, leaves almost a whole frame behind.
+            reader.pending = vec![
+                bytes::Bytes::from(vec![7; TRANSFER_CHUNK_SIZE - 1]),
+                bytes::Bytes::from(vec![7; TRANSFER_CHUNK_SIZE]),
+            ]
+            .into();
+            let mut buffer = Vec::new();
+            let mut peak = 0;
+            while let Some(chunk) = reader.next_into(buffer).await.unwrap() {
+                // Across every suspension the receiver stages this chunk while
+                // the reader keeps only its pending tail; nothing else is
+                // buffered for the download on Gat's side.
+                peak = peak.max(chunk.capacity() + reader.pending.len());
+                assert!(chunk.capacity() + reader.pending.len() <= DOWNLOAD_BUFFER_BYTES);
+                buffer = chunk;
+            }
+            assert_eq!(peak, 2 * TRANSFER_CHUNK_SIZE - 1);
         });
     }
 

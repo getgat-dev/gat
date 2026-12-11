@@ -232,24 +232,23 @@ mod contract_tests {
         assert_ne!(repo.current_desired_revision().unwrap(), before);
     }
 
-    #[cfg(unix)]
     #[test]
     fn current_desired_revision_reuses_a_safe_stat_cache_hit_without_reading_shard_content() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (tmp, repo) = tracked_repo();
         let mut store = StateStore::open(repo.layout()).unwrap();
         crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
         let expected = repo.current_desired_revision().unwrap();
-        let shard_path = tmp.path().join("gat.lock");
-        let original_mode = std::fs::metadata(&shard_path).unwrap().permissions().mode();
-        std::fs::set_permissions(&shard_path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let actual = repo.current_desired_revision();
+        let access =
+            crate::test_harness::observe_lock_shard_content_access(&tmp.path().join("gat.lock"));
+        let actual = repo.current_desired_revision().unwrap();
 
-        std::fs::set_permissions(&shard_path, std::fs::Permissions::from_mode(original_mode))
-            .unwrap();
-        assert_eq!(actual.unwrap(), expected);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            access.count(),
+            0,
+            "a stat cache hit must not read the shard"
+        );
     }
 
     #[test]

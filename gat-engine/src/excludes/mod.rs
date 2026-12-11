@@ -1373,23 +1373,14 @@ mod tests {
 
         // Second call: the stored proof's stat still matches exactly, so
         // this takes the tier-1 fast path and never re-reads the file.
-        let exclude_path = tmp.path().join(".git/info/exclude");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exclude_path, std::fs::Permissions::from_mode(0o000))
-                .unwrap();
-            let restore = scopeguard(&exclude_path);
-            let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
-            let status = sync_from_store_fast_path(&repo, &mut store, &cfg).unwrap();
-            let reads_after = gat_io::git_info_exclude_test_support::content_read_count();
-            drop(restore);
-            assert!(!status.changed);
-            assert_eq!(
-                reads_after, reads_before,
-                "a warm proof hit must not read exclude contents"
-            );
-        }
+        let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
+        let status = sync_from_store_fast_path(&repo, &mut store, &cfg).unwrap();
+        let reads_after = gat_io::git_info_exclude_test_support::content_read_count();
+        assert!(!status.changed);
+        assert_eq!(
+            reads_after, reads_before,
+            "a warm proof hit must not read exclude contents"
+        );
     }
 
     fn render_set(

@@ -611,6 +611,8 @@ fn publish_tmp(
     let dest = cache_path_oid(objects_dir, &oid);
     let parent = dest.parent().expect("object paths have fan-out parents");
     ensure_cache_directory(parent)?;
+    // Windows read-only protection is not modeled.
+    #[cfg(unix)]
     protect_staged(&tmp)?;
     // Unix rename replaces read-only files without changing their permissions.
     // Leave the old inode protected, including any materialized hardlinks to it.
@@ -795,17 +797,16 @@ fn protect_staged(tmp: &NamedTempFile) -> Result<()> {
         .map_err(|source| staging_unwritable(tmp, source))
 }
 
-#[cfg(not(unix))]
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Shares the fallible Unix signature; Windows protection is not modeled"
-)]
-fn protect_staged(_tmp: &NamedTempFile) -> Result<()> {
-    Ok(())
-}
-
 /// Apply the published-object protection to an existing path (test fixtures).
 #[cfg(test)]
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "Shares the fallible, non-const Unix signature; Windows protection is not modeled"
+    )
+)]
 pub(crate) fn protect(path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::set_permissions(path, read_only()).map_err(|source| CacheError::EntryUnwritable {
@@ -836,9 +837,10 @@ pub fn unprotect(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-#[allow(
+#[expect(
     clippy::unnecessary_wraps,
-    reason = "Shares the fallible Unix signature; Windows protection is not modeled"
+    clippy::missing_const_for_fn,
+    reason = "Shares the fallible, non-const Unix signature; Windows protection is not modeled"
 )]
 pub fn unprotect(_path: &Path) -> Result<()> {
     Ok(())

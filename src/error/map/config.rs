@@ -329,7 +329,7 @@ mod tests {
         let invalid = |pairs: Vec<(&str, std::ffi::OsString)>| {
             Failure::from(gat_engine::Invocation::from_pairs(pairs).unwrap_err())
         };
-        let mut cases = vec![
+        let cases = vec![
             (
                 invalid(vec![("GAT_SYNC_AUTO_FETCH", SENTINEL.into())]),
                 "Invalid environment setting",
@@ -355,8 +355,9 @@ mod tests {
             ),
         ];
         #[cfg(unix)]
-        {
+        let cases = {
             use std::os::unix::ffi::OsStringExt;
+            let mut cases = cases;
             let mut value = SENTINEL.as_bytes().to_vec();
             value.push(0xff);
             cases.push((
@@ -368,7 +369,8 @@ mod tests {
                 "GAT_SYNC_AUTO_FETCH",
                 Some("This setting requires Unicode text."),
             ));
-        }
+            cases
+        };
         for (failure, summary, subject, detail) in cases {
             let diagnostic = failure.diagnostic();
             assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);

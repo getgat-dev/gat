@@ -977,21 +977,22 @@ mod tests {
 
     #[test]
     fn metadata_presence_rejects_non_objects() {
+        let present = |path: &Path| PreparedFilePresence(path.to_path_buf()).check();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("object");
-        assert!(!PreparedFilePresence(path.clone()).check().unwrap());
+        assert!(!present(&path).unwrap());
         std::fs::create_dir(&path).unwrap();
-        assert!(PreparedFilePresence(path.clone()).check().is_err());
+        assert!(present(&path).is_err());
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, b"data").unwrap();
-        assert!(PreparedFilePresence(path.clone()).check().unwrap());
+        assert!(present(&path).unwrap());
         #[cfg(unix)]
         {
             let link = root.path().join("link");
             std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(PreparedFilePresence(link.clone()).check().is_err());
+            assert!(present(&link).is_err());
             std::fs::remove_file(&path).unwrap();
-            assert!(PreparedFilePresence(link).check().is_err());
+            assert!(present(&link).is_err());
         }
     }
 

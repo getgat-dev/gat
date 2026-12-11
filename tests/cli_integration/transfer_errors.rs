@@ -6,9 +6,11 @@
 //! and root diagnostic mapping, independent of the lower-layer technical
 //! source retained internally.
 
+#[cfg(unix)]
+use crate::common::git;
 use crate::common::{
     add_default_file_remote, assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok,
-    commit_all, gat, git, init_repo, stderr,
+    commit_all, gat, init_repo, stderr,
 };
 use test_support::file_remote_url;
 

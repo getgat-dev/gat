@@ -334,33 +334,24 @@ mod tests {
     }
 
     /// The test above proves a warm refresh performs no write; a stat-only
-    /// proof hit must also perform no read of the shard's bytes. Revoking
-    /// read permission keeps `stat` working while any `open` would fail.
+    /// proof hit must also perform no read of the shard's bytes.
     #[test]
-    #[cfg(unix)]
     fn a_truly_unchanged_refresh_never_reads_the_shard_bytes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
 
-        let lock_path = tmp.path().join("gat.lock");
-        let original_mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        struct RestorePerms(std::path::PathBuf, u32);
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
-            }
-        }
-        let _restore = RestorePerms(lock_path, original_mode);
-
-        // A stat-only proof hit must succeed even though the shard's
-        // bytes are now unreadable, because it never opens the file.
+        let access =
+            crate::test_harness::observe_lock_shard_content_access(&tmp.path().join("gat.lock"));
         refresh(&repo, &mut store).unwrap();
+
+        assert_eq!(
+            access.count(),
+            0,
+            "a stat-only proof hit must not read the shard"
+        );
     }
 
     #[test]

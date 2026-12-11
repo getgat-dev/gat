@@ -560,11 +560,11 @@ mod tests {
     use crate::repository_mutation::record_materialized_for_test as record_materialized;
     use crate::test_harness::git_repo;
     use crate::test_harness::repository;
-    use crate::workspace::sync::error::FlushFailureComposite;
+    #[cfg(unix)]
+    use crate::workspace::sync::WorktreePathFailureKind;
     use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track, untrack};
     use crate::workspace::sync::{
-        PlanSink, StateFailureKind, SyncErrorKind, SyncOptions, Validation,
-        WorktreePathFailureKind, sync, sync_with_limits,
+        PlanSink, StateFailureKind, SyncErrorKind, SyncOptions, Validation, sync, sync_with_limits,
     };
     use gat_core::lock::Entry;
     use gat_core::lock::Lock;
@@ -949,39 +949,10 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn validate_uses_a_safe_cached_stat_without_hashing() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = git_repo();
-        let repo = repository(tmp.path());
-        track(&repo, "a.bin", b"hello");
-        sync(&repo, &SyncOptions::default()).unwrap();
-
-        sync(&repo, &SyncOptions::default()).unwrap();
-
-        let path = tmp.path().join("a.bin");
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&path, perms).unwrap();
-
-        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
-
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&path, perms).unwrap();
-
-        assert!(outcome.did_nothing());
-    }
-
-    /// Quantitative counterpart to
-    /// `validate_uses_a_safe_cached_stat_without_hashing`: a warm, clean
-    /// default (`Validation::Validate`) sync must call
-    /// the file hasher exactly zero times (the definition
-    /// of done: "Default clean validated sync ... hashes zero
-    /// managed-file bytes after warm-up"), not merely happen to succeed
-    /// despite the file being made unreadable.
+    /// A warm, clean default (`Validation::Validate`) sync reuses each
+    /// file's safe cached stat and calls the file hasher exactly zero times
+    /// (the definition of done: "Default clean validated sync ... hashes
+    /// zero managed-file bytes after warm-up").
     #[test]
     fn clean_validated_sync_hashes_zero_files() {
         let tmp = git_repo();
@@ -1000,10 +971,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn validate_detects_size_changes_without_hashing() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
@@ -1012,19 +980,14 @@ mod tests {
 
         sync(&repo, &SyncOptions::default()).unwrap();
 
-        let path = tmp.path().join("a.bin");
-        std::fs::write(&path, b"hello, longer").unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&path, perms).unwrap();
+        std::fs::write(tmp.path().join("a.bin"), b"hello, longer").unwrap();
 
-        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+        with_exclusive_hash_file_call_count(|| {
+            let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&path, perms).unwrap();
-
-        assert_eq!(outcome.conflicts, vec!["a.bin".to_string()]);
+            assert_eq!(outcome.conflicts, vec!["a.bin".to_string()]);
+            assert_eq!(hash_file_call_count(), 0);
+        });
     }
 
     #[test]
@@ -1045,10 +1008,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn metadata_only_drift_hashes_once_then_reuses_the_refreshed_stat() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
@@ -1067,16 +1027,8 @@ mod tests {
             assert_eq!(hash_file_call_count(), 1);
         });
 
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&path, perms).unwrap();
-
         with_exclusive_hash_file_call_count(|| {
             let second = sync(&repo, &SyncOptions::default()).unwrap();
-
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o644);
-            std::fs::set_permissions(&path, perms).unwrap();
 
             assert!(second.did_nothing());
             // The refreshed stamp from `first` must now be reusable
@@ -1189,6 +1141,10 @@ mod tests {
             .resolved_cache_root()
             .unwrap()
             .object_path_for_test(&entry.oid);
+        assert_eq!(
+            std::fs::read(tmp.path().join("a.bin")).unwrap(),
+            std::fs::read(&obj).unwrap()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -1245,6 +1201,7 @@ mod tests {
         sync(&repo, &SyncOptions::default()).unwrap();
 
         let meta = std::fs::metadata(tmp.path().join("a.bin")).unwrap();
+        assert!(!meta.permissions().readonly());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1482,6 +1439,8 @@ mod tests {
         }
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::fs::symlink;
+
+        use crate::workspace::sync::error::FlushFailureComposite;
 
         let tmp = git_repo();
         let repo = repository(tmp.path());

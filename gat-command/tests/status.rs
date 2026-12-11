@@ -1,6 +1,8 @@
 mod common;
 
-use common::{RecordingProgress, add_paths, commit_all, git, repository};
+#[cfg(unix)]
+use common::commit_all;
+use common::{RecordingProgress, add_paths, git, repository};
 use gat_command::{
     LsFilesError, LsFilesRequest, StatusError, StatusOutcome, StatusRequest, status, visit_ls_files,
 };

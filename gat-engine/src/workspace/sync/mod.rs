@@ -630,7 +630,6 @@ mod tests {
     use crate::test_harness::repository;
     use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
-    use std::path::Path;
 
     fn trust_state_opts() -> SyncOptions {
         SyncOptions {
@@ -722,13 +721,9 @@ mod tests {
     }
 
     /// A warm validated sync streams desired rows from the refreshed mirror
-    /// and must not read `gat.lock` content. Revoking read permission keeps
-    /// `stat` working while any `open` would fail.
-    #[cfg(unix)]
+    /// and must not read `gat.lock` content.
     #[test]
     fn warm_validated_sync_does_not_read_gat_lock_content() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
@@ -737,37 +732,19 @@ mod tests {
         // The flat shard's post-write proof describes exactly the bytes
         // just written, so it's immediately reusable -- no separate
         // settling sync is needed before this stat-only check.
-        let lock_path = tmp.path().join("gat.lock");
-
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let restore = scopeguard(&lock_path);
+        let access =
+            crate::test_harness::observe_lock_shard_content_access(&tmp.path().join("gat.lock"));
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
-        drop(restore);
 
         assert!(outcome.did_nothing());
-    }
-
-    #[cfg(unix)]
-    fn scopeguard(path: &Path) -> impl Drop + '_ {
-        struct Guard<'a>(&'a Path);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o644));
-            }
-        }
-        Guard(path)
+        assert_eq!(access.count(), 0, "a warm sync must not read gat.lock");
     }
 
     /// A warm validated sync must confirm `.git/info/exclude` from its stat
-    /// proof alone. Revoking read permission keeps `stat` working while any
-    /// `open` would fail.
-    #[cfg(unix)]
+    /// proof alone.
     #[test]
     fn warm_validated_sync_does_not_read_git_info_exclude_content() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
@@ -782,12 +759,15 @@ mod tests {
         // The first sync's post-write proof describes exactly the bytes
         // just written, so it's immediately reusable -- no separate
         // settling sync is needed before a truly stat-only tier-1 hit.
-        std::fs::set_permissions(&exclude_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let restore = scopeguard(&exclude_path);
+        let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
-        drop(restore);
 
+        assert_eq!(
+            gat_io::git_info_exclude_test_support::content_read_count(),
+            reads_before,
+            "a warm sync must not read exclude contents"
+        );
         assert!(outcome.did_nothing());
         assert!(
             !outcome.excludes_changed,
@@ -949,22 +929,20 @@ mod tests {
     /// The trust-state counterpart of the validated exclude test above:
     /// reading the whole file on every sync would be O(tracked paths).
     #[test]
-    #[cfg(unix)]
     fn clean_sync_does_not_read_the_exclude_file_once_its_stat_is_safely_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
 
-        let exclude_path = tmp.path().join(".git/info/exclude");
-        std::fs::set_permissions(&exclude_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let restore = scopeguard(&exclude_path);
-
+        let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
         let outcome = sync(&repo, &trust_state_opts()).unwrap();
-        drop(restore);
 
+        assert_eq!(
+            gat_io::git_info_exclude_test_support::content_read_count(),
+            reads_before,
+            "a clean sync must not read exclude contents"
+        );
         assert!(!outcome.excludes_changed);
     }
 

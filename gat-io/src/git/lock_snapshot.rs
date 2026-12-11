@@ -27,7 +27,10 @@ pub enum LockSnapshotErrorKind {
 #[derive(Debug)]
 pub struct LockSnapshotError {
     kind: LockSnapshotErrorKind,
-    root: PathBuf,
+    // `Box<Path>` rather than `PathBuf`: the error is immutable, and `PathBuf`
+    // is 8 bytes larger on Windows (`Wtf8Buf`), which pushes this error past
+    // clippy's `result_large_err` threshold on that target only.
+    root: Box<Path>,
     label: String,
     operation: String,
     detail: Option<String>,
@@ -63,7 +66,7 @@ impl LockSnapshotError {
     fn open(root: &Path, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             kind: LockSnapshotErrorKind::OpenRepository,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: "gat.lock".to_string(),
             operation: "opening git repository".to_string(),
             detail: None,
@@ -78,7 +81,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::IndexLookup,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: "gat.lock".to_string(),
             operation: operation.into(),
             detail: None,
@@ -97,7 +100,7 @@ impl LockSnapshotError {
     fn revision_with_boxed_source(root: &Path, revision: &str, source: BoxedSource) -> Self {
         Self {
             kind: LockSnapshotErrorKind::RevisionResolution,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: format!("gat.lock at `{revision}`"),
             operation: revision.to_string(),
             detail: None,
@@ -113,7 +116,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::ObjectRead,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: label.to_string(),
             operation: operation.into(),
             detail: None,
@@ -138,7 +141,7 @@ impl LockSnapshotError {
     ) -> Self {
         Self {
             kind: LockSnapshotErrorKind::InvalidSnapshot,
-            root: root.to_path_buf(),
+            root: root.into(),
             label: label.to_string(),
             operation: "validating persisted lock snapshot".to_string(),
             detail: Some(detail.into()),

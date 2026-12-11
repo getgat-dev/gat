@@ -65,6 +65,7 @@ fn staged_lock(root: &Path) -> Lock {
         .expect("valid staged lock")
 }
 
+#[cfg(unix)]
 fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut messages = vec![error.to_string()];
     let mut current = error.source();
@@ -469,67 +470,43 @@ fn add_seeds_the_desired_mirror_without_a_separate_refresh() {
     assert_eq!(mirrored.entries[0].path, "big.bin");
 }
 
-/// Stat-first identity: re-`add`ing an already-tracked,
-/// byte-for-byte unchanged file must reuse its recorded OID without
-/// reading the file's bytes at all. The initial `add`'s own coherent
-/// observation already records a reusable proof describing exactly
-/// the ingested bytes, so a zero-cost stat-only reuse is available
-/// immediately -- no separate settling call is needed. This is
-/// characterized by tightening what the working tree/cache allow:
-/// making the object cache directory read-only means any actual
-/// ingest (which creates a `NamedTempFile` there) fails outright,
-/// and additionally making the source file itself unreadable means
-/// even a direct verifying hash (`storage::hash_file`) fails --
-/// so a second `add` succeeding despite that proves it touched
-/// neither the cache nor the file's content at all.
+/// Stat-first identity: re-`add`ing an already-tracked, byte-for-byte
+/// unchanged file must reuse its recorded OID without reading the file's
+/// bytes at all. The initial `add`'s own coherent observation already
+/// records a reusable proof describing exactly the ingested bytes, so a
+/// zero-cost stat-only reuse is available immediately -- no separate
+/// settling call is needed. The second `add` must neither verify-hash the
+/// file nor ingest it again (an ingest stages, syncs, and publishes a cache
+/// object, recording a proof row).
 #[test]
-#[cfg(unix)]
-fn add_repeated_on_an_unchanged_file_never_rehashes_it() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn add_repeated_on_an_unchanged_file_never_rehashes_or_reingests_it() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let file = tmp.path().join("big.bin");
     std::fs::write(&file, b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    let original_oid = lock.entries[0].oid;
+    let original_oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
+        .unwrap()
+        .entries[0]
+        .oid;
 
-    let objects_dir = cache_path(&repo);
-    let original_objects_mode = std::fs::metadata(&objects_dir).unwrap().permissions();
-    std::fs::set_permissions(
-        &objects_dir,
-        std::fs::Permissions::from_mode(0o555), // read + execute, no write
-    )
-    .unwrap();
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        let proofs_before = gat_io::cache_proof_test_support::snapshot();
+        gat_io::cache_reset_sync_all_call_count();
 
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let result = add(&repo, &[PathBuf::from("big.bin")], &NoopProgress);
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::set_permissions(&objects_dir, original_objects_mode).unwrap();
+        add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    result.unwrap_or_else(|e| panic!("second add must not need to read the file's bytes: {e}"));
+        let proofs_after = gat_io::cache_proof_test_support::snapshot();
+        assert_eq!(gat_io::hash_file_call_count(), 0, "no verifying hash");
+        assert_eq!(gat_io::cache_sync_all_call_count(), 0, "no staged ingest");
+        assert_eq!(
+            proofs_after.proof_mutation_rows, proofs_before.proof_mutation_rows,
+            "no cache publication"
+        );
+    });
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     assert_eq!(lock.entries.len(), 1);
     assert_eq!(lock.entries[0].oid, original_oid);
-}
-
-/// Quantitative counterpart to
-/// `add_repeated_on_an_unchanged_file_never_rehashes_it`: the initial
-/// ingest records a reusable stamp, so the very next `add` of that same
-/// unchanged path must hash zero bytes.
-#[test]
-fn add_repeated_on_an_unchanged_file_calls_hash_file_zero_times() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let file = tmp.path().join("big.bin");
-    std::fs::write(&file, b"payload").unwrap();
-    add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-
-    gat_io::with_exclusive_hash_file_call_count(|| {
-        add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-        assert_eq!(gat_io::hash_file_call_count(), 0);
-    });
 }
 
 #[test]
