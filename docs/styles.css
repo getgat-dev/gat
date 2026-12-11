@@ -276,9 +276,34 @@ body:has(#gat-home) #content-area {
   white-space: nowrap;
 }
 
-/* Hero code is a size smaller so the commands fit their columns. */
-.gat-home-hero :is(pre, code) {
+/* Frame the native code block like the other homepage panels. Keep Mintlify's
+   syntax highlighting, horizontal scrolling and copy button. */
+#gat-home .gat-home-hero-example .code-block {
+  margin: 0;
+  border-color: var(--gat-home-border);
+  border-radius: 0.75rem;
+  background-color: var(--gat-home-surface);
+}
+
+#gat-home .gat-home-hero-example .code-block > :first-child:not([data-floating-buttons], [data-component-part="code-block-root"]) {
+  border-bottom-color: var(--gat-home-border);
+  border-radius: 0.75rem 0.75rem 0 0;
+  background-color: color-mix(in srgb, var(--gat-home-accent-ink) 6%, var(--gat-home-surface));
+  color: var(--gat-home-ink);
+  font-family: var(--gat-home-sans);
+}
+
+#gat-home .gat-home-hero-example [data-component-part="code-block-root"] {
+  border-radius: 0 0 0.75rem 0.75rem;
+}
+
+#gat-home .gat-home-hero-example :is(pre, code) {
   font-size: 0.8125rem !important;
+}
+
+#gat-home .gat-home-hero-example :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--gat-home-accent-ink);
+  outline-offset: -2px;
 }
 
 /* Branch-switch illustration (snippets/branch-switch.jsx) */
@@ -565,10 +590,10 @@ body:has(#gat-home) #content-area {
     display: flex;
     flex: 1;
     flex-direction: column;
-    margin: 0 !important;
+    min-width: 0;
   }
 
-  .gat-home-hero-example .code-block > :nth-child(2) {
+  .gat-home-hero-example .code-block > [data-component-part="code-block-root"] {
     flex: 1;
   }
 
