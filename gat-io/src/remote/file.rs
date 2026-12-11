@@ -235,12 +235,21 @@ pub enum FileUploadError {
     Write(#[source] FileWriteError),
 }
 
+/// See [`RemoteClient::presence_batch_limit`].
+const FILE_PRESENCE_BATCH: usize = 16;
+
 impl RemoteClient {
     /// Physical presence grouping, without changing logical per-object admission.
+    ///
+    /// A file check is one `lstat`, so a batch amortizes the blocking-worker
+    /// hand-off on fast local disks, while several batches per remote keep
+    /// latency-bound mounts (NFS, SMB, 9P) from serializing every check
+    /// behind one worker. With the default 128 presence admissions per
+    /// remote, 16 runs up to eight workers per remote.
     #[must_use]
     pub fn presence_batch_limit(&self) -> usize {
         if self.backend.file_root.is_some() {
-            128
+            FILE_PRESENCE_BATCH
         } else {
             1
         }
