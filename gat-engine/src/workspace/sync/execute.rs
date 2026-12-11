@@ -1477,6 +1477,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pruning_failure_during_the_error_path_flush_does_not_mask_the_original_action_error() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::fs::symlink;
 
@@ -3125,7 +3128,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_failed_rematerialize_attempt_leaves_the_original_file_intact() {
-        if !crate::test_harness::permission_denial_is_enforced() {
+        if !test_support_git::permission_denial_is_enforced() {
             return;
         }
         let tmp = git_repo();

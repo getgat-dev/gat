@@ -52,7 +52,7 @@ fn bulk_upsert_materialized<T>(
             .state_context("preparing materialized-state upsert")?
             .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
             .with_state_context(|| {
-                format!("upserting {} materialized-state row(s)", chunk.len())
+                format!("upserting materialized-state rows ({})", chunk.len())
             })?;
     }
     Ok(())
@@ -96,10 +96,7 @@ fn bulk_refresh_materialized_proofs<T>(
             .state_context("preparing materialized stat-cache refresh")?
             .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
             .with_state_context(|| {
-                format!(
-                    "refreshing materialized stat cache for {} row(s)",
-                    chunk.len()
-                )
+                format!("refreshing materialized stat cache rows ({})", chunk.len())
             })?;
     }
     Ok(())

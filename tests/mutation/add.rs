@@ -1749,6 +1749,9 @@ fn add_reuses_an_existing_gat_tracked_explicit_path_despite_gats_own_managed_exc
 #[test]
 #[cfg(unix)]
 fn add_orphans_a_cache_object_but_leaves_the_path_untracked_when_gat_lock_write_fails() {
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = test_repo();

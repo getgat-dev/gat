@@ -1401,6 +1401,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn trust_state_skips_inaccessible_worktree_paths_entirely() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();
@@ -1434,6 +1437,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prior_only_action_under_trust_state_never_touches_the_filesystem() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();

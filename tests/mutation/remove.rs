@@ -32,7 +32,7 @@ fn rm_with_progress(
 fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !crate::common::permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         return;
     }
     let tmp = test_repo();
@@ -1455,6 +1455,9 @@ fn rm_on_a_symlinked_directory_argument_matching_nothing_tracked_does_no_cleanup
 #[test]
 #[cfg(unix)]
 fn rm_leaves_the_file_on_disk_and_gat_lock_unchanged_when_the_lock_write_fails() {
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     for cached in [false, true] {

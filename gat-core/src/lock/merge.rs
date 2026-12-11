@@ -45,7 +45,7 @@ pub struct Conflict {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MergeConflict {
     /// All incompatible same-path changes, in decoded-path order.
-    #[error("{} path(s) changed incompatibly", .0.len())]
+    #[error("paths changed incompatibly ({})", .0.len())]
     Paths(Vec<Conflict>),
     /// The resolved map tracks both a file and one of its descendants.
     #[error("merged paths conflict: {ancestor:?} and {descendant:?}")]

@@ -142,4 +142,68 @@ mod tests {
             "the I/O history error must retain the physical Git open failure"
         );
     }
+
+    /// A ref whose target object is missing fails history traversal; the
+    /// ref name the reader quotes in its technical text is not rendered.
+    #[test]
+    fn traversal_failure_hides_the_dangling_ref_but_retains_it() {
+        const SENTINEL: &str = "SENTINEL-history-dangling-ref";
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        std::fs::write(
+            tmp.path().join(".git/refs/heads").join(SENTINEL),
+            format!("{}\n", "0123456789".repeat(4)),
+        )
+        .unwrap();
+        let repo = ::test_support::repository(tmp.path());
+        let error = repo
+            .visit_history_commits::<HistoryError>(
+                &gat_core::history::HistorySelection::conservative_default(),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), HistoryErrorKind::Traversal);
+        let failure = Failure::from(error);
+
+        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not read the repository's commit history"
+        );
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    /// A historical `gat.lock` blob that is not UTF-8 names the snapshot,
+    /// while the decoder's explanation stays technical.
+    #[test]
+    fn invalid_historical_lock_names_the_snapshot_and_hides_the_decoder_detail() {
+        const TECHNICAL: &str = "not valid UTF-8";
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let mut lock = format!("{}\n", gat_core::lock::VERSION).into_bytes();
+        lock.extend_from_slice("a".repeat(64).as_bytes());
+        lock.extend_from_slice(b"\t\xffbad.bin\n");
+        tmp.write("gat.lock", lock);
+        tmp.commit_all("invalid lock");
+        let repo = ::test_support::repository(tmp.path());
+        let error = repo
+            .visit_history_lock_entries::<Box<dyn std::error::Error + Send + Sync>>(
+                &gat_core::history::HistorySelection::conservative_default(),
+                |_| true,
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .downcast::<HistoryError>()
+            .expect("an undecodable lock blob is a history failure");
+        assert_eq!(error.kind(), HistoryErrorKind::InvalidLockSnapshot);
+        let label = error.subject().to_owned();
+        assert!(label.starts_with("gat.lock blob "), "{label}");
+        let failure = Failure::from(*error);
+
+        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "A persisted gat.lock is not valid"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some(label.as_str()));
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, TECHNICAL);
+    }
 }

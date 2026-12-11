@@ -92,7 +92,7 @@ fn push_to_since_removed_remote_directory_fails_cleanly() {
 fn push_to_permission_denied_remote_fails_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !crate::common::permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }
@@ -169,7 +169,7 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
 fn fetch_with_unwritable_local_cache_fails_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !crate::common::permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }

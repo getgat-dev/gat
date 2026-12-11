@@ -1800,25 +1800,29 @@ mod tests {
         });
     }
 
+    /// A verification worker failure, which names no object.
+    fn worker_failure() -> CacheVerificationError {
+        let aborted = tokio::runtime::Handle::current().block_on(async {
+            let task = tokio::spawn(std::future::pending::<()>());
+            task.abort();
+            task.await.unwrap_err()
+        });
+        CacheVerificationError::Worker(aborted)
+    }
+
+    /// Delivers the verification of `oids` as failed by [`worker_failure`].
+    fn fail_verification(pipeline: &mut Pipeline<'_, PublishObject, Publish>, oids: Vec<Oid>) {
+        pipeline.process(RemoteCompletion::Work(PublishWork::Verification {
+            oids,
+            result: Err(worker_failure()),
+        }));
+    }
+
     /// A worker failure that names no object, however admission grouped
     /// the batch and whatever order the retries complete in, lands on the
     /// lowest obligation whose object fails on its own.
     #[test]
     fn unnamed_verification_failures_are_retried_singly_in_any_grouping() {
-        fn worker_failure() -> CacheVerificationError {
-            let aborted = tokio::runtime::Handle::current().block_on(async {
-                let task = tokio::spawn(std::future::pending::<()>());
-                task.abort();
-                task.await.unwrap_err()
-            });
-            CacheVerificationError::Worker(aborted)
-        }
-        fn fail(pipeline: &mut Pipeline<'_, PublishObject, Publish>, oids: Vec<Oid>) {
-            pipeline.process(RemoteCompletion::Work(PublishWork::Verification {
-                oids,
-                result: Err(worker_failure()),
-            }));
-        }
         for (grouping, retry_order) in [
             (vec![vec![3, 1]], [3, 1]),
             (vec![vec![3, 1]], [1, 3]),
@@ -1841,7 +1845,7 @@ mod tests {
                     batches.push(started);
                 }
                 for batch in batches {
-                    fail(pipeline, batch);
+                    fail_verification(pipeline, batch);
                 }
                 if grouping.len() == 1 {
                     assert_eq!(error_index(pipeline), None, "the batch is retried first");
@@ -1855,7 +1859,7 @@ mod tests {
                         if !pipeline.state.verification.contains_key(&oid(index)) {
                             continue;
                         }
-                        fail(pipeline, vec![oid(index)]);
+                        fail_verification(pipeline, vec![oid(index)]);
                     }
                 }
                 assert_eq!(
@@ -1865,5 +1869,47 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Cancellation observed while a batch that failed without naming its
+    /// object is verified again one object at a time starts no further
+    /// single verification: the singles already running drain, the rest
+    /// never run, and the outcome is cancellation.
+    #[test]
+    fn cancellation_stops_the_single_object_reverification_pass() {
+        let count = MAX_ACTIVE_VERIFICATIONS + 2;
+        with_pipeline::<Publish>(u8::try_from(count).unwrap(), |pipeline, retired| {
+            for index in 0..count {
+                let oid = pipeline.state.in_flight.get(index).oid;
+                pipeline.state.register_verification(oid, index);
+            }
+            let batch = pipeline.state.start_verification_batch().unwrap();
+            assert_eq!(batch.len(), count);
+            fail_verification(pipeline, batch);
+            assert_eq!(pipeline.state.single_verification.len(), count);
+            // The first singles run against the real cache, which holds none
+            // of these objects.
+            Publish::start(pipeline);
+            let unstarted = count - MAX_ACTIVE_VERIFICATIONS;
+            assert_eq!(pipeline.state.single_verification.len(), unstarted);
+            pipeline.services.remote_executor.cancellation().cancel();
+            let mut record = |object: PublishObject, status| {
+                retired.push((object.oid.as_bytes()[0], status));
+            };
+            assert!(matches!(
+                pipeline.conclude(&mut record),
+                Err(PublishError::Upload(UploadError::Cancelled))
+            ));
+            assert!(pipeline.spawned.is_idle());
+            assert_eq!(
+                pipeline.state.single_verification.len(),
+                unstarted,
+                "no single verification starts after cancellation"
+            );
+            let expected: Vec<_> = (0..MAX_ACTIVE_VERIFICATIONS)
+                .map(|tag| (u8::try_from(tag).unwrap(), PublishStatus::CacheMissing))
+                .collect();
+            assert_eq!(*retired, expected);
+        });
     }
 }

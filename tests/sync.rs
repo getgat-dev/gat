@@ -663,6 +663,9 @@ fn sync_fetch_writes_objects_fetched_before_a_failure() {
 fn hook_auto_fetch_propagates_local_cache_failures() {
     use std::os::unix::fs::PermissionsExt;
 
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -676,12 +679,6 @@ fn hook_auto_fetch_propagates_local_cache_failures() {
         std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(mode)).unwrap();
     };
     set_mode(0o555);
-    if std::fs::write(objects.join("probe"), b"").is_ok() {
-        // Permissions are not enforced (for example, running as root).
-        set_mode(0o755);
-        return;
-    }
-
     let result = gat_command::hook(&repo, gat_command::HookRequest, &NoopProgress);
     set_mode(0o755);
 

@@ -1,8 +1,10 @@
-//! Hermetic Git subprocess fixtures shared by every workspace test layer.
+//! Hermetic Git subprocess and filesystem fixtures shared by every workspace
+//! test layer.
 //!
 //! This crate deliberately depends on no Gat crate, allowing `gat-io`,
 //! `gat-engine`, `gat-command`, root tests, benchmarks, and higher-level
-//! fixtures to share one Git process boundary without dependency cycles.
+//! fixtures to share one Git process boundary and one filesystem
+//! permission probe without dependency cycles.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -206,6 +208,26 @@ pub fn file_remote_url(path: &Path) -> String {
 pub fn commit_all(dir: &Path, message: &str) {
     stage_all(dir);
     run_git(dir, &["commit", "-q", "-m", message]);
+}
+
+/// Whether Unix permission bits actually deny access here. Root (and some
+/// sandboxes) bypass them, so every scenario that needs a `chmod`-based
+/// denial to fail must skip when this returns `false`.
+///
+/// # Panics
+/// Panics if the probe directory cannot be created or its mode changed.
+#[cfg(unix)]
+#[must_use]
+pub fn permission_denial_is_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::tempdir().expect("creating permission probe");
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555))
+        .expect("making the probe read-only");
+    let blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("restoring probe permissions");
+    blocked
 }
 
 #[cfg(test)]

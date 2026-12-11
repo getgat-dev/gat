@@ -178,3 +178,75 @@ impl Drop for Publications<'_> {
         self.persist();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::fixtures::{remote_objects, repository, resolved};
+    use gat_core::progress::{ActivityBackend, NoopProgress, ProgressActivity, ProgressTask};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Progress reporting that panics once `total` items were reported,
+    /// which happens only after every object was received and collected.
+    struct PanicOnceComplete {
+        total: u64,
+        reported: AtomicU64,
+    }
+
+    impl ActivityBackend for PanicOnceComplete {
+        fn inc(&self, delta: u64) {
+            let reported = self.reported.fetch_add(delta, Ordering::SeqCst) + delta;
+            assert!(
+                reported < self.total,
+                "progress reporting fails after every object was received"
+            );
+        }
+
+        fn set_activity(&self, _activity: &ProgressActivity) {}
+
+        fn finish(&self) {}
+    }
+
+    fn proof_rows() -> usize {
+        gat_io::cache_proof_test_support::snapshot().proof_mutation_rows
+    }
+
+    /// A panic unwinding through `repair` after objects were received still
+    /// records their proofs: fewer than a batch were collected, so only the
+    /// guard's drop can have persisted them.
+    #[test]
+    fn a_panic_unwinding_through_repair_still_records_received_proofs() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let remote = tempfile::tempdir().unwrap();
+        let oids = remote_objects(remote.path(), (0..3).map(|index| format!("repair-{index}")));
+        assert!(oids.len() < gat_io::VERIFY_WINDOW);
+        let (_tmp, repo) =
+            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let path = GatPath::parse_canonical("data").unwrap();
+        let objects: Vec<_> = oids
+            .iter()
+            .map(|oid| RepairObject::new(*oid, path.clone(), resolved(&operation, "origin"), 1))
+            .collect();
+        let task = ProgressTask::from_backend(Arc::new(PanicOnceComplete {
+            total: u64::try_from(objects.len()).unwrap(),
+            reported: AtomicU64::new(0),
+        }));
+        let mut progress = crate::ProgressUpdates::new(task.handle());
+        let rows = proof_rows();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            repair(&mut operation, &objects, &mut progress)
+        }));
+
+        assert!(
+            unwound.is_err(),
+            "the progress panic unwinds through repair"
+        );
+        let presence = repo.resolved_cache_root().unwrap().presence();
+        assert!(oids.iter().all(|oid| presence.contains(oid)));
+        assert_eq!(proof_rows() - rows, oids.len());
+    }
+}

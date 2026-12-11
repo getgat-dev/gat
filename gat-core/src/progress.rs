@@ -61,7 +61,7 @@ pub enum ProgressOperation {
     DiscoveringFiles,
     /// Resolving a user-selected set of objects/history.
     ResolvingSelection,
-    /// Hashing file(s) (e.g. `gat add` on a directory).
+    /// Hashing files (e.g. `gat add` on a directory).
     Hashing,
     /// Downloading missing objects from a remote (e.g. `gat fetch`).
     Fetching,

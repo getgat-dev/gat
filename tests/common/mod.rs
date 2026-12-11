@@ -570,21 +570,6 @@ pub fn corrupt_only_cached_object(dir: &Path) -> PathBuf {
     path
 }
 
-/// Whether Unix permission bits actually deny writes here. Root (and some
-/// sandboxes) bypass them, so permission-denial scenarios must skip there.
-#[cfg(unix)]
-pub fn permission_denial_is_enforced() -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    let probe = tempfile::tempdir().expect("creating permission probe");
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o555))
-        .expect("making the probe read-only");
-    let blocked = std::fs::write(probe.path().join("probe.txt"), b"x").is_err();
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755))
-        .expect("restoring probe permissions");
-    blocked
-}
-
 /// Baseline implementation/backend vocabulary that must never reach a
 /// user-facing stream: crate/module identifiers, low-level error-kind
 /// names, and raw-panic/backtrace markers. Kept case-sensitive and

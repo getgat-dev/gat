@@ -320,4 +320,63 @@ mod tests {
         });
         assert_eq!(failure.diagnostic().code(), ErrorCode::RemoteNotFound);
     }
+
+    /// Rejected invocation inputs name the variable, never its value; the
+    /// rejected value is not retained anywhere.
+    #[test]
+    fn invocation_input_failures_name_the_variable_but_never_its_value() {
+        const SENTINEL: &str = "SENTINEL-invocation-value";
+        let invalid = |pairs: Vec<(&str, std::ffi::OsString)>| {
+            Failure::from(gat_engine::Invocation::from_pairs(pairs).unwrap_err())
+        };
+        let mut cases = vec![
+            (
+                invalid(vec![("GAT_SYNC_AUTO_FETCH", SENTINEL.into())]),
+                "Invalid environment setting",
+                "GAT_SYNC_AUTO_FETCH",
+                Some(
+                    "Supply a valid value for this configuration key, or unset the variable to inherit.",
+                ),
+            ),
+            (
+                invalid(vec![("GAT_GIT_IGNORE_PATTERNS", SENTINEL.into())]),
+                "Invalid environment setting",
+                "GAT_GIT_IGNORE_PATTERNS",
+                Some("Supply a JSON array of strings."),
+            ),
+            (
+                invalid(vec![
+                    ("GAT_REMOTES_DEFAULT", "origin".into()),
+                    ("GAT_REMOTES_DEFAULT", SENTINEL.into()),
+                ]),
+                "Duplicate environment name",
+                "GAT_REMOTES_DEFAULT",
+                None,
+            ),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut value = SENTINEL.as_bytes().to_vec();
+            value.push(0xff);
+            cases.push((
+                invalid(vec![(
+                    "GAT_SYNC_AUTO_FETCH",
+                    std::ffi::OsString::from_vec(value),
+                )]),
+                "Invalid environment setting",
+                "GAT_SYNC_AUTO_FETCH",
+                Some("This setting requires Unicode text."),
+            ));
+        }
+        for (failure, summary, subject, detail) in cases {
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
+            assert_eq!(diagnostic.summary(), summary);
+            assert_eq!(diagnostic.subject(), Some(subject));
+            assert_eq!(diagnostic.detail().as_deref(), detail);
+            assert!(failure.technical_source().is_none());
+            crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
+        }
+    }
 }

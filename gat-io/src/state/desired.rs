@@ -351,7 +351,7 @@ fn upsert_desired_entries_tx(
         tx.prepare_cached(&sql)
             .state_context("preparing desired-state upsert")?
             .execute(params_from_iter(params))
-            .with_state_context(|| format!("{verb} {} desired-state row(s)", chunk.len()))?;
+            .with_state_context(|| format!("{verb} desired-state rows ({})", chunk.len()))?;
     }
     Ok(())
 }
@@ -684,7 +684,7 @@ where
         tx.prepare_cached(&sql)
             .state_context("preparing desired-state shard upsert")?
             .execute(params_from_iter(params))
-            .with_state_context(|| format!("upserting {} desired-state row(s)", chunk.len()))?;
+            .with_state_context(|| format!("upserting desired-state rows ({})", chunk.len()))?;
     }
 }
 

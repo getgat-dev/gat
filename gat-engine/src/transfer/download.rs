@@ -389,7 +389,7 @@ impl Drop for Downloader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::fixtures::{repository, resolved, updates};
+    use crate::transfer::fixtures::{remote_objects, repository, resolved, updates};
     use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
     use gat_core::progress::NoopProgress;
@@ -512,23 +512,6 @@ mod tests {
             crate::remote_session::test_support::remote_open_count_for("unreachable") - before,
             1
         );
-    }
-
-    /// Stores `payloads` as objects of the file remote at `root`.
-    fn remote_objects(
-        root: &std::path::Path,
-        payloads: impl IntoIterator<Item = String>,
-    ) -> Vec<Oid> {
-        payloads
-            .into_iter()
-            .map(|payload| {
-                let oid = Oid::from_bytes(*blake3::hash(payload.as_bytes()).as_bytes());
-                let path = root.join(gat_io::object_key_oid(&oid));
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, payload).unwrap();
-                oid
-            })
-            .collect()
     }
 
     fn proof_rows() -> usize {
@@ -694,6 +677,75 @@ mod tests {
             gat_io::cache_proof_test_support::snapshot().proof_lookup_requests,
             lookups
         );
+    }
+
+    fn fs_verifications() -> usize {
+        gat_io::cache_proof_test_support::snapshot().fs_verifications
+    }
+
+    /// A batch of a cached object, an object whose cache shard is a regular
+    /// file (so verifying it fails without naming the object), and a later
+    /// object. Verifying the batch fails, so its objects are verified again
+    /// one at a time. Without cancellation that pass reports the broken
+    /// object's cache failure. Once cancellation is observed, the pass stops:
+    /// nothing further is verified and the outcome is cancellation, not the
+    /// broken object's failure.
+    #[test]
+    fn cancellation_stops_the_single_object_reverification_pass() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        for cancel in [false, true] {
+            let fixture = fixture(0);
+            let cache_root = fixture.repo.resolved_cache_root().unwrap();
+            let shard = |oid: &Oid| {
+                cache_root
+                    .object_path_for_test(oid)
+                    .parent()
+                    .unwrap()
+                    .to_owned()
+            };
+            let cached = cached_objects(&fixture.repo, 1)[0];
+            let broken = [0xee, 0xdd]
+                .map(|tag| Oid::from_bytes([tag; 32]))
+                .into_iter()
+                .find(|oid| shard(oid) != shard(&cached))
+                .unwrap();
+            std::fs::create_dir_all(shard(&broken).parent().unwrap()).unwrap();
+            std::fs::write(shard(&broken), b"not a shard directory").unwrap();
+            let mut operation =
+                crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress)
+                    .unwrap();
+            let objects: Vec<_> = [cached, broken, Oid::from_bytes([0xcc; 32])]
+                .into_iter()
+                .map(|oid| object(&operation, "origin", oid))
+                .collect();
+            let mut downloader = operation.downloader(updates());
+            for object in objects {
+                downloader
+                    .unverified
+                    .push(downloader.in_flight.admit(object));
+            }
+            if cancel {
+                downloader.services.remote_executor.cancellation().cancel();
+            }
+            let before = fs_verifications();
+            downloader.verify();
+            let verified = fs_verifications() - before;
+            let result = downloader.finish();
+            if cancel {
+                assert_eq!(verified, 3, "only the failed batch was verified");
+                assert!(matches!(result, Err(ReceiveError::Cancelled)), "{result:?}");
+            } else {
+                assert_eq!(
+                    verified, 5,
+                    "the batch, then each object up to the broken one"
+                );
+                assert!(
+                    matches!(result, Err(ReceiveError::Cache { .. })),
+                    "{result:?}"
+                );
+            }
+        }
     }
 
     /// A downloader dropped without finishing still publishes the objects

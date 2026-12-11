@@ -225,6 +225,24 @@ pub(crate) mod fixtures {
         let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Fetching));
         ProgressUpdates::new(task.handle())
     }
+
+    /// Stores `payloads` as objects of the file remote at `root`.
+    pub(crate) fn remote_objects(
+        root: &std::path::Path,
+        payloads: impl IntoIterator<Item = String>,
+    ) -> Vec<gat_core::oid::Oid> {
+        payloads
+            .into_iter()
+            .map(|payload| {
+                let oid =
+                    gat_core::oid::Oid::from_bytes(*blake3::hash(payload.as_bytes()).as_bytes());
+                let path = root.join(gat_io::object_key_oid(&oid));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, payload).unwrap();
+                oid
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

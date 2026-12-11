@@ -780,6 +780,192 @@ mod tests {
         assert!(matches!(source, gat_engine::UploadError::Cleanup { .. }));
     }
 
+    /// A repository tracking `data.bin` through the remote `origin` at
+    /// `remote_url`, with its object cache at `cache` and the object not
+    /// cached, so a fetch must verify the cache and then open the remote.
+    fn uncached_fetch_fixture(
+        remote_url: String,
+        cache: &std::path::Path,
+    ) -> (
+        ::test_support::TestRepo,
+        gat_engine::Repository,
+        gat_core::oid::Oid,
+    ) {
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let repo = ::test_support::repository(tmp.path());
+        let mut config = repo.load_config().unwrap();
+        config.cache.location = Some(
+            gat_core::cache_location::CacheLocation::try_from_path(cache.to_path_buf()).unwrap(),
+        );
+        repo.write_config_fixture(&config).unwrap();
+        ::test_support::remote_add_with_default(&repo, "origin", remote_url).unwrap();
+        tmp.write("data.bin", b"payload");
+        ::test_support::add(
+            &repo,
+            &[std::path::PathBuf::from("data.bin")],
+            &gat_core::progress::NoopProgress,
+        )
+        .unwrap();
+        let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let cache_root = gat_engine::test_support::cache_root(&repo);
+        cache_root.make_object_writable_for_test(&oid).unwrap();
+        std::fs::remove_file(cache_root.object_path_for_test(&oid)).unwrap();
+        (tmp, repo, oid)
+    }
+
+    fn fetch_error(repo: &gat_engine::Repository) -> gat_command::FetchError {
+        gat_command::fetch(
+            repo,
+            gat_command::FetchRequest {
+                selection: None,
+                remote: None,
+                source: gat_command::FetchSource::Current,
+            },
+            &gat_core::progress::NoopProgress,
+        )
+        .unwrap_err()
+    }
+
+    /// A cache that cannot verify the object a fetch needs (its cache shard
+    /// is a regular file) fails as the transfer's own cache failure, naming
+    /// the object while the cache's physical path stays technical.
+    #[test]
+    fn fetch_cache_failure_names_the_object_and_hides_the_cache_path() {
+        const SENTINEL: &str = "SENTINEL-receive-cache-root";
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        gat_engine::initialize_backends();
+        let remote = tempfile::tempdir().unwrap();
+        let cache_parent = tempfile::tempdir().unwrap();
+        let cache = cache_parent.path().join(SENTINEL);
+        let (_tmp, repo, oid) =
+            uncached_fetch_fixture(gat_io::remote_file_url_for_test(remote.path()), &cache);
+        let shard = gat_engine::test_support::cache_root(&repo)
+            .object_path_for_test(&oid)
+            .parent()
+            .unwrap()
+            .to_owned();
+        std::fs::remove_dir_all(&shard).unwrap();
+        std::fs::write(&shard, b"not a shard directory").unwrap();
+
+        let error = fetch_error(&repo);
+        assert!(
+            matches!(
+                &error,
+                gat_command::FetchError::Download(gat_engine::ReceiveError::Cache { .. })
+            ),
+            "{error:?}"
+        );
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::CacheUnavailable);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not store the downloaded object"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
+        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    /// A loopback S3 endpoint that refuses every request with `403
+    /// Forbidden`, quoting `message` in its error body.
+    struct ForbiddingEndpoint {
+        address: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ForbiddingEndpoint {
+        fn new(message: &'static str) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = std::sync::Arc::clone(&stop);
+            let worker = std::thread::spawn(move || {
+                let body = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <Error><Code>AccessDenied</Code><Message>{message}</Message></Error>"
+                );
+                while let Ok((mut stream, _)) = listener.accept() {
+                    if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        request.push(byte[0]);
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self {
+                address,
+                stop,
+                worker: Some(worker),
+            }
+        }
+
+        fn url(&self) -> String {
+            // hygiene-ok: endpoint belongs to this fixture's ephemeral loopback listener.
+            format!(
+                "s3://fixture?endpoint=http://{}&region=fixture&skip_signature=true",
+                self.address
+            )
+        }
+    }
+
+    impl Drop for ForbiddingEndpoint {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.address);
+            if let Some(worker) = self.worker.take() {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    /// A remote whose readiness check is refused takes the shared readiness
+    /// wording, naming the remote and the object, while the backend's own
+    /// refusal text stays technical.
+    #[test]
+    fn fetch_readiness_denial_uses_the_readiness_wording() {
+        const SENTINEL: &str = "SENTINEL-receive-readiness-refusal";
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        gat_engine::initialize_backends();
+        let endpoint = ForbiddingEndpoint::new(SENTINEL);
+        let cache = tempfile::tempdir().unwrap();
+        let (_tmp, repo, _) = uncached_fetch_fixture(endpoint.url(), cache.path());
+
+        let error = fetch_error(&repo);
+        assert!(
+            matches!(
+                &error,
+                gat_command::FetchError::Download(gat_engine::ReceiveError::RemoteOpen { .. })
+            ),
+            "{error:?}"
+        );
+        let failure = Failure::from(error);
+        assert_eq!(
+            failure.diagnostic().code(),
+            ErrorCode::RemotePermissionDenied
+        );
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Permission denied while checking remote `origin`"
+        );
+        assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
+        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
     /// A cancelled (never-panicked) `JoinError` is the easiest one to
     /// construct synchronously in a unit test; used below to exercise
     /// both task-failure mappers without spinning up a runtime.

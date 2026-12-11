@@ -676,6 +676,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn write_atomic_reports_permission_denied_for_an_unwritable_parent_directory() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();

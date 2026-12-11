@@ -2306,6 +2306,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn opening_the_database_under_a_readonly_parent_reports_permission_denied() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = git_repo();

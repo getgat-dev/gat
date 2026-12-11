@@ -446,7 +446,7 @@ fn adding_git_infrastructure_path_leaks_no_low_level_vocabulary() {
 fn permission_denied_cache_directory_fails_cleanly_and_exits_one() {
     use std::os::unix::fs::PermissionsExt;
 
-    if !common::permission_denial_is_enforced() {
+    if !test_support_git::permission_denial_is_enforced() {
         eprintln!("skipping: Unix permission bits are not enforced in this environment");
         return;
     }

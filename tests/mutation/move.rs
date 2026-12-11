@@ -539,6 +539,9 @@ fn mv_refuses_to_move_a_destination_through_a_symlinked_ancestor() {
 #[test]
 #[cfg(unix)]
 fn mv_rolls_back_the_rename_when_the_lock_write_fails_after_a_successful_rename() {
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     for force in [false, true] {

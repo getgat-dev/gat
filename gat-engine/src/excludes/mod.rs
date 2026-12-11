@@ -1983,6 +1983,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn acquire_exclude_source_propagates_a_non_not_found_read_error() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
         let tmp = git_repo();
         let exclude_path = tmp.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();

@@ -94,4 +94,34 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
+
+    /// Purging objects from a cache whose metadata uses a newer format is
+    /// refused with the found version; the technical message stays hidden.
+    #[test]
+    fn unsupported_cache_schema_reports_its_version_without_technical_text() {
+        const TECHNICAL: &str = "cache database has unsupported schema version";
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let repo = ::test_support::repository(tmp.path());
+        let objects = tmp.path().join(".gat/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        rusqlite::Connection::open(objects.join("cache.sqlite3"))
+            .unwrap()
+            .pragma_update(None, "user_version", 999_i64)
+            .unwrap();
+
+        let error = repo.maintenance().clean_cache(false, true).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
+        );
+        let failure = Failure::from(SystemError::Maintenance(error));
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), ErrorCode::StateIncompatible);
+        assert_eq!(
+            diagnostic.summary(),
+            "Gat's local cache uses an unsupported format version"
+        );
+        assert!(diagnostic.detail().unwrap().contains("999"));
+        assert_sentinel_hidden_but_retained(&failure, TECHNICAL);
+    }
 }
