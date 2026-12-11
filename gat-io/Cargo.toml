@@ -41,7 +41,7 @@ opendal = { workspace = true, features = ["services-s3", "services-azblob", "ser
 url.workspace = true
 gix.workspace = true
 gix-config = "0.61"
-gix-lock = "25"
+gix-lock = "26"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
