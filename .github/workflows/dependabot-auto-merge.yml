@@ -1,7 +1,10 @@
 name: Dependabot auto-merge
 
+# GitHub blocks `pull_request_target` on public repositories by default.
+# Dependabot's own `pull_request` runs can be granted write access and read
+# Dependabot secrets, so this job needs no privileged event.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions: {}
@@ -13,8 +16,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      # Never check out PR code in this privileged workflow.
       # GITHUB_TOKEN can enable auto-merge but cannot add a PR to a merge queue.
       # See CONTRIBUTING.md for the GitHub App installation and secret setup.
       - name: Create merge queue token
