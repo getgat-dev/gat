@@ -997,11 +997,36 @@ fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
 /// written. The clone is its own inode, so it needs the same unprotect as a
 /// plain copy. The clone creates `dest` exclusively and removes it when
 /// cloning fails.
+#[cfg(not(target_vendor = "apple"))]
 fn reflink_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
     create(reflink_copy::reflink(obj, dest), |source| {
         entry_unreadable(obj, source)
     })?;
     finish_created(dest, unprotect(dest))
+}
+
+/// Apple's `clonefile` follows a symlink at its destination, even a dangling
+/// one, and creates the link's target. Clone to a fresh name beside `dest`
+/// instead, then claim `dest` with `link`, which never follows a symlink and
+/// fails when anything occupies the name. Dropping the clone removes the
+/// fresh name either way.
+#[cfg(target_vendor = "apple")]
+fn reflink_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    let dir = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let clone = tempfile::Builder::new()
+        .prefix(".gat-reflink-")
+        .make_in(dir, |path| reflink_copy::reflink(obj, path))
+        .map_err(|source| Attempt::Failed(entry_unreadable(obj, source)))?;
+    unprotect(clone.path()).map_err(Attempt::Failed)?;
+    create(std::fs::hard_link(clone.path(), dest), |source| {
+        CacheError::EntryUnwritable {
+            path: dest.to_path_buf(),
+            source,
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -2104,6 +2129,28 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
     }
 
+    /// Where the filesystem can clone (APFS, btrfs, XFS), a reflink is a
+    /// writable, independent file and leaves no temporary name behind.
+    #[test]
+    fn materialize_reflink_mode_creates_only_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let obj = tmp.path().join("obj");
+        std::fs::write(&obj, b"payload").unwrap();
+        protect(&obj).unwrap();
+        let dest = tmp.path().join("dest");
+        if materialize(&obj, &dest, &MaterializationMode::Reflink.into()).is_err() {
+            return; // This filesystem cannot clone.
+        }
+        std::fs::write(&dest, b"edited").unwrap();
+        assert_eq!(std::fs::read(&obj).unwrap(), b"payload");
+        let mut entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["dest", "obj"]);
+    }
+
     #[test]
     fn materialize_reports_every_mode_failure_when_all_modes_fail() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2172,6 +2219,17 @@ mod tests {
                 std::os::unix::fs::symlink(&target, &dest).unwrap();
                 assert_occupied(mode, materialize(&obj, &dest, &mode.into()));
                 assert_eq!(std::fs::read_link(&dest).unwrap(), target, "{mode}");
+                let mut entries: Vec<_> = std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                entries.sort();
+                let expected: &[&str] = if dangling {
+                    &["dest", "obj"]
+                } else {
+                    &["dest", "obj", "target"]
+                };
+                assert_eq!(entries, expected, "{mode} leaves no temporary name");
                 if dangling {
                     assert!(!target.exists(), "{mode}");
                 } else {
