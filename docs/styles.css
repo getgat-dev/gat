@@ -39,3 +39,556 @@ body:has(#gat-home) #navbar button.text-left > div:last-child {
     padding-left: 0 !important;
   }
 }
+
+/* Homepage (docs/index.mdx): widen the content column set above. */
+body:has(#gat-home) #content-area {
+  max-width: 1080px !important;
+}
+
+/* Everything below is scoped to the homepage through #gat-home. `!important`
+   is used only where a Mintlify rule has to be overridden. */
+#gat-home {
+  --gat-home-ink: #0f172a;
+  --gat-home-muted: #64748b;
+  --gat-home-border: #cbd5e1;
+  --gat-home-surface: #fff;
+  /* Brand fill, and a variant readable as text or outline on the page. */
+  --gat-home-accent: rgb(var(--primary));
+  --gat-home-accent-ink: var(--gat-home-accent);
+  --gat-home-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  padding: 0 1rem 2.5rem;
+}
+
+.dark #gat-home {
+  --gat-home-ink: #fafafa;
+  --gat-home-muted: #a1a1aa;
+  --gat-home-border: #3f3f46;
+  --gat-home-surface: #0b0c0e;
+  --gat-home-accent-ink: #5eead4;
+}
+
+/* The theme font is monospace; running text on the homepage is sans. */
+#gat-home p,
+#gat-home .card,
+.gat-home-compare,
+.gat-home-footer,
+.gat-home-switch-size,
+.gat-home-switch-state {
+  font-family: var(--gat-home-sans);
+}
+
+#gat-home :is(.gat-home-button, .gat-home-note a, .gat-home-footer a, .gat-home-switch-toggle button, .gat-home-install button):focus-visible {
+  outline: 2px solid var(--gat-home-accent-ink);
+  outline-offset: 2px;
+}
+
+/* Avoid one-word last lines in running text and balance short blocks. */
+#gat-home p {
+  text-wrap: pretty;
+}
+
+#gat-home .card,
+.gat-home-compare {
+  text-wrap: balance;
+}
+
+/* Headings */
+#gat-home h1 {
+  margin: 0;
+  /* Scales down on narrow phones so the headline stays at three lines. */
+  font-size: clamp(1.5rem, 7.4vw, 2rem);
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  color: var(--gat-home-ink);
+  text-wrap: balance;
+}
+
+.gat-home-nowrap {
+  white-space: nowrap;
+}
+
+#gat-home .gat-home-heading {
+  margin: 0 0 1.25rem;
+  font-size: 1.375rem;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--gat-home-ink);
+}
+
+/* Small print under a block */
+#gat-home .gat-home-note {
+  max-width: 44rem;
+  margin: 1rem 0 0;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--gat-home-muted);
+}
+
+#gat-home .gat-home-note a {
+  border-radius: 0.25rem;
+  color: var(--gat-home-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--gat-home-accent-ink);
+  text-underline-offset: 3px;
+}
+
+/* Hero */
+.gat-home-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2.5rem;
+  padding-top: 3.5rem;
+}
+
+.gat-home-lead {
+  margin: 1.25rem 0 0;
+  max-width: 34rem;
+  font-size: 1.125rem;
+  line-height: 1.6;
+  color: var(--gat-home-muted);
+}
+
+/* Install bar (snippets/install-command.jsx): the primary action, so it is
+   outlined in the accent colour and deliberately unlike a code block. */
+.gat-home-install {
+  max-width: 34rem;
+  margin-top: 1.75rem;
+}
+
+.gat-home-install-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  font-size: 0.8125rem;
+}
+
+.gat-home-install-tabs button {
+  padding: 0.5625rem 0;
+  border-bottom: 2px solid transparent;
+  color: var(--gat-home-muted);
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.gat-home-install-tabs button:hover {
+  color: var(--gat-home-ink);
+}
+
+.gat-home-install-tabs button[aria-pressed="true"] {
+  border-bottom-color: var(--gat-home-accent-ink);
+  color: var(--gat-home-ink);
+}
+
+.gat-home-install-bar {
+  display: flex;
+  align-items: stretch;
+  margin-top: 0.5rem;
+  border: 1px solid var(--gat-home-accent-ink);
+  border-radius: 0.5rem;
+  background: var(--gat-home-surface);
+  font-size: 0.8125rem;
+  line-height: 1.5rem;
+}
+
+.gat-home-install-command {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 0.625rem 0.75rem 0.625rem 0.875rem;
+  color: var(--gat-home-ink);
+  white-space: nowrap;
+  scrollbar-width: none;
+  /* Fade the right padding so a longer command visibly continues. */
+  mask-image: linear-gradient(to left, transparent, #000 0.75rem);
+}
+
+/* The mask above would clip the command's own focus ring, so the bar shows it. */
+#gat-home .gat-home-install-command:focus-visible {
+  outline: none;
+}
+
+.gat-home-install-bar:has(.gat-home-install-command:focus-visible) {
+  outline: 2px solid var(--gat-home-accent-ink);
+  outline-offset: 2px;
+}
+
+.gat-home-install-bar button {
+  min-width: 4.25rem;
+  padding: 0 0.75rem;
+  border-left: 1px solid var(--gat-home-border);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--gat-home-accent-ink);
+  transition: background-color 0.15s;
+}
+
+.gat-home-install-bar button:hover {
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 10%, transparent);
+}
+
+.gat-home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.gat-home-button {
+  padding: 0.625rem 1.25rem;
+  border: 1px solid var(--gat-home-border);
+  border-radius: 0.5rem;
+  font-weight: 500;
+  color: var(--gat-home-ink);
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.gat-home-button:hover {
+  border-color: var(--gat-home-muted);
+}
+
+.gat-home-button-primary,
+.gat-home-button-primary:hover {
+  border-color: var(--gat-home-accent);
+  background: var(--gat-home-accent);
+  color: #fff;
+}
+
+.gat-home-button-primary:hover {
+  opacity: 0.9;
+}
+
+/* Items are divided by a rule on their left edge. The list is shifted left and
+   clipped by the same amount, so an item that starts a line shows no rule. */
+.gat-home-facts {
+  --gat-home-facts-gap: 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 0.25rem;
+  margin: 1.5rem 0 0 calc(-1px - var(--gat-home-facts-gap));
+  clip-path: inset(0 0 0 calc(1px + var(--gat-home-facts-gap)));
+  font-size: 0.875rem;
+  color: var(--gat-home-muted);
+}
+
+.gat-home-facts span {
+  padding: 0 var(--gat-home-facts-gap);
+  border-left: 1px solid var(--gat-home-border);
+  white-space: nowrap;
+}
+
+/* Hero code is a size smaller so the commands fit their columns. */
+.gat-home-hero :is(pre, code) {
+  font-size: 0.8125rem !important;
+}
+
+/* Branch-switch illustration (snippets/branch-switch.jsx) */
+.gat-home-switch {
+  display: grid;
+  gap: 1rem;
+  align-items: center;
+  padding: 1rem;
+  border: 1px solid var(--gat-home-border);
+  border-radius: 0.75rem;
+}
+
+.gat-home-switch-control {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+  font-size: 0.8125rem;
+  color: var(--gat-home-muted);
+}
+
+.gat-home-switch-toggle {
+  display: inline-flex;
+  padding: 0.1875rem;
+  border: 1px solid var(--gat-home-border);
+  border-radius: 999px;
+}
+
+.gat-home-switch-toggle button {
+  padding: 0.625rem 0.875rem;
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  color: var(--gat-home-muted);
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.gat-home-switch-toggle button[aria-pressed="false"]:hover {
+  color: var(--gat-home-ink);
+}
+
+.gat-home-switch-toggle button[aria-pressed="true"] {
+  background: var(--gat-home-accent);
+  color: #fff;
+}
+
+.gat-home-switch-files {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8125rem;
+}
+
+.gat-home-switch-files li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.125rem 0.75rem;
+  align-items: center;
+  overflow: hidden;
+  padding: 0.375rem 0.625rem;
+  border-radius: 0.375rem;
+  color: var(--gat-home-muted);
+}
+
+.gat-home-switch-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--gat-home-ink);
+}
+
+.gat-home-switch-size,
+.gat-home-switch-state {
+  text-align: right;
+}
+
+.gat-home-switch-state::before {
+  content: "✓ ";
+  color: var(--gat-home-accent-ink);
+}
+
+#gat-home .gat-home-switch-oid {
+  justify-self: start;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--gat-home-border) 45%, transparent);
+  color: var(--gat-home-ink);
+}
+
+@media (min-width: 640px) {
+  .gat-home-switch-files li {
+    grid-template-columns: minmax(0, 1fr) 4rem 5rem 6rem;
+  }
+
+  /* A dotted leader ties each file name to its columns across the gap. */
+  .gat-home-switch-path {
+    display: flex;
+    gap: 0.75rem;
+    align-items: baseline;
+  }
+
+  .gat-home-switch-path::after {
+    content: "";
+    flex: 1;
+    border-bottom: 1px dotted var(--gat-home-border);
+  }
+}
+
+/* One restore: a streak crosses the row, the object id flips, the tick lands. */
+@media (prefers-reduced-motion: no-preference) {
+  .gat-home-switch-files li.is-restoring::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      color-mix(in srgb, var(--gat-home-accent-ink) 35%, transparent),
+      transparent
+    );
+    transform: translateX(-100%);
+    animation: gat-home-switch-streak 0.38s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    animation-delay: calc(var(--gat-home-switch-order) * 90ms);
+    pointer-events: none;
+  }
+
+  .gat-home-switch-files li.is-restoring .gat-home-switch-oid {
+    animation: gat-home-switch-flip 0.3s ease-out both;
+    animation-delay: calc(var(--gat-home-switch-order) * 90ms + 80ms);
+  }
+
+  .gat-home-switch-files li.is-restoring .gat-home-switch-state {
+    animation: gat-home-switch-land 0.25s ease-out both;
+    animation-delay: calc(var(--gat-home-switch-order) * 90ms + 260ms);
+  }
+}
+
+@keyframes gat-home-switch-streak {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes gat-home-switch-flip {
+  from {
+    transform: rotateX(90deg);
+    opacity: 0;
+  }
+}
+
+@keyframes gat-home-switch-land {
+  from {
+    transform: translateX(-0.375rem);
+    opacity: 0;
+  }
+}
+
+/* Sections below the fold */
+.gat-home-section {
+  margin-top: 5rem;
+}
+
+/* Git LFS comparison */
+.gat-home-compare {
+  width: 100%;
+  border: 1px solid var(--gat-home-border);
+  border-radius: 0.75rem;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--gat-home-muted);
+}
+
+.gat-home-compare th,
+.gat-home-compare td {
+  padding: 0.75rem 1rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.gat-home-compare tbody th,
+.gat-home-compare tbody td {
+  border-top: 1px solid var(--gat-home-border);
+}
+
+.gat-home-compare th,
+.gat-home-compare td:last-child {
+  color: var(--gat-home-ink);
+}
+
+.gat-home-compare th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Below tablet width each comparison row stacks, with the column name inline. */
+@media (max-width: 767px) {
+  .gat-home-compare thead {
+    display: none;
+  }
+
+  .gat-home-compare tbody,
+  .gat-home-compare tr,
+  .gat-home-compare tbody th {
+    display: block;
+  }
+
+  .gat-home-compare tbody th {
+    white-space: normal;
+  }
+
+  .gat-home-compare tbody td {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    gap: 0.75rem;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .gat-home-compare tbody td::before {
+    content: attr(data-label);
+    font-weight: 600;
+    color: var(--gat-home-muted);
+  }
+
+  .gat-home-compare tbody tr:first-child th {
+    border-top: 0;
+  }
+}
+
+/* Mintlify hides the site footer (docs.json `footer`) on custom-mode pages, so
+   the homepage has its own short one. */
+.gat-home-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
+  align-items: center;
+  margin-top: 5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--gat-home-border);
+  font-size: 0.875rem;
+  color: var(--gat-home-muted);
+}
+
+.gat-home-footer span {
+  margin-right: auto;
+}
+
+.gat-home-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
+}
+
+#gat-home .gat-home-footer a {
+  padding: 0.625rem 0;
+  border-radius: 0.25rem;
+  color: var(--gat-home-muted);
+  text-decoration: none;
+}
+
+#gat-home .gat-home-footer a:hover {
+  color: var(--gat-home-ink);
+}
+
+/* Desktop: two-column hero, branch toggle beside the file list. */
+@media (min-width: 1024px) {
+  .gat-home-hero {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+    gap: clamp(3rem, 10vw - 3.4rem, 6rem);
+    padding-top: 4.5rem;
+  }
+
+  /* The example spans the full height of the text beside it. This reaches into
+     Mintlify's code block markup; if that changes, the box only stops stretching. */
+  .gat-home-hero-example {
+    display: flex;
+  }
+
+  .gat-home-hero-example .code-block {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    margin: 0 !important;
+  }
+
+  .gat-home-hero-example .code-block > :nth-child(2) {
+    flex: 1;
+  }
+
+  /* Looser lines let the commands fill the taller box. */
+  .gat-home-hero-example :is(pre, code) {
+    line-height: 1.75rem !important;
+  }
+
+  #gat-home h1 {
+    font-size: 2.25rem;
+  }
+
+  .gat-home-switch {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2rem;
+    padding: 1rem 1.25rem;
+  }
+
+  .gat-home-switch-control {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
