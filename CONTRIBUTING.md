@@ -52,9 +52,12 @@ to catch up with `main`. Dependabot updates, including major versions, enter the
 automatically once required checks and approvals pass. Version updates have a
 seven-day cooldown after upstream release; security updates bypass the cooldown.
 
-Workflows that provide required checks must handle both `pull_request` and
-`merge_group` (`checks_requested`) events. Keep their check names consistent
-with the required checks in the `main` ruleset.
+The `main` ruleset requires one check: the `ci` job of the
+[CI workflow](.github/workflows/ci.yml), which passes only when every other
+job in that workflow succeeded or was deliberately skipped. Add new required
+validation as a job that `ci` needs rather than as a separate workflow. Only
+runs on `main` save build caches; pull request and merge queue runs restore
+them.
 
 ### Dependabot merge automation setup
 
@@ -82,8 +85,10 @@ Before enabling this automation, configure the repository:
 The workflow scopes each token to this repository and explicitly requests its
 permissions. The token is revoked when the job finishes. Missing credentials
 fail the token-creation step; the workflow does not fall back to `GITHUB_TOKEN`.
-It handles only non-draft Dependabot PRs from this repository, never checks out
-PR code, and matches the PR head commit when requesting auto-merge. Required
+It runs on `pull_request`, because GitHub blocks `pull_request_target` on public
+repositories by default. It handles only non-draft Dependabot PRs from this
+repository, never checks out PR code, and matches the PR head commit when
+requesting auto-merge. Required
 checks and the merge queue continue to control when the PR merges.
 
 Deploying this workflow does not retrigger existing PRs. After setup, a maintainer

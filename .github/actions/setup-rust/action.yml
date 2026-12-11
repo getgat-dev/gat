@@ -1,0 +1,37 @@
+name: Set up Rust
+description: Install the Rust toolchain and restore the Cargo cache.
+
+inputs:
+  toolchain:
+    description: Toolchain to use instead of the rust-toolchain.toml pin.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # Real-time scanning dominates small-file I/O on hosted Windows runners:
+    # cache restores, compilation, and tests that create many repositories.
+    - name: Disable Defender real-time scanning
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: Set-MpPreference -DisableRealtimeMonitoring $true
+
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        set -euo pipefail
+        if [ -n "$TOOLCHAIN" ]; then
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+        else
+          rustup toolchain install --no-self-update
+        fi
+
+    # Caches are readable only from the ref that saved them and from `main`,
+    # so pull request and merge queue saves would only evict useful entries.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-on-failure: true
