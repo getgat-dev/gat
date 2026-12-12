@@ -9,6 +9,7 @@ use super::{
     Entry, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
     PersistenceError,
 };
+use gat_core::lock::validated::OrderedEntries;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -184,7 +185,7 @@ impl PendingLockReshape {
         super::test_support::record_reshape_full_load();
 
         let lock = load(&self.root)?;
-        reshape_transactional(&self.root, &lock, self.target)?;
+        reshape_transactional(&self.root, &lock.ordered_entries(), self.target)?;
         Ok(CompletedLockReshape { _lock: self.lock })
     }
 }
@@ -220,14 +221,15 @@ pub(crate) fn begin_reshape(
 /// publishes the final bytes itself and the evidence is observed from them.
 pub(crate) fn publish_complete_with_evidence<'lock>(
     layout: &crate::RepositoryLayout,
-    lock: &'lock Lock,
+    lock: OrderedEntries<'lock>,
     target: LockShardLevels,
 ) -> Result<FullLockEvidence<'lock>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
         Some(shape) if shape.shard_levels() != target => {
-            reshape_transactional(root, lock, target)?;
+            reshape_transactional(root, &lock, target)?;
+            drop(lock);
             observe_full_lock_with_evidence(root)
         }
         Some(shape) => save_for_shape_with_publication(lock, root, shape),
@@ -272,8 +274,8 @@ pub(crate) struct FullShardEvidence<'lock> {
 }
 
 enum EvidenceRows<'lock> {
-    Flat(&'lock [Entry]),
-    Sorted(Vec<&'lock Entry>),
+    Flat(OrderedEntries<'lock>),
+    Shard(Vec<&'lock Entry>),
     Validated(gat_core::lock::validated::ValidatedLockFile<'static>),
 }
 
@@ -297,11 +299,12 @@ impl FullShardEvidence<'_> {
     /// Borrow the certified rows represented by the publication or observation.
     pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, gat_core::oid::Oid)> {
         let (flat, sorted, validated) = match &self.entries {
-            EvidenceRows::Flat(entries) => (*entries, &[][..], None),
-            EvidenceRows::Sorted(entries) => (&[][..], entries.as_slice(), None),
-            EvidenceRows::Validated(view) => (&[][..], &[][..], Some(view)),
+            EvidenceRows::Flat(entries) => (Some(entries), &[][..], None),
+            EvidenceRows::Shard(entries) => (None, entries.as_slice(), None),
+            EvidenceRows::Validated(view) => (None, &[][..], Some(view)),
         };
-        flat.iter()
+        flat.into_iter()
+            .flat_map(OrderedEntries::rows)
             .chain(sorted.iter().copied())
             .map(|entry| (entry.path.as_str(), entry.oid))
             .chain(
@@ -1015,13 +1018,7 @@ fn render_entries(entries: &[Entry]) -> String {
 }
 
 fn render_entries_into(entries: &[Entry], out: &mut String) {
-    if entries.is_sorted_by(|a, b| a.path <= b.path) {
-        render_ordered_entries(entries.iter(), out);
-    } else {
-        let mut sorted: Vec<_> = entries.iter().collect();
-        sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        render_ordered_entries(sorted.into_iter(), out);
-    }
+    render_ordered_entries(OrderedEntries::new(entries).rows(), out);
 }
 
 /// Reuse ordinary worker/job buffers, but release an oversized allocation before
@@ -1090,7 +1087,7 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
 /// published atomically, but switching shape is not crash-safe on its own;
 /// [`reshape_transactional`] provides that.
 fn save_with_publication<'lock>(
-    lock: &'lock Lock,
+    lock: OrderedEntries<'lock>,
     root: &Path,
     shard_levels: LockShardLevels,
 ) -> Result<FullLockEvidence<'lock>> {
@@ -1108,7 +1105,7 @@ fn save_with_publication<'lock>(
 /// shard files whose bytes change are rewritten. Returns the evidence of
 /// every shard file it published or confirmed unchanged.
 pub(crate) fn save_for_shape_with_publication<'lock>(
-    lock: &'lock Lock,
+    lock: OrderedEntries<'lock>,
     root: &Path,
     shape: OnDiskShape,
 ) -> Result<FullLockEvidence<'lock>> {
@@ -1163,7 +1160,11 @@ fn preserve_missing_shard_error(error: LockError) -> LockError {
 /// remove every shard file outside the new target set (stale depths and
 /// emptied shards). Every shard file is written; no identity or stat proof
 /// is computed.
-fn save_sharded(lock: &Lock, path: &Path, shard_levels: LockShardLevels) -> Result<()> {
+fn save_sharded(
+    lock: &OrderedEntries<'_>,
+    path: &Path,
+    shard_levels: LockShardLevels,
+) -> Result<()> {
     publish_shard_buckets(lock, path, shard_levels, |file, _, entries, rendered| {
         publish_ordered_shard(
             file,
@@ -1177,7 +1178,7 @@ fn save_sharded(lock: &Lock, path: &Path, shard_levels: LockShardLevels) -> Resu
 }
 
 fn publish_shard_buckets<'lock, T: Send>(
-    lock: &'lock Lock,
+    lock: &OrderedEntries<'lock>,
     path: &Path,
     shard_levels: LockShardLevels,
     publish: impl Fn(&Path, LockShardId, Vec<&'lock Entry>, &mut String) -> Result<T> + Sync,
@@ -1343,7 +1344,7 @@ fn persist_streamed(
 /// created) without following links before any shard file changes.
 /// Return the buckets and the relative paths to keep after publication.
 fn prepare_sharded_buckets<'a>(
-    lock: &'a Lock,
+    lock: &OrderedEntries<'a>,
     path: &Path,
     shard_levels: LockShardLevels,
 ) -> Result<ShardBuckets<'a>> {
@@ -1352,16 +1353,12 @@ fn prepare_sharded_buckets<'a>(
 
     let mut buckets: std::collections::BTreeMap<LockShardId, Vec<&Entry>> =
         std::collections::BTreeMap::new();
-    for entry in &lock.entries {
+    // Bucketing preserves the already validated path order within every shard.
+    for entry in lock.rows() {
         buckets
             .entry(LockShardId::for_path(&entry.path, shard_levels))
             .or_default()
             .push(entry);
-    }
-    if !lock.entries.is_sorted_by(|a, b| a.path <= b.path) {
-        for bucket in buckets.values_mut() {
-            bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        }
     }
     let mut kept = std::collections::HashSet::with_capacity(buckets.len());
     let mut targets = Vec::with_capacity(buckets.len());
@@ -1376,13 +1373,13 @@ fn prepare_sharded_buckets<'a>(
 
 /// Publish each shard and retain its identity, proof and ordered rows.
 fn save_sharded_with_publication<'lock>(
-    lock: &'lock Lock,
+    lock: OrderedEntries<'lock>,
     path: &Path,
     shard_levels: LockShardLevels,
     incremental: bool,
 ) -> Result<Vec<FullShardEvidence<'lock>>> {
     publish_shard_buckets(
-        lock,
+        &lock,
         path,
         shard_levels,
         |file, shard_id, entries, rendered| {
@@ -1398,7 +1395,7 @@ fn save_sharded_with_publication<'lock>(
             .expect("evidence requested");
             Ok(FullShardEvidence {
                 evidence,
-                entries: EvidenceRows::Sorted(entries),
+                entries: EvidenceRows::Shard(entries),
             })
         },
     )
@@ -1437,18 +1434,26 @@ pub(super) fn read_file_if_present(path: &Path) -> Result<Option<String>> {
 ///
 /// The caller receives no proof, so publication skips hashing the encoded
 /// bytes and collecting a stat proof.
-pub(super) fn save_file_atomic(lock: &Lock, path: &Path) -> Result<()> {
-    write_flat_lock(lock, path, ShardWrite::Unproven).map(|_| ())
+pub(super) fn save_file_atomic(ordered: &OrderedEntries<'_>, path: &Path) -> Result<()> {
+    publish_ordered_shard(
+        path,
+        ordered.rows(),
+        &mut String::new(),
+        ShardWrite::Unproven,
+    )
+    .map(drop)
 }
 
-/// Publish a flat file and retain the exact ordered rows as borrowed evidence.
+/// The complete logical lock has already passed validation. Keep the ordering
+/// used for publication as borrowed evidence for the desired-state mirror.
 fn save_file_atomic_with_publication<'lock>(
-    lock: &'lock Lock,
+    ordered: OrderedEntries<'lock>,
     path: &Path,
 ) -> Result<FullShardEvidence<'lock>> {
-    let (evidence, entries) = write_flat_lock(
-        lock,
+    let evidence = publish_ordered_shard(
         path,
+        ordered.rows(),
+        &mut String::new(),
         ShardWrite::Evidence {
             shard_id: LockShardId::flat(),
             incremental: false,
@@ -1456,28 +1461,8 @@ fn save_file_atomic_with_publication<'lock>(
     )?;
     Ok(FullShardEvidence {
         evidence: evidence.expect("evidence requested"),
-        entries,
+        entries: EvidenceRows::Flat(ordered),
     })
-}
-
-fn write_flat_lock<'lock>(
-    lock: &'lock Lock,
-    path: &Path,
-    write: ShardWrite,
-) -> Result<(Option<ShardEvidence>, EvidenceRows<'lock>)> {
-    let mut rendered = String::new();
-    if lock
-        .entries
-        .is_sorted_by(|left, right| left.path <= right.path)
-    {
-        let evidence = publish_ordered_shard(path, lock.entries.iter(), &mut rendered, write)?;
-        Ok((evidence, EvidenceRows::Flat(&lock.entries)))
-    } else {
-        let mut sorted: Vec<_> = lock.entries.iter().collect();
-        sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        let evidence = publish_ordered_shard(path, sorted.iter().copied(), &mut rendered, write)?;
-        Ok((evidence, EvidenceRows::Sorted(sorted)))
-    }
 }
 
 /// Rewrite only the touched shard files of an already-sharded `gat.lock/`

@@ -37,8 +37,8 @@ pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsE
 /// ```
 pub mod validated {
     pub use super::codec::{
-        entry_from_validated_parts, exceeds_directory_upper_bound, is_directory_prefix,
-        validate_sorted_paths, visit_rows_validated,
+        OrderedEntries, entry_from_validated_parts, exceeds_directory_upper_bound,
+        is_directory_prefix, validate_sorted_paths, visit_rows_validated,
     };
     pub use super::reader::ValidatedLockFile;
 

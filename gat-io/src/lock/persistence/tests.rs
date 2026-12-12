@@ -2,7 +2,7 @@ use super::*;
 
 /// [`save_with_publication`] for tests that only inspect the files.
 pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
-    save_with_publication(lock, root, shard_levels).map(drop)
+    save_with_publication(lock.ordered_entries(), root, shard_levels).map(drop)
 }
 
 fn layout(root: &std::path::Path) -> crate::RepositoryLayout {
@@ -14,7 +14,9 @@ fn layout(root: &std::path::Path) -> crate::RepositoryLayout {
 fn save_matching_disk_shape(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
     match on_disk_shape(root)? {
         None => save(lock, root, shard_levels),
-        Some(shape) => save_for_shape_with_publication(lock, root, shape).map(drop),
+        Some(shape) => {
+            save_for_shape_with_publication(lock.ordered_entries(), root, shape).map(drop)
+        }
     }
 }
 
@@ -488,7 +490,7 @@ fn large_flat_and_sharded_writes_stream_canonical_bytes_and_borrow_rows() {
             std::fs::read_to_string(&files[0].full_path).unwrap(),
             canonical,
         );
-        let result = save_with_publication(&lock, tmp.path(), levels).unwrap();
+        let result = save_with_publication(lock.ordered_entries(), tmp.path(), levels).unwrap();
         let shard = result.into_shards().pop().unwrap();
         let bytes = std::fs::read(&files[0].full_path).unwrap();
         assert_eq!(bytes, canonical.as_bytes());
@@ -508,7 +510,8 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
     let lock = Lock {
         entries: vec![entry("z", &"ab".repeat(32)), entry("a", &"cd".repeat(32))],
     };
-    let evidence = save_with_publication(&lock, root.path(), LockShardLevels::FLAT).unwrap();
+    let evidence =
+        save_with_publication(lock.ordered_entries(), root.path(), LockShardLevels::FLAT).unwrap();
     let shard = evidence.into_shards().pop().unwrap();
     let mut rows = shard.rows();
     for entry in lock.entries.iter().rev() {
@@ -2459,8 +2462,12 @@ fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
     insert(&mut replacement, "new.bin", "b".repeat(64));
 
     let renders = super::super::test_support::render_entries_calls();
-    let evidence =
-        publish_complete_with_evidence(&layout, &replacement, LockShardLevels::FLAT).unwrap();
+    let evidence = publish_complete_with_evidence(
+        &layout,
+        replacement.ordered_entries(),
+        LockShardLevels::FLAT,
+    )
+    .unwrap();
 
     assert_eq!(
         super::super::test_support::render_entries_calls() - renders,
@@ -2492,7 +2499,7 @@ fn unproven_saves_never_compute_identity_or_proof_values() {
     }
     let hash_before = identity_test_support::hash_shard_bytes_call_count();
     let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
-    save_file_atomic(&lock, &tmp.path().join("gat.lock")).unwrap();
+    save_file_atomic(&lock.ordered_entries(), &tmp.path().join("gat.lock")).unwrap();
     assert_eq!(
         identity_test_support::hash_shard_bytes_call_count(),
         hash_before,
@@ -2517,7 +2524,7 @@ fn unproven_saves_never_compute_identity_or_proof_values() {
         let hash_before = identity_test_support::hash_shard_bytes_call_count();
         let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
         save_sharded(
-            &lock,
+            &lock.ordered_entries(),
             &sharded_tmp.path().join("gat.lock"),
             crate::lock::LockShardLevels::new(4).unwrap(),
         )
@@ -2793,7 +2800,12 @@ fn sharded_save_never_follows_a_symlinked_directory_while_pruning_stale_shards()
     std::os::unix::fs::symlink(external.path(), tmp.path().join("gat.lock/zz")).unwrap();
 
     for result in [
-        save_for_shape_with_publication(&lock, tmp.path(), OnDiskShape::Sharded(levels)).map(drop),
+        save_for_shape_with_publication(
+            lock.ordered_entries(),
+            tmp.path(),
+            OnDiskShape::Sharded(levels),
+        )
+        .map(drop),
         save(&lock, tmp.path(), levels),
     ] {
         assert!(matches!(
@@ -2872,8 +2884,12 @@ fn sharded_save_never_writes_through_a_symlinked_fan_out_directory() {
         insert(&mut lock, &victim, "c".repeat(64));
 
         assert_symlink_rejected(if incremental {
-            save_for_shape_with_publication(&lock, tmp.path(), OnDiskShape::Sharded(levels))
-                .map(drop)
+            save_for_shape_with_publication(
+                lock.ordered_entries(),
+                tmp.path(),
+                OnDiskShape::Sharded(levels),
+            )
+            .map(drop)
         } else {
             save(&lock, tmp.path(), levels)
         });

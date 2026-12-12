@@ -173,31 +173,54 @@ pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result
     Ok(())
 }
 
-impl Lock {
-    /// Validate uniqueness and file/directory consistency of resident entries.
-    /// Sorted inputs are scanned in place; unordered inputs sort references,
-    /// without cloning paths. Validation is linear in path bytes after ordering.
-    pub fn validate(&self) -> Result<()> {
-        validate_sorted_paths(self.sorted_entries().map(|entry| entry.path.as_str()))
+/// A reusable path-ordered view. Only unordered input needs a reference
+/// vector. Ordering alone does not certify uniqueness or prefix consistency.
+pub struct OrderedEntries<'a> {
+    direct: &'a [Entry],
+    sorted: Vec<&'a Entry>,
+}
+
+impl<'a> OrderedEntries<'a> {
+    #[must_use]
+    pub fn new(entries: &'a [Entry]) -> Self {
+        if entries.is_sorted_by(|left, right| left.path <= right.path) {
+            Self {
+                direct: entries,
+                sorted: Vec::new(),
+            }
+        } else {
+            let mut sorted: Vec<_> = entries.iter().collect();
+            sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            Self {
+                direct: &[],
+                sorted,
+            }
+        }
     }
 
-    /// Entries in path order. Already sorted entries, such as parsed ones, are
-    /// borrowed in place; otherwise references are sorted without cloning paths.
-    pub(super) fn sorted_entries(&self) -> impl Iterator<Item = &Entry> {
-        let order = if self
-            .entries
-            .is_sorted_by(|left, right| left.path <= right.path)
-        {
-            None
-        } else {
-            let mut order: Vec<_> = self.entries.iter().collect();
-            order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-            Some(order)
-        };
-        self.entries
-            .iter()
-            .enumerate()
-            .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
+    /// Repeated scans, including cloned iterators, share the same ordering.
+    pub fn rows(&self) -> impl Iterator<Item = &'a Entry> + Clone + '_ {
+        self.direct.iter().chain(self.sorted.iter().copied())
+    }
+}
+
+impl Lock {
+    /// Borrow entries in path order without changing their stored order.
+    #[must_use]
+    pub fn ordered_entries(&self) -> OrderedEntries<'_> {
+        OrderedEntries::new(&self.entries)
+    }
+
+    /// Validate once and retain the same ordering for publication.
+    pub fn validated_entries(&self) -> Result<OrderedEntries<'_>> {
+        let ordered = self.ordered_entries();
+        validate_sorted_paths(ordered.rows().map(|entry| entry.path.as_str()))?;
+        Ok(ordered)
+    }
+
+    /// Validate uniqueness and file/directory consistency of resident entries.
+    pub fn validate(&self) -> Result<()> {
+        self.validated_entries().map(drop)
     }
 
     /// Parse and validate a complete lock-v1 file before materializing entries.
@@ -304,7 +327,8 @@ impl Lock {
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        self.sorted_entries()
+        self.ordered_entries()
+            .rows()
             .try_for_each(|entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path)))
     }
 }
