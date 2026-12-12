@@ -93,26 +93,48 @@ https://getgat.dev/mcp
     </Steps>
   </Tab>
   <Tab title="Copilot">
-    <Steps>
-      <Step title="Add an HTTP server">
-        In VS Code, select Copilot and run **Chat: Open Customizations** from the Command Palette.
-        Open **MCP Servers**. Under **User**, select **Add Server (+) → HTTP**.
-      </Step>
-      <Step title="Save the connection">
-        Enter `https://getgat.dev/mcp` and use `gat` as the server ID.
-        Choose [**Global → Copilot Global**](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
-        to share the server with Copilot CLI. Review any trust prompts.
-      </Step>
-    </Steps>
+    <AccordionGroup>
+      <Accordion title="GitHub Copilot app" defaultOpen>
+        <Steps>
+          <Step title="Check installed servers">
+            Open **Customize → MCP → Installed** in the sidebar. If you already
+            added `gat` through Copilot CLI, the [GitHub Copilot app](https://docs.github.com/en/copilot/how-tos/github-copilot-app/customize-github-copilot-app#configuring-mcp-servers)
+            picks it up automatically.
+          </Step>
+          <Step title="Add gat if missing">
+            Under **Customize → MCP**, add a custom HTTP server named `gat`.
+            Enter `https://getgat.dev/mcp` and follow the installation prompts.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="VS Code">
+        <Steps>
+          <Step title="Add an HTTP server">
+            Select Copilot and run **Chat: Open Customizations** from the Command Palette.
+            Open **MCP Servers**. Under **User**, select **Add Server (+) → HTTP**.
+          </Step>
+          <Step title="Save the connection">
+            Enter `https://getgat.dev/mcp` and use `gat` as the server ID.
+            Choose [**Global → Copilot Global**](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
+            to share the server with Copilot CLI. Review any trust prompts.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="Copilot CLI">
+        <Steps>
+          <Step title="Add the server">
+            Run this [Copilot CLI command](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) in your terminal.
 
-    <Accordion title="Set up Copilot CLI separately">
-      Run these [Copilot CLI commands](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers):
-
-      ```bash
-      copilot mcp add --transport http gat https://getgat.dev/mcp
-      copilot mcp list
-      ```
-    </Accordion>
+            ```bash
+            copilot mcp add --transport http gat https://getgat.dev/mcp
+            ```
+          </Step>
+          <Step title="Check the connection">
+            Start `copilot` and run `/mcp` to check the status of `gat`.
+          </Step>
+        </Steps>
+      </Accordion>
+    </AccordionGroup>
   </Tab>
   <Tab title="Gemini">
     <AccordionGroup>
