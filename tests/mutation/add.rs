@@ -38,7 +38,7 @@ fn add_with_options(
 ) -> Result<gat_command::AddOutcome> {
     let paths = paths
         .iter()
-        .map(gat_core::lexical_path::GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     gat_command::add(
         repo,
@@ -81,13 +81,7 @@ fn partition_with_threads(
     files: &[String],
     threads: usize,
 ) -> Result<(AddedEntries, Vec<GatPath>)> {
-    let candidates: Vec<AddCandidate> = files
-        .iter()
-        .map(|p| AddCandidate {
-            path: gp(p),
-            desired_oid: None,
-        })
-        .collect();
+    let candidates: Vec<AddCandidate> = files.iter().map(|p| AddCandidate::new(gp(p))).collect();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
@@ -138,25 +132,20 @@ fn add_reports_loading_and_preparation_before_hashing() {
     add(&repo, &[PathBuf::from("a.bin")], &progress).unwrap();
 
     let ops = progress.operations();
-    // Materialized-state open and desired-state refresh are both
-    // sub-phases of one loading phase, distinguished only by
-    // typed activity changes on a single LoadingState task, never
-    // by separate task lifecycles.
+    // State loading is one LoadingState task whose sub-phases are typed
+    // activity changes, never separate task lifecycles.
     let loading_state_count = ops
         .iter()
         .filter(|op| **op == gat_core::progress::ProgressOperation::LoadingState)
         .count();
     assert_eq!(
         loading_state_count, 1,
-        "materialized-state and desired-state loading must share one LoadingState task"
+        "state loading must use one LoadingState task"
     );
     let loading_task = progress.only(gat_core::progress::ProgressOperation::LoadingState);
     assert_eq!(
         loading_task.activities,
-        vec![
-            ProgressActivity::OpeningMaterializedState,
-            ProgressActivity::RefreshingDesiredState,
-        ]
+        vec![ProgressActivity::RefreshingDesiredState]
     );
     assert!(ops.contains(&gat_core::progress::ProgressOperation::DiscoveringFiles));
     assert!(ops.contains(&gat_core::progress::ProgressOperation::Hashing));
@@ -263,14 +252,20 @@ fn add_hashing_progress_is_cumulative_across_windows_and_selectors() {
             .map(|index| {
                 let path = format!("data/{index}.bin");
                 std::fs::write(tmp.path().join(&path), path.as_bytes()).unwrap();
-                gat_core::lexical_path::GatSubpath::normalize(path).unwrap()
+                repo.pathspec_base()
+                    .pathspec(std::path::Path::new(&path))
+                    .unwrap()
             })
             .collect();
         let request = gat_command::AddRequest {
             paths: if explicit {
                 paths
             } else {
-                vec![gat_core::lexical_path::GatSubpath::normalize("data").unwrap()]
+                vec![
+                    repo.pathspec_base()
+                        .pathspec(std::path::Path::new("data"))
+                        .unwrap(),
+                ]
             },
             force: false,
         };
@@ -591,7 +586,7 @@ fn partition_reusable_reports_the_first_error_in_input_order() {
     ];
     let mut store = gat_io::StateStore::open(&layout(tmp.path())).unwrap();
     store.upsert_many(&entries).unwrap();
-    gat_io::LockStore::publish_repository(
+    gat_io::StateStore::publish_repository_for_test(
         &layout(tmp.path()),
         &Lock {
             entries: entries.clone(),
@@ -601,13 +596,7 @@ fn partition_reusable_reports_the_first_error_in_input_order() {
     .unwrap();
 
     let files = ["bad-b/file.bin".to_string(), "bad-a/file.bin".to_string()];
-    let candidates: Vec<AddCandidate> = files
-        .iter()
-        .map(|p| AddCandidate {
-            path: gp(p),
-            desired_oid: None,
-        })
-        .collect();
+    let candidates: Vec<AddCandidate> = files.iter().map(|p| AddCandidate::new(gp(p))).collect();
     let cfg = repo.load_config().unwrap();
     let desired = repo.desired_state(&cfg).unwrap();
     let err = desired.partition_reusable(candidates).unwrap_err();
@@ -813,7 +802,7 @@ fn add_glob_is_non_recursive_unless_double_star_is_used() {
     // regenerate excludes from the same empty `Lock` to keep this an
     // ordinary, non-ignored path like a real `gat rm` would.
     let empty = Lock::default();
-    gat_io::LockStore::publish_repository(
+    gat_io::StateStore::publish_repository_for_test(
         &layout(tmp.path()),
         &empty,
         gat_core::lock::LockShardLevels::new(0).unwrap(),
@@ -2064,7 +2053,7 @@ fn add_dot_after_state_db_deletion_recovers_without_reingesting_unchanged_files(
 }
 
 /// A directory/glob-overlay candidate already carries its
-/// `desired_oid` straight from discovery's single scoped
+/// desired OID straight from discovery's single scoped
 /// `DesiredQuery` read (see `DesiredState::discover_add_candidates`),
 /// so `partition_reusable` must never issue a second, per-candidate
 /// `DesiredQuery::exact` lookup for it -- that would turn one bounded
@@ -2093,6 +2082,33 @@ fn add_dot_reusing_many_existing_gat_tracked_files_issues_one_desired_state_quer
          fallback for any unresolved explicit paths -- there are none \
          here), not one per re-added file; got {desired_rows_calls} \
          for 50 already-Gat-tracked candidates"
+    );
+}
+
+/// Discovery already proves a new file has no desired entry, so preparation
+/// must not look it up again. Adding new files therefore reads desired state
+/// exactly once more than re-adding them unchanged: publication's check of
+/// the entries it writes.
+#[test]
+fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    for i in 0..50 {
+        std::fs::write(tmp.path().join(format!("f{i}.bin")), format!("body-{i}")).unwrap();
+    }
+    let desired_rows_calls = || {
+        let before = gat_io::state_test_support::snapshot();
+        let outcome = add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+        assert_eq!(outcome.added_count, 50);
+        gat_io::state_test_support::snapshot().1 - before.1
+    };
+
+    let adding = desired_rows_calls();
+    let re_adding = desired_rows_calls();
+    assert_eq!(
+        adding,
+        re_adding + 1,
+        "adding new files must not look up their desired entries again"
     );
 }
 

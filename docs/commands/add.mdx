@@ -36,17 +36,22 @@ Usage: gat add [OPTIONS] <PATHS>...
 
 Arguments:
   <PATHS>...
-          Files, directories, or glob patterns to start tracking. `*.bin`
-          matches only the current directory; `**/*.bin` matches recursively
+          Files, directories, or glob patterns to track
+
+          Relative to the current directory, like Git; tracked paths are stored
+          relative to the repository root. `*.bin` matches only the current
+          directory; `**/*.bin` matches recursively.
 
 Options:
   -f, --force
-          Disable `.gatignore`/Git-ignore (`.gitignore`/`.git/info/exclude`
+          Include ignored paths within the selected scope
+
+          Disables `.gatignore`/Git-ignore (`.gitignore`/`.git/info/exclude`
           /global excludes) filtering within the selection scope: an
           explicitly-named ignored path, or an ignored file that a directory or
           glob argument would otherwise skip, is included instead. Does not
           widen the selection scope itself, and never bypasses the
-          plain-git-tracked or gat/git infrastructure-path refusals
+          plain-git-tracked or gat/git infrastructure-path refusals.
 
   -o, --full-output
           Show all rows and complete details

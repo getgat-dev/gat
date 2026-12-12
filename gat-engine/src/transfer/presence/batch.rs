@@ -46,6 +46,10 @@ impl PresenceGroups {
         entry: AdmittedPresence,
     ) -> Option<Vec<AdmittedPresence>> {
         let group = self.0.entry(id).or_default();
+        if limit == 1 {
+            group.started += 1;
+            return Some(vec![entry]);
+        }
         group.buffered.push(entry);
         (group.buffered.len() == limit).then(|| group.start())
     }
@@ -65,20 +69,24 @@ impl PresenceGroups {
             .get_mut(&id)
             .expect("a started presence entry has a group");
         group.started -= 1;
+        // start_idle scans this map every scheduling round. Keep it bounded
+        // by admitted entries, even across a long walk of distinct remotes.
+        if group.started == 0 && group.buffered.is_empty() {
+            self.0.remove(&id);
+        }
     }
 
     /// Releases the admission of buffered entries at or after `frontier`.
     pub(crate) fn retain_before(&mut self, frontier: usize) {
-        for group in self.0.values_mut() {
+        self.0.retain(|_, group| {
             group.buffered.retain(|(index, _, _)| *index < frontier);
-        }
+            group.started != 0 || !group.buffered.is_empty()
+        });
     }
 
     /// Releases the admission of every buffered entry.
     pub(crate) fn clear_buffered(&mut self) {
-        for group in self.0.values_mut() {
-            group.buffered.clear();
-        }
+        self.retain_before(0);
     }
 
     #[cfg(test)]
@@ -317,6 +325,27 @@ mod tests {
             assert_eq!(indices(&group), [index]);
         }
         assert!(!groups.has_buffered());
+    }
+
+    #[test]
+    fn only_remotes_with_live_entries_participate_in_idle_scans() {
+        let (_remote, handles) = crate::remote_session::test_support::open_handles(&["a", "b"]);
+        let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
+        let (a, b) = (handles[0].id(), handles[1].id());
+        let mut groups = PresenceGroups::default();
+        for index in 0..2 {
+            groups.push(a, 2, admitted(&executor, a, index));
+        }
+        groups.push(b, 2, admitted(&executor, b, 2));
+        groups.finished(a);
+        groups.retain_before(2);
+        assert_eq!(groups.0.len(), 1);
+        groups.finished(a);
+        assert!(groups.0.is_empty());
+        groups.push(a, 2, admitted(&executor, a, 3));
+        assert_eq!(groups.start_idle().count(), 1);
+        groups.finished(a);
+        assert!(groups.0.is_empty());
     }
 
     #[test]

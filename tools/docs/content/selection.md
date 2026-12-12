@@ -2,7 +2,7 @@ Save <Tooltip tip="A named root path plus optional include and exclude glob patt
 configuration only; they do not fetch files, sync the working tree, or change tracking.
 
 Creation requires `--path`, `--include`, or `--exclude`. To save an unrestricted
-selection, make that choice explicit:
+selection, make that choice explicit from the repository root:
 
 ```sh
 gat selection add all --local --path .
@@ -19,7 +19,8 @@ A filter that currently matches no tracked paths is still valid. Preview it with
   default, supported commands select the whole repository.
 </Note>
 
-Paths start at the repository root; patterns start at the selected path.
+Paths start at the current directory and are saved relative to the repository
+root; patterns start at the selected path.
 Exclusions win. Named and inline selectors cannot be combined.
 [Mount source filters](/concepts/path-selection#mount-selection) are independent.
 

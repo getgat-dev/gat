@@ -19,6 +19,7 @@ use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
+use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +57,25 @@ pub enum DesiredPublicationError {
     Atomic(#[from] crate::atomic::AtomicError),
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl StateStore {
+    /// Test-support seam: publish the complete `lock` at `shard_levels`
+    /// through the production complete-publication path, so the desired
+    /// mirror describes exactly the published lock files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state, lock, or repository-lock failure that prevented
+    /// publication or mirroring.
+    pub fn publish_repository_for_test(
+        layout: &RepositoryLayout,
+        lock: &Lock,
+        shard_levels: LockShardLevels,
+    ) -> Result<(), DesiredPublicationError> {
+        Self::open(layout)?.publish_desired_complete(layout, lock, shard_levels)
+    }
+}
+
 /// Failure while preparing proof-bearing materialized entries.
 #[derive(Debug, thiserror::Error)]
 pub enum MaterializationPreparationError {
@@ -74,29 +94,6 @@ pub enum AddCandidateDiscoveryError {
     Git(#[from] GitDiscoveryError),
     #[error("desired-state candidate lookup failed")]
     State(#[from] StateStoreError),
-}
-
-/// One semantic bound for a desired-state candidate scan.
-///
-/// This deliberately describes only the caller's logical search space. The
-/// `SQLite` query plan selected for it remains private to this module.
-#[derive(Clone, Debug)]
-pub enum DesiredCandidateScope {
-    Any,
-    Subtree(GatPath),
-    Prefix(String),
-    Exact(GatPath),
-}
-
-impl DesiredCandidateScope {
-    fn as_bound(&self) -> CandidateBound<'_> {
-        match self {
-            Self::Any => CandidateBound::Any,
-            Self::Subtree(path) => CandidateBound::scope(path.as_str()),
-            Self::Prefix(prefix) => CandidateBound::prefix(prefix),
-            Self::Exact(path) => CandidateBound::exact(path.as_str()),
-        }
-    }
 }
 
 /// An entry paired with the private filesystem proof established for exactly
@@ -159,16 +156,14 @@ pub struct DesiredStateSession<'repo> {
 impl<'repo> DesiredStateSession<'repo> {
     pub fn open(layout: &'repo RepositoryLayout) -> Result<Self, DesiredStateOpenError> {
         let mut store = StateStore::open(layout).map_err(DesiredStateOpenError::Open)?;
-        let mut catalog = HashMap::new();
-        let identity = store
-            .refresh_and_pin_with_catalog(layout, &mut catalog)
-            .map_err(DesiredStateOpenError::Refresh)?
-            .identity();
+        let (refresh, catalog) = store
+            .refresh_and_pin_with_catalog(layout)
+            .map_err(DesiredStateOpenError::Refresh)?;
         Ok(Self {
             layout,
             store,
             git: std::cell::OnceCell::new(),
-            identity,
+            identity: refresh.identity(),
             catalog,
         })
     }
@@ -194,31 +189,29 @@ impl<'repo> DesiredStateSession<'repo> {
             .desired_any(DesiredQuery::exact(std::slice::from_ref(path)))
     }
 
+    /// Desired entries for exactly `paths`, in path order; a path without a
+    /// desired entry is omitted.
+    pub fn desired_entries_exact<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a GatPath>,
+    ) -> Result<Vec<Entry>, StateStoreError> {
+        self.store.desired_rows(DesiredQuery::exact(paths))
+    }
+
+    /// Split candidates, each paired with its desired OID (`None` when it has
+    /// no desired entry), into entries whose worktree identity is unchanged
+    /// and paths that must be hashed, both in input order. A candidate
+    /// without a desired entry is never looked up.
     pub fn partition_reusable(
         &self,
         candidates: Vec<(GatPath, Option<Oid>)>,
         presence: Option<&crate::CachePresence>,
     ) -> Result<(Vec<PreparedMaterialization>, Vec<GatPath>), MaterializationPreparationError> {
-        let unresolved = candidates
+        let desired_paths = candidates
             .iter()
-            .filter(|(_, desired_oid)| desired_oid.is_none())
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let looked_up = if unresolved.is_empty() {
-            Vec::new()
-        } else {
-            self.store.desired_rows(DesiredQuery::exact(&unresolved))?
-        };
-        let desired_oid_by_path = looked_up
-            .iter()
-            .map(|entry| (&entry.path, &entry.oid))
-            .collect::<HashMap<_, _>>();
-
-        let paths = candidates
-            .iter()
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let materialized = self.store.materialized_rows_for(&paths)?;
+            .filter(|(_, desired_oid)| desired_oid.is_some())
+            .map(|(path, _)| path);
+        let materialized = self.store.materialized_rows_for(desired_paths)?;
         let materialized_by_path = materialized
             .iter()
             .map(|row| (&row.path, row))
@@ -226,10 +219,7 @@ impl<'repo> DesiredStateSession<'repo> {
         let results = candidates
             .par_iter()
             .map(|(path, desired_oid)| {
-                let Some(desired_oid) = desired_oid
-                    .as_ref()
-                    .or_else(|| desired_oid_by_path.get(path).copied())
-                else {
+                let Some(desired_oid) = desired_oid else {
                     return Ok(None);
                 };
                 let row = materialized_by_path.get(path).copied();
@@ -258,13 +248,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         return Ok(None);
                     }
                 };
-                Ok(Some(PreparedMaterialization::new(
-                    Entry {
-                        path: path.clone(),
-                        oid: *desired_oid,
-                    },
-                    proof,
-                )))
+                Ok(Some((*desired_oid, proof)))
             })
             .collect::<Vec<Result<_, MaterializationPreparationError>>>();
 
@@ -276,7 +260,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         .as_ref()
                         .ok()
                         .and_then(|entry| entry.as_ref())
-                        .map(|entry| entry.entry.oid)
+                        .map(|(oid, _)| *oid)
                 })
                 .collect();
             oids.into_par_iter()
@@ -288,15 +272,16 @@ impl<'repo> DesiredStateSession<'repo> {
         let mut reused = Vec::new();
         let mut to_hash = Vec::new();
         for ((path, _), result) in candidates.into_iter().zip(results) {
-            if let Some(mut entry) = result? {
-                if let Some(inspected) = cached.remove(&entry.entry.oid) {
+            if let Some((oid, proof)) = result? {
+                if let Some(inspected) = cached.remove(&oid) {
                     let exists = inspected?;
-                    cached.insert(entry.entry.oid, Ok(exists));
+                    cached.insert(oid, Ok(exists));
                     if !exists {
                         to_hash.push(path);
                         continue;
                     }
                 }
+                let mut entry = PreparedMaterialization::new(Entry { path, oid }, proof);
                 entry.unchanged_desired = true;
                 reused.push(entry);
             } else {
@@ -554,7 +539,7 @@ impl<'repo> DesiredStateSession<'repo> {
         if paths.is_empty() {
             return Ok(());
         }
-        let desired = self.store.desired_rows(DesiredQuery::exact(paths))?;
+        let desired = self.store.desired_rows(DesiredQuery::exact(paths.iter()))?;
         let desired: HashSet<_> = desired.iter().map(|entry| &entry.path).collect();
         for path in paths.drain(..) {
             if desired.contains(&path) {
@@ -779,9 +764,9 @@ impl<'repo> DesiredMutationSession<'repo> {
         }))
     }
 
-    pub fn resolve_removals(
+    pub fn resolve_removals<'a>(
         &mut self,
-        scopes: &[DesiredCandidateScope],
+        scopes: impl IntoIterator<Item = DesiredScope<'a>>,
         mut remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), StateStoreError> {
         if !self.shape_lock.can_publish_incrementally() {
@@ -791,10 +776,12 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(());
         }
 
-        let bounds = scopes
-            .iter()
-            .map(DesiredCandidateScope::as_bound)
-            .collect::<Vec<_>>();
+        let bounds = scopes.into_iter().map(|scope| match scope {
+            DesiredScope::Any => CandidateBound::Any,
+            DesiredScope::Subtree(path) => CandidateBound::scope(path.as_str()),
+            DesiredScope::Prefix(prefix) => CandidateBound::prefix(prefix),
+            DesiredScope::Exact(path) => CandidateBound::exact(path),
+        });
         self.store
             .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |mut rows| {
                 while let Some(row) = rows.next()? {
@@ -1284,7 +1271,7 @@ mod tests {
                         },
                     ],
                 };
-                publish_complete(&layout, &original, initial).unwrap();
+                StateStore::publish_repository_for_test(&layout, &original, initial).unwrap();
                 let proof = crate::file_state::StatProof::for_test(42, -7, 123);
                 let mut rows = [
                     ("source/a", '2'),
@@ -1416,41 +1403,42 @@ mod tests {
         Oid::from_hex(&byte.to_string().repeat(64)).unwrap()
     }
 
-    fn publish_complete(
-        layout: &RepositoryLayout,
-        lock: &Lock,
-        target: LockShardLevels,
-    ) -> Result<(), PublishError> {
-        let mut store = StateStore::open(layout)?;
-        store.publish_desired_complete::<PublishError>(layout, lock, target)
-    }
-
     #[test]
-    fn reuse_partition_combines_supplied_and_queried_oids_in_input_order() {
+    fn reuse_partition_proves_desired_candidates_and_hashes_the_rest_in_input_order() {
         let (temp, layout) = layout();
         let content = b"tracked content";
         let oid = Oid::from_bytes(*blake3::hash(content).as_bytes());
         let lock = Lock {
-            entries: ["known", "queried", "changed"]
+            entries: ["known", "looked-up", "changed"]
                 .map(|path| Entry {
                     path: gp(path),
                     oid,
                 })
                 .to_vec(),
         };
-        publish_complete(&layout, &lock, LockShardLevels::FLAT).unwrap();
-        for path in ["known", "queried", "new"] {
+        StateStore::publish_repository_for_test(&layout, &lock, LockShardLevels::FLAT).unwrap();
+        for path in ["known", "looked-up", "new"] {
             std::fs::write(temp.path().join(path), content).unwrap();
         }
         std::fs::write(temp.path().join("changed"), b"local edits").unwrap();
         let session = DesiredStateSession::open(&layout).unwrap();
+        let looked_up = session
+            .desired_entries_exact(&[gp("looked-up"), gp("new")])
+            .unwrap();
+        assert_eq!(
+            looked_up,
+            [Entry {
+                path: gp("looked-up"),
+                oid
+            }]
+        );
         let (reused, to_hash) = session
             .partition_reusable(
                 vec![
-                    (gp("queried"), None),
+                    (gp("looked-up"), Some(oid)),
                     (gp("new"), None),
                     (gp("known"), Some(oid)),
-                    (gp("changed"), None),
+                    (gp("changed"), Some(oid)),
                 ],
                 None,
             )
@@ -1460,7 +1448,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.entry().path.as_str())
                 .collect::<Vec<_>>(),
-            ["queried", "known"]
+            ["looked-up", "known"]
         );
         assert!(
             reused
@@ -1484,7 +1472,7 @@ mod tests {
                     })
                     .collect(),
             };
-            publish_complete(&layout, &lock, target).unwrap();
+            StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
             let excluded = super::super::DesiredPathExclusions::new([gp("data")]);
             {
                 let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
@@ -1541,7 +1529,8 @@ mod tests {
                 }
             })
             .collect();
-        publish_complete(&layout, &Lock { entries }, LockShardLevels::FLAT).unwrap();
+        StateStore::publish_repository_for_test(&layout, &Lock { entries }, LockShardLevels::FLAT)
+            .unwrap();
         let session = DesiredStateSession::open(&layout).unwrap();
         let ignore = GatIgnore::load(&layout).unwrap();
         let glob = GatGlobPattern::parse("**/*.bin").unwrap();
@@ -1583,11 +1572,11 @@ mod tests {
                     })
                     .collect(),
             };
-            publish_complete(&layout, &lock, target).unwrap();
+            StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
             let mut mutation = DesiredMutationSession::acquire(&layout, target).unwrap();
             let mut paths = Vec::new();
             mutation
-                .resolve_removals(&[DesiredCandidateScope::Any], |path| {
+                .resolve_removals([DesiredScope::Any], |path| {
                     paths.push(path.clone());
                     true
                 })
@@ -1620,7 +1609,7 @@ mod tests {
                 oid: oid('b'),
             };
             entries.push(neighbor.clone());
-            publish_complete(
+            StateStore::publish_repository_for_test(
                 &layout,
                 &Lock {
                     entries: entries.clone(),
@@ -1774,7 +1763,7 @@ mod tests {
             .each_ref()
             .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
-        publish_complete(
+        StateStore::publish_repository_for_test(
             &layout,
             &Lock {
                 entries: entries.to_vec(),
@@ -1939,7 +1928,12 @@ mod tests {
         std::thread::scope(|scope| {
             let publisher = scope.spawn(move || {
                 holder_acquired_rx.recv().unwrap();
-                publish_complete(layout_ref, lock_ref, LockShardLevels::new(0).unwrap()).unwrap();
+                StateStore::publish_repository_for_test(
+                    layout_ref,
+                    lock_ref,
+                    LockShardLevels::new(0).unwrap(),
+                )
+                .unwrap();
                 publish_done_tx.send(()).unwrap();
             });
 
@@ -1981,7 +1975,7 @@ mod tests {
             }]);
         }
         let target = LockShardLevels::new(4).unwrap();
-        LockStore::publish_repository(&layout, &lock, target).unwrap();
+        StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
 
         let state = DesiredStateSession::open(&layout).unwrap();
         let touched_paths = ["file-0000.bin", "file-0001.bin"];
@@ -2039,12 +2033,12 @@ mod tests {
             }]);
         }
         let target = LockShardLevels::new(0).unwrap();
-        LockStore::publish_repository(&layout, &lock, target).unwrap();
+        StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
 
         let render_before = lock::test_support::render_entries_calls();
         let hash_before = lock::identity_test_support::hash_shard_bytes_call_count();
         let (scoped_before, full_before) = test_support::shard_identities_call_counts();
-        publish_complete(&layout, &lock, target).unwrap();
+        StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
 
         assert_eq!(
             lock::test_support::render_entries_calls() - render_before,
@@ -2070,7 +2064,7 @@ mod tests {
             }]);
         }
         let target = LockShardLevels::new(2).unwrap();
-        LockStore::publish_repository(&layout, &lock, target).unwrap();
+        StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
         let bucket_count = (0..40)
             .map(|i| LockShardId::for_path(&gp(&format!("file-{i:04}.bin")), target))
             .collect::<std::collections::HashSet<LockShardId>>()
@@ -2085,7 +2079,7 @@ mod tests {
             let render_before = lock::test_support::render_entries_calls();
             let hash_before = lock::identity_test_support::hash_shard_bytes_call_count();
             let (scoped_before, full_before) = test_support::shard_identities_call_counts();
-            publish_complete(&layout, &lock, target).unwrap();
+            StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
             let (scoped_after, full_after) = test_support::shard_identities_call_counts();
             (
                 lock::test_support::render_entries_calls() - render_before,
@@ -2166,7 +2160,7 @@ mod add_snapshot_tests {
                     oid: Oid::from_bytes([1; 32]),
                 }],
             };
-            LockStore::publish_repository(&layout, &lock, target).unwrap();
+            StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
             // One full 4096-row publication window plus a partial second
             // window must still render the shared shard only once.
             let entries: Vec<_> = (0..)

@@ -34,9 +34,7 @@ mod tests {
 
     fn lock_access() -> gat_engine::RepositoryAccessError {
         gat_engine::RepositoryAccessError::for_test(
-            gat_engine::RepositoryAccessFailureKind::Lock(
-                gat_engine::RepositoryAccessLockFailureKind::Corrupt,
-            ),
+            gat_engine::RepositoryAccessFailureKind::Lock(gat_engine::LockFailureKind::Corrupt),
             io(),
         )
     }
@@ -56,11 +54,11 @@ mod tests {
                 ErrorCode::FilesystemUnavailable,
             ),
             (
-                SyncError::Repo(Box::new(gat_engine::RepoError::Lock(lock_access()))),
+                SyncError::Repo(Box::new(gat_engine::RepoError::Access(lock_access()))),
                 ErrorCode::StateCorrupt,
             ),
             (
-                SyncError::DesiredRevision(gat_engine::DesiredRevisionError::Lock(lock_access())),
+                SyncError::DesiredRevision(gat_engine::DesiredRevisionError::Access(lock_access())),
                 ErrorCode::StateCorrupt,
             ),
             (

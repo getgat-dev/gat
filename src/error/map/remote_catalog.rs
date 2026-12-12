@@ -34,9 +34,9 @@ pub(super) fn no_remote_configured_diagnostic() -> Diagnostic {
     Diagnostic::new(ErrorCode::RemoteNotConfigured, "No remote configured").with_hint(
         UserLine::compose([
             UserLine::authored("Run "),
-            UserLine::authored("`gat remote add <name> <url>`").unbroken(),
+            UserLine::command("gat remote add <name> <url>"),
             UserLine::authored(", or choose an already-configured remote with "),
-            UserLine::authored("`gat remote default <name>`").unbroken(),
+            UserLine::command("gat remote default <name>"),
             UserLine::authored("."),
         ]),
     )

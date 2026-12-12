@@ -1,4 +1,5 @@
 //! Repository policy checks, independent of the application dependency graph.
+mod lockfile;
 mod release;
 mod source;
 mod workspace;
@@ -92,6 +93,7 @@ fn run() -> Result<bool> {
     let mut findings = Vec::new();
     if rules.architecture() {
         workspace::check(&root, &mut findings)?;
+        lockfile::check(&root, &mut findings)?;
     }
     source::check(&root, rules, &mut findings)?;
     findings.sort();

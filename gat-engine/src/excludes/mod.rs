@@ -660,6 +660,7 @@ mod tests {
     use super::*;
     use crate::test_harness::git_repo;
     use crate::workspace::sync::desired_index;
+    use gat_core::selection::DesiredScope;
     use gat_io::StateStore;
 
     fn insert(lock: &mut Lock, path: &str, oid_digit: char) {
@@ -670,7 +671,7 @@ mod tests {
     }
 
     fn store_with_lock(repo: &Repo, lock: &Lock) -> StateStore {
-        repo.save_lock(lock).unwrap();
+        repo.publish_lock_fixture(lock).unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         desired_index::refresh(repo, &mut store).unwrap();
         store
@@ -837,7 +838,7 @@ mod tests {
         let mut lock = Lock::default();
         insert(&mut lock, "a\nb", 'a');
         insert(&mut lock, "tail\r", 'b');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync(&repo, false).unwrap();
         let text = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
         assert!(text.contains("# No exact Git exclusion for LF path:"));
@@ -882,7 +883,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "model.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -906,7 +907,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "data/[foo]/model.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -926,7 +927,7 @@ mod tests {
         let mut lock = Lock::default();
         insert(&mut lock, "data/model?.bin", 'a');
         insert(&mut lock, "data/file[1].bin", 'b');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -945,7 +946,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -986,7 +987,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
         let first = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1001,10 +1002,10 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync(&repo, false).unwrap();
 
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
         sync(&repo, false).unwrap();
 
         let text = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1018,7 +1019,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let status = sync(&repo, true).unwrap();
         assert!(status.changed);
@@ -1065,7 +1066,7 @@ mod tests {
         insert(&mut lock, "b.bin", 'a');
         insert(&mut lock, "a.bin", 'b');
         insert(&mut lock, "a.bin", 'b'); // duplicate insert stays deduped
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let status = sync(&repo, false).unwrap();
         assert!(status.changed);
@@ -1085,7 +1086,7 @@ mod tests {
         set_ignore_patterns(&repo, &["*.safetensors"]);
         let mut lock = Lock::default();
         insert(&mut lock, "model.safetensors", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -1105,7 +1106,7 @@ mod tests {
             let name = format!("data/f{i:05}.bin");
             insert(&mut lock, &name, 'a');
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -1573,7 +1574,7 @@ mod tests {
     fn remove_exact(repo: &Repo, cfg: &gat_core::config::Config, removed: &str) {
         let mut mutation = repo.desired_mutation(cfg).unwrap();
         mutation
-            .resolve_removals(vec![crate::DesiredScope::Exact(path(removed))], |_| true)
+            .resolve_removals([DesiredScope::Exact(removed)], |_| true)
             .unwrap();
         mutation.publish_removals(&[path(removed)], &[]).unwrap();
         mutation.sync_excludes().unwrap();
@@ -1659,7 +1660,7 @@ mod tests {
                     }
                     Baseline::Stale => {
                         insert(&mut lock, "late.bin", 'b');
-                        repo.save_lock(&lock).unwrap();
+                        repo.publish_lock_fixture(&lock).unwrap();
                     }
                 }
                 drop(store);
@@ -1790,7 +1791,7 @@ mod tests {
         assert_mutation_renders(&SEED, Baseline::Recorded, false, &|repo, cfg, _| {
             let mut mutation = repo.desired_mutation(cfg).unwrap();
             mutation
-                .resolve_removals(vec![crate::DesiredScope::Prefix("dir/".into())], |path| {
+                .resolve_removals([DesiredScope::Prefix("dir/")], |path| {
                     path.as_str().starts_with("dir/")
                 })
                 .unwrap();
@@ -1819,7 +1820,7 @@ mod tests {
                 .unwrap();
             mutation.sync_excludes().unwrap();
             mutation
-                .resolve_removals(vec![crate::DesiredScope::Exact(path("y.bin"))], |_| true)
+                .resolve_removals([DesiredScope::Exact("y.bin")], |_| true)
                 .unwrap();
             mutation.publish_removals(&[path("y.bin")], &[]).unwrap();
             mutation.sync_excludes().unwrap();

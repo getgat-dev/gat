@@ -8,9 +8,7 @@ use gat_engine::Repository;
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let temp = tempfile::tempdir().unwrap();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(temp.path());
     (temp, repo)
 }
 
@@ -422,35 +420,20 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
 }
 
 #[test]
-fn ignore_patterns_preserve_commas_and_alias_writes_the_canonical_key() {
+fn ignore_patterns_preserve_commas() {
     let (temp, repo) = repository();
-    let aliases = std::cell::Cell::new(0);
     let values = vec![
         "*.safetensors".to_string(),
         "/artifacts,legacy/**/*.bin".to_string(),
     ];
-    let outcome = gat_command::config(
+    let outcome = config(
         &repo,
-        ConfigRequest::from_raw(
-            "git.exclude_patterns".to_string(),
+        request(
+            SettingKey::GitIgnorePatterns,
             ConfigAction::Set(values.clone()),
-            ConfigScope::Project,
-        )
-        .unwrap(),
-        &|surface| {
-            if matches!(
-                surface,
-                Surface::ConfigAlias {
-                    canonical: "git.ignore_patterns",
-                    alias: "git.exclude_patterns"
-                }
-            ) {
-                aliases.set(aliases.get() + 1);
-            }
-        },
+        ),
     )
     .unwrap();
-    assert_eq!(aliases.get(), 1);
     assert_eq!(
         outcome,
         ConfigOutcome::SetList {
@@ -461,12 +444,7 @@ fn ignore_patterns_preserve_commas_and_alias_writes_the_canonical_key() {
     assert_eq!(
         config(
             &repo,
-            ConfigRequest::from_raw(
-                "git.exclude_patterns".into(),
-                ConfigAction::Get,
-                ConfigScope::Project
-            )
-            .unwrap()
+            request(SettingKey::GitIgnorePatterns, ConfigAction::Get)
         )
         .unwrap(),
         ConfigOutcome::Values {
@@ -477,7 +455,6 @@ fn ignore_patterns_preserve_commas_and_alias_writes_the_canonical_key() {
     );
     let yaml = std::fs::read_to_string(temp.path().join("gat.yaml")).unwrap();
     assert!(yaml.contains("ignore_patterns"));
-    assert!(!yaml.contains("exclude_patterns"));
 
     config(
         &repo,

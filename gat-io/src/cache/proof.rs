@@ -64,7 +64,10 @@
 //! temp rather than being re-hashed. [`ObjectVerification`] is consumed
 //! through the operation-scoped [`crate::CacheClient`] capability.
 use crate::cache::object::{cache_path_oid, hash_file_oid};
-use crate::file_state::{StatProof, coherent_observation, decode_stat_proof, encode_stat_proof};
+use crate::file_state::{
+    IdentityCheck, StatProof, check_known_oid, decode_stat_proof, encode_stat_proof,
+};
+use crate::sql::{sql_chunk_size, sql_placeholders};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashMap;
@@ -201,24 +204,6 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// the materialized-state store's own busy timeout.
 const BUSY_TIMEOUT_MS: u32 = 10_000;
 
-/// Total bound-variable budget a single chunked statement should stay
-/// under -- comfortably below `SQLite`'s default
-/// `SQLITE_LIMIT_VARIABLE_NUMBER` (32766 as of `SQLite` 3.32). Mirrors the
-/// repository-local materialized store's budget: a
-/// logical set-based proof read/write over N oids maps to
-/// `O(N / SQL_CHUNK)` physical statements, never one statement per oid,
-/// even when N exceeds `SQLite`'s bind ceiling.
-const SQL_BIND_BUDGET: usize = 30_000;
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row -- a single-column `IN (...)`/exact
-/// lookup (1 bind/row) can batch far more oids per statement than a
-/// two-column proof upsert (2 binds/row) before hitting the same
-/// bind-variable ceiling.
-const fn sql_chunk_size(binds_per_row: usize) -> usize {
-    SQL_BIND_BUDGET / binds_per_row
-}
-
 /// Bounds how many deltas a single [`CacheState::apply_many`] mutation
 /// transaction covers, independent of `SQL_BIND_BUDGET`/`sql_chunk_size`
 /// (which only bound how many *physical statements* one transaction maps
@@ -229,12 +214,6 @@ const fn sql_chunk_size(binds_per_row: usize) -> usize {
 /// per-window bound most callers already use, so windowed callers keep
 /// committing exactly one transaction per call.
 const TRANSACTION_CHUNK: usize = 4096;
-
-/// `n` copies of `unit` (e.g. `"?"` or `"(?, ?)"`), comma-joined, for a
-/// chunked multi-row `IN (...)`/`VALUES (...), (...)` statement.
-fn sql_placeholders(unit: &str, n: usize) -> String {
-    vec![unit; n].join(", ")
-}
 
 /// A single pending change to the shared proof index, produced by the
 /// pure filesystem verifier (`verify_object_fs`) or a DB-free
@@ -771,6 +750,7 @@ impl CacheObservation {
 ///
 /// ```text
 /// current stat matches prior proof exactly => Valid, zero hash, no delta
+/// current size differs from prior proof     => Corrupt, zero hash; Remove delta
 /// no/mismatched/undecodable prior proof     => one coherent hash of the object
 ///      coherent hash == expected OID => Valid; Upsert delta
 ///      coherent hash != expected OID => Corrupt; Remove delta
@@ -819,32 +799,25 @@ pub(super) fn verify_object_path_fs(
         ));
     }
 
-    if let (Some(prior), Some(current)) =
-        (prior, crate::file_state::stat_proof_from_metadata(&meta))
-        && current.matches(prior)
-    {
-        return Ok((CacheObservation::Valid { size: current.size }, None));
-    }
-
-    // The stat cache couldn't prove identity on its own: perform exactly
-    // one coherent hash of the object bytes. An observed pre/post change
-    // fails closed immediately -- there is no retry.
-    let observation =
-        coherent_observation(path, |_| hash_file_oid(path).map_err(CacheStateError::from))?;
-
-    if observation.value == *oid {
-        Ok((
-            CacheObservation::Valid {
-                size: observation.proof.size,
-            },
-            Some(CachePublication::upsert(*oid, observation.proof)),
-        ))
-    } else {
-        Ok((
+    let observed = crate::file_state::stat_proof_from_metadata(&meta);
+    let check = check_known_oid(path, *oid, prior, observed, |path| {
+        hash_file_oid(path).map_err(CacheStateError::from)
+    })?;
+    Ok(match check {
+        IdentityCheck::Proven => (CacheObservation::Valid { size: meta.len() }, None),
+        IdentityCheck::Hashed {
+            matches: true,
+            proof,
+            ..
+        } => (
+            CacheObservation::Valid { size: proof.size },
+            Some(CachePublication::upsert(*oid, proof)),
+        ),
+        IdentityCheck::SizeMismatch | IdentityCheck::Hashed { matches: false, .. } => (
             CacheObservation::Corrupt,
             Some(CachePublication::remove(*oid)),
-        ))
-    }
+        ),
+    })
 }
 
 /// Test-only structural instrumentation for the shared proof index's
@@ -1143,9 +1116,11 @@ mod tests {
         assert!(state.lookup(&oid).unwrap().is_some());
         drop(state);
 
-        let status =
-            with_exclusive_hash_file_call_count(|| verify_through_client(&objects_dir, &oid));
-        assert_eq!(hash_file_call_count(), 0);
+        let (status, hashes) = with_exclusive_hash_file_call_count(|| {
+            let status = verify_through_client(&objects_dir, &oid);
+            (status, hash_file_call_count())
+        });
+        assert_eq!(hashes, 0);
         assert_eq!(status, ObjectVerification::Valid);
     }
 
@@ -1189,6 +1164,31 @@ mod tests {
         fs::write(&path, b"CORRUPTED!!!").unwrap();
 
         let status = verify_through_client(&objects_dir, &oid);
+        assert_eq!(status, ObjectVerification::Corrupt);
+        assert_eq!(state.lookup(&oid).unwrap(), None);
+    }
+
+    #[test]
+    fn size_change_against_a_prior_proof_is_corrupt_without_hashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let objects_dir = tmp.path().join("objects");
+        let oid = write_object(&objects_dir, b"original bytes");
+        let state = CacheState::open_for_test(&objects_dir);
+        assert_eq!(
+            verify_through_client(&objects_dir, &oid),
+            ObjectVerification::Valid
+        );
+        assert!(state.lookup(&oid).unwrap().is_some());
+
+        let path = cache_path_oid(&objects_dir, &oid);
+        crate::cache::object::unprotect(&path).ok();
+        fs::write(&path, b"truncated").unwrap();
+
+        let (status, hashes) = with_exclusive_hash_file_call_count(|| {
+            let status = verify_through_client(&objects_dir, &oid);
+            (status, hash_file_call_count())
+        });
+        assert_eq!(hashes, 0);
         assert_eq!(status, ObjectVerification::Corrupt);
         assert_eq!(state.lookup(&oid).unwrap(), None);
     }

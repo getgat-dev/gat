@@ -260,16 +260,6 @@ pub enum PersistenceError {
     /// exists -- refusing.
     #[error("`{}` already exists; refusing to displace the current live path there", displaced_live.display())]
     DisplacedLiveAlreadyExists { displaced_live: PathBuf },
-
-    /// Placeholder used only to unwind out of
-    /// [`gat_core::lock::validated::visit_filtered_matching`]'s closure
-    /// signature (which
-    /// requires a [`LockError`]) when the caller's own visitor callback
-    /// failed with a different, non-lock error type; the caller always
-    /// recovers its real error from its own captured `Option` immediately
-    /// afterwards and this variant is never itself surfaced to a user.
-    #[error("visit callback failed")]
-    CallbackFailed,
 }
 
 /// Flattens `gat_core::lock`'s pure error into the matching variants here,
@@ -279,9 +269,6 @@ impl From<gat_core::lock::LockError> for LockError {
         match err {
             gat_core::lock::LockError::Domain(domain) => Self::Domain(domain),
             gat_core::lock::LockError::LexicalPath(lexical) => Self::LexicalPath(lexical),
-            gat_core::lock::LockError::CallbackFailed => {
-                Self::Persistence(PersistenceError::CallbackFailed)
-            }
         }
     }
 }

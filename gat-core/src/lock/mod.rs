@@ -33,13 +33,12 @@ pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsE
 /// Codec helpers are intentionally not flattened into [`crate::lock`]:
 ///
 /// ```compile_fail
-/// use gat_core::lock::FilteredRowCursor;
+/// use gat_core::lock::ValidatedLockFile;
 /// ```
 pub mod validated {
     pub use super::codec::{
-        FilteredRowCursor, entry_from_validated_parts, exceeds_directory_upper_bound,
-        is_directory_prefix, validate_no_path_directory_conflicts, visit_filtered_matching,
-        visit_rows_validated,
+        OrderedEntries, entry_from_validated_parts, exceeds_directory_upper_bound,
+        is_directory_prefix, validate_sorted_paths, visit_rows_validated,
     };
     pub use super::reader::ValidatedLockFile;
 

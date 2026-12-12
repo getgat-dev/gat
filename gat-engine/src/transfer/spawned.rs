@@ -171,6 +171,51 @@ mod tests {
         assert!(spawned.is_idle());
     }
 
+    /// A coordinator blocked on a spawned task that has not completed still
+    /// publishes its pending progress once the refresh interval passes.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_on_pending_spawned_work_refreshes_progress() {
+        use futures::FutureExt;
+        use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Published(AtomicU64);
+        impl ActivityBackend for Published {
+            fn inc(&self, delta: u64) {
+                self.0.fetch_add(delta, Ordering::SeqCst);
+            }
+            fn set_activity(&self, _activity: &ProgressActivity) {}
+            fn finish(&self) {}
+        }
+
+        let published = Arc::new(Published::default());
+        let task = ProgressTask::from_backend(published.clone());
+        let mut progress = crate::ProgressUpdates::new(task.handle());
+        let mut spawned = Spawned::default();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        spawned.spawn(async move {
+            released.await.unwrap();
+            7
+        });
+        progress.inc(3);
+        {
+            let mut next = std::pin::pin!(progress.wait(spawned.next()));
+            assert!(next.as_mut().now_or_never().is_none());
+            assert_eq!(published.0.load(Ordering::SeqCst), 0);
+            tokio::time::advance(crate::progress_reporting::REFRESH_INTERVAL).await;
+            assert!(
+                next.as_mut().now_or_never().is_none(),
+                "the work is pending"
+            );
+            assert_eq!(published.0.load(Ordering::SeqCst), 3);
+            release.send(()).unwrap();
+            assert_eq!(next.await, Some(7));
+        }
+        assert_eq!(spawned.next().await, None);
+    }
+
     #[test]
     #[should_panic(expected = "spawned work panicked")]
     fn a_panicking_task_panics_the_coordinator() {

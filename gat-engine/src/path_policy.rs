@@ -119,23 +119,15 @@ impl<T> PathPrefixMap<T> {
         if self.entries.is_empty() {
             return None;
         }
-        for prefix in ancestor_prefixes(path.as_str()) {
+        for prefix in path.ancestors() {
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_policy_comparison();
-            if let Some((key, value)) = self.entries.get_key_value(prefix) {
+            if let Some((key, value)) = self.entries.get_key_value(prefix.as_str()) {
                 return Some((key, value));
             }
         }
         None
     }
-}
-
-/// Yields `path` and every segment-wise ancestor prefix of it, from the most
-/// specific (the whole path) to the least (its first segment). Segment-aware:
-/// `a/b/c` yields `a/b/c`, `a/b`, `a` -- never `a/b/c` matching a configured
-/// `ab` prefix. This matches `config::is_within_prefix` semantics.
-fn ancestor_prefixes(path: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i]))
 }
 
 /// Indexed mount ownership derived once from an effective configuration.

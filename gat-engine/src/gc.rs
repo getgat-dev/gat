@@ -15,14 +15,15 @@ use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressUnit, with_progress,
 };
+use gat_core::settings::NetworkOptions;
 use gat_io::CacheSweepDecision;
 use rayon::prelude::*;
 
 use crate::history::HistoryError;
-use crate::limits::GcLimits;
+use crate::limits::ExecutionLimits;
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::RemoteSession;
 use crate::repository::Repository;
+use crate::session::Session;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 type Result<T> = std::result::Result<T, GcError>;
@@ -116,11 +117,7 @@ pub enum GcError {
     #[error("garbage collection cancelled")]
     Cancelled,
     #[error("could not initialize remote for garbage collection")]
-    RemoteOpen {
-        remote_name: RemoteName,
-        #[source]
-        source: crate::remote_session::RemoteSessionError,
-    },
+    RemoteOpen(#[source] crate::remote_session::RemoteSessionError),
     #[error("remote deletion requires explicit unsafe acknowledgement")]
     RemoteDeletionRequiresUnsafe,
     #[error(transparent)]
@@ -195,27 +192,17 @@ fn mark_repository(
 ) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_entries::<MarkError>(
-            selection,
-            |_| true,
-            |entry| {
-                keep.insert(entry.oid);
-                Ok(())
-            },
-        )?
+        repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+            keep.insert(oid);
+            Ok(())
+        })?
         .shallow
     } else {
         false
     };
-    gat_io::LockStore::visit_repository(
-        repo.layout(),
-        None,
-        |_| true,
-        |entry| {
-            keep.insert(entry.oid);
-            Ok(())
-        },
-    )?;
+    gat_io::LockStore::visit_repository_oids(repo.layout(), |oid| {
+        keep.insert(oid);
+    })?;
     Ok((keep, shallow))
 }
 
@@ -299,21 +286,19 @@ fn mark_bare_repository(
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
     let mut keep = HashSet::new();
-    let stats = repo.visit_history_lock_entries::<MarkError>(
-        selection,
-        |_| true,
-        |entry| {
-            keep.insert(entry.oid);
-            Ok(())
-        },
-    )?;
+    let stats = repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+        keep.insert(oid);
+        Ok(())
+    })?;
     Ok((keep, stats.shallow))
 }
+
+/// Explicit peer repositories inspected concurrently.
+const REPOSITORY_CONCURRENCY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 
 fn additional_repositories(
     options: &GcOptions<'_>,
     keep: &mut HashSet<Oid>,
-    limits: GcLimits,
     cancellation: &crate::TransferCancellation,
 ) -> Vec<GcRepositoryIssue> {
     let mut issues = Vec::new();
@@ -331,7 +316,7 @@ fn additional_repositories(
         .filter(|location| seen.insert(location.as_location_str()));
     inspect_concurrently(
         candidates,
-        limits.repository_concurrency,
+        REPOSITORY_CONCURRENCY,
         |location| inspect_additional_repository(location, selection, cancellation),
         |index, result| match result {
             Ok(marked) => merge_keep_set(keep, marked),
@@ -345,7 +330,6 @@ fn additional_repositories(
 fn compute_keep_set(
     repo: &Repository,
     options: &GcOptions<'_>,
-    limits: GcLimits,
     scope: &'static str,
 ) -> Result<(HashSet<Oid>, bool, usize)> {
     if repo.cancellation.is_cancelled() {
@@ -356,7 +340,7 @@ fn compute_keep_set(
     if shallow && !options.dry_run && !options.unsafe_override {
         return Err(GcError::ShallowHistory { scope });
     }
-    let issues = additional_repositories(options, &mut keep, limits, &repo.cancellation);
+    let issues = additional_repositories(options, &mut keep, &repo.cancellation);
     // Even an unsafe override must never sweep from an interrupted keep set.
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
@@ -373,14 +357,13 @@ fn gc_local(
     config: &gat_core::config::Config,
     options: &GcOptions<'_>,
     progress: &dyn ProgressReporter,
-    limits: GcLimits,
 ) -> Result<GcReport> {
     let cache_root = repo.resolved_cache_root_from(config);
     let cache = cache_root.maintenance();
     let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
-        |_| compute_keep_set(repo, options, limits, "local cache"),
+        |_| compute_keep_set(repo, options, "local cache"),
     )?;
     let uncertain_keep_set = shallow || incomplete != 0;
     let task = progress.begin(ProgressSpec::items(
@@ -489,12 +472,12 @@ fn visit_remote_oids(
     })
 }
 
-fn gc_remote_with_limits(
+fn gc_remote(
     repo: &Repository,
     config: &gat_core::config::Config,
+    network: NetworkOptions,
     options: &GcOptions<'_>,
     progress: &dyn ProgressReporter,
-    limits: GcLimits,
 ) -> Result<GcReport> {
     if !options.dry_run && !options.unsafe_override {
         return Err(GcError::RemoteDeletionRequiresUnsafe);
@@ -504,36 +487,28 @@ fn gc_remote_with_limits(
     let remote_id = catalog
         .resolve(options.remote)
         .map_err(|source| failure(GcFailureKind::Repository, source))?;
-    let request_budget = gat_io::RemoteRequestBudget::new(
-        limits.remote.physical_requests,
-        limits.remote.physical_requests,
-    );
     let (keep, shallow, incomplete) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
-        |_| compute_keep_set(repo, options, limits, "remote"),
+        |_| compute_keep_set(repo, options, "remote"),
     )?;
     let listing = progress.begin(ProgressSpec::items(
         ProgressOperation::ListingRemoteObjects,
         ProgressUnit::Objects,
         None,
     ));
-    let network = config.network.resolve();
-    let remote =
-        RemoteSession::with_request_budget(request_budget, repo.inputs.templates(), network)
-            .open(&catalog, remote_id, Some(&listing.handle()))
-            .map_err(|source| GcError::RemoteOpen {
-                remote_name: catalog
-                    .remote_name(remote_id)
-                    .expect("remote resolved in this catalog"),
-                source,
-            })?;
-    let executor = crate::remote_executor::RemoteExecutor::with_cancellation(
-        crate::limits::ExecutionLimits::from_network(network).remote,
+    let mut session = Session::configured(
+        ExecutionLimits::from_network(network),
+        repo.inputs.templates(),
+        network,
         repo.cancellation.clone(),
     );
+    let (remotes, executor, _, _) = session.split_mut();
+    let remote = remotes
+        .open(&catalog, remote_id, Some(&listing.handle()))
+        .map_err(GcError::RemoteOpen)?;
     let candidates = collect_remote_candidates(&keep, |record| {
-        visit_remote_oids(&remote, &executor, &listing.handle(), record)
+        visit_remote_oids(&remote, executor, &listing.handle(), record)
     })?;
     drop(keep);
     listing.finish();
@@ -553,7 +528,7 @@ fn gc_remote_with_limits(
         candidates.oids.len()
     } else {
         task.inc((candidates.listed - candidates.oids.len()) as u64);
-        delete_remote_candidates(&remote, &executor, candidates.oids, &task.handle())?
+        delete_remote_candidates(&remote, executor, candidates.oids, &task.handle())?
     };
     Ok(GcReport {
         deleted,
@@ -625,40 +600,12 @@ impl Repository {
         let config = self
             .load_config()
             .map_err(|source| failure(GcFailureKind::Repository, source))?;
-        let limits = GcLimits {
-            remote: crate::limits::RemoteGcLimits {
-                physical_requests: config.network.resolve().request_concurrency.capacity(),
-            },
-            ..GcLimits::default()
-        };
-        collect_garbage(self, &config, options, progress, limits)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn garbage_collect_with_limits(
-        &self,
-        options: &GcOptions<'_>,
-        progress: &dyn ProgressReporter,
-        limits: GcLimits,
-    ) -> Result<GcReport> {
-        let config = self
-            .load_config()
-            .map_err(|source| failure(GcFailureKind::Repository, source))?;
-        collect_garbage(self, &config, options, progress, limits)
-    }
-}
-
-fn collect_garbage(
-    repo: &Repository,
-    config: &gat_core::config::Config,
-    options: &GcOptions<'_>,
-    progress: &dyn ProgressReporter,
-    limits: GcLimits,
-) -> Result<GcReport> {
-    if options.remote.is_some() {
-        gc_remote_with_limits(repo, config, options, progress, limits)
-    } else {
-        gc_local(repo, config, options, progress, limits)
+        let network = config.network.resolve();
+        if options.remote.is_some() {
+            gc_remote(self, &config, network, options, progress)
+        } else {
+            gc_local(self, &config, options, progress)
+        }
     }
 }
 

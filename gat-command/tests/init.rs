@@ -5,7 +5,7 @@ use gat_command::{
     InitRequest, init,
 };
 use gat_engine::InitializationErrorKind;
-use gat_engine::Repository;
+use gat_engine::{ManagedHook, Repository};
 
 fn git(dir: &Path, args: &[&str]) {
     test_support_git::run_git(dir, args);
@@ -39,9 +39,7 @@ fn converges_all_hook_and_merge_driver_flag_combinations() {
     for (no_hooks, no_merge_driver) in [(false, false), (true, false), (false, true), (true, true)]
     {
         let tmp = git_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = gat_engine::test_support::repository(tmp.path());
         converge(
             &repo,
             InitRequest {
@@ -60,9 +58,7 @@ fn converges_all_hook_and_merge_driver_flag_combinations() {
 #[test]
 fn repeated_convergence_reports_stable_state() {
     let tmp = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     converge(&repo, InitRequest::default());
 
     let installed = converge(&repo, InitRequest::default());
@@ -94,9 +90,7 @@ fn repeated_convergence_reports_stable_state() {
 #[test]
 fn example_config_is_opt_in_and_never_overwrites() {
     let tmp = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     let config_path = tmp.path().join("gat.yaml");
 
     let plain = converge(&repo, InitRequest::default());
@@ -121,9 +115,7 @@ fn example_config_is_opt_in_and_never_overwrites() {
 #[test]
 fn example_config_creation_is_inert() {
     let tmp = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     let outcome = converge(
         &repo,
         InitRequest {
@@ -181,9 +173,7 @@ fn example_config_creation_is_inert() {
 #[test]
 fn hook_and_git_content_survive_install_and_removal() {
     let tmp = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     let hooks = tmp.path().join(".git/hooks");
     std::fs::create_dir_all(&hooks).expect("hooks dir");
     std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\r\necho custom\r\n")
@@ -294,9 +284,7 @@ fn explicit_cache_override_wins_over_the_global_config_without_ambient_environme
 #[test]
 fn unreadable_hook_fails_after_merge_integration_without_touching_hook() {
     let tmp = git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     let path = tmp.path().join(".git/hooks/post-checkout");
     std::fs::create_dir_all(path.parent().expect("hook parent")).expect("hooks dir");
     let bytes = [0x23, 0x21, 0x0a, 0x80, 0x81];
@@ -321,9 +309,7 @@ fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
         "#!/bin/sh\n# <<< gat <<<\necho custom\n# >>> gat >>>\n",
     ] {
         let tmp = git_repo();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = gat_engine::test_support::repository(tmp.path());
         let hook = tmp.path().join(".git/hooks/post-checkout");
         let attributes = tmp.path().join(".git/info/attributes");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
@@ -359,5 +345,88 @@ fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
         );
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), user);
         assert_eq!(std::fs::read_to_string(&attributes).unwrap(), user);
+    }
+}
+
+#[test]
+fn init_replaces_a_stale_managed_hook_block_in_place() {
+    let tmp = git_repo();
+    let repo = gat_engine::test_support::repository(tmp.path());
+    let hooks = tmp.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in ManagedHook::ALL {
+        let name = hook.as_str();
+        std::fs::write(
+            hooks.join(name),
+            format!(
+                "#!/bin/sh\necho before\n# >>> gat >>>\ngat hook {name} \"$@\" || exit $?\n# <<< gat <<<\necho after\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let upgraded = converge(&repo, InitRequest::default());
+    assert_eq!(
+        upgraded.hooks,
+        InitHooksOutcome::Installed(ManagedHook::ALL.to_vec())
+    );
+    for hook in ManagedHook::ALL {
+        let name = hook.as_str();
+        let contents = std::fs::read_to_string(hooks.join(name)).unwrap();
+        assert!(contents.starts_with("#!/bin/sh\necho before\n# >>> gat >>>\n"));
+        assert!(contents.ends_with("# <<< gat <<<\necho after\n"));
+        assert_eq!(contents.matches("# >>> gat >>>").count(), 1, "{contents}");
+        assert!(contents.contains("if command -v gat >/dev/null 2>&1; then\n"));
+        assert!(contents.contains(&format!("    gat hook {name} \"$@\" || exit $?\n")));
+        assert!(
+            !contents.contains(&format!("\ngat hook {name}")),
+            "{contents}"
+        );
+    }
+    assert_eq!(
+        converge(&repo, InitRequest::default()).hooks,
+        InitHooksOutcome::AlreadyInstalled
+    );
+
+    converge(
+        &repo,
+        InitRequest {
+            no_hooks: true,
+            ..InitRequest::default()
+        },
+    );
+    for hook in ManagedHook::ALL {
+        assert_eq!(
+            std::fs::read_to_string(hooks.join(hook.as_str())).unwrap(),
+            "#!/bin/sh\necho before\necho after\n"
+        );
+    }
+}
+
+#[test]
+fn integration_is_missing_only_with_a_lock_and_until_any_init_runs() {
+    for (no_hooks, no_merge_driver) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let tmp = git_repo();
+        let repo = gat_engine::test_support::repository(tmp.path());
+        assert!(
+            !repo.git_integration_missing(),
+            "a repository without gat.lock has nothing to set up"
+        );
+        std::fs::write(tmp.path().join("gat.lock"), "").unwrap();
+        assert!(repo.git_integration_missing());
+
+        converge(
+            &repo,
+            InitRequest {
+                no_hooks,
+                no_merge_driver,
+                example_config: false,
+            },
+        );
+        assert!(
+            !repo.git_integration_missing(),
+            "init with no_hooks={no_hooks} no_merge_driver={no_merge_driver} is a deliberate choice"
+        );
     }
 }

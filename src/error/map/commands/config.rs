@@ -120,7 +120,7 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         "Managed resources use their own commands",
     )
     .with_subject(UserLine::config_key(key))
-    .with_hint(command_hint(
+    .with_hint(UserLine::use_hint(
         if read_only { inspect } else { update },
         if default_pointer && read_only {
             " to inspect the default."
@@ -132,7 +132,10 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
             " with the fields to change; omit fields you want to keep."
         },
     ))
-    .with_hint(command_hint(help, " for available operations and options."));
+    .with_hint(UserLine::use_hint(
+        help,
+        " for available operations and options.",
+    ));
     if resource == ConfigResource::Mount
         && !read_only
         && key.strip_prefix("mounts.").is_some_and(|field| {
@@ -146,19 +149,6 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         );
     }
     diagnostic
-}
-
-fn command_hint(command: &'static str, suffix: &'static str) -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Use "),
-        UserLine::compose([
-            UserLine::authored("`"),
-            UserLine::authored(command),
-            UserLine::authored("`"),
-        ])
-        .unbroken(),
-        UserLine::authored(suffix),
-    ])
 }
 
 #[cfg(test)]
@@ -207,6 +197,5 @@ mod tests {
                     .any(|word| word.trim_end_matches(',') == key.as_str())
             );
         }
-        assert!(!detail.as_str().contains("git.exclude_patterns"));
     }
 }

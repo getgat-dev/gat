@@ -529,3 +529,105 @@ fn hook_triggered_sync_ignores_a_conflicting_global_config_elsewhere() {
          global cache.location"
     );
 }
+
+/// `PATH` without any directory that provides a `gat` executable, so an
+/// installed hook behaves as it would under a GUI Git client that does not
+/// inherit the user's shell `PATH`. Set only on the spawned child.
+fn path_without_gat() -> String {
+    let path = common::path_with_gat();
+    let dirs = std::env::split_paths(&path)
+        .filter(|dir| !dir.join("gat").exists() && !dir.join("gat.exe").exists());
+    std::env::join_paths(dirs)
+        .unwrap()
+        .into_string()
+        .expect("test PATH is valid UTF-8")
+}
+
+#[test]
+fn hooks_tolerate_gat_missing_from_path_and_keep_running_user_code() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let hook = dir.join(".git/hooks/post-checkout");
+    let mut contents = std::fs::read_to_string(&hook).unwrap();
+    contents.push_str("echo after-gat-block >> hook.log\n");
+    std::fs::write(&hook, contents).unwrap();
+    let path = path_without_gat();
+
+    let out = git_with_env(
+        dir,
+        &["checkout", "-q", "-b", "other"],
+        &[("PATH", Some(&path))],
+    );
+    assert_ok(&out, "checkout with gat missing from PATH");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        "gat: not found on PATH; skipped automatic sync. Run \"gat sync\" once gat is available.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hook.log")).unwrap(),
+        "after-gat-block\n"
+    );
+
+    // With gat resolvable, the same block dispatches as before.
+    assert_ok(&git(dir, &["checkout", "-q", "main"]), "checkout with gat");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hook.log")).unwrap(),
+        "after-gat-block\nafter-gat-block\n"
+    );
+}
+
+/// A fresh clone of a Gat repository works without `gat init`, but its
+/// hooks and merge driver are missing; everyday commands say so once on
+/// stderr until any `gat init` (including a full opt-out) has run.
+#[test]
+fn fresh_clone_suggests_init_until_any_init_runs() {
+    const HINT: &str = "hint: Git integration is not set up in this clone. Run `gat init`";
+    let origin = setup();
+    let parent = tempfile::tempdir().unwrap();
+    let clone = parent.path().join("clone");
+    assert_ok(
+        &git(
+            parent.path(),
+            &[
+                "clone",
+                "-q",
+                origin.path().to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        ),
+        "git clone",
+    );
+
+    let status = gat(&clone, &["status"]);
+    assert_ok(&status, "gat status");
+    let stderr = common::stderr(&status);
+    assert_eq!(stderr.matches(HINT).count(), 1, "{stderr}");
+    assert!(!common::stdout(&status).contains(HINT));
+    for args in [
+        &["ls-files"][..],
+        &["hook", "post-checkout", "0", "0", "1"][..],
+    ] {
+        let out = gat(&clone, args);
+        assert_ok(&out, "command without the hint");
+        assert!(!common::stderr(&out).contains(HINT), "{args:?}");
+        assert!(!common::stdout(&out).contains(HINT), "{args:?}");
+    }
+
+    let init = gat(&clone, &["init", "--no-hooks", "--no-merge-driver"]);
+    assert_ok(&init, "gat init --no-hooks --no-merge-driver");
+    assert!(!common::stderr(&init).contains(HINT));
+    let after_opt_out = gat(&clone, &["status"]);
+    assert_ok(&after_opt_out, "gat status after opting out");
+    assert!(!common::stderr(&after_opt_out).contains(HINT));
+    let init = gat(&clone, &["init"]);
+    assert_ok(&init, "gat init");
+    assert!(common::stderr(&init).contains("Next: `gat pull`"));
+    assert!(!common::stderr(&gat(&clone, &["status"])).contains(HINT));
+
+    // A plain Git repository without gat.lock has nothing to set up.
+    let plain = test_support_git::empty_git_repo();
+    let out = gat(plain.path(), &["status"]);
+    assert_ok(&out, "gat status without gat.lock");
+    assert!(!common::stderr(&out).contains("hint:"));
+}

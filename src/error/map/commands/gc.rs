@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
+use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::{
     GcEngineError, GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
@@ -44,20 +44,13 @@ impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
         let GcError::Engine(engine) = &err;
         match engine {
-            GcEngineError::Cancelled => Self::expected(Diagnostic::new(
-                ErrorCode::Interrupted,
-                "Garbage collection cancelled",
-            )),
-            GcEngineError::RemoteOpen {
-                remote_name,
-                source,
-            } => match source {
+            GcEngineError::Cancelled => {
+                Self::expected(super::super::cancelled("Garbage collection cancelled"))
+            }
+            GcEngineError::RemoteOpen(source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
-                    let diagnostic = readiness_diagnostic(source.kind(), remote_name.as_str())
-                        .unwrap_or_else(|| {
-                            remote_open_diagnostic(source.kind(), source.template())
-                        });
+                    let diagnostic = remote_open_diagnostic(source.kind(), source.template());
                     Self::with_source(diagnostic, err)
                 }
             },
@@ -152,7 +145,7 @@ impl From<GcError> for Failure {
                         "Re-run with --dry-run to report uncertain objects, unshallow the \
                          repository (",
                     ),
-                    UserLine::authored("`git fetch --unshallow`").unbroken(),
+                    UserLine::command("git fetch --unshallow"),
                     UserLine::authored("), or pass --unsafe to override this safety check."),
                 ])),
             ),

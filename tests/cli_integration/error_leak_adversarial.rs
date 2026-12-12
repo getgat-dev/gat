@@ -75,7 +75,7 @@ fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("Remote operation failed"),
+        stderr(&out).contains("The remote failed for an unexpected reason"),
         "{}",
         stderr(&out)
     );
@@ -119,7 +119,8 @@ fn push_failure_never_leaks_a_credential_bearing_remote_url() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("Could not open remote `origin`"), "{err}");
-    assert!(err.contains("asset.bin"), "{err}");
+    // Opening the remote failed, not this object's transfer.
+    assert!(!err.contains("asset.bin"), "{err}");
     assert_no_secret_leak(&out, &[secret_token]);
     assert_no_low_level_error_leak(&out, &[]);
 }

@@ -37,8 +37,10 @@ Usage: gat rm [OPTIONS] <PATHS>...
 
 Arguments:
   <PATHS>...
-          Tracked files, directories, or glob patterns to stop tracking. `*.bin`
-          matches only the current directory; `**/*.bin` matches recursively
+          Tracked files, directories, or glob patterns to stop tracking
+
+          Relative to the current directory, like Git. `*.bin` matches only the
+          current directory; `**/*.bin` matches recursively.
 
 Options:
       --cached

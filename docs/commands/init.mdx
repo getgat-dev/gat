@@ -3,7 +3,9 @@ title: "gat init"
 description: "Initialize Gat with hooks, merge support, and a local cache."
 ---
 
-Prepare the local cache and configure Gat's Git hooks and <Tooltip tip="A Git integration that merges lock entries by path and content ID. Independent changes can merge automatically; conflicting versions of the same path need a decision." cta="Resolve lock conflicts" href="/guides/branching-and-merging">semantic lock merge driver</Tooltip>. Run this in every clone; Git does not copy repository-local integration. See
+Prepare the local cache and configure Gat's Git hooks and <Tooltip tip="A Git integration that merges lock entries by path and content ID. Independent changes can merge automatically; conflicting versions of the same path need a decision." cta="Resolve lock conflicts" href="/guides/branching-and-merging">semantic lock merge driver</Tooltip>. Run this in every clone; Git does not copy repository-local integration.
+Until it runs, `gat status`, `sync`, `pull`, `fetch`, and `add` print a hint in a
+clone that tracks files. See
 [Automatic sync](/concepts/automatic-sync) for hook triggers and fetching behavior.
 
 <Note>
@@ -30,27 +32,29 @@ Usage: gat init [OPTIONS]
 
 Options:
       --no-hooks
-          Ensure gat's Git hooks are absent (removing gat's managed
-          `post-checkout`/`post-merge`/`post-rewrite` blocks if present) instead
-          of ensuring them installed. The merge driver and attributes (unless
+          Ensure gat's Git hooks are absent instead of installed
+
+          Removes gat's managed `post-checkout`/`post-merge`/`post-rewrite`
+          blocks if present. The merge driver and attributes (unless
           `--no-merge-driver` is also passed) still converge to installed, and
-          the local cache dir is still set up
+          the local cache dir is still set up.
 
   -o, --full-output
           Show all rows and complete details
 
       --no-merge-driver
-          Ensure the `gat.lock` semantic merge driver is absent (removing the
-          `merge.gat-lock.*` Git config and gat's managed `info/attributes`
-          block if present) instead of ensuring it installed. Hooks (unless
-          `--no-hooks` is also passed) and the local cache dir still converge to
-          installed/set up
+          Ensure the `gat.lock` merge driver is absent instead of installed
+
+          Removes the `merge.gat-lock.*` Git config and gat's managed
+          `info/attributes` block if present. Hooks (unless `--no-hooks` is also
+          passed) and the local cache dir still converge to installed/set up.
 
       --example-config
-          Also write an example `gat.yaml` (every key commented out) if the
-          project doesn't have one yet. An already-present `gat.yaml` is always
-          left completely untouched; this only opts into creating a fresh one
-          when none exists
+          Also write an example `gat.yaml` if the project has none yet
+
+          Every key in the example is commented out. An already-present
+          `gat.yaml` is always left completely untouched; this only opts into
+          creating a fresh one when none exists.
 
   -h, --help
           Print help (see a summary with '-h')

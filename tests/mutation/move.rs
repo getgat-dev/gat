@@ -429,7 +429,7 @@ fn mv_refuses_to_touch_a_source_owned_row_or_move_into_a_source_prefix() {
         gp("data/models/b.bin"),
         gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
     let err = mv(
         &repo,
         Path::new("data/models/b.bin"),
@@ -462,7 +462,7 @@ fn mv_refuses_to_move_a_source_through_a_symlinked_ancestor() {
         gp("link/a.bin"),
         gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
 
     let err = mv(&repo, Path::new("link/a.bin"), Path::new("b.bin"), false).unwrap_err();
     let msg = format!("{err:#}");

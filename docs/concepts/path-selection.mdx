@@ -12,9 +12,12 @@ gat ls-files --path data --include '**/*.bin' --exclude 'scratch/**'
 
 <Steps>
   <Step title="Choose a path">
-    `--path data` selects the file or subtree relative to the repository root,
-    even when you run Gat in a subdirectory. Pass one literal path, not a glob.
-    It matches `data/a.bin`, not `database/a.bin`.
+    `--path data` selects the file or subtree relative to the current
+    directory, as Git pathspecs do. At the repository root it selects `data`;
+    inside `models/` it selects `models/data`, and `--path ..` selects the
+    parent directory. Pass one literal path, not a glob. It matches
+    `data/a.bin`, not `database/a.bin`. Output always shows paths relative to
+    the repository root.
   </Step>
   <Step title="Include matching files">
     <Tooltip tip="A filename-matching expression, not a regular expression. Here, * stays within one directory and ** can span directory levels." cta="Pattern examples" href="/concepts/path-selection#glob-pattern-reference">Glob patterns</Tooltip> are relative to the selected path. `*.bin` matches immediate files;
@@ -32,8 +35,8 @@ gat ls-files --path data --include '**/*.bin' --exclude 'scratch/**'
   With no path-selection flags, repository commands use
   [saved selections](#saved-selections). **Any explicit `--path`,
   `--include`, or `--exclude` replaces the complete configured selection**, rather than
-  narrowing it. Repeat any exclusions you still need. Use `--path .` to
-  select the whole repository without configured path filters.
+  narrowing it. Repeat any exclusions you still need. Use `--path .` at the
+  repository root to select the whole repository without configured path filters.
 </Warning>
 
 ## Preview your selection
@@ -67,7 +70,7 @@ from disk. It does not preview historical snapshots or transfer actions.
 
   <Tab title="Directories">
     Repeat `--include`, not `--path`. With no `--path`, these patterns are
-    relative to the repository root.
+    relative to the repository root, even when you run Gat in a subdirectory.
 
     ```bash
     gat ls-files --include 'data/**' --include 'models/**'
@@ -149,8 +152,9 @@ gat selection default runtime --local
 ```
 
 Creation requires at least one of `--path`, `--include`, or `--exclude`.
-The saved path is relative to the repository root and defaults to `.` when
-only patterns are supplied. Patterns are relative to that path; exclusions win.
+Give `--path` relative to the current directory; Gat saves it relative to the
+repository root. It defaults to the repository root (`.`) when only patterns
+are supplied. Patterns are relative to that path; exclusions win.
 To save an unrestricted definition, use `gat selection add all --path .`.
 
 | Invocation | Selection used |
@@ -159,7 +163,7 @@ To save an unrestricted definition, use `gat selection add all --path .`.
 | `gat fetch --path models --include '**/*.onnx'` | A complete one-off inline selection. |
 | `gat fetch` | The effective default selection, if configured. |
 | `gat fetch` without a default | The whole repository. |
-| `gat fetch --path .` | The whole repository, overriding any default. |
+| `gat fetch --path .` | The current directory (the whole repository at the root), overriding any default. |
 
 Only one selection is resolved per operation. A named selection cannot be
 combined with another name or inline `--path`, `--include`, or `--exclude`.
@@ -191,7 +195,8 @@ refer to the **source repository**: matching happens before files are placed
 under the destination target. Mount commands never use repository
 named selections or their default.
 
-`gat mount add` starts at the source root when `--path` is omitted.
+`gat mount add` starts at the source root when `--path` is omitted. The mount
+target, unlike `--path`, is a destination path relative to the current directory.
 
 ### Mount update
 
@@ -230,9 +235,16 @@ See [gat mount](/commands/mount) for saved settings and update options.
   </Accordion>
 
   <Accordion title="Which path spellings are accepted?">
-    Use relative paths and patterns. Leading `/` and `..` path components
-    are rejected. `./data/` normalizes to `data`, and backslashes normalize
-    to `/`. Tabs and line breaks are valid path characters; Gat escapes them
+    Paths are relative to the current directory. `..` moves up within the
+    working tree, and absolute paths inside the working tree are accepted;
+    a path that resolves outside the working tree is rejected. Gat compares
+    absolute paths without following symlinks, so spell them through the
+    working tree's real location: on macOS, for example, use `/private/var/...`
+    rather than the `/var/...` alias. Relative paths need a current directory
+    inside the working tree; from inside `.git` or `.gat`, pass absolute
+    paths or omit the path. Patterns are
+    relative to the selected path and reject leading `/` and `..` components.
+    `./data/` normalizes to `data`, and backslashes normalize to `/`. Tabs and line breaks are valid path characters; Gat escapes them
     in lock files and terminal output. Filesystem restrictions still apply.
 
     Git ignore rules cannot represent exact filenames containing LF. Such files
@@ -252,4 +264,6 @@ See [History selection](/concepts/history-selection).
 
 [`gat add`](/commands/add) and [`gat rm`](/commands/rm) accept files,
 directories, and glob patterns as **positional arguments**, rather than this
-shared set of filter flags. Their command references describe those rules.
+shared set of filter flags. Like `--path`, they are relative to the current
+directory: inside `data/`, `gat add '*.bin'` matches `data/*.bin` only. Their
+command references describe those rules.

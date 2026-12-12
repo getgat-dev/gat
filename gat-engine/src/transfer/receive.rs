@@ -1,7 +1,8 @@
 //! Shared remote-to-cache byte movement; coordinators own failure policy.
 
+use super::spawned::Spawned;
 use crate::path_policy::ResolvedRemote;
-use crate::remote_executor::RemoteExecutor;
+use crate::remote_executor::{RemoteExecutor, TransferQueue};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{
@@ -80,7 +81,50 @@ impl ReceiveBody {
     }
 }
 
-pub(super) async fn receive(
+/// A spawned receive's outcome for the object at its input index.
+pub(super) type Received = (usize, Result<CachePublication, WorkerError>);
+
+/// After cancellation, removes every queued receive without starting it and
+/// returns their input indices, which the caller fails as cancelled.
+/// Otherwise starts every queued receive below `frontier` that transfer
+/// admission allows, receiving object `oid(index)` into the cache while
+/// holding its lease, and returns no indices.
+pub(super) fn start_receives(
+    queue: &mut TransferQueue<RemoteClient>,
+    executor: &RemoteExecutor,
+    frontier: usize,
+    cache_writer: &CacheWriter,
+    oid: impl Fn(usize) -> Oid,
+    spawned: &mut Spawned<Received>,
+) -> Vec<usize> {
+    if executor.is_cancelled() {
+        return queue
+            .cancel(executor)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+    }
+    queue.admit(
+        executor,
+        frontier,
+        |_, client| client.download_buffer_bytes(),
+        |index, client, lease| {
+            let oid = oid(index);
+            let cache_writer = cache_writer.clone();
+            let executor = executor.clone();
+            spawned.spawn(async move {
+                let result = {
+                    let _lease = lease;
+                    receive(&executor, client, cache_writer, oid).await
+                };
+                (index, result)
+            });
+        },
+    );
+    Vec::new()
+}
+
+async fn receive(
     executor: &RemoteExecutor,
     client: RemoteClient,
     cache: CacheWriter,

@@ -52,47 +52,10 @@ Usage: gat mount [OPTIONS] <COMMAND>
 
 Commands:
   list    List all configured mounts
-  add     Add a mount: imports `gat.lock` rows from another Git repository under
-          `TARGET`, which this mount then owns. `NAME` is the mount's stable
-          identity (its `mounts:` config key). `URL` is the upstream Git
-          repository: a local path, or a remote URL (`http://`, `https://`,
-          `ssh://`, `git://`, `file://`, or scp-like `[user@]host:path`) --
-          remote URLs are cloned into a temporary directory for the duration of
-          the command. `TARGET` is the destination target this mount owns in
-          this repository; if omitted, Gat derives it from `URL`'s parsed source
-          repository path -- its repository name, with a terminal `.git`
-          stripped where applicable. It must not be `.`, must not overlap any
-          other mount's target, and must not already contain root-owned
-          `gat.lock` rows. `--path` selects a subtree inside the source
-          repository (default `.`), and `--include`/`--exclude` filter within it
-          (relative to `--path`), before the selected rows are reparented under
-          `TARGET`. Resolves `--rev`'s `rev_lock` (via `gix`, from the other
-          repository's local git history). Automatically reuse or import the
-          source default remote and create a target route unless one already
-          exists. Use --no-setup to skip storage setup. The destination default
-          remote is unchanged
-  remove  Remove a mount by name. Removes its `mounts:` entry in `gat.yaml` and
-          deletes the `gat.lock` rows it owns (every row under its target, since
-          mount targets never overlap). Pass `--detach-only` to keep those rows
-          instead: they become root-owned. Never removes a `routes:` entry at
-          the mount target -- routes are independent policy, and nested routes
-          inside a mount target remain valid and resolve independently of mount
-          ownership
-  update  Update an existing mount in place, preserving its stable `NAME`.
-          Recomputes the upstream snapshot (re-resolving `rev_lock` and
-          re-importing rows), preserving omitted source and selection fields.
-          Storage setup runs on each invocation unless --no-setup is supplied.
-          Replaces the mount's owned `gat.lock` rows with the freshly imported
-          set. Changing `--target` moves the mount's placement/ownership but
-          never moves a generic `routes:` entry -- routes stay where they are
-          configured
-  show    Show everything about one configured mount: its upstream URL
-          (sanitized), source `--path`, tracked target, `--rev`/`rev_lock`,
-          `--include`/`--exclude`, the count of `gat.lock` rows it owns, the
-          effective route serving its target -- reported by stable name, matched
-          path, and remote (or the repository default remote if no route
-          matches) -- and which config layer defines it. Reads the effective
-          config merged across every scope
+  add     Add a mount that imports `gat.lock` rows from another Git repository
+  remove  Remove a mount and the `gat.lock` rows it owns
+  update  Update an existing mount in place, preserving its stable `NAME`
+  show    Show everything about one configured mount
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -135,60 +98,74 @@ Arguments:
           Stable mount identity and `mounts:` config key
 
   <URL>
-          Upstream Git repository this mount pulls from: a local path, or a
-          remote URL (`http://`, `https://`, `ssh://`, `git://`, `file://`, or
-          scp-like `[user@]host:path`)
+          Upstream Git repository: a local path or a remote URL
+
+          Remote URLs may use `http://`, `https://`, `ssh://`, `git://`,
+          `file://`, or scp-like `[user@]host:path`.
 
   [TARGET]
-          Destination target this mount owns in this repository. Cannot be `.`,
-          and cannot overlap another mount's target. If omitted, Gat derives it
-          from `URL`'s parsed source repository path -- its repository name,
-          with a terminal `.git` stripped where applicable
+          Destination target this mount owns in this repository
+
+          Cannot be `.`, and cannot overlap another mount's target. If omitted,
+          Gat derives it from `URL`'s parsed source repository path -- its
+          repository name, with a terminal `.git` stripped where applicable.
 
 Options:
   -o, --full-output
           Show all rows and complete details
 
       --path <PATH>
-          Select this file or subtree. Any explicit --path, --include, or
-          --exclude replaces the complete configured selection. Use --path . for
-          the whole repository. For mount add, omission selects the source root;
-          repository selection defaults never apply to mounts
+          Select this file or subtree
+
+          When selecting from this repository, the path is relative to the
+          current directory, like Git, and is stored and displayed relative to
+          the repository root: `--path .` selects the current directory (the
+          whole repository when run from its root). Any explicit `--path`,
+          `--include`, or `--exclude` replaces the complete configured
+          selection.
 
       --include <INCLUDE>
-          Glob pattern (matched relative to `--path`) selecting which paths to
-          include. Repeatable. Component-aware: `*.bin` matches only immediate
-          children, while `**/*.bin` matches recursively. Empty means everything
-          under `--path`
+          Include paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Component-aware: `*.bin` matches only
+          immediate children, while `**/*.bin` matches recursively. Empty means
+          everything under `--path`.
 
       --exclude <EXCLUDE>
-          Glob pattern (matched relative to `--path`) excluded from `--include`
+          Exclude paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Excludes from the `--include` matches
           (or from everything under `--path`, if `--include` is empty).
-          Repeatable. Component-aware like `--include`; exclude always wins over
-          include
+          Component-aware like `--include`; exclude always wins over include.
 
       --rev <REV>
-          Git ref (branch, tag, or commit) to track. Defaults to the other
-          repository's default branch
+          Git ref (branch, tag, or commit) to track
+
+          Defaults to the other repository's default branch.
 
       --remote <REMOTE>
-          Route the target to this remote, resolving destination names first,
-          then importing or reusing the source repository's matching remote
+          Route the target to this remote
+
+          Resolves destination remote names first, then imports or reuses the
+          source repository's matching remote.
 
       --no-setup
           Skip automatic remote and route setup for this operation
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -282,23 +259,28 @@ Arguments:
 
 Options:
       --detach-only
-          Keep the mount's currently-owned `gat.lock` rows instead of deleting
-          them; only the `mounts:` config entry is removed
+          Keep the mount's `gat.lock` rows as root-owned rows
+
+          The currently-owned rows are kept instead of deleted; only the
+          `mounts:` config entry is removed.
 
   -o, --full-output
           Show all rows and complete details
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -393,30 +375,36 @@ Options:
           New upstream Git repository URL (keeps the current URL if omitted)
 
       --target <TARGET>
-          New destination target this mount owns (keeps the current target if
-          omitted). Cannot be `.`, and cannot overlap another mount's target
+          New destination target this mount owns (keeps the current one if
+          omitted)
+
+          Cannot be `.`, and cannot overlap another mount's target.
 
       --path <PATH>
-          New subtree inside the source repository to pull from (keeps the
-          current `--path` if omitted)
+          New source-repository subtree to import (keeps the current one if
+          omitted)
 
       --rev <REV>
           New Git ref to track (keeps the current `--rev` if omitted)
 
       --remote <REMOTE>
-          Route the target to this remote, resolving destination names first,
-          then importing or reusing the source repository's matching remote
+          Route the target to this remote
+
+          Resolves destination remote names first, then imports or reuses the
+          source repository's matching remote.
 
       --no-setup
           Skip automatic remote and route setup for this operation
 
       --include <INCLUDE>
-          Replace the mount's `--include` globs (keeps the current ones if
-          omitted). Repeatable
+          Replace the mount's `--include` globs; repeatable
+
+          Keeps the current globs if omitted.
 
       --exclude <EXCLUDE>
-          Replace the mount's `--exclude` globs (keeps the current ones if
-          omitted). Repeatable
+          Replace the mount's `--exclude` globs; repeatable
+
+          Keeps the current globs if omitted.
 
       --clear-include
           Clear the saved include filters, selecting all source paths not
@@ -426,16 +414,19 @@ Options:
           Clear the saved exclude filters
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')

@@ -1,17 +1,10 @@
-//! Explicit desired-state snapshot type.
+//! Read-only desired-state view.
 //!
-//! Commands that need to read current desired rows (a route/ownership
-//! planner like `push`/`fetch`) should hold a [`DesiredSnapshot`] rather than
-//! an `Option<StateStore>` buried inside the general operation
-//! context: a command that genuinely has no desired-state store (`gat
-//! sync`'s own dry-run-safe acquisition path)
-//! should simply not hold a `DesiredSnapshot` value at all, rather than
-//! holding a context whose desired-state accessor can be called and panic.
-//!
-//! `DesiredSnapshot` is captured from the same repository generation as the
-//! [`crate::snapshot::Snapshot`] built alongside it: both are
-//! read inside one [`gat_io::RepoLock`] acquisition, so they always
-//! describe the same `gat.lock` generation.
+//! [`DesiredView`] is the narrow capability through which route/ownership
+//! planners (`push`, `fetch`, ...) read current desired rows. It borrows a
+//! desired-state mirror refreshed in the same [`gat_io::RepoLock`]
+//! acquisition as the paired [`crate::snapshot::Snapshot`], so both describe
+//! the same `gat.lock` generation.
 //!
 //! [`DesiredView::visit_entries`] streams semantic entries through the caller's
 //! typed error surface. Storage errors become [`crate::RepositoryStateError`];
@@ -21,35 +14,6 @@ use crate::repository::Repository as Repo;
 use gat_core::lock::Entry;
 use gat_core::selection::Selection;
 use gat_io::{DesiredQuery, StateStore, StateStoreError};
-
-/// The desired-state (`SQLite`) mirror captured for one operation, refreshed
-/// against the current on-disk `gat.lock` in the same repository-
-/// synchronization barrier that captured the paired
-/// [`crate::snapshot::Snapshot`].
-pub struct DesiredSnapshot {
-    store: StateStore,
-}
-
-impl DesiredSnapshot {
-    /// Wrap an already-opened, already-refreshed desired-state store. Side-
-    /// effect free: this does not itself open or refresh anything.
-    pub(crate) const fn new(store: StateStore) -> Self {
-        Self { store }
-    }
-
-    /// A narrow, read-only [`DesiredView`] over this snapshot's store:
-    /// selection/reconciliation callers that only
-    /// legitimately need to visit current desired rows use this capability.
-    /// It does not expose the state store's materialized-ledger or write APIs.
-    pub(crate) const fn view(&self) -> DesiredView<'_> {
-        DesiredView { store: &self.store }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn desired_fingerprint(&self) -> std::result::Result<[u8; 32], StateStoreError> {
-        self.store.desired_fingerprint()
-    }
-}
 
 /// A read-only view over one operation's desired-state mirror that exposes
 /// only visiting desired rows for a selection. The state store's
@@ -62,7 +26,7 @@ pub struct DesiredView<'a> {
 
 impl<'a> DesiredView<'a> {
     /// Wrap an already-open, freshly refreshed store's desired-state reads.
-    const fn new(store: &'a StateStore) -> Self {
+    pub(crate) const fn new(store: &'a StateStore) -> Self {
         Self { store }
     }
 
@@ -95,11 +59,7 @@ impl<'a> DesiredView<'a> {
         self.store
             .with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
                 while let Some(row) = rows.next()? {
-                    visit(Entry {
-                        path: row.path,
-                        oid: row.oid,
-                    })
-                    .map_err(Bridge::Callback)?;
+                    visit(row.into_entry()).map_err(Bridge::Callback)?;
                 }
                 Ok(())
             })
@@ -150,10 +110,8 @@ mod tests {
             )
             .unwrap();
 
-        let snapshot = DesiredSnapshot::new(store);
         let mut seen = Vec::new();
-        snapshot
-            .view()
+        DesiredView::new(&store)
             .visit_entries(&Selection::default(), |row| {
                 seen.push(row.path);
                 Ok::<(), crate::RepositoryStateError>(())

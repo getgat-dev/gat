@@ -156,7 +156,9 @@ Sync reconciles three things:
 
 Gat uses recorded state and filesystem checks to determine whether working files
 still match the expected content. It hashes bytes when metadata alone cannot
-establish a match. The local state is bookkeeping, not another version history.
+establish a match; see the
+[limits of the metadata check](/concepts/automatic-sync#working-tree-validation).
+The local state is bookkeeping, not another version history.
 
 If the lock now selects B where Gat previously placed A, sync replaces a clean
 A with B from the cache. It can also restore a missing file or remove a previously
@@ -171,8 +173,10 @@ obstructed and leaves that data alone. Review the
 before forcing a change.
 
 <Note>
-  `gat status` compares lock metadata, not the bytes of working files. After
-  editing an asset, use [gat add](/commands/add) to record its new content.
+  `gat status` compares lock metadata and never reads working files, so it
+  does not see an edited or deleted asset. After editing an asset, use
+  [gat add](/commands/add) to record its new content; `gat sync --dry-run`
+  checks working files without changing them.
   See [what status reports](/commands/status).
 </Note>
 

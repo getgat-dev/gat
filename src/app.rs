@@ -13,16 +13,15 @@
 //! its completion status through `exit_code`. Dispatch never prints.
 
 use crate::cli::{
-    Cli, Command, HistoryArgs, MountAction, RemoteAction, RepositorySelectionArgs, RouteAction,
-    SelectionAction, SelectionArgs, SystemAction, SystemScope as CliSystemScope,
+    Cli, Command, HistoryArgs, MountAction, MountRecovery, RemoteAction, RepositorySelectionArgs,
+    RouteAction, SelectionAction, SelectionArgs, SystemAction, SystemScope as CliSystemScope,
 };
 use crate::error::Failure;
-use crate::lifecycle::{self, Lifecycle, LifecycleObserve};
+use crate::lifecycle::{Lifecycle, LifecycleObserve};
 use gat_command::{
-    AddRequest, DiffRequest, DiffTarget, GcRequest, HookRequest, LsFilesRequest,
-    MergeDriverRequest, MountAddRequest, MountRequest, MountUpdateRequest, MoveRequest,
-    PullRequest, RemoteRequest, RemoteStatusRequest, RemoveRequest, RouteRequest, StatusRequest,
-    SyncRequest,
+    AddRequest, DiffRequest, DiffTarget, GcRequest, LsFilesRequest, MountAddRequest, MountRequest,
+    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RouteRequest, StatusRequest,
+    SyncRequest, TransferRequest,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
@@ -32,6 +31,7 @@ use gat_core::history::{
 };
 use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
+use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::{NoopProgress, ProgressReporter};
 use gat_core::selection::Selection;
 use gat_engine::{DefaultAction, Repository, parse_cli_date};
@@ -81,11 +81,12 @@ fn reject_dry_run_conflicts(dry_run: bool, fetch: bool, repair: bool) -> Result<
     Ok(())
 }
 
-/// Normalize the CLI scope and compile its patterns. Mount-source selection
-/// uses this directly; repository commands preserve omission through
-/// `resolve_default_selection` until their configuration is available.
-fn resolve_selection(args: &SelectionArgs) -> Result<Selection> {
-    let scope = GatSubpath::normalize(args.path_arg())?;
+/// Resolve an explicit repository selection: `--path` against the current
+/// directory (the root when omitted), with patterns relative to it.
+/// Repository commands preserve omission through `resolve_default_selection`
+/// until their configuration is available.
+fn resolve_selection(args: &SelectionArgs, base: &PathspecBase) -> Result<Selection> {
+    let scope = resolve_scope(args, base)?;
     let include = selection_globs(args.include_globs())?;
     let exclude = selection_globs(args.exclude_globs())?;
     Ok(Selection::from_scope_patterns(scope, include, exclude))
@@ -98,6 +99,16 @@ fn selection_globs(values: &[String]) -> Result<Vec<GatGlobPattern>> {
         .collect::<std::result::Result<_, _>>()?)
 }
 
+/// A repository `--path` resolved against the current directory; omission
+/// selects the repository root, not the current directory.
+fn resolve_scope(args: &SelectionArgs, base: &PathspecBase) -> Result<GatSubpath> {
+    Ok(args
+        .path()
+        .map(|path| base.subpath(path))
+        .transpose()?
+        .unwrap_or_default())
+}
+
 /// Preserve omission until the command's effective configuration is available.
 fn resolve_default_selection(
     repo: &Repository,
@@ -108,14 +119,40 @@ fn resolve_default_selection(
     }
     args.inline
         .is_explicit()
-        .then(|| resolve_selection(&args.inline))
+        .then(|| resolve_selection(&args.inline, repo.pathspec_base()))
         .transpose()
 }
 
-fn normalize_paths(paths: &[std::path::PathBuf]) -> Result<Vec<GatSubpath>> {
+/// The objects and remote a `push`/`fetch`/`pull` invocation selects.
+fn resolve_transfer_request(
+    repo: &Repository,
+    selection: RepositorySelectionArgs,
+    remote: Option<String>,
+    history: HistoryArgs,
+) -> Result<TransferRequest> {
+    Ok(TransferRequest {
+        selection: resolve_default_selection(repo, selection)?,
+        remote: remote.map(RemoteName::from_string),
+        history: resolve_history_selection(history)?,
+    })
+}
+
+/// A filter list's replacement: `--clear-*` or any values replace it with
+/// exactly those values; neither keeps the configured list.
+fn replacement_list<T>(
+    clear: bool,
+    values: &[String],
+    parse: impl FnOnce(&[String]) -> Result<T>,
+) -> Result<Option<T>> {
+    (clear || !values.is_empty())
+        .then(|| parse(values))
+        .transpose()
+}
+
+fn resolve_pathspecs(paths: &[std::path::PathBuf], base: &PathspecBase) -> Result<Vec<Pathspec>> {
     Ok(paths
         .iter()
-        .map(GatSubpath::normalize)
+        .map(|path| base.pathspec(path))
         .collect::<std::result::Result<_, _>>()?)
 }
 
@@ -131,7 +168,10 @@ where
     }
 }
 
-fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::SelectionRequest> {
+fn resolve_selection_request(
+    action: SelectionAction,
+    base: &PathspecBase,
+) -> Result<gat_command::SelectionRequest> {
     use SelectionAction as A;
     use gat_command::SelectionRequest as R;
     Ok(match action {
@@ -152,7 +192,7 @@ fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::Sel
         } => R::Add {
             name: name.into(),
             definition: gat_core::config::SelectionConfig {
-                path: GatSubpath::normalize(selection.path_arg())?,
+                path: resolve_scope(&selection, base)?,
                 include: selection_globs(selection.include_globs())?,
                 exclude: selection_globs(selection.exclude_globs())?,
             },
@@ -168,17 +208,9 @@ fn resolve_selection_request(action: SelectionAction) -> Result<gat_command::Sel
             scope,
         } => R::Update {
             name: name.into(),
-            path: path.map(GatSubpath::normalize).transpose()?,
-            include: if clear_include || !include.is_empty() {
-                Some(selection_globs(&include)?)
-            } else {
-                None
-            },
-            exclude: if clear_exclude || !exclude.is_empty() {
-                Some(selection_globs(&exclude)?)
-            } else {
-                None
-            },
+            path: path.map(|path| base.subpath(&path)).transpose()?,
+            include: replacement_list(clear_include, &include, selection_globs)?,
+            exclude: replacement_list(clear_exclude, &exclude, selection_globs)?,
             scope: scope.resolve(),
         },
     })
@@ -245,8 +277,7 @@ fn resolve_system_request(action: SystemAction) -> gat_command::SystemRequest {
     }
 }
 
-fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
-    use gat_core::config::normalize_route_path;
+fn resolve_route_request(action: RouteAction, base: &PathspecBase) -> Result<RouteRequest> {
     use gat_core::name::RouteName;
 
     Ok(match action {
@@ -259,7 +290,7 @@ fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
         } => RouteRequest::Add {
             name: RouteName::from_string(name),
             remote: RemoteName::from_string(remote),
-            path: normalize_route_path(path)?,
+            path: base.path(&path)?,
             scope: scope.resolve(),
         },
         RouteAction::Update {
@@ -270,7 +301,7 @@ fn resolve_route_request(action: RouteAction) -> Result<RouteRequest> {
         } => RouteRequest::Update {
             name: RouteName::from_string(name),
             remote: remote.map(RemoteName::from_string),
-            path: path.map(normalize_route_path).transpose()?,
+            path: path.map(|path| base.path(&path)).transpose()?,
             scope: scope.resolve(),
         },
         RouteAction::Remove { name, scope } => RouteRequest::Remove {
@@ -304,9 +335,10 @@ fn mount_globs(
         .collect()
 }
 
-fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
+/// Mount targets are repository paths resolved against the current
+/// directory; `--path` names a location inside the source repository.
+fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<MountRequest> {
     use gat_core::git_location::GitLocationSpec;
-    use gat_core::lexical_path::GatPath;
     use gat_core::name::MountName;
 
     Ok(match action {
@@ -328,8 +360,13 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             MountRequest::Add(MountAddRequest {
                 name: name.clone(),
                 location: GitLocationSpec::from_string(url),
-                target: target.map(GatPath::normalize).transpose()?,
-                path: GatSubpath::normalize(selection.path_arg())?,
+                target: target.map(|target| base.path(&target)).transpose()?,
+                // A location in the source repository; omission selects its root.
+                path: selection
+                    .path()
+                    .map(GatSubpath::normalize)
+                    .transpose()?
+                    .unwrap_or_default(),
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
@@ -356,17 +393,17 @@ fn resolve_mount_request(action: MountAction) -> Result<MountRequest> {
             MountRequest::Update(MountUpdateRequest {
                 name: name.clone(),
                 location: url.map(GitLocationSpec::from_string),
-                target: target.map(GatPath::normalize).transpose()?,
+                target: target.map(|target| base.path(&target)).transpose()?,
                 path: path.map(GatSubpath::normalize).transpose()?,
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
-                include: (clear_include || !include.is_empty())
-                    .then(|| mount_globs(&name, "include", &include))
-                    .transpose()?,
-                exclude: (clear_exclude || !exclude.is_empty())
-                    .then(|| mount_globs(&name, "exclude", &exclude))
-                    .transpose()?,
+                include: replacement_list(clear_include, &include, |values| {
+                    mount_globs(&name, "include", values)
+                })?,
+                exclude: replacement_list(clear_exclude, &exclude, |values| {
+                    mount_globs(&name, "exclude", values)
+                })?,
                 scope: scope.resolve(),
             })
         }
@@ -491,6 +528,23 @@ impl Context {
     }
 }
 
+/// Whether a successful `command` may end by suggesting `gat init` when the
+/// clone never set up Gat's Git integration: the everyday commands a user
+/// runs in a fresh clone before discovering that hooks and the merge driver
+/// are missing. Git entrypoints, `init`, and machine-oriented listings never
+/// carry the hint.
+#[must_use]
+pub const fn offers_integration_hint(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Status { remote: None, .. }
+            | Command::Sync { .. }
+            | Command::Pull { .. }
+            | Command::Fetch { .. }
+            | Command::Add { .. }
+    )
+}
+
 /// The result of running a command, structured so a process adapter can
 /// render it without `app::run` (or the commands it calls) printing
 /// directly.
@@ -506,8 +560,8 @@ pub enum Outcome {
     Diff(gat_command::DiffOutcome),
     ListedFiles {
         scope: gat_command::SelectionScope,
-        /// Tracked paths in repository order, bounded for the output mode.
-        paths: crate::output::ReportPaths,
+        /// Tracked files in repository order, shaped for the output format.
+        listing: crate::output::FileListing,
     },
     Pushed(gat_command::PushOutcome),
     /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
@@ -538,10 +592,11 @@ pub enum Outcome {
 /// Run one parsed command against `context`, dispatching to the right
 /// command and returning a `Result<Outcome>` -- structured data, never
 /// anything printed. Lifecycle notices are *not* threaded
-/// through this return value: the specific match arms below (and the
-/// typed commands they call (for example, `gat_command::config`) report which product
-/// surface they actually observed directly into `context.lifecycle`
-/// as dispatch happens, and the process adapter renders/drains that sink
+/// through this return value: dispatch observes the command's own surface
+/// (after any upfront mount recovery, before argument resolution), and
+/// commands that consume configuration surfaces (for example,
+/// `gat_command::config`) report those, directly into `context.lifecycle`;
+/// the process adapter renders/drains that sink
 /// itself (see `output::notices::emit`) after clearing progress but
 /// before handling this function's `Result` -- so a *failing* command
 /// still carries its lifecycle notices out to the caller (a destructive
@@ -571,30 +626,13 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
     } else {
         progress
     };
-    // Commands with a coherent acquisition barrier recover there, under
-    // the same lock as config/state capture. System repair must enter
-    // unrecovered so it can repair an interrupted reshape first. Recovery
-    // here takes the repository lock only when a mount transaction record
-    // exists; otherwise this step neither waits for the lock nor creates the
-    // global configuration directory.
-    if !matches!(
-        cli.command,
-        Command::System { .. }
-            | Command::Add { .. }
-            | Command::Rm { .. }
-            | Command::Mv { .. }
-            | Command::Push { .. }
-            | Command::Fetch { .. }
-            | Command::Pull { .. }
-            | Command::Sync { .. }
-            | Command::Hook { .. }
-            | Command::Status {
-                remote: Some(_),
-                ..
-            }
-    ) {
+    // Recovery here takes the repository lock only when a mount transaction
+    // record exists; otherwise this step neither waits for the lock nor
+    // creates the global configuration directory.
+    if cli.command.mount_recovery() == MountRecovery::Upfront {
         repo.mounts().recover_pending(progress)?;
     }
+    lifecycle_sink.observe(cli.command.lifecycle_surface());
     match cli.command {
         Command::Init {
             no_hooks,
@@ -611,7 +649,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         Command::Add { paths, force } => Ok(Outcome::Added(gat_command::add(
             repo,
             AddRequest {
-                paths: normalize_paths(&paths)?,
+                paths: resolve_pathspecs(&paths, repo.pathspec_base())?,
                 force,
             },
             progress,
@@ -620,18 +658,15 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         Command::Rm { paths, cached } => Ok(Outcome::Removed(gat_command::remove(
             repo,
             RemoveRequest {
-                paths: normalize_paths(&paths)?,
+                paths: resolve_pathspecs(&paths, repo.pathspec_base())?,
                 cached,
             },
             progress,
         )?)),
-        Command::Selection { action } => {
-            lifecycle_sink.observe(lifecycle::Surface::Command("selection"));
-            Ok(Outcome::Selection(gat_command::saved_selection(
-                repo,
-                resolve_selection_request(action)?,
-            )?))
-        }
+        Command::Selection { action } => Ok(Outcome::Selection(gat_command::saved_selection(
+            repo,
+            resolve_selection_request(action, repo.pathspec_base())?,
+        )?)),
         Command::Remote { action } => Ok(Outcome::Remote(gat_command::remote(
             repo,
             resolve_remote_request(action),
@@ -677,22 +712,15 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
                     StatusRequest { selection },
                     progress,
                 )?)),
-                Some(name) => {
-                    let remote_name = if name.is_empty() {
-                        None
-                    } else {
-                        Some(RemoteName::from_string(name))
-                    };
-                    Ok(Outcome::RemoteStatus(gat_command::remote_status(
-                        repo,
-                        RemoteStatusRequest {
-                            selection: selection.as_ref(),
-                            remote: remote_name.as_ref(),
-                            history: history_selection.as_ref(),
-                        },
-                        progress,
-                    )?))
-                }
+                Some(remote) => Ok(Outcome::RemoteStatus(gat_command::remote_status(
+                    repo,
+                    TransferRequest {
+                        selection,
+                        remote: remote.map(RemoteName::from_string),
+                        history: history_selection,
+                    },
+                    progress,
+                )?)),
             }
         }
         Command::Diff {
@@ -706,7 +734,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             );
             let to = rev2
                 .map(GitRevisionSpec::from_string)
-                .map_or(DiffTarget::WorkingTree, DiffTarget::Revision);
+                .map_or(DiffTarget::WorkingLock, DiffTarget::Revision);
             let request = DiffRequest {
                 from,
                 to,
@@ -714,56 +742,32 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             };
             Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
         }
-        Command::LsFiles { selection } => {
+        Command::LsFiles { format, selection } => {
             let request = LsFilesRequest {
                 selection: resolve_default_selection(repo, selection)?,
             };
-            let mut paths = crate::output::ReportPaths::new(cli.full_output);
+            let mut listing = format.listing(cli.full_output);
             let scope =
-                gat_command::visit_ls_files(repo, request, progress, |path| paths.push(path))?;
-            Ok(Outcome::ListedFiles { scope, paths })
+                gat_command::visit_ls_files(repo, request, progress, |entry| listing.push(entry))?;
+            Ok(Outcome::ListedFiles { scope, listing })
         }
         Command::Push {
             selection,
             remote,
             history,
-        } => {
-            let selection = resolve_default_selection(repo, selection)?;
-            let history = resolve_history_selection(history)?;
-            let remote = remote.map(RemoteName::from_string);
-            let source = match history.as_ref() {
-                Some(history) => gat_command::PushSource::History(history),
-                None => gat_command::PushSource::Current,
-            };
-            Ok(Outcome::Pushed(gat_command::push(
-                repo,
-                gat_command::PushRequest {
-                    selection: selection.as_ref(),
-                    remote: remote.as_ref(),
-                    source,
-                },
-                progress,
-            )?))
-        }
+        } => Ok(Outcome::Pushed(gat_command::push(
+            repo,
+            resolve_transfer_request(repo, selection, remote, history)?,
+            progress,
+        )?)),
         Command::Fetch {
             selection,
             remote,
             history,
         } => {
-            let selection = resolve_default_selection(repo, selection)?;
-            let history = resolve_history_selection(history)?;
-            let remote = remote.map(RemoteName::from_string);
-            let source = match history.as_ref() {
-                Some(history) => gat_command::FetchSource::History(history),
-                None => gat_command::FetchSource::Current,
-            };
             let outcome = gat_command::fetch(
                 repo,
-                gat_command::FetchRequest {
-                    selection: selection.as_ref(),
-                    remote: remote.as_ref(),
-                    source,
-                },
+                resolve_transfer_request(repo, selection, remote, history)?,
                 progress,
             )?;
             Ok(Outcome::Fetched {
@@ -778,11 +782,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             history,
         } => Ok(Outcome::Pulled(gat_command::pull(
             repo,
-            PullRequest {
-                selection: resolve_default_selection(repo, selection)?,
-                remote: remote.map(RemoteName::from_string),
-                history: resolve_history_selection(history)?,
-            },
+            resolve_transfer_request(repo, selection, remote, history)?,
             progress,
         )?)),
         Command::Sync {
@@ -815,7 +815,6 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             repo,
             resolve_system_request(action),
             progress,
-            &|surface| lifecycle_sink.observe(surface),
         )?)),
         Command::Hook { name, args: _ } => {
             if name == "post-rewrite" {
@@ -824,22 +823,14 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
                 // a read failure must not fail the hook.
                 let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
             }
-            Ok(Outcome::Hooked(gat_command::hook(
-                repo,
-                HookRequest,
-                progress,
-            )?))
+            Ok(Outcome::Hooked(gat_command::hook(repo, progress)?))
         }
         Command::MergeDriver {
             ancestor,
             ours,
             theirs,
         } => {
-            gat_command::merge_driver(MergeDriverRequest {
-                ancestor: &ancestor,
-                ours: &ours,
-                theirs: &theirs,
-            })?;
+            gat_command::merge_driver(&ancestor, &ours, &theirs)?;
             Ok(Outcome::MergeDriverApplied)
         }
         Command::Gc {
@@ -867,32 +858,25 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
                 },
             },
             progress,
-            &|surface| lifecycle_sink.observe(surface),
         )?)),
         Command::Mv { src, dst, force } => Ok(Outcome::Moved(gat_command::move_path(
             repo,
             MoveRequest {
-                src: gat_core::lexical_path::GatPath::normalize(&src)?,
-                dst: gat_core::lexical_path::GatPath::normalize(&dst)?,
+                src: repo.pathspec_base().path(&src)?,
+                dst: repo.pathspec_base().path(&dst)?,
                 force,
             },
             progress,
         )?)),
-        Command::Mount { action } => {
-            lifecycle_sink.observe(lifecycle::Surface::Command("mount"));
-            Ok(Outcome::Mount(gat_command::mount(
-                repo,
-                resolve_mount_request(action)?,
-                progress,
-            )?))
-        }
-        Command::Route { action } => {
-            lifecycle_sink.observe(lifecycle::Surface::Command("route"));
-            Ok(Outcome::Route(gat_command::route(
-                repo,
-                resolve_route_request(action)?,
-            )?))
-        }
+        Command::Mount { action } => Ok(Outcome::Mount(gat_command::mount(
+            repo,
+            resolve_mount_request(action, repo.pathspec_base())?,
+            progress,
+        )?)),
+        Command::Route { action } => Ok(Outcome::Route(gat_command::route(
+            repo,
+            resolve_route_request(action, repo.pathspec_base())?,
+        )?)),
     }
 }
 
@@ -937,7 +921,7 @@ mod tests {
             };
             let MountRequest::Update(MountUpdateRequest {
                 include, exclude, ..
-            }) = resolve_mount_request(action).unwrap()
+            }) = resolve_mount_request(action, &PathspecBase::at_root("repo".into())).unwrap()
             else {
                 panic!("expected mount update");
             };
@@ -986,7 +970,7 @@ mod tests {
                     let (Command::Sync { selection, .. }
                     | Command::Pull { selection, .. }
                     | Command::Fetch { selection, .. }
-                    | Command::LsFiles { selection }
+                    | Command::LsFiles { selection, .. }
                     | Command::Status { selection, .. }
                     | Command::Diff { selection, .. }
                     | Command::Push { selection, .. }) = parsed.command
@@ -994,12 +978,9 @@ mod tests {
                         unreachable!()
                     };
                     assert_eq!(
-                        resolve_default_selection(
-                            &::test_support::repository(&std::env::temp_dir()),
-                            selection
-                        )
-                        .unwrap()
-                        .is_some(),
+                        resolve_default_selection(&repo(), selection)
+                            .unwrap()
+                            .is_some(),
                         !selectors.is_empty(),
                         "{command} {selectors:?}"
                     );
@@ -1010,22 +991,18 @@ mod tests {
                 unreachable!()
             };
             assert!(
-                resolve_default_selection(
-                    &::test_support::repository(&std::env::temp_dir()),
-                    selection
-                )
-                .unwrap()
-                .is_none()
+                resolve_default_selection(&repo(), selection)
+                    .unwrap()
+                    .is_none()
             );
         }
 
         #[test]
         fn normalizes_scope_and_patterns_once_at_the_application_boundary() {
-            let selection = resolve_selection(&args(
-                r".\data",
-                &[r"nested\**\*.onnx"],
-                &[r"nested\skip\**"],
-            ))
+            let selection = resolve_selection(
+                &args(r".\data", &[r"nested\**\*.onnx"], &[r"nested\skip\**"]),
+                &root(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1039,9 +1016,46 @@ mod tests {
             assert!(!selection.matches_str("data/nested/skip/model.onnx"));
         }
 
+        fn root() -> PathspecBase {
+            PathspecBase::at_root(PathBuf::from("repo"))
+        }
+
+        fn repo() -> Repository {
+            ::test_support::repository(&std::env::temp_dir())
+        }
+
+        #[test]
+        fn explicit_paths_resolve_against_the_current_directory_but_omission_is_the_root() {
+            let repo = PathBuf::from(if cfg!(windows) { r"C:\repo" } else { "/repo" });
+            let base = PathspecBase::in_directory(repo, GatSubpath::normalize("data").unwrap());
+            let selection = resolve_selection(&args("sub", &["*.bin"], &[]), &base).unwrap();
+            assert_eq!(
+                selection
+                    .scope_path()
+                    .map(gat_core::lexical_path::GatPath::as_str),
+                Some("data/sub")
+            );
+            assert!(selection.matches_str("data/sub/a.bin"));
+
+            let cli = parse(&["status", "--include", "*.bin"]);
+            let Command::Status { selection, .. } = cli.command else {
+                panic!("expected status");
+            };
+            let selection = resolve_selection(&selection.inline, &base).unwrap();
+            assert_eq!(selection.scope_path(), None);
+            assert!(selection.matches_str("a.bin"));
+
+            let failure = resolve_selection(&args("../..", &[], &[]), &base).unwrap_err();
+            assert_eq!(
+                failure.diagnostic().code(),
+                ErrorCode::PathOutsideRepository
+            );
+            assert_eq!(failure.diagnostic().subject(), Some("../.."));
+        }
+
         #[test]
         fn rejects_the_path_before_attempting_to_parse_globs() {
-            let failure = resolve_selection(&args("../escape", &["["], &[])).unwrap_err();
+            let failure = resolve_selection(&args("../escape", &["["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("../escape"));
             assert_eq!(
                 failure.diagnostic().code(),
@@ -1051,7 +1065,7 @@ mod tests {
 
         #[test]
         fn preserves_invalid_glob_context_and_source_chain() {
-            let failure = resolve_selection(&args(".", &["data/["], &[])).unwrap_err();
+            let failure = resolve_selection(&args(".", &["data/["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("data/["));
             assert!(failure.technical_source().is_some());
         }
@@ -1061,11 +1075,14 @@ mod tests {
         fn rejects_non_utf8_scope_without_lossy_conversion() {
             use std::os::unix::ffi::OsStringExt;
 
-            let failure = resolve_selection(&SelectionArgs::new(
-                PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])),
-                Vec::new(),
-                Vec::new(),
-            ))
+            let failure = resolve_selection(
+                &SelectionArgs::new(
+                    PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                &root(),
+            )
             .unwrap_err();
             assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidPath);
         }
@@ -1452,8 +1469,12 @@ mod tests {
             let cli = parse(args);
             let full = cli.full_output;
             let outcome = run(cli, &context, &NoopProgress).unwrap();
-            let Outcome::ListedFiles { paths, .. } = &outcome else {
-                panic!("expected listed files");
+            let Outcome::ListedFiles {
+                listing: crate::output::FileListing::Report(paths),
+                ..
+            } = &outcome
+            else {
+                panic!("expected a listed-files report");
             };
             assert_eq!((paths.total(), paths.retained().len()), (25, retained));
             let paths = paths.retained();
@@ -1472,6 +1493,35 @@ mod tests {
             assert_eq!(text.contains("(... 6 more rows)"), omitted);
             assert_eq!(text.contains("data-24.bin"), full);
             assert!(text.contains("25 files"));
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn ls_files_record_formats_emit_every_entry_beyond_the_report_row_limit() {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        for index in 0..25 {
+            std::fs::write(tmp.path().join(format!("data-{index:02}.bin")), b"data").unwrap();
+        }
+        ::test_support::add(&repo, &[".".into()], &NoopProgress).unwrap();
+        let context = Context::new(repo);
+        let oid = blake3::hash(b"data").to_hex();
+
+        for format in ["raw", "jsonl"] {
+            let expected: Vec<_> = (0..25)
+                .map(|index| match format {
+                    "raw" => format!("{oid}\tdata-{index:02}.bin"),
+                    _ => format!("{{\"path\":\"data-{index:02}.bin\",\"oid\":\"{oid}\"}}"),
+                })
+                .collect();
+            let outcome = run(parse(&["ls", "--format", format]), &context, &NoopProgress).unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = crate::output::Output::new(&mut stdout, &mut stderr);
+            crate::output::render::render(&mut output, outcome).unwrap();
+            let text = String::from_utf8(stdout).unwrap();
+            assert_eq!(text, expected.join("\n") + "\n");
             assert!(stderr.is_empty());
         }
     }
@@ -1495,13 +1545,11 @@ mod tests {
         let remote_dir = tempfile::tempdir().unwrap();
         let url = gat_io::remote_file_url_for_test(remote_dir.path());
         remote_add_with_default(&repo, "origin", url).unwrap();
-        let selection = Selection::root();
         gat_command::push(
             &repo,
-            gat_command::PushRequest {
-                selection: Some(&selection),
-                remote: None,
-                source: gat_command::PushSource::Current,
+            TransferRequest {
+                selection: Some(Selection::root()),
+                ..TransferRequest::default()
             },
             &NoopProgress,
         )
@@ -1534,8 +1582,8 @@ mod tests {
             history.diagnostic().summary(),
             "History flags require `--remote`"
         );
-        assert!(history.diagnostic().detail().is_some());
-        assert_eq!(history.diagnostic().hints().len(), 1);
+        assert!(!history.diagnostic().detail_lines().is_empty());
+        assert_eq!(history.diagnostic().hint_lines().len(), 1);
 
         let fetch: Failure = AppError::DryRunConflictsWithFetch.into();
         assert!(fetch.diagnostic().summary().contains("--dry-run"));

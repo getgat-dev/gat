@@ -31,7 +31,7 @@ impl From<RemoveError> for Failure {
                 failure.map_diagnostic(|diagnostic| {
                     diagnostic.with_hint(UserLine::compose([
                         UserLine::authored("Preserve the retained files before running "),
-                        UserLine::authored("`gat sync`").unbroken(),
+                        UserLine::command("gat sync"),
                         UserLine::authored(": stale ownership may cause sync to delete them."),
                     ]))
                 })
@@ -78,7 +78,7 @@ fn after_publication(failure: Failure, stage: &'static str) -> Failure {
             .with_detail(stage)
             .with_hint(UserLine::compose([
                 UserLine::authored("Repeating the same "),
-                UserLine::authored("`gat rm`").unbroken(),
+                UserLine::command("gat rm"),
                 UserLine::authored(
                     " does not resume cleanup for these paths. Inspect the remaining files and \
                      metadata before further cleanup.",

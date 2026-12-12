@@ -37,20 +37,20 @@ fn experimental_commands_emit_one_stderr_notice_with_unchanged_success_semantics
 }
 
 /// A config notice lands on stderr, never in the stdout a script parses,
-/// both when writing through a deprecated alias and when a later process
-/// reads the persisted value back through it. Which values and aliases
-/// produce which notices is covered in-process in `app_dispatch`.
+/// both when writing a deprecated value and when a later process reads the
+/// persisted value back. Which values produce which notices is covered
+/// in-process in `app_dispatch`.
 #[test]
 fn config_notices_go_to_stderr_on_write_and_on_read_back() {
     let tmp = init_repo();
     let dir = tmp.path();
 
-    let write = gat(dir, &["config", "git.exclude_patterns", "/data/"]);
-    assert_ok(&write, "gat config git.exclude_patterns /data/");
-    let read = gat(dir, &["config", "git.exclude_patterns"]);
-    assert_ok(&read, "gat config git.exclude_patterns (read)");
+    let write = gat(dir, &["config", "cache.ingest_strategy", "mmap"]);
+    assert_ok(&write, "gat config cache.ingest_strategy mmap");
+    let read = gat(dir, &["config", "cache.ingest_strategy"]);
+    assert_ok(&read, "gat config cache.ingest_strategy (read)");
     assert!(
-        stdout(&read).contains("/data/"),
+        stdout(&read).contains("mmap"),
         "expected the read to return the persisted value: {}",
         stdout(&read)
     );
@@ -58,8 +58,8 @@ fn config_notices_go_to_stderr_on_write_and_on_read_back() {
     for (label, out) in [("write", &write), ("read", &read)] {
         let err = stderr(out);
         assert!(
-            err.contains("Deprecated") && err.contains("git.ignore_patterns"),
-            "{label}: expected a Deprecated notice naming git.ignore_patterns, got: {err}"
+            err.contains("Deprecated") && err.contains("cache.ingest_strategy=mmap"),
+            "{label}: expected a Deprecated notice naming cache.ingest_strategy=mmap, got: {err}"
         );
         assert!(
             !stdout(out).contains("Deprecated"),

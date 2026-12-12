@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 480" fill="none">
+  <defs>
+    <linearGradient id="line" x1="0" x2="1">
+      <stop stop-color="#12887f" stop-opacity=".2"/>
+      <stop offset=".7" stop-color="#21bba1"/>
+      <stop offset="1" stop-color="#22ae9b" stop-opacity="0"/>
+    </linearGradient>
+    <g id="commit">
+      <circle r="12" fill="#22b89f" opacity=".14"/>
+      <circle r="6" fill="#eafff8" stroke="#1cb89e" stroke-width="2.5"/>
+    </g>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.25" fill="#169889" opacity=".27"/>
+    </pattern>
+  </defs>
+  <rect width="100%" height="100%" fill="url(#dots)"/>
+  <g stroke="url(#line)" stroke-width="2">
+    <path d="M0 228H132C228 228 198 108 300 108H455"/>
+    <path d="M0 276H132C228 276 198 396 300 396H455"/>
+    <path d="M0 252H320" opacity=".45"/>
+    <path d="M0 180H84C180 180 150 60 252 60H407M0 324H84C180 324 150 444 252 444H407" opacity=".4"/>
+    <path d="M0 204H108C204 204 174 84 276 84H431M0 300H108C204 300 174 420 276 420H431" opacity=".6"/>
+  </g>
+  <use href="#commit" x="132" y="228"/>
+  <use href="#commit" x="300" y="108"/>
+  <use href="#commit" x="216" y="336"/>
+  <use href="#commit" x="84" y="324"/>
+</svg>

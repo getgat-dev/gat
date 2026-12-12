@@ -47,22 +47,12 @@ pub enum ReceiveRemoteFailureKind {
 
 impl ReceiveRemoteFailureKind {
     const fn from_remote(source: &gat_io::RemoteError) -> Self {
-        use gat_io::RemoteError;
-        match source {
-            RemoteError::PermissionDenied { .. } => Self::PermissionDenied,
-            RemoteError::NotFound { .. } => Self::NotFound,
-            RemoteError::Unavailable { .. } | RemoteError::ReadinessTimedOut { .. } => {
-                Self::Unavailable
-            }
-            RemoteError::MalformedUrl { .. }
-            | RemoteError::UnsupportedScheme { .. }
-            | RemoteError::InvalidFileRemote { .. }
-            | RemoteError::FileOnlyOption
-            | RemoteError::DisallowedScheme
-            | RemoteError::UnsupportedCapability { .. }
-            | RemoteError::PayloadLimitExceeded { .. }
-            | RemoteError::CleanupTimedOut
-            | RemoteError::OperationFailed { .. } => Self::OperationFailed,
+        use gat_io::RemoteErrorClass;
+        match source.class() {
+            RemoteErrorClass::PermissionDenied => Self::PermissionDenied,
+            RemoteErrorClass::NotFound => Self::NotFound,
+            RemoteErrorClass::Unavailable => Self::Unavailable,
+            RemoteErrorClass::Failed => Self::OperationFailed,
         }
     }
 

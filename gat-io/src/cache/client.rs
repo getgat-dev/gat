@@ -462,7 +462,7 @@ impl CacheClient {
     /// The directory this cache's objects are fanned out under -- used by
     /// working-tree validation to compute the exact on-disk path a
     /// `cache.materialization_strategy = symlink` materialization must point at (see
-    /// `engine::workspace::sync::plan::file_status`), without giving broader
+    /// `WorktreeClient::file_status`), without giving broader
     /// access to cache internals.
     pub(crate) fn objects_dir(&self) -> &Path {
         &self.root.objects_dir

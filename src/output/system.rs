@@ -272,11 +272,7 @@ fn explicit_recovery_command(txn_id: &str, choice: RecoveryChoice) -> UserLine {
 }
 
 fn lock_recovery_guidance() -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Run "),
-        UserLine::authored("`gat system repair lock`").unbroken(),
-        UserLine::authored(" to inspect recovery options."),
-    ])
+    UserLine::run_hint("gat system repair lock", " to inspect recovery options.")
 }
 
 /// Neither recovery candidate of an interrupted reshape can be adopted, so
@@ -288,7 +284,7 @@ fn unrecoverable_lock_guidance() -> UserLine {
             "Neither recovery candidate is usable: restore gat.lock from a trusted \
              version-control revision, then run ",
         ),
-        UserLine::authored("`gat system clean lock`").unbroken(),
+        UserLine::command("gat system clean lock"),
         UserLine::authored("."),
     ])
 }
@@ -456,11 +452,10 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
         ),
         LockRepair::CleanScratch { count } => (
             SystemGroup {
-                hints: vec![UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat system clean lock`").unbroken(),
-                    UserLine::authored(" to remove disposable reshape scratch."),
-                ])],
+                hints: vec![UserLine::run_hint(
+                    "gat system clean lock",
+                    " to remove disposable reshape scratch.",
+                )],
                 ..SystemGroup::new(
                     "Lock",
                     vec![SystemRow::new(
@@ -482,11 +477,10 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
         ),
         LockRepair::Recovered { choice, state, .. } => {
             let mut group = SystemGroup {
-                hints: vec![UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat system clean lock`").unbroken(),
-                    UserLine::authored(" to remove the now-completed transaction scratch."),
-                ])],
+                hints: vec![UserLine::run_hint(
+                    "gat system clean lock",
+                    " to remove the now-completed transaction scratch.",
+                )],
                 ..SystemGroup::new(
                     "Lock",
                     vec![SystemRow::new(
@@ -520,7 +514,7 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
                         UserLine::authored(
                             "multiple transactions support the requested recovery choice; select one with ",
                         ),
-                        UserLine::authored("`--transaction`").unbroken(),
+                        UserLine::command("--transaction"),
                     ])),
                 ),
             };
@@ -647,11 +641,7 @@ fn unvalidated_materialized_row() -> SystemRow {
 }
 
 fn repair_state_guidance() -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Run "),
-        UserLine::authored("`gat system repair state`").unbroken(),
-        UserLine::authored(" to rebuild state metadata."),
-    ])
+    UserLine::run_hint("gat system repair state", " to rebuild state metadata.")
 }
 
 fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>, Vec<UserLine>) {
@@ -714,9 +704,9 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
 fn validation_required_footer() -> UserLine {
     UserLine::compose([
         UserLine::authored("Run "),
-        UserLine::authored("`gat sync`").unbroken(),
+        UserLine::command("gat sync"),
         UserLine::authored(" (or "),
-        UserLine::authored("`gat status`").unbroken(),
+        UserLine::command("gat status"),
         UserLine::authored(") to validate the materialized worktree."),
     ])
 }
@@ -739,11 +729,10 @@ fn render_state_inspect(inspect: StateInspect) -> (SystemGroup, Vec<UserLine>) {
                 "stale sidecar files",
             )),
         ));
-        footer.push(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::authored("`gat system clean state`").unbroken(),
-            UserLine::authored(" to remove obsolete state sidecars."),
-        ]));
+        footer.push(UserLine::run_hint(
+            "gat system clean state",
+            " to remove obsolete state sidecars.",
+        ));
     }
     (SystemGroup::new("State", rows), footer)
 }
@@ -854,11 +843,10 @@ fn compatible_cache_version_guidance() -> UserLine {
 }
 
 fn purge_temporary_guidance() -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Run "),
-        UserLine::authored("`gat system clean cache --purge-temporary`").unbroken(),
-        UserLine::authored(" to remove unverified temporary objects."),
-    ])
+    UserLine::run_hint(
+        "gat system clean cache --purge-temporary",
+        " to remove unverified temporary objects.",
+    )
 }
 
 fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
@@ -899,11 +887,10 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
                     "disabled",
                     RowDetail::composed("disabled (", problem, ")"),
                 ),
-                vec![UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat system repair cache`").unbroken(),
-                    UserLine::authored(" to rebuild cache metadata."),
-                ])],
+                vec![UserLine::run_hint(
+                    "gat system repair cache",
+                    " to rebuild cache metadata.",
+                )],
             )
         }
     }

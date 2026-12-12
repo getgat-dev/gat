@@ -88,8 +88,11 @@ const PART_CONCURRENCY: usize = 4;
 
 /// Select a positive chunk size within the backend's effective bounds.
 fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, super::RemoteError> {
-    let min = cap.write_multi_min_size.unwrap_or(1).max(1);
-    let max = cap.write_multi_max_size.unwrap_or(usize::MAX);
+    // A limit beyond the address space cannot constrain an in-memory chunk.
+    let limit =
+        |limit: Option<u64>| limit.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+    let min = limit(cap.write_multi_min_size()).unwrap_or(1);
+    let max = limit(cap.write_multi_max_size()).unwrap_or(usize::MAX);
     if min > max {
         return Err(super::RemoteError::UnsupportedCapability {
             capability: super::RemoteCapability::MultipartChunkBounds,
@@ -121,7 +124,7 @@ pub(super) fn upload_write_options(
     cap: opendal::Capability,
 ) -> Result<opendal::options::WriteOptions, super::RemoteError> {
     Ok(opendal::options::WriteOptions {
-        concurrent: if size >= LARGE_OBJECT_THRESHOLD && cap.write_can_multi {
+        concurrent: if size >= LARGE_OBJECT_THRESHOLD && cap.write_can_multi() {
             PART_CONCURRENCY
         } else {
             1
@@ -238,14 +241,12 @@ mod tests {
         .unwrap();
     }
 
-    fn cap_with_multi(min: Option<usize>, max: Option<usize>) -> opendal::Capability {
-        opendal::Capability {
-            write: true,
-            write_can_multi: true,
-            write_multi_min_size: min,
-            write_multi_max_size: max,
-            ..Default::default()
-        }
+    fn cap_with_multi(min: Option<u64>, max: Option<u64>) -> opendal::Capability {
+        opendal::Capability::new()
+            .with_write(true)
+            .with_write_can_multi(true)
+            .with_write_multi_min_size(min)
+            .with_write_multi_max_size(max)
     }
 
     #[test]
@@ -266,11 +267,7 @@ mod tests {
 
     #[test]
     fn upload_options_fall_back_to_sequential_without_multipart_support() {
-        let cap = opendal::Capability {
-            write: true,
-            write_can_multi: false,
-            ..Default::default()
-        };
+        let cap = opendal::Capability::new().with_write(true);
         let opts = upload_write_options(LARGE_OBJECT_THRESHOLD * 2, cap).unwrap();
         assert_eq!(
             opts.concurrent, 1,
@@ -280,10 +277,8 @@ mod tests {
 
     #[test]
     fn streaming_uploads_reject_impossible_chunk_bounds_before_reservation() {
-        for cap in [
-            cap_with_multi(None, Some(0)),
-            cap_with_multi(Some(8), Some(4)),
-        ] {
+        // A zero limit is unrepresentable: opendal reads it as "no limit".
+        for cap in [cap_with_multi(Some(8), Some(4))] {
             for size in [
                 super::super::TRANSFER_CHUNK_SIZE as u64 + 1,
                 LARGE_OBJECT_THRESHOLD,
@@ -311,14 +306,14 @@ mod tests {
         // Operator's own max multipart chunk is smaller than gat's
         // requested NETWORK_CHUNK_SIZE.
         let small_max = NETWORK_CHUNK_SIZE / 2;
-        let cap = cap_with_multi(None, Some(small_max));
+        let cap = cap_with_multi(None, Some(small_max as u64));
         let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap).unwrap();
         assert_eq!(opts.chunk, Some(small_max));
 
         // Operator requires a minimum multipart chunk larger than gat's
         // requested NETWORK_CHUNK_SIZE.
         let large_min = NETWORK_CHUNK_SIZE * 2;
-        let cap = cap_with_multi(Some(large_min), None);
+        let cap = cap_with_multi(Some(large_min as u64), None);
         let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap).unwrap();
         assert_eq!(opts.chunk, Some(large_min));
     }

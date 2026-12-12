@@ -5,7 +5,7 @@ use crate::file_state::{
     IdentityCheck, StatProof, check_known_oid, observe_regular_file_no_follow,
 };
 use gat_core::config::MaterializationStrategy;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use std::collections::HashSet;
@@ -47,11 +47,28 @@ type PathResult<T> = std::result::Result<T, WorktreePathError>;
 #[derive(Clone, Copy)]
 pub struct WorktreeClient<'root> {
     root: &'root Path,
+    /// The directory the invocation runs in, or `None` at the root. Pruning
+    /// never removes it, as Git never removes the directory a command runs in.
+    working_directory: Option<&'root GatPath>,
 }
 
 impl<'root> WorktreeClient<'root> {
+    /// A capability for an invocation running at the root.
     pub(crate) const fn new(root: &'root Path) -> Self {
-        Self { root }
+        Self {
+            root,
+            working_directory: None,
+        }
+    }
+
+    /// This capability for an invocation running in `working_directory`,
+    /// which pruning keeps.
+    #[must_use]
+    pub const fn in_directory(self, working_directory: &'root GatSubpath) -> Self {
+        Self {
+            working_directory: working_directory.as_path(),
+            ..self
+        }
     }
 
     pub fn inspect(&self, path: &GatPath) -> PathResult<EntryKind> {
@@ -96,14 +113,13 @@ impl<'root> WorktreeClient<'root> {
     /// before returning the first input-order error, if any; a failure skips
     /// pruning and may leave a partially removed worktree.
     pub fn remove_and_prune(&self, paths: &[GatPath]) -> Result<(), RemovePathError> {
-        remove_and_prune(self.root, paths)
+        remove_and_prune(self.root, self.working_directory, paths)
     }
 
     pub fn file_status(
         &self,
         cache: &crate::CacheClient,
         prior: &crate::MaterializedRow,
-        trust_state: bool,
     ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
         file_status(
             self.root,
@@ -111,7 +127,6 @@ impl<'root> WorktreeClient<'root> {
             prior.path(),
             &prior.oid(),
             prior.proof(),
-            trust_state,
         )
     }
 
@@ -120,16 +135,8 @@ impl<'root> WorktreeClient<'root> {
         cache: &crate::CacheClient,
         path: &GatPath,
         expected: &Oid,
-        trust_state: bool,
     ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-        file_status(
-            self.root,
-            cache.objects_dir(),
-            path,
-            expected,
-            None,
-            trust_state,
-        )
+        file_status(self.root, cache.objects_dir(), path, expected, None)
     }
 
     /// Publish a privately prepared representation. Failures preserve the
@@ -165,8 +172,12 @@ impl<'root> WorktreeClient<'root> {
     /// Read-only preview of whether removing exactly `removed` and pruning
     /// what that empties would clear the directory at `path`. Like
     /// [`Self::prune`], only a directory that contained a removed file is
-    /// pruned, so an untouched empty directory stays in the way.
+    /// pruned, so an untouched empty directory stays in the way. With nothing
+    /// removed, nothing can clear it, and the directory is not read.
     pub fn directory_clears(&self, path: &GatPath, removed: &[GatPath]) -> PathResult<bool> {
+        if removed.is_empty() {
+            return Ok(false);
+        }
         let removed = removed.iter().map(GatPath::as_str).collect();
         let dest = resolve_worktree_path(self.root, path)?;
         directory_clears(&dest, path.as_str(), &removed)
@@ -181,7 +192,11 @@ impl<'root> WorktreeClient<'root> {
     }
 
     pub fn prune(&self, removed: &[RemovalReceipt]) -> Result<(), PruneError> {
-        prune_touched_ancestor_dirs(self.root, removed.iter().map(|receipt| &receipt.path))
+        prune_touched_ancestor_dirs(
+            self.root,
+            self.working_directory,
+            removed.iter().map(|receipt| &receipt.path),
+        )
     }
 }
 
@@ -578,7 +593,11 @@ pub enum RemovePathError {
     Prune(#[from] PruneError),
 }
 
-fn remove_and_prune(root: &Path, paths: &[GatPath]) -> Result<(), RemovePathError> {
+fn remove_and_prune(
+    root: &Path,
+    working_directory: Option<&GatPath>,
+    paths: &[GatPath],
+) -> Result<(), RemovePathError> {
     use rayon::prelude::*;
 
     // Complete physical work before pruning; retain input-order error selection.
@@ -597,7 +616,7 @@ fn remove_and_prune(root: &Path, paths: &[GatPath]) -> Result<(), RemovePathErro
     for result in results {
         deleted.extend(result?);
     }
-    prune_touched_ancestor_dirs(root, deleted)?;
+    prune_touched_ancestor_dirs(root, working_directory, deleted)?;
     Ok(())
 }
 
@@ -644,9 +663,14 @@ pub mod test_support {
 }
 
 /// Removes the now-empty ancestor directories of `deleted` paths, deepest
-/// first, below `root`. A non-empty directory blocks its own ancestors.
+/// first, below `root`. A non-empty directory blocks its own ancestors, and
+/// so does `working_directory`, which is never removed. The working
+/// directory is matched without regard to letter case: on a case-insensitive
+/// filesystem its spelling may differ from the tracked path's, and on a
+/// case-sensitive one the worst outcome is an empty directory left behind.
 fn prune_touched_ancestor_dirs<'path>(
     root: &Path,
+    working_directory: Option<&GatPath>,
     deleted: impl IntoIterator<Item = &'path GatPath>,
 ) -> Result<(), PruneError> {
     let mut candidates = HashSet::new();
@@ -662,9 +686,14 @@ fn prune_touched_ancestor_dirs<'path>(
     let mut ordered: Vec<&str> = candidates.into_iter().collect();
     ordered.sort_by_cached_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
 
+    let kept = working_directory.map(|kept| kept.as_str().to_lowercase());
     let mut blocked = HashSet::new();
     for dir in ordered {
-        if blocked.contains(dir) {
+        if blocked.contains(dir)
+            || kept
+                .as_ref()
+                .is_some_and(|kept| dir.chars().flat_map(char::to_lowercase).eq(kept.chars()))
+        {
             blocked.extend(canonical_parent(dir));
             continue;
         }
@@ -763,11 +792,7 @@ fn file_status(
     path: &GatPath,
     expected: &Oid,
     prior_proof: Option<&StatProof>,
-    trust_state: bool,
 ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-    if trust_state {
-        return Ok(WorktreeFileStatus::matches(None));
-    }
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_status_probe();
 
@@ -918,8 +943,9 @@ pub enum WorktreeMutationError {
 
 /// Build privately beside the destination, then publish with one rename.
 /// Failed strategies can clean up only staged files, never existing user data.
-/// A directory at the destination or a non-directory ancestor is reported as
-/// an obstruction before anything is staged.
+/// A non-directory ancestor is reported as an obstruction before anything is
+/// staged; a directory at the destination is detected only when publishing
+/// fails, keeping the common case free of an extra `lstat`.
 fn materialize(
     root: &Path,
     objects_dir: &Path,
@@ -932,9 +958,6 @@ fn materialize(
     if ancestry == Ancestry::Obstructed {
         return Ok(Err(Obstruction::Ancestor));
     }
-    if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(Err(Obstruction::Directory));
-    }
     let parent = dest.parent().expect("repository-relative file path");
     if ancestry == Ancestry::Missing {
         std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
@@ -944,14 +967,19 @@ fn materialize(
         })?;
     }
     let object = cache::object::cache_path_oid(objects_dir, oid);
-    stage(parent, &object, strategy, path)?
-        .persist(&dest)
-        .map_err(|error| WorktreeMutationError::Io {
+    match stage(parent, &object, strategy, path)?.persist(&dest) {
+        Ok(()) => Ok(Ok(observe_regular_file_no_follow(&dest))),
+        // The failed persist hands back the staged path, which is removed when
+        // dropped here.
+        Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
+            Ok(Err(Obstruction::Directory))
+        }
+        Err(error) => Err(WorktreeMutationError::Io {
             operation: "publishing",
             path: path.to_string(),
             source: error.error,
-        })?;
-    Ok(Ok(observe_regular_file_no_follow(&dest)))
+        }),
+    }
 }
 
 /// Create `object`'s representation under a fresh private name in `parent`.
@@ -1367,7 +1395,7 @@ mod tests {
             cache.path(),
             &path("nested/file.bin"),
             &oid,
-            &"copy".parse().unwrap(),
+            &MaterializationMode::Copy.into(),
         )
         .unwrap()
         .unwrap();
@@ -1439,7 +1467,7 @@ mod tests {
                     cache.path(),
                     &path("file.bin"),
                     &missing,
-                    &"copy".parse().unwrap()
+                    &MaterializationMode::Copy.into()
                 )
                 .is_err()
             );
@@ -1450,7 +1478,7 @@ mod tests {
                 cache.path(),
                 &path("file.bin"),
                 &oid,
-                &"copy".parse().unwrap(),
+                &MaterializationMode::Copy.into(),
             )
             .unwrap()
             .unwrap();
@@ -1475,7 +1503,14 @@ mod tests {
 
     #[test]
     fn a_directory_destination_is_an_obstruction_that_stays_intact() {
-        for populated in [false, true] {
+        for (mode, populated) in [
+            MaterializationMode::Copy,
+            MaterializationMode::Hardlink,
+            MaterializationMode::Symlink,
+        ]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+        {
             let root = tempfile::tempdir().unwrap();
             let cache = tempfile::tempdir().unwrap();
             let destination = root.path().join("file.bin");
@@ -1484,16 +1519,19 @@ mod tests {
                 std::fs::write(destination.join("child"), b"user data").unwrap();
             }
             let oid = cached_object(cache.path(), b"new content");
-            assert!(matches!(
-                materialize(
-                    root.path(),
-                    cache.path(),
-                    &path("file.bin"),
-                    &oid,
-                    &"copy".parse().unwrap()
+            assert!(
+                matches!(
+                    materialize(
+                        root.path(),
+                        cache.path(),
+                        &path("file.bin"),
+                        &oid,
+                        &mode.into()
+                    ),
+                    Ok(Err(Obstruction::Directory))
                 ),
-                Ok(Err(Obstruction::Directory))
-            ));
+                "{mode}"
+            );
             assert!(destination.is_dir());
             if populated {
                 assert_eq!(
@@ -1516,8 +1554,7 @@ mod tests {
             let cache = tempfile::tempdir().unwrap();
             let oid = cached_object(cache.path(), b"new content");
             let object = cache::object::cache_path_oid(cache.path(), &oid);
-            // A directory that appears after the obstruction check makes the
-            // publishing rename fail.
+            // A directory at the destination makes the publishing rename fail.
             let destination = root.path().join("file.bin");
             std::fs::create_dir(&destination).unwrap();
             std::fs::write(destination.join("child"), b"user data").unwrap();
@@ -1592,7 +1629,7 @@ mod tests {
                     cache.path(),
                     &path(nested),
                     &oid,
-                    &"copy".parse().unwrap()
+                    &MaterializationMode::Copy.into()
                 ),
                 Ok(Err(Obstruction::Ancestor))
             ));
@@ -1720,6 +1757,60 @@ mod tests {
     }
 
     #[test]
+    fn pruning_keeps_the_current_directory_and_removes_emptied_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("data/here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        for file in ["data/here/file", "data/here/nested/file", "data/gone/file"] {
+            let file = root.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"managed").unwrap();
+        }
+
+        client
+            .remove_and_prune(&[
+                path("data/here/file"),
+                path("data/here/nested/file"),
+                path("data/gone/file"),
+            ])
+            .unwrap();
+
+        assert!(root.path().join("data/here").is_dir());
+        assert!(!root.path().join("data/here/nested").exists());
+        assert!(!root.path().join("data/gone").exists());
+    }
+
+    /// A case-insensitive filesystem lets the invocation spell its directory
+    /// differently from the tracked path.
+    #[test]
+    fn pruning_keeps_a_current_directory_spelled_in_another_case() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("Data/Here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        std::fs::create_dir_all(root.path().join("data/here")).unwrap();
+        std::fs::write(root.path().join("data/here/file"), b"managed").unwrap();
+
+        client.remove_and_prune(&[path("data/here/file")]).unwrap();
+
+        assert!(root.path().join("data/here").is_dir());
+    }
+
+    #[test]
+    fn receipt_pruning_keeps_the_current_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let working_directory = GatSubpath::Path(path("here"));
+        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+        std::fs::create_dir_all(root.path().join("here/nested")).unwrap();
+        std::fs::write(root.path().join("here/nested/file"), b"managed").unwrap();
+
+        let removed = client.remove(&path("here/nested/file")).unwrap().unwrap();
+        client.prune(&[removed]).unwrap();
+
+        assert!(root.path().join("here").is_dir());
+        assert!(!root.path().join("here/nested").exists());
+    }
+
+    #[test]
     fn status_reports_a_path_without_a_file_as_absent() {
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -1727,8 +1818,7 @@ mod tests {
         std::fs::create_dir(root.path().join("directory")).unwrap();
         std::fs::write(root.path().join("file"), b"payload").unwrap();
         for absent in ["missing", "directory", "file/nested", "file/nested/deeper"] {
-            let status =
-                file_status(root.path(), cache.path(), &path(absent), &oid, None, false).unwrap();
+            let status = file_status(root.path(), cache.path(), &path(absent), &oid, None).unwrap();
             assert_eq!(status.kind(), WorktreeStatusKind::Absent, "{absent}");
         }
     }

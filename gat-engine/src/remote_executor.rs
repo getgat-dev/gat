@@ -1,17 +1,16 @@
 //! Operation-scoped, Rayon-independent async remote-I/O execution.
 //!
 //! Remote `exists`/`reader`/`writer` calls are I/O-bound.
-//! [`RemoteExecutor`] drives
-//! job futures cooperatively on the process-wide Tokio runtime that
-//! `main` already enters for the whole CLI invocation (see
-//! [`tokio::runtime::Handle::current`]) via [`tokio::runtime::Handle::block_on`],
-//! rather than spawning a runtime -- or an OS thread -- per object or
-//! remote.
+//! [`RemoteExecutor`] owns the admission budgets an operation's remote work
+//! shares. That work runs on the process-wide Tokio runtime that `main`
+//! already enters for the whole CLI invocation (see
+//! [`tokio::runtime::Handle::current`]), rather than on a runtime -- or an
+//! OS thread -- per object or remote.
 //!
 //! Presence has separate semaphore admission. Transfers reserve object slots
 //! and payload bytes atomically, with per-remote FIFO queues and rotation across
-//! remotes. Completion-driven dispatch retains input-aligned results and drains
-//! started work before returning. Local tasks have their own bounded admission.
+//! remotes. Coordinators admit work without waiting, spawn what was admitted,
+//! and drain it before returning. Local tasks have their own bounded admission.
 //!
 //! A panic in remote or local work, including one inside a backend library
 //! (`opendal`, `hyper`, `SQLite`), is a bug wherever it originates and is never
@@ -20,14 +19,8 @@
 //! that panicked, and Rust's panic exit code (101). Blocking work already
 //! handed to the blocking pool runs to completion regardless.
 
-#![allow(
-    clippy::future_not_send,
-    reason = "The coordinator polls these futures locally with block_on; only spawned work requires Send"
-)]
-
 use super::limits::{LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteLimits};
 use super::remote_catalog::RemoteId;
-use super::remote_session::RemoteHandle;
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -52,32 +45,6 @@ pub(crate) struct PresenceLease {
     _remote: tokio::sync::OwnedSemaphorePermit,
 }
 pub(crate) use admission::TransferLease;
-
-/// One remote-I/O job bundled with the exact opened [`RemoteHandle`] whose
-/// scheduling budget it must acquire and whose operator it must use. Carrying
-/// the handle itself means the
-/// dispatcher and the job body always agree on identity/operator by
-/// construction.
-pub(crate) struct RemoteJob<T> {
-    pub(crate) handle: RemoteHandle,
-    pub(crate) payload: T,
-}
-
-impl<T> RemoteJob<T> {
-    pub(crate) const fn new(handle: RemoteHandle, payload: T) -> Self {
-        Self { handle, payload }
-    }
-}
-
-/// Coordinator-only observation; never runs in a transfer worker.
-pub(crate) trait TransferObserver<R> {
-    fn completed(&mut self, _index: usize, _result: &R) {}
-    fn flush(&mut self) {}
-    async fn refresh(&mut self) {
-        std::future::pending::<()>().await;
-    }
-}
-impl<R> TransferObserver<R> for () {}
 
 /// Per-remote FIFO queues of transfer jobs addressed by input index,
 /// admitted round-robin across remotes as transfer capacity allows. Each
@@ -158,7 +125,7 @@ impl<J> TransferQueue<J> {
     }
 }
 
-/// Fair, bounded async dispatcher for one operation's remote-I/O jobs.
+/// Fair, bounded admission for one operation's remote-I/O work.
 /// Distinct from a coordinator's in-flight obligation limit
 /// ([`super::limits::TransferLimits::in_flight`]): this bounds
 /// *concurrent remote-I/O execution*, not retained obligation metadata.
@@ -166,7 +133,7 @@ impl<J> TransferQueue<J> {
 /// Presence uses global and per-remote semaphores; transfers use one
 /// [`admission::Admission`] that reserves object slots and payload bytes
 /// atomically. Both are session-owned state, built once here and shared by
-/// every coordinator and single admission across the whole operation, so
+/// every coordinator across the whole operation, so
 /// each `ExecutionLimits.remote.{presence,transfer}` budget bounds the
 /// aggregate operation instead of resetting per call.
 ///
@@ -278,25 +245,6 @@ impl RemoteExecutor {
         })
     }
 
-    /// Waits for a per-remote and then a global presence permit. A waiter
-    /// blocked on a saturated remote never holds a global permit, so that
-    /// remote's backlog cannot starve other remotes.
-    #[cfg(test)]
-    async fn acquire_presence(&self, id: RemoteId) -> Result<PresenceLease, ()> {
-        let remote = self
-            .cancellable(self.presence.per_remote_semaphore(id).acquire_owned())
-            .await?
-            .expect("presence budget remains open");
-        let global = self
-            .cancellable(self.presence.global.clone().acquire_owned())
-            .await?
-            .expect("presence budget remains open");
-        Ok(PresenceLease {
-            _global: global,
-            _remote: remote,
-        })
-    }
-
     pub(crate) fn try_transfer(&self, id: RemoteId, bytes: usize) -> Option<TransferLease> {
         self.transfer.try_acquire(id, bytes)
     }
@@ -330,181 +278,6 @@ impl RemoteExecutor {
 
     pub(crate) fn request_budget(&self) -> gat_io::RemoteRequestBudget {
         self.request_budget.clone()
-    }
-
-    /// Runs every job, returning results in input order. Only admitted jobs
-    /// become futures; remote queues remain ordinary indices.
-    #[cfg(test)]
-    pub(crate) fn run_all<T, F, Fut, R>(&self, jobs: &[RemoteJob<T>], job: F) -> Vec<R>
-    where
-        F: Fn(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        if jobs.is_empty() {
-            return Vec::new();
-        }
-        tokio::runtime::Handle::current().block_on(self.run_all_async(jobs, job))
-    }
-
-    #[cfg(test)]
-    async fn run_all_async<T, F, Fut, R>(&self, jobs: &[RemoteJob<T>], job: F) -> Vec<R>
-    where
-        F: Fn(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        self.run_collected(
-            jobs,
-            job,
-            || unreachable!("test executors are not cancelled"),
-            &mut (),
-        )
-        .await
-    }
-
-    /// [`Self::run_transfers`] with results collected in input order.
-    #[cfg(test)]
-    async fn run_collected<T, F, Fut, R>(
-        &self,
-        jobs: &[RemoteJob<T>],
-        job: F,
-        cancelled: impl Fn() -> R,
-        observer: &mut impl TransferObserver<R>,
-    ) -> Vec<R>
-    where
-        F: Fn(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let mut results: Vec<Option<R>> = (0..jobs.len()).map(|_| None).collect();
-        self.run_transfers(jobs, job, cancelled, observer, |index, result| {
-            results[index] = Some(result);
-        })
-        .await;
-        results
-            .into_iter()
-            .map(|result| result.expect("every job completes or is cancelled"))
-            .collect()
-    }
-
-    /// Receives every job on the existing runtime, best-effort: a failure
-    /// never stops later jobs. Cancellation leaves queued jobs unstarted with
-    /// `cancelled()` as their result, while started jobs run to completion,
-    /// so every job hands exactly one result to `sink` as it arrives.
-    pub(crate) fn run_best_effort<T, F, Fut, R, E>(
-        &self,
-        jobs: &[RemoteJob<T>],
-        job: F,
-        cancelled: impl Fn() -> E,
-        observer: &mut impl TransferObserver<Result<R, E>>,
-        sink: impl FnMut(usize, Result<R, E>),
-    ) where
-        F: Fn(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = Result<R, E>>,
-    {
-        tokio::runtime::Handle::current().block_on(self.run_transfers(
-            jobs,
-            job,
-            || Err(cancelled()),
-            observer,
-            sink,
-        ));
-    }
-
-    /// Runs `jobs` through one [`TransferQueue`], handing each result to
-    /// `sink` as it arrives. After cancellation, queued jobs never start and
-    /// take `cancelled()` as their result.
-    async fn run_transfers<T, F, Fut, R>(
-        &self,
-        jobs: &[RemoteJob<T>],
-        job: F,
-        cancelled: impl Fn() -> R,
-        observer: &mut impl TransferObserver<R>,
-        mut sink: impl FnMut(usize, R),
-    ) where
-        F: Fn(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        use futures::{StreamExt, stream::FuturesUnordered};
-        let mut queue = TransferQueue::default();
-        for (index, job) in jobs.iter().enumerate() {
-            queue.push(job.handle.id(), index, ());
-        }
-        let mut active = FuturesUnordered::new();
-        loop {
-            let changed = self.transfer.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.is_cancelled() {
-                for (index, ()) in queue.cancel(self) {
-                    let result = cancelled();
-                    observer.completed(index, &result);
-                    sink(index, result);
-                }
-            }
-            queue.admit(
-                self,
-                usize::MAX,
-                |&index, ()| jobs[index].handle.client().download_buffer_bytes(),
-                |index, (), lease| {
-                    let future = job(&jobs[index].handle, &jobs[index].payload);
-                    active.push(async move {
-                        let _lease = lease;
-                        (index, future.await)
-                    });
-                },
-            );
-            let completed = tokio::select! {
-                biased;
-                () = self.cancellation.cancelled(), if !self.is_cancelled() => continue,
-                () = observer.refresh() => continue,
-                completed = active.next() => completed,
-            };
-            if let Some((index, result)) = completed {
-                observer.completed(index, &result);
-                sink(index, result);
-            } else if queue.is_empty() {
-                break;
-            } else {
-                // Another coordinator can own capacity from this operation.
-                tokio::select! {
-                    () = observer.refresh() => {},
-                    () = changed => {},
-                    () = self.cancellation.cancelled() => {},
-                }
-            }
-        }
-        observer.flush();
-    }
-
-    #[cfg(test)]
-    async fn run_presence_one<T, F, Fut, R>(&self, job: &RemoteJob<T>, f: F) -> R
-    where
-        F: FnOnce(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let _lease = self
-            .acquire_presence(job.handle.id())
-            .await
-            .expect("test executor is not cancelled");
-        f(&job.handle, &job.payload).await
-    }
-
-    #[cfg(test)]
-    async fn run_transfer_one<T, F, Fut, R>(&self, job: &RemoteJob<T>, f: F) -> R
-    where
-        F: FnOnce(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        self.run_transfer_buffered(job, 0, f).await
-    }
-
-    #[cfg(test)]
-    async fn run_transfer_buffered<T, F, Fut, R>(&self, job: &RemoteJob<T>, bytes: usize, f: F) -> R
-    where
-        F: FnOnce(&RemoteHandle, &T) -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let _lease = self.transfer.acquire(job.handle.id(), bytes).await;
-        f(&job.handle, &job.payload).await
     }
 
     /// Cancellation can discard queued work, but never detaches a started task.
@@ -573,9 +346,7 @@ fn resume_panic(error: tokio::task::JoinError) -> tokio::task::JoinError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// Test-only shorthand for a nonzero concurrency bound literal --
     /// every call site below passes a small, obviously-nonzero constant.
@@ -627,19 +398,17 @@ mod tests {
         })
     }
 
-    /// Builds one real, catalog-backed [`RemoteHandle`] per entry in
-    /// `names` (opened through [`crate::remote_session`]'s own
-    /// `open_handle`, never a hand-built struct literal) bundled with its
-    /// index as payload, keeping the backing tempdir alive for the
-    /// caller's whole test.
-    fn remotes(names: &[&str]) -> (tempfile::TempDir, Vec<RemoteJob<usize>>) {
+    /// One real, catalog-backed remote identity per entry in `names`,
+    /// keeping the backing tempdir alive for the caller's whole test.
+    fn remotes(names: &[&str]) -> (tempfile::TempDir, Vec<RemoteId>) {
         let (dir, handles) = crate::remote_session::test_support::open_handles(names);
-        let jobs = handles
-            .into_iter()
-            .enumerate()
-            .map(|(i, handle)| RemoteJob::new(handle, i))
-            .collect();
-        (dir, jobs)
+        (
+            dir,
+            handles
+                .iter()
+                .map(crate::remote_session::RemoteHandle::id)
+                .collect(),
+        )
     }
 
     fn with_runtime<T>(f: impl FnOnce() -> T) -> T {
@@ -789,146 +558,6 @@ mod tests {
         });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn transfer_observer_refreshes_while_a_download_is_stalled() {
-        struct Observer {
-            completed: Vec<usize>,
-            deadline: Option<tokio::time::Instant>,
-            release: Option<tokio::sync::oneshot::Sender<()>>,
-        }
-        impl TransferObserver<Result<usize, ()>> for Observer {
-            fn completed(&mut self, index: usize, _: &Result<usize, ()>) {
-                self.completed.push(index);
-                if index == 1 {
-                    self.deadline =
-                        Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
-                }
-            }
-            fn flush(&mut self) {
-                if self.deadline.take().is_some() {
-                    assert_eq!(self.completed, [1]);
-                    self.release.take().unwrap().send(()).unwrap();
-                }
-            }
-            async fn refresh(&mut self) {
-                let Some(deadline) = self.deadline else {
-                    return std::future::pending().await;
-                };
-                tokio::time::sleep_until(deadline).await;
-                self.flush();
-            }
-        }
-        let executor = executor(2, 1);
-        let (_dir, handles) =
-            crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b"]);
-        let jobs: Vec<_> = handles
-            .into_iter()
-            .enumerate()
-            .map(|(index, handle)| RemoteJob::new(handle, index))
-            .collect();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let released = Mutex::new(Some(released));
-        let mut observer = Observer {
-            completed: Vec::new(),
-            deadline: None,
-            release: Some(release),
-        };
-        let results = executor
-            .run_collected(
-                &jobs,
-                |_, index| {
-                    let gate = (*index == 0).then(|| released.lock().unwrap().take().unwrap());
-                    let index = *index;
-                    async move {
-                        if let Some(gate) = gate {
-                            gate.await.unwrap();
-                        }
-                        Ok(index)
-                    }
-                },
-                || unreachable!("not cancelled"),
-                &mut observer,
-            )
-            .await;
-        assert_eq!(results, [Ok(0), Ok(1)]);
-        assert_eq!(observer.completed, [1, 0]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn progress_flushes_while_another_coordinator_owns_transfer_capacity() {
-        use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
-        struct Counter(std::sync::atomic::AtomicU64);
-        impl ActivityBackend for Counter {
-            fn inc(&self, delta: u64) {
-                self.0.fetch_add(delta, Ordering::Relaxed);
-            }
-            fn set_activity(&self, _: &ProgressActivity) {}
-            fn finish(&self) {}
-        }
-        let executor = executor(2, 1);
-        let (_dir, handles) =
-            crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b"]);
-        let jobs: Vec<_> = handles
-            .into_iter()
-            .enumerate()
-            .map(|(index, handle)| RemoteJob::new(handle, index))
-            .collect();
-        let counter = Arc::new(Counter(std::sync::atomic::AtomicU64::new(0)));
-        let task = ProgressTask::from_backend(counter.clone());
-        let mut updates = crate::ProgressUpdates::new(task.handle());
-        for completed in [0, 2] {
-            let held = executor.try_transfer(jobs[0].handle.id(), 1).unwrap();
-            let mut observer =
-                updates.observe(|_, result: &Result<usize, ()>| u64::from(result.is_ok()));
-            let transfers = executor.run_collected(
-                &jobs,
-                |_, index| {
-                    let index = *index;
-                    async move { Ok(index) }
-                },
-                || unreachable!("not cancelled"),
-                &mut observer,
-            );
-            tokio::pin!(transfers);
-            assert!(futures::poll!(&mut transfers).is_pending());
-            assert_eq!(counter.0.load(Ordering::Relaxed), completed);
-            tokio::time::advance(crate::progress_reporting::REFRESH_INTERVAL).await;
-            assert!(futures::poll!(&mut transfers).is_pending());
-            assert_eq!(
-                counter.0.load(Ordering::Relaxed),
-                completed + 1,
-                "completed work must be visible while the remaining job waits for capacity"
-            );
-            drop(held);
-            assert_eq!(transfers.await, [Ok(0), Ok(1)]);
-            assert_eq!(counter.0.load(Ordering::Relaxed), completed + 2);
-        }
-    }
-
-    #[test]
-    fn cancellation_wakes_capacity_waiters_without_starting_queued_jobs() {
-        with_runtime(|| {
-            let executor = executor(1, 1);
-            let (_dir, jobs) = remotes(&["a"]);
-            let held = executor.try_transfer(jobs[0].handle.id(), 1).unwrap();
-            tokio::runtime::Handle::current().block_on(async {
-                let cancelled = || Err::<(), _>("cancelled");
-                let mut observer = ();
-                let transfers = executor.run_collected(
-                    &jobs,
-                    |_, _| async { panic!("queued work must not start") },
-                    cancelled,
-                    &mut observer,
-                );
-                tokio::pin!(transfers);
-                assert!(futures::poll!(&mut transfers).is_pending());
-                executor.cancellation().cancel();
-                assert_eq!(transfers.await, vec![Err("cancelled")]);
-            });
-            drop(held);
-        });
-    }
-
     #[test]
     fn local_admission_is_shared_and_bounds_started_workers() {
         use futures::StreamExt;
@@ -977,46 +606,11 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_drains_active_jobs_and_marks_pending_results_in_order() {
-        with_runtime(|| {
-            let executor = executor(1, 1);
-            let (_dir, jobs) = remotes(&["a", "b"]);
-            tokio::runtime::Handle::current().block_on(async {
-                let (release, released) = tokio::sync::oneshot::channel();
-                let released = Mutex::new(Some(released));
-                let cancelled = || Err("cancelled");
-                let mut observer = ();
-                let transfers = executor.run_collected(
-                    &jobs,
-                    |_, index| {
-                        assert_eq!(*index, 0, "no admission after cancellation");
-                        let released = released.lock().unwrap().take().unwrap();
-                        async {
-                            executor.cancellation().cancel();
-                            released.await.unwrap();
-                            Ok(0)
-                        }
-                    },
-                    cancelled,
-                    &mut observer,
-                );
-                tokio::pin!(transfers);
-                assert!(futures::poll!(&mut transfers).is_pending());
-                assert!(executor.is_cancelled());
-                assert!(executor.try_transfer(jobs[0].handle.id(), 1).is_none());
-                release.send(()).unwrap();
-                assert_eq!(transfers.await, vec![Ok(0), Err("cancelled")]);
-                assert!(executor.try_transfer(jobs[0].handle.id(), 1).is_some());
-            });
-        });
-    }
-
-    #[test]
     fn transfer_queue_drops_queues_whose_head_reaches_the_frontier() {
         with_runtime(|| {
             let executor = executor(8, 8);
-            let (_dir, jobs) = remotes(&["a", "b"]);
-            let [a, b] = [jobs[0].handle.id(), jobs[1].handle.id()];
+            let (_dir, ids) = remotes(&["a", "b"]);
+            let [a, b] = [ids[0], ids[1]];
             let mut queue = TransferQueue::default();
             queue.push(a, 0, ());
             queue.push(b, 1, ());
@@ -1035,42 +629,6 @@ mod tests {
             started.sort_unstable();
             assert_eq!(started, [0, 1], "only jobs below the frontier start");
             assert!(queue.is_empty(), "queues past the frontier are dropped");
-        });
-    }
-
-    #[test]
-    fn best_effort_cancellation_finishes_active_jobs_and_cancels_queued_ones() {
-        with_runtime(|| {
-            // Two transfer places: jobs 0 and 1 start, job 2 stays queued.
-            let executor = executor(2, 1);
-            let (_dir, jobs) = remotes(&["a", "b", "c"]);
-            let finished = Mutex::new(Vec::new());
-            let mut results = vec![None; 3];
-            executor.run_best_effort(
-                &jobs,
-                |_, index| {
-                    assert!(*index < 2, "a queued job never starts after cancellation");
-                    let index = *index;
-                    let executor = &executor;
-                    let finished = &finished;
-                    async move {
-                        if index == 0 {
-                            executor.cancellation().cancel();
-                        }
-                        // Both active jobs observe cancellation and still finish.
-                        tokio::task::yield_now().await;
-                        finished.lock().unwrap().push(index);
-                        Ok::<_, &str>(index)
-                    }
-                },
-                || "cancelled",
-                &mut (),
-                |index, result| results[index] = Some(result),
-            );
-            assert_eq!(results, [Some(Ok(0)), Some(Ok(1)), Some(Err("cancelled"))]);
-            let mut finished = finished.into_inner().unwrap();
-            finished.sort_unstable();
-            assert_eq!(finished, [0, 1]);
         });
     }
 
@@ -1170,8 +728,8 @@ mod tests {
     fn cancellation_keeps_a_transfer_lease_until_started_local_work_completes() {
         with_runtime(|| {
             let executor = executor(1, 1);
-            let (_dir, jobs) = remotes(&["remote"]);
-            let id = jobs[0].handle.id();
+            let (_dir, ids) = remotes(&["remote"]);
+            let id = ids[0];
             tokio::runtime::Handle::current().block_on(async {
                 let lease = executor.try_transfer(id, 1).unwrap();
                 let (started, running) = tokio::sync::oneshot::channel();
@@ -1200,687 +758,143 @@ mod tests {
         });
     }
 
-    /// Every job body observes the handle its job was built with, so the
-    /// scheduling identity and the operator a body uses cannot diverge.
+    /// Started transfers count against both the global and the per-remote
+    /// job budget, and a released lease returns its place.
     #[test]
-    fn run_all_job_body_always_observes_its_own_jobs_handle_identity() {
-        with_runtime(|| {
-            let executor = executor(4, 4);
-            let (_dir, jobs) = remotes(&["a", "b", "a", "b"]);
-            let expected_ids: Vec<RemoteId> = jobs.iter().map(|j| j.handle.id()).collect();
-            let results = executor.run_all(&jobs, |handle, i| {
-                let observed = handle.id();
-                let i = *i;
-                async move { (i, observed) }
-            });
-            for (i, observed) in results {
-                assert_eq!(
-                    observed, expected_ids[i],
-                    "job {i}'s body observed a different RemoteHandle identity than the \
-                     handle it was constructed with"
-                );
-            }
-        });
+    fn transfer_admission_bounds_global_and_per_remote_jobs() {
+        let executor = executor(3, 2);
+        let (_dir, ids) = remotes(&["a", "b", "c"]);
+        let first = executor.try_transfer(ids[0], 1).unwrap();
+        let second = executor.try_transfer(ids[0], 1).unwrap();
+        assert!(
+            executor.try_transfer(ids[0], 1).is_none(),
+            "the per-remote limit holds while global capacity remains"
+        );
+        executor.forget_transfer_waiter(ids[0]);
+        let third = executor.try_transfer(ids[1], 1).unwrap();
+        assert!(
+            executor.try_transfer(ids[2], 1).is_none(),
+            "the global limit spans every remote"
+        );
+        drop(first);
+        assert!(executor.try_transfer(ids[2], 1).is_some());
+        drop((second, third));
     }
 
+    /// Queue heads are admitted round-robin across remotes, so one remote's
+    /// backlog cannot starve another remote's work.
     #[test]
-    fn run_ordered_returns_results_in_original_index_order() {
-        with_runtime(|| {
-            let executor = executor(4, 4);
-            let (_dir, remote_of) = remotes(&["a", "b", "a", "b", "a"]);
-            let results = executor.run_all(&remote_of, |_handle, i| {
-                let i = *i;
-                async move { i * 10 }
-            });
-            assert_eq!(results, vec![0, 10, 20, 30, 40]);
-        });
+    fn transfer_queue_rotates_remotes_so_a_backlog_cannot_starve_another() {
+        let executor = executor(2, 2);
+        let (_dir, ids) = remotes(&["slow", "fast"]);
+        let mut queue = TransferQueue::default();
+        for index in 0..4 {
+            queue.push(ids[0], index, ());
+        }
+        queue.push(ids[1], 4, ());
+        let mut started = Vec::new();
+        queue.admit(
+            &executor,
+            usize::MAX,
+            |_, ()| 1,
+            |index, (), lease| started.push((index, lease)),
+        );
+        let mut indices: Vec<_> = started.iter().map(|(index, _)| *index).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, [0, 4], "the fast remote starts beside the backlog");
+        drop(started);
+        drop(queue.cancel(&executor));
     }
 
-    /// Deliberately make later-indexed jobs finish
-    /// *before* earlier-indexed ones using explicit completion gates and assert the returned result order
-    /// still follows semantic input order, not completion order.
+    /// Cancelling a queue that waits for capacity releases its waiting
+    /// places, so other remotes are admitted again once capacity frees.
     #[test]
-    fn run_ordered_preserves_input_order_under_reversed_completion_order() {
-        with_runtime(|| {
-            let executor = executor(8, 8);
-            let (_dir, remote_of) = remotes(&["a", "b", "c", "d", "e"]);
-            let total = remote_of.len();
-            let (completed, _) = tokio::sync::watch::channel(total);
-            let results = executor.run_all(&remote_of, move |_handle, i| {
-                let i = *i;
-                let completed = completed.clone();
-                let mut turn = completed.subscribe();
-                async move {
-                    turn.wait_for(|next| *next == i + 1).await.unwrap();
-                    completed.send_replace(i);
-                    i
-                }
-            });
-            assert_eq!(
-                results,
-                vec![0, 1, 2, 3, 4],
-                "result order must follow input index order, not completion order"
-            );
-        });
-    }
-
-    /// Same reversed-completion property as above, but for a run whose
-    /// first job is also the one that fails: the first surfaced error
-    /// must be the first *input-order* error even though it's the last
-    /// job to actually complete.
-    #[test]
-    fn run_ordered_first_error_follows_input_order_under_reversed_completion() {
-        with_runtime(|| {
-            let executor = executor(8, 8);
-            let (_dir, remote_of) = remotes(&["a", "b", "c"]);
-            let (completed, _) = tokio::sync::watch::channel(3);
-            let results: Vec<Result<usize, String>> = executor.run_all(&remote_of, |_handle, i| {
-                let i = *i;
-                let completed = completed.clone();
-                let mut turn = completed.subscribe();
-                async move {
-                    turn.wait_for(|next| *next == i + 1).await.unwrap();
-                    completed.send_replace(i);
-                    if i == 0 {
-                        Err(format!("job {i} failed"))
-                    } else {
-                        Ok(i)
-                    }
-                }
-            });
-            let first_err = results.iter().find_map(|r| r.as_ref().err());
-            assert_eq!(
-                first_err,
-                Some(&"job 0 failed".to_string()),
-                "first surfaced error must be the first input-order error, not completion order"
-            );
-        });
-    }
-
-    #[test]
-    fn run_ordered_never_exceeds_global_concurrency() {
-        with_runtime(|| {
-            let executor = executor(3, 100);
-            let (_dir, remote_of) = remotes(&["a", "b", "c", "d", "e", "f", "g", "h"]);
-            let current = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let _ = executor.run_all(&remote_of, |_handle, _| {
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                async move {
-                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    tokio::task::yield_now().await;
-                    current.fetch_sub(1, Ordering::SeqCst);
-                }
-            });
-            assert!(
-                peak.load(Ordering::SeqCst) <= 3,
-                "observed concurrency {} exceeded the configured global limit",
-                peak.load(Ordering::SeqCst)
-            );
-        });
-    }
-
-    #[test]
-    fn run_ordered_never_exceeds_per_remote_concurrency() {
-        with_runtime(|| {
-            let executor = executor(8, 2);
-            // Eight jobs all targeting the same remote: per-remote limit (2)
-            // must still cap concurrency even though the global limit (8)
-            // would otherwise allow all eight to run at once.
-            let (_dir, remote_of) = remotes(&["only"; 8]);
-            let current = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let _ = executor.run_all(&remote_of, |_handle, _| {
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                async move {
-                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    tokio::task::yield_now().await;
-                    current.fetch_sub(1, Ordering::SeqCst);
-                }
-            });
-            assert!(
-                peak.load(Ordering::SeqCst) <= 2,
-                "observed per-remote concurrency {} exceeded the configured limit",
-                peak.load(Ordering::SeqCst)
-            );
-        });
-    }
-
-    /// A slow remote and a fast remote must progress concurrently within
-    /// the configured budgets. A remote with many slow jobs must not prevent a
-    /// different remote's jobs from completing promptly.
-    #[test]
-    fn slow_remote_does_not_starve_a_fast_remote() {
-        with_runtime(|| {
-            let executor = executor(2, 1);
-            let names = ["slow", "slow", "slow", "slow", "slow", "slow", "fast"];
-            let (_dir, handles) = crate::remote_session::test_support::open_handles(&names);
-            let jobs: Vec<RemoteJob<&str>> = handles
+    fn a_cancelled_transfer_queue_releases_its_waiting_places() {
+        let executor = executor(1, 1);
+        let (_dir, ids) = remotes(&["a", "b"]);
+        let held = executor.try_transfer(ids[0], 1).unwrap();
+        let mut queue = TransferQueue::default();
+        queue.push(ids[0], 0, ());
+        queue.admit(
+            &executor,
+            usize::MAX,
+            |_, ()| 1,
+            |_, (), _| panic!("no capacity is free"),
+        );
+        drop(held);
+        assert!(
+            executor.try_transfer(ids[1], 1).is_none(),
+            "the queued head owns the next opportunity"
+        );
+        executor.forget_transfer_waiter(ids[1]);
+        assert_eq!(
+            queue
+                .cancel(&executor)
                 .into_iter()
-                .zip(names)
-                .map(|(handle, name)| RemoteJob::new(handle, name))
-                .collect();
-            let completion_order: Arc<Mutex<Vec<&str>>> = Arc::default();
-            let (finished, fast_finished) = tokio::sync::watch::channel(false);
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    executor.run_all_async(&jobs, |_: &RemoteHandle, remote| {
-                        let completion_order = Arc::clone(&completion_order);
-                        let mut fast_finished = fast_finished.clone();
-                        let finished = finished.clone();
-                        let remote = *remote;
-                        async move {
-                            if remote == "slow" {
-                                fast_finished.wait_for(|done| *done).await.unwrap();
-                            }
-                            completion_order.lock().unwrap().push(remote);
-                            if remote == "fast" {
-                                finished.send_replace(true);
-                            }
-                        }
-                    }),
-                )
-                .await
-                .expect("scheduler must admit the fast remote while slow work is blocked");
-            });
-            let order = completion_order.lock().unwrap();
-            let fast_pos = order.iter().position(|r| *r == "fast").unwrap();
-            assert!(
-                fast_pos < order.len() - 1,
-                "the fast remote's single job must not be stuck behind every slow-remote job: \
-                 completion order was {order:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn run_all_with_no_jobs_returns_empty() {
-        with_runtime(|| {
-            let executor = executor(4, 4);
-            let results: Vec<i32> =
-                executor.run_all(&[] as &[RemoteJob<usize>], |_handle, _| async { 0 });
-            assert!(results.is_empty());
-        });
-    }
-
-    /// Blocking byte-copy bodies dispatched through owned `spawn_blocking`
-    /// tasks (as real transfer bodies are) overlap within one run instead
-    /// of stalling it on the coordinator's Tokio thread.
-    #[test]
-    fn run_all_overlaps_blocking_byte_copy_bodies() {
-        with_runtime(|| {
-            let executor = executor(8, 8);
-            let (_dir, remote_of) = remotes(&["a", "b", "c", "d"]);
-            let current = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let _: Vec<()> = executor.run_all(&remote_of, |_handle, _| {
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        // sleep-ok: genuinely blocking (not async) sleep,
-                        // simulating a synchronous byte-copy body so
-                        // several overlap on the blocking thread pool.
-                        std::thread::sleep(Duration::from_millis(20));
-                        current.fetch_sub(1, Ordering::SeqCst);
-                    })
-                    .await
-                    .unwrap();
-                }
-            });
-            assert!(
-                peak.load(Ordering::SeqCst) > 1,
-                "blocking byte-copy bodies in the same run must overlap on the \
-                 blocking thread pool, not serialize one job at a time; observed peak \
-                 concurrent blocking work was {}",
-                peak.load(Ordering::SeqCst)
-            );
-        });
-    }
-
-    /// A run much larger than the configured remote concurrency
-    /// still dispatches every job, in input order, without exceeding the
-    /// configured limit.
-    #[test]
-    fn a_run_larger_than_remote_concurrency_dispatches_every_job_within_the_limit() {
-        with_runtime(|| {
-            let executor = executor(3, 3);
-            let names: Vec<&str> = (0..64).map(|_| "only").collect();
-            let (_dir, remote_of) = remotes(&names);
-            let current = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let results = executor.run_all(&remote_of, |_handle, i| {
-                let i = *i;
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                async move {
-                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    tokio::task::yield_now().await;
-                    current.fetch_sub(1, Ordering::SeqCst);
-                    i
-                }
-            });
-            assert_eq!(
-                results,
-                (0..64).collect::<Vec<_>>(),
-                "every job in a run far larger than the concurrency limit must still \
-                 be dispatched and returned in input order"
-            );
-            assert!(
-                peak.load(Ordering::SeqCst) <= 3,
-                "observed concurrency {} exceeded the configured limit even for a run \
-                 much larger than that limit",
-                peak.load(Ordering::SeqCst)
-            );
-        });
-    }
-
-    /// The global budget belongs to the executor, not to one run: two
-    /// concurrent runs sharing an executor never together exceed it.
-    #[test]
-    fn run_all_shares_global_budget_across_two_concurrent_calls() {
-        let executor = Arc::new(executor(2, 100));
-        let concurrent = Arc::new(AtomicUsize::new(0));
-        let max_seen = Arc::new(AtomicUsize::new(0));
-
-        let spawn_call = |input: (tempfile::TempDir, Vec<RemoteJob<usize>>)| {
-            let executor = Arc::clone(&executor);
-            let concurrent = Arc::clone(&concurrent);
-            let max_seen = Arc::clone(&max_seen);
-            std::thread::spawn(move || {
-                let (_dir, names) = input;
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let _guard = rt.enter();
-                let _: Vec<()> = executor.run_all(&names, |_handle, _| {
-                    let concurrent = Arc::clone(&concurrent);
-                    let max_seen = Arc::clone(&max_seen);
-                    async move {
-                        let now = concurrent.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_seen.fetch_max(now, Ordering::SeqCst);
-                        tokio::task::yield_now().await;
-                        concurrent.fetch_sub(1, Ordering::SeqCst);
-                    }
-                });
-            })
-        };
-
-        let t1 = spawn_call(remotes(&["a", "b", "c", "d"]));
-        let t2 = spawn_call(remotes(&["e", "f", "g", "h"]));
-        t1.join().unwrap();
-        t2.join().unwrap();
-
-        assert!(
-            max_seen.load(Ordering::SeqCst) <= 2,
-            "global budget of 2 must bound both concurrent executor calls combined, saw {}",
-            max_seen.load(Ordering::SeqCst)
+                .map(|(index, ())| index)
+                .collect::<Vec<_>>(),
+            [0]
         );
+        assert!(executor.try_transfer(ids[1], 1).is_some());
     }
 
-    /// Drives one `RemoteExecutor` through
-    /// many sequential bounded runs -- standing in for the many runs a
-    /// single long-running operation can dispatch one after another --
-    /// and proves, across the *whole* sequence rather than
-    /// just one call:
-    ///
-    /// - remote concurrency never exceeds the session's configured global
-    ///   limit in any run, including while admitted jobs overlap;
-    /// - each run's result order still follows semantic input order
-    ///   despite later-indexed jobs finishing before earlier ones;
-    /// - each `run_all` call's returned `Vec` is exactly that run's
-    ///   own job count -- nothing accumulates across runs, i.e. there
-    ///   is no operation-sized completion/reorder collection sitting
-    ///   underneath the already-bounded per-run calls.
+    /// Presence and transfer admission draw on independent budgets with
+    /// their own limits, and a dropped presence lease returns its place.
     #[test]
-    fn many_sequential_runs_stay_bounded_ordered_and_within_limits() {
+    fn presence_and_transfer_budgets_are_independent() {
+        let executor = executor_with_limits(2, 2, 1, 1);
+        let (_dir, ids) = remotes(&["only"]);
+        let id = ids[0];
+        let transfer = executor.try_transfer(id, 1).unwrap();
+        assert!(executor.try_transfer(id, 1).is_none());
+        executor.forget_transfer_waiter(id);
+        let first = executor.try_presence(id).unwrap();
+        let second = executor.try_presence(id).unwrap();
+        assert!(executor.try_presence(id).is_none());
+        drop(first);
+        assert!(executor.try_presence(id).is_some());
+        drop((second, transfer));
+    }
+
+    /// Presence work cancelled while it waits, by dropping its future,
+    /// returns both its per-remote and its global presence permit.
+    #[test]
+    fn cancelled_presence_work_releases_both_presence_permits() {
         with_runtime(|| {
-            let executor = executor(3, 100);
-            let current = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-
-            // Sequential runs in one session reuse the same remote identities.
-            let (_dir, remote_of) = remotes(&["a", "b", "c", "d", "e", "f", "g", "h"]);
-            for run_index in 0..20 {
-                let total = remote_of.len();
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                let results = executor.run_all(&remote_of, move |_handle, i| {
-                    let i = *i;
-                    let current = Arc::clone(&current);
-                    let peak = Arc::clone(&peak);
-                    async move {
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        // Allow admitted jobs to overlap without a wall-clock delay.
-                        tokio::task::yield_now().await;
-                        current.fetch_sub(1, Ordering::SeqCst);
-                        i
-                    }
-                });
-                assert_eq!(
-                    results,
-                    (0..total).collect::<Vec<_>>(),
-                    "run {run_index}'s result order must follow input order, \
-                     not completion order"
-                );
-                assert_eq!(
-                    results.len(),
-                    total,
-                    "run {run_index}'s returned results must be exactly that \
-                     run's own job count, not accumulated across earlier runs"
-                );
-            }
-
+            let executor = executor_with_limits(1, 1, 1, 1);
+            let (_dir, ids) = remotes(&["a", "b"]);
+            let [a, b] = [ids[0], ids[1]];
+            let lease = executor.try_presence(a).unwrap();
+            let (_release, released) = tokio::sync::oneshot::channel::<()>();
+            let mut work = Box::pin(async move {
+                let _lease = lease;
+                let _ = released.await;
+            });
+            assert!(futures::FutureExt::now_or_never(work.as_mut()).is_none());
             assert!(
-                peak.load(Ordering::SeqCst) <= 3,
-                "observed concurrency {} exceeded the configured global limit across \
-                 the whole multi-run sequence",
-                peak.load(Ordering::SeqCst)
+                executor.try_presence(a).is_none(),
+                "the remote is saturated"
             );
-        });
-    }
-
-    /// Queued runs and single admissions on one executor share one transfer
-    /// admission: their combined concurrency never exceeds the global limit.
-    #[test]
-    fn run_all_and_run_transfer_one_share_one_transfer_admission() {
-        let executor = Arc::new(executor(3, 100));
-        let (_dir, run_jobs) = remotes(&["a", "b", "c", "d", "e"]);
-        let (_dir2, one_jobs) = remotes(&["f", "g", "h"]);
-        let current = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        let body = |current: Arc<AtomicUsize>, peak: Arc<AtomicUsize>| async move {
-            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            current.fetch_sub(1, Ordering::SeqCst);
-        };
-
-        let run_thread = {
-            let executor = Arc::clone(&executor);
-            let current = Arc::clone(&current);
-            let peak = Arc::clone(&peak);
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let _guard = rt.enter();
-                let _: Vec<()> = executor.run_all(&run_jobs, |_handle, _| {
-                    body(Arc::clone(&current), Arc::clone(&peak))
-                });
-            })
-        };
-
-        let one_threads: Vec<_> = one_jobs
-            .into_iter()
-            .map(|job| {
-                let executor = Arc::clone(&executor);
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(executor.run_transfer_one(&job, |_handle, _| body(current, peak)));
-                })
-            })
-            .collect();
-
-        run_thread.join().unwrap();
-        for handle in one_threads {
-            handle.join().unwrap();
-        }
-
-        assert!(
-            peak.load(Ordering::SeqCst) <= 3,
-            "combined observed concurrency {} across run_all and run_transfer_one exceeded \
-             the shared global limit -- run_transfer_one must draw from the same transfer \
-             admission as run_all, not an independent budget",
-            peak.load(Ordering::SeqCst)
-        );
-    }
-
-    #[test]
-    fn run_transfer_one_does_not_construct_the_job_future_before_acquiring_permits() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (_dir, mut jobs) = remotes(&["only", "only"]);
-        let second = jobs.pop().unwrap();
-        let first = jobs.pop().unwrap();
-        rt.block_on(async {
-            let executor = Arc::new(executor(1, 1));
-            let first_started = Arc::new(tokio::sync::Notify::new());
-            let release_first = Arc::new(tokio::sync::Notify::new());
-
-            let first_task = {
-                let executor = Arc::clone(&executor);
-                let first_started = Arc::clone(&first_started);
-                let release_first = Arc::clone(&release_first);
-                tokio::spawn(async move {
-                    executor
-                        .run_transfer_one(&first, move |_handle, _| async move {
-                            first_started.notify_one();
-                            release_first.notified().await;
-                        })
-                        .await;
-                })
-            };
-            first_started.notified().await;
-
-            let constructed = Arc::new(AtomicUsize::new(0));
-            let second_future = {
-                let constructed = Arc::clone(&constructed);
-                executor.run_transfer_one(&second, move |_handle, _| {
-                    constructed.fetch_add(1, Ordering::SeqCst);
-                    async {}
-                })
-            };
-            tokio::pin!(second_future);
-
-            assert!(futures::poll!(&mut second_future).is_pending());
-            assert_eq!(
-                constructed.load(Ordering::SeqCst),
-                0,
-                "the job closure must not run before its concurrency permits are acquired"
+            assert!(
+                executor.try_presence(b).is_none(),
+                "the operation is saturated"
             );
 
-            release_first.notify_one();
-            first_task.await.unwrap();
-            second_future.await;
-            assert_eq!(constructed.load(Ordering::SeqCst), 1);
+            drop(work);
+
+            assert!(executor.try_presence(a).is_some());
+            assert!(executor.try_presence(b).is_some());
         });
     }
 
+    /// A remote at its presence limit holds no global presence permit, so
+    /// it cannot starve other remotes.
     #[test]
-    fn cancelling_run_transfer_one_releases_its_lease() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (_dir, mut jobs) = remotes(&["only", "only"]);
-        let replacement = jobs.pop().unwrap();
-        let cancelled = jobs.pop().unwrap();
-        rt.block_on(async {
-            let executor = Arc::new(executor(1, 1));
-            let started = Arc::new(tokio::sync::Notify::new());
-
-            let task = {
-                let executor = Arc::clone(&executor);
-                let started = Arc::clone(&started);
-                tokio::spawn(async move {
-                    executor
-                        .run_transfer_one(&cancelled, move |_handle, _| async move {
-                            started.notify_one();
-                            std::future::pending::<()>().await;
-                        })
-                        .await;
-                })
-            };
-            started.notified().await;
-            task.abort();
-            let _ = task.await;
-
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                executor.run_transfer_one(&replacement, |_handle, _| async {}),
-            )
-            .await
-            .expect("a cancelled job must release its transfer lease");
-        });
-    }
-
-    /// Several concurrent bare `run_transfer_one` calls (each on its own OS
-    /// thread/runtime) against the same remote must still be capped by
-    /// that remote's per-remote budget, exactly like `run_all` jobs
-    /// targeting the same remote are.
-    #[test]
-    fn concurrent_run_transfer_one_calls_never_exceed_per_remote_concurrency() {
-        let executor = Arc::new(executor(8, 2));
-        let (_dir, jobs) = remotes(&["only"; 8]);
-        let current = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        let threads: Vec<_> = jobs
-            .into_iter()
-            .map(|job| {
-                let executor = Arc::clone(&executor);
-                let current = Arc::clone(&current);
-                let peak = Arc::clone(&peak);
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(executor.run_transfer_one(&job, |_handle, _| async move {
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        tokio::task::yield_now().await;
-                        current.fetch_sub(1, Ordering::SeqCst);
-                    }));
-                })
-            })
-            .collect();
-
-        for handle in threads {
-            handle.join().unwrap();
-        }
-
-        assert!(
-            peak.load(Ordering::SeqCst) <= 2,
-            "observed per-remote concurrency {} across concurrent run_transfer_one calls \
-             exceeded the configured limit",
-            peak.load(Ordering::SeqCst)
-        );
-    }
-
-    #[test]
-    fn presence_and_transfer_use_independent_budgets() {
-        with_runtime(|| {
-            let one = RemoteConcurrency {
-                global: nz(1),
-                per_remote: nz(1),
-            };
-            let executor = RemoteExecutor::new(RemoteLimits {
-                presence: one,
-                transfer: one,
-                physical_requests: nz(1),
-            });
-            let (_dir, mut jobs) = remotes(&["only", "only"]);
-            let transfer = jobs.pop().unwrap();
-            let presence = jobs.pop().unwrap();
-            let barrier = Arc::new(tokio::sync::Barrier::new(3));
-
-            tokio::runtime::Handle::current().block_on(async {
-                let presence_barrier = Arc::clone(&barrier);
-                let presence = executor.run_presence_one(&presence, move |_handle, _| async move {
-                    presence_barrier.wait().await;
-                });
-                let transfer_barrier = Arc::clone(&barrier);
-                let transfer = executor.run_transfer_one(&transfer, move |_handle, _| async move {
-                    transfer_barrier.wait().await;
-                });
-                let both_started = barrier.wait();
-
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    tokio::join!(presence, transfer, both_started)
-                })
-                .await
-                .expect("presence and transfer must overlap under independent budgets");
-            });
-        });
-    }
-
-    #[test]
-    fn unequal_presence_and_transfer_limits_are_enforced_independently() {
-        with_runtime(|| {
-            let executor = executor_with_limits(2, 2, 1, 1);
-            let (_dir, jobs) = remotes(&["only"; 4]);
-            let presence_current = Arc::new(AtomicUsize::new(0));
-            let presence_peak = Arc::new(AtomicUsize::new(0));
-            let transfer_current = Arc::new(AtomicUsize::new(0));
-            let transfer_peak = Arc::new(AtomicUsize::new(0));
-
-            tokio::runtime::Handle::current().block_on(async {
-                let presence = jobs[..2].iter().map(|job| {
-                    let current = Arc::clone(&presence_current);
-                    let peak = Arc::clone(&presence_peak);
-                    executor.run_presence_one(job, move |_handle, _| async move {
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        tokio::task::yield_now().await;
-                        current.fetch_sub(1, Ordering::SeqCst);
-                    })
-                });
-                let transfer = jobs[2..].iter().map(|job| {
-                    let current = Arc::clone(&transfer_current);
-                    let peak = Arc::clone(&transfer_peak);
-                    executor.run_transfer_one(job, move |_handle, _| async move {
-                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        tokio::task::yield_now().await;
-                        current.fetch_sub(1, Ordering::SeqCst);
-                    })
-                });
-                futures::future::join(
-                    futures::future::join_all(presence),
-                    futures::future::join_all(transfer),
-                )
-                .await;
-            });
-
-            assert_eq!(presence_peak.load(Ordering::SeqCst), 2);
-            assert_eq!(transfer_peak.load(Ordering::SeqCst), 1);
-        });
-    }
-
-    #[test]
-    fn cancelling_presence_work_releases_presence_permits() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (_dir, mut jobs) = remotes(&["only", "only"]);
-        let replacement = jobs.pop().unwrap();
-        let cancelled = jobs.pop().unwrap();
-        rt.block_on(async {
-            let executor = Arc::new(executor_with_limits(1, 1, 4, 4));
-            let started = Arc::new(tokio::sync::Notify::new());
-            let task = {
-                let executor = Arc::clone(&executor);
-                let started = Arc::clone(&started);
-                tokio::spawn(async move {
-                    executor
-                        .run_presence_one(&cancelled, move |_handle, _| async move {
-                            started.notify_one();
-                            std::future::pending::<()>().await;
-                        })
-                        .await;
-                })
-            };
-            started.notified().await;
-            task.abort();
-            let _ = task.await;
-
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                executor.run_presence_one(&replacement, |_handle, _| async {}),
-            )
-            .await
-            .expect("cancelled presence work must release both presence permits");
-        });
+    fn a_saturated_remote_never_holds_global_presence_capacity() {
+        let executor = executor_with_limits(2, 1, 1, 1);
+        let (_dir, ids) = remotes(&["a", "b"]);
+        let _a = executor.try_presence(ids[0]).unwrap();
+        assert!(executor.try_presence(ids[0]).is_none());
+        assert!(executor.try_presence(ids[1]).is_some());
     }
 }

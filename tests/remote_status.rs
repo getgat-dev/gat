@@ -30,15 +30,15 @@ fn scoped_selection(path: &Path) -> Selection {
     Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
 }
 
-const fn request<'a>(
-    selection: &'a Selection,
-    remote: Option<&'a RemoteName>,
-    history: Option<&'a HistorySelection>,
-) -> gat_command::RemoteStatusRequest<'a> {
-    gat_command::RemoteStatusRequest {
-        selection: Some(selection),
-        remote,
-        history,
+fn request(
+    selection: &Selection,
+    remote: Option<&RemoteName>,
+    history: Option<&HistorySelection>,
+) -> gat_command::TransferRequest {
+    gat_command::TransferRequest {
+        selection: Some(selection.clone()),
+        remote: remote.cloned(),
+        history: history.cloned(),
     }
 }
 
@@ -50,10 +50,10 @@ fn push(
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
     gat_command::push(
         repo,
-        gat_command::PushRequest {
-            selection,
-            remote,
-            source: gat_command::PushSource::Current,
+        gat_command::TransferRequest {
+            selection: selection.cloned(),
+            remote: remote.cloned(),
+            history: None,
         },
         progress,
     )
@@ -184,11 +184,7 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
     let path_selection = Selection::root();
     let historical = gat_command::remote_status(
         &repo,
-        gat_command::RemoteStatusRequest {
-            selection: Some(&path_selection),
-            remote: None,
-            history: Some(&selection),
-        },
+        request(&path_selection, None, Some(&selection)),
         &NoopProgress,
     )
     .unwrap();

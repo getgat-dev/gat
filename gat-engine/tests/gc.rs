@@ -220,7 +220,7 @@ fn track(repo: &Repository, root: &Path, path: &str, bytes: &[u8]) -> Oid {
     let layout = RepositoryLayout::at(root.to_path_buf());
     let mut lock = LockStore::load_repository(&layout).expect("load lock");
     lock.upsert(GatPath::normalize(path).expect("canonical path"), oid);
-    repo.save_lock(&lock).expect("save lock");
+    repo.publish_lock_fixture(&lock).expect("save lock");
     oid
 }
 
@@ -229,7 +229,7 @@ fn untrack(repo: &Repository, root: &Path, path: &str) {
     let mut lock = LockStore::load_repository(&layout).expect("load lock");
     let path = GatPath::parse_canonical(path).expect("canonical path");
     lock.entries.retain(|entry| entry.path != path);
-    repo.save_lock(&lock).expect("save lock");
+    repo.publish_lock_fixture(&lock).expect("save lock");
     let _ = std::fs::remove_file(root.join(path.as_str()));
 }
 
@@ -432,14 +432,10 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
         ..Default::default()
     };
     let mut historical = Vec::new();
-    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(
-        &selection,
-        |_| true,
-        |entry| {
-            historical.push(entry.oid);
-            Ok(())
-        },
-    )
+    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, oid| {
+        historical.push(oid);
+        Ok(())
+    })
     .unwrap();
     assert!(historical.contains(&custom_oid));
 

@@ -2,6 +2,7 @@
 
 use super::selection::{self, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
+use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
@@ -9,42 +10,45 @@ use gat_core::selection::Selection;
 use gat_engine::{ChangedRow, CompareError, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
-struct CacheProbe {
-    entries: u64,
-    present: bool,
-}
-
-fn probe_cache(
-    rows_by_path: &[ChangedRow],
-    contains: impl Fn(&gat_core::oid::Oid) -> bool + Sync,
+/// Probe each distinct object once and report all paths sharing it together.
+/// Removed rows complete first. Their result slots are ignored.
+fn probe_cache<P: FnMut(&Oid) -> bool>(
+    rows: &[ChangedRow],
+    checker: impl Fn() -> P + Send + Sync,
     checked: impl Fn(u64) + Sync,
-) -> std::collections::HashMap<gat_core::oid::Oid, CacheProbe> {
-    let mut presence = std::collections::HashMap::<_, CacheProbe>::new();
-    let mut removed = 0;
-    for row in rows_by_path {
-        match row.change {
+) -> Vec<CachePresence> {
+    // Sort references to disjoint result slots alongside the OIDs. This keeps
+    // probes in cache directory order while writing directly in path order.
+    let mut results = vec![CachePresence::Missing; rows.len()];
+    let mut probes: Vec<_> = rows
+        .iter()
+        .zip(&mut results)
+        .filter_map(|(row, slot)| match &row.change {
             RowChange::Added { oid }
             | RowChange::Modified { oid }
-            | RowChange::Unchanged { oid } => {
-                presence
-                    .entry(oid)
-                    .or_insert(CacheProbe {
-                        entries: 0,
-                        present: false,
-                    })
-                    .entries += 1;
-            }
-            RowChange::Removed => removed += 1,
-        }
-    }
+            | RowChange::Unchanged { oid } => Some((oid, slot)),
+            RowChange::Removed => None,
+        })
+        .collect();
+    let removed = rows.len() - probes.len();
     if removed != 0 {
-        checked(removed);
+        checked(removed as u64);
     }
-    presence.par_iter_mut().for_each(|(oid, probe)| {
-        probe.present = contains(oid);
-        checked(probe.entries);
-    });
-    presence
+    probes.par_sort_unstable_by_key(|(oid, _)| *oid);
+    probes
+        .par_chunk_by_mut(|left, right| left.0 == right.0)
+        .for_each_init(checker, |contains, group| {
+            let presence = if contains(group[0].0) {
+                CachePresence::Present
+            } else {
+                CachePresence::Missing
+            };
+            for (_, slot) in &mut *group {
+                **slot = presence;
+            }
+            checked(group.len() as u64);
+        });
+    results
 }
 
 #[derive(Clone, Debug)]
@@ -73,18 +77,9 @@ pub enum CachePresence {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusChange {
-    Added {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
-    Modified {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
-    Unchanged {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
+    Added { oid: Oid, cache: CachePresence },
+    Modified { oid: Oid, cache: CachePresence },
+    Unchanged { oid: Oid, cache: CachePresence },
     Removed,
 }
 
@@ -142,7 +137,7 @@ pub fn status(
         selection::resolve(request.selection.as_ref(), config)?;
     // Snapshot validation, comparison, and result preparation all scale with
     // tracked entries even when the desired-state mirror was already current.
-    let rows_by_path = with_progress(
+    let changes = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComparingState),
         |_| -> Result<_, StatusError> {
@@ -150,7 +145,7 @@ pub fn status(
         },
     )?;
 
-    if rows_by_path.is_empty() {
+    if changes.is_empty() {
         return Ok(if scope == super::SelectionScope::Unrestricted {
             StatusOutcome::NoTrackedFiles
         } else {
@@ -165,38 +160,19 @@ pub fn status(
         ProgressSpec::items(
             ProgressOperation::InspectingCache,
             ProgressUnit::Entries,
-            Some(rows_by_path.len() as u64),
+            Some(changes.len() as u64),
         ),
         |inspect| -> Result<Vec<StatusRow>, StatusError> {
             let inspect = inspect.handle();
-            let presence = probe_cache(
-                &rows_by_path,
-                |oid| cache.contains(oid),
-                |count| inspect.inc(count),
-            );
-            Ok(rows_by_path
+            let probes = probe_cache(&changes, || cache.checker(), |count| inspect.inc(count));
+            Ok(changes
                 .into_par_iter()
-                .map(|ChangedRow { path, change }| {
-                    let cache = |oid| {
-                        if presence[&oid].present {
-                            CachePresence::Present
-                        } else {
-                            CachePresence::Missing
-                        }
-                    };
+                .zip(probes)
+                .map(|(ChangedRow { path, change }, cache)| {
                     let change = match change {
-                        RowChange::Added { oid } => StatusChange::Added {
-                            oid,
-                            cache: cache(oid),
-                        },
-                        RowChange::Modified { oid } => StatusChange::Modified {
-                            oid,
-                            cache: cache(oid),
-                        },
-                        RowChange::Unchanged { oid } => StatusChange::Unchanged {
-                            oid,
-                            cache: cache(oid),
-                        },
+                        RowChange::Added { oid } => StatusChange::Added { oid, cache },
+                        RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
+                        RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
                         RowChange::Removed => StatusChange::Removed,
                     };
                     StatusRow {
@@ -228,12 +204,12 @@ pub enum LsFilesError {
     DesiredState(#[from] gat_engine::RepositoryStateError),
 }
 
-/// Visit selected tracked paths in repository order.
+/// Visit selected tracked entries in repository order.
 pub fn visit_ls_files(
     repo: &Repository,
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(GatPath),
+    mut visit: impl FnMut(gat_core::lock::Entry),
 ) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;
@@ -243,7 +219,7 @@ pub fn visit_ls_files(
         |task| -> Result<(), LsFilesError> {
             let handle = task.handle();
             repo.visit_current_desired_entries(&selection, |entry| {
-                visit(entry.path);
+                visit(entry);
                 handle.inc(1);
             })?;
             Ok(())
@@ -258,7 +234,7 @@ mod tests {
 
     #[test]
     fn cache_presence_probes_shared_content_once_and_skips_removals() {
-        let oid = gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap();
+        let oid = Oid::from_hex(&"a".repeat(64)).unwrap();
         let rows = vec![
             ChangedRow {
                 path: GatPath::parse_canonical("a").unwrap(),
@@ -277,28 +253,72 @@ mod tests {
         let checked = std::sync::atomic::AtomicU64::new(0);
         let result = probe_cache(
             &rows,
-            |_| {
-                assert_eq!(
-                    checked.load(std::sync::atomic::Ordering::Relaxed),
-                    1,
-                    "removed entries complete before cache IO"
-                );
-                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                false
+            || {
+                |_| {
+                    assert_eq!(
+                        checked.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "removed entries complete before cache IO"
+                    );
+                    probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
             },
             |count| {
                 checked.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             },
         );
         assert_eq!(probes.into_inner(), 1);
-        assert_eq!(result.len(), 1);
-        assert!(!result[&oid].present);
+        assert_eq!(result[..2], [CachePresence::Missing; 2]);
         assert_eq!(checked.into_inner(), rows.len() as u64);
     }
     #[test]
+    fn probe_results_follow_path_order_across_shared_hits_and_misses() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let hit = Oid::from_bytes([2; 32]);
+        let miss = Oid::from_bytes([1; 32]);
+        let rows = [
+            ("a", RowChange::Modified { oid: hit }),
+            ("b", RowChange::Removed),
+            ("c", RowChange::Added { oid: miss }),
+            ("d", RowChange::Unchanged { oid: hit }),
+            ("e", RowChange::Modified { oid: miss }),
+        ]
+        .map(|(path, change)| ChangedRow {
+            path: GatPath::parse_canonical(path).unwrap(),
+            change,
+        });
+        let calls = AtomicU64::new(0);
+        let checked = AtomicU64::new(0);
+        let result = probe_cache(
+            &rows,
+            || {
+                |oid| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    *oid == hit
+                }
+            },
+            |count| {
+                checked.fetch_add(count, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(calls.into_inner(), 2);
+        assert_eq!(checked.into_inner(), 5);
+        assert_eq!(result[0], CachePresence::Present);
+        assert_eq!(
+            result[2..],
+            [
+                CachePresence::Missing,
+                CachePresence::Present,
+                CachePresence::Missing
+            ]
+        );
+    }
+
+    #[test]
     fn completed_probe_reports_while_another_probe_is_blocked() {
-        let first = gat_core::oid::Oid::from_bytes([1; 32]);
-        let second = gat_core::oid::Oid::from_bytes([2; 32]);
+        let first = Oid::from_bytes([1; 32]);
+        let second = Oid::from_bytes([2; 32]);
         let rows = [
             ChangedRow {
                 path: GatPath::parse_canonical("a").unwrap(),
@@ -319,11 +339,13 @@ mod tests {
             .install(|| {
                 probe_cache(
                     &rows,
-                    |_| {
-                        if started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-                            receiver.lock().unwrap().recv().unwrap();
+                    || {
+                        |_| {
+                            if started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                                receiver.lock().unwrap().recv().unwrap();
+                            }
+                            true
                         }
-                        true
                     },
                     |count| {
                         assert_eq!(count, 1);

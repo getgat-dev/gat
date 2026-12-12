@@ -1,7 +1,7 @@
 //! Pull, sync, and Git-hook reconciliation orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use gat_core::history::HistorySelection;
+use super::transfer::TransferRequest;
 use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
@@ -13,6 +13,7 @@ use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, Operation, ReconciliationPolicy, Repository, SyncError as EngineSyncError,
     SyncOptions as EngineSyncOptions, SyncOutcome as EngineSyncOutcome, sync_from_snapshot,
+    sync_unresolved,
 };
 use std::collections::HashSet;
 
@@ -30,17 +31,6 @@ pub struct SyncRequest {
     pub remote: Option<RemoteName>,
     pub rematerialize: bool,
 }
-
-#[derive(Clone, Debug)]
-pub struct PullRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
-    pub remote: Option<RemoteName>,
-    pub history: Option<HistorySelection>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HookRequest;
 
 /// Report of a completed reconciliation attempt, including any unresolved paths.
 /// Execution failures are returned separately as [`SyncError`].
@@ -123,7 +113,7 @@ pub fn sync(
 
 pub fn pull(
     repo: &Repository,
-    request: PullRequest,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     let desired = DesiredOperation::acquire(repo, progress)?;
@@ -132,18 +122,19 @@ pub fn pull(
 
 pub fn pull_with_desired_operation(
     mut desired: DesiredOperation<'_>,
-    request: PullRequest,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), desired.operation().config())?;
-    let fetched = super::fetch::fetch_with_desired_operation(
+    let fetched = super::fetch::fetch_selected(
         &mut desired,
-        super::FetchRequest {
-            selection: Some(&selection),
-            remote: request.remote.as_ref(),
-            source: super::FetchSource::CurrentAndHistory(request.history.as_ref()),
-        },
+        &selection,
+        request.remote.as_ref(),
+        request.history.as_ref().map_or(
+            super::fetch::FetchStates::Current,
+            super::fetch::FetchStates::CurrentAndHistory,
+        ),
         progress,
     )?;
     let mut operation = desired.finish_selection();
@@ -182,11 +173,7 @@ pub fn sync_with_operation(
 /// and published by one more pass. Remote failures do not fail the hook;
 /// whatever stays missing is reported. Local failures, such as a cache that
 /// cannot be written, are returned.
-pub fn hook(
-    repo: &Repository,
-    _request: HookRequest,
-    progress: &dyn ProgressReporter,
-) -> Result<SyncOutcome, SyncError> {
+pub fn hook(repo: &Repository, progress: &dyn ProgressReporter) -> Result<SyncOutcome, SyncError> {
     let mut operation = DesiredOperation::acquire(repo, progress)?.finish_selection();
     let config = operation.config();
     let ResolvedSelection { selection, scope } = selection::resolve(None, config)?;
@@ -205,7 +192,7 @@ fn resolve_policy(
     trust_state: bool,
     rematerialize: bool,
 ) -> ReconciliationPolicy {
-    if !rematerialize && (trust_state || config.sync.trust_state == Some(true)) {
+    if !rematerialize && (trust_state || config.sync.trust_state()) {
         ReconciliationPolicy::TrustState
     } else {
         ReconciliationPolicy::Validate { rematerialize }
@@ -229,9 +216,11 @@ enum ReconciliationMode {
 /// actions are fetched, so a run that needs nothing opens no remote.
 ///
 /// Whenever a fetch was attempted, the follow-up pass runs even if the fetch
-/// failed, so the working tree reflects every object that is now cached. A
-/// fetch error that is not ignored is returned after that pass: the tree may
-/// then be partially updated, which the next (idempotent) sync completes.
+/// failed, so the working tree reflects every object that is now cached. It
+/// decides again only the paths the first pass left missing or corrupted
+/// (see [`sync_unresolved`]). A fetch error that is not ignored is returned
+/// after that pass: the tree may then be partially updated, which the next
+/// (idempotent) sync completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fetch {
     /// Report missing objects; the caller fetched beforehand or never fetches.
@@ -406,11 +395,12 @@ fn sync_with_operation_impl(
     } else {
         None
     };
-    if transfers_then_rematerialize {
-        outcome = run_sync_pass(operation, &options, progress)?;
-    } else if repair.is_some() || fetch_attempt.is_some() {
-        let follow_up = run_sync_pass(operation, &options, progress)?;
-        outcome = followed_by(outcome, follow_up);
+    if transfers_then_rematerialize || repair.is_some() || fetch_attempt.is_some() {
+        outcome = with_progress(
+            progress,
+            ProgressSpec::indeterminate(ProgressOperation::Synchronizing),
+            |task| sync_unresolved(operation, &options, outcome, Some(&task.handle())),
+        )?;
     }
     let repair = repair.unwrap_or_default();
     let fetched = match fetch_attempt {
@@ -433,38 +423,6 @@ fn sync_with_operation_impl(
         reshaped,
         shallow: request.shallow,
     })
-}
-
-/// Combines an applied pass with the follow-up pass that retried its
-/// unresolved paths after a transfer: work adds up, while unresolved paths and
-/// the exclude block's final size come from the follow-up.
-fn followed_by(first: EngineSyncOutcome, follow_up: EngineSyncOutcome) -> EngineSyncOutcome {
-    EngineSyncOutcome {
-        materialized: first.materialized + follow_up.materialized,
-        replaced: first.replaced + follow_up.replaced,
-        removed: first.removed + follow_up.removed,
-        rematerialized: first.rematerialized + follow_up.rematerialized,
-        excludes_changed: first.excludes_changed || follow_up.excludes_changed,
-        ..follow_up
-    }
-}
-
-fn run_sync_pass(
-    operation: &mut Operation<'_>,
-    options: &EngineSyncOptions,
-    progress: &dyn ProgressReporter,
-) -> Result<EngineSyncOutcome, SyncError> {
-    with_progress(
-        progress,
-        ProgressSpec::indeterminate(ProgressOperation::Synchronizing),
-        |task| {
-            Ok(sync_from_snapshot(
-                operation,
-                options,
-                Some(&task.handle()),
-            )?)
-        },
-    )
 }
 
 #[cfg(test)]

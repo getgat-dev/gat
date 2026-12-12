@@ -1,15 +1,14 @@
 //! Streaming current- and history-aware push orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer::TransferRequest;
 use super::transfer_routes::TransferRoutes;
-use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
-use gat_core::name::{MountName, RemoteName};
+use gat_core::name::MountName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
-use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, HistoryError, ProgressUpdates, PublishError, PublishObject, PublishStatus,
     RemoteCatalogError, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
@@ -17,20 +16,6 @@ use gat_engine::{
     visit_history_objects,
 };
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug)]
-pub enum PushSource<'a> {
-    Current,
-    History(&'a HistorySelection),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PushRequest<'a> {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<&'a Selection>,
-    pub remote: Option<&'a RemoteName>,
-    pub source: PushSource<'a>,
-}
 
 /// Why an object selected for push was not uploaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +86,7 @@ impl From<PublishError> for PushError {
 
 pub fn push(
     repo: &Repository,
-    request: PushRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
     let mut desired = DesiredOperation::acquire(repo, progress)?;
@@ -110,21 +95,22 @@ pub fn push(
 
 pub fn push_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
-    request: PushRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
-    let (mut operation, desired_view) = desired.split_for_selection();
+    let (mut transfers, desired_view) = desired.split_for_selection();
+    let operation = transfers.operation();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection, operation.config())?;
+        selection::resolve(request.selection.as_ref(), operation.config())?;
     let repo = operation.repo();
-    let history_selected = matches!(request.source, PushSource::History(_));
+    let remote = request.remote.as_ref();
+    let policy = operation.policy();
     let allow_mount_owned = selection
         .scope_path()
-        .is_some_and(|scope| operation.policy().owner_for_path(scope).is_some());
+        .is_some_and(|scope| policy.owner_for_path(scope).is_some());
     // A single destination makes the (remote, OID) count the exact object
     // count. Only routed pushes can need a second membership set.
-    let can_route_to_multiple_remotes =
-        request.remote.is_none() && operation.policy().may_route_to_multiple_remotes();
+    let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
     let pushing = progress.begin(ProgressSpec::items(
         ProgressOperation::Pushing,
@@ -132,16 +118,18 @@ pub fn push_with_desired_operation(
         None,
     ));
     let task = pushing.handle();
-    task.set_activity(ProgressActivity::selection_or_state(history_selected));
+    task.set_activity(ProgressActivity::selection_or_state(
+        request.history.is_some(),
+    ));
 
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, publisher, seen, routed_oids, mut retired) = {
-        let publisher = operation.publisher(ProgressUpdates::new(task));
+        let publisher = transfers.publisher(ProgressUpdates::new(task));
         let mut walk = PushWalk {
             routing: publisher.routing(),
             publisher: Some(publisher),
-            routes: TransferRoutes::new(request.remote),
+            routes: TransferRoutes::new(remote),
             allow_mount_owned,
             seen: HashSet::new(),
             routed_oids: can_route_to_multiple_remotes.then(HashSet::new),
@@ -151,14 +139,12 @@ pub fn push_with_desired_operation(
             },
             next_index: 0,
         };
-        let walked = match request.source {
-            PushSource::Current => {
-                visit_current_state_objects(desired_view, &selection, &mut |object| {
-                    walk.visit(object)
-                })
-                .map(|()| false)
-            }
-            PushSource::History(history) => {
+        let walked = match &request.history {
+            None => visit_current_state_objects(desired_view, &selection, &mut |object| {
+                walk.visit(object)
+            })
+            .map(|()| false),
+            Some(history) => {
                 visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
             }
         };
@@ -185,8 +171,9 @@ pub fn push_with_desired_operation(
     let total = routed_oids.map_or(seen.len(), |oids| oids.len());
 
     if total == 0
-        && let Some(name) = request.remote
+        && let Some(name) = remote
     {
+        let operation = transfers.operation();
         let id = operation.remotes_catalog().resolve(Some(name))?;
         operation.validate_remote(id)?;
     }

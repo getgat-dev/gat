@@ -18,7 +18,7 @@ impl From<SystemError> for Failure {
                     UserLine::authored(
                         "`--restore-backup` or `--promote-staged` are only valid with ",
                     ),
-                    UserLine::authored("`gat system repair lock`").unbroken(),
+                    UserLine::command("gat system repair lock"),
                 ]),
             )),
             SystemError::CachePurgeOnlyForCacheScope => Self::expected(Diagnostic::new(
@@ -27,9 +27,9 @@ impl From<SystemError> for Failure {
                     UserLine::authored(
                         "`--purge-objects` or `--purge-temporary` are only valid with ",
                     ),
-                    UserLine::authored("`gat system clean cache`").unbroken(),
+                    UserLine::command("gat system clean cache"),
                     UserLine::authored(" or "),
-                    UserLine::authored("`gat system clean all`").unbroken(),
+                    UserLine::command("gat system clean all"),
                 ]),
             )),
             SystemError::Maintenance(source) => {

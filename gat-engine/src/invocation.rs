@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gat_core::pathspec::PathspecBase;
+
 pub use gat_io::{EnvironmentName, InputValueReason, InvocationInputError};
 
 #[derive(Clone, Debug)]
@@ -33,27 +35,35 @@ impl Invocation {
             cancellation: crate::TransferCancellation::default(),
         })
     }
+    /// Opens the repository containing the process working directory, which
+    /// anchors the invocation's path arguments.
     pub fn discover(&self) -> Result<crate::Repository, crate::RepositoryError> {
-        Ok(crate::Repository::from_layout(
-            gat_io::RepositoryLayout::discover()?,
-            self.inputs.clone(),
-            self.cancellation.clone(),
-        ))
+        Ok(self.opened(gat_io::RepositoryLayout::discover()?))
     }
+
+    /// [`Self::discover`] from an explicit start directory.
     pub fn discover_from(
         &self,
         start: PathBuf,
     ) -> Result<crate::Repository, crate::RepositoryError> {
-        Ok(crate::Repository::from_layout(
-            gat_io::RepositoryLayout::discover_from(start)?,
-            self.inputs.clone(),
-            self.cancellation.clone(),
-        ))
+        Ok(self.opened(gat_io::RepositoryLayout::discover_from(start)?))
     }
+
+    /// Opens the repository at `root` for work that runs at the root, with
+    /// no invocation directory of its own.
     #[must_use]
     pub fn repository_at(&self, root: PathBuf) -> crate::Repository {
+        let base = PathspecBase::at_root(root.clone());
+        self.opened((gat_io::RepositoryLayout::at(root), base))
+    }
+
+    fn opened(
+        &self,
+        (layout, pathspec_base): (gat_io::RepositoryLayout, PathspecBase),
+    ) -> crate::Repository {
         crate::Repository::from_layout(
-            gat_io::RepositoryLayout::at(root),
+            layout,
+            pathspec_base,
             self.inputs.clone(),
             self.cancellation.clone(),
         )

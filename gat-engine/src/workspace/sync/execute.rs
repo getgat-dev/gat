@@ -8,7 +8,9 @@
 //! and outcome accounting; only the execution sink owns worktree and state
 //! persistence capabilities.
 
-use super::{Obstruction, Result, SyncAction, SyncError, SyncOutcome};
+use super::{
+    Obstruction, Publication, PublishKind, Result, SyncAction, SyncError, SyncOutcome, Unresolved,
+};
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
 use gat_io::{
@@ -124,22 +126,27 @@ fn flush_after_failure(primary: SyncError, flush_result: Result<()>) -> SyncErro
 /// Resolve force-overridden conflicts without changing the decision or touching I/O.
 fn resolve_action(action: SyncAction, force: bool) -> SyncAction {
     match action {
-        SyncAction::Conflict(resolution) if force => resolution.into_action(),
+        SyncAction::Unresolved(Unresolved::Conflict(resolution)) if force => {
+            resolution.into_action()
+        }
         other => other,
     }
 }
 
-/// Account for a resolved decision after its mutation succeeds, or immediately
-/// for preview. Unresolved paths are retained; mutations only increment counters.
-fn record_action(outcome: &mut SyncOutcome, action: &SyncAction) {
-    match action {
-        SyncAction::Materialize(_) => outcome.materialized += 1,
-        SyncAction::Replace(_) => outcome.replaced += 1,
-        SyncAction::Rematerialize(_) => outcome.rematerialized += 1,
-        SyncAction::Remove(_) | SyncAction::Forget(_) => outcome.removed += 1,
-        SyncAction::MissingObject { path, oid } => outcome.missing.push((path.clone(), *oid)),
-        SyncAction::Corrupted { path, oid } => outcome.corrupted.push((path.clone(), *oid)),
-        SyncAction::Conflict(resolution) => outcome.conflicts.push(resolution.path().clone()),
+/// Retain an unresolved path in the outcome list that reports it.
+fn record_unresolved(outcome: &mut SyncOutcome, unresolved: Unresolved) {
+    match unresolved {
+        Unresolved::MissingObject { path, oid } => outcome.missing.push((path, oid)),
+        Unresolved::Corrupted { path, oid } => outcome.corrupted.push((path, oid)),
+        Unresolved::Conflict(resolution) => outcome.conflicts.push(resolution.path().clone()),
+    }
+}
+
+const fn record_publication(outcome: &mut SyncOutcome, publication: &Publication) {
+    match publication.kind {
+        PublishKind::Materialize => outcome.materialized += 1,
+        PublishKind::Replace => outcome.replaced += 1,
+        PublishKind::Rematerialize => outcome.rematerialized += 1,
     }
 }
 
@@ -175,7 +182,7 @@ fn is_beneath(path: &GatPath, ancestor: &GatPath) -> bool {
 /// A preview publication a directory obstructs, with the planned removals
 /// beneath that directory seen so far.
 struct BlockedPreview {
-    action: SyncAction,
+    publication: Publication,
     removed: Vec<GatPath>,
 }
 
@@ -196,11 +203,16 @@ struct BlockedPreview {
 ///   as execution retries it: it clears, and the path counts as published,
 ///   only when every entry beneath it is a file this plan removes and pruning
 ///   then reaches every directory level (see
-///   [`WorktreeClient::directory_clears`]).
+///   [`WorktreeClient::directory_clears`]). Without any planned removal
+///   beneath it, nothing can clear it, so it is reported as obstructed
+///   without reading the directory, exactly as execution reports it.
 ///
-/// Only planned removals and blocked publications that can still relate to a
-/// later path are retained, so memory is bounded by path length rather than
-/// by the number of removals.
+/// Retained memory: planned removals that may still be an ancestor of a later
+/// path, bounded by the latest path's length; and, for each directory-blocked
+/// publication whose subtree has not streamed past (a chain of ancestors,
+/// bounded by path length), every planned removal beneath it. That last set
+/// is O(removals beneath the blocked path): replacing a directory of N
+/// tracked files with one file retains N paths until the subtree is decided.
 pub(crate) struct DryRunPlanSink<'a> {
     worktree: WorktreeClient<'a>,
     force: bool,
@@ -245,9 +257,16 @@ impl<'a> DryRunPlanSink<'a> {
     fn advance(&mut self, path: &GatPath) -> Result<()> {
         self.removed
             .retain(|removed| may_contain_later(removed, path));
+        if self
+            .blocked
+            .iter()
+            .all(|blocked| may_contain_later(blocked.publication.path(), path))
+        {
+            return Ok(());
+        }
         let (open, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.blocked)
             .into_iter()
-            .partition(|blocked| may_contain_later(blocked.action.path(), path));
+            .partition(|blocked| may_contain_later(blocked.publication.path(), path));
         self.blocked = open;
         for blocked in done {
             self.decide(blocked)?;
@@ -256,17 +275,17 @@ impl<'a> DryRunPlanSink<'a> {
     }
 
     fn decide(&mut self, blocked: BlockedPreview) -> Result<()> {
-        let path = blocked.action.path();
+        let path = blocked.publication.path();
         if self.worktree.directory_clears(path, &blocked.removed)? {
-            record_action(&mut self.outcome, &blocked.action);
+            record_publication(&mut self.outcome, &blocked.publication);
         } else {
             record_obstruction(&mut self.outcome, path, Obstruction::Directory);
         }
         Ok(())
     }
 
-    fn preview_publication(&mut self, action: SyncAction) -> Result<()> {
-        let path = action.path();
+    fn preview_publication(&mut self, publication: Publication) -> Result<()> {
+        let path = publication.path();
         // A planned ancestor removal with nothing in its way is a file that
         // execution unlinks first, or already absent; either way nothing
         // remains beneath it. One that is a directory or lies beneath a
@@ -277,17 +296,17 @@ impl<'a> DryRunPlanSink<'a> {
             .filter(|removed| is_beneath(path, removed))
         {
             if self.worktree.obstruction(removed)?.is_none() {
-                record_action(&mut self.outcome, &action);
+                record_publication(&mut self.outcome, &publication);
                 return Ok(());
             }
         }
         match self.worktree.obstruction(path)? {
-            None => record_action(&mut self.outcome, &action),
+            None => record_publication(&mut self.outcome, &publication),
             Some(WorktreeObstruction::Ancestor) => {
                 record_obstruction(&mut self.outcome, path, Obstruction::Ancestor);
             }
             Some(WorktreeObstruction::Directory) => self.blocked.push(BlockedPreview {
-                action,
+                publication,
                 removed: Vec::new(),
             }),
         }
@@ -299,23 +318,21 @@ impl super::PlanSink for DryRunPlanSink<'_> {
     fn action(&mut self, action: SyncAction) -> Result<()> {
         let action = resolve_action(action, self.force);
         self.advance(action.path())?;
-        if let SyncAction::Remove(path) = &action {
-            for blocked in &mut self.blocked {
-                if is_beneath(path, blocked.action.path()) {
-                    blocked.removed.push(path.clone());
-                }
-            }
-            self.removed.push(path.clone());
-        }
         match action {
-            SyncAction::Materialize(_) | SyncAction::Replace(_) | SyncAction::Rematerialize(_) => {
-                self.preview_publication(action)
+            SyncAction::Publish(publication) => self.preview_publication(publication)?,
+            SyncAction::Remove(path) => {
+                for blocked in &mut self.blocked {
+                    if is_beneath(&path, blocked.publication.path()) {
+                        blocked.removed.push(path.clone());
+                    }
+                }
+                self.removed.push(path);
+                self.outcome.removed += 1;
             }
-            other => {
-                record_action(&mut self.outcome, &other);
-                Ok(())
-            }
+            SyncAction::Forget(_) => self.outcome.removed += 1,
+            SyncAction::Unresolved(unresolved) => record_unresolved(&mut self.outcome, unresolved),
         }
+        Ok(())
     }
 
     fn state_mutation(&mut self, _mutation: StateMutation) -> Result<()> {
@@ -340,7 +357,7 @@ pub(crate) struct ExecutePlanSink<'a> {
     /// directory contains, so each is retried once a later path proves those
     /// removals were all applied (see [`Self::release_held`]). Each remains a
     /// prefix of the latest path, so these are bounded by its length.
-    held: Vec<SyncAction>,
+    held: Vec<Publication>,
     outcome: SyncOutcome,
 }
 
@@ -392,56 +409,49 @@ impl<'a> ExecutePlanSink<'a> {
 
 impl ExecutePlanSink<'_> {
     fn apply_action(&mut self, action: SyncAction) -> Result<()> {
-        let action = resolve_action(action, self.force);
-        match &action {
-            SyncAction::Materialize(_) | SyncAction::Replace(_) | SyncAction::Rematerialize(_) => {
-                match self.publish(&action)? {
-                    None => {}
-                    // Removals streaming later may still empty the directory.
-                    Some(WorktreeObstruction::Directory) => self.held.push(action),
-                    // An ancestor's removal streams before its descendants, so
-                    // a non-directory still in the way is not gat's to remove.
-                    Some(obstruction @ WorktreeObstruction::Ancestor) => record_obstruction(
-                        &mut self.outcome,
-                        action.path(),
-                        Obstruction::from_worktree(obstruction),
-                    ),
-                }
-                return Ok(());
-            }
+        match resolve_action(action, self.force) {
+            SyncAction::Publish(publication) => match self.publish(&publication)? {
+                None => {}
+                // Removals streaming later may still empty the directory.
+                Some(WorktreeObstruction::Directory) => self.held.push(publication),
+                // An ancestor's removal streams before its descendants, so a
+                // non-directory still in the way is not gat's to remove.
+                Some(obstruction @ WorktreeObstruction::Ancestor) => record_obstruction(
+                    &mut self.outcome,
+                    publication.path(),
+                    Obstruction::from_worktree(obstruction),
+                ),
+            },
             SyncAction::Remove(path) => {
                 // A file already gone, or replaced by a directory, yields no
                 // pruning receipt and is left in place.
-                let receipt = self.worktree.remove(path)?;
-                self.pending.push_remove(path.clone(), receipt);
+                let receipt = self.worktree.remove(&path)?;
+                self.pending.push_remove(path, receipt);
+                self.outcome.removed += 1;
             }
-            SyncAction::Forget(path) => self.pending.push_remove(path.clone(), None),
-            SyncAction::MissingObject { .. }
-            | SyncAction::Corrupted { .. }
-            | SyncAction::Conflict(_) => {}
+            SyncAction::Forget(path) => {
+                self.pending.push_remove(path, None);
+                self.outcome.removed += 1;
+            }
+            SyncAction::Unresolved(unresolved) => record_unresolved(&mut self.outcome, unresolved),
         }
-        record_action(&mut self.outcome, &action);
         Ok(())
     }
 
-    /// Publish a resolved publication, recording it once published. Returns
-    /// what left its destination in place instead.
-    fn publish(&mut self, action: &SyncAction) -> Result<Option<WorktreeObstruction>> {
-        let (SyncAction::Materialize(entry)
-        | SyncAction::Replace(entry)
-        | SyncAction::Rematerialize(entry)) = action
-        else {
-            unreachable!("only resolved publications are published");
-        };
+    /// Publish `publication`, recording it once published. Returns what left
+    /// its destination in place instead.
+    fn publish(&mut self, publication: &Publication) -> Result<Option<WorktreeObstruction>> {
         #[cfg(any(test, feature = "test-support"))]
-        if matches!(action, SyncAction::Rematerialize(_)) {
+        if publication.kind == PublishKind::Rematerialize {
             test_support::record_do_rematerialize_call();
         }
-        let published = self.worktree.materialize(self.cache, entry, self.mode)?;
+        let published = self
+            .worktree
+            .materialize(self.cache, &publication.entry, self.mode)?;
         Ok(match published {
             Materialization::Published(mutation) => {
                 self.pending.push_mutation(mutation);
-                record_action(&mut self.outcome, action);
+                record_publication(&mut self.outcome, publication);
                 None
             }
             Materialization::Obstructed(obstruction) => Some(obstruction),
@@ -457,7 +467,7 @@ impl ExecutePlanSink<'_> {
     /// `--force`.
     fn release_held(&mut self, next: Option<&GatPath>) -> Result<()> {
         let open =
-            |held: &SyncAction| next.is_some_and(|next| may_contain_later(held.path(), next));
+            |held: &Publication| next.is_some_and(|next| may_contain_later(held.path(), next));
         if self.held.iter().all(open) {
             return Ok(());
         }
@@ -469,11 +479,11 @@ impl ExecutePlanSink<'_> {
         if self.pending.has_removals() {
             self.flush_pending()?;
         }
-        for action in released {
-            if let Some(obstruction) = self.publish(&action)? {
+        for publication in released {
+            if let Some(obstruction) = self.publish(&publication)? {
                 record_obstruction(
                     &mut self.outcome,
-                    action.path(),
+                    publication.path(),
                     Obstruction::from_worktree(obstruction),
                 );
             }
@@ -557,6 +567,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StateFailureKind;
     use crate::repository_mutation::record_materialized_for_test as record_materialized;
     use crate::test_harness::git_repo;
     use crate::test_harness::repository;
@@ -564,7 +575,7 @@ mod tests {
     use crate::workspace::sync::WorktreePathFailureKind;
     use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track, untrack};
     use crate::workspace::sync::{
-        PlanSink, StateFailureKind, SyncErrorKind, SyncOptions, Validation, sync, sync_with_limits,
+        PlanSink, SyncErrorKind, SyncOptions, Validation, sync, sync_with_limits,
     };
     use gat_core::lock::Entry;
     use gat_core::lock::Lock;
@@ -621,7 +632,7 @@ mod tests {
                 cases.push((cache_state, entry, expected_bytes));
             }
             record_materialized(&repo, &prior_entries).unwrap();
-            repo.save_lock(&desired).unwrap();
+            repo.publish_lock_fixture(&desired).unwrap();
             for (_, entry, _) in &cases {
                 std::fs::write(tmp.path().join(entry.path.as_str()), b"local").unwrap();
             }
@@ -722,19 +733,24 @@ mod tests {
             let replace = track(&repo, "replace.bin", b"new");
             let conflict = track(&repo, "conflict.bin", b"desired");
             let actions = vec![
-                SyncAction::Materialize(create),
-                SyncAction::Replace(replace),
-                SyncAction::Rematerialize(rematerialize),
+                SyncAction::materialize(create),
+                SyncAction::replace(replace),
+                SyncAction::rematerialize(rematerialize),
                 SyncAction::Remove(remove.path.clone()),
-                SyncAction::MissingObject {
+                SyncAction::Unresolved(Unresolved::MissingObject {
                     path: GatPath::parse_canonical("missing.bin").unwrap(),
                     oid: remove.oid,
-                },
-                SyncAction::Corrupted {
+                }),
+                SyncAction::Unresolved(Unresolved::Corrupted {
                     path: GatPath::parse_canonical("corrupted.bin").unwrap(),
                     oid: remove.oid,
-                },
-                SyncAction::Conflict(super::super::ConflictResolution::Replace(conflict)),
+                }),
+                SyncAction::Unresolved(Unresolved::Conflict(
+                    super::super::ConflictResolution::Publish {
+                        kind: super::super::ConflictPublish::Replace,
+                        entry: conflict,
+                    },
+                )),
             ];
             let mut preview = DryRunPlanSink::new(&repo, force);
             for action in &actions {
@@ -757,7 +773,7 @@ mod tests {
             let executed = apply_actions(
                 &repo,
                 &repo.resolved_cache_root().unwrap().open_client(),
-                &"copy".parse().unwrap(),
+                &gat_core::config::MaterializationMode::Copy.into(),
                 &mut store,
                 actions,
                 force,
@@ -798,7 +814,7 @@ mod tests {
             let first = track(&repo, "first.bin", b"first");
             let tail = track(&repo, "tail.bin", b"tail");
             let cache = repo.resolved_cache_root().unwrap().open_client();
-            let mode = "copy".parse().unwrap();
+            let mode = gat_core::config::MaterializationMode::Copy.into();
             let mut store = StateStore::open(repo.layout()).unwrap();
             let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false);
             // No-op state removals fill the batch without extra filesystem work.
@@ -810,15 +826,15 @@ mod tests {
             assert_eq!(sink.pending.len(), BATCH_SIZE - 2);
             if last_is_action {
                 sink.state_mutation(refresh).unwrap();
-                sink.action(SyncAction::Materialize(first)).unwrap();
+                sink.action(SyncAction::materialize(first)).unwrap();
             } else {
-                sink.action(SyncAction::Materialize(first)).unwrap();
+                sink.action(SyncAction::materialize(first)).unwrap();
                 assert!(materialized_row(&repo, "first.bin").is_none());
                 sink.state_mutation(refresh).unwrap();
             }
             assert_eq!(sink.pending.len(), 0);
             assert!(materialized_row(&repo, "first.bin").is_some());
-            sink.action(SyncAction::Materialize(tail)).unwrap();
+            sink.action(SyncAction::materialize(tail)).unwrap();
             assert_eq!(sink.pending.len(), 1);
             assert!(materialized_row(&repo, "tail.bin").is_none());
             assert_eq!(sink.finish(Ok(())).unwrap().materialized, 2);
@@ -882,7 +898,7 @@ mod tests {
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
         assert_eq!(outcome.removed, 1);
@@ -1170,7 +1186,7 @@ mod tests {
         );
 
         // A validated re-sync must recognize the correct symlink
-        // materialization as a match, not a conflict: `plan::file_status`
+        // materialization as a match, not a conflict: `WorktreeClient::file_status`
         // validates a symlink leaf by checking that it points at the
         // exact cache object for the desired oid, rather than either
         // rejecting a non-regular leaf outright or dereferencing and
@@ -1275,7 +1291,7 @@ mod tests {
         );
 
         // An empty desired lock makes the planted row a removal candidate.
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
 
         let victim = tmp.path().parent().unwrap().join("evil");
         std::fs::write(&victim, b"XXXXX").unwrap();
@@ -1345,13 +1361,18 @@ mod tests {
         let entry = track(&repo, "first.bin", b"first");
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mut store = StateStore::open(repo.layout()).unwrap();
-        let error =
-            ExecutePlanSink::new(&repo, &cache, &"copy".parse().unwrap(), &mut store, false)
-                .run(|sink| {
-                    sink.action(SyncAction::Materialize(entry))?;
-                    Err(crate::RepositoryError::Cancelled.into())
-                })
-                .unwrap_err();
+        let error = ExecutePlanSink::new(
+            &repo,
+            &cache,
+            &gat_core::config::MaterializationMode::Copy.into(),
+            &mut store,
+            false,
+        )
+        .run(|sink| {
+            sink.action(SyncAction::materialize(entry))?;
+            Err(crate::RepositoryError::Cancelled.into())
+        })
+        .unwrap_err();
         assert_eq!(
             error.kind(),
             &SyncErrorKind::MutationAuthority(
@@ -1394,8 +1415,8 @@ mod tests {
         };
 
         let plan = vec![
-            SyncAction::Materialize(ok_entry),
-            SyncAction::Materialize(bad_entry),
+            SyncAction::materialize(ok_entry),
+            SyncAction::materialize(bad_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
         let err = apply_actions(
@@ -1463,7 +1484,7 @@ mod tests {
             SyncAction::Remove(
                 gat_core::lexical_path::GatPath::parse_canonical("a/leaf.bin").unwrap(),
             ),
-            SyncAction::Materialize(bad_entry),
+            SyncAction::materialize(bad_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
         let err = apply_actions(
@@ -1510,7 +1531,7 @@ mod tests {
 
         let a_entry = track(&repo, "a", b"old");
         let mut store = StateStore::open(repo.layout()).unwrap();
-        let setup = vec![SyncAction::Materialize(a_entry)];
+        let setup = vec![SyncAction::materialize(a_entry)];
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
@@ -1524,11 +1545,12 @@ mod tests {
 
         // Replace desired state while retaining the old materialized row for
         // the batch's removal action; the desired lock itself must be valid.
-        repo.save_lock(&gat_core::lock::Lock::default()).unwrap();
+        repo.publish_lock_fixture(&gat_core::lock::Lock::default())
+            .unwrap();
         let ab_entry = track(&repo, "a/b", b"new");
         let plan = vec![
             SyncAction::Remove(gat_core::lexical_path::GatPath::parse_canonical("a").unwrap()),
-            SyncAction::Materialize(ab_entry),
+            SyncAction::materialize(ab_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
         apply_actions(
@@ -1567,7 +1589,7 @@ mod tests {
 
         let ab_entry = track(&repo, "a/b", b"old");
         let mut store = StateStore::open(repo.layout()).unwrap();
-        let setup = vec![SyncAction::Materialize(ab_entry)];
+        let setup = vec![SyncAction::materialize(ab_entry)];
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
@@ -1581,11 +1603,12 @@ mod tests {
 
         // Replace desired state while retaining the old materialized row for
         // the batch's removal action; the desired lock itself must be valid.
-        repo.save_lock(&gat_core::lock::Lock::default()).unwrap();
+        repo.publish_lock_fixture(&gat_core::lock::Lock::default())
+            .unwrap();
         let a_entry = track(&repo, "a", b"new");
         let plan = vec![
             SyncAction::Remove(gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap()),
-            SyncAction::Materialize(a_entry),
+            SyncAction::materialize(a_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
         apply_actions(
@@ -1678,6 +1701,87 @@ mod tests {
         };
         assert_eq!(summary(&preview), summary(&executed), "{context}");
         executed
+    }
+
+    /// With nothing planned for removal beneath it, a directory in a desired
+    /// file's place cannot clear, so the preview reports it as obstructed
+    /// without reading it, exactly as execution does, even when it is
+    /// unreadable. `--rematerialize` previews through the same sink when it
+    /// follows a transfer.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_in_the_way_is_obstructed_in_preview_and_execution() {
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        for policy in [
+            crate::ReconciliationPolicy::default(),
+            crate::ReconciliationPolicy::Validate {
+                rematerialize: true,
+            },
+            crate::ReconciliationPolicy::TrustState,
+        ] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            track(&repo, "a", b"file");
+            let dir = tmp.path().join("a");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("user"), b"unmanaged").unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let context = format!("{policy:?}");
+            let opts = SyncOptions {
+                policy,
+                ..Default::default()
+            };
+            let preview = sync(
+                &repo,
+                &SyncOptions {
+                    dry_run: true,
+                    ..opts.clone()
+                },
+            );
+            let executed = sync(&repo, &opts);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let expected = obstructed(&[("a", Obstruction::Directory)]);
+            assert_eq!(preview.unwrap().obstructed, expected, "{context}");
+            assert_eq!(executed.unwrap().obstructed, expected, "{context}");
+            assert_eq!(std::fs::read(dir.join("user")).unwrap(), b"unmanaged");
+        }
+    }
+
+    /// Replacing a large tracked directory with one file converges in one
+    /// sync, and the preview predicts it.
+    #[test]
+    fn a_large_directory_to_file_switch_converges_in_one_sync() {
+        const FILES: usize = 10_000;
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let oid = ingest(&repo, &b"nested"[..]).oid;
+        let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
+        for index in 0..FILES {
+            lock.upsert(
+                GatPath::parse_canonical(&format!("a/{:02}/f{index:05}", index % 100)).unwrap(),
+                oid,
+            );
+        }
+        repo.publish_lock_fixture(&lock).unwrap();
+        sync(&repo, &SyncOptions::default()).unwrap();
+
+        untrack(&repo, "a");
+        track(&repo, "a", b"file");
+        let outcome = previewed_sync(
+            &repo,
+            &SyncOptions::default(),
+            crate::limits::ExecutionLimits::default(),
+            "large directory",
+        );
+
+        assert!(outcome.is_clean(), "{outcome:?}");
+        assert_eq!((outcome.removed, outcome.materialized), (FILES, 1));
+        assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"file");
+        assert_eq!(materialized_paths(&repo), ["a"]);
     }
 
     /// A branch switch from file `a` to nested `a/b` converges in one sync.
@@ -2106,7 +2210,7 @@ mod tests {
         let outcome = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
-            &"copy".parse().unwrap(),
+            &gat_core::config::MaterializationMode::Copy.into(),
             &mut store,
             planned.actions,
             false,
@@ -2144,15 +2248,15 @@ mod tests {
             std::fs::write(dir.join("user"), b"user data").unwrap();
         }
         let cache = repo.resolved_cache_root().unwrap().open_client();
-        let mode = "copy".parse().unwrap();
+        let mode = gat_core::config::MaterializationMode::Copy.into();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false);
 
-        sink.action(SyncAction::Materialize(entry("a"))).unwrap();
+        sink.action(SyncAction::materialize(entry("a"))).unwrap();
         sink.action(SyncAction::Remove(GatPath::parse_canonical("a/b").unwrap()))
             .unwrap();
         assert_eq!(sink.held.len(), 1, "removals beneath `a` may still stream");
-        sink.action(SyncAction::Materialize(entry("b"))).unwrap();
+        sink.action(SyncAction::materialize(entry("b"))).unwrap();
         assert!(sink.held.is_empty());
         assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"data");
         assert!(
@@ -2160,7 +2264,7 @@ mod tests {
             "the removal is committed before the retry publishes over it"
         );
         for i in 0..siblings {
-            sink.action(SyncAction::Materialize(entry(&format!("d{i:03}"))))
+            sink.action(SyncAction::materialize(entry(&format!("d{i:03}"))))
                 .unwrap();
             assert_eq!(sink.held.len(), 1);
         }
@@ -2199,7 +2303,7 @@ mod tests {
             }],
         )
         .unwrap();
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
 
         let err = sync(
             &repo,
@@ -2309,7 +2413,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let ingested = ingest(&repo, &b"desired content"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), ingested.oid);
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         std::fs::write(tmp.path().join("a.bin"), b"pre-existing content").unwrap();
 
         // Plan while the object is still in the cache: the plan emits Materialize.
@@ -2986,7 +3090,7 @@ mod tests {
         set_strategy(&repo, "copy");
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
 
         let outcome = sync(
             &repo,

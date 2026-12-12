@@ -15,7 +15,7 @@ cargo test --locked -p gat-check
 
 | Command | Checks |
 | --- | --- |
-| `architecture` | Dependency direction, shared MSRV, developer-tool isolation, environment acquisition/mutation, IO ownership, remote opening, root error rendering, production debug output |
+| `architecture` | Dependency direction, shared MSRV, developer-tool isolation, one gitoxide release family in `Cargo.lock`, environment acquisition/mutation, IO ownership, remote opening, root error rendering, production debug output |
 | `test-hygiene` | Environment/working-directory mutation, unexplained sync/async sleeps, direct IO calls with shared paths or fixed/public endpoints |
 | `all` | Both groups, parsing each source file once |
 | `release BINARY TARGET MAX_GLIBC` | Linux ELF architecture/format, GNU glibc symbol ceiling, or musl static linkage |
@@ -56,6 +56,14 @@ these checks catch common regressions. Fixture isolation still needs review.
 Rust files under product, test-support, test, and tool roots are inspected.
 Symlinks/build directories are skipped; unreadable or malformed source fails the
 run. Platform-specific production code is inspected on every host.
+
+## Lockfile policy
+
+`workspace/gitoxide` fails when `Cargo.lock` holds more than one version of
+`gix` or any `gix-*` crate. Use `gix` re-exports (`gix::config`, `gix::lock`,
+...) instead of declaring helper crates; a helper that must stay a direct
+dependency is pinned to the version `gix` requires. The rule reads only
+`[[package]]` name/version lines, not Cargo's full lockfile grammar.
 
 ## Release and installers
 

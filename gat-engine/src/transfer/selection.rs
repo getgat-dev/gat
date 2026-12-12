@@ -1,6 +1,6 @@
 //! Streaming object selection for current desired state and Git history.
 
-use crate::desired_snapshot::DesiredView;
+use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
@@ -44,15 +44,14 @@ pub fn visit_history_objects<E>(
 where
     E: From<HistoryError> + From<LockError>,
 {
-    let stats = repo.visit_history_lock_entries::<E>(
-        history,
-        |path| selection.matches_str(path),
-        |entry| {
+    let stats = repo.visit_history_lock_entries::<E>(history, |path, oid| {
+        if selection.matches_str(path.as_str()) {
             sink(SelectedObject {
-                oid: entry.oid,
-                representative_path: entry.path.clone(),
-            })
-        },
-    )?;
+                oid,
+                representative_path: path.to_owned(),
+            })?;
+        }
+        Ok(())
+    })?;
     Ok(stats.shallow)
 }
