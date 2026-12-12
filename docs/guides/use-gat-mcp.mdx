@@ -73,24 +73,50 @@ https://getgat.dev/mcp
     </Steps>
   </Tab>
   <Tab title="Grok">
-    <Steps>
-      <Step title="Configure the server">
-        Create `.cursor/mcp.json` for one project or `~/.cursor/mcp.json` for all
-        projects. If the file exists, add only the `gat` entry under `mcpServers`.
+    <AccordionGroup>
+      <Accordion title="Grok Build (Cursor)" defaultOpen>
+        <Steps>
+          <Step title="Configure the server">
+            Create `.cursor/mcp.json` for one project or `~/.cursor/mcp.json` for all
+            projects. If the file exists, add only the `gat` entry under `mcpServers`.
 
-        ```json
-        {
-          "mcpServers": {
-            "gat": { "url": "https://getgat.dev/mcp" }
-          }
-        }
-        ```
-      </Step>
-      <Step title="Check the connection">
-        Open [Customize](https://docs.grok.com/build/agents-window/mcp) in the sidebar
-        and check that `gat` is enabled.
-      </Step>
-    </Steps>
+            ```json
+            {
+              "mcpServers": {
+                "gat": { "url": "https://getgat.dev/mcp" }
+              }
+            }
+            ```
+          </Step>
+          <Step title="Check the connection">
+            Open [Customize](https://docs.grok.com/build/agents-window/mcp) in the sidebar
+            and check that `gat` is enabled.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="Grok CLI">
+        <Steps>
+          <Step title="Add the server">
+            If you already configured Grok Build, run `grok inspect`. If
+            `gat` is listed, skip to the connection check.
+
+            Otherwise, run this [Grok CLI command](https://docs.grok.com/build/features/mcp-servers)
+            in your terminal.
+
+            ```bash
+            grok mcp add --transport http gat https://getgat.dev/mcp
+            ```
+          </Step>
+          <Step title="Check the connection">
+            ```bash
+            grok mcp doctor gat
+            ```
+
+            In an active Grok session, open `/mcps` and press `r` to refresh.
+          </Step>
+        </Steps>
+      </Accordion>
+    </AccordionGroup>
   </Tab>
   <Tab title="Copilot">
     <AccordionGroup>
