@@ -7,7 +7,8 @@ use crate::CacheRoot;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gat_core::{cache_location::CacheLocation, config::ConfigScope};
+use gat_core::lexical_path::{GatSubpath, LexicalPathError};
+use gat_core::{cache_location::CacheLocation, config::ConfigScope, pathspec::PathspecBase};
 
 /// Typed failures from repository discovery and layout-path resolution.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +48,29 @@ fn is_git_marker(path: &Path) -> bool {
     }
 }
 
+/// Anchors path arguments at `start`, where discovery of `root` began.
+/// Discovery only pops trailing components, so the anchor is lexical: a
+/// start inside repository infrastructure (such as `.git/`) or with a
+/// name Gat cannot represent anchors nothing.
+fn anchor_path_arguments(root: PathBuf, start: &Path) -> PathspecBase {
+    let relative = start
+        .strip_prefix(&root)
+        .expect("discovery pops trailing components of its start");
+    match GatSubpath::normalize(relative) {
+        Ok(GatSubpath::Path(directory))
+            if crate::worktree::is_infrastructure_path(directory.as_str()) =>
+        {
+            let directory = directory.to_string();
+            PathspecBase::unanchored(
+                root,
+                LexicalPathError::WorkingDirectoryNotInWorkTree { directory },
+            )
+        }
+        Ok(directory) => PathspecBase::in_directory(root, directory),
+        Err(reason) => PathspecBase::unanchored(root, reason),
+    }
+}
+
 /// The physical layout of a `gat` repository: its root directory and the
 /// derived paths for `.gat`-owned state (config, materialized state
 /// database, sync lock). Owns discovery (walking up to find `.git`) and
@@ -61,31 +85,33 @@ pub struct RepositoryLayout {
 
 impl RepositoryLayout {
     /// Discover the repository containing the current working directory
-    /// by walking up to find a `.git` marker.
-    pub fn discover() -> Result<Self, LayoutError> {
+    /// by walking up to find a `.git` marker. Also returns where that
+    /// directory anchors the invocation's path arguments; this is the only
+    /// place the process working directory is read.
+    pub fn discover() -> Result<(Self, PathspecBase), LayoutError> {
         let dir = std::env::current_dir().map_err(LayoutError::CurrentDirectory)?;
         Self::discover_from(dir)
     }
 
     /// Pure variant of [`Self::discover`] that walks up from an explicit
     /// starting directory instead of reading the process's current
-    /// working directory.
-    pub fn discover_from(dir: PathBuf) -> Result<Self, LayoutError> {
-        Self::discover_with_marker(dir, is_git_marker)
+    /// working directory; path arguments are anchored at `start`.
+    pub fn discover_from(start: PathBuf) -> Result<(Self, PathspecBase), LayoutError> {
+        Self::discover_with_marker(start, is_git_marker)
     }
 
     fn discover_with_marker(
-        mut dir: PathBuf,
+        start: PathBuf,
         mut has_marker: impl FnMut(&Path) -> bool,
-    ) -> Result<Self, LayoutError> {
-        loop {
-            if has_marker(&dir.join(".git")) {
-                return Ok(Self::at(dir));
-            }
-            if !dir.pop() {
+    ) -> Result<(Self, PathspecBase), LayoutError> {
+        let mut root = start.clone();
+        while !has_marker(&root.join(".git")) {
+            if !root.pop() {
                 return Err(LayoutError::NotRepository);
             }
         }
+        let base = anchor_path_arguments(root.clone(), &start);
+        Ok((Self::at(root), base))
     }
 
     /// Construct a layout for a known repository root whose local storage is
@@ -104,7 +130,8 @@ impl RepositoryLayout {
     }
 
     /// Borrow this repository's working-tree capability without exposing
-    /// raw-path construction to downstream crates.
+    /// raw-path construction to downstream crates. It acts for an invocation
+    /// at the root; see [`crate::WorktreeClient::in_directory`].
     #[must_use]
     pub fn worktree_client(&self) -> crate::WorktreeClient<'_> {
         crate::WorktreeClient::new(self.root_path())
@@ -362,7 +389,9 @@ mod tests {
     fn discover_from_finds_a_dot_git_directory_in_the_starting_dir() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        let layout = RepositoryLayout::discover_from(dir.path().to_path_buf()).unwrap();
+        let layout = RepositoryLayout::discover_from(dir.path().to_path_buf())
+            .unwrap()
+            .0;
         assert_eq!(layout.root_path(), dir.path());
     }
 
@@ -372,8 +401,43 @@ mod tests {
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         let nested = dir.path().join("a").join("b").join("c");
         std::fs::create_dir_all(&nested).unwrap();
-        let layout = RepositoryLayout::discover_from(nested).unwrap();
+        let layout = RepositoryLayout::discover_from(nested).unwrap().0;
         assert_eq!(layout.root_path(), dir.path());
+    }
+
+    #[test]
+    fn discovery_anchors_path_arguments_at_the_start_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let resolve = |start: PathBuf, argument: &str| {
+            let (_, base) = RepositoryLayout::discover_from(start).unwrap();
+            base.subpath(Path::new(argument)).unwrap().to_string()
+        };
+
+        assert_eq!(resolve(nested.clone(), "x.bin"), "a/b/x.bin");
+        assert_eq!(resolve(nested, "../.."), ".");
+        assert_eq!(resolve(dir.path().to_path_buf(), "x.bin"), "x.bin");
+    }
+
+    #[test]
+    fn discovery_inside_repository_infrastructure_anchors_no_relative_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = dir.path().join(".git").join("refs");
+        std::fs::create_dir_all(&refs).unwrap();
+
+        let (layout, base) = RepositoryLayout::discover_from(refs).unwrap();
+        assert_eq!(layout.root_path(), dir.path());
+        assert_eq!(base.working_directory(), None);
+        assert_eq!(
+            base.subpath(Path::new(".")).unwrap_err(),
+            LexicalPathError::WorkingDirectoryNotInWorkTree {
+                directory: ".git/refs".to_owned()
+            }
+        );
+        let absolute = dir.path().join("data").join("a.bin");
+        assert_eq!(base.subpath(&absolute).unwrap().to_string(), "data/a.bin");
     }
 
     #[test]
@@ -384,7 +448,9 @@ mod tests {
             "gitdir: /elsewhere/.git/worktrees/x\n",
         )
         .unwrap();
-        let layout = RepositoryLayout::discover_from(dir.path().to_path_buf()).unwrap();
+        let layout = RepositoryLayout::discover_from(dir.path().to_path_buf())
+            .unwrap()
+            .0;
         assert_eq!(layout.root_path(), dir.path());
     }
 
@@ -395,7 +461,7 @@ mod tests {
         let nested = dir.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join(".git"), "not a gitdir marker").unwrap();
-        let layout = RepositoryLayout::discover_from(nested).unwrap();
+        let layout = RepositoryLayout::discover_from(nested).unwrap().0;
         assert_eq!(layout.root_path(), dir.path());
     }
 

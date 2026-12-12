@@ -2,53 +2,44 @@
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use super::super::repository::repository_access_diagnostic;
-use super::super::{config_load_summary, state_code};
+use super::super::{CACHE_UNAVAILABLE_SUMMARY, cancelled, config_load_summary, state_diagnostic};
 use gat_engine::{
     RepoSnapshotError, RepoSnapshotErrorKind, RepositoryAccessFailureKind, SnapshotFailureKind,
 };
 
 impl From<RepoSnapshotError> for Failure {
     fn from(err: RepoSnapshotError) -> Self {
-        acquisition_failure(err.kind(), err)
+        match acquisition_diagnostic(err.kind()) {
+            Some(diagnostic) => Self::with_source(diagnostic, err),
+            None => Self::internal(err),
+        }
     }
 }
 
-fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> Failure {
-    match kind {
-        RepoSnapshotErrorKind::Cancelled => Failure::with_source(
-            Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled"),
-            err,
+/// The diagnostic for an acquisition failure; `None` for an internal one.
+fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
+    Some(match kind {
+        RepoSnapshotErrorKind::Cancelled => cancelled("Operation cancelled"),
+        RepoSnapshotErrorKind::Repository => Diagnostic::new(
+            ErrorCode::RepositoryUnavailable,
+            "Could not prepare the repository",
         ),
-        RepoSnapshotErrorKind::Repository => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::RepositoryUnavailable,
-                "Could not prepare the repository",
-            ),
-            err,
-        ),
-        RepoSnapshotErrorKind::RepositoryLocked => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked),
-            err,
-        ),
-        RepoSnapshotErrorKind::RepositoryLock(kind) => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::Filesystem(kind)),
-            err,
-        ),
-        RepoSnapshotErrorKind::MountRecovery(kind) => {
-            Failure::with_source(super::super::mount::recovery_diagnostic(kind), err)
+        RepoSnapshotErrorKind::RepositoryLocked => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
         }
-        RepoSnapshotErrorKind::Configuration(scope, kind) => Failure::with_source(
-            super::super::repository::configuration_diagnostic(kind, config_load_summary(scope)),
-            err,
-        ),
-        RepoSnapshotErrorKind::State(kind) => Failure::with_source(
-            Diagnostic::new(state_code(kind), "Could not open Gat's local state"),
-            err,
-        ),
-        RepoSnapshotErrorKind::Lock(kind) => Failure::with_source(
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind)),
-            err,
-        ),
+        RepoSnapshotErrorKind::RepositoryLock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Filesystem(*kind))
+        }
+        RepoSnapshotErrorKind::MountRecovery(kind) => {
+            super::super::mount::recovery_diagnostic(*kind)
+        }
+        RepoSnapshotErrorKind::Configuration(scope, kind) => {
+            super::super::config::configuration_diagnostic(kind, config_load_summary(*scope))
+        }
+        RepoSnapshotErrorKind::State(kind) => state_diagnostic(*kind),
+        RepoSnapshotErrorKind::Lock(kind) => {
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
+        }
         RepoSnapshotErrorKind::Snapshot(kind) => {
             let summary = match kind {
                 SnapshotFailureKind::RemoteConfiguration => {
@@ -58,46 +49,30 @@ fn acquisition_failure(kind: RepoSnapshotErrorKind, err: RepoSnapshotError) -> F
                     "The effective path policy configuration is invalid"
                 }
             };
-            Failure::with_source(Diagnostic::new(ErrorCode::InvalidConfig, summary), err)
+            Diagnostic::new(ErrorCode::InvalidConfig, summary)
         }
-        RepoSnapshotErrorKind::Filesystem(kind) => Failure::with_source(
-            Diagnostic::new(
-                super::super::filesystem_code(kind),
-                "Could not access repository state files",
-            ),
-            err,
+        RepoSnapshotErrorKind::Filesystem(kind) => Diagnostic::new(
+            super::super::filesystem_code(*kind),
+            "Could not access repository state files",
         ),
-        RepoSnapshotErrorKind::Cache => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::CacheUnavailable,
-                "Could not access the local object cache",
-            ),
-            err,
+        RepoSnapshotErrorKind::Cache => {
+            Diagnostic::new(ErrorCode::CacheUnavailable, CACHE_UNAVAILABLE_SUMMARY)
+        }
+        RepoSnapshotErrorKind::InvalidPath => Diagnostic::new(
+            ErrorCode::InvalidPath,
+            "Repository state contains an invalid path",
         ),
-        RepoSnapshotErrorKind::InvalidPath => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::InvalidPath,
-                "Repository state contains an invalid path",
-            ),
-            err,
+        RepoSnapshotErrorKind::InvalidArgument => Diagnostic::new(
+            ErrorCode::InvalidArgumentValue,
+            "Could not resolve the repository selection",
         ),
-        RepoSnapshotErrorKind::InvalidArgument => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "Could not resolve the repository selection",
-            ),
-            err,
-        ),
-        RepoSnapshotErrorKind::Conflict => Failure::with_source(
-            Diagnostic::new(
-                ErrorCode::Conflict,
-                "The desired state changed during snapshot acquisition",
-            )
-            .with_hint(super::super::desired_revision::RERUN_HINT),
-            err,
-        ),
-        RepoSnapshotErrorKind::Internal => Failure::internal(err),
-    }
+        RepoSnapshotErrorKind::Conflict => Diagnostic::new(
+            ErrorCode::Conflict,
+            "The desired state changed during snapshot acquisition",
+        )
+        .with_hint(super::super::desired_revision::RERUN_HINT),
+        RepoSnapshotErrorKind::Internal => return None,
+    })
 }
 
 #[cfg(test)]
@@ -105,8 +80,8 @@ mod tests {
     use super::*;
     use crate::error::map::assert_sentinel_hidden_but_retained;
     use gat_engine::{
-        DesiredRevisionError, MountWorkflowError, RepoError, RepositoryAccessError,
-        RepositoryAccessLockFailureKind as LockFailureKind, RepositoryError,
+        DesiredRevisionError, LockFailureKind, MountWorkflowError, RepoError,
+        RepositoryAccessError, RepositoryError,
     };
     use gat_io::{AtomicError, CacheError, FileStateError, StateStoreError, WorktreePathError};
 
@@ -117,7 +92,7 @@ mod tests {
     }
 
     fn lock_error(kind: LockFailureKind) -> RepoSnapshotError {
-        DesiredRevisionError::Lock(RepositoryAccessError::for_test(
+        DesiredRevisionError::Access(RepositoryAccessError::for_test(
             RepositoryAccessFailureKind::Lock(kind),
             io(std::io::ErrorKind::Other),
         ))
@@ -157,7 +132,7 @@ mod tests {
                 RepositoryError::ConfigLoad {
                     scope: gat_core::config::ConfigScope::Project,
                     source: gat_io::ConfigError::Unreadable {
-                        path: SENTINEL.into(),
+                        path: "repo/gat.yaml".into(),
                         source: io(std::io::ErrorKind::Other),
                     },
                 }
@@ -230,6 +205,18 @@ mod tests {
             assert_eq!(failure.diagnostic().code(), expected);
             assert_sentinel_hidden_but_retained(&failure, SENTINEL);
         }
+    }
+
+    /// A local-state failure reads the same as through sync: per-kind wording.
+    #[test]
+    fn state_failures_share_the_sync_wording() {
+        let failure = Failure::from(RepoSnapshotError::from(StateStoreError::InvalidRow {
+            detail: SENTINEL.into(),
+        }));
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat's local state is corrupted"
+        );
     }
 
     /// A lock failure reads the same through snapshot acquisition as through

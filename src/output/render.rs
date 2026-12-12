@@ -27,6 +27,11 @@ pub fn interrupted(output: &mut Output<'_>) -> Result<(), WriteFailure> {
 /// Stops at the first write failure. Partial output is not rolled back; callers
 /// must never repeat the completed operation to recover from an output failure.
 pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFailure> {
+    render_outcome(output, outcome)?;
+    output.flush_stdout()
+}
+
+fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFailure> {
     match outcome {
         Outcome::Initialized(outcome) => init::render(output, &outcome),
         Outcome::Added(outcome) => tracked::render_added(output, &outcome),
@@ -37,8 +42,8 @@ pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFail
         Outcome::Status(outcome) => tracked::render_status(output, &outcome),
         Outcome::RemoteStatus(outcome) => transfer::render_remote_status(output, &outcome),
         Outcome::Diff(outcome) => tracked::render_diff(output, &outcome),
-        Outcome::ListedFiles { scope, paths } => {
-            tracked::render_listed_files(output, scope, &paths)
+        Outcome::ListedFiles { scope, listing } => {
+            tracked::render_listed_files(output, scope, &listing)
         }
         Outcome::Pushed(outcome) => transfer::render_pushed(output, &outcome),
         Outcome::Fetched {
@@ -231,7 +236,7 @@ mod tests {
                     Outcome::Diff(DiffOutcome::NoChanges {
                         scope,
                         from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),
-                        to: DiffTarget::WorkingTree,
+                        to: DiffTarget::WorkingLock,
                     }),
                     Stream::Stdout,
                 ),
@@ -239,7 +244,7 @@ mod tests {
                     Outcome::Diff(DiffOutcome::Changes {
                         scope,
                         from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),
-                        to: DiffTarget::WorkingTree,
+                        to: DiffTarget::WorkingLock,
                         rows: vec![gat_command::DiffRow {
                             path: GatPath::parse_canonical("data.bin").unwrap(),
                             change: gat_command::DiffChange::Removed,
@@ -251,10 +256,10 @@ mod tests {
                 (
                     Outcome::ListedFiles {
                         scope,
-                        paths: {
+                        listing: {
                             let mut paths = crate::output::ReportPaths::new(false);
                             paths.push(GatPath::parse_canonical("data.bin").unwrap());
-                            paths
+                            crate::output::FileListing::Report(paths)
                         },
                     },
                     Stream::Stdout,

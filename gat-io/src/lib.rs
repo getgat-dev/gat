@@ -453,6 +453,7 @@ mod local_directory;
 mod lock;
 mod remote;
 mod repository_layout;
+mod sql;
 mod state;
 mod worktree;
 
@@ -467,8 +468,8 @@ pub use cache::{
     VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject, object_key_oid, parse_object_key,
 };
 pub use config::{
-    CONFIG_VERSION, ConfigError, ConfigRevision, ConfigStore, ConfigWriteError, ScopedConfigError,
-    ScopedConfigWriteError,
+    CONFIG_VERSION, ConfigDecodeError, ConfigError, ConfigRevision, ConfigStore, ConfigWriteError,
+    ScopedConfigError, ScopedConfigWriteError,
 };
 pub use env::{
     EnvironmentName, InputValueReason, InvocationInputError, InvocationInputs, TemplateResolver,
@@ -502,9 +503,10 @@ pub use remote::{
     FileObjectScan, FileObjectWriter, FileReceiveError, FileUploadError, FileWriteError,
     FileWritePhase, InterpolateError, InvalidFileRemoteReason, OpenRemoteError,
     PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedObjectRead,
-    PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteBackendError,
-    RemoteCapability, RemoteClient, RemoteError, RemoteObject, RemoteObjectLister, RemoteRead,
-    RemoteRequestBudget, TRANSFER_CHUNK_SIZE, initialize_backends,
+    PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteAccessDenial,
+    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteErrorClass,
+    RemoteObject, RemoteObjectLister, RemoteRead, RemoteRequestBudget, RemoteUnavailability,
+    TRANSFER_CHUNK_SIZE, initialize_backends,
 };
 pub use repository_layout::{LayoutError, RepositoryLayout};
 
@@ -515,14 +517,14 @@ pub use git::{
     lock_snapshot_test_support as git_lock_snapshot_test_support, test_support as git_test_support,
 };
 pub use state::{
-    AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
-    DesiredMutationSession, DesiredPathExclusions, DesiredPublicationError, DesiredQuery,
-    DesiredRefresh, DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError,
-    DesiredStateSession, DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow,
-    MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
-    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
-    StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,
-    inspect_database, rebuild_atomically, remove_stale_sidecars,
+    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPathExclusions, DesiredPublicationError, DesiredQuery, DesiredRefresh,
+    DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError, DesiredStateSession,
+    DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
+    MountReplayResult, PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth,
+    StateDatabaseUnreadable, StateMaintenanceError, StateMutation, StateSqlError,
+    StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars, inspect_database,
+    rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
     DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,

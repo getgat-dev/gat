@@ -9,11 +9,21 @@ use gat_engine::Invocation;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut stdout = anstream::AutoStream::auto(std::io::stdout());
+    let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
     let mut stderr = anstream::AutoStream::auto(std::io::stderr());
-    let mut output = output::Output::new(&mut stdout, &mut stderr);
-    refresh_output_layouts(&mut output, false);
-    match run(&mut output) {
+    // Records are data: they bypass the ANSI-stripping presentation stream.
+    let mut records = std::io::stdout();
+    let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
+    let code = report(&mut output);
+    // `Output` flushed every completed rendering pass; bytes still buffered
+    // belong to a failed write, which dropping the buffer would retry.
+    drop(stdout.into_parts());
+    code
+}
+
+fn report(output: &mut output::Output<'_>) -> ExitCode {
+    refresh_output_layouts(output, false);
+    match run(output) {
         Ok(code) => ExitCode::from(code),
         Err(ProcessFailure::Usage(error)) => {
             let (stream, code) = if error.use_stderr() {
@@ -23,15 +33,13 @@ fn main() -> ExitCode {
             };
             match error.print() {
                 Ok(()) => ExitCode::from(code),
-                Err(source) => report_output_failure(
-                    &mut output,
-                    output::WriteFailure { stream, source },
-                    code,
-                ),
+                Err(source) => {
+                    report_output_failure(output, output::WriteFailure { stream, source }, code)
+                }
             }
         }
-        Err(ProcessFailure::Command(failure)) => report_failure(&mut output, &failure),
-        Err(ProcessFailure::Output(error)) => report_output_failure(&mut output, error, 0),
+        Err(ProcessFailure::Command(failure)) => report_failure(output, &failure),
+        Err(ProcessFailure::Output(error)) => report_output_failure(output, error, 0),
     }
 }
 
@@ -146,6 +154,7 @@ fn run_command(
         hook_mode: cli.command.is_git_entrypoint(),
     });
 
+    let offers_integration_hint = app::offers_integration_hint(&cli.command);
     let result = app::run(cli, &context, progress.as_ref());
     // Clear any transient progress UI before emitting notices/rendering the
     // durable outcome or error, so final output never interleaves with (or
@@ -166,5 +175,9 @@ fn run_command(
     let outcome = result?;
     let code = app::exit_code(&outcome);
     output_result(output::render::render(output, outcome))?;
+    // Probed only after success: the command itself may have created the lock.
+    if offers_integration_hint && context.repo.git_integration_missing() {
+        output_result(output::notices::integration_hint(output))?;
+    }
     Ok(code)
 }

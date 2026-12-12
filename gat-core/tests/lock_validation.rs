@@ -40,9 +40,7 @@ fn resident_validation_matches_pairwise_tree_invariants_in_any_order() {
 
 #[test]
 fn ordered_directory_validation_matches_pairwise_conflicts() {
-    use gat_core::lock::{
-        LockDomainError, LockError, validated::validate_no_path_directory_conflicts,
-    };
+    use gat_core::lock::{LockDomainError, LockError, validated::validate_sorted_paths};
     let pool = [
         "a", "a!", "a!/b", "a.b", "a/b", "a/b/c", "a0", "b", "é", "é\n", "é\n/x", "é/x",
     ];
@@ -63,7 +61,7 @@ fn ordered_directory_validation_matches_pairwise_conflicts() {
                 })
                 .map(|descendant| (*ancestor, *descendant))
         });
-        match (validate_no_path_directory_conflicts(&paths), expected) {
+        match (validate_sorted_paths(paths.iter().copied()), expected) {
             (Ok(()), None) => {}
             (
                 Err(LockError::Domain(LockDomainError::DirectoryPrefixConflict {

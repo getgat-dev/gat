@@ -145,8 +145,6 @@ pub enum ProgressActivity {
     DeletingOwnedRows,
     /// Deleting proven-unreferenced remote objects in native batches.
     DeletingRemoteObjects,
-    /// Opening the materialized-state store.
-    OpeningMaterializedState,
     /// Publishing updated desired state.
     PublishingDesiredState,
     /// Recording newly materialized state.
@@ -184,9 +182,7 @@ pub enum ProgressActivity {
     MatchingSourcePath,
     /// Checking a `gat mv` destination for collisions.
     CheckingDestination,
-    /// Loading the materialized-state store (`gat sync`'s own phase,
-    /// distinct from [`ProgressActivity::OpeningMaterializedState`]'s
-    /// `gat add` wording).
+    /// Loading the materialized-state store.
     LoadingMaterializedState,
     /// Loading tracked (`gat.lock`) state.
     LoadingTrackedState,

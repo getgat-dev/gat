@@ -2,7 +2,9 @@
 //! something is shown to the user lives under this module, kept separate
 //! from `commands` (which only returns data) and `app` (which only
 //! dispatches). `progress` is the transient, stderr-only sibling of
-//! `render`'s durable `Outcome` rendering.
+//! `render`'s durable `Outcome` rendering, and `records` is its
+//! machine-readable sibling: unstyled data written past the presentation
+//! stream's filtering.
 
 pub mod error;
 mod flow;
@@ -10,6 +12,7 @@ mod layout;
 mod list;
 pub mod notices;
 pub mod progress;
+mod records;
 pub mod render;
 mod rows;
 mod system;
@@ -17,6 +20,7 @@ mod terminal;
 mod writer;
 
 pub use layout::{OutputLayout, ReportPaths};
+pub use records::{FileListing, RecordFormat};
 pub use writer::{Output, Stream, WriteFailure};
 
 pub(crate) use terminal::help_styles;

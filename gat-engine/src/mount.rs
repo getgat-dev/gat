@@ -1094,7 +1094,7 @@ mod tests {
     fn prepared_source(oid_digit: char) -> (crate::test_harness::TestRepo, PreparedMountSource) {
         let (dir, source) = repository();
         source
-            .save_lock(&Lock {
+            .publish_lock_fixture(&Lock {
                 entries: vec![Entry {
                     path: gp("weights.bin"),
                     oid: Oid::from_hex(&oid_digit.to_string().repeat(64)).unwrap(),

@@ -94,9 +94,9 @@ impl From<MoveError> for Failure {
                         "Preserve the moved files and inspect gat.lock. If the original path is \
                          still tracked, use ",
                     ),
-                    UserLine::authored("`gat rm --cached`").unbroken(),
+                    UserLine::command("gat rm --cached"),
                     UserLine::authored(" for that path, then "),
-                    UserLine::authored("`gat add`").unbroken(),
+                    UserLine::command("gat add"),
                     UserLine::authored(" for the destination to reconcile tracking."),
                 ]));
                 Self::with_source(diagnostic, err)
@@ -120,7 +120,7 @@ impl From<MoveError> for Failure {
                                 "Repeating the original move does not resume metadata cleanup. \
                                  Inspect the moved files and tracking state before running ",
                             ),
-                            UserLine::authored("`gat sync`").unbroken(),
+                            UserLine::command("gat sync"),
                             UserLine::authored("."),
                         ]))
                 })

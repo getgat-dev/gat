@@ -32,29 +32,6 @@ pub(crate) enum SnapshotError {
 
 type Result<T> = std::result::Result<T, SnapshotError>;
 
-pub(crate) struct SnapshotInput {
-    config: Config,
-    cache_root: gat_io::CacheRoot,
-    materialization_strategy: MaterializationStrategy,
-    desired_revision: DesiredRevision,
-}
-
-impl SnapshotInput {
-    pub(crate) const fn new(
-        config: Config,
-        cache_root: gat_io::CacheRoot,
-        materialization_strategy: MaterializationStrategy,
-        desired_revision: DesiredRevision,
-    ) -> Self {
-        Self {
-            config,
-            cache_root,
-            materialization_strategy,
-            desired_revision,
-        }
-    }
-}
-
 /// One coherent, immutable snapshot of repository-level state for an
 /// operation: the effective config, the resolved object-cache capability,
 /// the resolved link/materialization mode, the compiled path policy, the
@@ -70,26 +47,29 @@ pub(crate) struct Snapshot {
     desired_revision: DesiredRevision,
 }
 
-impl Snapshot {
-    /// Builds a snapshot from repository-resolved state for one coherent
-    /// generation. Side-effect free: compiles the remote catalog and path
-    /// policy with no repository access, filesystem writes, remote
+impl crate::repository::Repository {
+    /// Builds a snapshot of `config` for one coherent generation identified
+    /// by `desired_revision`. Side-effect free: resolves the cache location
+    /// and materialization strategy, then compiles the remote catalog and
+    /// path policy with no repository access, filesystem writes, remote
     /// initialization, or other observable side effect. The remote catalog
     /// is compiled before the path policy so an
     /// invalid `remotes.default` (naming a remote absent from
     /// `remotes.by_name`) fails snapshot construction itself, rather than
     /// silently producing an `EffectivePathPolicy` with no compiled
     /// default route.
-    pub(crate) fn new(input: SnapshotInput) -> Result<Self> {
-        let SnapshotInput {
-            config,
-            cache_root,
-            materialization_strategy,
-            desired_revision,
-        } = input;
+    pub(crate) fn snapshot(
+        &self,
+        config: Config,
+        desired_revision: DesiredRevision,
+    ) -> Result<Snapshot> {
+        let cache_root = self.resolved_cache_root_from(&config);
+        let materialization_strategy = config.cache.materialization_strategy();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::record_materialization_strategy_resolution();
         let remotes = RemoteCatalog::from_config(&config.remotes)?;
         let policy = EffectivePathPolicy::from_config(&config, &remotes)?;
-        Ok(Self {
+        Ok(Snapshot {
             config,
             cache_root,
             materialization_strategy,
@@ -98,7 +78,9 @@ impl Snapshot {
             desired_revision,
         })
     }
+}
 
+impl Snapshot {
     pub(crate) const fn config(&self) -> &Config {
         &self.config
     }
@@ -121,13 +103,9 @@ impl Snapshot {
 
     /// The operation's compiled [`RemoteCatalog`]: the sole remote
     /// config/name/id authority, used by
-    /// [`super::remote_session::RemoteSession::open`]/`open_handle` to
-    /// derive both the diagnostic name and endpoint URL for an opened
-    /// [`super::remote_session::RemoteHandle`] from just a
-    /// [`crate::remote_catalog::RemoteId`] -- `RemoteCatalog` itself stores
-    /// each remote's URL alongside
-    /// its name/id (see `RemoteCatalog::url`), so nothing downstream
-    /// needs its own separate clone of
+    /// [`super::remote_session::RemoteSession::open`] to derive a remote's
+    /// endpoint URL from just a [`crate::remote_catalog::RemoteId`], so
+    /// nothing downstream needs its own separate clone of
     /// [`gat_core::config::RemotesConfig`] to build operators.
     pub(crate) const fn remotes_catalog(&self) -> &RemoteCatalog {
         &self.remotes
@@ -148,8 +126,6 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// Purely mechanical: constructing a snapshot from a loaded config must
     /// not perform resource initialization beyond resolving the values
     /// retained by the snapshot.
@@ -163,17 +139,12 @@ mod tests {
         let before_loc = crate::test_support::cache_location_resolutions();
         let before_strategy = crate::test_support::materialization_strategy_resolutions();
         let desired_revision = repo.current_desired_revision().unwrap();
-        let input = repo.snapshot_input(config, desired_revision);
-        let after_input_loc = crate::test_support::cache_location_resolutions();
-        let after_input_strategy = crate::test_support::materialization_strategy_resolutions();
-        let snapshot = Snapshot::new(input).unwrap();
-        let after_new_loc = crate::test_support::cache_location_resolutions();
-        let after_new_strategy = crate::test_support::materialization_strategy_resolutions();
+        let snapshot = repo.snapshot(config, desired_revision).unwrap();
+        let after_loc = crate::test_support::cache_location_resolutions();
+        let after_strategy = crate::test_support::materialization_strategy_resolutions();
 
-        assert_eq!(after_input_loc - before_loc, 1);
-        assert_eq!(after_input_strategy - before_strategy, 1);
-        assert_eq!(after_new_loc - after_input_loc, 0);
-        assert_eq!(after_new_strategy - after_input_strategy, 0);
+        assert_eq!(after_loc - before_loc, 1);
+        assert_eq!(after_strategy - before_strategy, 1);
         // Read-only accessors work and reflect the given config.
         assert_eq!(snapshot.config().mounts.by_name.len(), 0);
         let _ = snapshot.cache_root();

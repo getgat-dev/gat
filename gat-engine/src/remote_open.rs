@@ -19,8 +19,15 @@ pub enum RemoteOpenFailureKind {
     FileOnlyOption,
     DisallowedScheme,
     UnsupportedCapability,
+    /// No usable credentials were found to sign requests (missing,
+    /// malformed, or expired).
+    CredentialsUnavailable,
+    /// The remote or its credential provider refused access.
     PermissionDenied,
     NotFound,
+    /// The remote or its credential provider is throttling requests.
+    RateLimited,
+    /// The remote could not be reached, timed out, or failed transiently.
     Unavailable,
     ReadinessTimedOut {
         budget: std::time::Duration,
@@ -66,12 +73,20 @@ impl RemoteOpenError {
                 RemoteError::UnsupportedCapability { .. } => {
                     RemoteOpenFailureKind::UnsupportedCapability
                 }
-                RemoteError::PermissionDenied { .. } => RemoteOpenFailureKind::PermissionDenied,
+                RemoteError::PermissionDenied { denial, .. } => match denial {
+                    gat_io::RemoteAccessDenial::CredentialsUnavailable => {
+                        RemoteOpenFailureKind::CredentialsUnavailable
+                    }
+                    gat_io::RemoteAccessDenial::Refused => RemoteOpenFailureKind::PermissionDenied,
+                },
                 RemoteError::NotFound { .. } => RemoteOpenFailureKind::NotFound,
                 RemoteError::ReadinessTimedOut { budget } => {
                     RemoteOpenFailureKind::ReadinessTimedOut { budget: *budget }
                 }
-                RemoteError::Unavailable { .. } => RemoteOpenFailureKind::Unavailable,
+                RemoteError::Unavailable { reason, .. } => match reason {
+                    gat_io::RemoteUnavailability::RateLimited => RemoteOpenFailureKind::RateLimited,
+                    gat_io::RemoteUnavailability::Transient => RemoteOpenFailureKind::Unavailable,
+                },
                 RemoteError::OperationFailed { .. }
                 | RemoteError::CleanupTimedOut
                 | RemoteError::PayloadLimitExceeded { .. } => {

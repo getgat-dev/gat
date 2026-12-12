@@ -89,9 +89,9 @@ pub(super) fn render_pushed(
     if missing > 0 {
         hints.push(UserLine::compose([
             UserLine::authored("Objects not in cache; run "),
-            UserLine::authored("`gat add`").unbroken(),
+            UserLine::command("gat add"),
             UserLine::authored(" or "),
-            UserLine::authored("`gat fetch`").unbroken(),
+            UserLine::command("gat fetch"),
             UserLine::authored(" (fetch the selected history first for a historical object)."),
         ]));
     }

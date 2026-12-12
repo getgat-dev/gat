@@ -3,18 +3,12 @@
 use super::super::{Diagnostic, ErrorCode, Failure};
 use super::{filesystem_code, scoped_summary};
 use crate::presentation::UserLine;
-use gat_engine::{
-    RepoError, RepositoryAccessFailureKind, RepositoryAccessLockFailureKind as LockFailureKind,
-    RepositoryError,
-};
+use gat_engine::{LockFailureKind, RepoError, RepositoryAccessFailureKind, RepositoryError};
 
 impl From<RepositoryError> for Failure {
     fn from(err: RepositoryError) -> Self {
         match &err {
-            RepositoryError::Cancelled => Self::expected(Diagnostic::new(
-                ErrorCode::Interrupted,
-                "Operation cancelled",
-            )),
+            RepositoryError::Cancelled => Self::expected(super::cancelled("Operation cancelled")),
             RepositoryError::PendingMountRecovery(source) => Self::with_source(
                 super::mount::recovery_diagnostic(source.recovery_failure_kind()),
                 err,
@@ -50,7 +44,7 @@ impl From<RepositoryError> for Failure {
                     )
                     .with_hint(UserLine::compose([
                         UserLine::authored("Run this from inside a git checkout, or "),
-                        UserLine::authored("`git init`").unbroken(),
+                        UserLine::command("git init"),
                         UserLine::authored(" first."),
                     ])),
             ),
@@ -98,7 +92,7 @@ impl From<RepositoryError> for Failure {
                 Self::with_source(
                     diagnostic.with_hint(UserLine::compose([
                         UserLine::authored("Choose an existing selection with "),
-                        UserLine::authored("`gat selection default`").unbroken(),
+                        UserLine::command("gat selection default"),
                         UserLine::authored(", or unset the dangling default."),
                     ])),
                     err,
@@ -109,11 +103,10 @@ impl From<RepositoryError> for Failure {
                     ErrorCode::InvalidConfig,
                     "The effective route configuration is invalid",
                 )
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat route list`").unbroken(),
-                    UserLine::authored(" to inspect every configured route across all scopes."),
-                ])),
+                .with_hint(UserLine::run_hint(
+                    "gat route list",
+                    " to inspect every configured route across all scopes.",
+                )),
                 err,
             ),
             RepositoryError::ConfigDirectoryCreate { scope, .. } => {
@@ -145,45 +138,16 @@ impl From<RepositoryError> for Failure {
 }
 
 fn config_diagnostic(error: &RepositoryError, summary: UserLine) -> Diagnostic {
-    configuration_diagnostic(error.config_failure_kind(), summary)
-}
-
-pub(super) fn configuration_diagnostic(
-    kind: gat_engine::ConfigAccessFailureKind,
-    summary: UserLine,
-) -> Diagnostic {
-    match kind {
-        gat_engine::ConfigAccessFailureKind::Invalid => {
-            Diagnostic::new(ErrorCode::InvalidConfig, summary)
-        }
-        gat_engine::ConfigAccessFailureKind::Filesystem(kind) => {
-            Diagnostic::new(filesystem_code(kind), summary)
-        }
-        gat_engine::ConfigAccessFailureKind::UnsupportedVersion { found, expected } => {
-            Diagnostic::new(ErrorCode::UnsupportedConfigVersion, summary)
-                .with_detail(UserLine::compose([
-                    UserLine::authored("Found configuration version "),
-                    UserLine::number(i64::from(found)),
-                    UserLine::authored("; this gat supports version "),
-                    UserLine::number(i64::from(expected)),
-                    UserLine::authored("."),
-                ]))
-                .with_hint("Use a gat version compatible with this configuration.")
-        }
-    }
+    super::config::configuration_diagnostic(&error.config_failure_kind(), summary)
 }
 
 impl From<RepoError> for Failure {
     fn from(err: RepoError) -> Self {
         match err {
             RepoError::Config(source) => (*source).into(),
-            RepoError::Lock(source) => {
+            RepoError::Access(source) => {
                 let kind = source.kind();
-                repository_access_failure(kind, RepoError::Lock(source))
-            }
-            RepoError::Atomic(source) => {
-                let kind = source.kind();
-                repository_access_failure(kind, RepoError::Atomic(source))
+                repository_access_failure(kind, RepoError::Access(source))
             }
             RepoError::RemoteConfig(source) => source.into(),
         }
@@ -232,7 +196,7 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
         LockFailureKind::RepairRequired => diagnostic("gat.lock was modified while being read")
             .with_hint(UserLine::compose([
                 UserLine::authored("Run the command again; if this recurs, run "),
-                UserLine::authored("`gat system repair lock`").unbroken(),
+                UserLine::command("gat system repair lock"),
                 UserLine::authored("."),
             ])),
         LockFailureKind::InvalidArgument => diagnostic("Could not resolve a gat.lock pattern"),
@@ -242,10 +206,7 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_engine::{
-        RepositoryAccessError, RepositoryAccessFailureKind,
-        RepositoryAccessLockFailureKind as LockFailureKind,
-    };
+    use gat_engine::{RepositoryAccessError, RepositoryAccessFailureKind};
 
     #[test]
     fn not_repository_maps_to_a_specific_diagnostic_with_an_actionable_hint() {
@@ -293,52 +254,126 @@ mod tests {
         );
     }
 
+    /// The failing file is named and the typed cause explained; the parser's
+    /// own message (which echoes the rejected value) stays technical.
     #[test]
-    fn repository_config_failure_exposes_scope_but_keeps_path_and_parser_text_technical() {
-        const PATH_SENTINEL: &str = "gat-config-path-sentinel";
+    fn repository_config_failure_names_the_file_and_cause_but_keeps_parser_text_technical() {
         const PARSER_SENTINEL: &str = "gat-config-parser-sentinel";
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join(PATH_SENTINEL);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("gat.yaml");
         std::fs::write(
-            root.join("gat.yaml"),
+            &file,
             format!("git:\n  ignore_patterns: {PARSER_SENTINEL}\n"),
         )
         .unwrap();
 
-        let error = ::test_support::repository(&root).load_config().unwrap_err();
+        let error = ::test_support::repository(root.path())
+            .load_config()
+            .unwrap_err();
         let failure = Failure::from(error);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::InvalidConfig);
-        assert!(diagnostic.summary().contains("project"));
-        assert_eq!(diagnostic.subject(), None);
-        let rendered = format!(
-            "{}{}{:?}",
-            diagnostic.summary(),
-            diagnostic.detail().unwrap_or_default(),
+        assert_eq!(diagnostic.summary(), "Could not load the project gat.yaml");
+        assert_eq!(diagnostic.subject(), file.to_str());
+        assert_eq!(
+            diagnostic.detail().as_deref(),
+            Some(
+                "Invalid value for `git.ignore_patterns` at line 2, column 20; expected a list \
+                 of Git ignore patterns."
+            )
+        );
+        assert!(
+            diagnostic.hints()[0].contains("https://getgat.dev/references/configuration"),
+            "{:?}",
             diagnostic.hints()
         );
-        assert!(!rendered.contains(PATH_SENTINEL));
-        assert!(!rendered.contains(PARSER_SENTINEL));
+        super::super::assert_sentinel_hidden_but_retained(&failure, PARSER_SENTINEL);
+    }
 
-        let technical = failure
-            .technical_source()
-            .expect("repository config failure retains its source");
-        let chain = std::iter::successors(
-            Some(technical as &(dyn std::error::Error + 'static)),
-            |error| error.source(),
-        )
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-        assert!(chain.contains(PATH_SENTINEL));
-        assert!(chain.contains(PARSER_SENTINEL));
+    /// Every document problem renders its own typed explanation, whichever
+    /// workflow (direct repository access or snapshot acquisition) hit it.
+    #[test]
+    fn each_config_document_problem_has_specific_wording() {
+        for (text, code, detail) in [
+            (
+                "remotes:\n  origin:\n    urll: s3://x\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `remotes.origin.urll` at line 3, column 5.",
+            ),
+            (
+                "routes:\n  models:\n    path: models\n    remoet: bulk\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `routes.models.remoet` at line 4, column 5.",
+            ),
+            (
+                "cache:\n  materialization_strategy: [teleport]\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `cache.materialization_strategy[0]` at line 2, column 30; \
+                 expected one of reflink, hardlink, symlink, copy.",
+            ),
+            (
+                "foo: 1\n",
+                ErrorCode::InvalidConfig,
+                "Unknown key `foo` at line 1, column 1.",
+            ),
+            (
+                "remotes: [\n",
+                ErrorCode::InvalidConfig,
+                "Invalid YAML syntax at line 2, column 1.",
+            ),
+            (
+                "sync:\n  auto_fetch: sometimes\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `sync.auto_fetch` at line 2, column 15; expected true or false.",
+            ),
+            (
+                "routes:\n  models:\n    path: ../escape\n    remote: origin\n",
+                ErrorCode::InvalidConfig,
+                "Invalid value for `routes.models.path`; expected a relative path.",
+            ),
+            (
+                "version: 7\n",
+                ErrorCode::UnsupportedConfigVersion,
+                "Found configuration version 7; this gat supports version 1.",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("gat.yaml"), text).unwrap();
+            let repository = ::test_support::repository(root.path());
+            for failure in [
+                Failure::from(repository.load_config().unwrap_err()),
+                Failure::from(gat_engine::RepoSnapshotError::from(
+                    repository.load_config().unwrap_err(),
+                )),
+            ] {
+                let diagnostic = failure.diagnostic();
+                assert_eq!(diagnostic.code(), code, "{text:?}");
+                assert_eq!(diagnostic.detail().as_deref(), Some(detail), "{text:?}");
+                assert!(!diagnostic.hints().is_empty(), "{text:?}");
+            }
+        }
+    }
+
+    /// Unknown keys are user-authored text: they render through the key
+    /// constructor, so terminal control sequences cannot reach the output.
+    #[test]
+    fn unknown_key_names_cannot_inject_terminal_control_sequences() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gat.yaml"), "\"evil\\e[31m\\nkey\": 1\n").unwrap();
+        let failure = Failure::from(
+            ::test_support::repository(root.path())
+                .load_config()
+                .unwrap_err(),
+        );
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.starts_with("Unknown key `evil"), "{detail}");
+        assert!(!detail.contains(['\u{1b}', '\n']), "{detail:?}");
     }
 
     #[test]
     fn repo_lock_failure_uses_semantic_diagnostics_and_retains_the_outer_error() {
         const SENTINEL: &str = "sentinel-private-gat-lock-shard";
-        let err = RepoError::Lock(RepositoryAccessError::for_test(
+        let err = RepoError::Access(RepositoryAccessError::for_test(
             RepositoryAccessFailureKind::Lock(LockFailureKind::PermissionDenied),
             std::io::Error::other(SENTINEL),
         ));
@@ -406,7 +441,7 @@ mod access_classification_tests {
             ] {
                 for snapshot in [false, true] {
                     let source = gat_io::ConfigError::Unreadable {
-                        path: "SENTINEL_PRIVATE_PATH".into(),
+                        path: "repo/gat.yaml".into(),
                         source: std::io::Error::new(kind, "SENTINEL_OS"),
                     };
                     let error = if scoped {
@@ -434,10 +469,14 @@ mod access_classification_tests {
         for snapshot in [false, true] {
             let error = RepositoryError::ConfigLoad {
                 scope: ConfigScope::Local,
-                source: gat_io::ConfigError::UnsupportedVersion {
-                    path: "SENTINEL".into(),
-                    found: 99,
-                    expected: 1,
+                source: gat_io::ConfigError::Invalid {
+                    path: "repo/.gat/gat.yaml".into(),
+                    problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
+                        found: 99,
+                        expected: 1,
+                    },
+                    location: None,
+                    source: None,
                 },
             };
             let failure: Failure = if snapshot {
@@ -450,7 +489,7 @@ mod access_classification_tests {
                 ErrorCode::UnsupportedConfigVersion
             );
             assert!(failure.diagnostic().detail().unwrap().contains("99"));
-            assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+            assert_eq!(failure.diagnostic().subject(), Some("repo/.gat/gat.yaml"));
         }
     }
 

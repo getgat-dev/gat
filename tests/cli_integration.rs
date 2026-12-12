@@ -31,6 +31,8 @@ mod environment;
 mod error_leak_adversarial;
 #[path = "cli_integration/lifecycle_notices.rs"]
 mod lifecycle_notices;
+#[path = "cli_integration/path_arguments.rs"]
+mod path_arguments;
 #[path = "cli_integration/process_boundary.rs"]
 mod process_boundary;
 #[path = "cli_integration/release_artifact.rs"]

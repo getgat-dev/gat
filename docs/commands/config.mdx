@@ -86,34 +86,41 @@ Arguments:
           `cache.materialization_strategy`
 
   [VALUES]...
-          New values to set: one for a scalar key, or one positional argument
-          per element for a list-valued key. Omit (and omit `--clear`/`--unset`)
-          to print the current (or default) value
+          New values: one for a scalar key, or one per list element
+
+          A list-valued key takes one positional argument per element. Omit (and
+          omit `--clear`/`--unset`) to print the current (or default) value.
 
 Options:
       --clear
-          Persist an explicit empty list in the selected scope (list-valued keys
-          only). Mutually exclusive with `--unset` and with passing values
+          Persist an explicit empty list (list-valued keys only)
+
+          Writes to the selected scope. Mutually exclusive with `--unset` and
+          with passing values.
 
   -o, --full-output
           Show all rows and complete details
 
       --unset
-          Remove the key from the selected scope and inherit from lower layers
-          or use its built-in default. Mutually exclusive with `--clear` and
-          with passing values
+          Remove the key from the selected scope
+
+          The key then inherits from lower layers or uses its built-in default.
+          Mutually exclusive with `--clear` and with passing values.
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')

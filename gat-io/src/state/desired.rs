@@ -7,6 +7,7 @@ use super::{
     sql_chunk_size_with_shared_binds, sql_placeholders,
 };
 use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard, SparseShardPublish};
+use rusqlite::types::ValueRef;
 
 /// One semantic desired-state removal to apply before publishing the
 /// resulting touched lock shards.
@@ -343,9 +344,9 @@ fn upsert_desired_entries_tx(
         );
         let params = chunk.iter().zip(&shard_bufs).flat_map(|(entry, shard)| {
             [
-                rusqlite::types::ToSqlOutput::from(entry.path.as_str()),
-                rusqlite::types::ToSqlOutput::from(entry.oid.as_bytes().as_slice()),
-                rusqlite::types::ToSqlOutput::from(shard.as_str()),
+                ValueRef::Text(entry.path.as_str().as_bytes()),
+                ValueRef::Blob(entry.oid.as_bytes()),
+                ValueRef::Text(shard.as_str().as_bytes()),
             ]
         });
         tx.prepare_cached(&sql)
@@ -510,12 +511,12 @@ fn query_shard_ids(
     params: impl rusqlite::Params,
     shard_ids: &mut std::collections::BTreeSet<LockShardId>,
 ) -> Result<()> {
-    let rows = stmt
-        .query_map(params, |row| row.get::<_, String>(0))
+    let mut rows = stmt
+        .query(params)
         .state_context("querying desired-shard-id lookup")?;
-    for row in rows {
-        let text = row.state_context("reading desired-shard-id row")?;
-        shard_ids.insert(decode_shard_id(&text, "desired_shard_id")?);
+    while let Some(row) = rows.next().state_context("reading desired-shard-id row")? {
+        let text = super::text_column(row, 0).state_context("reading desired-shard-id row")?;
+        shard_ids.insert(decode_shard_id(text, "desired_shard_id")?);
     }
     Ok(())
 }
@@ -559,14 +560,7 @@ fn desired_rows_by_shard_ids_inner(
                 bufs.iter().map(CanonicalShardIdBuf::as_str),
             ))
             .state_context("querying desired-shard rows")?;
-        // `ORDER BY desired_shard_id, path` means every row sharing one
-        // spelling arrives contiguously: `last_shard` remembers that
-        // spelling next to its already-parsed `LockShardId` so a whole
-        // group is priced as one `parse_canonical` call (plus allocation-
-        // free `LockShardId: PartialEq<str>` comparisons for the rest of
-        // the group) rather than once per row. Reset per chunk since a
-        // new statement's first row always needs its own comparison.
-        let mut last_shard: Option<(String, LockShardId)> = None;
+        let mut decoder = super::ShardIdDecoder::default();
         while let Some(row) = rows.next().state_context("reading desired-shard row")? {
             let raw = row
                 .get_ref(0)
@@ -574,14 +568,7 @@ fn desired_rows_by_shard_ids_inner(
                 .as_str()
                 .map_err(rusqlite::Error::from)
                 .state_context("reading desired-shard row")?;
-            let shard_id = match &last_shard {
-                Some((last_raw, id)) if last_raw == raw => *id,
-                _ => {
-                    let id = decode_shard_id(raw, "desired_shard_id")?;
-                    last_shard = Some((raw.to_string(), id));
-                    id
-                }
-            };
+            let shard_id = decoder.decode(raw)?;
             let path: String = row.get(1).state_context("reading desired-shard row")?;
             let oid = super::blob_column(row, 2).state_context("reading desired-shard row")?;
             rows_by_shard
@@ -673,11 +660,11 @@ where
              WHERE state.desired_oid IS NOT excluded.desired_oid
                 OR state.desired_shard_id IS NOT excluded.desired_shard_id"
         );
-        let params = std::iter::once(rusqlite::types::ToSqlOutput::from(shard_buf.as_str())).chain(
+        let params = std::iter::once(ValueRef::Text(shard_buf.as_str().as_bytes())).chain(
             chunk.iter().flat_map(|(path, oid)| {
                 [
-                    rusqlite::types::ToSqlOutput::from(*path),
-                    rusqlite::types::ToSqlOutput::from(oid.as_bytes().as_slice()),
+                    ValueRef::Text(path.as_bytes()),
+                    ValueRef::Blob(oid.as_bytes()),
                 ]
             }),
         );
@@ -746,16 +733,16 @@ impl StateStore {
         self.desired_write(|desired| {
             let mut touched = std::collections::BTreeSet::new();
             for window in entries.chunks(4096) {
-                let paths: Vec<_> = window
+                let mut paths = window
                     .iter()
                     .filter(|entry| !entry.unchanged_desired())
-                    .map(|entry| entry.entry().path.clone())
-                    .collect();
-                if paths.is_empty() {
+                    .map(|entry| &entry.entry().path)
+                    .peekable();
+                if paths.peek().is_none() {
                     continue;
                 }
                 let existing = desired
-                    .desired_rows(DesiredQuery::exact(&paths))
+                    .desired_rows(DesiredQuery::exact(paths))
                     .map_err(E::from)?;
                 let existing: std::collections::HashMap<_, _> =
                     existing.iter().map(|entry| (&entry.path, entry)).collect();

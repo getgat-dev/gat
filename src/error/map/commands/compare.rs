@@ -32,7 +32,7 @@ impl From<CompareError> for Failure {
                 Self::with_source(history::invalid_lock_snapshot_diagnostic(label), err)
             }
             CompareErrorKind::State(kind) => Self::with_source(
-                comparison_diagnostic(super::super::sync::state_diagnostic(*kind)),
+                comparison_diagnostic(super::super::state_diagnostic(*kind)),
                 err,
             ),
             CompareErrorKind::Lock(kind) => Self::with_source(

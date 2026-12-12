@@ -2,7 +2,7 @@ use gat_command::{
     DefaultRemoteRoute, RemoteRequest, RouteDetails, RouteError, RouteOutcome, RouteRequest,
     remote, route,
 };
-use gat_core::config::{ConfigScope, normalize_route_path};
+use gat_core::config::ConfigScope;
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
@@ -10,9 +10,7 @@ use gat_engine::Repository;
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let temp = test_support_git::empty_git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(temp.path());
     (temp, repo)
 }
 
@@ -25,7 +23,7 @@ fn remote_name(name: &str) -> RemoteName {
 }
 
 fn path(path: &str) -> GatPath {
-    normalize_route_path(path).unwrap()
+    GatPath::normalize(path).unwrap()
 }
 
 fn add_remote(repo: &Repository, name: &str) {

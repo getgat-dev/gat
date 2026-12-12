@@ -38,6 +38,9 @@ pub enum GitLocationError {
 #[derive(Clone)]
 pub struct GitLocation {
     parsed: gix::Url,
+    /// `parsed.path` decoded once at parse time, so a location whose path is
+    /// not a platform path is rejected up front rather than at each use.
+    path: PathBuf,
 }
 
 impl std::fmt::Debug for GitLocation {
@@ -63,8 +66,7 @@ impl GitLocation {
 
     /// Infers Gat's default mount-target basename.
     pub fn repository_name(&self) -> Result<PathBuf, GitLocationError> {
-        let decoded = gix::path::from_bstr(&self.parsed.path);
-        repo_basename(&decoded)
+        repo_basename(&self.path)
             .map(PathBuf::from)
             .ok_or(GitLocationError::NoRepositoryName)
     }
@@ -76,7 +78,10 @@ impl GitLocation {
 /// error because either may contain credentials.
 pub fn parse_location(spec: &GitLocationSpec) -> Result<GitLocation, GitLocationError> {
     let parsed = gix::url::parse(spec.as_location_str()).map_err(|_| GitLocationError::Invalid)?;
-    Ok(GitLocation { parsed })
+    let path = gix::path::from_bstr(&parsed.path)
+        .map_err(|_| GitLocationError::Invalid)?
+        .into_owned();
+    Ok(GitLocation { parsed, path })
 }
 
 /// Semantic stage at which repository cloning failed.
@@ -278,10 +283,9 @@ pub fn prepare_worktree(
     location: &GitLocation,
     interrupt: &AtomicBool,
 ) -> Result<PreparedGitWorktree, PrepareGitWorktreeError> {
-    let source_path = gix::path::from_bstr(&location.parsed.path);
-    check_interrupt(interrupt, &source_path)?;
+    let local = location.path.as_path();
+    check_interrupt(interrupt, local)?;
     if location.kind() == GitLocationKind::LocalPath {
-        let local = source_path.as_ref();
         let root = std::fs::canonicalize(local).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 PrepareGitWorktreeError::LocalSourceMissing {
@@ -355,14 +359,12 @@ impl PreparedBareGitRepository {
     pub fn visit_history_lock_entries<E>(
         &self,
         selection: &gat_core::history::HistorySelection,
-        keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&gat_core::lock::Entry) -> Result<(), E>,
+        visit: impl FnMut(gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid) -> Result<(), E>,
     ) -> Result<super::HistoryStats, E>
     where
         E: From<super::GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        self.reader
-            .visit_history_lock_entries(selection, keep, visit)
+        self.reader.visit_history_lock_entries(selection, visit)
     }
 }
 

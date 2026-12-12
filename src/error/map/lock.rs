@@ -56,7 +56,6 @@ impl From<CoreLockError> for Failure {
         let diagnostic = match &err {
             CoreLockError::Domain(source) => lock_domain_diagnostic(source),
             CoreLockError::LexicalPath(source) => lexical_path_diagnostic(source),
-            CoreLockError::CallbackFailed => return Self::internal(err),
         };
         Self::with_source(diagnostic, err)
     }
@@ -186,18 +185,6 @@ mod tests {
                 .technical_source()
                 .is_some_and(|source| source.downcast_ref::<CoreLockError>().is_some()),
             "the root boundary must retain the complete gat-core lock error"
-        );
-    }
-
-    #[test]
-    fn callback_placeholder_is_classified_as_internal() {
-        let failure: Failure = CoreLockError::CallbackFailed.into();
-
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Internal);
-        assert!(
-            failure
-                .technical_source()
-                .is_some_and(|source| source.downcast_ref::<CoreLockError>().is_some())
         );
     }
 

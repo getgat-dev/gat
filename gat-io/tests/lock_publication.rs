@@ -5,6 +5,9 @@ use gat_core::{
 };
 use gat_io::{LockStore, RepositoryLayout};
 
+mod common;
+use common::publish;
+
 fn lock(paths: &[&str]) -> Lock {
     Lock {
         entries: paths
@@ -30,15 +33,14 @@ fn invalid_publication_preserves_live_lock_across_shapes() {
                 let temp = tempfile::tempdir().unwrap();
                 let layout = RepositoryLayout::at(temp.path().to_path_buf());
                 let valid = lock(&["original"]);
-                LockStore::publish_repository(&layout, &valid, before).unwrap();
-                let error =
-                    LockStore::publish_repository(&layout, &lock(paths), after).unwrap_err();
+                publish(&layout, &valid, before).unwrap();
+                let error = publish(&layout, &lock(paths), after).unwrap_err();
                 assert!(matches!(
                     error,
-                    gat_io::LockError::Domain(
+                    gat_io::DesiredPublicationError::Lock(gat_io::LockError::Domain(
                         gat_io::LockDomainError::DirectoryPrefixConflict { .. }
                             | gat_io::LockDomainError::DuplicatePath { .. }
-                    )
+                    ))
                 ));
                 assert_eq!(LockStore::load_repository(&layout).unwrap(), valid);
                 assert_eq!(temp.path().join("gat.lock").is_file(), before.is_flat());
@@ -65,7 +67,7 @@ fn unordered_valid_paths_roundtrip_across_shapes() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let input = lock(&["a0", "a/b", "a-", "a.b", "ab", "a/child/deep"]);
-        LockStore::publish_repository(&layout, &input, levels).unwrap();
+        publish(&layout, &input, levels).unwrap();
         let mut expected = input;
         expected
             .entries
@@ -81,7 +83,7 @@ fn invalid_repository_publication_does_not_create_a_lock() {
     for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
-        assert!(LockStore::publish_repository(&layout, &lock(&["a", "a/b"]), levels).is_err());
+        assert!(publish(&layout, &lock(&["a", "a/b"]), levels).is_err());
         assert!(!temp.path().join("gat.lock").exists());
     }
 }

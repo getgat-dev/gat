@@ -7,9 +7,10 @@ use std::borrow::Cow;
 
 #[derive(Debug)]
 struct Row {
+    // Logical byte offset in source followed by the decoded escape arena.
+    // Each string fits in isize::MAX, so their offsets fit in usize.
     start: usize,
     len: usize,
-    arena: bool,
     oid: Oid,
 }
 
@@ -153,9 +154,12 @@ impl<'a> ValidatedLockFile<'a> {
                 }
             }
             let row = Row {
-                start: if arena { arena_start } else { start },
+                start: if arena {
+                    result.source.len() + arena_start
+                } else {
+                    start
+                },
                 len: path.len(),
-                arena,
                 oid: Oid::from_bytes(oid),
             };
             result.rows.push(row);
@@ -167,20 +171,18 @@ impl<'a> ValidatedLockFile<'a> {
     }
 
     fn path(&self, row: &Row) -> &str {
-        let text: &str = if row.arena { &self.arena } else { &self.source };
-        &text[row.start..row.start + row.len]
+        if let Some(offset) = row.start.checked_sub(self.source.len()) {
+            &self.arena[offset..offset + row.len]
+        } else {
+            &self.source[row.start..row.start + row.len]
+        }
     }
 
     /// Iterate borrowed semantic rows after complete certification.
     pub fn rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (crate::lexical_path::GatPathRef<'_>, Oid)> + '_ {
-        self.rows.iter().map(|row| {
-            (
-                crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-                row.oid,
-            )
-        })
+        self.rows.iter().map(|row| self.borrow_row(row))
     }
 
     /// Find an exact decoded path in logarithmic time after complete certification.
@@ -190,18 +192,14 @@ impl<'a> ValidatedLockFile<'a> {
             .rows
             .binary_search_by(|row| self.path(row).cmp(path))
             .ok()?;
-        self.row(index)
+        Some(self.borrow_row(&self.rows[index]))
     }
 
-    /// Borrow a certified row by its zero-based index.
-    #[must_use]
-    pub fn row(&self, index: usize) -> Option<(crate::lexical_path::GatPathRef<'_>, Oid)> {
-        self.rows.get(index).map(|row| {
-            (
-                crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-                row.oid,
-            )
-        })
+    fn borrow_row(&self, row: &Row) -> (crate::lexical_path::GatPathRef<'_>, Oid) {
+        (
+            crate::lexical_path::GatPathRef::from_validated(self.path(row)),
+            row.oid,
+        )
     }
 }
 
@@ -364,8 +362,10 @@ mod tests {
         );
         for row in &view.rows {
             let path = view.path(row);
-            assert_eq!(row.arena, path.bytes().any(|b| b < 32));
-            if !row.arena {
+            let escaped = path.bytes().any(|b| b < 32);
+            assert_eq!(row.start >= text.len(), escaped);
+            assert_eq!(view.find(path).unwrap().0.as_str(), path);
+            if !escaped {
                 assert_eq!(path.as_ptr(), text[row.start..].as_ptr());
             }
         }

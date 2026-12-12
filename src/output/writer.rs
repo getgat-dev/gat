@@ -20,13 +20,21 @@ pub struct WriteFailure {
 }
 
 /// Writers borrowed for one rendering pass. No operation is executed here.
-/// Each write is flushed so buffered destination failures reach the caller.
+///
+/// Flushing policy: stderr is flushed after every line. Stdout may be a
+/// buffered writer and is flushed only before the next stderr line or record
+/// batch (so the two streams keep their written order) and at the end of a
+/// rendering pass, so buffered destination failures still reach the caller.
 /// A renderer stops on its first failure, including a broken pipe; the process
-/// boundary decides the exit status. A failed write may leave a partial prefix.
+/// boundary decides the exit status. A failed write may leave a partial prefix;
+/// a later flush never retries it.
 pub struct Output<'a> {
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
+    records: Option<&'a mut dyn Write>,
     layouts: [super::OutputLayout; 2],
+    /// Stdout holds written but unflushed presentation lines.
+    stdout_pending: bool,
 }
 
 impl<'a> Output<'a> {
@@ -34,8 +42,20 @@ impl<'a> Output<'a> {
         Self {
             stdout,
             stderr,
+            records: None,
             layouts: [super::OutputLayout::default(); 2],
+            stdout_pending: false,
         }
+    }
+
+    /// Route machine-readable records to `records` instead of the `stdout`
+    /// writer. The process boundary passes its unfiltered standard output
+    /// here: a presentation filter such as ANSI stripping would alter record
+    /// data (it drops DEL, which is a valid path character).
+    #[must_use]
+    pub fn with_record_stream(mut self, records: &'a mut dyn Write) -> Self {
+        self.records = Some(records);
+        self
     }
 
     /// Set per-stream policies at the process boundary; writers do not inspect terminals.
@@ -62,14 +82,42 @@ impl<'a> Output<'a> {
     }
 
     fn write(&mut self, stream: Stream, args: fmt::Arguments<'_>) -> Result<(), WriteFailure> {
-        let writer = match stream {
-            Stream::Stdout => &mut self.stdout,
-            Stream::Stderr => &mut self.stderr,
-        };
-        writer
-            .write_fmt(args)
-            .and_then(|()| writer.flush())
-            .map_err(|source| WriteFailure { stream, source })
+        match stream {
+            Stream::Stdout => {
+                self.stdout_pending = true;
+                let result = self.stdout.write_fmt(args);
+                self.stdout_result(result)
+            }
+            Stream::Stderr => {
+                self.flush_stdout()?;
+                self.stderr
+                    .write_fmt(args)
+                    .and_then(|()| self.stderr.flush())
+                    .map_err(|source| WriteFailure { stream, source })
+            }
+        }
+    }
+
+    /// Flush presentation lines written to stdout since the last flush.
+    pub(crate) fn flush_stdout(&mut self) -> Result<(), WriteFailure> {
+        if !self.stdout_pending {
+            return Ok(());
+        }
+        let result = self.stdout.flush();
+        self.stdout_result(result)?;
+        self.stdout_pending = false;
+        Ok(())
+    }
+
+    fn stdout_result(&mut self, result: io::Result<()>) -> Result<(), WriteFailure> {
+        result.map_err(|source| {
+            // Abandon stdout: a later flush would retry the failed bytes.
+            self.stdout_pending = false;
+            WriteFailure {
+                stream: Stream::Stdout,
+                source,
+            }
+        })
     }
 
     pub(crate) fn line(
@@ -78,6 +126,26 @@ impl<'a> Output<'a> {
         args: fmt::Arguments<'_>,
     ) -> Result<(), WriteFailure> {
         self.write(stream, format_args!("{args}\n"))
+    }
+
+    /// Write machine-readable records to standard output through one buffered
+    /// pass, bypassing layout: records are data, not presentation.
+    pub(crate) fn stdout_records(
+        &mut self,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), WriteFailure> {
+        self.flush_stdout()?;
+        let destination = self.records.as_deref_mut().unwrap_or(&mut *self.stdout);
+        let mut buffered = io::BufWriter::new(destination);
+        let result = write(&mut buffered).and_then(|()| buffered.flush());
+        if result.is_err() {
+            // Stop at the first failure: dropping the buffer would retry it.
+            drop(buffered.into_parts());
+        }
+        result.map_err(|source| WriteFailure {
+            stream: Stream::Stdout,
+            source,
+        })
     }
 
     pub(crate) fn stderr(&mut self, args: fmt::Arguments<'_>) -> Result<(), WriteFailure> {
@@ -125,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_elements_stop_after_the_first_failed_flush() {
+    fn wrapped_elements_stop_after_the_first_failed_stderr_flush() {
         use crate::output::terminal as ui;
         use crate::presentation::UserLine;
         for kind in 0..3 {
@@ -137,33 +205,84 @@ mod tests {
                 failures: 0,
             };
             let mut unused = Vec::new();
-            let mut output = Output::new(&mut writer, &mut unused);
+            let mut output = Output::new(&mut unused, &mut writer);
             output.set_layouts(
-                crate::output::OutputLayout::bounded(20),
                 crate::output::OutputLayout::default(),
+                crate::output::OutputLayout::bounded(20),
             );
             let text = UserLine::authored("A few files need care before the next sync can start.");
             let result = match kind {
-                0 => ui::list_hint(&mut output, Stream::Stdout, &text),
+                0 => ui::list_hint(&mut output, Stream::Stderr, &text),
                 1 => ui::success_heading(
                     &mut output,
-                    Stream::Stdout,
+                    Stream::Stderr,
                     &UserLine::authored("Sync"),
                     &text,
                 ),
                 _ => ui::fields(
                     &mut output,
-                    Stream::Stdout,
+                    Stream::Stderr,
                     &[(UserLine::authored("Note"), text)],
                 ),
             };
-            assert_eq!(result.unwrap_err().stream, Stream::Stdout);
+            assert_eq!(result.unwrap_err().stream, Stream::Stderr);
             assert_eq!(
                 std::str::from_utf8(&writer.bytes).unwrap().lines().count(),
                 1
             );
             assert!(unused.is_empty());
         }
+    }
+
+    /// Records every non-blank write and every flush of both streams, in order.
+    struct Journal<'a>(&'a std::cell::RefCell<Vec<String>>, &'static str);
+
+    impl Write for Journal<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let text = String::from_utf8_lossy(buf);
+            if !text.trim().is_empty() {
+                self.0
+                    .borrow_mut()
+                    .push(format!("{} {}", self.1, text.trim_end()));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("{} flush", self.1));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdout_is_flushed_only_before_stderr_and_at_the_end_of_a_pass() {
+        let journal = std::cell::RefCell::new(Vec::new());
+        let mut stdout = Journal(&journal, "out");
+        let mut stderr = Journal(&journal, "err");
+        let mut output = Output::new(&mut stdout, &mut stderr);
+        output.line(Stream::Stdout, format_args!("a")).unwrap();
+        output.line(Stream::Stdout, format_args!("b")).unwrap();
+        output.line(Stream::Stderr, format_args!("c")).unwrap();
+        output.line(Stream::Stderr, format_args!("d")).unwrap();
+        crate::output::render::render(&mut output, status()).unwrap();
+        let journal = journal.into_inner();
+        let expected = [
+            "out a",
+            "out b",
+            "out flush",
+            "err c",
+            "err flush",
+            "err d",
+            "err flush",
+        ];
+        assert_eq!(journal[..expected.len()], expected);
+        let pass = &journal[expected.len()..];
+        assert!(pass.len() > 1);
+        assert!(pass.iter().all(|entry| entry.starts_with("out ")));
+        assert_eq!(
+            pass.iter().position(|entry| entry == "out flush"),
+            Some(pass.len() - 1)
+        );
     }
 
     #[test]
@@ -198,6 +317,45 @@ mod tests {
                 );
                 assert!(!mapped.diagnostic().summary().contains("SECRET"));
             }
+        }
+    }
+
+    #[test]
+    fn records_use_their_own_stream_and_report_its_failures_as_stdout() {
+        let mut stdout = Vec::new();
+        let mut records = Vec::new();
+        let mut unused = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut unused).with_record_stream(&mut records);
+        output
+            .stdout_records(|out| out.write_all(b"row\n"))
+            .unwrap();
+        assert_eq!(
+            (stdout.as_slice(), records.as_slice()),
+            (&b""[..], &b"row\n"[..])
+        );
+
+        // Without a dedicated stream, records share the stdout writer.
+        let mut stdout = Vec::new();
+        Output::new(&mut stdout, &mut unused)
+            .stdout_records(|out| out.write_all(b"row\n"))
+            .unwrap();
+        assert_eq!(stdout, b"row\n");
+
+        for fail_flush in [false, true] {
+            let mut writer = FailingWriter {
+                bytes: Vec::new(),
+                remaining: if fail_flush { usize::MAX } else { 0 },
+                kind: io::ErrorKind::BrokenPipe,
+                fail_flush,
+                failures: 0,
+            };
+            let failure = Output::new(&mut Vec::new(), &mut unused)
+                .with_record_stream(&mut writer)
+                .stdout_records(|out| out.write_all(b"row\n"))
+                .unwrap_err();
+            assert_eq!(failure.stream, Stream::Stdout);
+            assert_eq!(failure.source.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.failures, usize::from(!fail_flush));
         }
     }
 
@@ -274,8 +432,18 @@ mod tests {
                 Stream::Stdout => Output::new(&mut writer, &mut unused),
                 Stream::Stderr => Output::new(&mut unused, &mut writer),
             };
-            let failure = output.line(stream, format_args!("safe")).unwrap_err();
+            let failure = match stream {
+                Stream::Stdout => {
+                    output.line(stream, format_args!("safe")).unwrap();
+                    output.flush_stdout().unwrap_err()
+                }
+                Stream::Stderr => output.line(stream, format_args!("safe")).unwrap_err(),
+            };
             assert_eq!(failure.stream, stream);
+            // A failed stdout is abandoned: stderr never retries its flush.
+            if stream == Stream::Stdout {
+                output.line(Stream::Stderr, format_args!("next")).unwrap();
+            }
             assert_eq!(writer.bytes, b"safe\n");
         }
     }

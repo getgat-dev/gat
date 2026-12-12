@@ -12,7 +12,6 @@
 use crate::cache::proof::CachePublication;
 #[cfg(any(test, feature = "test-support"))]
 use crate::cache::proof::CacheState;
-#[cfg(any(test, feature = "test-support"))]
 use crate::file_state::observe_regular_file_no_follow;
 #[cfg(test)]
 use crate::remote::STREAM_BUFFER_SIZE;
@@ -142,15 +141,24 @@ pub type Result<T> = std::result::Result<T, CacheError>;
 
 // Exclusive creation handles concurrent ingests; dropping an unpublished file
 // cleans it up on ordinary error returns. A process crash can leave staging behind.
+// The directory normally exists, so it is only created after a `NotFound`.
 fn create_tmp_file(objects_dir: &Path) -> Result<NamedTempFile> {
-    ensure_cache_directory(objects_dir)?;
-    tempfile::Builder::new()
-        .prefix(TEMP_PREFIX)
-        .tempfile_in(objects_dir)
-        .map_err(|source| CacheError::TempFileUnavailable {
-            path: objects_dir.to_path_buf(),
-            source,
-        })
+    let create = || {
+        tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(objects_dir)
+    };
+    let created = match create() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_cache_directory(objects_dir)?;
+            create()
+        }
+        created => created,
+    };
+    created.map_err(|source| CacheError::TempFileUnavailable {
+        path: objects_dir.to_path_buf(),
+        source,
+    })
 }
 
 /// Ensures `dir` exists, mapping any failure to
@@ -185,7 +193,15 @@ pub fn object_namespace_dir(objects_dir: &Path) -> PathBuf {
 /// [`cache_path_oid`], with no [`gat_core::oid::OidFormatError`] to
 /// propagate.
 pub fn has_object_oid(objects_dir: &Path, oid: &Oid) -> bool {
-    cache_path_oid(objects_dir, oid).exists()
+    object_checker(objects_dir)(oid)
+}
+
+fn object_checker(objects_dir: &Path) -> impl FnMut(&Oid) -> bool + '_ {
+    let mut path = PathBuf::new();
+    move |oid| {
+        super::layout::set_object_path(&mut path, objects_dir, oid);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+    }
 }
 
 /// Proof-free local object-presence capability.
@@ -201,6 +217,11 @@ impl CachePresence {
     #[must_use]
     pub fn contains(&self, oid: &Oid) -> bool {
         has_object_oid(&self.root.objects_dir, oid)
+    }
+
+    /// Reuse path storage across independent checks on one worker.
+    pub fn checker(&self) -> impl FnMut(&Oid) -> bool + '_ {
+        object_checker(&self.root.objects_dir)
     }
 
     /// Fallible, proof-free inspection for add. Only regular objects qualify.
@@ -492,7 +513,9 @@ fn ingest_file_safe_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTemp
 /// gap for speed.
 fn ingest_file_hybrid_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
     let tmp = create_tmp_file(objects_dir)?;
-    let before = source_fingerprint(path);
+    // A no-follow size + mtime observation before and after the concurrent
+    // copy+hash; a missing or non-regular observation counts as changed.
+    let before = observe_regular_file_no_follow(path);
     let (copy_result, hash_result) = rayon::join(
         || std::fs::copy(path, tmp.path()),
         || -> std::io::Result<blake3::Hash> {
@@ -503,22 +526,16 @@ fn ingest_file_hybrid_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTe
     );
     let size = copy_result.map_err(|source| source_unreadable(path, source))?;
     sync_staged(&tmp)?;
-    let oid = if before.is_some() && before == source_fingerprint(path) {
+    let unchanged = before
+        .zip(observe_regular_file_no_follow(path))
+        .is_some_and(|(before, after)| after.matches(&before));
+    let oid = if unchanged {
         let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
         Oid::from_bytes(*hash.as_bytes())
     } else {
         hash_file_oid(tmp.path())?
     };
     Ok((tmp, oid, size))
-}
-
-/// A source file's size + mtime, compared before and after a concurrent
-/// copy+hash to detect (heuristically) whether it changed mid-operation.
-/// `None` if the metadata couldn't be read (treated as "changed").
-fn source_fingerprint(path: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let m = std::fs::metadata(path).ok()?;
-    let modified = m.modified().ok()?;
-    Some((m.len(), modified))
 }
 
 /// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
@@ -1226,11 +1243,29 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         let pointer = ingest(&objects_dir, Cursor::new(b"hello world")).unwrap();
-        assert!(has_object_oid(&objects_dir, &pointer.oid));
-        assert!(!has_object_oid(
-            &objects_dir,
-            &Oid::from_hex(&"0".repeat(64)).unwrap()
-        ));
+        let mut check = object_checker(&objects_dir);
+        assert!(check(&pointer.oid));
+        assert!(!check(&Oid::from_bytes([0; 32])));
+        assert!(check(&pointer.oid));
+    }
+
+    #[test]
+    fn has_object_rejects_a_non_regular_cache_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let objects_dir = tmp.path().join("objects");
+        let oid = Oid::from_hex(&"ab".repeat(32)).unwrap();
+        let path = cache_path_oid(&objects_dir, &oid);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(!has_object_oid(&objects_dir, &oid));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&path).unwrap();
+            let target = tmp.path().join("target");
+            std::fs::write(&target, b"bytes").unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(!has_object_oid(&objects_dir, &oid));
+        }
     }
 
     #[test]
@@ -1787,12 +1822,12 @@ mod tests {
         named.write_all(content).unwrap();
         named.as_file_mut().sync_all().unwrap();
 
-        let ingested = with_exclusive_hash_file_call_count(|| {
-            finalize_tmp(&objects_dir, named, oid, content.len() as u64)
-        })
-        .unwrap();
-        assert_eq!(ingested.oid, oid);
-        assert_eq!(hash_file_call_count(), 0);
+        let (ingested, hashes) = with_exclusive_hash_file_call_count(|| {
+            let ingested = finalize_tmp(&objects_dir, named, oid, content.len() as u64);
+            (ingested, hash_file_call_count())
+        });
+        assert_eq!(ingested.unwrap().oid, oid);
+        assert_eq!(hashes, 0);
 
         let state = CacheState::open_for_test(&objects_dir);
         let proof = state
@@ -1977,24 +2012,26 @@ mod tests {
     }
 
     #[test]
-    fn source_fingerprint_detects_size_and_mtime_changes() {
+    #[cfg(unix)]
+    fn ingest_file_hybrid_rehashes_the_copy_when_the_source_is_a_symlink() {
+        // A symlinked source carries no no-follow observation, so the
+        // concurrent hash-of-source is never trusted.
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("f.bin");
-        std::fs::write(&path, b"one").unwrap();
-        let before = source_fingerprint(&path);
-        assert!(before.is_some());
+        let objects_dir = tmp.path().join("objects");
+        let target = tmp.path().join("target.bin");
+        std::fs::write(&target, b"linked content").unwrap();
+        let src = tmp.path().join("src.bin");
+        std::os::unix::fs::symlink(&target, &src).unwrap();
 
-        // identical re-read is stable
-        assert_eq!(before, source_fingerprint(&path));
-
-        // a size change is always caught, regardless of mtime resolution
-        std::fs::write(&path, b"a different length").unwrap();
-        let after = source_fingerprint(&path);
-        assert_ne!(before, after, "size change must be detected");
-
-        // a missing source can never be trusted
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(source_fingerprint(&path), None);
+        let (ingested, hashes) = with_exclusive_hash_file_call_count(|| {
+            let ingested = ingest_file(&objects_dir, &src, IngestStrategy::Hybrid).unwrap();
+            (ingested, hash_file_call_count())
+        });
+        assert_eq!(hashes, 1);
+        assert_eq!(
+            ingested.oid,
+            Oid::from_bytes(*blake3::hash(b"linked content").as_bytes())
+        );
     }
 
     #[test]
@@ -2048,7 +2085,7 @@ mod tests {
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
         assert_eq!(
-            materialize(&obj, &dest, &"copy".parse().unwrap()).unwrap(),
+            materialize(&obj, &dest, &MaterializationMode::Copy.into()).unwrap(),
             Materialized::Created
         );
         assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
@@ -2066,7 +2103,7 @@ mod tests {
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
         assert_eq!(
-            materialize(&obj, &dest, &"copy".parse().unwrap()).unwrap(),
+            materialize(&obj, &dest, &MaterializationMode::Copy.into()).unwrap(),
             Materialized::Created
         );
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
@@ -2083,7 +2120,7 @@ mod tests {
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
         assert_eq!(
-            materialize(&obj, &dest, &"hardlink".parse().unwrap()).unwrap(),
+            materialize(&obj, &dest, &MaterializationMode::Hardlink.into()).unwrap(),
             Materialized::Created
         );
         assert_eq!(
@@ -2101,7 +2138,7 @@ mod tests {
         protect(&obj).unwrap();
         let dest = tmp.path().join("dest");
         assert_eq!(
-            materialize(&obj, &dest, &"symlink".parse().unwrap()).unwrap(),
+            materialize(&obj, &dest, &MaterializationMode::Symlink.into()).unwrap(),
             Materialized::Created
         );
         assert_eq!(std::fs::read_link(&dest).unwrap(), obj);

@@ -10,9 +10,6 @@ use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
-/// Deprecated spelling accepted for [`SettingKey::GitIgnorePatterns`].
-const IGNORE_PATTERNS_ALIAS: &str = "git.exclude_patterns";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigAction {
     Get,
@@ -26,27 +23,15 @@ pub struct ConfigRequest {
     key: SettingKey,
     action: ConfigAction,
     scope: ConfigScope,
-    alias: bool,
 }
 
 impl ConfigRequest {
     #[must_use]
     pub const fn new(key: SettingKey, action: ConfigAction, scope: ConfigScope) -> Self {
-        Self {
-            key,
-            action,
-            scope,
-            alias: false,
-        }
+        Self { key, action, scope }
     }
     pub fn from_raw(key: String, action: ConfigAction, scope: ConfigScope) -> Result<Self> {
-        let alias = key == IGNORE_PATTERNS_ALIAS;
-        let parsed = if alias {
-            Some(SettingKey::GitIgnorePatterns)
-        } else {
-            SettingKey::parse(&key)
-        };
-        let Some(key_value) = parsed else {
+        let Some(key_value) = SettingKey::parse(&key) else {
             if let Some(resource) = ConfigResource::from_key(&key) {
                 return Err(ConfigError::ManagedResource {
                     key,
@@ -60,7 +45,6 @@ impl ConfigRequest {
             key: key_value,
             action,
             scope,
-            alias,
         })
     }
 }
@@ -158,12 +142,6 @@ pub fn config(
     use gat_core::settings::SettingChange;
     validate_action(request.key, &request.action)?;
     let key = request.key;
-    if request.alias {
-        observe(Surface::ConfigAlias {
-            canonical: key.as_str(),
-            alias: IGNORE_PATTERNS_ALIAS,
-        });
-    }
     let (value, source) = match &request.action {
         ConfigAction::Get => repo.read_setting(key)?,
         ConfigAction::Set(values) => {
@@ -347,37 +325,5 @@ mod tests {
         .unwrap();
 
         assert_eq!(gat_engine::test_support::config_loads() - before, 1);
-    }
-
-    #[test]
-    fn deprecated_ignore_alias_persists_and_reports_the_canonical_key() {
-        let (_temp, repo) = repository();
-        let aliases = std::cell::Cell::new(0);
-        let outcome = config(
-            &repo,
-            request(
-                "git.exclude_patterns",
-                ConfigAction::Set(vec!["*.bin".to_string()]),
-            ),
-            &|surface| {
-                if matches!(surface, Surface::ConfigAlias { .. }) {
-                    aliases.set(aliases.get() + 1);
-                }
-            },
-        )
-        .unwrap();
-
-        assert_eq!(aliases.get(), 1);
-        assert!(matches!(
-            outcome,
-            ConfigOutcome::SetList {
-                key: SettingKey::GitIgnorePatterns,
-                ..
-            }
-        ));
-        assert_eq!(
-            repo.load_config().unwrap().git.effective_ignore_patterns()[0].as_str(),
-            "*.bin"
-        );
     }
 }

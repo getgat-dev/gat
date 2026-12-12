@@ -17,7 +17,8 @@ use super::in_flight::InFlight;
 use super::presence::{PresenceGroups, PresenceProbeError, RemotePresenceError, presence_stream};
 use super::spawned::Spawned;
 use super::upload::{
-    ExecutedUpload, PreparedUpload, UploadError, cache_error_kind, execute_upload, worker_error,
+    ExecutedUpload, PreparedUpload, UploadError, WorkerError, cache_error_kind, execute_upload,
+    worker_error,
 };
 use super::{RemotePresenceObligation, Routing, TransferServices};
 use crate::ProgressUpdates;
@@ -25,12 +26,14 @@ use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
 use crate::remote_executor::RemoteExecutor;
-use crate::remote_session::RemoteHandle;
 use futures::StreamExt;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
-use gat_io::{CacheError, CompletedCacheVerification, VerifiedCacheEntry, VerifiedCacheObject};
+use gat_io::{
+    CacheError, CompletedCacheVerification, RemoteClient, RemoteError, VerifiedCacheEntry,
+    VerifiedCacheObject,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const VERIFICATION_BATCH_SIZE: usize = 128;
@@ -517,6 +520,10 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     }
 
     fn register_verification(&mut self, oid: Oid, index: usize) {
+        // An already started probe may finish after an earlier failure.
+        if self.error.excludes(index) {
+            return;
+        }
         match self.verification.entry(oid) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(WaitingObligations::new(index));
@@ -537,6 +544,11 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
             // Only a newly earlier failure changes eligibility. Do not rescan
             // every queue on every successful admission.
             self.presence_groups.retain_before(index);
+            let verification = &mut self.verification;
+            self.pending_verification
+                .retain(|oid| Self::keep_eligible(verification, *oid, index));
+            self.single_verification
+                .retain(|oid| Self::keep_eligible(verification, *oid, index));
             self.scheduled.retain(|position| {
                 let (id, queue) = &mut self.queues[*position];
                 queue.presence.retain(|pending| *pending < index);
@@ -555,13 +567,6 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     fn start_verification_batch(&mut self) -> Option<Vec<Oid>> {
         if self.active_verifications == MAX_ACTIVE_VERIFICATIONS {
             return None;
-        }
-        if let Some(frontier) = self.error.frontier() {
-            let verification = &mut self.verification;
-            self.pending_verification
-                .retain(|oid| Self::keep_eligible(verification, *oid, frontier));
-            self.single_verification
-                .retain(|oid| Self::keep_eligible(verification, *oid, frontier));
         }
         if let Some(oid) = self.single_verification.pop_front() {
             self.active_verifications += 1;
@@ -601,13 +606,18 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
         self.single_verification.extend(retries);
     }
 
-    fn retry_earlier_verification(&mut self, oids: Vec<Oid>, error_index: usize) {
+    fn retry_earlier_verification(&mut self, oids: Vec<Oid>) {
         // A failed batch has no committed results. Its earlier obligations
         // must resolve before the final semantic error can be selected.
+        // A different batch may already have failed at an earlier index.
+        let frontier = self
+            .error
+            .frontier()
+            .expect("verification failure recorded");
         let verification = &mut self.verification;
         self.pending_verification.extend(
             oids.into_iter()
-                .filter(|oid| Self::keep_eligible(verification, *oid, error_index)),
+                .filter(|oid| Self::keep_eligible(verification, *oid, frontier)),
         );
     }
 
@@ -679,11 +689,25 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     }
 }
 
+impl<W: Send + 'static> Spawned<RemoteCompletion<W>> {
+    fn spawn_presence(
+        &mut self,
+        executor: &RemoteExecutor,
+        client: &RemoteClient,
+        entries: Vec<super::presence::AdmittedPresence>,
+    ) {
+        self.spawn_stream(
+            presence_stream(executor.clone(), client.clone(), entries)
+                .map(|(index, result)| RemoteCompletion::Presence { index, result }),
+        );
+    }
+}
+
 /// One operation's long-lived presence pipeline: the services it drives,
-/// remote handles opened on first use, and every spawned request.
+/// the clients of remotes opened so far, and every spawned request.
 struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
     services: TransferServices<'op>,
-    handles: BTreeMap<RemoteId, RemoteHandle>,
+    clients: BTreeMap<RemoteId, RemoteClient>,
     state: PipelineState<T, M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
     progress: ProgressUpdates,
@@ -694,7 +718,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
         Self {
             services,
-            handles: BTreeMap::new(),
+            clients: BTreeMap::new(),
             state: PipelineState::default(),
             spawned: Spawned::default(),
             progress,
@@ -725,25 +749,20 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         Ok(())
     }
 
-    /// Validates the obligation's remote and opens its handle on first use,
+    /// Validates the obligation's remote and opens its client on first use,
     /// attributing a failure to the obligation that needed it. Opening runs
     /// on the coordinator: a readiness check blocks on the runtime.
     fn open_remote(&mut self, index: usize) -> Result<(), RemotePresenceError> {
         let obligation = self.state.in_flight.get(index);
         let remote = obligation.resolved_remote();
         self.services.validate_remote(remote)?;
-        let std::collections::btree_map::Entry::Vacant(entry) = self.handles.entry(remote.id())
+        let std::collections::btree_map::Entry::Vacant(entry) = self.clients.entry(remote.id())
         else {
             return Ok(());
         };
-        let handle = self
+        let client = self
             .services
-            .remotes
-            .open_handle(
-                self.services.remotes_catalog,
-                remote.id(),
-                Some(self.progress.task()),
-            )
+            .open_remote(remote.id(), self.progress.task())
             .map_err(|source| {
                 RemotePresenceError::remote_open(
                     self.services.remotes_catalog,
@@ -752,7 +771,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                     source,
                 )
             })?;
-        entry.insert(handle);
+        entry.insert(client);
         Ok(())
     }
 
@@ -777,7 +796,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn conclude(&mut self, retired: &mut impl FnMut(T, M::Status)) -> Result<(), M::Error> {
         self.drain(retired);
         if self.stopping() {
-            return Err(self.stop(retired));
+            return Err(self.state.error.take_or(M::cancelled));
         }
         assert_eq!(
             self.state.in_flight.len(),
@@ -805,7 +824,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                 // This pipeline is its operation's only transfer coordinator
                 // and admission never refuses work while nothing is held, so
                 // with nothing running every queued request was just started.
-                debug_assert!(
+                assert!(
                     self.stopping()
                         || (self.state.queues.iter().all(|(_, queue)| queue.is_empty())
                             && !self.state.presence_groups.has_buffered()),
@@ -843,31 +862,24 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                     lease,
                 } => {
                     let oid = self.state.in_flight.get(index).oid();
-                    let limit = self.handles[&remote_id].client().presence_batch_limit();
+                    let limit = self.clients[&remote_id].presence_batch_limit();
                     if let Some(group) =
                         self.state
                             .presence_groups
                             .push(remote_id, limit, (index, oid, lease))
                     {
-                        self.spawn_presence(remote_id, group);
+                        self.spawned
+                            .spawn_presence(executor, &self.clients[&remote_id], group);
                     }
                 }
             }
         }
         // Obligations arrive one at a time; a partial batch starts only once
         // its remote has no started probe, so batches fill while one runs.
-        let idle: Vec<_> = self.state.presence_groups.start_idle().collect();
-        for (id, group) in idle {
-            self.spawn_presence(id, group);
+        for (id, entries) in self.state.presence_groups.start_idle() {
+            self.spawned
+                .spawn_presence(executor, &self.clients[&id], entries);
         }
-    }
-
-    fn spawn_presence(&mut self, id: RemoteId, entries: Vec<super::presence::AdmittedPresence>) {
-        let client = self.handles[&id].client().clone();
-        self.spawned.spawn_stream(
-            presence_stream(self.services.remote_executor.clone(), client, entries)
-                .map(|(index, result)| RemoteCompletion::Presence { index, result }),
-        );
     }
 
     fn process(&mut self, completion: RemoteCompletion<M::Work>) {
@@ -935,7 +947,7 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
             error_index,
             PublishError::Upload(cache_verification_error(path, source)),
         );
-        self.state.retry_earlier_verification(oids, error_index);
+        self.state.retry_earlier_verification(oids);
     }
 
     fn apply_verified_batch(&mut self, oids: Vec<Oid>, verified: Vec<VerifiedCacheEntry>) {
@@ -949,7 +961,17 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
             let status = match verification {
                 VerifiedCacheEntry::Valid(source) => {
                     for &index in waiting.iter() {
-                        enqueue_upload(&mut self.state, &self.handles, index, source.clone());
+                        if let Err(source) =
+                            enqueue_upload(&mut self.state, &self.clients, index, source.clone())
+                        {
+                            let error = worker_error(
+                                self.services.remotes_catalog,
+                                self.services.policy,
+                                self.state.in_flight.get(index),
+                                WorkerError::WriterOpen(source),
+                            );
+                            self.state.record_error(index, PublishError::Upload(error));
+                        }
                     }
                     continue;
                 }
@@ -963,18 +985,20 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
     }
 }
 
+/// Queues `index`'s upload on its remote unless an earlier failure excludes
+/// it. A remote that cannot prepare the write fails it without queueing.
 fn enqueue_upload<T: RemotePresenceObligation>(
     state: &mut PipelineState<T, Publish>,
-    handles: &BTreeMap<RemoteId, RemoteHandle>,
+    clients: &BTreeMap<RemoteId, RemoteClient>,
     index: usize,
     source: VerifiedCacheObject,
-) {
+) -> Result<(), RemoteError> {
     if state.error.excludes(index) {
-        return;
+        return Ok(());
     }
     let object = state.in_flight.get(index);
     let id = object.resolved_remote().id();
-    let upload = PreparedUpload::new(object.oid(), handles[&id].client(), source, index);
+    let upload = PreparedUpload::new(object.oid(), &clients[&id], source, index)?;
     let position = state.positions[&id];
     let queue = &mut state.queues[position].1;
     if queue.is_empty() {
@@ -985,6 +1009,7 @@ fn enqueue_upload<T: RemotePresenceObligation>(
         buffer_bytes: upload.buffer_bytes(),
         upload,
     });
+    Ok(())
 }
 
 fn cache_verification_error(path: GatPath, source: CacheVerificationError) -> UploadError {
@@ -1216,6 +1241,30 @@ mod tests {
     }
 
     #[test]
+    fn earlier_failure_prunes_pending_work_and_late_completions() {
+        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let oid = |tag| Oid::from_bytes([tag; 32]);
+        let error = || PublishError::Upload(UploadError::Cancelled);
+        state.register_verification(oid(1), 1);
+        state.register_verification(oid(4), 4);
+        let running = state.start_verification_batch().unwrap();
+        state.register_verification(oid(5), 5);
+        let retry = state.start_verification_batch().unwrap();
+        state.finish_verification_batch();
+        state.retry_singly(retry);
+        state.register_verification(oid(6), 6);
+        state.record_error(3, error());
+        assert!(state.pending_verification.is_empty());
+        assert!(state.single_verification.is_empty());
+        state.register_verification(oid(7), 7);
+        state.finish_verification_batch();
+        state.record_error(4, error());
+        state.retry_earlier_verification(running);
+        assert_eq!(state.verification.len(), 1);
+        assert_eq!(state.start_verification_batch(), Some(vec![oid(1)]));
+    }
+
+    #[test]
     fn an_oid_dropped_from_a_failed_batch_is_verified_again_for_an_earlier_obligation() {
         let mut state = PipelineState::<PublishObject, Publish>::default();
         let error = || PublishError::Upload(UploadError::Cancelled);
@@ -1225,7 +1274,7 @@ mod tests {
         let batch = state.start_verification_batch().unwrap();
         state.finish_verification_batch();
         state.record_error(3, error());
-        state.retry_earlier_verification(batch, 3);
+        state.retry_earlier_verification(batch);
         assert_eq!(state.start_verification_batch(), None);
         state.register_verification(later, 2);
         assert_eq!(state.start_verification_batch(), Some(vec![later]));
@@ -1296,9 +1345,9 @@ mod tests {
             crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b"]);
         let [a, b] = [handles[0].id(), handles[1].id()];
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
-        let handles: BTreeMap<_, _> = handles
+        let clients: BTreeMap<_, _> = handles
             .into_iter()
-            .map(|handle| (handle.id(), handle))
+            .map(|handle| (handle.id(), handle.client().clone()))
             .collect();
         let cache_dir = tempfile::tempdir().unwrap();
         let cache_root =
@@ -1324,7 +1373,7 @@ mod tests {
         objects[0].oid = ingested.oid;
         let mut state = admitted_state(&objects);
         state.queues[0].1.presence.clear();
-        enqueue_upload(&mut state, &handles, 0, source);
+        enqueue_upload(&mut state, &clients, 0, source).unwrap();
 
         // Remote `a` is saturated, so its queued upload waits for admission
         // and owns the next opportunity once `a` has room again.
@@ -1375,7 +1424,7 @@ mod tests {
         let cache = cache_root.open_client();
         let (_remotes, handles) = crate::remote_session::test_support::open_handles(&["a"]);
         let remote = handles[0].id();
-        let handles = BTreeMap::from([(remote, handles[0].clone())]);
+        let clients = BTreeMap::from([(remote, handles[0].client().clone())]);
         let objects = (0..3)
             .map(|tag| {
                 let (ingested, _) = cache_root
@@ -1404,7 +1453,7 @@ mod tests {
             let VerifiedCacheEntry::Valid(source) = source else {
                 panic!("fixture source must be verified");
             };
-            enqueue_upload(&mut state, &handles, index, source);
+            enqueue_upload(&mut state, &clients, index, source).unwrap();
         }
         let ready = &state.queues[state.positions[&remote]].1.uploads;
         assert_eq!(ready.len(), 1);
@@ -1419,9 +1468,9 @@ mod tests {
             crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b", "c"]);
         let [a, b, c] = [handles[0].id(), handles[1].id(), handles[2].id()];
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
-        let handles = handles
+        let clients = handles
             .into_iter()
-            .map(|handle| (handle.id(), handle))
+            .map(|handle| (handle.id(), handle.client().clone()))
             .collect();
         let cache_dir = tempfile::tempdir().unwrap();
         let cache_root =
@@ -1459,7 +1508,7 @@ mod tests {
         }
         let b_position = state.positions[&b];
         assert!(!state.scheduled.contains(&b_position));
-        enqueue_upload(&mut state, &handles, 1, source);
+        enqueue_upload(&mut state, &clients, 1, source).unwrap();
         assert!(state.scheduled.contains(&b_position));
 
         for index in [2, 3] {
@@ -1521,10 +1570,7 @@ mod tests {
             for index in order {
                 state.record_error(index, error());
             }
-            state.retry_earlier_verification(
-                vec![objects[2].oid, objects[1].oid, objects[0].oid],
-                2,
-            );
+            state.retry_earlier_verification(vec![objects[2].oid, objects[1].oid, objects[0].oid]);
             let retry = state.start_verification_batch().unwrap();
             assert_eq!(retry, [objects[1].oid, objects[0].oid]);
             assert_eq!(state.verification_error_index(&retry), 0);
@@ -1532,7 +1578,7 @@ mod tests {
             // still needs verification, even though it completed presence last.
             state.finish_verification_batch();
             state.record_error(1, error());
-            state.retry_earlier_verification(retry, 1);
+            state.retry_earlier_verification(retry);
             assert_eq!(state.start_verification_batch(), Some(vec![objects[0].oid]));
             state.finish_verification_batch();
             state.record_error(0, error());

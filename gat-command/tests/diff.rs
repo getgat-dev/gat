@@ -45,7 +45,7 @@ fn working_diff(
     run_diff(
         repo,
         revision(from),
-        DiffTarget::WorkingTree,
+        DiffTarget::WorkingLock,
         selection,
         &NoopProgress,
     )
@@ -77,7 +77,7 @@ fn diff_reports_an_unresolvable_revision_as_a_revision_error() {
     let error = run_diff(
         &repo,
         revision("this-revision-does-not-exist"),
-        DiffTarget::WorkingTree,
+        DiffTarget::WorkingLock,
         Selection::root(),
         &progress,
     )
@@ -130,7 +130,7 @@ fn revision_to_working_tree_diff_reports_loading_then_comparison() {
     run_diff(
         &repo,
         revision("HEAD"),
-        DiffTarget::WorkingTree,
+        DiffTarget::WorkingLock,
         Selection::root(),
         &progress,
     )
@@ -167,7 +167,7 @@ fn diff_with_no_args_compares_head_against_the_working_tree() {
         panic!("expected changes");
     };
     assert_eq!(from.as_str(), "HEAD");
-    assert_eq!(to, DiffTarget::WorkingTree);
+    assert_eq!(to, DiffTarget::WorkingLock);
     assert_eq!(rows.len(), 2);
     let mut paths = rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>();
     paths.sort_unstable();
@@ -209,7 +209,7 @@ fn diff_reports_no_changes_when_revision_matches_the_working_tree() {
         DiffOutcome::NoChanges {
             scope: gat_command::SelectionScope::Unrestricted,
             from: revision("HEAD"),
-            to: DiffTarget::WorkingTree,
+            to: DiffTarget::WorkingLock,
         }
     );
 }
@@ -265,7 +265,7 @@ fn diff_with_one_revision_compares_it_against_the_working_tree() {
         panic!("expected changes");
     };
     assert_eq!(from.as_str(), "v1");
-    assert_eq!(to, DiffTarget::WorkingTree);
+    assert_eq!(to, DiffTarget::WorkingLock);
     assert_eq!(rows.len(), 1);
     assert!(matches!(rows[0].change, DiffChange::Modified { .. }));
 }
@@ -304,7 +304,7 @@ fn diff_with_nonexistent_path_scope_reports_no_changes() {
         DiffOutcome::NoChanges {
             scope: gat_command::SelectionScope::Explicit,
             from: revision("HEAD"),
-            to: DiffTarget::WorkingTree,
+            to: DiffTarget::WorkingLock,
         }
     );
 }

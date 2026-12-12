@@ -187,8 +187,7 @@ mod tests {
         let error = repo
             .visit_history_lock_entries::<Box<dyn std::error::Error + Send + Sync>>(
                 &gat_core::history::HistorySelection::conservative_default(),
-                |_| true,
-                |_| Ok(()),
+                |_, _| Ok(()),
             )
             .unwrap_err()
             .downcast::<HistoryError>()

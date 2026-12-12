@@ -13,7 +13,7 @@ impl From<AppError> for Failure {
             )
             .with_detail(UserLine::compose([
                 UserLine::authored("local "),
-                UserLine::authored("`gat status`").unbroken(),
+                UserLine::command("gat status"),
                 UserLine::authored(
                     " has no history concept; history selection only makes \
                  sense when comparing against a remote's history.",
@@ -21,7 +21,7 @@ impl From<AppError> for Failure {
             ]))
             .with_hint(UserLine::compose([
                 UserLine::authored("Add "),
-                UserLine::authored("`--remote <name>`").unbroken(),
+                UserLine::command("--remote <name>"),
                 UserLine::authored(", or remove the history selection flags."),
             ])),
             AppError::DryRunConflictsWithFetch => Diagnostic::new(

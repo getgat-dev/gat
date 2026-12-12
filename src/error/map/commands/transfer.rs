@@ -1,7 +1,7 @@
 //! `Failure` mapping for typed transfer command and engine errors.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::{readiness_diagnostic, remote_open_diagnostic};
+use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_core::lexical_path::GatPath;
 use gat_engine::{RemoteSessionError, TransferRoute};
@@ -18,31 +18,25 @@ enum Presentation {
     RemoteOpen {
         open: Diagnostic,
         summary: UserLine,
-        subject: UserLine,
     },
 }
 
 impl Presentation {
-    /// The remote that `path` selected could not be opened: readiness wording
-    /// when it applies, otherwise the classified open failure as a detail of
-    /// the transfer's own summary.
+    /// The selected remote could not be opened, including its readiness
+    /// check: the classified open failure becomes a detail of the
+    /// transfer's own summary. The failure concerns the remote, not the
+    /// object whose transfer happened to open it first, so no object path
+    /// is attached.
     fn remote_open(
         remote_name: &str,
         route: Option<&TransferRoute>,
-        path: &GatPath,
         source: &RemoteSessionError,
     ) -> Self {
-        let open = match source {
-            RemoteSessionError::Identity(identity) => return Self::Identity(*identity),
-            RemoteSessionError::Open { source } => source,
-        };
-        let subject = UserLine::gat_path(path);
-        match readiness_diagnostic(open.kind(), remote_name) {
-            Some(diagnostic) => Self::Infrastructure(diagnostic.with_subject(subject)),
-            None => Self::RemoteOpen {
-                open: remote_open_diagnostic(open.kind(), open.template()),
+        match source {
+            RemoteSessionError::Identity(identity) => Self::Identity(*identity),
+            RemoteSessionError::Open { source } => Self::RemoteOpen {
+                open: remote_open_diagnostic(source.kind(), source.template()),
                 summary: remote_action("Could not open ", remote_name, route),
-                subject,
             },
         }
     }
@@ -52,22 +46,13 @@ impl Presentation {
             Self::Identity(identity) => identity.into(),
             Self::Expected(diagnostic) => Failure::expected(diagnostic),
             Self::Infrastructure(diagnostic) => Failure::with_source(diagnostic, err),
-            Self::RemoteOpen {
-                open,
-                summary,
-                subject,
-            } => {
-                // The open failure's own subject (the redacted endpoint or the
-                // offending variable) moves into the detail beside its cause,
-                // so the transfer's path can take the subject slot.
+            Self::RemoteOpen { open, summary } => {
+                // The open failure's cause becomes the detail under the
+                // transfer's summary; its subject (the redacted endpoint or
+                // the offending variable) and hints stay.
                 let (diagnostic, cause) = open.replace_summary(summary);
-                let cause = match diagnostic.subject_line() {
-                    Some(inner) => {
-                        UserLine::compose([cause, UserLine::authored(": "), inner.clone()])
-                    }
-                    None => cause,
-                };
-                Failure::with_source(diagnostic.with_detail(cause).with_subject(subject), err)
+                let cause = UserLine::compose([cause, UserLine::authored(".")]);
+                Failure::with_source(diagnostic.with_detail(cause), err)
             }
         }
     }
@@ -81,10 +66,7 @@ fn object_failure(code: ErrorCode, summary: impl Into<UserLine>, path: &GatPath)
 }
 
 fn cancelled() -> Presentation {
-    Presentation::Expected(Diagnostic::new(
-        ErrorCode::Interrupted,
-        "Transfer cancelled",
-    ))
+    Presentation::Expected(super::super::cancelled("Transfer cancelled"))
 }
 
 /// ``{action}remote `name` via route `route` (`path`)``, naming the remote
@@ -161,9 +143,9 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
         ReceiveError::RemoteOpen {
             remote_name,
             route,
-            path,
             source,
-        } => Presentation::remote_open(remote_name, route.as_ref(), path, source),
+            ..
+        } => Presentation::remote_open(remote_name, route.as_ref(), source),
         ReceiveError::RemoteRead {
             kind,
             remote_name,
@@ -272,12 +254,6 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
             };
             object_failure(code, "Could not read the cached object", path)
         }
-        UploadError::RemoteOpen {
-            remote_name,
-            route,
-            path,
-            source,
-        } => Presentation::remote_open(remote_name, route.as_ref(), path, source),
         UploadError::WriterOpen {
             kind,
             remote_name,
@@ -342,9 +318,9 @@ impl From<gat_engine::RemotePresenceError> for Failure {
             RemotePresenceError::RemoteOpen {
                 remote_name,
                 route,
-                path,
                 source,
-            } => Presentation::remote_open(remote_name, route.as_ref(), path, source),
+                ..
+            } => Presentation::remote_open(remote_name, route.as_ref(), source),
             RemotePresenceError::PresenceCheck {
                 remote_name,
                 route,
@@ -518,7 +494,7 @@ mod tests {
             remote_name: "origin".into(),
             route: None,
             path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source: std::sync::Arc::new(source),
+            source,
         };
 
         let failure: Failure = err.into();
@@ -529,14 +505,15 @@ mod tests {
                 .summary()
                 .starts_with("Could not open remote `origin`")
         );
-        assert_eq!(diagnostic.subject(), Some("assets/a.bin"));
+        // The failure concerns the remote, so the object that happened to
+        // open it is not the subject; the redacted endpoint is.
+        assert_eq!(
+            diagnostic.subject(),
+            Some("unsupported://host/path?token=REDACTED")
+        );
         // The classified open failure survives as a detail, with its hints.
         let detail = diagnostic.detail().unwrap();
-        // The open failure's own subject, the redacted endpoint, is kept.
-        assert!(
-            detail.starts_with("Unsupported remote scheme: unsupported://host/path?token="),
-            "{detail}"
-        );
+        assert_eq!(detail, "Unsupported remote scheme.");
         assert!(!diagnostic.hints().is_empty());
         for text in [diagnostic.summary(), &detail, &diagnostic.hints().join(" ")] {
             assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");
@@ -818,11 +795,7 @@ mod tests {
         if remote == Remote::Seeded {
             gat_command::push(
                 &repo,
-                gat_command::PushRequest {
-                    selection: None,
-                    remote: None,
-                    source: gat_command::PushSource::Current,
-                },
+                gat_command::TransferRequest::default(),
                 &gat_core::progress::NoopProgress,
             )
             .unwrap();
@@ -837,11 +810,7 @@ mod tests {
     fn fetch_error(repo: &gat_engine::Repository) -> gat_command::FetchError {
         gat_command::fetch(
             repo,
-            gat_command::FetchRequest {
-                selection: None,
-                remote: None,
-                source: gat_command::FetchSource::Current,
-            },
+            gat_command::TransferRequest::default(),
             &gat_core::progress::NoopProgress,
         )
         .unwrap_err()
@@ -958,11 +927,11 @@ mod tests {
         }
     }
 
-    /// A remote whose readiness check is refused takes the shared readiness
-    /// wording, naming the remote and the object, while the backend's own
-    /// refusal text stays technical.
+    /// A remote whose readiness check is refused is reported like any other
+    /// open failure of the named remote, with the endpoint as the subject,
+    /// while the backend's own refusal text stays technical.
     #[test]
-    fn fetch_readiness_denial_uses_the_readiness_wording() {
+    fn fetch_readiness_denial_is_reported_as_an_open_failure_of_the_remote() {
         const SENTINEL: &str = "SENTINEL-receive-readiness-refusal";
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
@@ -986,9 +955,18 @@ mod tests {
         );
         assert_eq!(
             failure.diagnostic().summary(),
-            "Permission denied while checking remote `origin`"
+            "Could not open remote `origin`"
         );
-        assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
+        assert_eq!(
+            failure.diagnostic().detail().as_deref(),
+            Some("The remote denied access with the resolved credentials.")
+        );
+        assert!(
+            failure
+                .diagnostic()
+                .subject()
+                .is_some_and(|subject| subject.starts_with("s3://fixture?endpoint="))
+        );
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
 

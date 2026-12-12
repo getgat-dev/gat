@@ -16,9 +16,7 @@ pub use error::{
     Result,
 };
 
-pub(crate) use gat_core::lock::validated::{
-    entry_from_validated_parts, validate_no_path_directory_conflicts,
-};
+pub(crate) use gat_core::lock::validated::{entry_from_validated_parts, validate_sorted_paths};
 pub(crate) use gat_core::lock::{Entry, Lock, VERSION};
 
 mod identity;
@@ -73,6 +71,12 @@ impl LockStore {
         persistence::load(layout.root_path())
     }
 
+    /// Whether the working tree has a live `gat.lock` entry of any shape.
+    /// One `lstat`; neither reads nor validates the lock.
+    pub fn repository_lock_present(layout: &crate::RepositoryLayout) -> Result<bool> {
+        persistence::live_lock_present(layout.root_path())
+    }
+
     #[cfg(test)]
     pub(crate) fn load_all(root: &std::path::Path) -> Result<Lock> {
         persistence::load(root)
@@ -94,8 +98,7 @@ impl LockStore {
     /// path, such as the `%A` file supplied by Git's merge-driver protocol.
     /// Reject duplicate paths and file/directory conflicts before any write.
     pub fn publish_file_atomic(lock: &Lock, path: &std::path::Path) -> Result<()> {
-        lock.validate()?;
-        persistence::save_file_atomic(lock, path)
+        persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
     /// Stream selected typed rows while preserving whole-lock validation.
@@ -113,42 +116,42 @@ impl LockStore {
         )
     }
 
-    pub(crate) fn visit_selected(
+    /// Visit every tracked object ID after whole-lock validation. Order is
+    /// unspecified and paths sharing content yield the same ID repeatedly.
+    pub fn visit_repository_oids(
+        layout: &crate::RepositoryLayout,
+        visit: impl FnMut(gat_core::oid::Oid),
+    ) -> Result<()> {
+        persistence::visit_oids(layout.root_path(), visit)
+    }
+
+    pub(crate) fn visit_selected<E: From<LockError>>(
         root: &std::path::Path,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
-        keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<()>,
-    ) -> Result<()> {
-        persistence::visit_lock_rows_validated(
+        visit: impl FnMut(
+            gat_core::lexical_path::GatPathRef<'_>,
+            gat_core::oid::Oid,
+        ) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        persistence::visit_borrowed_rows(
             root,
             exact_path.map(gat_core::lexical_path::GatPath::as_str),
-            keep,
             visit,
         )
     }
 
-    /// Publish the complete logical lock at the configured shard depth.
-    /// Physical shape selection and any required reshape remain internal.
-    /// Validate the complete path set before writing or reshaping, including
-    /// conflicts between paths that would land in different shards.
-    pub fn publish_repository(
-        layout: &crate::RepositoryLayout,
-        lock: &Lock,
-        shard_levels: LockShardLevels,
-    ) -> Result<()> {
-        lock.validate()?;
-        persistence::publish_complete(layout, lock, shard_levels)
-    }
-
-    /// As [`Self::publish_repository`], returning an opaque receipt for the
-    /// I/O-owned desired-state mirror to consume without rereading files.
+    /// Publish the complete logical lock at the configured shard depth,
+    /// returning an opaque receipt for the I/O-owned desired-state mirror to
+    /// consume without rereading files. Physical shape selection and any
+    /// required reshape remain internal. Validate the complete path set
+    /// before writing or reshaping, including conflicts between paths that
+    /// would land in different shards.
     pub(crate) fn publish_complete_with_evidence<'lock>(
         layout: &crate::RepositoryLayout,
         lock: &'lock Lock,
         shard_levels: LockShardLevels,
     ) -> Result<FullLockEvidence<'lock>> {
-        lock.validate()?;
-        persistence::publish_complete_with_evidence(layout, lock, shard_levels)
+        persistence::publish_complete_with_evidence(layout, lock.validated_entries()?, shard_levels)
     }
 
     /// Prepare a reshape when the current physical representation differs
@@ -293,6 +296,18 @@ pub mod test_support {
         target: super::LockShardLevels,
     ) -> super::Result<super::LockWriteGuard> {
         super::LockStore::acquire_matching_shape(layout, target)
+    }
+
+    /// Replace the live lock files at `shard_levels` without touching the
+    /// desired-state mirror, as an external writer such as a Git checkout
+    /// does. Seed ordinary fixtures through
+    /// `StateStore::publish_repository_for_test` instead.
+    pub fn write_lock_externally(
+        layout: &crate::RepositoryLayout,
+        lock: &super::Lock,
+        shard_levels: super::LockShardLevels,
+    ) -> super::Result<()> {
+        super::LockStore::publish_complete_with_evidence(layout, lock, shard_levels).map(drop)
     }
 
     #[cfg(unix)]

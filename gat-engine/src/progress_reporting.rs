@@ -84,7 +84,7 @@ impl ProgressUpdates {
         future.await
     }
 
-    pub(crate) async fn refresh(&mut self) {
+    async fn refresh(&mut self) {
         let Some(deadline) = self.deadline else {
             return std::future::pending().await;
         };
@@ -96,34 +96,6 @@ impl ProgressUpdates {
         }
         timer.as_mut().await;
         self.flush();
-    }
-
-    /// The executor supplies results; the operation supplies their item weight.
-    pub(crate) fn observe<R>(
-        &mut self,
-        weight: impl Fn(usize, &R) -> u64,
-    ) -> impl crate::remote_executor::TransferObserver<R> {
-        struct Observer<'a, F> {
-            updates: &'a mut ProgressUpdates,
-            weight: F,
-        }
-        impl<R, F: Fn(usize, &R) -> u64> crate::remote_executor::TransferObserver<R> for Observer<'_, F> {
-            fn completed(&mut self, index: usize, result: &R) {
-                if self.updates.enabled {
-                    self.updates.inc((self.weight)(index, result));
-                }
-            }
-            fn flush(&mut self) {
-                self.updates.flush();
-            }
-            async fn refresh(&mut self) {
-                self.updates.refresh().await;
-            }
-        }
-        Observer {
-            updates: self,
-            weight,
-        }
     }
 }
 
@@ -137,7 +109,6 @@ impl Drop for ProgressUpdates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_executor::TransferObserver;
     use futures::{FutureExt, StreamExt};
     use gat_core::progress::{ActivityBackend, ProgressTask};
     use std::sync::{Arc, Mutex};
@@ -211,34 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn completion_weights_belong_to_the_operation() {
-        let backend = Arc::new(Recording::default());
-        let task = ProgressTask::from_backend(backend.clone());
-        let mut updates = ProgressUpdates::new(task.handle());
-        {
-            let mut observer =
-                updates.observe(|_, result: &Result<(), ()>| u64::from(result.is_ok()));
-            observer.completed(0, &Ok(()));
-            observer.completed(1, &Err(()));
-        }
-        updates.flush();
-        assert_eq!(*backend.increments.lock().unwrap(), [1]);
-        {
-            let mut observer = updates.observe(|index, _: &Result<(), ()>| [3, 2][index]);
-            observer.completed(0, &Ok(()));
-            observer.completed(1, &Err(()));
-            observer.flush();
-        }
-        assert_eq!(*backend.increments.lock().unwrap(), [1, 5]);
-    }
-
-    #[test]
-    fn disabled_reporting_needs_no_runtime_timer_or_weights() {
+    fn disabled_reporting_needs_no_runtime_or_timer() {
         let mut updates = ProgressUpdates::default();
         updates.inc(10);
-        updates
-            .observe(|_, (): &()| panic!("disabled reporting evaluated a weight"))
-            .completed(0, &());
         let mut stream = futures::stream::iter([7]);
         assert_eq!(
             futures::executor::block_on(updates.wait(stream.next())),

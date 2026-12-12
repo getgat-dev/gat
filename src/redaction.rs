@@ -12,6 +12,7 @@
 //! type -- it only turns a raw `&str` into an already-redacted
 //! [`RedactedUrl`].
 
+use crate::presentation::sanitize_line;
 use std::fmt;
 
 /// An already-redacted remote URL, safe to embed in any user-facing
@@ -120,16 +121,35 @@ fn with_templates_shielded(raw: &str, render: impl FnOnce(&str, &[String]) -> St
     shown
 }
 
+/// Query keys whose values are never secret and are needed to debug a
+/// remote (e.g. which S3 region was addressed). Every other query value is
+/// redacted, whatever its key.
+const VISIBLE_QUERY_KEYS: &[&str] = &["region"];
+
+/// Whether `key=value` may be shown verbatim: the key is allowlisted and the
+/// value is a short identifier-shaped token, so nothing URL- or
+/// secret-shaped can ride along under an allowlisted key.
+fn is_visible_query_value(key: &str, value: &str) -> bool {
+    VISIBLE_QUERY_KEYS.contains(&key)
+        && (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 /// Renders an original remote template without resolving variables or opening a backend.
-/// Whole query references remain visible; Azure endpoints are sanitized as nested URLs.
+/// Whole query references and allowlisted non-secret values remain visible; Azure
+/// endpoints are sanitized as nested URLs.
 pub fn render_remote_template(template: &gat_core::endpoint::RemoteUrlTemplate) -> RedactedUrl {
+    use gat_core::endpoint::{RemoteScheme, TemplateScheme};
+    let azblob = template.scheme() == TemplateScheme::Supported(RemoteScheme::Azblob);
     RedactedUrl(with_templates_shielded(
         template.as_template_str(),
-        render_template_url,
+        |raw, references| render_template_url(raw, references, azblob),
     ))
 }
 
-fn render_template_url(raw: &str, references: &[String]) -> String {
+fn render_template_url(raw: &str, references: &[String], azblob: bool) -> String {
     if raw.chars().any(char::is_control) {
         return UNPARSEABLE_URL_PLACEHOLDER.to_string();
     }
@@ -142,7 +162,6 @@ fn render_template_url(raw: &str, references: &[String]) -> String {
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return unparsed_url(raw);
     };
-    let azblob = parsed.scheme() == "azblob";
     let Some(query) = template_query(parsed.query().unwrap_or_default(), azblob, references) else {
         return sanitize_url(parsed);
     };
@@ -164,7 +183,9 @@ fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<St
         .filter(|p| !p.is_empty())
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let safe = if references.iter().any(|reference| reference == value) {
+            let safe = if references.iter().any(|reference| reference == value)
+                || is_visible_query_value(key, value)
+            {
                 value.to_string()
             } else if azblob && key == "endpoint" {
                 let decoded = url::form_urlencoded::parse(format!("v={value}").as_bytes())
@@ -222,12 +243,12 @@ fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<St
 /// values. Callers that need the *real* URL must keep using the original
 /// string -- this helper is for diagnostics only.
 ///
-/// Userinfo is always dropped, and *every* query value is redacted
-/// regardless of its key: a denylist of "known-sensitive" key names
-/// inevitably misses provider-specific or unrecognized keys, so gat doesn't rely
-/// on one to decide whether a value is safe to expose. Only the query
-/// *keys* are preserved, so the shape of the configuration (which options
-/// were set) stays visible without exposing any value. Git's scp-like
+/// Userinfo is always dropped, and every query value is redacted unless its
+/// key is on the small [`VISIBLE_QUERY_KEYS`] allowlist of known non-secret
+/// options: a denylist of "known-sensitive" key names inevitably misses
+/// provider-specific or unrecognized keys, so gat doesn't rely on one to
+/// decide whether a value is safe to expose. The query *keys* are preserved,
+/// so the shape of the configuration (which options were set) stays visible. Git's scp-like
 /// `user@host:path` shorthand is recognized separately from parseable URLs
 /// and likewise has its userinfo stripped.
 ///
@@ -302,53 +323,41 @@ fn sanitize_url(mut parsed: url::Url) -> String {
 }
 
 /// Keeps only the (form-decoded) keys of a raw query, re-serialized with
-/// every value replaced by `REDACTED`. Returns `None` when the query has no
-/// pairs, so an empty or `&&`-only query is dropped entirely.
+/// every value replaced by `REDACTED` except allowlisted non-secret values.
+/// Returns `None` when the query has no pairs, so an empty or `&&`-only
+/// query is dropped entirely.
 fn redacted_query_keys(query: &str) -> Option<String> {
-    let mut keys = url::form_urlencoded::parse(query.as_bytes())
-        .map(|(key, _)| key)
-        .peekable();
-    keys.peek()?;
+    let mut pairs = url::form_urlencoded::parse(query.as_bytes()).peekable();
+    pairs.peek()?;
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for key in keys {
-        serializer.append_pair(&key, "REDACTED");
+    for (key, value) in pairs {
+        let shown = if is_visible_query_value(&key, &value) {
+            &value
+        } else {
+            "REDACTED"
+        };
+        serializer.append_pair(&key, shown);
     }
     Some(serializer.finish())
 }
 
-/// Renders a scp-like Git location (`[user@]host:path`) for diagnostics:
-/// userinfo is always dropped (it's either a username of no diagnostic
-/// value or, worse, a credential smuggled into the "user" position), while
-/// the host and repository path -- including whether the path was
-/// relative or absolute -- are preserved so the rendered form still
-/// identifies which repository was addressed.
+/// Renders a scp-like Git location (`[user@]host:path`) for diagnostics.
+/// Userinfo is always dropped (it may be a credential in the "user"
+/// position); the host and the relative or absolute path are kept so the
+/// location stays identifiable. An IPv6 host is shown bracketed
+/// (`[::1]:repo`).
 ///
-/// Unlike `gix`'s URL-syntax schemes (`https://`, `ssh://`, ...), scp-like
-/// shorthand isn't URI syntax, so `gix` never percent-decodes it: a
-/// `%0A`/`%1B` sequence in the input is preserved as that literal
-/// four-character text in `location.path`, not turned into a real control
-/// byte. What scp-like shorthand *does* allow through untouched is a
-/// literal raw control byte typed directly into the host or path (a real
-/// `\n`/`\x1b`/etc., no percent-encoding involved) -- `gix` performs no
-/// sanitization of its own, and there is no upstream `gix`/`gix-url` API
-/// (its own `write_to`/`to_bstring` serializers don't re-escape the path
-/// for this scheme either) that guarantees a safely escaped rendering.
-/// Rather than ever format `location.host`/`location.path` directly (which
-/// would let a crafted location inject a real newline or terminal escape
-/// sequence into diagnostic output), every character that alters terminal
-/// layout is rendered through `escape_debug` (`\n`, `\r`, `\u{1b}`,
-/// `\u{202e}`, ...) -- every other
-/// character, including `\`, `'` and `"`, is shown untouched. An IPv6 host
-/// is shown bracketed (`[::1]:repo`).
+/// Scp-like shorthand is not URI syntax: `gix` neither percent-decodes nor
+/// sanitizes it, so a raw control byte typed into the host or path reaches
+/// `location` untouched. Every rendered part therefore goes through
+/// [`crate::presentation::sanitize_line`]; percent sequences stay literal,
+/// matching the URL policy of showing paths as encoded.
 ///
-/// `gix` also keeps everything after the host's `:` in `location.path`,
-/// including a `?query` and `#fragment`. They get the same treatment as a
-/// URL's: the path is split at the first `?` or `#`, the raw query is
-/// rendered by `render_query` (`None` drops it), and any fragment becomes
-/// `#REDACTED`. An `@` left in the path fails closed: scp-like syntax has no
-/// userinfo after the host, so it is indistinguishable from a misparsed
-/// `user:password@host:path` (which `gix` reads as host `user`). Percent
-/// sequences stay literal, matching the URL policy of showing paths as encoded.
+/// `gix` keeps a `?query` and `#fragment` in `location.path`. They get a
+/// URL's treatment: the query is rendered by `render_query` (`None` drops
+/// it) and a fragment becomes `#REDACTED`. An `@` left in the path fails
+/// closed: it is indistinguishable from a misparsed
+/// `user:password@host:path` (which `gix` reads as host `user`).
 fn redacted_scp_like(
     raw: &str,
     render_query: impl FnOnce(&str) -> Option<String>,
@@ -358,17 +367,6 @@ fn redacted_scp_like(
         return None;
     }
 
-    let escape = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if crate::presentation::alters_terminal_layout(c) {
-                    c.escape_debug().to_string()
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect()
-    };
     let full_path = String::from_utf8_lossy(location.path.as_ref());
     let (path, suffix) = full_path
         .find(['?', '#'])
@@ -385,17 +383,13 @@ fn redacted_scp_like(
         None => (None, suffix.strip_prefix('#')),
     };
 
-    let host = escape(location.host.as_deref().unwrap_or_default());
-    // An IPv6 host keeps its brackets, or its colons would read as the
-    // host/path separator.
-    let mut shown = if host.contains(':') {
-        format!("[{host}]:{}", escape(path))
-    } else {
-        format!("{host}:{}", escape(path))
-    };
+    // `gix-url` keeps the brackets of an IPv6 host, so its colons cannot read
+    // as the host/path separator.
+    let host = sanitize_line(location.host().unwrap_or_default());
+    let mut shown = format!("{host}:{}", sanitize_line(path));
     if let Some(query) = query.and_then(render_query) {
         shown.push('?');
-        shown.push_str(&escape(&query));
+        shown.push_str(&sanitize_line(&query));
     }
     if fragment.is_some() {
         shown.push_str("#REDACTED");
@@ -426,6 +420,22 @@ mod tests {
                 "s3://bucket/path?flag=REDACTED&x%20y=REDACTED&x%20y=${VALUE}#REDACTED",
             ),
             ("s3://bucket/path?&&#secret", "s3://bucket/path#REDACTED"),
+            (
+                "s3://bucket/p?access_key_id=SENTINEL-A&region=eu-west-1&secret_access_key=SENTINEL-B",
+                "s3://bucket/p?access_key_id=REDACTED&region=eu-west-1&secret_access_key=REDACTED",
+            ),
+            (
+                "s3://bucket/p?region=${REGION}&region=eu-west-1%26x%3DSENTINEL&region=a.b&Region=x",
+                "s3://bucket/p?region=${REGION}&region=REDACTED&region=REDACTED&Region=REDACTED",
+            ),
+            (
+                "s3://bucket/p?region=eu-west-1#SENTINEL",
+                "s3://bucket/p?region=eu-west-1#REDACTED",
+            ),
+            (
+                "git@host:repo?region=eu-west-1&token=SENTINEL",
+                "host:repo?region=eu-west-1&token=REDACTED",
+            ),
             (
                 "s3://bucket/path?token=${TOKEN}-literal-secret&x=$${TOKEN}&y=%24%7BTOKEN%7D&z=${A}${B}",
                 "s3://bucket/path?token=REDACTED&x=REDACTED&y=REDACTED&z=REDACTED",
@@ -483,6 +493,16 @@ mod tests {
             (
                 "azblob://bucket/path?endpoint=${SCHEME}://${HOST}/${PATH}",
                 "azblob://bucket/path?endpoint=${SCHEME}://${HOST}/${PATH}",
+            ),
+            // Only a template whose configured scheme is exactly `azblob`
+            // shows a nested endpoint; gat rejects every other spelling.
+            (
+                "AZBLOB://bucket/path?endpoint=https://SENTINEL.example.com",
+                "azblob://bucket/path?endpoint=REDACTED",
+            ),
+            (
+                "${SCHEME}://bucket/path?endpoint=https://SENTINEL.example.com",
+                "${SCHEME}://bucket/path?endpoint=REDACTED",
             ),
             // gix-url keeps an scp-like query/fragment inside `path`.
             ("git@host:repo.git", "host:repo.git"),
@@ -618,14 +638,34 @@ mod tests {
                 must_contain: &["bucket.example.com", "/prefix"],
             },
             Case {
-                name: "multiple query parameters",
+                name: "multiple query parameters keep only the allowlisted region",
                 input: "s3://bucket/prefix?region=us-east-1&access_key_id=AKIA123&custom_param=maybe-a-secret",
-                must_not_contain: &["us-east-1", "AKIA123", "maybe-a-secret"],
+                must_not_contain: &["AKIA123", "maybe-a-secret"],
                 must_contain: &[
-                    "region=REDACTED",
+                    "region=us-east-1",
                     "access_key_id=REDACTED",
                     "custom_param=REDACTED",
                 ],
+            },
+            Case {
+                name: "secrets on either side of region stay redacted",
+                input: "s3://bucket/p?secret_access_key=SENTINEL-A&region=eu-west-1&session_token=SENTINEL-B",
+                must_not_contain: &["SENTINEL"],
+                must_contain: &[
+                    "secret_access_key=REDACTED&region=eu-west-1&session_token=REDACTED",
+                ],
+            },
+            Case {
+                name: "a region value that is not region-shaped is redacted",
+                input: "s3://bucket/p?region=eu-west-1%26token%3DSENTINEL&region=a%2Fb&region=",
+                must_not_contain: &["SENTINEL", "a/b", "a%2Fb"],
+                must_contain: &["region=REDACTED&region=REDACTED&region=REDACTED"],
+            },
+            Case {
+                name: "allowlisting is by exact key only",
+                input: "s3://bucket/p?Region=SENTINEL&region_secret=SENTINEL&xregion=SENTINEL",
+                must_not_contain: &["SENTINEL"],
+                must_contain: &["Region=REDACTED&region_secret=REDACTED&xregion=REDACTED"],
             },
             Case {
                 name: "percent-encoded secret in query value",
@@ -721,9 +761,9 @@ mod tests {
             Case {
                 name: "fragment alongside a query value is redacted independently of the query",
                 // hygiene-ok: synthetic test URL exercising fragment+query redaction; never dialed.
-                input: "https://example.com/path?region=us-east-1#supersecretfragment",
-                must_not_contain: &["supersecretfragment"],
-                must_contain: &["region=REDACTED", "#REDACTED"],
+                input: "https://example.com/path?token=us-east-1#supersecretfragment",
+                must_not_contain: &["supersecretfragment", "us-east-1"],
+                must_contain: &["token=REDACTED", "#REDACTED"],
             },
             Case {
                 name: "malformed url with userinfo-like content and invalid host",

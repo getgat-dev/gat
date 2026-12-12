@@ -477,11 +477,9 @@ impl MaintenanceService<'_> {
     }
 
     fn cache_root(&self) -> Result<gat_io::CacheRoot, MaintenanceError> {
-        let config = self
-            .repo
-            .load_config()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Repository, source))?;
-        Ok(self.repo.resolved_cache_root_from(&config))
+        self.repo
+            .resolved_cache_root()
+            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Repository, source))
     }
 
     fn inspect_state_db(&self) -> Result<StateDbState, MaintenanceError> {
@@ -743,7 +741,12 @@ mod tests {
                 },
             ],
         };
-        LockStore::publish_repository(repo.layout(), &lock, LockShardLevels::FLAT).unwrap();
+        gat_io::StateStore::publish_repository_for_test(
+            repo.layout(),
+            &lock,
+            LockShardLevels::FLAT,
+        )
+        .unwrap();
         (tmp, repo)
     }
 

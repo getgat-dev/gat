@@ -174,7 +174,7 @@ fn mount_add_tolerates_a_crlf_gat_lock_from_the_source_repository() {
 }
 
 /// `gat diff rev1 rev2` merge-walks both revisions' persisted `gat.lock`
-/// state ([`gat_io::LockSnapshot::with_shard_rows_pull`]
+/// state ([`gat_io::LockSnapshot::with_shard_rows`]
 /// under the hood) to report changed rows. This must produce the same
 /// result whether the compared commits' `gat.lock` blobs are canonical
 /// LF or CRLF.

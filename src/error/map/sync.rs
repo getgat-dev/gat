@@ -5,13 +5,15 @@ use gat_engine::{
     SyncErrorKind, SyncExcludesFailureKind as ExcludesFailureKind,
     SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
-    SyncStateFailureKind as StateFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
 
 use super::super::{Diagnostic, ErrorCode, Failure};
-use super::repository::{configuration_diagnostic, repository_access_diagnostic};
-use super::{config_load_summary, filesystem_code, state_code};
+use super::config::configuration_diagnostic;
+use super::repository::repository_access_diagnostic;
+use super::{
+    CACHE_UNAVAILABLE_SUMMARY, cancelled, config_load_summary, filesystem_code, state_diagnostic,
+};
 use crate::presentation::UserLine;
 
 const CONCURRENT_WRITER_HINT: &str = "Re-run the command; another process is writing to this file.";
@@ -24,7 +26,7 @@ impl From<SyncError> for Failure {
                 UserLine::authored(
                     "Additionally, Gat could not persist some already-applied state changes; run ",
                 ),
-                UserLine::authored("`gat sync`").unbroken(),
+                UserLine::command("gat sync"),
                 UserLine::authored(" again to retry."),
             ]));
         }
@@ -89,7 +91,7 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             filesystem_code(*kind),
             "Could not remove an empty directory",
         ),
-        SyncErrorKind::MutationAuthority(kind) => classify_mutation_authority(*kind),
+        SyncErrorKind::MutationAuthority(kind) => classify_mutation_authority(kind),
     }
 }
 
@@ -100,70 +102,58 @@ fn with_optional_path(diagnostic: Diagnostic, path: Option<&str>) -> Diagnostic 
     }
 }
 
-pub(super) fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {
-    let summary = match kind {
-        StateFailureKind::Busy
-        | StateFailureKind::PermissionDenied
-        | StateFailureKind::StorageExhausted
-        | StateFailureKind::Unavailable => "Could not read or write Gat's local state",
-        StateFailureKind::Corrupt => "Gat's local state is corrupted",
-        StateFailureKind::Incompatible => "Gat's local state uses an unsupported format version",
-    };
-    Diagnostic::new(state_code(kind), summary)
-}
-
 fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
-    match kind {
-        CacheFailureKind::PermissionDenied => Diagnostic::new(
-            ErrorCode::PermissionDenied,
-            "Could not access the local object cache",
-        ),
-        CacheFailureKind::ObjectMissing => {
-            Diagnostic::new(ErrorCode::ObjectMissing, "Could not read a cached object")
+    let summary = match kind {
+        CacheFailureKind::PermissionDenied
+        | CacheFailureKind::StorageExhausted
+        | CacheFailureKind::Unavailable => CACHE_UNAVAILABLE_SUMMARY,
+        CacheFailureKind::ObjectMissing => "Could not read a cached object",
+        CacheFailureKind::StateUnavailable => "Could not read or write Gat's local cache metadata",
+        CacheFailureKind::StateIncompatible => {
+            "Gat's local cache uses an unsupported format version"
         }
-        CacheFailureKind::StateUnavailable => Diagnostic::new(
-            ErrorCode::StateUnavailable,
-            "Could not read or write Gat's local cache metadata",
-        ),
-        CacheFailureKind::StateIncompatible => Diagnostic::new(
-            ErrorCode::StateIncompatible,
-            "Gat's local cache uses an unsupported format version",
-        ),
-        CacheFailureKind::StateCorrupt => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "Gat's local cache metadata is corrupt",
-        )
-        .with_hint(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::authored("`gat system repair cache`").unbroken(),
-            UserLine::authored(" to rebuild it."),
-        ])),
-        CacheFailureKind::StorageExhausted => Diagnostic::new(
-            ErrorCode::StorageExhausted,
-            "Could not access the local object cache",
-        ),
-        CacheFailureKind::Unavailable => Diagnostic::new(
-            ErrorCode::CacheUnavailable,
-            "Could not access the local object cache",
-        ),
-        CacheFailureKind::Materialization(modes) => Diagnostic::new(
-            ErrorCode::CacheUnavailable,
-            "Could not materialize a cached object",
-        )
-        .with_hint(UserLine::compose([
+        CacheFailureKind::StateCorrupt => "Gat's local cache metadata is corrupt",
+        CacheFailureKind::Materialization(_) => "Could not materialize a cached object",
+    };
+    let diagnostic = Diagnostic::new(cache_code(kind), summary);
+    match kind {
+        CacheFailureKind::StateCorrupt => diagnostic.with_hint(UserLine::run_hint(
+            "gat system repair cache",
+            " to rebuild it.",
+        )),
+        CacheFailureKind::Materialization(modes) => diagnostic.with_hint(UserLine::compose([
             UserLine::authored("Every configured cache.materialization_strategy mode failed ("),
             UserLine::join(
                 modes.iter().map(|mode| UserLine::identifier(mode.as_str())),
                 ", ",
             ),
             UserLine::authored("); run "),
-            UserLine::authored("`gat config cache.materialization_strategy <mode> [<mode>...]`")
-                .unbroken(),
+            UserLine::command("gat config cache.materialization_strategy <mode> [<mode>...]"),
             UserLine::authored(
                 " to change the fallback chain (e.g. `copy` works on the widest range of \
                  filesystems)",
             ),
         ])),
+        CacheFailureKind::PermissionDenied
+        | CacheFailureKind::ObjectMissing
+        | CacheFailureKind::StateUnavailable
+        | CacheFailureKind::StateIncompatible
+        | CacheFailureKind::StorageExhausted
+        | CacheFailureKind::Unavailable => diagnostic,
+    }
+}
+
+const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
+    match kind {
+        CacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
+        CacheFailureKind::ObjectMissing => ErrorCode::ObjectMissing,
+        CacheFailureKind::StateUnavailable => ErrorCode::StateUnavailable,
+        CacheFailureKind::StateIncompatible => ErrorCode::StateIncompatible,
+        CacheFailureKind::StateCorrupt => ErrorCode::StateCorrupt,
+        CacheFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
+        CacheFailureKind::Unavailable | CacheFailureKind::Materialization(_) => {
+            ErrorCode::CacheUnavailable
+        }
     }
 }
 
@@ -174,7 +164,7 @@ fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
         ExcludesFailureKind::Configuration(scope, kind) => {
-            configuration_diagnostic(*kind, config_load_summary(*scope))
+            configuration_diagnostic(kind, config_load_summary(*scope))
         }
         ExcludesFailureKind::State(kind) => state_diagnostic(*kind),
         ExcludesFailureKind::Filesystem(kind) => Diagnostic::new(
@@ -194,23 +184,21 @@ fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
     }
 }
 
-fn classify_mutation_authority(kind: MutationAuthorityFailureKind) -> Diagnostic {
+fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnostic {
     match kind {
-        MutationAuthorityFailureKind::Cancelled => {
-            Diagnostic::new(ErrorCode::Interrupted, "Operation cancelled")
-        }
+        MutationAuthorityFailureKind::Cancelled => cancelled("Operation cancelled"),
         MutationAuthorityFailureKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind))
+            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
         MutationAuthorityFailureKind::RepositoryLocked => {
             repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
         }
         MutationAuthorityFailureKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(kind),
+            filesystem_code(*kind),
             "Could not confirm exclusive access to gat.lock for this sync",
         ),
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
-            configuration_diagnostic(kind, config_load_summary(scope))
+            configuration_diagnostic(kind, config_load_summary(*scope))
         }
         MutationAuthorityFailureKind::InvalidArgument => Diagnostic::new(
             ErrorCode::InvalidConfig,
@@ -315,10 +303,14 @@ mod tests {
             gat_engine::SyncError::from(gat_engine::DesiredRevisionError::Repository(
                 gat_engine::RepoError::Config(Box::new(gat_engine::RepositoryError::ConfigLoad {
                     scope: gat_core::config::ConfigScope::Project,
-                    source: gat_io::ConfigError::UnsupportedVersion {
-                        path: "SENTINEL_PATH".into(),
-                        found: 99,
-                        expected: 1,
+                    source: gat_io::ConfigError::Invalid {
+                        path: "repo/gat.yaml".into(),
+                        problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
+                            found: 99,
+                            expected: 1,
+                        },
+                        location: None,
+                        source: None,
                     },
                 })),
             ))
@@ -327,6 +319,6 @@ mod tests {
             failure.diagnostic().code(),
             ErrorCode::UnsupportedConfigVersion
         );
-        assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+        assert_eq!(failure.diagnostic().subject(), Some("repo/gat.yaml"));
     }
 }

@@ -33,23 +33,11 @@ Usage: gat route [OPTIONS] <COMMAND>
 Usage: gat route [OPTIONS] <COMMAND>
 
 Commands:
-  list    List all configured routes, plus a synthetic `*` row showing the
-          repository default remote that applies when no route matches
-  add     Add a new named route: tracked paths at or beneath `PATH` are served
-          by `REMOTE`, unless a more specific route overrides it. `REMOTE` must
-          already be a named remote (`gat remote add` it first). Fails if `NAME`
-          already exists in the selected scope -- use `route update` to change
-          an existing route. A route selects storage only -- it never changes
-          which mount (if any) owns `PATH`. `NAME` `*` is reserved for `route
-          list`'s synthetic default-remote row and cannot be used
-  update  Update an existing route in place, preserving its stable `NAME`. Any
-          flag you omit keeps the route's current value
-  remove  Remove a named route. Only removes that route definition from the
-          selected scope; never touches mount configuration, `gat.lock`
-          ownership, remotes, or other routes
-  show    Show everything about one configured route: its name, normalized path,
-          remote, and which config layer defines it. Reads the effective config
-          merged across every scope
+  list    List all configured routes and the repository default remote
+  add     Add a named route that stores tracked paths under `PATH` on `REMOTE`
+  update  Update an existing route in place, preserving its stable `NAME`
+  remove  Remove a named route from the selected scope
+  show    Show everything about one configured route
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -95,24 +83,29 @@ Arguments:
           Name of an existing remote to route `PATH` to
 
   <PATH>
-          Root-relative path this route applies to (and everything beneath it,
-          unless overridden by a more specific route)
+          Path this route applies to, relative to the current directory
+
+          Saved relative to the repository root. The route covers everything
+          beneath the path, unless overridden by a more specific route.
 
 Options:
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
   -o, --full-output
           Show all rows and complete details
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -182,19 +175,22 @@ Arguments:
 
 Options:
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
   -o, --full-output
           Show all rows and complete details
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -271,23 +267,30 @@ Options:
           Show all rows and complete details
 
       --remote <REMOTE>
-          New remote to route to (keeps the current remote if omitted). Must
-          already be a named remote
+          New remote to route to (keeps the current one if omitted)
+
+          Must already be a named remote.
 
       --path <PATH>
-          New path this route applies to (keeps the current `path` if omitted)
+          New path this route applies to (keeps the current one if omitted)
+
+          Relative to the current directory, like Git, and saved relative to the
+          repository root.
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')

@@ -56,6 +56,26 @@ fn bulk_upsert_preserves_last_write_semantics_without_repeated_scans() {
 }
 
 #[test]
+fn every_short_batch_matches_sequential_updates() {
+    // Exercise repeated replacements, new paths, and their insertion order.
+    let keys = ["first", "new-z", "last", "new-a"];
+    for mut combination in 0..keys.len().pow(4) {
+        let mut batched = Lock {
+            entries: vec![entry("first", 'a'), entry("last", 'b')],
+        };
+        let mut sequential = batched.clone();
+        let updates = ['c', 'd', 'e', 'f'].map(|digit| {
+            let key = keys[combination % keys.len()];
+            combination /= keys.len();
+            sequential.upsert(path(key), oid(digit));
+            entry(key, digit)
+        });
+        batched.upsert_many(updates);
+        assert_eq!(batched, sequential);
+    }
+}
+
+#[test]
 fn bulk_upsert_handles_empty_and_single_entry_batches() {
     let mut lock = Lock {
         entries: vec![entry("first.bin", 'a'), entry("second.bin", 'b')],
@@ -95,7 +115,7 @@ fn prefix_removal_keeps_sibling_prefixes_distinct() {
 
 #[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
-    use gat_core::lock::validated::FilteredRowCursor;
+    use gat_core::lock::validated::ValidatedLockFile;
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",
     ];
@@ -108,9 +128,13 @@ fn escaped_paths_roundtrip_in_decoded_order() {
     assert!(text.contains(r"a\x0dfile"));
     assert!(text.contains("a\"file"));
     assert_eq!(Lock::parse(&text).unwrap(), lock);
-    let mut cursor = FilteredRowCursor::new(&text, |_| true).unwrap();
+    let view = ValidatedLockFile::parse(&text).unwrap();
+    let mut cursor = view.rows();
     for expected in &lock.entries {
-        assert_eq!(cursor.next().as_ref(), Some(expected));
+        assert_eq!(
+            cursor.next(),
+            Some((expected.path.as_borrowed(), expected.oid))
+        );
     }
     assert!(cursor.next().is_none());
     let reversed = format!(
@@ -125,7 +149,7 @@ fn escaped_paths_roundtrip_in_decoded_order() {
             .join("\n")
     );
     assert!(Lock::parse(&reversed).is_err());
-    assert!(FilteredRowCursor::new(&reversed, |_| true).is_err());
+    assert!(ValidatedLockFile::parse(&reversed).is_err());
 }
 
 #[test]

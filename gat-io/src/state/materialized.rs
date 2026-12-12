@@ -1,4 +1,4 @@
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::ValueRef;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
@@ -7,6 +7,10 @@ use super::{
     StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
     encode_stat_proof, load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
 };
+
+const MATERIALIZED_SCOPE_SQL: &str = ordered_scope_sql!(
+    "SELECT path, materialized_oid, materialized_proof FROM state WHERE materialized_oid IS NOT NULL"
+);
 
 /// Insert or update the *materialized* half of `rows` inside `tx`
 /// using chunked, multi-row `INSERT ... ON CONFLICT DO UPDATE` statements
@@ -50,7 +54,7 @@ fn bulk_upsert_materialized<T>(
         });
         tx.prepare_cached(&sql)
             .state_context("preparing materialized-state upsert")?
-            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
+            .execute(params_from_iter(params))
             .with_state_context(|| {
                 format!("upserting materialized-state rows ({})", chunk.len())
             })?;
@@ -94,7 +98,7 @@ fn bulk_refresh_materialized_proofs<T>(
         });
         tx.prepare_cached(&sql)
             .state_context("preparing materialized stat-cache refresh")?
-            .execute(params_from_iter(params.map(ToSqlOutput::Borrowed)))
+            .execute(params_from_iter(params))
             .with_state_context(|| {
                 format!("refreshing materialized stat cache rows ({})", chunk.len())
             })?;
@@ -217,15 +221,7 @@ impl StateStore {
     pub fn load_scope_raw(&self, scope: &str) -> Result<Vec<MaterializedRow>> {
         let scope = scope.strip_suffix('/').unwrap_or(scope);
         let (lower, upper) = descendant_range(scope);
-        load_materialized_rows(
-            &self.conn,
-            "SELECT path, materialized_oid, materialized_proof
-             FROM state
-             WHERE materialized_oid IS NOT NULL
-               AND (path = ?1 OR (path >= ?2 AND path < ?3))
-             ORDER BY path",
-            (scope, &lower, &upper),
-        )
+        load_materialized_rows(&self.conn, MATERIALIZED_SCOPE_SQL, (scope, &lower, &upper))
     }
 
     /// Batched, exact-path counterpart to [`Self::with_rows_in_scope`]: rows
@@ -235,30 +231,33 @@ impl StateStore {
     /// look up a batch of explicitly selected files at once,
     /// so this scales with the number of `IN (...)` round trips, never
     /// with total rows in `state`.
-    /// Order is whatever `SQLite` returns for each chunk, not `paths`'
-    /// order -- callers that need a specific path's row should index the
-    /// result by `path` rather than relying on position.
-    pub fn materialized_rows_for(
+    /// Returns unique rows in path order, even across chunk boundaries.
+    pub fn materialized_rows_for<'a>(
         &self,
-        paths: &[gat_core::lexical_path::GatPath],
+        paths: impl IntoIterator<Item = &'a GatPath>,
     ) -> Result<Vec<MaterializedRow>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut rows = Vec::with_capacity(paths.len());
+        let paths = super::sorted_unique_paths(paths);
+        let mut entries = Vec::new();
         for chunk in paths.chunks(sql_chunk_size(1)) {
             let placeholders = sql_placeholders("?", chunk.len());
-            rows.extend(load_materialized_rows(
-                &self.conn,
-                &format!(
-                    "SELECT path, materialized_oid, materialized_proof
-                     FROM state
-                     WHERE materialized_oid IS NOT NULL AND path IN ({placeholders})"
-                ),
-                params_from_iter(chunk.iter().map(gat_core::lexical_path::GatPath::as_str)),
-            )?);
+            let sql = format!(
+                "SELECT path, materialized_oid, materialized_proof
+                 FROM state WHERE materialized_oid IS NOT NULL AND path IN ({placeholders})
+                 ORDER BY path"
+            );
+            let mut statement = self
+                .conn
+                .prepare_cached(&sql)
+                .state_context("preparing materialized-state load query")?;
+            let rows = statement
+                .query(params_from_iter(chunk))
+                .state_context("loading materialized state")?;
+            let mut cursor = MaterializedRows { rows };
+            while let Some(row) = cursor.next()? {
+                entries.push(row);
+            }
         }
-        Ok(rows)
+        Ok(entries)
     }
 
     /// Run `f` against a `path`-ordered cursor over either every
@@ -286,13 +285,7 @@ impl StateStore {
             let (lower, upper) = descendant_range(scope.as_str());
             let mut stmt = self
                 .conn
-                .prepare(
-                    "SELECT path, materialized_oid, materialized_proof
-                     FROM state
-                     WHERE materialized_oid IS NOT NULL
-                       AND (path = ?1 OR (path >= ?2 AND path < ?3))
-                     ORDER BY path",
-                )
+                .prepare(MATERIALIZED_SCOPE_SQL)
                 .state_context("preparing materialized-state scope cursor")
                 .map_err(E::from)?;
             let rows = stmt

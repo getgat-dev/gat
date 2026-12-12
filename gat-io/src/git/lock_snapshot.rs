@@ -2,11 +2,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
+use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::Entry;
 #[cfg(any(test, feature = "test-support"))]
 use gat_core::lock::Lock;
-use gat_core::lock::validated::FilteredRowCursor;
+use gat_core::lock::validated::{ValidatedLockFile, entry_from_validated_parts};
 use gat_core::lock::{LockShardId, LockShardLevels};
+use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 
@@ -338,10 +340,8 @@ impl LockSnapshot {
         keep: impl FnMut(&str) -> bool,
         out: &mut Vec<Entry>,
     ) -> Result<(), LockSnapshotError> {
-        self.with_shard_rows_matching(shard, keep, |pull| {
-            while let Some(entry) = pull()? {
-                out.push(entry);
-            }
+        self.with_shard_rows_matching(shard, keep, |rows| {
+            out.extend(rows.map(|(path, oid)| entry_from_validated_parts(path, oid)));
             Ok(())
         })
     }
@@ -361,11 +361,13 @@ impl LockSnapshot {
         self.shard_rows_matching(shard, |_| true)
     }
 
-    pub fn with_shard_rows_pull<R, E>(
+    /// Certify the complete blob, then lend selected rows in path order.
+    /// Decoded paths may borrow either the blob or its escape storage.
+    pub fn with_shard_rows<R, E>(
         &self,
         shard: &SnapshotShard,
         selection: &Selection,
-        body: impl FnOnce(&mut dyn FnMut() -> Result<Option<Entry>, E>) -> Result<R, E>,
+        body: impl FnOnce(&mut dyn Iterator<Item = (GatPathRef<'_>, Oid)>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<LockSnapshotError>,
@@ -376,8 +378,8 @@ impl LockSnapshot {
     fn with_shard_rows_matching<R, E>(
         &self,
         shard: &SnapshotShard,
-        keep: impl FnMut(&str) -> bool,
-        body: impl FnOnce(&mut dyn FnMut() -> Result<Option<Entry>, E>) -> Result<R, E>,
+        mut keep: impl FnMut(&str) -> bool,
+        body: impl FnOnce(&mut dyn Iterator<Item = (GatPathRef<'_>, Oid)>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<LockSnapshotError>,
@@ -400,10 +402,8 @@ impl LockSnapshot {
                 source,
             ))
         })?;
-        let mut cursor =
-            FilteredRowCursor::new(text, keep).map_err(|error| E::from(self.invalid(error)))?;
-        let mut pull = || Ok(cursor.next());
-        body(&mut pull)
+        let view = ValidatedLockFile::parse(text).map_err(|error| E::from(self.invalid(error)))?;
+        body(&mut view.rows().filter(|(path, _)| keep(path.as_str())))
     }
 
     pub fn rows_sorted(&self, selection: &Selection) -> Result<Vec<Entry>, LockSnapshotError> {
@@ -583,7 +583,7 @@ mod ownership_tests {
                 })
                 .collect(),
         };
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             shard_levels,
@@ -837,13 +837,11 @@ mod ownership_tests {
         // push-based one.
         let selection = Selection::root();
         let pull_err = snapshot
-            .with_shard_rows_pull(
+            .with_shard_rows(
                 &shard,
                 &selection,
-                |pull| -> std::result::Result<(), LockSnapshotError> {
-                    loop {
-                        pull()?;
-                    }
+                |_| -> std::result::Result<(), LockSnapshotError> {
+                    panic!("invalid blob reached the iterator")
                 },
             )
             .unwrap_err();
@@ -873,7 +871,7 @@ mod ownership_tests {
 
         let mut lock = crate::LockStore::load_all(&root).unwrap();
         lock.upsert(gp("c.bin"), oid(format!("{:064x}", 99)));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             gat_core::lock::LockShardLevels::new(1).unwrap(),
@@ -943,7 +941,7 @@ mod ownership_tests {
 
         let mut lock = crate::LockStore::load_all(&root).unwrap();
         lock.upsert(gp("c.bin"), oid(format!("{:064x}", 99)));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             gat_core::lock::LockShardLevels::new(0).unwrap(),
@@ -1000,7 +998,7 @@ mod ownership_tests {
         assert_eq!(selected_paths, vec!["data/b.bin", "data/c.bin"]);
     }
 
-    /// The streaming/merge-walk pull path (`with_shard_rows_pull`) must
+    /// The streaming/merge-walk pull path (`with_shard_rows`) must
     /// pull the same selected rows, in order, from a CRLF-committed shard
     /// as from the LF one.
     #[test]
@@ -1012,15 +1010,11 @@ mod ownership_tests {
         let selection = scoped_selection(Path::new("data"));
 
         let pulled = snapshot
-            .with_shard_rows_pull(
+            .with_shard_rows(
                 &shard,
                 &selection,
-                |pull| -> std::result::Result<Vec<String>, LockSnapshotError> {
-                    let mut rows = Vec::new();
-                    while let Some(entry) = pull()? {
-                        rows.push(entry.path.to_string());
-                    }
-                    Ok(rows)
+                |rows| -> std::result::Result<Vec<String>, LockSnapshotError> {
+                    Ok(rows.map(|(path, _)| path.as_str().to_owned()).collect())
                 },
             )
             .unwrap();

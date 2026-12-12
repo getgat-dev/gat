@@ -6,7 +6,6 @@
 use gat_command::{AddRequest, ConfigAction, ConfigRequest, RemoveRequest, add, config, remove};
 use gat_core::config::ConfigScope;
 use gat_core::config_keys::SettingKey;
-use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
@@ -22,9 +21,7 @@ pub fn repository() -> (tempfile::TempDir, Repository) {
         temp.path(),
         &["commit", "-q", "--allow-empty", "-m", "initial"],
     );
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(temp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(temp.path());
     (temp, repo)
 }
 
@@ -42,7 +39,7 @@ pub fn add_paths(repo: &Repository, paths: &[PathBuf]) {
         AddRequest {
             paths: paths
                 .iter()
-                .map(GatSubpath::normalize)
+                .map(|path| repo.pathspec_base().pathspec(path))
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             force: false,
@@ -59,7 +56,7 @@ pub fn remove_paths(repo: &Repository, paths: &[PathBuf]) {
         RemoveRequest {
             paths: paths
                 .iter()
-                .map(GatSubpath::normalize)
+                .map(|path| repo.pathspec_base().pathspec(path))
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             cached: true,

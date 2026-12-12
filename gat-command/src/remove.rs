@@ -1,17 +1,22 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
 use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
+use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
+use gat_core::selection::DesiredScope;
 use gat_engine::{
-    DesiredScope, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
-    WorktreePathError, WorktreeRemoveError, remove_and_prune, validate_mutation_paths,
+    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, WorktreePathError,
+    WorktreeRemoveError, remove_and_prune, validate_mutation_paths,
 };
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoveRequest {
-    pub paths: Vec<GatSubpath>,
+    /// Resolved arguments: a tracked path or subtree, or a wildcard when
+    /// nothing is tracked at that literal path.
+    pub paths: Vec<Pathspec>,
     pub cached: bool,
 }
 
@@ -75,32 +80,36 @@ pub fn remove(
             |task| -> Result<RemovalPlan> {
                 task.set_activity(ProgressActivity::ClassifyingSelectors);
                 let mut selectors = Vec::with_capacity(request.paths.len());
-                for scope in request.paths {
-                    let path = match scope {
+                for spec in &request.paths {
+                    let path = match spec.path() {
                         GatSubpath::Root => {
                             selectors.push(RemoveSelector::Root);
                             continue;
                         }
                         GatSubpath::Path(path) => path,
                     };
-                    let is_glob = gat_core::globs::has_glob_metacharacters(path.as_str())
-                        && !desired.desired_any_subtree(&path).map_err(Box::new)?;
-                    let selector = if is_glob {
-                        RemoveSelector::Glob(GatGlobPattern::from_path(&path)?)
+                    // A tracked literal wins over the pattern it also spells.
+                    let glob = if spec.has_wildcard()
+                        && !desired.desired_any_subtree(path).map_err(Box::new)?
+                    {
+                        spec.wildcard()?
                     } else {
-                        assert_root_owned(&policy, &path)?;
-                        RemoveSelector::Prefix(path)
+                        None
+                    };
+                    let selector = if let Some(glob) = glob {
+                        RemoveSelector::Glob(glob)
+                    } else {
+                        assert_root_owned(&policy, path)?;
+                        RemoveSelector::Prefix(path.clone())
                     };
                     selectors.push(selector);
                 }
 
                 task.set_activity(ProgressActivity::ScanningDesiredState);
+                let matcher = RemovalMatcher::new(&selectors);
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
                 let mut first_owned_match: Option<(usize, OwnershipError)> = None;
-                let scopes = selectors
-                    .iter()
-                    .map(RemoveSelector::desired_scope)
-                    .collect::<Vec<_>>();
+                let scopes = selectors.iter().map(RemoveSelector::desired_scope);
                 desired
                     .resolve_removals(scopes, |path| {
                         // Rows arrive in path order, but errors use selector
@@ -108,10 +117,7 @@ pub fn remove(
                         let end = first_owned_match
                             .as_ref()
                             .map_or(selectors.len(), |(first, _)| *first);
-                        let Some(index) = selectors[..end]
-                            .iter()
-                            .position(|selector| selector.matches(path))
-                        else {
+                        let Some(index) = matcher.first_match(path, end) else {
                             return false;
                         };
                         if let Err(error) = assert_root_owned(&policy, path) {
@@ -222,6 +228,72 @@ impl RemovalPlan {
     }
 }
 
+/// Keep argument order even when a path matches several ancestor directories,
+/// a wildcard and the root. Small requests need no index allocation.
+enum RemovalMatcher<'a> {
+    Linear(&'a [RemoveSelector]),
+    Indexed {
+        prefixes: HashMap<&'a str, usize>,
+        remaining: Vec<(usize, &'a RemoveSelector)>,
+    },
+}
+
+impl<'a> RemovalMatcher<'a> {
+    fn new(selectors: &'a [RemoveSelector]) -> Self {
+        if selectors.len() <= 8 {
+            return Self::Linear(selectors);
+        }
+        let mut prefixes = HashMap::new();
+        let mut remaining = Vec::new();
+        for (index, selector) in selectors.iter().enumerate() {
+            match selector {
+                RemoveSelector::Prefix(path) => {
+                    prefixes.entry(path.as_str()).or_insert(index);
+                }
+                RemoveSelector::Glob(_) => remaining.push((index, selector)),
+                RemoveSelector::Root => {
+                    remaining.push((index, selector));
+                    break;
+                }
+            }
+        }
+        Self::Indexed {
+            prefixes,
+            remaining,
+        }
+    }
+
+    fn first_match(&self, path: &GatPath, end: usize) -> Option<usize> {
+        match self {
+            Self::Linear(selectors) => selectors[..end]
+                .iter()
+                .position(|selector| selector.matches(path)),
+            Self::Indexed {
+                prefixes,
+                remaining,
+            } => {
+                let mut best = end;
+                if !prefixes.is_empty() {
+                    for ancestor in path.ancestors() {
+                        if let Some(&index) = prefixes.get(ancestor.as_str()) {
+                            best = best.min(index);
+                        }
+                    }
+                }
+                for &(index, selector) in remaining {
+                    if index >= best {
+                        break;
+                    }
+                    if selector.matches(path) {
+                        return Some(index);
+                    }
+                }
+                (best < end).then_some(best)
+            }
+        }
+    }
+}
+
 enum RemoveSelector {
     Prefix(GatPath),
     Root,
@@ -237,16 +309,14 @@ impl RemoveSelector {
         }
     }
 
-    fn desired_scope(&self) -> DesiredScope {
+    fn desired_scope(&self) -> DesiredScope<'_> {
         match self {
             Self::Root => DesiredScope::Any,
-            Self::Prefix(path) => DesiredScope::Subtree(path.clone()),
+            Self::Prefix(path) => DesiredScope::Subtree(path),
             Self::Glob(pattern) => match pattern.bound() {
                 GlobBound::Any => DesiredScope::Any,
-                GlobBound::Prefix(prefix) => DesiredScope::Prefix(prefix.to_string()),
-                GlobBound::Exact(path) => DesiredScope::Exact(
-                    GatPath::parse_canonical(path).expect("normalized exact glob bound"),
-                ),
+                GlobBound::Prefix(prefix) => DesiredScope::Prefix(prefix),
+                GlobBound::Exact(path) => DesiredScope::Exact(path),
             },
         }
     }
@@ -255,6 +325,49 @@ impl RemoveSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_removals_agree_with_argument_order_at_every_error_cutoff() {
+        let prefix = |text| RemoveSelector::Prefix(GatPath::parse_canonical(text).unwrap());
+        let glob = |text| RemoveSelector::Glob(GatGlobPattern::parse(text).unwrap());
+        let mut selectors = [
+            prefix("a/b"),
+            glob("**/*.bin"),
+            prefix("a"),
+            prefix("a/b"),
+            prefix("a/b/c"),
+            prefix("ab"),
+            glob("z/*"),
+            prefix("z/file"),
+            prefix("other"),
+            RemoveSelector::Root,
+            prefix("last"),
+        ];
+        for _ in 0..selectors.len() {
+            let matcher = RemovalMatcher::new(&selectors);
+            for text in [
+                "a/b",
+                "a/b/c",
+                "a/b/x.bin",
+                "a.bin",
+                "ab/c",
+                "abc",
+                "z/file",
+                "last",
+            ] {
+                let path = GatPath::parse_canonical(text).unwrap();
+                for end in 0..=selectors.len() {
+                    let expected = selectors[..end].iter().position(|s| s.matches(&path));
+                    assert_eq!(
+                        matcher.first_match(&path, end),
+                        expected,
+                        "{text}, end={end}"
+                    );
+                }
+            }
+            selectors.rotate_left(1);
+        }
+    }
 
     #[test]
     fn deletion_validation_preserves_input_order() {

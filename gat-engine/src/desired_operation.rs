@@ -1,9 +1,9 @@
 //! Explicit, short-lived desired-state capability: [`DesiredOperation`] is
 //! the one type that owns both a
-//! [`crate::operation::Operation`] and the `DesiredSnapshot`
+//! [`crate::operation::Operation`] and the desired-state mirror
 //! pinned alongside it, so "this operation can read desired rows" is a
 //! distinct, explicit type a caller either has or doesn't -- never an
-//! `Option<DesiredSnapshot>` a desired-free command silently carries
+//! optional store a desired-free command silently carries
 //! around and might mistakenly query.
 //!
 //! Constructed only from the coherent snapshot/desired acquisition barrier
@@ -22,7 +22,7 @@
 //! [`DesiredOperation::split_for_selection`]) across their whole bounded
 //! streaming transfer -- selection, remote I/O, and completion all
 //! interleave with the desired cursor still pinned -- rather than being
-//! required to finish selection and discard the desired snapshot before
+//! required to finish selection and release the desired reader before
 //! any network I/O starts.
 //!
 //! [`DesiredOperation::finish_selection`] is the one mandatory consuming boundary, but
@@ -34,15 +34,16 @@
 //! simply let it drop at the end of the command; there is no requirement
 //! to call `finish_selection` first.
 
-use crate::desired_snapshot::{DesiredSnapshot, DesiredView};
+use crate::desired_view::DesiredView;
 use crate::operation::Operation;
 use crate::repo_snapshot::RepoSnapshotError;
 use crate::repository::Repository as Repo;
 use gat_core::progress::ProgressReporter;
+use gat_io::StateStore;
 
 type Result<T> = std::result::Result<T, RepoSnapshotError>;
 
-/// An [`Operation`] plus the `DesiredSnapshot` captured alongside it.
+/// An [`Operation`] plus the desired-state mirror refreshed alongside it.
 /// Commands that need to read desired rows for selection/route/ownership
 /// planning (`push`, `fetch`, `pull`, `status --remote`) hold this instead
 /// of a desired-free `Operation`. A read-only command may keep it pinned
@@ -51,11 +52,11 @@ type Result<T> = std::result::Result<T, RepoSnapshotError>;
 /// mutates must call [`Self::finish_selection`] first.
 pub struct DesiredOperation<'repo> {
     operation: Operation<'repo>,
-    desired: DesiredSnapshot,
+    desired: StateStore,
 }
 
 /// Transfer access during selection. Reconciliation requires consuming
-/// `DesiredOperation::finish_selection` to release its desired-state snapshot.
+/// `DesiredOperation::finish_selection` to release its desired-state mirror.
 ///
 /// ```compile_fail
 /// use gat_engine::{DesiredOperation, SyncOptions, sync_from_snapshot};
@@ -78,31 +79,10 @@ pub struct SelectionOperation<'op, 'repo> {
 }
 
 impl<'repo> SelectionOperation<'_, 'repo> {
+    /// The operation's read-only configuration, policy, and limits.
     #[must_use]
-    pub const fn repo(&self) -> &'repo Repo {
-        self.operation.repo()
-    }
-    #[must_use]
-    pub const fn config(&self) -> &gat_core::config::Config {
-        self.operation.config()
-    }
-    #[must_use]
-    pub const fn policy(&self) -> &crate::EffectivePathPolicy {
-        self.operation.policy()
-    }
-    #[must_use]
-    pub const fn remotes_catalog(&self) -> &crate::RemoteCatalog {
-        self.operation.remotes_catalog()
-    }
-    #[must_use]
-    pub const fn limits(&self) -> &crate::ExecutionLimits {
-        self.operation.limits()
-    }
-    pub fn validate_remote(
-        &self,
-        id: crate::RemoteId,
-    ) -> std::result::Result<(), crate::RemoteSessionError> {
-        self.operation.validate_remote(id)
+    pub const fn operation(&self) -> &Operation<'repo> {
+        self.operation
     }
     /// Starts the operation's streaming publication pipeline.
     pub fn publisher<T: crate::RemotePresenceObligation>(
@@ -125,9 +105,9 @@ impl<'repo> SelectionOperation<'_, 'repo> {
 }
 
 impl<'repo> DesiredOperation<'repo> {
-    /// Bundles an operation with the desired snapshot captured in the same
-    /// coherent generation. Side-effect free.
-    pub(crate) const fn new(operation: Operation<'repo>, desired: DesiredSnapshot) -> Self {
+    /// Bundles an operation with the desired-state mirror refreshed in the
+    /// same coherent generation. Side-effect free.
+    pub(crate) const fn new(operation: Operation<'repo>, desired: StateStore) -> Self {
         Self { operation, desired }
     }
 
@@ -194,7 +174,7 @@ impl<'repo> DesiredOperation<'repo> {
     /// This [`DesiredView`] exposes neither the materialized ledger nor
     /// state mutation.
     pub const fn desired_view(&self) -> DesiredView<'_> {
-        self.desired.view()
+        DesiredView::new(&self.desired)
     }
 
     /// Borrows transfer access and desired rows together. The transfer
@@ -208,11 +188,11 @@ impl<'repo> DesiredOperation<'repo> {
             SelectionOperation {
                 operation: &mut self.operation,
             },
-            self.desired.view(),
+            DesiredView::new(&self.desired),
         )
     }
 
-    /// Ends desired-state selection: drops the desired snapshot, releasing
+    /// Ends desired-state selection: drops the desired-state mirror, releasing
     /// its `SQLite` read handle and WAL pin, before returning the base
     /// `Operation`. Required only before mutating reconciliation; read-only
     /// commands may keep the `DesiredOperation` through remote I/O and let
@@ -257,10 +237,10 @@ mod tests {
     }
 
     /// [`DesiredOperation::desired_view`] must
-    /// observe the same rows the underlying [`DesiredSnapshot::view`] does
-    /// -- it is a narrowing accessor, not a different read path.
+    /// observe the same rows as the underlying store -- it is a narrowing
+    /// accessor, not a different read path.
     #[test]
-    fn desired_view_observes_the_same_rows_as_the_underlying_snapshot() {
+    fn desired_view_observes_the_same_rows_as_the_underlying_store() {
         use gat_core::lock::Entry;
         use gat_io::StateStore;
 
@@ -277,7 +257,6 @@ mod tests {
                 gat_core::lock::LockShardLevels::FLAT,
             )
             .unwrap();
-        let desired = DesiredSnapshot::new(store);
 
         let (snapshot, _) = super::super::repo_snapshot::recover_and_open_coherent_snapshot(
             &repo,
@@ -286,7 +265,7 @@ mod tests {
         .unwrap();
         let session = crate::session::Session::for_test();
         let operation = Operation::new(&repo, snapshot, session);
-        let desired_op = DesiredOperation::new(operation, desired);
+        let desired_op = DesiredOperation::new(operation, store);
 
         let mut seen = Vec::new();
         desired_op

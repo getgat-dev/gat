@@ -3,6 +3,9 @@ use gat_core::lock::{Entry, Lock, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_io::{LiveLockState, LockStore, RepositoryLayout};
 
+mod common;
+use common::publish;
+
 fn entry(path: &str, byte: u8) -> Entry {
     Entry {
         path: GatPath::parse_canonical(path).unwrap(),
@@ -56,13 +59,29 @@ fn reshape(
 }
 
 #[test]
+fn oid_visit_preserves_shared_content_across_lock_shapes() {
+    for levels in shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let mut lock = sample_lock();
+        lock.entries.push(entry("gamma/d.bin", 1));
+        publish(&layout, &lock, levels).unwrap();
+
+        let mut actual = Vec::new();
+        LockStore::visit_repository_oids(&layout, |oid| actual.push(oid)).unwrap();
+        actual.sort_unstable();
+        assert_eq!(actual, [1, 1, 2, 3].map(|byte| Oid::from_bytes([byte; 32])));
+    }
+}
+
+#[test]
 fn complete_publish_and_load_are_representation_independent() {
     for levels in shapes() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let lock = sample_lock();
 
-        LockStore::publish_repository(&layout, &lock, levels).unwrap();
+        publish(&layout, &lock, levels).unwrap();
 
         assert_same_lock(&LockStore::load_repository(&layout).unwrap(), &lock);
         assert_shape(&layout, Some(levels));
@@ -78,7 +97,7 @@ fn selected_visits_have_identical_semantics_across_representations() {
     for levels in shapes() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
-        LockStore::publish_repository(&layout, &sample_lock(), levels).unwrap();
+        publish(&layout, &sample_lock(), levels).unwrap();
         let mut visited = Vec::new();
 
         LockStore::visit_repository(
@@ -105,7 +124,7 @@ fn reshape_in_both_directions_preserves_the_logical_lock() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let lock = sample_lock();
-        LockStore::publish_repository(&layout, &lock, source).unwrap();
+        publish(&layout, &lock, source).unwrap();
 
         let completed = reshape(&layout, target).expect("shape differs");
         drop(completed);
@@ -126,7 +145,7 @@ fn ensuring_the_current_or_missing_shape_is_a_no_op() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let lock = sample_lock();
-        LockStore::publish_repository(&layout, &lock, levels).unwrap();
+        publish(&layout, &lock, levels).unwrap();
 
         assert!(reshape(&layout, levels).is_none());
         assert_same_lock(&LockStore::load_repository(&layout).unwrap(), &lock);
@@ -139,10 +158,10 @@ fn later_complete_publication_preserves_requested_shape() {
         let temp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let mut lock = sample_lock();
-        LockStore::publish_repository(&layout, &lock, levels).unwrap();
+        publish(&layout, &lock, levels).unwrap();
         lock.entries.push(entry("gamma/d.bin", 4));
 
-        LockStore::publish_repository(&layout, &lock, levels).unwrap();
+        publish(&layout, &lock, levels).unwrap();
 
         assert_same_lock(&LockStore::load_repository(&layout).unwrap(), &lock);
         assert_shape(&layout, Some(levels));
@@ -199,7 +218,7 @@ fn escaped_paths_survive_publication_selection_and_reshape() {
             entry("aZfile", 5),
         ],
     };
-    LockStore::publish_repository(&layout, &lock, LockShardLevels::FLAT).unwrap();
+    publish(&layout, &lock, LockShardLevels::FLAT).unwrap();
     for levels in [LockShardLevels::new(1).unwrap(), LockShardLevels::FLAT] {
         reshape(&layout, levels);
         assert_same_lock(&LockStore::load_repository(&layout).unwrap(), &lock);

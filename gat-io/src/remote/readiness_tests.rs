@@ -168,7 +168,7 @@ async fn readiness_budget_does_not_apply_to_subsequent_io() {
     let client = client.with_test_layer(|op| {
         with_gat_defaults(
             op,
-            "s3",
+            RemoteScheme::S3,
             None,
             gat_core::settings::NetworkOptions::default(),
         )

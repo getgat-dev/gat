@@ -79,11 +79,7 @@ fn resource_list(
         ui::list_hint(
             output,
             Stream::Stdout,
-            &UserLine::compose([
-                UserLine::authored("Run `"),
-                UserLine::authored(empty_command).unbroken(),
-                UserLine::authored("`"),
-            ]),
+            &UserLine::run_hint(empty_command, ""),
         )?;
     }
     Ok(())
