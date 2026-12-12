@@ -156,15 +156,6 @@ pub fn visit_rows_validated(
     Ok(())
 }
 
-/// Validate the complete file, then visit matching rows in path order.
-pub fn visit_filtered_matching(
-    text: &str,
-    mut keep: impl FnMut(&str) -> bool,
-    visit: impl FnMut(Entry) -> Result<()>,
-) -> Result<()> {
-    visit_rows_validated(text, |path, _| Ok(keep(path)), visit)
-}
-
 /// Fails on a duplicate or a `/`-delimited directory-prefix conflict among
 /// `paths` (e.g. `"foo"` and `"foo/bar"` both present -- a real tree can't
 /// have a tracked file *and* tracked descendants under it at once). `paths`

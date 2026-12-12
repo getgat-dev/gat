@@ -193,7 +193,15 @@ pub fn object_namespace_dir(objects_dir: &Path) -> PathBuf {
 /// [`cache_path_oid`], with no [`gat_core::oid::OidFormatError`] to
 /// propagate.
 pub fn has_object_oid(objects_dir: &Path, oid: &Oid) -> bool {
-    std::fs::symlink_metadata(cache_path_oid(objects_dir, oid)).is_ok_and(|meta| meta.is_file())
+    object_checker(objects_dir)(oid)
+}
+
+fn object_checker(objects_dir: &Path) -> impl FnMut(&Oid) -> bool + '_ {
+    let mut path = PathBuf::new();
+    move |oid| {
+        super::layout::set_object_path(&mut path, objects_dir, oid);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+    }
 }
 
 /// Proof-free local object-presence capability.
@@ -209,6 +217,11 @@ impl CachePresence {
     #[must_use]
     pub fn contains(&self, oid: &Oid) -> bool {
         has_object_oid(&self.root.objects_dir, oid)
+    }
+
+    /// Reuse path storage across independent checks on one worker.
+    pub fn checker(&self) -> impl FnMut(&Oid) -> bool + '_ {
+        object_checker(&self.root.objects_dir)
     }
 
     /// Fallible, proof-free inspection for add. Only regular objects qualify.
@@ -1230,11 +1243,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         let pointer = ingest(&objects_dir, Cursor::new(b"hello world")).unwrap();
-        assert!(has_object_oid(&objects_dir, &pointer.oid));
-        assert!(!has_object_oid(
-            &objects_dir,
-            &Oid::from_hex(&"0".repeat(64)).unwrap()
-        ));
+        let mut check = object_checker(&objects_dir);
+        assert!(check(&pointer.oid));
+        assert!(!check(&Oid::from_bytes([0; 32])));
+        assert!(check(&pointer.oid));
     }
 
     #[test]

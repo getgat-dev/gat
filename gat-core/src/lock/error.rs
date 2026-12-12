@@ -14,8 +14,7 @@ use crate::lexical_path::LexicalPathError;
 pub type Result<T> = std::result::Result<T, LockError>;
 
 /// Every way `gat-core`'s pure lock codec can fail: a structural lock-
-/// format/domain failure ([`LockDomainError`]), a malformed lexical path
-/// supplied to the codec, or an internal visitor callback sentinel.
+/// format/domain failure ([`LockDomainError`]) or a malformed lexical path.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     /// A pure lock-format/domain failure -- see [`LockDomainError`].
@@ -26,15 +25,6 @@ pub enum LockError {
     /// persisted row/line number of its own.
     #[error(transparent)]
     LexicalPath(#[from] LexicalPathError),
-
-    /// Placeholder used only to unwind out of a `gat_core::lock` codec
-    /// visitor closure (which requires this crate's own [`LockError`])
-    /// when the caller's own visitor callback failed with a different,
-    /// non-lock error type; the caller always recovers its real error
-    /// from its own captured `Option` immediately afterwards and this
-    /// variant is never itself surfaced to a user.
-    #[error("visit callback failed")]
-    CallbackFailed,
 }
 
 /// Every pure lock-format/domain failure: a structural fact about

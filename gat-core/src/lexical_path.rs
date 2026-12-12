@@ -125,6 +125,17 @@ pub enum GatSubpathRef<'a> {
     Path(GatPathRef<'a>),
 }
 
+impl<'a> GatSubpathRef<'a> {
+    /// A suffix cut at a component boundary of an already certified path.
+    pub(crate) const fn from_relative(relative: &'a str) -> Self {
+        if relative.is_empty() {
+            Self::Root
+        } else {
+            Self::Path(GatPathRef::from_validated(relative))
+        }
+    }
+}
+
 impl GatPath {
     /// Normalize a user-supplied path into a canonical [`GatPath`], using
     /// Gat's own lexical parser rather than host-dependent `std::path`
@@ -201,13 +212,7 @@ impl GatPath {
     /// Returns `None` for unrelated paths, including sibling prefixes.
     #[must_use]
     pub fn strip_prefix<'a>(&'a self, prefix: &Self) -> Option<GatSubpathRef<'a>> {
-        relative_path(self.as_str(), prefix.as_str()).map(|relative| {
-            if relative.is_empty() {
-                GatSubpathRef::Root
-            } else {
-                GatSubpathRef::Path(GatPathRef::from_validated(relative))
-            }
-        })
+        relative_path(self.as_str(), prefix.as_str()).map(GatSubpathRef::from_relative)
     }
 
     /// Rewrites the leading `old_prefix` component of `self` to
@@ -235,7 +240,7 @@ impl GatPath {
     }
 
     /// Joins `self` with an already-canonical, non-empty relative path
-    /// suffix (e.g. the borrowed remainder `crate::selection::Selection::reparent_relative`
+    /// suffix (e.g. the borrowed remainder `crate::selection::Selection::selected_relative`
     /// returns -- a substring of an already-validated [`GatPath`] taken
     /// after a `/` boundary, so it is structurally canonical without
     /// re-validation) into a single canonical `GatPath` (`self/rel`).

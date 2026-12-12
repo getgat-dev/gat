@@ -118,44 +118,36 @@ impl Selection {
 
     /// Match certified lock-row text before allocating an owned
     /// [`GatPath`](crate::lexical_path::GatPath) or [`crate::lock::Entry`],
-    /// as in [`crate::lock::validated::visit_filtered_matching`].
+    /// as in [`crate::lock::validated::ValidatedLockFile::rows`].
     #[must_use]
     pub fn matches_str(&self, candidate: &str) -> bool {
-        self.relative(candidate)
-            .is_some_and(|rel| self.filter.matches(rel))
+        self.selected_relative_str(candidate).is_some()
     }
 
-    /// The portion of `candidate` relative to the scope, if `candidate` is
-    /// in scope -- exposed for `mount add`, which reparents each selected
-    /// source path under a destination `PREFIX`. Root scope yields the
-    /// whole path; an exact-file scope yields [`crate::lexical_path::GatSubpathRef::Root`]; a
-    /// directory scope yields the path beneath it. `None` when out of
-    /// scope. This is the pre-filter relative path; callers that also need
-    /// include/exclude filtering should gate on [`Selection::matches`].
+    /// Return the selected path relative to the scope for reparenting.
+    /// An exact file match maps to the destination root. Excluded and
+    /// out-of-scope paths return `None`.
     #[must_use]
-    pub fn reparent_relative<'a>(
+    pub fn selected_relative<'a>(
         &self,
-        candidate: &'a crate::lexical_path::GatPath,
+        candidate: crate::lexical_path::GatPathRef<'a>,
     ) -> Option<crate::lexical_path::GatSubpathRef<'a>> {
-        match &self.scope {
-            GatSubpath::Root => Some(crate::lexical_path::GatSubpathRef::Path(
-                candidate.as_borrowed(),
-            )),
-            GatSubpath::Path(scope) => candidate.strip_prefix(scope),
-        }
+        self.selected_relative_str(candidate.as_str())
+            .map(crate::lexical_path::GatSubpathRef::from_relative)
     }
 
     /// The portion of `candidate` relative to the scope, if `candidate` is
     /// in scope. Root scope yields the whole path; an exact-file scope
     /// yields the empty string (matched by an empty include); a directory
     /// scope yields the path beneath it.
-    fn relative<'a>(&self, candidate: &'a str) -> Option<&'a str> {
+    fn selected_relative_str<'a>(&self, candidate: &'a str) -> Option<&'a str> {
         match &self.scope {
             GatSubpath::Root => Some(candidate),
             GatSubpath::Path(scope) => {
                 crate::lexical_path::relative_path(candidate, scope.as_str())
             }
         }
+        .filter(|relative| self.filter.matches(relative))
     }
 }
 
@@ -271,6 +263,7 @@ mod tests {
         for case in cases {
             let selection = sel(case.path, case.include, case.exclude);
             for m in case.matches {
+                assert!(selection.selected_relative(gp(m).as_borrowed()).is_some());
                 assert!(
                     selection.matches(&gp(m)),
                     "{}: expected match for {m}",
@@ -278,6 +271,7 @@ mod tests {
                 );
             }
             for r in case.rejects {
+                assert!(selection.selected_relative(gp(r).as_borrowed()).is_none());
                 assert!(
                     !selection.matches(&gp(r)),
                     "{}: expected reject for {r}",

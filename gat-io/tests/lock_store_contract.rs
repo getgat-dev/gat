@@ -59,6 +59,22 @@ fn reshape(
 }
 
 #[test]
+fn oid_visit_preserves_shared_content_across_lock_shapes() {
+    for levels in shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let mut lock = sample_lock();
+        lock.entries.push(entry("gamma/d.bin", 1));
+        publish(&layout, &lock, levels).unwrap();
+
+        let mut actual = Vec::new();
+        LockStore::visit_repository_oids(&layout, |oid| actual.push(oid)).unwrap();
+        actual.sort_unstable();
+        assert_eq!(actual, [1, 1, 2, 3].map(|byte| Oid::from_bytes([byte; 32])));
+    }
+}
+
+#[test]
 fn complete_publish_and_load_are_representation_independent() {
     for levels in shapes() {
         let temp = tempfile::tempdir().unwrap();

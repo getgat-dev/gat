@@ -334,6 +334,7 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             .unwrap()
             .write_all(b"\n")
             .unwrap();
+        assert!(visit_oids(tmp.path(), |_| panic!("OID emitted before validation")).is_err());
         assert!(
             visit_lock_rows_validated(
                 tmp.path(),

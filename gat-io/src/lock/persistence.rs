@@ -591,8 +591,7 @@ fn discover_shard_files(dir: &Path) -> Result<Vec<ShardFile>> {
 /// result of a reshape). Applies the same whole-lock validation as [`load`].
 pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence<'static>> {
     let files = list_shard_files(root)?;
-    let mut shards = read_resident_shards(&files, true)?;
-    certify_resident_shards(&mut shards)?;
+    let shards = read_certified_shards(&files, true)?;
     Ok(FullLockEvidence {
         shards: shards
             .into_iter()
@@ -611,7 +610,7 @@ struct ResidentShard {
     placement_error: Option<gat_core::lock::LockError>,
 }
 
-fn read_resident_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<ResidentShard>> {
+fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<ResidentShard>> {
     // Collect results in shard order before reporting errors; parallel workers
     // must not make the selected diagnostic depend on scheduling.
     let results: Vec<_> = files
@@ -626,7 +625,7 @@ fn read_resident_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<
             decode_resident_shard(file, observation, with_evidence)
         })
         .collect();
-    let shards = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let mut shards = results.into_iter().collect::<Result<Vec<_>>>()?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
         super::test_support::record_full_shard_text_read();
@@ -634,6 +633,7 @@ fn read_resident_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<
             super::test_support::record_full_lock_evidence_shard_read();
         }
     }
+    certify_resident_shards(&mut shards)?;
     Ok(shards)
 }
 
@@ -810,34 +810,52 @@ fn check_shard_placement(
     Ok(())
 }
 
-/// Certify all source bytes and cross-shard invariants before callbacks. Views remain in memory
-/// until callbacks finish; this read path never creates temporary files. Memory
-/// scales with source bytes, row descriptors, and decoded escape storage. Source
-/// handles are closed after each worker's acquisition, before the global merge.
+/// Order-independent consumers can walk certified shards directly, without
+/// a second heap merge or allocating any owned paths.
+pub(super) fn visit_oids(root: &Path, mut visit: impl FnMut(gat_core::oid::Oid)) -> Result<()> {
+    for shard in read_certified_shards(&list_shard_files(root)?, false)? {
+        for (_, oid) in shard.view.rows() {
+            visit(oid);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn visit_lock_rows_validated(
     root: &Path,
     exact_path: Option<&str>,
     keep: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&Entry) -> Result<()>,
 ) -> Result<()> {
-    let shards = list_shard_files(root)?;
-    let mut resident = read_resident_shards(&shards, false)?;
-    certify_resident_shards(&mut resident)?;
+    visit_borrowed_rows(root, exact_path, |path, oid| {
+        if keep(path.as_str()) {
+            visit(&super::entry_from_validated_parts(path, oid))?;
+        }
+        Ok(())
+    })
+}
+
+/// Certify all source bytes and cross-shard invariants before callbacks.
+/// The borrowed paths remain valid only while visiting the resident views.
+pub(super) fn visit_borrowed_rows<E: From<LockError>>(
+    root: &Path,
+    exact_path: Option<&str>,
+    mut visit: impl FnMut(
+        gat_core::lexical_path::GatPathRef<'_>,
+        gat_core::oid::Oid,
+    ) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let resident = read_certified_shards(&list_shard_files(root)?, false)?;
     if let Some((path, oid)) =
         exact_path.and_then(|exact| resident.iter().find_map(|shard| shard.view.find(exact)))
     {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_selected_shard_parse();
-        if keep(path.as_str()) {
-            visit(&super::entry_from_validated_parts(path, oid))?;
-        }
-    } else {
-        // An absent exact path may be a directory selection.
-        for (path, oid, _) in resident_rows(&resident) {
-            if keep(path.as_str()) {
-                visit(&super::entry_from_validated_parts(path, oid))?;
-            }
-        }
+        return visit(path, oid);
+    }
+    // An absent exact path may be a directory selection.
+    for (path, oid, _) in resident_rows(&resident) {
+        visit(path, oid)?;
     }
     Ok(())
 }
@@ -1109,8 +1127,7 @@ pub(crate) fn save_for_shape_with_publication<'lock>(
 /// the one its path hashes to are all rejected.
 fn load_sharded(dir: &Path) -> Result<Lock> {
     let files = discover_shard_files(dir)?;
-    let mut shards = read_resident_shards(&files, false).map_err(preserve_missing_shard_error)?;
-    certify_resident_shards(&mut shards)?;
+    let shards = read_certified_shards(&files, false).map_err(preserve_missing_shard_error)?;
     // Release each source/arena as its required owned output is materialized,
     // rather than retaining every source alongside the complete owned lock.
     let mut entries = Vec::new();

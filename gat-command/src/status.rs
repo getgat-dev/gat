@@ -10,59 +10,45 @@ use gat_core::selection::Selection;
 use gat_engine::{ChangedRow, CompareError, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
-/// Whether the cache holds each distinct object, ordered by object ID.
-struct CacheProbes(Vec<(Oid, CachePresence)>);
-
-impl CacheProbes {
-    fn presence(&self, oid: Oid) -> CachePresence {
-        let index = self
-            .0
-            .binary_search_by_key(&oid, |&(probed, _)| probed)
-            .expect("every tracked object was probed");
-        self.0[index].1
-    }
-}
-
-/// Probes each distinct object among `rows` once, reporting every row as
-/// `checked` when its object's probe completes; removed rows have no object
-/// and complete first.
-fn probe_cache(
+/// Probe each distinct object once and report all paths sharing it together.
+/// Removed rows complete first. Their result slots are ignored.
+fn probe_cache<P: FnMut(&Oid) -> bool>(
     rows: &[ChangedRow],
-    contains: impl Fn(&Oid) -> bool + Sync,
+    checker: impl Fn() -> P + Send + Sync,
     checked: impl Fn(u64) + Sync,
-) -> CacheProbes {
-    let mut oids: Vec<Oid> = rows
+) -> Vec<CachePresence> {
+    // Sort references to disjoint result slots alongside the OIDs. This keeps
+    // probes in cache directory order while writing directly in path order.
+    let mut results = vec![CachePresence::Missing; rows.len()];
+    let mut probes: Vec<_> = rows
         .iter()
-        .filter_map(|row| match row.change {
+        .zip(&mut results)
+        .filter_map(|(row, slot)| match &row.change {
             RowChange::Added { oid }
             | RowChange::Modified { oid }
-            | RowChange::Unchanged { oid } => Some(oid),
+            | RowChange::Unchanged { oid } => Some((oid, slot)),
             RowChange::Removed => None,
         })
         .collect();
-    let removed = rows.len() - oids.len();
+    let removed = rows.len() - probes.len();
     if removed != 0 {
         checked(removed as u64);
     }
-    // Sorting groups shared content, and keeps consecutive probes in the
-    // same cache fan-out directory.
-    oids.par_sort_unstable();
-    let shared: Vec<&[Oid]> = oids.chunk_by(|left, right| left == right).collect();
-    CacheProbes(
-        shared
-            .into_par_iter()
-            .map(|sharing| {
-                let oid = sharing[0];
-                let presence = if contains(&oid) {
-                    CachePresence::Present
-                } else {
-                    CachePresence::Missing
-                };
-                checked(sharing.len() as u64);
-                (oid, presence)
-            })
-            .collect(),
-    )
+    probes.par_sort_unstable_by_key(|(oid, _)| *oid);
+    probes
+        .par_chunk_by_mut(|left, right| left.0 == right.0)
+        .for_each_init(checker, |contains, group| {
+            let presence = if contains(group[0].0) {
+                CachePresence::Present
+            } else {
+                CachePresence::Missing
+            };
+            for (_, slot) in &mut *group {
+                **slot = presence;
+            }
+            checked(group.len() as u64);
+        });
+    results
 }
 
 #[derive(Clone, Debug)]
@@ -178,27 +164,15 @@ pub fn status(
         ),
         |inspect| -> Result<Vec<StatusRow>, StatusError> {
             let inspect = inspect.handle();
-            let probes = probe_cache(
-                &changes,
-                |oid| cache.contains(oid),
-                |count| inspect.inc(count),
-            );
+            let probes = probe_cache(&changes, || cache.checker(), |count| inspect.inc(count));
             Ok(changes
                 .into_par_iter()
-                .map(|ChangedRow { path, change }| {
+                .zip(probes)
+                .map(|(ChangedRow { path, change }, cache)| {
                     let change = match change {
-                        RowChange::Added { oid } => StatusChange::Added {
-                            oid,
-                            cache: probes.presence(oid),
-                        },
-                        RowChange::Modified { oid } => StatusChange::Modified {
-                            oid,
-                            cache: probes.presence(oid),
-                        },
-                        RowChange::Unchanged { oid } => StatusChange::Unchanged {
-                            oid,
-                            cache: probes.presence(oid),
-                        },
+                        RowChange::Added { oid } => StatusChange::Added { oid, cache },
+                        RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
+                        RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
                         RowChange::Removed => StatusChange::Removed,
                     };
                     StatusRow {
@@ -279,23 +253,68 @@ mod tests {
         let checked = std::sync::atomic::AtomicU64::new(0);
         let result = probe_cache(
             &rows,
-            |_| {
-                assert_eq!(
-                    checked.load(std::sync::atomic::Ordering::Relaxed),
-                    1,
-                    "removed entries complete before cache IO"
-                );
-                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                false
+            || {
+                |_| {
+                    assert_eq!(
+                        checked.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "removed entries complete before cache IO"
+                    );
+                    probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
             },
             |count| {
                 checked.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             },
         );
         assert_eq!(probes.into_inner(), 1);
-        assert_eq!(result.0, [(oid, CachePresence::Missing)]);
+        assert_eq!(result[..2], [CachePresence::Missing; 2]);
         assert_eq!(checked.into_inner(), rows.len() as u64);
     }
+    #[test]
+    fn probe_results_follow_path_order_across_shared_hits_and_misses() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let hit = Oid::from_bytes([2; 32]);
+        let miss = Oid::from_bytes([1; 32]);
+        let rows = [
+            ("a", RowChange::Modified { oid: hit }),
+            ("b", RowChange::Removed),
+            ("c", RowChange::Added { oid: miss }),
+            ("d", RowChange::Unchanged { oid: hit }),
+            ("e", RowChange::Modified { oid: miss }),
+        ]
+        .map(|(path, change)| ChangedRow {
+            path: GatPath::parse_canonical(path).unwrap(),
+            change,
+        });
+        let calls = AtomicU64::new(0);
+        let checked = AtomicU64::new(0);
+        let result = probe_cache(
+            &rows,
+            || {
+                |oid| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    *oid == hit
+                }
+            },
+            |count| {
+                checked.fetch_add(count, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(calls.into_inner(), 2);
+        assert_eq!(checked.into_inner(), 5);
+        assert_eq!(result[0], CachePresence::Present);
+        assert_eq!(
+            result[2..],
+            [
+                CachePresence::Missing,
+                CachePresence::Present,
+                CachePresence::Missing
+            ]
+        );
+    }
+
     #[test]
     fn completed_probe_reports_while_another_probe_is_blocked() {
         let first = Oid::from_bytes([1; 32]);
@@ -320,11 +339,13 @@ mod tests {
             .install(|| {
                 probe_cache(
                     &rows,
-                    |_| {
-                        if started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-                            receiver.lock().unwrap().recv().unwrap();
+                    || {
+                        |_| {
+                            if started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                                receiver.lock().unwrap().recv().unwrap();
+                            }
+                            true
                         }
-                        true
                     },
                     |count| {
                         assert_eq!(count, 1);

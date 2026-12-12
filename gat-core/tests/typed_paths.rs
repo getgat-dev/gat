@@ -104,13 +104,13 @@ fn relative_paths_preserve_component_boundaries_and_typed_reparenting() {
         );
         assert_eq!(path.is_or_under(&prefix), expected.is_some());
         assert_eq!(selection.matches_str(raw), expected.is_some());
-        assert_eq!(selection.reparent_relative(&path), relative);
+        assert_eq!(selection.selected_relative(path.as_borrowed()), relative);
         if let Some(relative) = relative {
             let replaced = path.with_replaced_prefix(&prefix, &destination);
             assert_eq!(replaced.strip_prefix(&destination), Some(relative));
         }
         assert_eq!(
-            Selection::root().reparent_relative(&path),
+            Selection::root().selected_relative(path.as_borrowed()),
             Some(GatSubpathRef::Path(path.as_borrowed()))
         );
     }

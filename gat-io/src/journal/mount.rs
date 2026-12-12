@@ -436,13 +436,11 @@ impl MountJournal {
         let exact_source_path = selection.exact_scope_path();
         let mut rows = Vec::with_capacity(window_size);
         let mut windows = 0usize;
-        let mut flush_error = None;
-        let outcome = LockStore::visit_selected(
+        LockStore::visit_selected(
             source.root(),
             exact_source_path,
-            |path| selection.matches_str(path),
-            |entry| {
-                let Some(relative) = selection.reparent_relative(&entry.path) else {
+            |path, oid| -> Result<()> {
+                let Some(relative) = selection.selected_relative(path) else {
                     return Ok(());
                 };
                 rows.push(StagedRow {
@@ -450,25 +448,16 @@ impl MountJournal {
                         gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
                         gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
                     },
-                    oid: entry.oid,
+                    oid,
                 });
                 if rows.len() == window_size {
-                    if let Err(error) = self.write_staged_window(windows, &rows) {
-                        flush_error = Some(error);
-                        return Err(LockError::Persistence(
-                            crate::lock::PersistenceError::CallbackFailed,
-                        ));
-                    }
+                    self.write_staged_window(windows, &rows)?;
                     windows += 1;
                     rows.clear();
                 }
                 Ok(())
             },
-        );
-        if let Some(error) = flush_error {
-            return Err(error);
-        }
-        outcome?;
+        )?;
         if !rows.is_empty() {
             self.write_staged_window(windows, &rows)?;
             windows += 1;

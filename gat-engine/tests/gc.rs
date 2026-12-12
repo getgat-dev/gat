@@ -432,14 +432,10 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
         ..Default::default()
     };
     let mut historical = Vec::new();
-    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(
-        &selection,
-        |_| true,
-        |entry| {
-            historical.push(entry.oid);
-            Ok(())
-        },
-    )
+    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, oid| {
+        historical.push(oid);
+        Ok(())
+    })
     .unwrap();
     assert!(historical.contains(&custom_oid));
 

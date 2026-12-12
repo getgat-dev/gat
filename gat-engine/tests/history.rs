@@ -31,7 +31,7 @@ fn history_visitors_preserve_callback_errors_and_stop_immediately() {
             Err(error.take().unwrap())
         };
         let result = if lock_entries {
-            repo.visit_history_lock_entries(&selection, |_| true, |_| stop())
+            repo.visit_history_lock_entries(&selection, |_, _| stop())
         } else {
             repo.visit_history_commits(&selection, |_| stop())
         };
