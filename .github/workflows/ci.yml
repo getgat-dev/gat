@@ -22,30 +22,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
       installers: ${{ steps.diff.outputs.installers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect installer changes
+      - name: Detect documentation-only and installer changes
         id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
-          # An unreachable base fails the diff and runs the installer jobs.
+          # Default to full coverage if the base is unavailable. The published
+          # installers live in docs/ but must never take the docs-only path.
+          docs_only=false
+          installers=true
           if git diff --quiet "$BASE" HEAD -- \
             docs/install.sh docs/install.ps1 \
             tools/check/test-installers.sh tools/check/test-installers.ps1 \
             tools/check/test-installer-network.ps1 tools/check/test-linux-release.sh \
             .github/workflows/ci.yml
           then
-            echo "installers=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "installers=true" >> "$GITHUB_OUTPUT"
+            installers=false
+            if git diff --quiet "$BASE" HEAD -- . ':(exclude)docs/' ':(exclude)*.md'; then
+              docs_only=true
+            fi
           fi
+          echo "installers=$installers" >> "$GITHUB_OUTPUT"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
   actionlint:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: workflow lint
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -70,6 +79,8 @@ jobs:
       - run: actionlint
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: lint
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -93,6 +104,8 @@ jobs:
           done
 
   test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -131,6 +144,8 @@ jobs:
         run: cargo test --doc --all-features --locked
 
   msrv:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: msrv
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -181,6 +196,8 @@ jobs:
   # platform. Whole-program optimization is left to the release workflow,
   # which builds and acceptance-tests the published artifacts.
   build:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: release build (${{ matrix.name }})
     strategy:
       fail-fast: false

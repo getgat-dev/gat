@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 520" fill="none">
+  <defs>
+    <pattern id="grid" width="80" height="44" patternUnits="userSpaceOnUse">
+      <path d="M0 0 80 44M80 0 0 44" stroke="#549e9a" stroke-opacity=".35"/>
+      <circle cx="40" cy="22" r="1.5" fill="#5ca7a3"/>
+    </pattern>
+    <radialGradient id="fade">
+      <stop offset=".45" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="edge">
+      <rect width="640" height="520" fill="url(#fade)"/>
+    </mask>
+    <linearGradient id="glass" x2=".95" y2="1">
+      <stop stop-color="#cdfff2"/>
+      <stop offset=".4" stop-color="#66f3ce"/>
+      <stop offset=".85" stop-color="#21c9ae"/>
+      <stop offset="1" stop-color="#0e9289"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#34ac9f"/>
+      <stop offset=".02" stop-color="#95ffdf"/>
+      <stop offset=".44" stop-color="#2ab8ac"/>
+      <stop offset=".5" stop-color="#9dffea"/>
+      <stop offset=".52" stop-color="#18a394"/>
+      <stop offset=".98" stop-color="#087e75"/>
+      <stop offset="1" stop-color="#65fbe0"/>
+    </linearGradient>
+    <linearGradient id="slate" x2=".75" y2="1">
+      <stop stop-color="#112e39"/>
+      <stop offset=".55" stop-color="#085f63"/>
+      <stop offset="1" stop-color="#10303b"/>
+    </linearGradient>
+    <linearGradient id="side">
+      <stop stop-color="#177e80"/>
+      <stop offset=".47" stop-color="#113a41"/>
+      <stop offset=".5" stop-color="#327e80"/>
+      <stop offset=".54" stop-color="#09242c"/>
+      <stop offset="1" stop-color="#14535b"/>
+    </linearGradient>
+    <path id="face" d="M-166 -11 -19 -92Q0 -102 19 -92L166 -11Q186 0 166 11L19 92Q0 102 -19 92L-166 11Q-186 0 -166 -11Z"/>
+    <path id="wall" d="M-176 0V15Q-176 21 -166 26L-19 107Q0 117 19 107L166 26Q176 21 176 15V0"/>
+    <g id="layer" stroke="#56c9be" stroke-width="1.3">
+      <use href="#wall" fill="url(#side)"/>
+      <use href="#face" fill="url(#slate)"/>
+      <use href="#face" transform="scale(.89)" stroke-dasharray="3 5" opacity=".6"/>
+      <path d="M-146 30l32 18m8 4 8 5" stroke="#78ffde" stroke-width="3" stroke-linecap="round"/>
+      <path d="M142 32l4 -2m-15 8 4 -2m-15 8 4 -2" stroke="#57ebc7" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="block" stroke="#4ce2cc" stroke-linejoin="round">
+      <path d="M-20 0V23L0 34 20 23V0" fill="url(#side)"/>
+      <path d="M-20 0 0 -11 20 0 0 11Z" fill="url(#glass)"/>
+      <path d="M0 11V34"/>
+    </g>
+    <g id="node" stroke="#117e77" stroke-width="2">
+      <ellipse rx="7" ry="4.5" fill="#6ef5d0"/>
+    </g>
+  </defs>
+
+  <g mask="url(#edge)">
+    <rect width="640" height="520" fill="url(#grid)"/>
+    <ellipse cx="320" cy="290" rx="310" ry="190" fill="#1cd6b7" opacity=".1"/>
+  </g>
+  <g stroke="#23b89e" stroke-width="1.6" stroke-linejoin="round">
+    <path d="M40 198 160 264 240 220M560 132 400 220M320 352 200 418 80 352M360 330 520 418 600 374"/>
+    <path d="M80 308 200 242M480 264 600 198M440 308 560 374M240 176 120 110" stroke-dasharray="5 6"/>
+  </g>
+  <use href="#node" x="40" y="198"/>
+  <use href="#node" x="560" y="132"/>
+  <use href="#node" x="600" y="374"/>
+  <use href="#node" x="120" y="110"/>
+  <use href="#node" x="200" y="418"/>
+  <use href="#node" x="520" y="418"/>
+  <use href="#block" x="80" y="329"/>
+  <use href="#block" x="560" y="351"/>
+  <use href="#block" x="120" y="219"/>
+  <use href="#block" x="520" y="219"/>
+  <g transform="translate(320 316)">
+    <use href="#face" transform="translate(0 41)" fill="#002b30" opacity=".14"/>
+    <use href="#layer"/>
+    <use href="#layer" y="-57"/>
+    <use href="#layer" y="-114"/>
+    <g transform="translate(0 -175)" stroke="#baffef" stroke-width="1.5">
+      <use href="#wall" fill="url(#rim)"/>
+      <use href="#face" fill="url(#glass)"/>
+      <use href="#face" transform="scale(.92)" opacity=".55"/>
+      <g transform="matrix(.95 .52 -.95 .52 0 0)" stroke="#074c4d" stroke-width="10">
+        <path d="M-41 -42V42M-41 42C-41 -6 39 22 39 -36"/>
+        <g fill="#a2ffe4">
+          <circle cx="-41" cy="-42" r="13"/>
+          <circle cx="-41" cy="42" r="13"/>
+          <circle cx="39" cy="-42" r="13"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

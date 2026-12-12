@@ -10,11 +10,13 @@ import { InstallCommand } from "/snippets/install-command.jsx";
 <div id="gat-home">
 
 <div className="gat-home-hero">
-<div>
-  <h1>Fast and simple <span className="gat-home-nowrap">large-file</span> versioning for Git</h1>
+  <a className="gat-home-intro" href="#gat-home-git-lfs">
+    <Icon icon="code-branch" size={15} />
+    Open-source alternative to Git LFS
+  </a>
+  <h1><span>Fast and simple</span> large-file versioning for Git</h1>
   <p className="gat-home-lead">
-    Large files go to storage you own. Git tracks only small metadata,
-    so branches, merges, and reviews work the way they always have.
+    Gat keeps large files in storage you own. Git tracks just the metadata, so you can branch, merge, and review as usual.
   </p>
   <InstallCommand />
   <div className="gat-home-actions">
@@ -22,16 +24,53 @@ import { InstallCommand } from "/snippets/install-command.jsx";
       Get started
     </a>
     <a href="/installation" className="gat-home-button">
-      Installation
+      Install guide
     </a>
   </div>
-  <p className="gat-home-facts">
-    <span>Apache-2.0</span>
-    <span>Linux, macOS, Windows</span>
-    <span>Single native binary</span>
-  </p>
 </div>
-<div className="gat-home-hero-example">
+
+<section className="gat-home-demo" aria-labelledby="gat-home-speed">
+  <BranchSwitch />
+</section>
+
+<section className="gat-home-section" aria-labelledby="gat-home-why">
+<h2 id="gat-home-why" className="gat-home-heading">Why Gat</h2>
+<div className="gat-home-workflow">
+<div className="gat-home-links">
+  <a href="/set-up-a-remote">
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 19a4.5 4.5 0 0 1-.7-8.95 7 7 0 0 1 13.5-.85A5 5 0 0 1 18 19Z" fill="currentColor" fillOpacity=".12" />
+    </svg>
+    <span className="gat-home-link-title">No server to run</span>
+    <span>Use a cloud bucket or a local directory you control.</span>
+  </a>
+  <a href="/guides/branching-and-merging">
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 8v8m12 0v-5a5 5 0 0 0-5-5h-2m3-3-3 3 3 3" />
+      <path d="M6 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Z" />
+      <path d="M18 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Z" fill="currentColor" />
+    </svg>
+    <span className="gat-home-link-title">Familiar reviews</span>
+    <span>Review file versions and code in one pull request.</span>
+  </a>
+  <a href="/concepts/automatic-sync">
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 9a9.5 9.5 0 0 1 16-3l2 2m0-5v5h-5M21 15a9.5 9.5 0 0 1-16 3l-2-2m0 5v-5h5" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
+    <span className="gat-home-link-title">Automatic sync</span>
+    <span>Restore files on branch switches, merges, and rebases.</span>
+  </a>
+  <a href="/concepts/how-gat-works#content-identity-is-independent-of-path">
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m12 2 10 5-10 5L2 7Z" fill="currentColor" fillOpacity=".12" />
+      <path d="m2 12 10 5 10-5M2 17l10 5 10-5" />
+    </svg>
+    <span className="gat-home-link-title">Efficient caching</span>
+    <span>Cache identical content once, even across different paths.</span>
+  </a>
+</div>
+<div className="gat-home-example">
 
 ```bash Track, commit, push
 # Once per repository
@@ -51,93 +90,74 @@ gat push --remote origin
 
 </div>
 </div>
-
-<section className="gat-home-section" aria-labelledby="gat-home-speed">
-<h2 id="gat-home-speed" className="gat-home-heading">Built for speed</h2>
-<BranchSwitch />
-<p className="gat-home-note">
-  One example: switch branches and large files follow almost instantly from the local cache.
-</p>
 </section>
 
-<section className="gat-home-section" aria-labelledby="gat-home-why">
-<h2 id="gat-home-why" className="gat-home-heading">Why Gat</h2>
-<CardGroup cols={2}>
-  <Card title="No server to run" icon="server" href="/set-up-a-remote">
-    Store large files in cloud object storage or a local directory.
-  </Card>
-  <Card title="Plain Git underneath" icon="code-branch" href="/guides/branching-and-merging">
-    Commit small metadata files with Git; upload large-file content with Gat.
-  </Card>
-  <Card title="Automatic, configurable sync" icon="download" href="/concepts/automatic-sync">
-    Git hooks restore large files after branch switches, merges, and rebases.
-  </Card>
-  <Card title="Fast, content-addressed cache" icon="fingerprint" href="/concepts/how-gat-works#content-identity-is-independent-of-path">
-    Identical content shares one cached object across paths and versions.
-  </Card>
-</CardGroup>
-</section>
+<section className="gat-home-section gat-home-migration" aria-labelledby="gat-home-git-lfs">
+<div className="gat-home-migration-head">
+  <div>
+    <h2 id="gat-home-git-lfs" className="gat-home-heading">Coming from Git LFS?</h2>
+    <p className="gat-home-note">Move your current files in one commit and keep your Git history.</p>
+  </div>
+  <div className="gat-home-guides">
+    <a className="gat-home-button gat-home-button-primary" href="/guides/migrating-from-git-lfs">Migrate from Git LFS</a>
+    <a href="/guides/migrating-from-dvc">Migrate from DVC</a>
+  </div>
+</div>
 
-<section className="gat-home-section" aria-labelledby="gat-home-git-lfs">
-<h2 id="gat-home-git-lfs" className="gat-home-heading">Coming from Git LFS?</h2>
-
-<table className="gat-home-compare">
+<table className="gat-home-compare" aria-label="Git LFS and Gat comparison">
   <thead>
     <tr>
-      <td></td>
-      <th scope="col">Git LFS</th>
-      <th scope="col">Gat</th>
+      <th scope="col">Workflow</th>
+      <th scope="col"><span className="gat-home-product"><Icon icon="code-branch" size={18} />Git LFS</span></th>
+      <th scope="col"><span className="gat-home-product gat-home-brand">Gat</span></th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <th scope="row">Where the bytes live</th>
-      <td data-label="Git LFS"><span>An LFS server, usually your Git host's</span></td>
+      <th scope="row"><span className="gat-home-product"><Icon icon="database" size={16} />Storage</span></th>
+      <td data-label="Git LFS"><span>An LFS server, typically on your Git host</span></td>
       <td data-label="Gat"><span>Your own cloud bucket or a local directory</span></td>
     </tr>
     <tr>
-      <th scope="row">What Git tracks</th>
+      <th scope="row"><span className="gat-home-product"><Icon icon="file-code" size={16} />Git metadata</span></th>
       <td data-label="Git LFS"><span>One pointer file per large file</span></td>
       <td data-label="Gat"><span><code>gat.lock</code> and <code>gat.yaml</code></span></td>
     </tr>
     <tr>
-      <th scope="row">After a branch switch</th>
-      <td data-label="Git LFS"><span>A checkout filter downloads the files</span></td>
-      <td data-label="Gat"><span>Git hooks restore the files from the local cache</span></td>
+      <th scope="row"><span className="gat-home-product"><Icon icon="shuffle" size={16} />Branch switch</span></th>
+      <td data-label="Git LFS"><span>A checkout filter downloads missing files</span></td>
+      <td data-label="Gat"><span>Git hooks restore files from the local cache</span></td>
     </tr>
   </tbody>
 </table>
-
-<p className="gat-home-note">
-  Move an existing repository with the{" "}
-  <a href="/guides/migrating-from-git-lfs">Git LFS</a> or{" "}
-  <a href="/guides/migrating-from-dvc">DVC</a> migration guide.
-</p>
 </section>
 
 <section className="gat-home-section" aria-labelledby="gat-home-next-steps">
 <h2 id="gat-home-next-steps" className="gat-home-heading">Next steps</h2>
-<CardGroup cols={3}>
-  <Card title="Quickstart" icon="rocket" href="/quickstart">
-    Track and push your first large file, end to end.
-  </Card>
-  <Card title="Remote providers" icon="cloud" href="/references/remote-providers">
-    Set up S3, Azure Blob, Google Cloud, or Alibaba OSS.
-  </Card>
-  <Card title="Commands" icon="terminal" href="/commands/add">
-    Full reference, one page per subcommand.
-  </Card>
-</CardGroup>
+<div className="gat-home-links gat-home-next">
+  <a href="/quickstart">
+    <Icon icon="rocket" size={20} />
+    <span className="gat-home-link-title">Quickstart</span>
+    <span>Track your first large file.</span>
+  </a>
+  <a href="/references/remote-providers">
+    <Icon icon="cloud" size={20} />
+    <span className="gat-home-link-title">Remote providers</span>
+    <span>Set up object storage.</span>
+  </a>
+  <a href="/commands/add">
+    <Icon icon="terminal" size={20} />
+    <span className="gat-home-link-title">Commands</span>
+    <span>Full command reference.</span>
+  </a>
+</div>
 </section>
 
 {/* Short footer for this page only; the site footer lives in docs.json.
     Mintlify drops <footer> and <nav> elements from MDX, hence the role. */}
 <div className="gat-home-footer">
-  <span>getgat.dev</span>
+  <span>Gat · Single native binary · Apache-2.0</span>
   <div className="gat-home-footer-links" role="navigation" aria-label="Footer">
-    <a href="/installation">Installation</a>
-    <a href="/quickstart">Quickstart</a>
-    <a href="/commands/add">Commands</a>
     <a href="https://github.com/getgat-dev/gat">GitHub</a>
     <a href="https://github.com/getgat-dev/gat/releases">Releases</a>
   </div>
