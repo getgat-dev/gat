@@ -43,6 +43,9 @@ pub use location::{
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
 pub use lock_snapshot::{LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, SnapshotShard};
 
+/// Git's own `core.deltaBaseCacheLimit` default.
+const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Opaque, reusable access to one opened Git repository.
@@ -66,10 +69,17 @@ impl GitReader {
     }
 
     fn open_at_path(root: &Path) -> Result<Self, GitOpenError> {
-        let repo = gix::open(root).map_err(|source| GitOpenError {
+        let mut repo = gix::open(root).map_err(|source| GitOpenError {
             path: root.to_path_buf(),
             source: Box::new(source),
         })?;
+        // Successive lock versions are stored as delta chains; without a
+        // delta-base cache every version read re-expands its whole chain.
+        repo.objects.set_pack_cache(|| {
+            Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
+                DELTA_BASE_CACHE_BYTES,
+            ))
+        });
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_repository_open();
         Ok(Self {

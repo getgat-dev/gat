@@ -345,19 +345,21 @@ impl Diagnostic {
     }
 
     /// Approved logical detail lines, retaining identity boundaries for wrapping.
-    pub(crate) fn detail_lines(&self) -> &[UserLine] {
+    #[must_use]
+    pub fn detail_lines(&self) -> &[UserLine] {
         &self.details
     }
 
     /// Approved hints, retaining identity boundaries for wrapping.
-    pub(crate) fn hint_lines(&self) -> &[UserLine] {
+    #[must_use]
+    pub fn hint_lines(&self) -> &[UserLine] {
         &self.hints
     }
 
-    /// The accumulated detail lines, joined with `\n` (see
-    /// `Diagnostic::with_detail`). `None` if no detail was ever
-    /// attached.
-    pub fn detail(&self) -> Option<String> {
+    /// Test assertion shorthand: the detail lines joined with `\n`, or
+    /// `None` if no detail was ever attached.
+    #[cfg(test)]
+    pub(crate) fn detail(&self) -> Option<String> {
         if self.details.is_empty() {
             None
         } else {
@@ -371,10 +373,10 @@ impl Diagnostic {
         }
     }
 
-    /// The accumulated hint lines, in the order they were attached (see
-    /// `Diagnostic::with_hint`).
-    #[must_use]
-    pub fn hints(&self) -> Vec<String> {
+    /// Test assertion shorthand: the hint lines, in the order they were
+    /// attached.
+    #[cfg(test)]
+    pub(crate) fn hints(&self) -> Vec<String> {
         self.hints
             .iter()
             .map(|hint| hint.as_str().to_owned())

@@ -3,10 +3,12 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Lock, LockShardLevels};
 use gat_core::name::MountName;
 use gat_io::{
-    ConfigError, ConfigStore, LockStore, MountJournal, MountTxnChange, MountTxnRecord,
-    RepositoryLayout, ScopedConfigError, StateDatabaseHealth, count_stale_sidecars,
-    inspect_database, rebuild_atomically, remove_stale_sidecars,
+    ConfigError, ConfigStore, MountJournal, MountTxnChange, MountTxnRecord, RepositoryLayout,
+    ScopedConfigError, StateDatabaseHealth, count_stale_sidecars, inspect_database,
+    rebuild_atomically, remove_stale_sidecars,
 };
+
+mod common;
 
 fn layout(root: &std::path::Path) -> RepositoryLayout {
     RepositoryLayout::at(root.to_path_buf())
@@ -100,7 +102,7 @@ fn state_maintenance_derives_database_and_sidecar_paths_from_the_layout() {
     assert_eq!(remove_stale_sidecars(&layout).unwrap(), 1);
     assert_eq!(count_stale_sidecars(&layout).unwrap(), 0);
 
-    LockStore::publish_repository(&layout, &Lock::default(), LockShardLevels::FLAT).unwrap();
+    common::publish(&layout, &Lock::default(), LockShardLevels::FLAT).unwrap();
     rebuild_atomically(&layout).unwrap();
     assert!(matches!(
         inspect_database(&layout).unwrap(),

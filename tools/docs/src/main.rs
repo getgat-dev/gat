@@ -20,9 +20,9 @@ use gat_core::config::{
     SyncConfig,
 };
 use gat_core::config_keys::{
-    CONFIG_KEYS, ConfigDefault, ConfigDocValue, ConfigElementSpec, ConfigFieldSpec, ConfigSection,
-    ConfigSetter, ConfigValueSpec, ConfigWriteSurface, EffectiveDefault, EmptyListPolicy,
-    PersistedDefault,
+    ConfigDefault, ConfigDocValue, ConfigElementSpec, ConfigFieldSpec, ConfigPath, ConfigSection,
+    ConfigSetter, ConfigValueSpec, EffectiveDefault, EmptyListPolicy, PersistedDefault,
+    config_fields,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git_location::GitLocationSpec;
@@ -243,17 +243,17 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
 
 fn validate_config_docs(commands: &BTreeMap<String, &Command>) -> Result<()> {
     let mut keys = BTreeSet::new();
-    for spec in CONFIG_KEYS {
+    for spec in config_fields() {
         if !keys.insert(spec.path.canonical()) {
             bail!(
                 "duplicate configuration documentation: {}",
                 spec.path.canonical()
             );
         }
-        render_setter(spec, commands)
+        render_setter(&spec, commands)
             .with_context(|| format!("invalid setter for {}", spec.path.canonical()))?;
         for example in spec.examples {
-            validate_config_value(spec, *example)?;
+            validate_config_value(&spec, *example)?;
         }
     }
     Ok(())
@@ -844,15 +844,12 @@ fn render_setter(spec: &ConfigFieldSpec, commands: &BTreeMap<String, &Command>) 
             find_command(commands, path)?;
             let command = format!("gat {path}");
             let href = command_href(path);
-            if spec.write_surface == ConfigWriteSurface::Config {
-                let value = match spec.value.cardinality() {
+            if let ConfigPath::Setting(key) = spec.path {
+                let value = match key.cardinality() {
                     gat_core::config_keys::ValueCardinality::Scalar => "<value>",
                     gat_core::config_keys::ValueCardinality::List => "<value>...",
                 };
-                Ok(format!(
-                    "[`{command} {} {value}`]({href})",
-                    spec.path.canonical()
-                ))
+                Ok(format!("[`{command} {key} {value}`]({href})"))
             } else {
                 Ok(format!("[`{command}`]({href})"))
             }
@@ -862,16 +859,13 @@ fn render_setter(spec: &ConfigFieldSpec, commands: &BTreeMap<String, &Command>) 
 }
 
 fn render_named_schema(section: ConfigSection, out: &mut String) {
-    let specs = CONFIG_KEYS
-        .iter()
+    let specs = config_fields()
         .filter(|spec| spec.section == section)
         .collect::<Vec<_>>();
-    if !specs.iter().any(|spec| {
-        matches!(
-            spec.path,
-            gat_core::config_keys::ConfigPath::ResourceField(_)
-        )
-    }) {
+    if !specs
+        .iter()
+        .any(|spec| matches!(spec.path, ConfigPath::ResourceField(_)))
+    {
         return;
     }
     let section_name = match section {
@@ -886,14 +880,14 @@ fn render_named_schema(section: ConfigSection, out: &mut String) {
     let mut named_started = false;
     for spec in specs {
         match spec.path {
-            gat_core::config_keys::ConfigPath::Setting(key) => {
+            ConfigPath::Setting(key) => {
                 let field = key.as_str().rsplit('.').next().unwrap();
                 out.push_str(&format!("  {field}: <value>\n"));
             }
-            gat_core::config_keys::ConfigPath::ResourceDefault(_) => {
+            ConfigPath::ResourceDefault(_) => {
                 out.push_str("  default: <value>\n");
             }
-            gat_core::config_keys::ConfigPath::ResourceField(field) => {
+            ConfigPath::ResourceField(field) => {
                 let field = field.name();
                 if !named_started {
                     out.push_str("  <name>:\n");
@@ -933,10 +927,6 @@ fn lifecycle_badge(status: lifecycle::Status) -> String {
         r#"<Badge color="{color}" size="sm">{}</Badge>"#,
         status.label()
     )
-}
-
-fn warning_detail(text: &str) -> &str {
-    text.split_once(": ").map_or(text, |(_, detail)| detail)
 }
 
 fn config_value_lifecycle_status(key: &str, value: &str) -> Option<lifecycle::Status> {
@@ -1010,22 +1000,6 @@ fn render_configuration_field(
         "  **Set with:** {}\n\n",
         render_setter(spec, commands)?
     ));
-
-    for warning in &lifecycle_page.warnings {
-        let lifecycle::Surface::ConfigAlias { alias, .. } = warning.surface else {
-            continue;
-        };
-        let status = match warning.tag {
-            "Experimental" => lifecycle::Status::Experimental,
-            "Deprecated" => lifecycle::Status::Deprecated,
-            tag => bail!("unsupported lifecycle documentation tag `{tag}`"),
-        };
-        out.push_str(&format!(
-            "  `{alias}` {} — {}\n\n",
-            lifecycle_badge(status),
-            warning_detail(&warning.text)
-        ));
-    }
 
     out.push_str(&format!(
         "  <Accordion title=\"Configuration details\" id=\"{}\">\n",
@@ -1105,8 +1079,8 @@ fn render_configuration_mdx(commands: &BTreeMap<String, &Command>) -> Result<Str
             out.push('\n');
         }
         render_named_schema(section, &mut out);
-        for spec in CONFIG_KEYS.iter().filter(|spec| spec.section == section) {
-            render_configuration_field(spec, commands, &mut out)?;
+        for spec in config_fields().filter(|spec| spec.section == section) {
+            render_configuration_field(&spec, commands, &mut out)?;
         }
     }
     out.truncate(out.trim_end_matches('\n').len());
@@ -1393,7 +1367,7 @@ mod tests {
         let root = root();
         let commands = command_map(&root);
         let mdx = render_configuration_mdx(&commands).unwrap();
-        for k in CONFIG_KEYS {
+        for k in config_fields() {
             let key = k.path.canonical();
             assert!(
                 mdx.contains(&format!(r#"<ResponseField name="{key}" "#)),
@@ -1403,12 +1377,12 @@ mod tests {
         }
         assert_eq!(
             mdx.matches("<ResponseField name=").count(),
-            CONFIG_KEYS.len()
+            config_fields().count()
         );
         assert_eq!(
             mdx.matches("<Accordion title=\"Configuration details\"")
                 .count(),
-            CONFIG_KEYS.len()
+            config_fields().count()
         );
         assert!(mdx.contains("<Columns cols={3}>"));
         assert!(mdx.contains("<Card title=\"Project (default)\" icon=\"folder\">"));

@@ -5,11 +5,10 @@ use crate::presentation::UserLine;
 
 /// Points at the command that lists mounts from every scope.
 pub(super) fn inspect_mounts_hint() -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Run "),
-        UserLine::authored("`gat mount list`").unbroken(),
-        UserLine::authored(" to inspect every configured mount across all scopes."),
-    ])
+    UserLine::run_hint(
+        "gat mount list",
+        " to inspect every configured mount across all scopes.",
+    )
 }
 
 /// Where users look up every supported `gat.yaml` key and value.
@@ -276,7 +275,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                     ErrorCode::InvalidConfig,
                     UserLine::compose([
                         UserLine::authored("Route name `*` is reserved for "),
-                        UserLine::authored("`gat route list`").unbroken(),
+                        UserLine::command("gat route list"),
                         UserLine::authored("'s synthetic row"),
                     ]),
                 )

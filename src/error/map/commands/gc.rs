@@ -44,10 +44,9 @@ impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
         let GcError::Engine(engine) = &err;
         match engine {
-            GcEngineError::Cancelled => Self::expected(Diagnostic::new(
-                ErrorCode::Interrupted,
-                "Garbage collection cancelled",
-            )),
+            GcEngineError::Cancelled => {
+                Self::expected(super::super::cancelled("Garbage collection cancelled"))
+            }
             GcEngineError::RemoteOpen(source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
@@ -146,7 +145,7 @@ impl From<GcError> for Failure {
                         "Re-run with --dry-run to report uncertain objects, unshallow the \
                          repository (",
                     ),
-                    UserLine::authored("`git fetch --unshallow`").unbroken(),
+                    UserLine::command("git fetch --unshallow"),
                     UserLine::authored("), or pass --unsafe to override this safety check."),
                 ])),
             ),

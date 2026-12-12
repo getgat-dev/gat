@@ -9,13 +9,21 @@ use gat_engine::Invocation;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut stdout = anstream::AutoStream::auto(std::io::stdout());
+    let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
     let mut stderr = anstream::AutoStream::auto(std::io::stderr());
     // Records are data: they bypass the ANSI-stripping presentation stream.
     let mut records = std::io::stdout();
     let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
-    refresh_output_layouts(&mut output, false);
-    match run(&mut output) {
+    let code = report(&mut output);
+    // `Output` flushed every completed rendering pass; bytes still buffered
+    // belong to a failed write, which dropping the buffer would retry.
+    drop(stdout.into_parts());
+    code
+}
+
+fn report(output: &mut output::Output<'_>) -> ExitCode {
+    refresh_output_layouts(output, false);
+    match run(output) {
         Ok(code) => ExitCode::from(code),
         Err(ProcessFailure::Usage(error)) => {
             let (stream, code) = if error.use_stderr() {
@@ -25,15 +33,13 @@ fn main() -> ExitCode {
             };
             match error.print() {
                 Ok(()) => ExitCode::from(code),
-                Err(source) => report_output_failure(
-                    &mut output,
-                    output::WriteFailure { stream, source },
-                    code,
-                ),
+                Err(source) => {
+                    report_output_failure(output, output::WriteFailure { stream, source }, code)
+                }
             }
         }
-        Err(ProcessFailure::Command(failure)) => report_failure(&mut output, &failure),
-        Err(ProcessFailure::Output(error)) => report_output_failure(&mut output, error, 0),
+        Err(ProcessFailure::Command(failure)) => report_failure(output, &failure),
+        Err(ProcessFailure::Output(error)) => report_output_failure(output, error, 0),
     }
 }
 

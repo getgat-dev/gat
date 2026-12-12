@@ -10,53 +10,27 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
-use super::{ConflictResolution, PlanSink, Result, SyncAction, SyncError, Validation};
+use super::{
+    ConflictPublish, ConflictResolution, PlanSink, Publication, PublishKind, Result, SyncAction,
+    SyncError, Unresolved, Validation,
+};
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
-    CacheClient, ObjectVerification, VERIFY_WINDOW, WorktreeClient, WorktreeFileStatus,
+    CacheClient, ObjectVerification, VERIFY_WINDOW, WorktreeClient,
     WorktreeStatusKind as FileStatus,
 };
 use gat_io::{DesiredQuery, DirtyRow, MaterializedRow, StateMutation, StateStore, StateStoreError};
 
-/// Whether the working-tree file at `prior`'s path still matches `prior`'s
-/// OID. A matching stat proof avoids hashing; otherwise the file is hashed
-/// once and the status carries a refreshed proof for the caller to persist.
-fn file_status(
-    worktree: WorktreeClient<'_>,
-    cache: &CacheClient,
-    prior: &MaterializedRow,
-    validation: Validation,
-) -> Result<WorktreeFileStatus> {
-    Ok(worktree.file_status(cache, prior, validation == Validation::TrustState)?)
-}
-
-fn file_status_without_prior(
-    worktree: WorktreeClient<'_>,
-    cache: &CacheClient,
-    path: &GatPath,
-    expected: &Oid,
-    validation: Validation,
-) -> Result<WorktreeFileStatus> {
-    Ok(worktree.file_status_without_prior(
-        cache,
-        path,
-        expected,
-        validation == Validation::TrustState,
-    )?)
-}
-
 /// Explicit intent for a verified desired object, including local-edit policy.
 #[derive(Clone, Copy)]
 enum MaterializationIntent {
-    Materialize,
-    Replace,
-    Rematerialize,
-    ConflictOrReplace,
-    ConflictOrRematerialize,
+    Publish(PublishKind),
+    /// Publish only under force: the working file holds a local edit.
+    ConflictOr(ConflictPublish),
 }
 
 /// Classify cache integrity once. Corruption takes precedence over local edits;
@@ -66,31 +40,28 @@ fn classify_object(
     entry: Entry,
     intent: MaterializationIntent,
 ) -> SyncAction {
-    let conflict = matches!(
-        intent,
-        MaterializationIntent::ConflictOrReplace | MaterializationIntent::ConflictOrRematerialize
-    );
+    let conflict = matches!(intent, MaterializationIntent::ConflictOr(_));
     match status {
-        ObjectVerification::Corrupt => SyncAction::Corrupted {
+        ObjectVerification::Corrupt => SyncAction::Unresolved(Unresolved::Corrupted {
             path: entry.path,
             oid: entry.oid,
-        },
-        ObjectVerification::Missing if conflict => {
-            SyncAction::Conflict(ConflictResolution::MissingObject(entry))
-        }
-        ObjectVerification::Missing => SyncAction::MissingObject {
+        }),
+        ObjectVerification::Missing if conflict => SyncAction::Unresolved(Unresolved::Conflict(
+            ConflictResolution::MissingObject(entry),
+        )),
+        ObjectVerification::Missing => SyncAction::Unresolved(Unresolved::MissingObject {
             path: entry.path,
             oid: entry.oid,
-        },
+        }),
         ObjectVerification::Valid => match intent {
-            MaterializationIntent::Materialize => SyncAction::Materialize(entry),
-            MaterializationIntent::Replace => SyncAction::Replace(entry),
-            MaterializationIntent::Rematerialize => SyncAction::Rematerialize(entry),
-            MaterializationIntent::ConflictOrReplace => {
-                SyncAction::Conflict(ConflictResolution::Replace(entry))
+            MaterializationIntent::Publish(kind) => {
+                SyncAction::Publish(Publication { kind, entry })
             }
-            MaterializationIntent::ConflictOrRematerialize => {
-                SyncAction::Conflict(ConflictResolution::Rematerialize(entry))
+            MaterializationIntent::ConflictOr(kind) => {
+                SyncAction::Unresolved(Unresolved::Conflict(ConflictResolution::Publish {
+                    kind,
+                    entry,
+                }))
             }
         },
     }
@@ -260,56 +231,46 @@ impl<'a> MergeBuffer<'a> {
     }
 }
 
-/// Classify a desired path that has no corresponding materialized row
-/// (never synced before, or dropped out of the last materialized state).
-/// `Validation::TrustState` skips working-tree access: materialization
-/// prepares the new representation privately before publishing it, so a
-/// failed strategy leaves existing data intact. `Validate` inspects the
-/// working tree: a pre-existing file that already matches the desired
-/// content is safe to replace, and one that differs is reported as a
-/// conflict rather than silently clobbered. A directory, or a non-directory
-/// ancestor, is no file to lose: execution publishes once managed removals
-/// clear it and otherwise reports the path as obstructed.
+/// Classify a validated desired path that has no corresponding materialized
+/// row (never synced before, or dropped out of the last materialized state).
+/// A pre-existing file that already matches the desired content is safe to
+/// replace, and one that differs is reported as a conflict rather than
+/// silently clobbered. A directory, or a non-directory ancestor, is no file
+/// to lose: execution publishes once managed removals clear it and otherwise
+/// reports the path as obstructed.
 fn desired_only_intent(
     worktree: WorktreeClient<'_>,
     cache: &CacheClient,
     entry: &Entry,
-    validation: Validation,
 ) -> Result<MaterializationIntent> {
-    if validation == Validation::TrustState {
-        return Ok(MaterializationIntent::Materialize);
-    }
-    let status = file_status_without_prior(worktree, cache, &entry.path, &entry.oid, validation)?;
+    let status = worktree.file_status_without_prior(cache, &entry.path, &entry.oid)?;
     Ok(match status.kind() {
-        FileStatus::Absent => MaterializationIntent::Materialize,
-        FileStatus::Matches => MaterializationIntent::Replace,
-        FileStatus::Differs => MaterializationIntent::ConflictOrReplace,
+        FileStatus::Absent => MaterializationIntent::Publish(PublishKind::Materialize),
+        FileStatus::Matches => MaterializationIntent::Publish(PublishKind::Replace),
+        FileStatus::Differs => MaterializationIntent::ConflictOr(ConflictPublish::Replace),
     })
 }
 
-/// Classify a materialized-only row (no corresponding desired entry, i.e.
-/// dropped from `gat.lock` since the last sync) as a plain `Remove`, or a
-/// `Conflict` wrapping `Remove` if a file that differs from what was
-/// materialized occupies the path. A path without a file (absent, now a
-/// directory, or beneath a non-directory) yields `Forget`: the managed file
-/// is gone, so only its row is reconciled away, and execution never unlinks
-/// a file created there after planning. `Validation::TrustState` does not
-/// look, so it plans `Remove`.
+/// Classify a validated materialized-only row (no corresponding desired
+/// entry, i.e. dropped from `gat.lock` since the last sync) as a plain
+/// `Remove`, or a `Conflict` wrapping `Remove` if a file that differs from
+/// what was materialized occupies the path. A path without a file (absent,
+/// now a directory, or beneath a non-directory) yields `Forget`: the managed
+/// file is gone, so only its row is reconciled away, and execution never
+/// unlinks a file created there after planning.
 fn prior_only_action(
     worktree: WorktreeClient<'_>,
     cache: &CacheClient,
     prior: &MaterializedRow,
-    validation: Validation,
 ) -> Result<SyncAction> {
     let path = prior.path().clone();
-    if validation == Validation::TrustState {
-        return Ok(SyncAction::Remove(path));
-    }
-    let status = file_status(worktree, cache, prior, validation)?;
+    let status = worktree.file_status(cache, prior)?;
     Ok(match status.kind() {
         FileStatus::Absent => SyncAction::Forget(path),
         FileStatus::Matches => SyncAction::Remove(path),
-        FileStatus::Differs => SyncAction::Conflict(ConflictResolution::Remove(path)),
+        FileStatus::Differs => {
+            SyncAction::Unresolved(Unresolved::Conflict(ConflictResolution::Remove(path)))
+        }
     })
 }
 
@@ -329,7 +290,7 @@ fn next_matching_prior(
 /// Plans the whole repository from the on-disk `gat.lock` and collects the
 /// actions, for tests that inspect a plan without applying it.
 #[cfg(test)]
-pub(crate) fn plan(
+pub(super) fn plan(
     repo: &Repo,
     selection: &Selection,
     validation: Validation,
@@ -358,11 +319,13 @@ pub(crate) fn plan(
 }
 
 /// Collects classified actions. Stat-proof refreshes are dropped.
+#[cfg(test)]
 #[derive(Default)]
-pub(crate) struct CollectPlanSink {
-    pub(crate) actions: Vec<SyncAction>,
+pub(super) struct CollectPlanSink {
+    pub(super) actions: Vec<SyncAction>,
 }
 
+#[cfg(test)]
 impl super::PlanSink for CollectPlanSink {
     fn action(&mut self, action: SyncAction) -> Result<()> {
         self.actions.push(action);
@@ -387,7 +350,7 @@ pub(crate) enum DesiredSource<'a> {
 
 /// Delivers classified actions and stat refreshes in bounded batches to `sink`.
 /// Mutating sync can apply each batch without retaining a complete plan.
-pub(crate) fn plan_into_sink(
+pub(super) fn plan_into_sink(
     repo: &Repo,
     cache: &CacheClient,
     desired: DesiredSource<'_>,
@@ -472,7 +435,7 @@ pub(crate) fn plan_into_sink(
 /// an already refreshed store. Desired and materialized rows both come from
 /// chunked exact-path lookups, so the cost is proportional to `paths` rather
 /// than to the repository or the selection.
-pub(crate) fn plan_paths_into_sink(
+pub(super) fn plan_paths_into_sink(
     repo: &Repo,
     cache: &CacheClient,
     store: &StateStore,
@@ -562,16 +525,19 @@ fn merge_desired_with_prior<'a>(
                 let target_matches_prior = desired.oid == prior.oid();
                 let rematerialize = target_matches_prior && policy.rematerialize();
                 let intent = if validation == Validation::TrustState {
-                    (!target_matches_prior).then_some(MaterializationIntent::Replace)
+                    (!target_matches_prior)
+                        .then_some(MaterializationIntent::Publish(PublishKind::Replace))
                 } else {
-                    let status = file_status(worktree, cache, prior, validation)?;
+                    let status = worktree.file_status(cache, prior)?;
                     match status.kind() {
-                        FileStatus::Absent => Some(MaterializationIntent::Materialize),
+                        FileStatus::Absent => {
+                            Some(MaterializationIntent::Publish(PublishKind::Materialize))
+                        }
                         FileStatus::Matches if rematerialize => {
-                            Some(MaterializationIntent::Rematerialize)
+                            Some(MaterializationIntent::Publish(PublishKind::Rematerialize))
                         }
                         FileStatus::Matches if !target_matches_prior => {
-                            Some(MaterializationIntent::Replace)
+                            Some(MaterializationIntent::Publish(PublishKind::Replace))
                         }
                         FileStatus::Matches => {
                             if let Some(mutation) = status.into_state_refresh(&desired.path) {
@@ -579,10 +545,12 @@ fn merge_desired_with_prior<'a>(
                             }
                             None
                         }
-                        FileStatus::Differs if rematerialize => {
-                            Some(MaterializationIntent::ConflictOrRematerialize)
+                        FileStatus::Differs if rematerialize => Some(
+                            MaterializationIntent::ConflictOr(ConflictPublish::Rematerialize),
+                        ),
+                        FileStatus::Differs => {
+                            Some(MaterializationIntent::ConflictOr(ConflictPublish::Replace))
                         }
-                        FileStatus::Differs => Some(MaterializationIntent::ConflictOrReplace),
                     }
                 };
                 if let Some(intent) = intent {
@@ -592,13 +560,26 @@ fn merge_desired_with_prior<'a>(
                 current_prior = next_prior_checked!();
             }
             (Some(desired), prior) if prior.is_none_or(|prior| &desired.path < prior.path()) => {
-                let intent = desired_only_intent(worktree, cache, &desired, validation)?;
+                // Materialization prepares the new representation privately
+                // before publishing it, so trusting state can skip the probe:
+                // a failed strategy leaves existing data intact.
+                let intent = if validation == Validation::TrustState {
+                    MaterializationIntent::Publish(PublishKind::Materialize)
+                } else {
+                    desired_only_intent(worktree, cache, &desired)?
+                };
                 buffer.push_pending(PendingCache::new(desired.into_owned(), intent))?;
                 current_desired = next_desired_checked!();
             }
             (desired, Some(prior)) => {
                 current_desired = desired;
-                buffer.push_ready(prior_only_action(worktree, cache, prior, validation)?)?;
+                // Trusting state removes without looking.
+                let action = if validation == Validation::TrustState {
+                    SyncAction::Remove(prior.path().clone())
+                } else {
+                    prior_only_action(worktree, cache, prior)?
+                };
+                buffer.push_ready(action)?;
                 current_prior = next_prior_checked!();
             }
             (_, None) => break,
@@ -612,46 +593,43 @@ fn merge_desired_with_prior<'a>(
 /// merge never inspects the working tree, so this makes the same decisions
 /// as [`merge_desired_with_prior`]. The caller applies the selection's path
 /// scope in its dirty-row query; `selection` filters the remaining
-/// candidates.
-pub(crate) fn plan_from_dirty_rows(
+/// candidates. Classifications reach `sink` in row order.
+pub(super) fn plan_from_dirty_rows(
     cache: &CacheClient,
     rows: Vec<DirtyRow>,
     selection: &Selection,
-) -> Result<Vec<SyncAction>> {
+    sink: &mut dyn PlanSink,
+) -> Result<()> {
     let Some(window) = NonZeroUsize::new(rows.len()) else {
-        return Ok(Vec::new());
-    };
-    let mut sink = CollectPlanSink {
-        actions: Vec::with_capacity(rows.len()),
+        return Ok(());
     };
     // Dirty chunks already have their own bound. Share classification and
     // aligned verification with the full merge, without per-row memo lookups.
-    let mut buffer = MergeBuffer::new(cache, window, &mut sink, false);
+    let mut buffer = MergeBuffer::new(cache, window, sink, false);
     for row in rows {
         if !selection.matches(&row.path) {
             continue;
         }
         match (row.desired, row.materialized) {
             (Some(oid), prior) => {
-                let intent = if prior.is_some() {
-                    MaterializationIntent::Replace
+                let kind = if prior.is_some() {
+                    PublishKind::Replace
                 } else {
-                    MaterializationIntent::Materialize
+                    PublishKind::Materialize
                 };
                 buffer.push_pending(PendingCache::new(
                     Entry {
                         path: row.path,
                         oid,
                     },
-                    intent,
+                    MaterializationIntent::Publish(kind),
                 ))?;
             }
             (None, Some(_)) => buffer.push_ready(SyncAction::Remove(row.path))?,
             (None, None) => {}
         }
     }
-    buffer.flush()?;
-    Ok(sink.actions)
+    buffer.flush()
 }
 
 #[cfg(test)]
@@ -707,7 +685,9 @@ mod tests {
         )
         .unwrap();
 
-        let [SyncAction::MissingObject { path, oid: actual }] = sink.actions.as_slice() else {
+        let [SyncAction::Unresolved(Unresolved::MissingObject { path, oid: actual })] =
+            sink.actions.as_slice()
+        else {
             panic!("expected one missing object, got {:?}", sink.actions);
         };
         assert_eq!(*actual, oid);
@@ -744,25 +724,25 @@ mod tests {
                 for (index, oid) in oids.into_iter().enumerate() {
                     let path = GatPath::parse_canonical(&format!("{round}-{index}.bin")).unwrap();
                     expected.push(if oid == valid {
-                        SyncAction::Materialize(Entry {
+                        SyncAction::materialize(Entry {
                             path: path.clone(),
                             oid,
                         })
                     } else if oid == corrupt {
-                        SyncAction::Corrupted {
+                        SyncAction::Unresolved(Unresolved::Corrupted {
                             path: path.clone(),
                             oid,
-                        }
+                        })
                     } else {
-                        SyncAction::MissingObject {
+                        SyncAction::Unresolved(Unresolved::MissingObject {
                             path: path.clone(),
                             oid,
-                        }
+                        })
                     });
                     buffer
                         .push_pending(PendingCache::new(
                             Entry { path, oid },
-                            MaterializationIntent::Materialize,
+                            MaterializationIntent::Publish(PublishKind::Materialize),
                         ))
                         .unwrap();
                 }
@@ -800,36 +780,39 @@ mod tests {
         })
         .collect();
         let cache = repo.resolved_cache_root().unwrap().open_client();
+        let mut sink = CollectPlanSink::default();
         let before = gat_io::cache_proof_test_support::snapshot();
-        let actions =
-            plan_from_dirty_rows(&cache, rows, &selection(None, &["*.bin"], &["skip.bin"]))
-                .unwrap();
+        plan_from_dirty_rows(
+            &cache,
+            rows,
+            &selection(None, &["*.bin"], &["skip.bin"]),
+            &mut sink,
+        )
+        .unwrap();
         let after = gat_io::cache_proof_test_support::snapshot();
         assert_eq!(
-            actions,
+            sink.actions,
             [
-                SyncAction::Materialize(Entry {
+                SyncAction::materialize(Entry {
                     path: path("a.bin"),
                     oid: valid
                 }),
-                SyncAction::Replace(Entry {
+                SyncAction::replace(Entry {
                     path: path("b.bin"),
                     oid: valid
                 }),
-                SyncAction::MissingObject {
+                SyncAction::Unresolved(Unresolved::MissingObject {
                     path: path("c.bin"),
                     oid: missing
-                },
+                }),
                 SyncAction::Remove(path("d.bin")),
             ]
         );
         assert_eq!(after.fs_verifications - before.fs_verifications, 2);
         assert_eq!(after.memo_hits - before.memo_hits, 0);
-        assert!(
-            plan_from_dirty_rows(&cache, Vec::new(), &Selection::root())
-                .unwrap()
-                .is_empty()
-        );
+        let mut sink = CollectPlanSink::default();
+        plan_from_dirty_rows(&cache, Vec::new(), &Selection::root(), &mut sink).unwrap();
+        assert!(sink.actions.is_empty());
     }
 
     /// RAII guard clearing [`gat_io::cache_race_test_hooks`] on
@@ -846,7 +829,7 @@ mod tests {
 
     /// The working-tree counterpart to
     /// `verify_object_fs_fails_closed_on_a_mid_hash_rewrite_instead_of_reporting_valid`
-    /// (`gat_io` cache proofs). `file_status` must hash `path`, but
+    /// (`gat_io` cache proofs). `WorktreeClient::file_status_without_prior` must hash `path`, but
     /// `path` is rewritten (by a race hook) after the hash has read the
     /// original bytes and before `check_known_oid`'s post-hash stat --
     /// the same shape of race `IdentityCheck::Unstable` exists to catch.
@@ -869,8 +852,7 @@ mod tests {
         let _guard = HashRaceGuard;
         let layout = gat_io::RepositoryLayout::at(dir.path().to_path_buf());
 
-        let result = file_status_without_prior(
-            layout.worktree_client(),
+        let result = layout.worktree_client().file_status_without_prior(
             &layout
                 .resolve_cache_root(Some(
                     &gat_core::cache_location::CacheLocation::try_from_path(
@@ -881,7 +863,6 @@ mod tests {
                 .open_client(),
             &GatPath::parse_canonical("f.bin").unwrap(),
             &expected_oid,
-            Validation::Validate,
         );
         assert!(
             result.is_err(),
@@ -935,7 +916,7 @@ mod tests {
             let entry_a = track(&repo, &path_a, b"content-a");
             let entry_b = track(&repo, &path_b, b"content-b");
             let lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-            gat_io::LockStore::publish_repository(repo.layout(), &lock, levels).unwrap();
+            gat_io::StateStore::publish_repository_for_test(repo.layout(), &lock, levels).unwrap();
 
             let mut store = StateStore::open(repo.layout()).unwrap();
             store.upsert_many(&[entry_a, entry_b]).unwrap();
@@ -1005,7 +986,7 @@ mod tests {
 
         assert!(matches!(
             planned.actions.as_slice(),
-            [SyncAction::Conflict(_)]
+            [SyncAction::Unresolved(Unresolved::Conflict(_))]
         ));
         assert_eq!(
             after.fs_verifications - before.fs_verifications,
@@ -1044,12 +1025,13 @@ mod tests {
         let after = test_support::snapshot();
 
         assert_eq!(planned.actions.len(), 16);
-        assert!(
-            planned
-                .actions
-                .iter()
-                .all(|a| matches!(a, SyncAction::Materialize(_)))
-        );
+        assert!(planned.actions.iter().all(|a| matches!(
+            a,
+            SyncAction::Publish(Publication {
+                kind: PublishKind::Materialize,
+                ..
+            })
+        )));
         // 16 distinct desired-only oids, one logical request, and --
         // since 16 is far below the SQLite bind budget (32766, see
         // `SQL_BIND_BUDGET`) -- a single physical `SELECT ... IN (...)`
@@ -1136,7 +1118,7 @@ mod tests {
             let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
             let ingested = ingest(&repo, &b"desired content"[..]);
             lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), ingested.oid);
-            repo.save_lock(&lock).unwrap();
+            repo.publish_lock_fixture(&lock).unwrap();
             std::fs::write(tmp.path().join("a.bin"), b"pre-existing, different content").unwrap();
 
             let outcome = sync(
@@ -1170,7 +1152,7 @@ mod tests {
             GatPath::parse_canonical("a.bin").unwrap(),
             Oid::from_hex(&"a".repeat(64)).unwrap(),
         );
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -1241,7 +1223,7 @@ mod tests {
         // though desired state does not track it.
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         lock.entries.clear();
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let outcome = sync(
             &repo,
@@ -1349,7 +1331,7 @@ mod tests {
             GatPath::parse_canonical("a.bin").unwrap(),
             Oid::from_hex(&"0".repeat(64)).unwrap(),
         );
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
@@ -1394,7 +1376,7 @@ mod tests {
             let path = format!("{link}.bin");
             set_strategy(&repo, link);
             lock.upsert(GatPath::parse_canonical(&path).unwrap(), ingested.oid);
-            repo.save_lock(&lock).unwrap();
+            repo.publish_lock_fixture(&lock).unwrap();
             // Write a pre-existing file at the destination (never synced/not
             // in materialized state) before running sync.
             std::fs::write(tmp.path().join(&path), b"pre-existing content").unwrap();
@@ -1471,7 +1453,7 @@ mod tests {
         // Drop the path from `gat.lock` so it becomes materialized-only.
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         lock.entries.retain(|e| e.path != "tracked/a.bin");
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let (trusted, trusted_probes) = plan_counting_probes(&repo, Validation::TrustState);
         let (validated, validated_probes) = plan_counting_probes(&repo, Validation::Validate);
@@ -1531,7 +1513,7 @@ mod tests {
         lock.remove_prefix(&gat_core::lexical_path::GatPath::parse_canonical("c.bin").unwrap());
         let ingested = ingest(&repo, &b"b"[..]);
         lock.upsert(GatPath::parse_canonical("b.bin").unwrap(), ingested.oid);
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
         let paths: Vec<&str> = planned
@@ -1574,7 +1556,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
         assert_eq!(outcome.materialized, count);
@@ -1589,7 +1571,7 @@ mod tests {
     /// `FileStatus::Matches` row's oid into cache verification at all
     /// (see the merge loop's `FileStatus::Matches` arm), but
     /// `--rematerialize` enqueues *every* selected clean row as a
-    /// `MaterializationIntent::Rematerialize` -- so this proves the sync engine's
+    /// `PublishKind::Rematerialize` -- so this proves the sync engine's
     /// cache-verification memo stays bounded near one verification
     /// window's worth of distinct oids for a `--rematerialize` run with
     /// many more unique oids than that, rather than retaining every
@@ -1615,7 +1597,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         // Materialize every path first so the `--rematerialize` run below is
         // the all-`Rematerialize` worst case. Ordinary sync memoizes across
         // windows, so reset the high-water mark before measuring.
@@ -1669,7 +1651,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
         let before = cache_state_test_support::snapshot();
@@ -1720,7 +1702,7 @@ mod tests {
         let ingested = ingest(&repo, b"shared content".as_slice());
         // More than 3 merge windows' worth of paths, all sharing one oid,
         // and all already materialized under a *different* oid so every
-        // row is a genuine `MaterializationIntent::Replace` (cache-dependent) --
+        // row is a genuine `PublishKind::Replace` (cache-dependent) --
         // never a cache-free `Matches` row that ordinary sync would skip
         // enqueueing entirely.
         let path_count = merge_window * 5;
@@ -1732,7 +1714,7 @@ mod tests {
                 stale.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
@@ -1742,7 +1724,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let before = cache_state_test_support::snapshot();
         let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
@@ -1788,7 +1770,7 @@ mod tests {
                 stale.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
@@ -1798,7 +1780,7 @@ mod tests {
                 oids[i % distinct_oid_count],
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let before = cache_state_test_support::snapshot();
         let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
@@ -1841,7 +1823,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         let outcome = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
         assert_eq!(outcome.materialized, path_count);
 
@@ -1859,7 +1841,7 @@ mod tests {
     /// A conflict whose forced resolution references the same oid as
     /// another conflicting path in the same operation must not trigger a
     /// second filesystem verification: conflicts are cache-dependent
-    /// (`MaterializationIntent::ConflictOrReplace`) exactly like `Replace` rows,
+    /// (`MaterializationIntent::ConflictOr`) exactly like `Replace` rows,
     /// so they go through the same memoized `verify_windows` path under
     /// ordinary sync.
     #[test]
@@ -1880,7 +1862,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         // Materialize once, then locally modify every path so the next
         // sync sees a genuine conflict (working tree differs from both
         // the desired and last-materialized content) for every row.
@@ -1920,7 +1902,7 @@ mod tests {
     /// drives the same bounded `MergeBuffer`/`verify_windows_unmemoized`
     /// machinery through `DryRunPlanSink` instead of first collecting a
     /// complete plan (`plan::CollectPlanSink`) that would retain one
-    /// `SyncAction::Rematerialize` per selected clean path. Proves the
+    /// `PublishKind::Rematerialize` per selected clean path. Proves the
     /// merge-buffer high-water stays bounded near one `merge_window` even
     /// though every one of `count` selected paths classifies as
     /// `Rematerialize` under dry-run, and that dry-run performs zero real
@@ -1944,7 +1926,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         // Materialize every path normally first so every one of them is
         // already clean -- only then does `--rematerialize --dry-run`
         // classify every single row as `Rematerialize` (the worst case for
@@ -2002,7 +1984,7 @@ mod tests {
                 ingested.oid,
             );
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
         let dry_run_outcome = sync_with_limits(

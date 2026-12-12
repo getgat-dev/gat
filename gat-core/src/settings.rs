@@ -2,7 +2,14 @@
 //! deliberately absent from assignments and environment identities.
 
 use crate::cache_location::CacheLocation;
-use crate::config::{Config, ConfigError, IngestStrategy, MaterializationStrategy};
+use crate::config::{
+    CacheConfig, Config, ConfigError, GitConfig, IngestStrategy, LockConfig,
+    MaterializationStrategy, SyncConfig,
+};
+use crate::config_keys::{
+    ConfigDocValue, ConfigElementSpec, ConfigSection, ConfigValueSpec, EmptyListPolicy,
+    ValueCardinality,
+};
 use crate::git_ignore::GitIgnorePattern;
 use crate::lock::LockShardLevels;
 use serde::{Deserialize, Serialize};
@@ -63,6 +70,10 @@ macro_rules! bounded {
             }
         }
         impl SettingDomain for $name {
+            const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
+                min: Some(1),
+                max: Some(Self::MAX as u64),
+            };
             fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
                 let text = scalar(key, values)?;
                 let value = if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
@@ -119,7 +130,10 @@ pub struct NetworkOptions {
 }
 
 macro_rules! settings {
-    ($( $key:ident, $field:ident: $ty:ty => $section:ident.$member:ident, $path:literal, $resolution:ident($default:expr); )*) => {
+    ($(
+        $key:ident, $field:ident: $ty:ty => $section:ident.$member:ident, $resolution:ident($default:expr),
+        $description:literal, [$( $example:expr ),* $(,)?];
+    )*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum SettingKey { $( $key, )* }
 
@@ -127,19 +141,35 @@ macro_rules! settings {
             pub const CANONICAL: [Self; settings!(@count $( $key )*)] = [$(Self::$key,)*];
             #[must_use]
             pub fn parse(value: &str) -> Option<Self> {
-                match value { $( $path => Some(Self::$key), )* _ => None }
+                match value { $( settings!(@path $section.$member) => Some(Self::$key), )* _ => None }
             }
             #[must_use]
             pub const fn as_str(self) -> &'static str {
-                match self { $( Self::$key => $path, )* }
+                match self { $( Self::$key => settings!(@path $section.$member), )* }
             }
             #[must_use]
             pub fn environment_name(self) -> String {
                 format!("GAT_{}", self.as_str().replace('.', "_").to_ascii_uppercase())
             }
             #[must_use]
-            pub const fn cardinality(self) -> crate::config_keys::ValueCardinality {
-                match self { $( Self::$key => <$ty as SettingDomain>::CARDINALITY, )* }
+            pub(crate) const fn section(self) -> ConfigSection {
+                match self { $( Self::$key => settings!(@section $section), )* }
+            }
+            #[must_use]
+            pub(crate) const fn value_spec(self) -> ConfigValueSpec {
+                match self { $( Self::$key => <$ty as SettingDomain>::SPEC, )* }
+            }
+            #[must_use]
+            pub const fn cardinality(self) -> ValueCardinality {
+                self.value_spec().cardinality()
+            }
+            #[must_use]
+            pub(crate) const fn description(self) -> &'static str {
+                match self { $( Self::$key => $description, )* }
+            }
+            #[must_use]
+            pub(crate) const fn examples(self) -> &'static [ConfigDocValue] {
+                match self { $( Self::$key => &[$( $example ),*], )* }
             }
             pub fn parse_values(self, values: &[String]) -> Result<SettingAssignment, ConfigError> {
                 match self { $( Self::$key => <$ty as SettingDomain>::parse(self, values).map(SettingAssignment::$key), )* }
@@ -205,6 +235,12 @@ macro_rules! settings {
             }
         }
     };
+    (@path $section:ident.$member:ident) => { concat!(stringify!($section), ".", stringify!($member)) };
+    (@section cache) => { ConfigSection::Cache };
+    (@section sync) => { ConfigSection::Sync };
+    (@section lock) => { ConfigSection::Lock };
+    (@section git) => { ConfigSection::GitIntegration };
+    (@section network) => { ConfigSection::Network };
     (@type required, $ty:ty) => { $ty };
     (@type derived, $ty:ty) => { Option<$ty> };
     (@optional required, $value:expr) => { Some($value) };
@@ -214,18 +250,42 @@ macro_rules! settings {
 }
 
 settings! {
-    CacheLocation, cache_location: CacheLocation => cache.location, "cache.location", derived(None);
-    CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, "cache.materialization_strategy", required(MaterializationStrategy::default());
-    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, "cache.ingest_strategy", required(crate::config::DEFAULT_INGEST_STRATEGY);
-    SyncTrustState, trust_state: bool => sync.trust_state, "sync.trust_state", required(false);
-    SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, "sync.auto_fetch", required(false);
-    SyncAutoRepair, auto_repair: bool => sync.auto_repair, "sync.auto_repair", required(false);
-    LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, "lock.shard_levels", required(LockShardLevels::FLAT);
-    GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, "git.ignore_patterns", required(Vec::new());
-    NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, "network.readiness_timeout_seconds", required(const { TimeoutSeconds::checked_default(5) });
-    NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, "network.operation_timeout_seconds", required(const { TimeoutSeconds::checked_default(30) });
-    NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, "network.io_timeout_seconds", required(const { TimeoutSeconds::checked_default(60) });
-    NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, "network.request_concurrency", required(const { ConcurrencyLimit::checked_default(256) });
+    CacheLocation, cache_location: CacheLocation => cache.location, derived(None),
+        "Absolute cache path or a path relative to the repository root.",
+        [ConfigDocValue::String("/mnt/gat-cache")];
+    CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, required(MaterializationStrategy::default()),
+        "Ordered fallback modes used to materialize cached objects into the working tree.",
+        [ConfigDocValue::List(&["reflink", "copy"])];
+    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, required(crate::config::DEFAULT_INGEST_STRATEGY),
+        "Copy-and-hash strategy used when publishing local files into the content-addressed cache.",
+        [ConfigDocValue::String("safe")];
+    SyncTrustState, trust_state: bool => sync.trust_state, required(false),
+        "Trust recorded materialized state without inspecting the working tree.",
+        [ConfigDocValue::Boolean(true)];
+    SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, required(false),
+        "Download the objects sync needs but the local cache lacks, then write their files.",
+        [ConfigDocValue::Boolean(true)];
+    SyncAutoRepair, auto_repair: bool => sync.auto_repair, required(false),
+        "Re-fetch and rematerialize cache objects found corrupted during sync.",
+        [ConfigDocValue::Boolean(true)];
+    LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, required(LockShardLevels::FLAT),
+        "Number of hash fan-out directory levels used by the persisted lock.",
+        [ConfigDocValue::Unsigned(2)];
+    GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, required(Vec::new()),
+        "Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.",
+        [ConfigDocValue::List(&["*.safetensors", "/artifacts/**/*.bin"])];
+    NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, required(const { TimeoutSeconds::checked_default(5) }),
+        "Total budget in seconds for establishing remote readiness.",
+        [ConfigDocValue::Unsigned(5)];
+    NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, required(const { TimeoutSeconds::checked_default(30) }),
+        "Timeout in seconds for one backend operation attempt, not an entire transfer.",
+        [ConfigDocValue::Unsigned(60)];
+    NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, required(const { TimeoutSeconds::checked_default(60) }),
+        "Timeout in seconds for one read, write, or body operation.",
+        [ConfigDocValue::Unsigned(60)];
+    NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, required(const { ConcurrencyLimit::checked_default(256) }),
+        "Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.",
+        [ConfigDocValue::Unsigned(256)];
 }
 
 impl std::fmt::Display for SettingKey {
@@ -263,6 +323,52 @@ impl NetworkConfig {
     }
 }
 
+impl CacheConfig {
+    #[must_use]
+    pub fn materialization_strategy(&self) -> MaterializationStrategy {
+        self.materialization_strategy
+            .clone()
+            .unwrap_or_else(defaults::materialization)
+    }
+
+    #[must_use]
+    pub fn ingest_strategy(&self) -> IngestStrategy {
+        self.ingest_strategy.unwrap_or_else(defaults::ingest)
+    }
+}
+
+impl SyncConfig {
+    #[must_use]
+    pub fn trust_state(&self) -> bool {
+        self.trust_state.unwrap_or_else(defaults::trust_state)
+    }
+
+    #[must_use]
+    pub fn auto_fetch(&self) -> bool {
+        self.auto_fetch.unwrap_or_else(defaults::auto_fetch)
+    }
+
+    #[must_use]
+    pub fn auto_repair(&self) -> bool {
+        self.auto_repair.unwrap_or_else(defaults::auto_repair)
+    }
+}
+
+impl LockConfig {
+    #[must_use]
+    pub fn shard_levels(&self) -> LockShardLevels {
+        self.shard_levels.unwrap_or_else(defaults::shard_levels)
+    }
+}
+
+impl GitConfig {
+    #[must_use]
+    /// The configured patterns, or the catalog default (no patterns) when unset.
+    pub fn effective_ignore_patterns(&self) -> &[GitIgnorePattern] {
+        self.ignore_patterns.as_deref().unwrap_or_default()
+    }
+}
+
 impl Default for NetworkOptions {
     fn default() -> Self {
         NetworkConfig::default().resolve()
@@ -270,8 +376,7 @@ impl Default for NetworkOptions {
 }
 
 trait SettingDomain: Sized {
-    const CARDINALITY: crate::config_keys::ValueCardinality =
-        crate::config_keys::ValueCardinality::Scalar;
+    const SPEC: ConfigValueSpec;
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError>;
 }
 const fn invalid(key: SettingKey, reason: SettingValueError) -> ConfigError {
@@ -284,6 +389,7 @@ fn scalar(key: SettingKey, values: &[String]) -> Result<&str, ConfigError> {
     }
 }
 impl SettingDomain for bool {
+    const SPEC: ConfigValueSpec = ConfigValueSpec::Boolean;
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         match scalar(key, values)? {
             "true" => Ok(true),
@@ -293,31 +399,47 @@ impl SettingDomain for bool {
     }
 }
 impl SettingDomain for CacheLocation {
+    const SPEC: ConfigValueSpec = ConfigValueSpec::Path;
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         Self::try_from_path(std::path::PathBuf::from(scalar(key, values)?))
             .map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for IngestStrategy {
+    const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
+        values: crate::config::INGEST_STRATEGIES,
+    };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         scalar(key, values)?.parse()
     }
 }
 impl SettingDomain for MaterializationStrategy {
-    const CARDINALITY: crate::config_keys::ValueCardinality =
-        crate::config_keys::ValueCardinality::List;
+    const SPEC: ConfigValueSpec = ConfigValueSpec::List {
+        element: ConfigElementSpec::MaterializationMode,
+        empty: EmptyListPolicy::Forbidden,
+        ordered: true,
+        unique: true,
+    };
     fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         Self::from_values(values)
     }
 }
 impl SettingDomain for LockShardLevels {
+    const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
+        min: Some(0),
+        max: Some(crate::config::MAX_SHARD_LEVELS as u64),
+    };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         crate::config::parse_shard_levels(scalar(key, values)?)
     }
 }
 impl SettingDomain for Vec<GitIgnorePattern> {
-    const CARDINALITY: crate::config_keys::ValueCardinality =
-        crate::config_keys::ValueCardinality::List;
+    const SPEC: ConfigValueSpec = ConfigValueSpec::List {
+        element: ConfigElementSpec::GitIgnorePattern,
+        empty: EmptyListPolicy::Allowed,
+        ordered: true,
+        unique: false,
+    };
     fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         crate::config::validate_ignore_patterns(values.to_vec())
     }
@@ -336,4 +458,19 @@ pub enum SettingSource {
     Default,
     Scope(crate::config::ConfigScope),
     Environment(SettingKey),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `GitConfig::effective_ignore_patterns` falls back to an empty slice
+    /// without consulting the catalog; this keeps the two in agreement.
+    #[test]
+    fn effective_ignore_patterns_fallback_matches_the_catalog_default() {
+        assert_eq!(
+            GitConfig::default().effective_ignore_patterns(),
+            defaults::ignore_patterns().as_slice()
+        );
+    }
 }

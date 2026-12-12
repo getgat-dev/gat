@@ -14,14 +14,14 @@ impl From<OwnershipError> for Failure {
                     UserLine::authored("This path is owned by mount `"),
                     UserLine::identifier(err.mount.as_str()),
                     UserLine::authored("`; only "),
-                    UserLine::authored("`gat mount`").unbroken(),
+                    UserLine::command("gat mount"),
                     UserLine::authored(" commands can change it"),
                 ]),
             )
             .with_subject(UserLine::gat_path(&err.path))
             .with_hint(UserLine::compose([
                 UserLine::authored("use "),
-                UserLine::authored("`gat mount`").unbroken(),
+                UserLine::command("gat mount"),
                 UserLine::authored(" commands to change paths under `"),
                 UserLine::gat_path(&err.target),
                 UserLine::authored("`"),

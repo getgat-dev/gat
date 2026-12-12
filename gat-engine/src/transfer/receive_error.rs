@@ -24,8 +24,7 @@ pub enum ReceiveError {
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
-        /// Shared because one failed open fails every object routed to it.
-        source: Arc<RemoteSessionError>,
+        source: RemoteSessionError,
     },
     RemoteRead {
         kind: ReceiveRemoteFailureKind,
@@ -70,7 +69,7 @@ impl ReceiveError {
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
         object: &ReceiveObject,
-        source: Arc<RemoteSessionError>,
+        source: RemoteSessionError,
     ) -> Self {
         let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
         Self::RemoteOpen {
@@ -185,7 +184,7 @@ impl Error for ReceiveError {
         match self {
             Self::Identity(source) => Some(source),
             Self::Cancelled | Self::HashMismatch { .. } => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
+            Self::RemoteOpen { source, .. } => Some(source),
             Self::RemoteRead { source, .. } => Some(source.as_ref()),
             Self::Cache { source, .. } => Some(source),
             Self::TaskFailed { source, .. } => Some(source),

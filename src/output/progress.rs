@@ -106,9 +106,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::PublishingConfig => UserLine::authored("publishing config"),
         ProgressActivity::DeletingOwnedRows => UserLine::authored("deleting owned rows"),
         ProgressActivity::DeletingRemoteObjects => UserLine::authored("deleting remote objects"),
-        ProgressActivity::OpeningMaterializedState => {
-            UserLine::authored("opening materialized state")
-        }
         ProgressActivity::PublishingDesiredState => UserLine::authored("publishing desired state"),
         ProgressActivity::RecordingMaterializedState => {
             UserLine::authored("recording materialized state")
@@ -143,15 +140,10 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
     }
 }
 
-/// Compose the message indicatif renders: the operation's fixed label,
-/// plus an optional activity suffix (e.g. the path currently being
-/// hashed/fetched, or a status like "checking remote"). `activity`
-/// accepts only approved [`UserLine`] values (or `None`) -- this
-/// function performs no sanitization of its own and cannot accept a raw
-/// string; that guarantee comes entirely from [`operation_line`]/
-/// [`activity_line`] having already produced a [`UserLine`] before this
-/// is ever called. Indicatif receives the approved text without its wrapping
-/// metadata because it controls progress layout.
+/// The message indicatif renders: the operation's label plus an optional
+/// activity suffix (e.g. the current path or "checking remote"). Indicatif
+/// receives the approved text without wrapping metadata because it controls
+/// progress layout.
 fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> UserLine {
     let operation_line = operation_line(operation);
     match activity {
@@ -193,18 +185,11 @@ fn style_for(class: RenderClass) -> ProgressStyle {
     ProgressStyle::with_template(template).expect("static progress templates are valid")
 }
 
-/// A cadence modest enough to be imperceptible as flicker but frequent
-/// enough to feel live -- indicatif enforces this on our behalf via
-/// `enable_steady_tick`, so no per-update redraw ever happens here.
+/// Redraw cadence enforced by indicatif's steady tick; updates never redraw.
 const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The concrete backend for one logical task rendered by `indicatif`:
-/// the bar itself (already cheap to clone -- it is internally
-/// reference-counted), plus the task's operation so a worker's
-/// `set_activity` update can recompose the right label without needing
-/// anything else. Implements [`ActivityBackend`], the narrow protocol
-/// contract `gat_core::progress` tasks and handles depend on, so that module
-/// never needs to name this type directly.
+/// The [`ActivityBackend`] for one logical task: its bar plus the operation
+/// that `set_activity` needs to recompose the label.
 #[derive(Clone)]
 struct TerminalTask {
     bar: ProgressBar,
@@ -254,18 +239,10 @@ impl ActivityBackend for TerminalTask {
     }
 }
 
-/// The real terminal implementation. Every command runs its logical progress
-/// tasks strictly sequentially, so a single un-multiplexed
-/// `indicatif::ProgressBar` per task -- drawing to the default stderr
-/// draw target -- is sufficient; there is no genuine case of two
-/// concurrently visible logical rows to justify `MultiProgress`'s
-/// bookkeeping. `finish_all` still needs to reach every bar that might
-/// still be genuinely open (e.g. after an early error), so this keeps a
-/// small registry of currently/recently active bars -- pruned of
-/// already-finished entries on every `begin`, so it stays bounded under
-/// a command that opens many sequential short-lived tasks rather than
-/// silently retaining every bar ever created for the lifetime of the
-/// command.
+/// The terminal implementation. Commands run their progress tasks strictly
+/// sequentially, so each task gets one stderr `ProgressBar` and no
+/// `MultiProgress`. A registry of bars lets `finish_all` reach any still open
+/// after an early error; `begin` prunes finished bars so it stays bounded.
 #[derive(Default)]
 pub struct TerminalProgress {
     active: Mutex<Vec<ProgressBar>>,

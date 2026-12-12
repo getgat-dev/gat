@@ -1,7 +1,6 @@
 //! `Failure` mapping helpers for engine-owned remote-open errors.
 
 use super::super::{Diagnostic, ErrorCode};
-use super::command_hint;
 use crate::presentation::UserLine;
 use gat_core::endpoint::{RemoteScheme, RemoteUrlTemplate, TemplateScheme};
 use gat_engine::{InvalidFileRemoteReason, RemoteOpenFailureKind};
@@ -29,7 +28,7 @@ fn credentials_hint(template: &RemoteUrlTemplate) -> UserLine {
         TemplateScheme::Supported(RemoteScheme::Azblob) => "Set AZURE_STORAGE_ACCOUNT_NAME and \
             AZURE_STORAGE_ACCOUNT_KEY, AZURE_STORAGE_SAS_TOKEN, or AZURE_STORAGE_BEARER_TOKEN."
             .into(),
-        TemplateScheme::Supported(RemoteScheme::Gcs) => command_hint(
+        TemplateScheme::Supported(RemoteScheme::Gcs) => UserLine::use_hint(
             "gcloud auth application-default login",
             " or set GOOGLE_APPLICATION_CREDENTIALS to a credential file.",
         ),

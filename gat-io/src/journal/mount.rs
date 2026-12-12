@@ -433,10 +433,7 @@ impl MountJournal {
     ) -> Result<usize> {
         let window_size = window_size.get();
         self.reset_staged_rows()?;
-        let exact_source_path = selection
-            .has_no_glob_filter()
-            .then(|| selection.scope_path())
-            .flatten();
+        let exact_source_path = selection.exact_scope_path();
         let mut rows = Vec::with_capacity(window_size);
         let mut windows = 0usize;
         let mut flush_error = None;

@@ -3,9 +3,10 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_io::{
-    GatIgnore, GitDiscovery, GitIntegration, GitReader, InfoExcludeMutation, LockStore,
-    RepositoryLayout,
+    GatIgnore, GitDiscovery, GitIntegration, GitReader, InfoExcludeMutation, RepositoryLayout,
 };
+
+mod common;
 
 fn git(root: &std::path::Path, args: &[&str]) {
     test_support_git::run_git(root, args);
@@ -346,7 +347,7 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
             oid: Oid::from_hex(&"a".repeat(64)).unwrap(),
         }],
     };
-    LockStore::publish_repository(&layout, &lock, LockShardLevels::FLAT).unwrap();
+    common::publish(&layout, &lock, LockShardLevels::FLAT).unwrap();
     git(temp.path(), &["add", "gat.lock"]);
     git(temp.path(), &["commit", "-q", "-m", "persist lock"]);
 

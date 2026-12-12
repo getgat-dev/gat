@@ -1,13 +1,12 @@
 use super::ReceiveError;
-use super::receive::{ReceiveObject, WorkerError, receive};
+use super::receive::{ReceiveObject, WorkerError, start_receives};
+use super::spawned::Spawned;
 use crate::operation::Operation;
 use crate::path_policy::ResolvedRemote;
-use crate::remote_executor::RemoteJob;
+use crate::remote_executor::TransferQueue;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::CachePublication;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// One route-resolved object to repair.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,10 +42,17 @@ pub struct RepairResult {
 /// identified results in input order. The executor's transfer admission
 /// bounds concurrent work, and received objects' proofs are persisted in
 /// bounded batches as they arrive. What remains proportional to the input is
-/// one job and one result per object, alongside the caller's own list.
+/// one queued remote client and one result per object, alongside the
+/// caller's own list.
 ///
 /// Failures are values rather than a fail-fast return so a bad object or
 /// remote never prevents later repair candidates from being attempted.
+/// After cancellation, queued objects never start and fail as cancelled,
+/// while started ones run to completion.
+///
+/// # Panics
+/// If an object is still queued once nothing runs, which would mean another
+/// coordinator holds this operation's transfer admission.
 pub fn repair(
     operation: &mut Operation<'_>,
     objects: &[RepairObject],
@@ -55,11 +61,10 @@ pub fn repair(
     if objects.is_empty() {
         return Vec::new();
     }
-    let services = operation.transfer_services();
-    let cache_writer = services.cache_root.writer();
-    let mut remotes = BTreeMap::new();
-    let mut jobs = Vec::new();
-    // Every object resolves to a job or an immediate error, in input order.
+    let mut services = operation.transfer_services();
+    let executor = services.remote_executor;
+    let mut queue = TransferQueue::default();
+    // Every object resolves to a queued download or an immediate error.
     let mut results: Vec<Result<(), ReceiveError>> = Vec::with_capacity(objects.len());
     for (index, repair) in objects.iter().enumerate() {
         let object = &repair.object;
@@ -67,19 +72,8 @@ pub fn repair(
             .validate_remote(&object.remote)
             .map_err(ReceiveError::Identity)
             .and_then(|()| {
-                remotes
-                    .entry(object.remote.id())
-                    .or_insert_with(|| {
-                        services
-                            .remotes
-                            .open_handle(
-                                services.remotes_catalog,
-                                object.remote.id(),
-                                Some(progress.task()),
-                            )
-                            .map_err(Arc::new)
-                    })
-                    .clone()
+                services
+                    .open_remote(object.remote.id(), progress.task())
                     .map_err(|source| {
                         ReceiveError::remote_open(
                             services.remotes_catalog,
@@ -90,8 +84,8 @@ pub fn repair(
                     })
             });
         match opened {
-            Ok(handle) => {
-                jobs.push(RemoteJob::new(handle, index));
+            Ok(client) => {
+                queue.push(object.remote.id(), index, client);
                 results.push(Ok(()));
             }
             Err(error) => {
@@ -100,40 +94,52 @@ pub fn repair(
             }
         }
     }
-    drop(remotes);
 
     progress.set_activity(gat_core::progress::ProgressActivity::Working);
+    let cache_writer = services.cache_root.writer();
     let mut publications = Publications {
         cache_session: services.cache_session,
         cache_root: services.cache_root,
         pending: Vec::new(),
     };
-    services.remote_executor.run_best_effort(
-        &jobs,
-        |handle, index| {
-            let oid = objects[*index].object.oid;
-            let client = handle.client().clone();
-            let cache_writer = cache_writer.clone();
-            async move { receive(services.remote_executor, client, cache_writer, oid).await }
-        },
-        || WorkerError::Cancelled,
-        &mut progress
-            .observe(|index, _: &Result<_, WorkerError>| objects[jobs[index].payload].entries),
-        |index, result| {
-            let position = jobs[index].payload;
-            match result {
-                Ok(publication) => publications.push(publication),
-                Err(source) => {
-                    results[position] = Err(ReceiveError::from_worker(
-                        services.remotes_catalog,
-                        services.policy,
-                        &objects[position].object,
-                        source,
-                    ));
-                }
+    let mut collect = |index: usize, result: Result<CachePublication, WorkerError>| {
+        match result {
+            Ok(publication) => publications.push(publication),
+            Err(source) => {
+                results[index] = Err(ReceiveError::from_worker(
+                    services.remotes_catalog,
+                    services.policy,
+                    &objects[index].object,
+                    source,
+                ));
             }
-        },
-    );
+        }
+        objects[index].entries
+    };
+    let mut spawned = Spawned::default();
+    loop {
+        let cancelled = start_receives(
+            &mut queue,
+            executor,
+            usize::MAX,
+            &cache_writer,
+            |index| objects[index].object.oid,
+            &mut spawned,
+        );
+        for index in cancelled {
+            progress.inc(collect(index, Err(WorkerError::Cancelled)));
+        }
+        let Some((index, result)) =
+            tokio::runtime::Handle::current().block_on(progress.wait(spawned.next()))
+        else {
+            break;
+        };
+        progress.inc(collect(index, result));
+    }
+    // Repair is its operation's only transfer coordinator and admission
+    // never refuses work while nothing is held, so once nothing runs every
+    // queued object was started or cancelled.
+    assert!(queue.is_empty(), "an idle repair queues nothing");
     drop(publications);
 
     progress.flush();
@@ -181,6 +187,7 @@ mod tests {
     use super::*;
     use crate::transfer::fixtures::{remote_objects, repository, resolved};
     use gat_core::progress::{ActivityBackend, NoopProgress, ProgressActivity, ProgressTask};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Progress reporting that panics once `total` items were reported,
@@ -245,6 +252,56 @@ mod tests {
         let presence = repo.resolved_cache_root().unwrap().presence();
         assert!(oids.iter().all(|oid| presence.contains(oid)));
         assert_eq!(proof_rows() - rows, oids.len());
+    }
+
+    /// After cancellation queued objects never start: each fails as
+    /// cancelled, in input order, and still counts its entries as progress.
+    #[test]
+    fn cancellation_fails_queued_objects_without_receiving_them() {
+        #[derive(Default)]
+        struct Counter(AtomicU64);
+        impl ActivityBackend for Counter {
+            fn inc(&self, delta: u64) {
+                self.0.fetch_add(delta, Ordering::SeqCst);
+            }
+            fn set_activity(&self, _activity: &ProgressActivity) {}
+            fn finish(&self) {}
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let remote = tempfile::tempdir().unwrap();
+        let oids = remote_objects(remote.path(), (0..3).map(|index| format!("queued-{index}")));
+        let (_tmp, repo) =
+            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let path = GatPath::parse_canonical("data").unwrap();
+        let objects: Vec<_> = oids
+            .iter()
+            .zip(1..)
+            .map(|(oid, entries)| {
+                RepairObject::new(*oid, path.clone(), resolved(&operation, "origin"), entries)
+            })
+            .collect();
+        let counter = Arc::new(Counter::default());
+        let task = ProgressTask::from_backend(counter.clone());
+        let mut progress = crate::ProgressUpdates::new(task.handle());
+        operation.transfer_cancellation().cancel();
+
+        let results = repair(&mut operation, &objects, &mut progress);
+
+        assert_eq!(
+            results.iter().map(|result| result.oid).collect::<Vec<_>>(),
+            oids
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result.result, Err(ReceiveError::Cancelled)))
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1 + 2 + 3);
+        let presence = repo.resolved_cache_root().unwrap().presence();
+        assert!(oids.iter().all(|oid| !presence.contains(oid)));
     }
 
     /// A persist that panics has already taken its proofs, so the guard's

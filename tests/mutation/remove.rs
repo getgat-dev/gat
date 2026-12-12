@@ -895,7 +895,7 @@ fn rm_refuses_a_source_owned_lock_row() {
         gp("data/models/a.bin"),
         gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
 
     for selector in ["data/models/a.bin", "data", "data/models/*.bin"] {
         let err = rm(&repo, &[PathBuf::from(selector)], true).unwrap_err();
@@ -1373,7 +1373,7 @@ fn rm_refuses_to_remove_a_file_through_a_symlinked_ancestor() {
         gp("link/victim.bin"),
         gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
 
     let err = rm(&repo, &[PathBuf::from("link/victim.bin")], false).unwrap_err();
     let msg = format!("{err:#}");
@@ -1412,7 +1412,7 @@ fn rm_cached_skips_worktree_resolution_for_selected_paths() {
         gp("link/victim.bin"),
         gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
 
     rm(&repo, &[PathBuf::from("link/victim.bin")], true).unwrap();
     assert!(outside_file.exists());
@@ -1601,7 +1601,7 @@ fn rm_large_directory_matches_single_threaded_and_default_pools() {
     for file in &files {
         std::fs::write(tmp.path().join(file), file.to_string_lossy().as_bytes()).unwrap();
     }
-    repo.save_lock(&lock_before).unwrap();
+    repo.publish_lock_fixture(&lock_before).unwrap();
 
     let default = rm_with_threads(
         &repo,
@@ -1655,7 +1655,7 @@ fn rm_reports_the_first_confinement_failure_in_path_order_regardless_of_thread_c
                 oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
             },
         ]);
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let paths = [
             PathBuf::from("bad-c/file.bin"),
@@ -1849,7 +1849,7 @@ fn rm_error_path_never_has_more_than_one_active_progress_task() {
         gp("link/victim.bin"),
         gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
     );
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
 
     let progress = RecordingProgress::new();
     rm_with_progress(&repo, &[PathBuf::from("link/victim.bin")], false, &progress).unwrap_err();

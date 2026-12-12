@@ -79,46 +79,6 @@ pub struct RemoteLimits {
     pub physical_requests: NonZeroUsize,
 }
 
-/// Work-admission bounds shared by local and remote garbage collection.
-/// Reachability and remote candidates use memory proportional to unique OIDs;
-/// these limits do not impose a total memory bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GcLimits {
-    /// Number of explicit peer repositories inspected concurrently during
-    /// garbage collection.
-    pub repository_concurrency: NonZeroUsize,
-    /// Limits specific to remote garbage collection.
-    pub remote: RemoteGcLimits,
-}
-
-/// Bounds for remote garbage-collection work that does not run through an
-/// operation's desired-state session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RemoteGcLimits {
-    /// Aggregate physical HTTP requests for the remote-GC client.
-    pub physical_requests: NonZeroUsize,
-}
-
-impl Default for GcLimits {
-    fn default() -> Self {
-        Self {
-            // Peer inspection parallelism is internal execution policy.
-            repository_concurrency: NonZeroUsize::new(4).unwrap(),
-            remote: RemoteGcLimits::default(),
-        }
-    }
-}
-
-impl Default for RemoteGcLimits {
-    fn default() -> Self {
-        Self {
-            physical_requests: gat_core::settings::NetworkOptions::default()
-                .request_concurrency
-                .capacity(),
-        }
-    }
-}
-
 /// Execution bounds with named, nonzero fields for each resource domain.
 /// Customize fields on [`Self::default`] to retain unrelated production bounds.
 /// Raw positional construction is reserved for test fixtures.
@@ -300,7 +260,6 @@ mod tests {
         assert!(
             limits.remote.physical_requests < ExecutionLimits::default().remote.physical_requests
         );
-        assert!(GcLimits::default().repository_concurrency.get() >= 1);
     }
 
     #[test]

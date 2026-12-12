@@ -16,9 +16,7 @@ pub use error::{
     Result,
 };
 
-pub(crate) use gat_core::lock::validated::{
-    entry_from_validated_parts, validate_no_path_directory_conflicts,
-};
+pub(crate) use gat_core::lock::validated::{entry_from_validated_parts, validate_sorted_paths};
 pub(crate) use gat_core::lock::{Entry, Lock, VERSION};
 
 mod identity;
@@ -133,21 +131,12 @@ impl LockStore {
         )
     }
 
-    /// Publish the complete logical lock at the configured shard depth.
-    /// Physical shape selection and any required reshape remain internal.
-    /// Validate the complete path set before writing or reshaping, including
-    /// conflicts between paths that would land in different shards.
-    pub fn publish_repository(
-        layout: &crate::RepositoryLayout,
-        lock: &Lock,
-        shard_levels: LockShardLevels,
-    ) -> Result<()> {
-        lock.validate()?;
-        persistence::publish_complete(layout, lock, shard_levels)
-    }
-
-    /// As [`Self::publish_repository`], returning an opaque receipt for the
-    /// I/O-owned desired-state mirror to consume without rereading files.
+    /// Publish the complete logical lock at the configured shard depth,
+    /// returning an opaque receipt for the I/O-owned desired-state mirror to
+    /// consume without rereading files. Physical shape selection and any
+    /// required reshape remain internal. Validate the complete path set
+    /// before writing or reshaping, including conflicts between paths that
+    /// would land in different shards.
     pub(crate) fn publish_complete_with_evidence<'lock>(
         layout: &crate::RepositoryLayout,
         lock: &'lock Lock,
@@ -299,6 +288,18 @@ pub mod test_support {
         target: super::LockShardLevels,
     ) -> super::Result<super::LockWriteGuard> {
         super::LockStore::acquire_matching_shape(layout, target)
+    }
+
+    /// Replace the live lock files at `shard_levels` without touching the
+    /// desired-state mirror, as an external writer such as a Git checkout
+    /// does. Seed ordinary fixtures through
+    /// `StateStore::publish_repository_for_test` instead.
+    pub fn write_lock_externally(
+        layout: &crate::RepositoryLayout,
+        lock: &super::Lock,
+        shard_levels: super::LockShardLevels,
+    ) -> super::Result<()> {
+        super::LockStore::publish_complete_with_evidence(layout, lock, shard_levels).map(drop)
     }
 
     #[cfg(unix)]

@@ -181,9 +181,7 @@ pub enum RepoError {
     #[error(transparent)]
     Config(#[from] Box<RepositoryError>),
     #[error(transparent)]
-    Lock(crate::repository_access::RepositoryAccessError),
-    #[error(transparent)]
-    Atomic(crate::repository_access::RepositoryAccessError),
+    Access(crate::repository_access::RepositoryAccessError),
     #[error(transparent)]
     RemoteConfig(#[from] gat_core::config::ConfigError),
 }
@@ -196,7 +194,7 @@ impl From<RepositoryError> for RepoError {
 
 impl From<LockError> for RepoError {
     fn from(source: LockError) -> Self {
-        Self::Lock(crate::repository_access::RepositoryAccessError::from_lock(
+        Self::Access(crate::repository_access::RepositoryAccessError::from_lock(
             source,
         ))
     }
@@ -204,7 +202,7 @@ impl From<LockError> for RepoError {
 
 impl From<AtomicError> for RepoError {
     fn from(source: AtomicError) -> Self {
-        Self::Atomic(crate::repository_access::RepositoryAccessError::from_atomic(source))
+        Self::Access(crate::repository_access::RepositoryAccessError::from_atomic(source))
     }
 }
 
@@ -500,7 +498,7 @@ impl Repository {
         selection: &gat_core::selection::Selection,
         visit: impl FnMut(gat_core::lock::Entry),
     ) -> Result<(), crate::RepositoryStateError> {
-        crate::desired_snapshot::visit_current_desired_entries(self, selection, visit)
+        crate::desired_view::visit_current_desired_entries(self, selection, visit)
     }
 
     /// Report the potentially blocking acquisition separately from recovery,
@@ -688,27 +686,6 @@ impl Repository {
         self.load_config_scoped(ConfigScope::Project)
     }
 
-    pub(crate) fn snapshot_input(
-        &self,
-        config: Config,
-        desired_revision: crate::repository_state::DesiredRevision,
-    ) -> crate::snapshot::SnapshotInput {
-        let cache_root = self.resolved_cache_root_from(&config);
-        let materialization_strategy = config
-            .cache
-            .materialization_strategy
-            .clone()
-            .unwrap_or_default();
-        #[cfg(any(test, feature = "test-support"))]
-        crate::test_support::record_materialization_strategy_resolution();
-        crate::snapshot::SnapshotInput::new(
-            config,
-            cache_root,
-            materialization_strategy,
-            desired_revision,
-        )
-    }
-
     pub(crate) fn validate_config_candidate(
         &self,
         layers: &ConfigLayers,
@@ -795,34 +772,12 @@ impl Repository {
         Ok(self.load_config()?.lock.shard_levels())
     }
 
-    /// Write `gat.lock`, upgrading its on-disk layout to match the
-    /// current `lock.shard_levels` first (see [`Self::reshape_lock`]) and
-    /// then writing `lock`'s entries in that (now up to date) shape. Every
-    /// command that mutates `gat.lock`'s *entries* (`add`, `rm`, `mv`)
-    /// should save through this rather than naming the I/O persistence
-    /// capability directly.
-    ///
-    /// Reshaping first means a `lock.shard_levels` edit takes effect on
-    /// the very next `add`/`rm`/`mv`, not only the next `gat sync` --
-    /// commands that manipulate the lock are expected to keep its layout
-    /// current, not just its entries. The reshape is a no-op (just a
-    /// stat/directory read) whenever the on-disk shape already matches,
-    /// so this stays cheap in the common case where sharding hasn't just
-    /// changed.
-    pub fn save_lock(&self, lock: &gat_core::lock::Lock) -> std::result::Result<(), RepoError> {
-        Ok(LockStore::publish_repository(
-            self.layout(),
-            lock,
-            self.lock_shard_levels()?,
-        )?)
-    }
-
     /// Reshape `gat.lock` on disk into whatever shape `lock.shard_levels`
     /// currently calls for, if it isn't already in that shape -- a no-op,
     /// without touching disk at all, when the on-disk shape already
     /// matches (including when nothing's been written yet, since the
-    /// first `add`/`rm`/`mv` will pick up `lock.shard_levels` itself; see
-    /// [`Self::save_lock`]). Returns the new `shard_levels` if a reshape
+    /// first `add`/`rm`/`mv` will pick up `lock.shard_levels` itself).
+    /// Returns the new `shard_levels` if a reshape
     /// actually happened, `None` otherwise, so callers can report it.
     ///
     /// Complete lock publication applies the configured shape itself.
@@ -951,6 +906,26 @@ impl Repository {
         scope: ConfigScope,
     ) -> Result<(), RepositoryError> {
         self.save_config_scoped(config, scope)
+    }
+
+    /// Fixture-only complete lock publication at the configured shard depth.
+    /// It uses the production complete-publication path, so the desired-state
+    /// mirror matches the published lock files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration, state, or lock failure that prevented
+    /// publication.
+    pub fn publish_lock_fixture(
+        &self,
+        lock: &gat_core::lock::Lock,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        gat_io::StateStore::publish_repository_for_test(
+            self.layout(),
+            lock,
+            self.lock_shard_levels()?,
+        )?;
+        Ok(())
     }
 }
 
@@ -1197,88 +1172,13 @@ mod tests {
     }
 
     #[test]
-    fn save_lock_upgrades_the_layout_when_shard_levels_config_changed() {
-        let tmp = test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-
-        let mut lock = Lock::default();
-        lock.upsert(gp("a.bin"), oid('a'));
-        repo.save_lock(&lock).unwrap();
-        assert!(tmp.path().join("gat.lock").is_file());
-
-        set_shard_levels(&repo, 2);
-        lock.upsert(gp("b.bin"), oid('b'));
-        repo.save_lock(&lock).unwrap();
-        assert!(
-            tmp.path().join("gat.lock").is_dir(),
-            "save_lock must upgrade the on-disk shape to match the new config"
-        );
-        assert_eq!(
-            gat_io::LockStore::load_repository(repo.layout())
-                .unwrap()
-                .entries
-                .len(),
-            2
-        );
-    }
-
-    /// `Repo::save_lock` is the explicitly proof-agnostic repository API:
-    /// it must dispatch to `LockStore::publish_complete`, not the
-    /// evidence-returning publication path, so it never computes a per-shard
-    /// `ShardContentIdentity` BLAKE3 hash or mints a `StatProof` merely to
-    /// discard it -- both on a fresh write (nothing on disk yet) and on a
-    /// write that follows a reshape (shape already resolved and reused).
-    #[test]
-    fn save_lock_never_computes_identity_or_proof_values_it_would_discard() {
-        use gat_io::lock_identity_test_support as identity_test_support;
-
-        let tmp = test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut lock = Lock::default();
-        lock.upsert(gp("a.bin"), oid('a'));
-
-        // Fresh write: `save_lock` must use proof-agnostic publication.
-        let hash_before = identity_test_support::hash_shard_bytes_call_count();
-        let proof_before = gat_io::file_state_test_support::stat_proof_from_metadata_call_count();
-        repo.save_lock(&lock).unwrap();
-        assert_eq!(
-            identity_test_support::hash_shard_bytes_call_count(),
-            hash_before,
-            "a fresh save_lock write must not compute a ShardContentIdentity it discards"
-        );
-        assert_eq!(
-            gat_io::file_state_test_support::stat_proof_from_metadata_call_count(),
-            proof_before,
-            "a fresh save_lock write must not mint a StatProof it discards"
-        );
-
-        // Reshape to sharded, then save again through the same proof-agnostic
-        // repository boundary.
-        set_shard_levels(&repo, 2);
-        lock.upsert(gp("b.bin"), oid('b'));
-        let hash_before = identity_test_support::hash_shard_bytes_call_count();
-        let proof_before = gat_io::file_state_test_support::stat_proof_from_metadata_call_count();
-        repo.save_lock(&lock).unwrap();
-        assert_eq!(
-            identity_test_support::hash_shard_bytes_call_count(),
-            hash_before,
-            "a reshape-then-save_lock write must not compute a ShardContentIdentity it discards"
-        );
-        assert_eq!(
-            gat_io::file_state_test_support::stat_proof_from_metadata_call_count(),
-            proof_before,
-            "a reshape-then-save_lock write must not mint a StatProof it discards"
-        );
-    }
-
-    #[test]
     fn reshape_lock_is_a_no_op_when_on_disk_shape_already_matches_config() {
         let tmp = test_repo();
         let repo = crate::test_harness::repository(tmp.path());
 
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         assert!(tmp.path().join("gat.lock").is_file());
 
         // Default `lock.shard_levels` is `0` (flat), matching what's on
@@ -1307,7 +1207,7 @@ mod tests {
 
         let mut lock = Lock::default();
         lock.upsert(gp("a.bin"), oid('a'));
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         assert!(tmp.path().join("gat.lock").is_file());
 
         set_shard_levels(&repo, 2);

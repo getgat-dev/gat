@@ -16,7 +16,6 @@ use gat_core::progress::{
 use gat_io::{AtomicError, RepoLock};
 use gat_io::{StateStore, StateStoreError};
 
-use crate::desired_snapshot::DesiredSnapshot;
 use crate::mount::MountWorkflowError;
 use crate::repository_access::{
     AtomicFailureKind, RepositoryAccessFailureKind, classify_atomic as classify_repository_atomic,
@@ -26,7 +25,7 @@ use crate::snapshot::Snapshot;
 use crate::workspace::sync::{SyncError, refresh_desired_index};
 
 use crate::repository_access::classify_state;
-pub use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 
 /// Semantic mount-recovery stage at which acquisition failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,13 +257,11 @@ fn classify_desired_revision(
     use crate::repository_state::DesiredRevisionError;
 
     match source {
-        DesiredRevisionError::Lock(source) | DesiredRevisionError::Atomic(source) => {
+        DesiredRevisionError::Access(source)
+        | DesiredRevisionError::Repository(RepoError::Access(source)) => {
             classify_repository_access(source.kind())
         }
         DesiredRevisionError::Repository(RepoError::Config(source)) => classify_repository(source),
-        DesiredRevisionError::Repository(RepoError::Lock(source) | RepoError::Atomic(source)) => {
-            classify_repository_access(source.kind())
-        }
         DesiredRevisionError::Repository(RepoError::RemoteConfig(_)) => {
             RepoSnapshotErrorKind::Configuration(None, crate::ConfigAccessFailureKind::Invalid)
         }
@@ -370,12 +367,12 @@ fn lock_and_load_config(
 pub(crate) fn recover_and_open_coherent_snapshot(
     repo: &Repo,
     progress: &dyn ProgressReporter,
-) -> Result<(Snapshot, DesiredSnapshot)> {
+) -> Result<(Snapshot, StateStore)> {
     let (config, store, refreshed) = recover_and_pin_state(repo, progress)?;
     let desired_revision =
         crate::repository_state::DesiredRevision::from_identity(refreshed.desired_identity);
-    let snapshot = Snapshot::new(repo.snapshot_input(config, desired_revision))?;
-    Ok((snapshot, DesiredSnapshot::new(store)))
+    let snapshot = repo.snapshot(config, desired_revision)?;
+    Ok((snapshot, store))
 }
 
 /// Capture local configuration and desired state without resolving remote services.
@@ -424,7 +421,6 @@ impl Repo {
     {
         let (guard, config) = lock_and_load_config(self, progress)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
-        loading.set_activity(ProgressActivity::OpeningMaterializedState);
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
         let desired = self.desired_state(&config)?;
         drop(guard);
@@ -481,7 +477,7 @@ pub fn acquire_operation_without_desired_state<'repo>(
     loading.set_activity(ProgressActivity::RefreshingDesiredState);
     let desired_revision = repo.current_desired_revision()?;
     loading.finish();
-    let snapshot = Snapshot::new(repo.snapshot_input(config, desired_revision))?;
+    let snapshot = repo.snapshot(config, desired_revision)?;
     let session = crate::session::Session::new(repo, snapshot.config());
     Ok(crate::operation::Operation::new(repo, snapshot, session))
 }
@@ -505,13 +501,13 @@ mod tests {
             .ingest(&b"payload"[..])
             .unwrap();
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), ingested.oid);
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         (tmp, repo)
     }
 
     /// The `DesiredRevision` stored
     /// in the returned `Snapshot` must exactly equal the
-    /// `CanonicalDesiredIdentity` the paired `DesiredSnapshot`'s refresh
+    /// `CanonicalDesiredIdentity` the paired desired-state refresh
     /// actually persisted -- with no second, independent filesystem
     /// identity observation involved in producing either half of the pair.
     #[test]
@@ -528,7 +524,7 @@ mod tests {
             snapshot.desired_revision().identity(),
             persisted,
             "Snapshot's DesiredRevision must be exactly the identity the paired \
-             DesiredSnapshot's refresh persisted -- not a second, independently \
+             desired-state refresh persisted -- not a second, independently \
              observed value"
         );
         drop(tmp);

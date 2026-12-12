@@ -670,7 +670,7 @@ mod tests {
     }
 
     fn store_with_lock(repo: &Repo, lock: &Lock) -> StateStore {
-        repo.save_lock(lock).unwrap();
+        repo.publish_lock_fixture(lock).unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         desired_index::refresh(repo, &mut store).unwrap();
         store
@@ -837,7 +837,7 @@ mod tests {
         let mut lock = Lock::default();
         insert(&mut lock, "a\nb", 'a');
         insert(&mut lock, "tail\r", 'b');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync(&repo, false).unwrap();
         let text = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
         assert!(text.contains("# No exact Git exclusion for LF path:"));
@@ -882,7 +882,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "model.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -906,7 +906,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "data/[foo]/model.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -926,7 +926,7 @@ mod tests {
         let mut lock = Lock::default();
         insert(&mut lock, "data/model?.bin", 'a');
         insert(&mut lock, "data/file[1].bin", 'b');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -945,7 +945,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -986,7 +986,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
         let first = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1001,10 +1001,10 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
         sync(&repo, false).unwrap();
 
-        repo.save_lock(&Lock::default()).unwrap();
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
         sync(&repo, false).unwrap();
 
         let text = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
@@ -1018,7 +1018,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let mut lock = Lock::default();
         insert(&mut lock, "big.bin", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let status = sync(&repo, true).unwrap();
         assert!(status.changed);
@@ -1065,7 +1065,7 @@ mod tests {
         insert(&mut lock, "b.bin", 'a');
         insert(&mut lock, "a.bin", 'b');
         insert(&mut lock, "a.bin", 'b'); // duplicate insert stays deduped
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         let status = sync(&repo, false).unwrap();
         assert!(status.changed);
@@ -1085,7 +1085,7 @@ mod tests {
         set_ignore_patterns(&repo, &["*.safetensors"]);
         let mut lock = Lock::default();
         insert(&mut lock, "model.safetensors", 'a');
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -1105,7 +1105,7 @@ mod tests {
             let name = format!("data/f{i:05}.bin");
             insert(&mut lock, &name, 'a');
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
 
         sync(&repo, false).unwrap();
 
@@ -1659,7 +1659,7 @@ mod tests {
                     }
                     Baseline::Stale => {
                         insert(&mut lock, "late.bin", 'b');
-                        repo.save_lock(&lock).unwrap();
+                        repo.publish_lock_fixture(&lock).unwrap();
                     }
                 }
                 drop(store);

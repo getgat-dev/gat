@@ -4,7 +4,7 @@ use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_core::globs::GlobError;
 
-pub(super) fn glob_diagnostic(err: &GlobError) -> Diagnostic {
+fn glob_diagnostic(err: &GlobError) -> Diagnostic {
     match err {
         GlobError::InvalidLexicalSyntax { pattern, .. } => Diagnostic::new(
             ErrorCode::InvalidArgumentValue,

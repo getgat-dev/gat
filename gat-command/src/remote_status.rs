@@ -1,29 +1,20 @@
 //! History-aware remote-presence status orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer::TransferRequest;
 use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
-use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
-use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, HistoryError, RemoteCatalogError, RemoteId, RemotePresenceError,
     RemotePresenceObligation, RemoteSessionError, Repository, ResolvedRemote, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug)]
-pub struct RemoteStatusRequest<'a> {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<&'a Selection>,
-    pub remote: Option<&'a RemoteName>,
-    pub history: Option<&'a HistorySelection>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRemoteObject {
@@ -74,7 +65,7 @@ impl From<gat_engine::RepoSnapshotError> for RemoteStatusError {
 
 pub fn remote_status(
     repo: &Repository,
-    request: RemoteStatusRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
     let mut desired = DesiredOperation::acquire(repo, progress)?;
@@ -90,12 +81,13 @@ pub fn remote_status(
 /// could be admitted.
 pub fn remote_status_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
-    request: RemoteStatusRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
-    let (mut operation, desired_view) = desired.split_for_selection();
+    let (mut transfers, desired_view) = desired.split_for_selection();
+    let operation = transfers.operation();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection, operation.config())?;
+        selection::resolve(request.selection.as_ref(), operation.config())?;
     let repo = operation.repo();
     let checking = progress.begin(ProgressSpec::items(
         ProgressOperation::RemoteStatus,
@@ -104,7 +96,7 @@ pub fn remote_status_with_desired_operation(
     ));
     let task = checking.handle();
 
-    if let Some(name) = request.remote {
+    if let Some(name) = &request.remote {
         let id = operation.remotes_catalog().resolve(Some(name))?;
         operation.validate_remote(id)?;
     }
@@ -112,11 +104,11 @@ pub fn remote_status_with_desired_operation(
         request.history.is_some(),
     ));
 
-    let check = operation.presence_check(gat_engine::ProgressUpdates::new(task));
+    let check = transfers.presence_check(gat_engine::ProgressUpdates::new(task));
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
-    let mut routes = TransferRoutes::new(request.remote);
+    let mut routes = TransferRoutes::new(request.remote.as_ref());
     let mut seen = HashSet::<(RemoteId, Oid)>::new();
     // Obligations retire in selection order, so `missing` is ordered.
     let mut absent = Vec::<StatusObligation>::new();
@@ -139,7 +131,7 @@ pub fn remote_status_with_desired_operation(
         Ok(())
     };
 
-    let walked = if let Some(history) = request.history {
+    let walked = if let Some(history) = &request.history {
         visit_history_objects(repo, history, &selection, &mut visit)
     } else {
         visit_current_state_objects(desired_view, &selection, &mut visit).map(|()| false)
@@ -153,6 +145,7 @@ pub fn remote_status_with_desired_operation(
     finished?;
     let shallow = walked?;
 
+    let operation = transfers.operation();
     let catalog = operation.remotes_catalog();
     let policy = operation.policy();
     let missing = absent

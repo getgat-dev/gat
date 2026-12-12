@@ -34,9 +34,7 @@ use gat_io::{LockError, LockStore, StateStore};
 #[derive(Debug, thiserror::Error)]
 pub enum DesiredRevisionError {
     #[error(transparent)]
-    Lock(crate::repository_access::RepositoryAccessError),
-    #[error(transparent)]
-    Atomic(crate::repository_access::RepositoryAccessError),
+    Access(crate::repository_access::RepositoryAccessError),
     #[error(transparent)]
     Repository(#[from] RepoError),
     #[error(transparent)]
@@ -45,7 +43,7 @@ pub enum DesiredRevisionError {
 
 impl From<LockError> for DesiredRevisionError {
     fn from(source: LockError) -> Self {
-        Self::Lock(crate::repository_access::RepositoryAccessError::from_lock(
+        Self::Access(crate::repository_access::RepositoryAccessError::from_lock(
             source,
         ))
     }
@@ -53,7 +51,7 @@ impl From<LockError> for DesiredRevisionError {
 
 impl From<AtomicError> for DesiredRevisionError {
     fn from(source: AtomicError) -> Self {
-        Self::Atomic(crate::repository_access::RepositoryAccessError::from_atomic(source))
+        Self::Access(crate::repository_access::RepositoryAccessError::from_atomic(source))
     }
 }
 
@@ -154,7 +152,7 @@ mod contract_tests {
     fn tracked_repo() -> (crate::test_harness::TestRepo, Repo) {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1)],
         })
         .unwrap();
@@ -177,7 +175,7 @@ mod contract_tests {
     fn repository_revalidation_rejects_a_desired_state_change() {
         let (_tmp, repo) = tracked_repo();
         let expected = repo.current_desired_revision().unwrap();
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1), entry("b.bin", 2)],
         })
         .unwrap();
@@ -198,7 +196,7 @@ mod contract_tests {
         config.sync.trust_state = Some(true);
         repo.save_config_scoped(&config, ConfigScope::Project)
             .unwrap();
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1), entry("b.bin", 2)],
         })
         .unwrap();
@@ -277,7 +275,7 @@ mod contract_tests {
         );
         assert_eq!(established.desired_identity, refreshed.desired_identity);
 
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1), entry("b.bin", 2)],
         })
         .unwrap();

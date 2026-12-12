@@ -32,9 +32,9 @@ pub enum Status {
     /// integrity, path safety, or repository readability/migratability --
     /// those guarantees hold regardless of lifecycle status.
     Experimental,
-    /// Still supported; users should migrate to
-    /// [`FeatureSpec::replacement`] where one exists, ahead of an
-    /// earliest possible removal rather than a promised exact release.
+    /// Still supported, ahead of an earliest possible removal rather than a
+    /// promised exact release; [`FeatureSpec::note`] may name the
+    /// alternative.
     Deprecated,
 }
 
@@ -61,30 +61,8 @@ impl Status {
 pub enum Surface<'a> {
     /// A whole CLI command, e.g. `Command("gc")` for `gat gc`.
     Command(&'a str),
-    /// A CLI command's alternate spelling.
-    CommandAlias { command: &'a str, alias: &'a str },
-    /// A CLI command's option/flag, e.g. `--some-flag` on some command.
-    CommandOption { command: &'a str, option: &'a str },
-    /// A command option's alternate spelling.
-    OptionAlias {
-        command: &'a str,
-        option: &'a str,
-        alias: &'a str,
-    },
-    /// One enumerated value a command option accepts -- distinct from
-    /// [`Surface::ConfigValue`] so a CLI-option value and a config value
-    /// that happen to share a spelling can never collide.
-    OptionValue {
-        command: &'a str,
-        option: &'a str,
-        value: &'a str,
-    },
     /// A config key.
     SettingKey(&'a str),
-    /// A config key's deprecated serialized alias, e.g.
-    /// `ConfigAlias { canonical: "git.ignore_patterns", alias:
-    /// "git.exclude_patterns" }`.
-    ConfigAlias { canonical: &'a str, alias: &'a str },
     /// One enumerated value a config key accepts, e.g.
     /// `ConfigValue { key: "cache.ingest_strategy", value: "mmap" }`.
     ConfigValue { key: &'a str, value: &'a str },
@@ -105,18 +83,9 @@ pub struct FeatureSpec {
     pub subject: &'static str,
     /// Current lifecycle status.
     pub status: Status,
-    /// The documented replacement, if any -- e.g. `"git.ignore_patterns"`
-    /// for the `git.exclude_patterns` alias. Only set this when the named
-    /// surface is an actual, semantically equivalent successor a user
-    /// should migrate to -- never just "the stable default" (see
-    /// [`Self::note`] for that case). Shown in deprecation
-    /// notices/docs when present.
-    pub replacement: Option<&'static str>,
-    /// An additional factual sentence appended to a deprecation notice
-    /// that has no [`Self::replacement`], e.g. "`safe` is the stable
-    /// default." for `cache.ingest_strategy=mmap` -- keeps the wording
-    /// accurate without misrepresenting a stable default as a semantic
-    /// replacement for the deprecated value.
+    /// The factual sentence a deprecation notice states, e.g. "`safe` is
+    /// the stable default." for `cache.ingest_strategy=mmap`. Ignored for
+    /// other statuses.
     pub note: Option<&'static str>,
 }
 
@@ -137,7 +106,6 @@ pub struct Notice {
     /// deduplicate notices within one invocation -- see [`Lifecycle`].
     pub surface: Surface<'static>,
     pub subject: &'static str,
-    pub replacement: Option<&'static str>,
     pub note: Option<&'static str>,
 }
 
@@ -157,7 +125,6 @@ pub const fn notice_for(spec: &FeatureSpec) -> Option<Notice> {
         kind,
         surface: spec.surface,
         subject: spec.subject,
-        replacement: spec.replacement,
         note: spec.note,
     })
 }
@@ -207,7 +174,6 @@ mod tests {
             surface,
             subject: "x",
             status,
-            replacement: None,
             note: None,
         }
     }
@@ -228,21 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_notice_carries_the_replacement() {
+    fn deprecated_notice_carries_the_note() {
         let spec = FeatureSpec {
-            replacement: Some("new.key"),
-            ..spec(
-                Surface::ConfigAlias {
-                    canonical: "new.key",
-                    alias: "old.key",
-                },
-                Status::Deprecated,
-            )
+            note: Some("`new` is the stable default."),
+            ..spec(Surface::SettingKey("old.key"), Status::Deprecated)
         };
         let notice = notice_for(&spec).expect("deprecated produces a notice");
         assert_eq!(notice.kind, NoticeKind::Deprecated);
-        assert_eq!(notice.replacement, Some("new.key"));
-        assert_eq!(notice.note, None);
+        assert_eq!(notice.note, Some("`new` is the stable default."));
     }
 
     #[test]

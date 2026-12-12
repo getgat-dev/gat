@@ -27,6 +27,11 @@ pub fn interrupted(output: &mut Output<'_>) -> Result<(), WriteFailure> {
 /// Stops at the first write failure. Partial output is not rolled back; callers
 /// must never repeat the completed operation to recover from an output failure.
 pub fn render(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFailure> {
+    render_outcome(output, outcome)?;
+    output.flush_stdout()
+}
+
+fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), WriteFailure> {
     match outcome {
         Outcome::Initialized(outcome) => init::render(output, &outcome),
         Outcome::Added(outcome) => tracked::render_added(output, &outcome),

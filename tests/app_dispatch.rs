@@ -481,14 +481,15 @@ fn status_history_flag_without_remote_is_rejected() {
     assert_eq!(diagnostic.summary(), "History flags require `--remote`");
     assert!(
         diagnostic
-            .detail()
-            .is_some_and(|detail| detail.contains("history")),
+            .detail_lines()
+            .iter()
+            .any(|detail| detail.as_str().contains("history")),
         "{diagnostic:?}"
     );
 }
 
 /// The same history-flag-without-remote policy error, reached with a
-/// different history flag (`--branches`) and `Diagnostic::hints()`
+/// different history flag (`--branches`) and `Diagnostic::hint_lines()`
 /// asserted directly, exercising `AppError::HistoryRequiresRemote`'s
 /// `Failure` conversion independently of the specific flag combination
 /// reaches it.
@@ -504,8 +505,9 @@ fn status_history_flag_diagnostic_has_an_actionable_hint() {
         panic!("expected a history-flag-without-remote error");
     };
     let diagnostic = err.diagnostic();
-    assert_eq!(diagnostic.hints().len(), 1);
-    assert!(diagnostic.hints()[0].contains("--remote"), "{diagnostic:?}");
+    let hints = diagnostic.hint_lines();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].as_str().contains("--remote"), "{diagnostic:?}");
 }
 
 /// `gat sync --dry-run` with `sync.auto_fetch=true` configured must not
@@ -562,6 +564,50 @@ fn gc_dispatch_returns_an_experimental_notice() {
     assert_eq!(notices[0].subject, "`gat gc`");
 }
 
+/// Dispatch records an experimental command's notice before the command
+/// validates its request, so a rejected invocation still carries it.
+#[test]
+fn rejected_experimental_command_still_returns_its_notice() {
+    use gat::lifecycle::NoticeKind;
+
+    let tmp = test_repo();
+    let context = Context::new(::test_support::repository(tmp.path()));
+
+    for (args, subject) in [
+        (
+            &["system", "repair", "--transaction", "txn"][..],
+            "`gat system`",
+        ),
+        (&["gc", "--dry-run", "--remote", "missing"], "`gat gc`"),
+    ] {
+        assert!(app::run(parse(args), &context, &NoopProgress).is_err());
+        let notices = context.lifecycle.take_notices();
+        assert_eq!(notices.len(), 1, "{args:?}");
+        assert_eq!(notices[0].kind, NoticeKind::Experimental);
+        assert_eq!(notices[0].subject, subject);
+    }
+}
+
+/// An explicitly empty `--remote` name is an unknown remote, not a request
+/// to route by path like the bare flag.
+#[test]
+fn status_rejects_an_explicitly_empty_remote_name() {
+    let tmp = test_repo();
+    let context = Context::new(::test_support::repository(tmp.path()));
+
+    assert!(matches!(
+        app::run(parse(&["status", "--remote"]), &context, &NoopProgress),
+        Ok(app::Outcome::RemoteStatus(_))
+    ));
+    let Err(error) = app::run(parse(&["status", "--remote", ""]), &context, &NoopProgress) else {
+        panic!("an empty remote name must be rejected");
+    };
+    assert_eq!(
+        error.diagnostic().code(),
+        gat::error::ErrorCode::RemoteNotFound
+    );
+}
+
 /// A stable command like `gat status` carries no lifecycle notices.
 #[test]
 fn status_dispatch_returns_no_notices() {
@@ -577,8 +623,8 @@ fn status_dispatch_returns_no_notices() {
 
 /// Setting `cache.ingest_strategy` to the experimental `hybrid` value
 /// produces exactly one experimental notice naming the value, the
-/// deprecated `mmap` value one deprecation notice without a replacement,
-/// and the stable default `safe` none.
+/// deprecated `mmap` value one deprecation notice naming the stable
+/// default, and the stable default `safe` none.
 #[test]
 fn config_ingest_strategy_value_notices() {
     use gat::lifecycle::NoticeKind;
@@ -587,9 +633,13 @@ fn config_ingest_strategy_value_notices() {
     let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
-    for (value, kind) in [
-        ("hybrid", NoticeKind::Experimental),
-        ("mmap", NoticeKind::Deprecated),
+    for (value, kind, note) in [
+        ("hybrid", NoticeKind::Experimental, None),
+        (
+            "mmap",
+            NoticeKind::Deprecated,
+            Some("`safe` is the stable default."),
+        ),
     ] {
         let result = app::run(
             parse(&["config", "cache.ingest_strategy", value]),
@@ -605,7 +655,7 @@ fn config_ingest_strategy_value_notices() {
             format!("`cache.ingest_strategy={value}`"),
             "{value}"
         );
-        assert_eq!(notices[0].replacement, None, "{value}");
+        assert_eq!(notices[0].note, note, "{value}");
     }
 
     let result = app::run(
@@ -615,33 +665,6 @@ fn config_ingest_strategy_value_notices() {
     );
     result.unwrap();
     assert!(context.lifecycle.take_notices().is_empty());
-}
-
-/// Writing and reading `gat config git.exclude_patterns` each produce a
-/// deprecation notice naming the canonical `git.ignore_patterns`
-/// replacement.
-#[test]
-fn config_git_exclude_patterns_alias_produces_deprecation_notice() {
-    use gat::lifecycle::NoticeKind;
-
-    let tmp = test_repo();
-    for args in [
-        &["config", "git.exclude_patterns", "/data/"][..],
-        &["config", "git.exclude_patterns"],
-    ] {
-        // One context per invocation: a context reports each notice once.
-        let context = Context::new(::test_support::repository(tmp.path()));
-        let result = app::run(parse(args), &context, &NoopProgress);
-        result.unwrap();
-        let notices = context.lifecycle.take_notices();
-        assert_eq!(notices.len(), 1, "{args:?}");
-        assert_eq!(notices[0].kind, NoticeKind::Deprecated, "{args:?}");
-        assert_eq!(
-            notices[0].replacement,
-            Some("git.ignore_patterns"),
-            "{args:?}"
-        );
-    }
 }
 
 #[test]
@@ -741,8 +764,8 @@ fn internal_git_commands_suppress_supplied_progress_even_during_recovery() {
     let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
     assert!(app::run(parse(&["hook", "post-checkout"]), &context, &RejectProgress).is_ok());
-    // A directory input exercises merge-driver error handling after the shared
-    // repository recovery path, which also must remain silent.
+    // A directory input exercises merge-driver error handling, which also
+    // must remain silent.
     let missing = tmp.path().join("input-directory");
     std::fs::create_dir(&missing).unwrap();
     let missing = missing.to_str().unwrap();

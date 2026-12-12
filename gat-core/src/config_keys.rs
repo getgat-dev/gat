@@ -1,8 +1,7 @@
 //! Typed documentation schema for every persisted `gat.yaml` field.
 //!
-//! Runtime configuration behavior remains authoritative in [`crate::config`].
-//! This module records the same semantics in a pure, const-friendly form for
-//! command validation, diagnostics, and presentation metadata.
+//! General settings derive their rows from the [`SettingKey`] declarations;
+//! only named-resource fields are described here by hand.
 
 pub use crate::settings::SettingKey;
 
@@ -256,30 +255,19 @@ const UNSET: ConfigDefault = ConfigDefault {
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigWriteSurface {
-    Config,
-    Remote,
-    Mount,
-    Selection,
-    Route,
-    Automatic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSetter {
     Command { path: &'static str },
     Automatic { description: &'static str },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigFieldSpec {
     pub path: ConfigPath,
     pub section: ConfigSection,
     pub value: ConfigValueSpec,
     pub default: ConfigDefault,
     pub description: &'static str,
-    pub write_surface: ConfigWriteSurface,
     pub setter: ConfigSetter,
-
     pub examples: &'static [ConfigDocValue],
 }
 
@@ -291,80 +279,39 @@ const ALL_PATHS: ConfigDefault = ConfigDefault {
     persisted: PersistedDefault::Unset,
     effective: EffectiveDefault::Derived("all tracked paths under the selected path"),
 };
-const CONFIG_SETTER: ConfigSetter = ConfigSetter::Command { path: "config" };
+impl SettingKey {
+    #[must_use]
+    const fn field_spec(self) -> ConfigFieldSpec {
+        ConfigFieldSpec {
+            path: ConfigPath::Setting(self),
+            section: self.section(),
+            value: self.value_spec(),
+            default: ConfigDefault {
+                persisted: PersistedDefault::Unset,
+                effective: EffectiveDefault::Setting(self),
+            },
+            description: self.description(),
+            setter: ConfigSetter::Command { path: "config" },
+            examples: self.examples(),
+        }
+    }
+}
 
-pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::NetworkReadinessTimeout),
-        section: ConfigSection::Network,
-        value: ConfigValueSpec::Unsigned {
-            min: Some(1),
-            max: Some(crate::settings::TimeoutSeconds::MAX as u64),
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::NetworkReadinessTimeout),
-        },
-        description: "Total budget in seconds for establishing remote readiness.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Unsigned(5)],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::NetworkOperationTimeout),
-        section: ConfigSection::Network,
-        value: ConfigValueSpec::Unsigned {
-            min: Some(1),
-            max: Some(crate::settings::TimeoutSeconds::MAX as u64),
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::NetworkOperationTimeout),
-        },
-        description: "Timeout in seconds for one backend operation attempt, not an entire transfer.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Unsigned(60)],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::NetworkIoTimeout),
-        section: ConfigSection::Network,
-        value: ConfigValueSpec::Unsigned {
-            min: Some(1),
-            max: Some(crate::settings::TimeoutSeconds::MAX as u64),
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::NetworkIoTimeout),
-        },
-        description: "Timeout in seconds for one read, write, or body operation.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Unsigned(60)],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::NetworkRequestConcurrency),
-        section: ConfigSection::Network,
-        value: ConfigValueSpec::Unsigned {
-            min: Some(1),
-            max: Some(crate::settings::ConcurrencyLimit::MAX as u64),
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::NetworkRequestConcurrency),
-        },
-        description: "Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Unsigned(256)],
-    },
+/// Every documented field: general settings, then named-resource fields.
+pub fn config_fields() -> impl Iterator<Item = ConfigFieldSpec> {
+    SettingKey::CANONICAL
+        .into_iter()
+        .map(SettingKey::field_spec)
+        .chain(RESOURCE_FIELDS.iter().copied())
+}
+
+const RESOURCE_FIELDS: &[ConfigFieldSpec] = &[
     ConfigFieldSpec {
         path: ConfigPath::ResourceDefault(ResourceDefault::Remote),
         section: ConfigSection::Remotes,
         value: ConfigValueSpec::String,
         default: UNSET,
         description: "Name of the remote used when no explicit remote or more-specific route applies.",
-        write_surface: ConfigWriteSurface::Remote,
         setter: ConfigSetter::Command {
             path: "remote default",
         },
@@ -376,81 +323,8 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::RemoteUrl,
         default: UNSET,
         description: "Object-storage URL for one named remote.",
-        write_surface: ConfigWriteSurface::Remote,
         setter: ConfigSetter::Command { path: "remote add" },
         examples: &[ConfigDocValue::String("s3://example-bucket/project")],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::CacheLocation),
-        section: ConfigSection::Cache,
-        value: ConfigValueSpec::Path,
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::CacheLocation),
-        },
-        description: "Absolute cache path or a path relative to the repository root.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::String("/mnt/gat-cache")],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::CacheMaterializationStrategy),
-        section: ConfigSection::Cache,
-        value: ConfigValueSpec::List {
-            element: ConfigElementSpec::MaterializationMode,
-            empty: EmptyListPolicy::Forbidden,
-            ordered: true,
-            unique: true,
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::CacheMaterializationStrategy),
-        },
-        description: "Ordered fallback modes used to materialize cached objects into the working tree.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::List(&["reflink", "copy"])],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::CacheIngestStrategy),
-        section: ConfigSection::Cache,
-        value: ConfigValueSpec::Enum {
-            values: crate::config::INGEST_STRATEGIES,
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::CacheIngestStrategy),
-        },
-        description: "Copy-and-hash strategy used when publishing local files into the content-addressed cache.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::String("safe")],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::SyncTrustState),
-        section: ConfigSection::Sync,
-        value: ConfigValueSpec::Boolean,
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::SyncTrustState),
-        },
-        description: "Trust recorded materialized state without inspecting the working tree.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Boolean(true)],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::SyncAutoFetch),
-        section: ConfigSection::Sync,
-        value: ConfigValueSpec::Boolean,
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::SyncAutoFetch),
-        },
-        description: "Download the objects sync needs but the local cache lacks, then write their files.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Boolean(true)],
     },
     ConfigFieldSpec {
         path: ConfigPath::ResourceDefault(ResourceDefault::Selection),
@@ -458,7 +332,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::String,
         default: UNSET,
         description: "Optional default selection name. Inherits independently of named definitions. Without a default, operations select the whole repository. Adding a selection never chooses a default.",
-        write_surface: ConfigWriteSurface::Selection,
         setter: ConfigSetter::Command {
             path: "selection default",
         },
@@ -473,7 +346,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             effective: EffectiveDefault::Value(ConfigDocValue::String(".")),
         },
         description: "Literal file or directory relative to the repository root. Same-name definitions replace as a whole across layers. An empty definition selects everything.",
-        write_surface: ConfigWriteSurface::Selection,
         setter: ConfigSetter::Command {
             path: "selection add",
         },
@@ -490,7 +362,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         },
         default: ALL_PATHS,
         description: "Include patterns relative to the selected path for sync, pull, fetch, ls-files, status, diff, and push. Any explicit --path, --include, or --exclude replaces the complete configured selection.",
-        write_surface: ConfigWriteSurface::Selection,
         setter: ConfigSetter::Command {
             path: "selection add",
         },
@@ -507,40 +378,10 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         },
         default: EMPTY_LIST,
         description: "Exclude patterns relative to the selected path. Exclusions win. Explicit CLI selection replaces the complete configured selection.",
-        write_surface: ConfigWriteSurface::Selection,
         setter: ConfigSetter::Command {
             path: "selection add",
         },
         examples: &[ConfigDocValue::List(&["tmp/**"])],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::SyncAutoRepair),
-        section: ConfigSection::Sync,
-        value: ConfigValueSpec::Boolean,
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::SyncAutoRepair),
-        },
-        description: "Re-fetch and rematerialize cache objects found corrupted during sync.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Boolean(true)],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::LockShardLevels),
-        section: ConfigSection::Lock,
-        value: ConfigValueSpec::Unsigned {
-            min: Some(0),
-            max: Some(crate::config::MAX_SHARD_LEVELS as u64),
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::LockShardLevels),
-        },
-        description: "Number of hash fan-out directory levels used by the persisted lock.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::Unsigned(2)],
     },
     ConfigFieldSpec {
         path: ConfigPath::ResourceField(ResourceField::MountUrl),
@@ -548,7 +389,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::GitLocation,
         default: UNSET,
         description: "Git repository from which this mount imports tracked rows.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("../models")],
     },
@@ -561,7 +401,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             effective: EffectiveDefault::Derived("repository name from the mount URL"),
         },
         description: "Destination subtree owned by the mount.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("releases/resnet")],
     },
@@ -574,7 +413,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             effective: EffectiveDefault::SameAsPersisted,
         },
         description: "Subtree inside the source repository from which rows are selected.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("exports")],
     },
@@ -587,7 +425,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
             effective: EffectiveDefault::Derived("source repository default branch"),
         },
         description: "Git revision the mount tracks.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("main")],
     },
@@ -597,7 +434,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::String,
         default: UNSET,
         description: "Exact commit resolved from the requested mount revision.",
-        write_surface: ConfigWriteSurface::Automatic,
         setter: ConfigSetter::Automatic {
             description: "resolved automatically by {{command:mount add}} and {{command:mount update}}",
         },
@@ -614,7 +450,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         },
         default: ALL_PATHS,
         description: "Glob patterns selecting source rows relative to the mount path.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::List(&["**/*.onnx"])],
     },
@@ -629,7 +464,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         },
         default: EMPTY_LIST,
         description: "Glob patterns excluded from the mount selection.",
-        write_surface: ConfigWriteSurface::Mount,
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::List(&["tests/**"])],
     },
@@ -639,7 +473,6 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::Path,
         default: UNSET,
         description: "Root-relative tracked-path prefix served by the route.",
-        write_surface: ConfigWriteSurface::Route,
         setter: ConfigSetter::Command { path: "route add" },
         examples: &[ConfigDocValue::String("data/datasets")],
     },
@@ -649,30 +482,8 @@ pub const CONFIG_KEYS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::String,
         default: UNSET,
         description: "Named remote that serves the route's path.",
-        write_surface: ConfigWriteSurface::Route,
         setter: ConfigSetter::Command { path: "route add" },
         examples: &[ConfigDocValue::String("backup")],
-    },
-    ConfigFieldSpec {
-        path: ConfigPath::Setting(SettingKey::GitIgnorePatterns),
-        section: ConfigSection::GitIntegration,
-        value: ConfigValueSpec::List {
-            element: ConfigElementSpec::GitIgnorePattern,
-            empty: EmptyListPolicy::Allowed,
-            ordered: true,
-            unique: false,
-        },
-        default: ConfigDefault {
-            persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Setting(SettingKey::GitIgnorePatterns),
-        },
-        description: "Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.",
-        write_surface: ConfigWriteSurface::Config,
-        setter: CONFIG_SETTER,
-        examples: &[ConfigDocValue::List(&[
-            "*.safetensors",
-            "/artifacts/**/*.bin",
-        ])],
     },
 ];
 
@@ -726,17 +537,15 @@ mod tests {
 
     #[test]
     fn every_key_is_unique() {
-        let keys = CONFIG_KEYS
-            .iter()
+        let keys = config_fields()
             .map(|spec| spec.path.canonical())
             .collect::<HashSet<_>>();
-        assert_eq!(keys.len(), CONFIG_KEYS.len());
+        assert_eq!(keys.len(), config_fields().count());
     }
 
     #[test]
     fn semantic_constants_drive_documented_ranges_and_enums() {
-        let shards = CONFIG_KEYS
-            .iter()
+        let shards = config_fields()
             .find(|spec| spec.path.canonical() == "lock.shard_levels")
             .unwrap();
         assert!(matches!(
@@ -746,8 +555,7 @@ mod tests {
                 max: Some(max)
             } if max == u64::from(crate::config::MAX_SHARD_LEVELS)
         ));
-        let ingest = CONFIG_KEYS
-            .iter()
+        let ingest = config_fields()
             .find(|spec| spec.path.canonical() == "cache.ingest_strategy")
             .unwrap();
         assert!(matches!(
@@ -766,8 +574,7 @@ mod tests {
 
     #[test]
     fn every_persisted_section_and_named_field_is_documented() {
-        let sections = CONFIG_KEYS
-            .iter()
+        let sections = config_fields()
             .map(|spec| spec.section)
             .collect::<HashSet<_>>();
         assert_eq!(
@@ -787,25 +594,22 @@ mod tests {
             "routes.<name>.remote",
         ] {
             assert!(
-                CONFIG_KEYS.iter().any(|spec| spec.path.canonical() == key),
+                config_fields().any(|spec| spec.path.canonical() == key),
                 "missing {key}"
             );
         }
     }
 
     #[test]
-    fn config_command_keys_match_the_schema_and_alias_canonicalizes() {
-        assert_eq!(
-            SettingKey::CANONICAL
-                .into_iter()
-                .map(SettingKey::as_str)
-                .collect::<HashSet<_>>(),
-            CONFIG_KEYS
-                .iter()
-                .filter(|spec| spec.write_surface == ConfigWriteSurface::Config)
-                .map(|spec| spec.path.canonical())
-                .collect::<HashSet<_>>()
-        );
-        assert_eq!(SettingKey::parse("git.exclude_patterns"), None);
+    fn hand_written_rows_describe_only_named_resources() {
+        for spec in RESOURCE_FIELDS {
+            assert!(
+                !matches!(spec.path, ConfigPath::Setting(_))
+                    && !matches!(spec.default.effective, EffectiveDefault::Setting(_))
+                    && spec.setter != ConfigSetter::Command { path: "config" },
+                "{}",
+                spec.path.canonical()
+            );
+        }
     }
 }

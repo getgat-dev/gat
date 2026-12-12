@@ -1,3 +1,5 @@
+use crate::lifecycle::Surface;
+use crate::output::{FileListing, RecordFormat};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gat_core::config::ConfigScope;
 use std::path::PathBuf;
@@ -533,8 +535,8 @@ pub enum Command {
         /// override, then most-specific route, then repository default --
         /// same as `push`/`fetch`; `--remote <name>` ignores routing and
         /// checks every selected path against that one named remote.
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
-        remote: Option<String>,
+        #[arg(long, num_args = 0..=1)]
+        remote: Option<Option<String>>,
 
         #[command(flatten)]
         history: HistoryArgs,
@@ -968,6 +970,76 @@ impl Command {
     pub const fn is_git_entrypoint(&self) -> bool {
         matches!(self, Self::Hook { .. } | Self::MergeDriver { .. })
     }
+
+    /// Where this command finishes an interrupted mount transaction.
+    #[must_use]
+    pub const fn mount_recovery(&self) -> MountRecovery {
+        match self {
+            Self::Add { .. }
+            | Self::Rm { .. }
+            | Self::Mv { .. }
+            | Self::Status { .. }
+            | Self::Push { .. }
+            | Self::Fetch { .. }
+            | Self::Pull { .. }
+            | Self::Sync { .. }
+            | Self::Hook { .. }
+            | Self::Diff { rev2: None, .. } => MountRecovery::AtAcquisition,
+            Self::Init { .. }
+            | Self::Remote { .. }
+            | Self::Selection { .. }
+            | Self::Config { .. }
+            | Self::Diff { rev2: Some(_), .. }
+            | Self::LsFiles { .. }
+            | Self::Gc { .. }
+            | Self::Mount { .. }
+            | Self::Route { .. } => MountRecovery::Upfront,
+            Self::System { .. } | Self::MergeDriver { .. } => MountRecovery::Never,
+        }
+    }
+
+    /// The lifecycle surface this command's dispatch observes. The lifecycle
+    /// registry decides whether it warrants a notice.
+    #[must_use]
+    pub const fn lifecycle_surface(&self) -> Surface<'static> {
+        Surface::Command(match self {
+            Self::Init { .. } => "init",
+            Self::Add { .. } => "add",
+            Self::Rm { .. } => "rm",
+            Self::Remote { .. } => "remote",
+            Self::Selection { .. } => "selection",
+            Self::Config { .. } => "config",
+            Self::Status { .. } => "status",
+            Self::Diff { .. } => "diff",
+            Self::LsFiles { .. } => "ls-files",
+            Self::Push { .. } => "push",
+            Self::Fetch { .. } => "fetch",
+            Self::Pull { .. } => "pull",
+            Self::Gc { .. } => "gc",
+            Self::Sync { .. } => "sync",
+            Self::System { .. } => "system",
+            Self::Hook { .. } => "hook",
+            Self::MergeDriver { .. } => "merge-driver",
+            Self::Mv { .. } => "mv",
+            Self::Mount { .. } => "mount",
+            Self::Route { .. } => "route",
+        })
+    }
+}
+
+/// Where a command finishes a mount transaction that an interrupted
+/// invocation left pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountRecovery {
+    /// Dispatch recovers before running the command.
+    Upfront,
+    /// The command's acquisition barrier recovers under the same repository
+    /// lock that captures its configuration and state.
+    AtAcquisition,
+    /// The command must not recover: system repair must see an interrupted
+    /// reshape before anything else touches the lock, and the Git merge
+    /// driver works only on the files Git hands it.
+    Never,
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -1006,6 +1078,19 @@ pub enum ListFormat {
     Raw,
     /// Every file as a JSON Lines object with `path` and `oid`
     Jsonl,
+}
+
+impl ListFormat {
+    /// An empty listing in this format; a report is bounded unless
+    /// `full_output`.
+    #[must_use]
+    pub const fn listing(self, full_output: bool) -> FileListing {
+        match self {
+            Self::Default => FileListing::report(full_output),
+            Self::Raw => FileListing::records(RecordFormat::Raw),
+            Self::Jsonl => FileListing::records(RecordFormat::Jsonl),
+        }
+    }
 }
 
 /// Which `gat system` maintenance domain to target. `all` (or omitting the
@@ -2446,6 +2531,72 @@ mod tests {
         );
     }
 
+    /// One invocation of every command, named by its first argument.
+    const EVERY_COMMAND: [&[&str]; 20] = [
+        &["init"],
+        &["add", "a.bin"],
+        &["rm", "a.bin"],
+        &["remote", "list"],
+        &["selection", "list"],
+        &["config", "cache.location"],
+        &["status"],
+        &["diff"],
+        &["ls-files"],
+        &["push"],
+        &["fetch"],
+        &["pull"],
+        &["gc"],
+        &["sync"],
+        &["system", "inspect"],
+        &["hook", "post-checkout"],
+        &["merge-driver", "O", "A", "B"],
+        &["mv", "a.bin", "b.bin"],
+        &["mount", "list"],
+        &["route", "list"],
+    ];
+
+    #[test]
+    fn every_command_observes_the_lifecycle_surface_named_like_its_subcommand() {
+        let root = Cli::command();
+        assert_eq!(
+            root.get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+                .count(),
+            EVERY_COMMAND.len()
+        );
+        for args in EVERY_COMMAND {
+            assert!(root.find_subcommand(args[0]).is_some(), "{args:?}");
+            assert_eq!(
+                parse(args).command.lifecycle_surface(),
+                Surface::Command(args[0]),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse(&["ls"]).command.lifecycle_surface(),
+            Surface::Command("ls-files")
+        );
+    }
+
+    #[test]
+    fn only_commands_without_an_acquisition_barrier_recover_mounts_upfront() {
+        for (args, expected) in [
+            (&["status"][..], MountRecovery::AtAcquisition),
+            (&["status", "--remote"], MountRecovery::AtAcquisition),
+            (&["diff"], MountRecovery::AtAcquisition),
+            (&["diff", "HEAD~1"], MountRecovery::AtAcquisition),
+            (&["diff", "HEAD~1", "HEAD"], MountRecovery::Upfront),
+            (&["ls-files"], MountRecovery::Upfront),
+            (&["push"], MountRecovery::AtAcquisition),
+            (&["hook", "post-merge"], MountRecovery::AtAcquisition),
+            (&["mount", "list"], MountRecovery::Upfront),
+            (&["system", "repair"], MountRecovery::Never),
+            (&["merge-driver", "O", "A", "B"], MountRecovery::Never),
+        ] {
+            assert_eq!(parse(args).command.mount_recovery(), expected, "{args:?}");
+        }
+    }
+
     #[test]
     fn git_entrypoints_are_exactly_hook_and_merge_driver() {
         for (args, expected) in [
@@ -2863,9 +3014,15 @@ mod tests {
         else {
             panic!("expected Status");
         };
-        assert_eq!(remote, Some(String::new()));
+        assert_eq!(remote, Some(None));
         assert!(history.rev.is_empty());
         assert!(!history.branches);
+
+        let cli = parse(&["status", "--remote", ""]);
+        let Command::Status { remote, .. } = cli.command else {
+            panic!("expected Status");
+        };
+        assert_eq!(remote, Some(Some(String::new())));
     }
 
     #[test]
@@ -2877,7 +3034,7 @@ mod tests {
         else {
             panic!("expected Status");
         };
-        assert_eq!(remote, Some("backup".to_string()));
+        assert_eq!(remote, Some(Some("backup".to_string())));
         assert_eq!(history.rev, vec!["HEAD~1"]);
     }
 

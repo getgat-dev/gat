@@ -312,7 +312,7 @@ pub(crate) fn persist_finalized_with_proof(
 /// Best-effort `fsync` of a directory's own metadata (as opposed to a
 /// file's contents), so a rename into/out of `dir` -- e.g. `gat.lock`
 /// reshape's transaction-record publish and its two commit renames (see
-/// `crate::LockStore::publish_repository`) -- survives a power
+/// `crate::LockStore::publish_complete_with_evidence`) -- survives a power
 /// loss, not just an ordinary process kill (which a completed `rename(2)`
 /// already survives on its own). Silently a no-op wherever directory
 /// `fsync` either isn't meaningful (Windows) or fails (e.g. `dir` no

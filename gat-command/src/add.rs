@@ -201,13 +201,7 @@ fn add_with_limits(
                             {
                                 return Err(AddError::IgnoredByGit { path: path.clone() });
                             }
-                            context.queue_candidate(
-                                AddCandidate {
-                                    path: path.clone(),
-                                    desired_oid: None,
-                                },
-                                true,
-                            )?;
+                            context.queue_candidate(AddCandidate::new(path.clone()), true)?;
                         }
                         EntryKind::Other => {
                             return Err(AddError::UnsupportedFileType { path: path.clone() });
@@ -298,12 +292,12 @@ impl AddContext<'_, '_, '_, '_> {
     }
 
     fn queue_candidate(&mut self, candidate: AddCandidate, show_path: bool) -> Result<bool> {
-        if !self.seen.insert(candidate.path.clone()) {
+        if !self.seen.insert(candidate.path().clone()) {
             return Ok(false);
         }
         if show_path {
             self.rows.push(AddedRow {
-                path: GatSubpath::Path(candidate.path.clone()),
+                path: GatSubpath::Path(candidate.path().clone()),
                 file_count: None,
             });
         }
@@ -443,7 +437,7 @@ fn process_candidates(
     // Check ownership for the whole selector before any of its candidates
     // can trigger a hashing window.
     for candidate in &candidates {
-        assert_root_owned(policy, &candidate.path)?;
+        assert_root_owned(policy, candidate.path())?;
     }
     let mut count = 0;
     for candidate in candidates {

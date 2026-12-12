@@ -1,7 +1,7 @@
 //! Pull, sync, and Git-hook reconciliation orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use gat_core::history::HistorySelection;
+use super::transfer::TransferRequest;
 use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
@@ -31,17 +31,6 @@ pub struct SyncRequest {
     pub remote: Option<RemoteName>,
     pub rematerialize: bool,
 }
-
-#[derive(Clone, Debug)]
-pub struct PullRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
-    pub remote: Option<RemoteName>,
-    pub history: Option<HistorySelection>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HookRequest;
 
 /// Report of a completed reconciliation attempt, including any unresolved paths.
 /// Execution failures are returned separately as [`SyncError`].
@@ -124,7 +113,7 @@ pub fn sync(
 
 pub fn pull(
     repo: &Repository,
-    request: PullRequest,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     let desired = DesiredOperation::acquire(repo, progress)?;
@@ -133,18 +122,19 @@ pub fn pull(
 
 pub fn pull_with_desired_operation(
     mut desired: DesiredOperation<'_>,
-    request: PullRequest,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), desired.operation().config())?;
-    let fetched = super::fetch::fetch_with_desired_operation(
+    let fetched = super::fetch::fetch_selected(
         &mut desired,
-        super::FetchRequest {
-            selection: Some(&selection),
-            remote: request.remote.as_ref(),
-            source: super::FetchSource::CurrentAndHistory(request.history.as_ref()),
-        },
+        &selection,
+        request.remote.as_ref(),
+        request.history.as_ref().map_or(
+            super::fetch::FetchStates::Current,
+            super::fetch::FetchStates::CurrentAndHistory,
+        ),
         progress,
     )?;
     let mut operation = desired.finish_selection();
@@ -183,11 +173,7 @@ pub fn sync_with_operation(
 /// and published by one more pass. Remote failures do not fail the hook;
 /// whatever stays missing is reported. Local failures, such as a cache that
 /// cannot be written, are returned.
-pub fn hook(
-    repo: &Repository,
-    _request: HookRequest,
-    progress: &dyn ProgressReporter,
-) -> Result<SyncOutcome, SyncError> {
+pub fn hook(repo: &Repository, progress: &dyn ProgressReporter) -> Result<SyncOutcome, SyncError> {
     let mut operation = DesiredOperation::acquire(repo, progress)?.finish_selection();
     let config = operation.config();
     let ResolvedSelection { selection, scope } = selection::resolve(None, config)?;
@@ -206,7 +192,7 @@ fn resolve_policy(
     trust_state: bool,
     rematerialize: bool,
 ) -> ReconciliationPolicy {
-    if !rematerialize && (trust_state || config.sync.trust_state == Some(true)) {
+    if !rematerialize && (trust_state || config.sync.trust_state()) {
         ReconciliationPolicy::TrustState
     } else {
         ReconciliationPolicy::Validate { rematerialize }

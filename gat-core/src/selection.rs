@@ -85,16 +85,15 @@ impl Selection {
         self.filter.include_globs()
     }
 
-    /// Whether this selection's include/exclude filter is unrestricted
-    /// (no glob patterns at all), independent of its scope -- lets a
-    /// caller distinguish "a plain scope path/subtree" from "a
-    /// glob-filtered selection" without re-deriving the filter itself
-    /// (e.g. deciding whether a `--path` scope also names a single exact
-    /// candidate row, which only holds when no include/exclude glob is in
-    /// play).
+    /// The scope path when no include/exclude glob narrows it, so the scope
+    /// alone decides which rows are selected.
     #[must_use]
-    pub const fn has_no_glob_filter(&self) -> bool {
-        self.filter.is_unrestricted()
+    pub const fn exact_scope_path(&self) -> Option<&crate::lexical_path::GatPath> {
+        if self.filter.is_unrestricted() {
+            self.scope_path()
+        } else {
+            None
+        }
     }
 
     /// Whether `candidate` (a canonical, root-relative tracked path) is

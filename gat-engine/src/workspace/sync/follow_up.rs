@@ -3,10 +3,9 @@
 //! missing or corrupted are decided again, so its cost follows what stayed
 //! unresolved rather than the selection.
 
-use super::{Result, SyncOptions, SyncOutcome, execute, plan, set_phase};
+use super::{Result, SyncOptions, SyncOutcome, plan, set_phase};
 use gat_core::lexical_path::GatPath;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
-use gat_io::StateStore;
 
 /// Re-decides every path `first` reported missing or corrupted, from the
 /// current cache and working tree, and returns one outcome for both passes.
@@ -56,32 +55,13 @@ pub fn sync_unresolved(
     let mut store = super::open_revalidated_store(&guard, progress)?;
 
     let (repo, snapshot, session) = guard.operation_mut().split_for_sync();
-    let cache_root = snapshot.cache_root();
-    let mode = snapshot.materialization_strategy();
     let merge_window = session.limits().sync.merge_window;
     let policy = opts.policy.for_ledger(store.validation_required());
 
     set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-    // As in a full pass, the sink writes through a second connection while
-    // `store` serves the desired rows.
-    let mut write_store = StateStore::open(repo.layout())?;
-    let retried = session
-        .cache_session_mut()
-        .sync_scoped_cache(cache_root, |cache| {
-            execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, opts.force).run(
-                |sink| {
-                    plan::plan_paths_into_sink(
-                        repo,
-                        cache,
-                        &store,
-                        &paths,
-                        policy,
-                        merge_window,
-                        sink,
-                    )
-                },
-            )
-        })?;
+    let retried = super::execute_plan(repo, snapshot, session, opts.force, |cache, sink| {
+        plan::plan_paths_into_sink(repo, cache, &store, &paths, policy, merge_window, sink)
+    })?;
     let outcome = merged(first, retried);
     super::trust_proven_ledger(opts, &outcome, &mut store)?;
     Ok(outcome)
@@ -116,6 +96,7 @@ mod tests {
     use crate::workspace::sync::test_fixtures::track;
     use crate::workspace::sync::{Obstruction, ReconciliationPolicy, sync_from_snapshot};
     use gat_core::oid::Oid;
+    use gat_io::StateStore;
 
     const UNCHANGED_FILES: usize = 40;
 

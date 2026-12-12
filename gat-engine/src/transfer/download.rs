@@ -19,17 +19,13 @@
 
 use super::failure::{BatchFailure, LowestFailure, Severity};
 use super::in_flight::InFlight;
-use super::receive::{ReceiveObject, WorkerError, receive};
+use super::receive::{ReceiveObject, Received, WorkerError, start_receives};
 use super::spawned::Spawned;
 use super::{ReceiveError, Routing, TransferServices};
 use crate::ProgressUpdates;
-use crate::remote_catalog::RemoteId;
 use crate::remote_executor::TransferQueue;
-use crate::remote_session::RemoteSessionError;
 use gat_core::progress::ProgressActivity;
 use gat_io::{CachePublication, CacheWriter, ObjectVerification, RemoteClient};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// Objects verified against the cache together while downloads run or wait,
 /// so later cache misses join them soon; see the module documentation.
@@ -40,8 +36,6 @@ const ACTIVE_VERIFY_BATCH: usize = 128;
 pub struct DownloadOutcome {
     pub downloaded: usize,
 }
-
-type Received = (usize, Result<CachePublication, WorkerError>);
 
 /// Streams objects into one download pipeline through an operation's shared
 /// cache, remote session and remote executor. Objects the cache already holds
@@ -76,9 +70,6 @@ type Received = (usize, Result<CachePublication, WorkerError>);
 pub struct Downloader<'op> {
     services: TransferServices<'op>,
     cache_writer: CacheWriter,
-    /// Remotes opened on first use, including a failed open, which every
-    /// later object of that remote reuses.
-    clients: BTreeMap<RemoteId, Result<RemoteClient, Arc<RemoteSessionError>>>,
     in_flight: InFlight<ReceiveObject, ()>,
     /// Admitted indices awaiting cache verification, in input order. It is
     /// always verified whole and in order, so misses reach each remote's
@@ -98,7 +89,6 @@ impl<'op> Downloader<'op> {
         Self {
             cache_writer: services.cache_root.writer(),
             services,
-            clients: BTreeMap::new(),
             in_flight: InFlight::default(),
             unverified: Vec::new(),
             queue: TransferQueue::default(),
@@ -202,7 +192,7 @@ impl<'op> Downloader<'op> {
                 // coordinator and admission never refuses work while nothing
                 // is held, so with nothing running every queued download was
                 // just started or cancelled.
-                debug_assert!(self.queue.is_empty(), "an idle downloader queues nothing");
+                assert!(self.queue.is_empty(), "an idle downloader queues nothing");
                 break;
             }
             if !self.stopping() && self.in_flight.len() <= keep {
@@ -219,37 +209,22 @@ impl<'op> Downloader<'op> {
         }
     }
 
-    /// Cancels queued downloads after cancellation, and otherwise starts
-    /// every download admission allows.
+    /// Fails queued downloads as cancelled after cancellation, and otherwise
+    /// starts every download admission allows.
     fn start_downloads(&mut self) {
-        let executor = self.services.remote_executor;
-        if executor.is_cancelled() {
-            for (index, _) in self.queue.cancel(executor) {
-                self.record_error(index, ReceiveError::Cancelled);
-            }
-            return;
-        }
         let frontier = self.error.frontier().unwrap_or(usize::MAX);
-        let cache_writer = &self.cache_writer;
-        let spawned = &mut self.spawned;
         let objects = &self.in_flight;
-        self.queue.admit(
-            executor,
+        let cancelled = start_receives(
+            &mut self.queue,
+            self.services.remote_executor,
             frontier,
-            |_, client| client.download_buffer_bytes(),
-            |index, client, lease| {
-                let oid = objects.get(index).oid;
-                let cache_writer = cache_writer.clone();
-                let executor = executor.clone();
-                spawned.spawn(async move {
-                    let result = {
-                        let _lease = lease;
-                        receive(&executor, client, cache_writer, oid).await
-                    };
-                    (index, result)
-                });
-            },
+            &self.cache_writer,
+            |index| objects.get(index).oid,
+            &mut self.spawned,
         );
+        for index in cancelled {
+            self.record_error(index, ReceiveError::Cancelled);
+        }
     }
 
     /// Whether pending objects should be verified now; see the module
@@ -327,23 +302,14 @@ impl<'op> Downloader<'op> {
         }
         let object = self.in_flight.get(index);
         let id = object.remote.id();
-        let services = &mut self.services;
-        let progress = &self.progress;
-        let opened = self.clients.entry(id).or_insert_with(|| {
-            services
-                .remotes
-                .open_handle(services.remotes_catalog, id, Some(progress.task()))
-                .map(|handle| handle.client().clone())
-                .map_err(Arc::new)
-        });
-        match opened {
-            Ok(client) => self.queue.push(id, index, client.clone()),
+        match self.services.open_remote(id, self.progress.task()) {
+            Ok(client) => self.queue.push(id, index, client),
             Err(source) => {
                 let error = ReceiveError::remote_open(
                     self.services.remotes_catalog,
                     self.services.policy,
                     object,
-                    Arc::clone(source),
+                    source,
                 );
                 self.record_error(index, error);
             }

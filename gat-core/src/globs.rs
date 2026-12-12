@@ -45,7 +45,7 @@ pub(crate) const GLOB_METACHARACTERS: [char; 3] = ['*', '?', '['];
 /// Whether a normalized path argument contains glob metacharacters, making it
 /// a wildcard selector rather than a literal path.
 #[must_use]
-pub fn has_glob_metacharacters(s: &str) -> bool {
+pub(crate) fn has_glob_metacharacters(s: &str) -> bool {
     s.contains(GLOB_METACHARACTERS)
 }
 

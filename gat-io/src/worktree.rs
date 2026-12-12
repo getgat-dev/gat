@@ -120,7 +120,6 @@ impl<'root> WorktreeClient<'root> {
         &self,
         cache: &crate::CacheClient,
         prior: &crate::MaterializedRow,
-        trust_state: bool,
     ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
         file_status(
             self.root,
@@ -128,7 +127,6 @@ impl<'root> WorktreeClient<'root> {
             prior.path(),
             &prior.oid(),
             prior.proof(),
-            trust_state,
         )
     }
 
@@ -137,16 +135,8 @@ impl<'root> WorktreeClient<'root> {
         cache: &crate::CacheClient,
         path: &GatPath,
         expected: &Oid,
-        trust_state: bool,
     ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-        file_status(
-            self.root,
-            cache.objects_dir(),
-            path,
-            expected,
-            None,
-            trust_state,
-        )
+        file_status(self.root, cache.objects_dir(), path, expected, None)
     }
 
     /// Publish a privately prepared representation. Failures preserve the
@@ -802,11 +792,7 @@ fn file_status(
     path: &GatPath,
     expected: &Oid,
     prior_proof: Option<&StatProof>,
-    trust_state: bool,
 ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-    if trust_state {
-        return Ok(WorktreeFileStatus::matches(None));
-    }
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_status_probe();
 
@@ -957,8 +943,9 @@ pub enum WorktreeMutationError {
 
 /// Build privately beside the destination, then publish with one rename.
 /// Failed strategies can clean up only staged files, never existing user data.
-/// A directory at the destination or a non-directory ancestor is reported as
-/// an obstruction before anything is staged.
+/// A non-directory ancestor is reported as an obstruction before anything is
+/// staged; a directory at the destination is detected only when publishing
+/// fails, keeping the common case free of an extra `lstat`.
 fn materialize(
     root: &Path,
     objects_dir: &Path,
@@ -971,9 +958,6 @@ fn materialize(
     if ancestry == Ancestry::Obstructed {
         return Ok(Err(Obstruction::Ancestor));
     }
-    if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(Err(Obstruction::Directory));
-    }
     let parent = dest.parent().expect("repository-relative file path");
     if ancestry == Ancestry::Missing {
         std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
@@ -983,14 +967,19 @@ fn materialize(
         })?;
     }
     let object = cache::object::cache_path_oid(objects_dir, oid);
-    stage(parent, &object, strategy, path)?
-        .persist(&dest)
-        .map_err(|error| WorktreeMutationError::Io {
+    match stage(parent, &object, strategy, path)?.persist(&dest) {
+        Ok(()) => Ok(Ok(observe_regular_file_no_follow(&dest))),
+        // The failed persist hands back the staged path, which is removed when
+        // dropped here.
+        Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
+            Ok(Err(Obstruction::Directory))
+        }
+        Err(error) => Err(WorktreeMutationError::Io {
             operation: "publishing",
             path: path.to_string(),
             source: error.error,
-        })?;
-    Ok(Ok(observe_regular_file_no_follow(&dest)))
+        }),
+    }
 }
 
 /// Create `object`'s representation under a fresh private name in `parent`.
@@ -1406,7 +1395,7 @@ mod tests {
             cache.path(),
             &path("nested/file.bin"),
             &oid,
-            &"copy".parse().unwrap(),
+            &MaterializationMode::Copy.into(),
         )
         .unwrap()
         .unwrap();
@@ -1478,7 +1467,7 @@ mod tests {
                     cache.path(),
                     &path("file.bin"),
                     &missing,
-                    &"copy".parse().unwrap()
+                    &MaterializationMode::Copy.into()
                 )
                 .is_err()
             );
@@ -1489,7 +1478,7 @@ mod tests {
                 cache.path(),
                 &path("file.bin"),
                 &oid,
-                &"copy".parse().unwrap(),
+                &MaterializationMode::Copy.into(),
             )
             .unwrap()
             .unwrap();
@@ -1514,7 +1503,14 @@ mod tests {
 
     #[test]
     fn a_directory_destination_is_an_obstruction_that_stays_intact() {
-        for populated in [false, true] {
+        for (mode, populated) in [
+            MaterializationMode::Copy,
+            MaterializationMode::Hardlink,
+            MaterializationMode::Symlink,
+        ]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+        {
             let root = tempfile::tempdir().unwrap();
             let cache = tempfile::tempdir().unwrap();
             let destination = root.path().join("file.bin");
@@ -1523,16 +1519,19 @@ mod tests {
                 std::fs::write(destination.join("child"), b"user data").unwrap();
             }
             let oid = cached_object(cache.path(), b"new content");
-            assert!(matches!(
-                materialize(
-                    root.path(),
-                    cache.path(),
-                    &path("file.bin"),
-                    &oid,
-                    &"copy".parse().unwrap()
+            assert!(
+                matches!(
+                    materialize(
+                        root.path(),
+                        cache.path(),
+                        &path("file.bin"),
+                        &oid,
+                        &mode.into()
+                    ),
+                    Ok(Err(Obstruction::Directory))
                 ),
-                Ok(Err(Obstruction::Directory))
-            ));
+                "{mode}"
+            );
             assert!(destination.is_dir());
             if populated {
                 assert_eq!(
@@ -1555,8 +1554,7 @@ mod tests {
             let cache = tempfile::tempdir().unwrap();
             let oid = cached_object(cache.path(), b"new content");
             let object = cache::object::cache_path_oid(cache.path(), &oid);
-            // A directory that appears after the obstruction check makes the
-            // publishing rename fail.
+            // A directory at the destination makes the publishing rename fail.
             let destination = root.path().join("file.bin");
             std::fs::create_dir(&destination).unwrap();
             std::fs::write(destination.join("child"), b"user data").unwrap();
@@ -1631,7 +1629,7 @@ mod tests {
                     cache.path(),
                     &path(nested),
                     &oid,
-                    &"copy".parse().unwrap()
+                    &MaterializationMode::Copy.into()
                 ),
                 Ok(Err(Obstruction::Ancestor))
             ));
@@ -1820,8 +1818,7 @@ mod tests {
         std::fs::create_dir(root.path().join("directory")).unwrap();
         std::fs::write(root.path().join("file"), b"payload").unwrap();
         for absent in ["missing", "directory", "file/nested", "file/nested/deeper"] {
-            let status =
-                file_status(root.path(), cache.path(), &path(absent), &oid, None, false).unwrap();
+            let status = file_status(root.path(), cache.path(), &path(absent), &oid, None).unwrap();
             assert_eq!(status.kind(), WorktreeStatusKind::Absent, "{absent}");
         }
     }

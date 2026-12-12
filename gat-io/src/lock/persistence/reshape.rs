@@ -112,7 +112,7 @@ fn prepare_and_commit_first_rename(
     // 1. Stage the complete destination outside the live path.
     match target_shape {
         OnDiskShape::Flat => save_file_atomic(lock, &staging_path)?,
-        OnDiskShape::Sharded(levels) => save_sharded(lock, &staging_path, levels, false)?,
+        OnDiskShape::Sharded(levels) => save_sharded(lock, &staging_path, levels)?,
     }
 
     // 2. Validate before ever touching the live path: staged shape
@@ -424,7 +424,8 @@ fn cleanup_completed_txn_dir(root: &Path, txn_dir: &Path, live_valid: bool) -> R
 mod tests {
     use super::*;
     use crate::lock::Entry;
-    use crate::lock::persistence::{load, save};
+    use crate::lock::persistence::load;
+    use crate::lock::persistence::tests::save;
 
     fn sample_lock() -> Lock {
         let mut lock = Lock::default();
@@ -742,13 +743,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
 
         cleanup_completed_reshape(tmp.path()).unwrap();
 
@@ -783,13 +778,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
         assert!(!tmp.path().join("gat.lock").exists());
 
@@ -832,13 +821,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
         std::fs::rename(&staging_path, tmp.path().join("gat.lock")).unwrap();
 
@@ -897,13 +880,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
 
         // Neither `on_disk_shape` nor `load` may silently repair
@@ -952,13 +929,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
         // Simulate a crash right after the first commit rename: the
         // live path is missing, exactly the window the refresh path
         // must never mistake for "nothing tracked".
@@ -1066,13 +1037,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
-            &lock,
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-            false,
-        )
-        .unwrap();
+        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
         let live_path = tmp.path().join("gat.lock");
         // Reproduce the crash window: first commit rename already ran
         // (old flat file moved aside to `backup_path`), second commit

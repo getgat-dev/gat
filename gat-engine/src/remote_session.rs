@@ -1,30 +1,11 @@
-//! Coordinator-owned, operation-scoped remote lifecycle.
+//! Operation-scoped remote lifecycle.
 //!
-//! A [`RemoteSession`] is a lazily populated, operation-scoped cache of opaque
-//! remote clients, keyed by resolved remote name. Constructing one opens no
-//! client; each remote a command actually uses initializes at most one
-//! client for the whole operation, reused across every push/fetch/pull/
-//! repair obligation routed to it. Network clients are returned only after a
-//! bounded readiness check succeeds; failures are shared and cached too.
-//!
-//! Operator initialization is coordinator-owned: a transfer coordinator
-//! (the single thread driving `push`, `fetch`, `repair` or
-//! `status --remote`) calls
-//! [`RemoteSession::open`] (directly, or via [`RemoteSession::open_handle`])
-//! for every distinct remote id its jobs will need, *before*
-//! dispatching any of those jobs to the [`super::remote_executor::RemoteExecutor`].
-//! Worker closures only ever receive an already-open opaque client and
-//! perform data-plane I/O with it -- they never call [`RemoteSession::open`]
-//! themselves and so never race to initialize a remote. This coordinator-owns-init
-//! contract is enforced by the type system: every opening method takes
-//! `&mut self`, so only
-//! the coordinator holding `&mut RemoteSession`/`&mut Session`/`&mut
-//! Operation` can call them at all -- a worker closure that only ever
-//! receives `&RemoteSession` (or, in practice, an already-built
-//! `RemoteHandle`) has no way to construct or open one. The operator pool
-//! itself is a plain, uncontended `HashMap` rather than a `Mutex<HashMap<..>>`:
-//! there is no concurrent access to synchronize against because opening
-//! genuinely requires exclusive coordinator access.
+//! A [`RemoteSession`] lazily opens at most one client per remote for the
+//! whole operation and remembers every outcome, a failure included. Network
+//! clients are returned only after a bounded readiness check succeeds.
+//! Opening takes `&mut self`, so only the coordinator holding the session
+//! opens remotes, before it dispatches work; workers only receive opened
+//! clients.
 
 use super::remote_catalog::{RemoteCatalog, RemoteId};
 use gat_core::progress::{ProgressActivity, ProgressHandle};
@@ -77,30 +58,17 @@ impl std::error::Error for RemoteSessionError {
 
 type Result<T> = std::result::Result<T, RemoteSessionError>;
 
-/// An already-open remote, ready for worker-side data-plane I/O. It
-/// consolidates the operator and id. Always produced by
-/// [`RemoteSession::open_handle`] on
-/// the coordinator thread, before any job referencing it is dispatched to
-/// the [`super::remote_executor::RemoteExecutor`] -- workers only ever
-/// clone/read a `RemoteHandle`, never open one themselves.
-///
-/// Structural guarantee: worker code cannot
-/// initialize remotes. `RemoteHandle` has no method that opens/builds an
-/// operator -- only [`RemoteSession::open`]/[`RemoteSession::open_handle`]
-/// do, and both require `&mut RemoteSession`. A worker closure passed to
-/// [`super::remote_executor::RemoteExecutor`] receives only `&RemoteHandle`,
-/// never `&mut RemoteSession`, so there is no path from worker code to remote
-/// initialization -- a compile error, not a runtime check, if attempted.
+/// A test fixture bundling an opened client with the remote identity that
+/// keys its admission.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteHandle {
     id: RemoteId,
     client: gat_io::RemoteClient,
 }
 
+#[cfg(test)]
 impl RemoteHandle {
-    /// The remote's identity in the catalog this handle was opened against.
-    /// [`super::remote_executor::RemoteExecutor`] keys per-remote admission
-    /// off it, so scheduling and I/O always agree on the remote.
     pub(crate) const fn id(&self) -> RemoteId {
         self.id
     }
@@ -110,19 +78,11 @@ impl RemoteHandle {
     }
 }
 
-/// Coordinator-owned, operation-scoped cache of remote operators. Carries
-/// no remote configuration of its own: every
-/// open resolves the remote's URL through the caller-supplied
-/// [`RemoteCatalog`] (the operation's one authoritative remote-config
-/// source, compiled once onto [`super::snapshot::Snapshot`]) instead of
-/// cloning and maintaining an independent `RemotesConfig`. Opening
-/// requires `&mut self`: only the coordinator
-/// holding exclusive access can initialize an operator, so no synchronization
-/// is needed. The common first remote is retained inline; a `HashMap` is
-/// allocated only if the operation opens a second distinct remote.
+/// Operation-scoped clients by remote. Every open resolves the remote's URL
+/// through the caller's [`RemoteCatalog`], the operation's one remote
+/// configuration authority.
 pub(crate) struct RemoteSession {
-    first: Option<(RemoteId, Result<gat_io::RemoteClient>)>,
-    additional: HashMap<RemoteId, Result<gat_io::RemoteClient>>,
+    clients: HashMap<RemoteId, Result<gat_io::RemoteClient>>,
     request_budget: gat_io::RemoteRequestBudget,
     resolver: gat_io::TemplateResolver,
     options: gat_core::settings::NetworkOptions,
@@ -155,8 +115,7 @@ impl RemoteSession {
         options: gat_core::settings::NetworkOptions,
     ) -> Self {
         Self {
-            first: None,
-            additional: HashMap::new(),
+            clients: HashMap::new(),
             request_budget,
             resolver,
             options,
@@ -164,13 +123,12 @@ impl RemoteSession {
     }
 
     /// Opens (or reuses) the client for the already-resolved remote `id`.
-    /// Only the coordinator holding `&mut self` can open, before dispatching
-    /// work that uses the remote. The endpoint is derived from `catalog`, so
-    /// a caller cannot pair one remote's id with another remote's URL.
+    /// The endpoint is derived from `catalog`, so a caller cannot pair one
+    /// remote's id with another remote's URL.
     ///
     /// # Errors
     /// Returns [`RemoteSessionError::Identity`] for an id minted by another
-    /// catalog, or the (cached) open or readiness failure for this remote.
+    /// catalog, or the (remembered) open or readiness failure for this remote.
     pub(crate) fn open(
         &mut self,
         catalog: &RemoteCatalog,
@@ -188,27 +146,16 @@ impl RemoteSession {
         id: RemoteId,
         initialize: impl FnOnce(&Self) -> Result<gat_io::RemoteClient>,
     ) -> Result<gat_io::RemoteClient> {
-        if let Some((first_id, client)) = &self.first {
-            if *first_id == id {
-                return client.clone();
-            }
-            if let Some(client) = self.additional.get(&id) {
-                return client.clone();
-            }
-            let built = initialize(self);
-            self.additional.insert(id, built.clone());
-            return built;
+        if let Some(opened) = self.clients.get(&id) {
+            return opened.clone();
         }
-
-        let built = initialize(self);
-        self.first = Some((id, built.clone()));
-        built
+        let opened = initialize(self);
+        self.clients.insert(id, opened.clone());
+        opened
     }
 
-    /// [`Self::open`], bundled with `id` into the [`RemoteHandle`] workers use.
-    ///
-    /// # Errors
-    /// Fails exactly like [`Self::open`].
+    /// [`Self::open`], bundled with `id`.
+    #[cfg(test)]
     pub(crate) fn open_handle(
         &mut self,
         catalog: &RemoteCatalog,
@@ -456,11 +403,6 @@ mod tests {
         let _ = pool.open_handle(&catalog, a_id, None).unwrap();
         let default_id = catalog.resolve(None).unwrap();
         let _ = pool.open(&catalog, default_id, None).unwrap();
-        assert_eq!(
-            pool.additional.capacity(),
-            0,
-            "the common single-remote operation must not allocate a hash table"
-        );
         let after = test_support::remote_opens();
         assert_eq!(
             after - before,

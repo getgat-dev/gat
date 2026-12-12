@@ -36,8 +36,8 @@ pub use gat_core::lifecycle::{
 pub const EXPERIMENTAL_COMMAND_HELP_PREFIX: &str = "Experimental: ";
 
 /// Builds a `const` [`FeatureSpec`], reducing the repeated `None`
-/// boilerplate for the (usually absent) `replacement`/`note`
-/// fields to named, optional arguments. Deliberately just a data-literal
+/// boilerplate for the (usually absent) `note` field to a named, optional
+/// argument. Deliberately just a data-literal
 /// shorthand -- it doesn't generate any CLI/config *implementation*,
 /// only the static description table below.
 macro_rules! feature_spec {
@@ -45,7 +45,6 @@ macro_rules! feature_spec {
         surface: $surface:expr,
         subject: $subject:expr,
         status: $status:expr
-        $(, replacement: $replacement:expr)?
         $(, note: $note:expr)?
         $(,)?
     ) => {
@@ -53,7 +52,6 @@ macro_rules! feature_spec {
             surface: $surface,
             subject: $subject,
             status: $status,
-            replacement: feature_spec!(@opt $($replacement)?),
             note: feature_spec!(@opt $($note)?),
         }
     };
@@ -122,9 +120,8 @@ pub const REGISTRY: &[FeatureSpec] = &[
         subject: "`cache.ingest_strategy=hybrid`",
         status: Status::Experimental,
     ),
-    // `safe` is the stable default, not a semantic replacement for
-    // `mmap`; keep this factual
-    // rather than implying a drop-in migration.
+    // `safe` is the stable default, not a semantic successor to `mmap`;
+    // keep this factual rather than implying a drop-in migration.
     feature_spec!(
         surface: Surface::ConfigValue {
             key: "cache.ingest_strategy",
@@ -133,15 +130,6 @@ pub const REGISTRY: &[FeatureSpec] = &[
         subject: "`cache.ingest_strategy=mmap`",
         status: Status::Deprecated,
         note: "`safe` is the stable default.",
-    ),
-    feature_spec!(
-        surface: Surface::ConfigAlias {
-            canonical: "git.ignore_patterns",
-            alias: "git.exclude_patterns",
-        },
-        subject: "`git.exclude_patterns`",
-        status: Status::Deprecated,
-        replacement: "git.ignore_patterns",
     ),
 ];
 
@@ -195,14 +183,8 @@ pub enum DocTarget<'a> {
 /// logic.
 const fn doc_target_for(surface: Surface<'static>) -> DocTarget<'static> {
     match surface {
-        Surface::Command(command)
-        | Surface::CommandAlias { command, .. }
-        | Surface::CommandOption { command, .. }
-        | Surface::OptionAlias { command, .. }
-        | Surface::OptionValue { command, .. } => DocTarget::CommandPage(command),
-        Surface::SettingKey(key)
-        | Surface::ConfigAlias { canonical: key, .. }
-        | Surface::ConfigValue { key, .. } => DocTarget::SettingKey(key),
+        Surface::Command(command) => DocTarget::CommandPage(command),
+        Surface::SettingKey(key) | Surface::ConfigValue { key, .. } => DocTarget::SettingKey(key),
     }
 }
 
@@ -237,7 +219,7 @@ fn doc_warning_text(spec: &FeatureSpec) -> Option<String> {
         "{} is **{}**: {} See [Feature lifecycle](/references/feature-lifecycle).",
         spec.subject,
         spec.status.label(),
-        lifecycle_reason(kind, spec.replacement, spec.note)
+        lifecycle_reason(kind, spec.note)
     ))
 }
 
@@ -257,11 +239,11 @@ fn doc_warnings() -> impl Iterator<Item = DocWarning> {
 
 /// All warnings and metadata for one [`DocTarget`],
 /// e.g. every warning that belongs on the `gat gc` command page or in
-/// `git.ignore_patterns`'s configuration section. `tag` is the page-level
+/// `cache.ingest_strategy`'s configuration section. `tag` is the page-level
 /// status label, if this exact target is itself a non-Stable surface
 /// (e.g. `Surface::Command("gc")` for `DocTarget::CommandPage("gc")`) --
 /// distinct from `warnings`, which also includes non-Stable *child*
-/// surfaces (aliases/options/values) that merely render a warning on the
+/// surfaces (config values) that merely render a warning on the
 /// page without making the whole page's own status non-Stable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DocPage {
@@ -274,7 +256,7 @@ pub struct DocPage {
 /// `tag` is only set by the entry whose `Surface` *is* that page's
 /// top-level surface (`Surface::Command` for a command page,
 /// `Surface::SettingKey` for a config section) -- a non-Stable child
-/// surface (alias/option/value) still renders a warning on the page
+/// surface (a config value) still renders a warning on the page
 /// without making the whole page's own status non-Stable.
 fn doc_page(target: DocTarget<'_>) -> DocPage {
     let mut page = DocPage::default();
@@ -291,17 +273,15 @@ fn doc_page(target: DocTarget<'_>) -> DocPage {
 }
 
 /// The [`DocPage`] for the command identified by `<slug>`,
-/// covering the command itself and every child surface (aliases,
-/// options, option aliases, option values) documented on the same page.
+/// covering the command itself.
 #[must_use]
 pub fn command_page(slug: &str) -> DocPage {
     doc_page(DocTarget::CommandPage(slug))
 }
 
 /// The [`DocPage`] for the configuration key `key`,
-/// covering the config key itself and every alias/value documented
-/// beneath it (e.g. `git.exclude_patterns` beneath `git.ignore_patterns`,
-/// or every `cache.ingest_strategy` value beneath
+/// covering the config key itself and every value documented beneath it
+/// (e.g. every `cache.ingest_strategy` value beneath
 /// `cache.ingest_strategy`).
 #[must_use]
 pub fn config_key(key: &str) -> DocPage {
@@ -352,21 +332,18 @@ impl LifecycleObserve for Lifecycle {
 mod tests {
     use super::*;
 
-    /// `mmap` has no direct replacement (`safe` is the stable default, not
-    /// a semantic successor for `mmap`), so the notice stays factual rather
-    /// than implying a drop-in migration.
+    /// `safe` is the stable default, not a semantic successor for `mmap`,
+    /// so the notice stays factual rather than implying a drop-in migration.
     #[test]
-    fn mmap_deprecated_notice_has_no_replacement_and_names_the_stable_default() {
+    fn mmap_deprecated_notice_names_the_stable_default() {
         let mmap = find(Surface::ConfigValue {
             key: "cache.ingest_strategy",
             value: "mmap",
         })
         .unwrap();
-        assert_eq!(mmap.replacement, None);
         let notice = notice_for(mmap).unwrap();
         assert_eq!(notice.kind, NoticeKind::Deprecated);
-        assert_eq!(notice.replacement, None);
-        let reason = lifecycle_reason(notice.kind, notice.replacement, notice.note);
+        let reason = lifecycle_reason(notice.kind, notice.note);
         assert_eq!(reason, "`safe` is the stable default.");
     }
 
@@ -399,7 +376,7 @@ mod tests {
     }
 
     /// A [`Surface::ConfigValue`] must never collide with a
-    /// [`Surface::Command`]/[`Surface::ConfigAlias`] sharing a similarly
+    /// [`Surface::Command`] sharing a similarly
     /// spelled field, since [`Surface`] variants (and therefore `find`'s
     /// equality check) are distinguished by variant, not just field
     /// content.
@@ -443,44 +420,7 @@ mod tests {
             DocTarget::CommandPage("gc")
         );
         assert_eq!(
-            doc_target_for(Surface::CommandAlias {
-                command: "gc",
-                alias: "garbage-collect"
-            }),
-            DocTarget::CommandPage("gc")
-        );
-        assert_eq!(
-            doc_target_for(Surface::CommandOption {
-                command: "gc",
-                option: "--dry-run"
-            }),
-            DocTarget::CommandPage("gc")
-        );
-        assert_eq!(
-            doc_target_for(Surface::OptionAlias {
-                command: "gc",
-                option: "--dry-run",
-                alias: "-n"
-            }),
-            DocTarget::CommandPage("gc")
-        );
-        assert_eq!(
-            doc_target_for(Surface::OptionValue {
-                command: "gc",
-                option: "--mode",
-                value: "aggressive"
-            }),
-            DocTarget::CommandPage("gc")
-        );
-        assert_eq!(
             doc_target_for(Surface::SettingKey("git.ignore_patterns")),
-            DocTarget::SettingKey("git.ignore_patterns")
-        );
-        assert_eq!(
-            doc_target_for(Surface::ConfigAlias {
-                canonical: "git.ignore_patterns",
-                alias: "git.exclude_patterns"
-            }),
             DocTarget::SettingKey("git.ignore_patterns")
         );
         assert_eq!(
@@ -543,22 +483,6 @@ mod tests {
         let ingest_strategy = config_key("cache.ingest_strategy");
         assert_eq!(ingest_strategy.tag, None);
         assert!(ingest_strategy.warnings.len() >= 2);
-    }
-
-    #[test]
-    fn config_alias_warning_surfaces_under_the_canonical_key_not_the_alias() {
-        let canonical = config_key("git.ignore_patterns");
-        assert!(
-            canonical
-                .warnings
-                .iter()
-                .any(|w| w.text.contains("git.exclude_patterns"))
-        );
-        let alias_page = config_key("git.exclude_patterns");
-        assert!(
-            alias_page.warnings.is_empty(),
-            "the alias's own (non-canonical) key must not be a doc target"
-        );
     }
 
     /// Root `observe` looks each surface up in the product registry: a

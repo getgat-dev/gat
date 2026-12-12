@@ -464,6 +464,41 @@ pub enum RemoteError {
     },
 }
 
+/// The coarse outcome class of a [`RemoteError`], for callers that report
+/// remote failures by what the user can do about them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteErrorClass {
+    PermissionDenied,
+    NotFound,
+    /// Unreachable, throttled, failing transiently, or not ready in time.
+    Unavailable,
+    /// Invalid configuration, a missing capability, a local limit, or any
+    /// other failure.
+    Failed,
+}
+
+impl RemoteError {
+    #[must_use]
+    pub const fn class(&self) -> RemoteErrorClass {
+        match self {
+            Self::PermissionDenied { .. } => RemoteErrorClass::PermissionDenied,
+            Self::NotFound { .. } => RemoteErrorClass::NotFound,
+            Self::Unavailable { .. } | Self::ReadinessTimedOut { .. } => {
+                RemoteErrorClass::Unavailable
+            }
+            Self::MalformedUrl { .. }
+            | Self::UnsupportedScheme { .. }
+            | Self::InvalidFileRemote { .. }
+            | Self::FileOnlyOption
+            | Self::DisallowedScheme
+            | Self::UnsupportedCapability { .. }
+            | Self::PayloadLimitExceeded { .. }
+            | Self::CleanupTimedOut
+            | Self::OperationFailed { .. } => RemoteErrorClass::Failed,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OpenRemoteError {
     #[error(transparent)]

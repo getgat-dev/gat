@@ -11,7 +11,6 @@ mod diff;
 mod fetch;
 mod gc;
 mod init;
-mod merge_driver;
 #[path = "move.rs"]
 mod move_cmd;
 mod ownership;
@@ -23,6 +22,7 @@ mod selection;
 mod status;
 mod sync;
 mod system;
+mod transfer;
 mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
@@ -31,15 +31,16 @@ pub use config::{
     config,
 };
 pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
-pub use fetch::{FetchError, FetchOutcome, FetchRequest, FetchSource, fetch};
-// Configuration-resource workflows are owned by the engine.
+pub use fetch::{FetchError, FetchOutcome, fetch};
+// Configuration-resource workflows and the Git merge driver are owned by
+// the engine.
 pub use gat_engine::{
-    DefaultRemoteRoute, MatchedRoute, MountAddRequest, MountDetails, MountError, MountOutcome,
-    MountRecord, MountRequest, MountRouteBootstrap, MountUpdateRequest, RemoteDefault, RemoteError,
-    RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind, ResourceScopeError, RouteDetails,
-    RouteError, RouteOutcome, RouteRecord, RouteRequest, SavedSelectionError, SelectionDefault,
-    SelectionOutcome, SelectionRecord, SelectionRequest, mount, named_selection, remote, route,
-    saved_selection,
+    DefaultRemoteRoute, MatchedRoute, MergeDriverError, MountAddRequest, MountDetails, MountError,
+    MountOutcome, MountRecord, MountRequest, MountRouteBootstrap, MountUpdateRequest,
+    RemoteDefault, RemoteError, RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind,
+    ResourceScopeError, RouteDetails, RouteError, RouteOutcome, RouteRecord, RouteRequest,
+    SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
+    merge_driver, mount, named_selection, remote, route, saved_selection,
 };
 pub use gc::{
     GcEngineError, GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind,
@@ -49,12 +50,11 @@ pub use init::{
     InitConfigOutcome, InitError, InitGitIntegrationOutcome, InitHooksOutcome, InitOutcome,
     InitRequest, init,
 };
-pub use merge_driver::{MergeDriverError, MergeDriverOutcome, MergeDriverRequest, merge_driver};
 pub use move_cmd::{MoveError, MoveOutcome, MoveRequest, move_path};
 pub use ownership::OwnershipError;
-pub use push::{PushError, PushOutcome, PushRequest, PushSkip, PushSkipReason, PushSource, push};
+pub use push::{PushError, PushOutcome, PushSkip, PushSkipReason, push};
 pub use remote_status::{
-    MissingRemoteObject, RemoteStatusError, RemoteStatusOutcome, RemoteStatusRequest, remote_status,
+    MissingRemoteObject, RemoteStatusError, RemoteStatusOutcome, remote_status,
 };
 pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, remove};
 pub use repair::{RepairError, RepairFailure};
@@ -63,7 +63,7 @@ pub use status::{
     CachePresence, LsFilesError, LsFilesRequest, StatusChange, StatusError, StatusOutcome,
     StatusRequest, StatusRow, status, visit_ls_files,
 };
-pub use sync::{HookRequest, PullRequest, SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
+pub use sync::{SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateInvalidReason,
     CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitInspect, GitRepair,
@@ -74,6 +74,7 @@ pub use system::{
     TransactionState, system,
 };
 
+pub use transfer::TransferRequest;
 pub use transfer_routes::MissingRemoteConfigError;
 
 /// Test seams for other crates' tests: entry points that take an

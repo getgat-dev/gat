@@ -189,11 +189,10 @@ pub(super) fn render_status(
         .iter()
         .any(|row| row.change.cache_presence() == Some(gat_command::CachePresence::Missing))
     {
-        hints.push(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::authored("`gat fetch`").unbroken(),
-            UserLine::authored(" to retrieve missing cache objects."),
-        ]));
+        hints.push(UserLine::run_hint(
+            "gat fetch",
+            " to retrieve missing cache objects.",
+        ));
     }
     ui::hints(output, Stream::Stdout, &hints)?;
     ui::section(output, Stream::Stdout)?;

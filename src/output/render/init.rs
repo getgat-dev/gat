@@ -31,7 +31,7 @@ pub(super) fn render(
                     UserLine::authored("Installed Git hooks: "),
                     installed,
                     UserLine::authored(". "),
-                    UserLine::authored("`gat sync`").unbroken(),
+                    UserLine::command("gat sync"),
                     UserLine::authored(
                         " now runs automatically after checkout, merge/pull, and rebase/amend.",
                     ),
@@ -113,15 +113,15 @@ fn initialization_guidance(tracks_content: bool) -> UserLine {
     if tracks_content {
         return UserLine::compose([
             UserLine::authored("Next: "),
-            UserLine::authored("`gat pull`").unbroken(),
+            UserLine::command("gat pull"),
             UserLine::authored(" to download and restore tracked files."),
         ]);
     }
     UserLine::compose([
         UserLine::authored("Next: "),
-        UserLine::authored("`gat add <path>`").unbroken(),
+        UserLine::command("gat add <path>"),
         UserLine::authored(" then "),
-        UserLine::authored("`gat remote add origin s3://bucket/prefix`").unbroken(),
+        UserLine::command("gat remote add origin s3://bucket/prefix"),
         UserLine::authored("."),
     ])
 }

@@ -3,18 +3,12 @@
 use super::super::{Diagnostic, ErrorCode, Failure};
 use super::{filesystem_code, scoped_summary};
 use crate::presentation::UserLine;
-use gat_engine::{
-    RepoError, RepositoryAccessFailureKind, RepositoryAccessLockFailureKind as LockFailureKind,
-    RepositoryError,
-};
+use gat_engine::{LockFailureKind, RepoError, RepositoryAccessFailureKind, RepositoryError};
 
 impl From<RepositoryError> for Failure {
     fn from(err: RepositoryError) -> Self {
         match &err {
-            RepositoryError::Cancelled => Self::expected(Diagnostic::new(
-                ErrorCode::Interrupted,
-                "Operation cancelled",
-            )),
+            RepositoryError::Cancelled => Self::expected(super::cancelled("Operation cancelled")),
             RepositoryError::PendingMountRecovery(source) => Self::with_source(
                 super::mount::recovery_diagnostic(source.recovery_failure_kind()),
                 err,
@@ -50,7 +44,7 @@ impl From<RepositoryError> for Failure {
                     )
                     .with_hint(UserLine::compose([
                         UserLine::authored("Run this from inside a git checkout, or "),
-                        UserLine::authored("`git init`").unbroken(),
+                        UserLine::command("git init"),
                         UserLine::authored(" first."),
                     ])),
             ),
@@ -98,7 +92,7 @@ impl From<RepositoryError> for Failure {
                 Self::with_source(
                     diagnostic.with_hint(UserLine::compose([
                         UserLine::authored("Choose an existing selection with "),
-                        UserLine::authored("`gat selection default`").unbroken(),
+                        UserLine::command("gat selection default"),
                         UserLine::authored(", or unset the dangling default."),
                     ])),
                     err,
@@ -109,11 +103,10 @@ impl From<RepositoryError> for Failure {
                     ErrorCode::InvalidConfig,
                     "The effective route configuration is invalid",
                 )
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Run "),
-                    UserLine::authored("`gat route list`").unbroken(),
-                    UserLine::authored(" to inspect every configured route across all scopes."),
-                ])),
+                .with_hint(UserLine::run_hint(
+                    "gat route list",
+                    " to inspect every configured route across all scopes.",
+                )),
                 err,
             ),
             RepositoryError::ConfigDirectoryCreate { scope, .. } => {
@@ -152,13 +145,9 @@ impl From<RepoError> for Failure {
     fn from(err: RepoError) -> Self {
         match err {
             RepoError::Config(source) => (*source).into(),
-            RepoError::Lock(source) => {
+            RepoError::Access(source) => {
                 let kind = source.kind();
-                repository_access_failure(kind, RepoError::Lock(source))
-            }
-            RepoError::Atomic(source) => {
-                let kind = source.kind();
-                repository_access_failure(kind, RepoError::Atomic(source))
+                repository_access_failure(kind, RepoError::Access(source))
             }
             RepoError::RemoteConfig(source) => source.into(),
         }
@@ -207,7 +196,7 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
         LockFailureKind::RepairRequired => diagnostic("gat.lock was modified while being read")
             .with_hint(UserLine::compose([
                 UserLine::authored("Run the command again; if this recurs, run "),
-                UserLine::authored("`gat system repair lock`").unbroken(),
+                UserLine::command("gat system repair lock"),
                 UserLine::authored("."),
             ])),
         LockFailureKind::InvalidArgument => diagnostic("Could not resolve a gat.lock pattern"),
@@ -217,10 +206,7 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_engine::{
-        RepositoryAccessError, RepositoryAccessFailureKind,
-        RepositoryAccessLockFailureKind as LockFailureKind,
-    };
+    use gat_engine::{RepositoryAccessError, RepositoryAccessFailureKind};
 
     #[test]
     fn not_repository_maps_to_a_specific_diagnostic_with_an_actionable_hint() {
@@ -387,7 +373,7 @@ mod tests {
     #[test]
     fn repo_lock_failure_uses_semantic_diagnostics_and_retains_the_outer_error() {
         const SENTINEL: &str = "sentinel-private-gat-lock-shard";
-        let err = RepoError::Lock(RepositoryAccessError::for_test(
+        let err = RepoError::Access(RepositoryAccessError::for_test(
             RepositoryAccessFailureKind::Lock(LockFailureKind::PermissionDenied),
             std::io::Error::other(SENTINEL),
         ));

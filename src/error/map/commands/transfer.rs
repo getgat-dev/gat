@@ -66,10 +66,7 @@ fn object_failure(code: ErrorCode, summary: impl Into<UserLine>, path: &GatPath)
 }
 
 fn cancelled() -> Presentation {
-    Presentation::Expected(Diagnostic::new(
-        ErrorCode::Interrupted,
-        "Transfer cancelled",
-    ))
+    Presentation::Expected(super::super::cancelled("Transfer cancelled"))
 }
 
 /// ``{action}remote `name` via route `route` (`path`)``, naming the remote
@@ -257,12 +254,6 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
             };
             object_failure(code, "Could not read the cached object", path)
         }
-        UploadError::RemoteOpen {
-            remote_name,
-            route,
-            source,
-            ..
-        } => Presentation::remote_open(remote_name, route.as_ref(), source),
         UploadError::WriterOpen {
             kind,
             remote_name,
@@ -503,7 +494,7 @@ mod tests {
             remote_name: "origin".into(),
             route: None,
             path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source: std::sync::Arc::new(source),
+            source,
         };
 
         let failure: Failure = err.into();
@@ -804,11 +795,7 @@ mod tests {
         if remote == Remote::Seeded {
             gat_command::push(
                 &repo,
-                gat_command::PushRequest {
-                    selection: None,
-                    remote: None,
-                    source: gat_command::PushSource::Current,
-                },
+                gat_command::TransferRequest::default(),
                 &gat_core::progress::NoopProgress,
             )
             .unwrap();
@@ -823,11 +810,7 @@ mod tests {
     fn fetch_error(repo: &gat_engine::Repository) -> gat_command::FetchError {
         gat_command::fetch(
             repo,
-            gat_command::FetchRequest {
-                selection: None,
-                remote: None,
-                source: gat_command::FetchSource::Current,
-            },
+            gat_command::TransferRequest::default(),
             &gat_core::progress::NoopProgress,
         )
         .unwrap_err()

@@ -13,7 +13,7 @@
 //! ```
 //!
 //! ```compile_fail
-//! use gat_engine::desired_snapshot::DesiredView;
+//! use gat_engine::desired_view::DesiredView;
 //! ```
 //!
 //! ```compile_fail
@@ -128,7 +128,7 @@ mod cache_session;
 mod compare;
 mod config_file;
 mod desired_operation;
-mod desired_snapshot;
+mod desired_view;
 mod excludes;
 mod gc;
 mod git_location;
@@ -171,7 +171,7 @@ pub use config_file::{
     ConfigFileLoadError, ConfigFileSaveError, load as load_config_file, save as save_config_file,
 };
 pub use desired_operation::{DesiredOperation, SelectionOperation};
-pub use desired_snapshot::DesiredView;
+pub use desired_view::DesiredView;
 pub use excludes::SyncStatus as ExcludesSyncStatus;
 pub use gc::{
     GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
@@ -188,8 +188,8 @@ pub use initialization::{
 };
 pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};
 pub use limits::{
-    ExecutionLimits, GcLimits, LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteGcLimits,
-    RemoteLimits, SyncLimits, TransferLimits,
+    ExecutionLimits, LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteLimits, SyncLimits,
+    TransferLimits,
 };
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
@@ -219,8 +219,7 @@ pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
 pub use remote_session::RemoteSessionError;
 pub use repo_snapshot::{
-    FilesystemFailureKind, LockFailureKind, MountRecoveryFailureKind, RepoSnapshotError,
-    RepoSnapshotErrorKind, SnapshotFailureKind, StateFailureKind,
+    MountRecoveryFailureKind, RepoSnapshotError, RepoSnapshotErrorKind, SnapshotFailureKind,
     acquire_operation_without_desired_state,
 };
 pub use repository::{
@@ -228,9 +227,8 @@ pub use repository::{
     RepoError, Repository, RepositoryError,
 };
 pub use repository_access::{
-    FilesystemFailureKind as RepositoryAccessFilesystemFailureKind,
-    LockFailureKind as RepositoryAccessLockFailureKind, RepositoryAccessError,
-    RepositoryAccessFailureKind,
+    FilesystemFailureKind, LockFailureKind, RepositoryAccessError, RepositoryAccessFailureKind,
+    StateFailureKind,
 };
 pub use repository_mutation::{
     AddCandidate, DesiredMutation, DesiredScope, DesiredState, GitPathStatus,
@@ -250,11 +248,10 @@ pub use transfer::{
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, ExcludesFailureKind as SyncExcludesFailureKind,
     FileStateFailureKind as SyncFileStateFailureKind,
-    FilesystemFailureKind as SyncFilesystemFailureKind, LockFailureKind as SyncLockFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
-    Obstruction as SyncObstruction, ReconciliationPolicy, StateFailureKind as SyncStateFailureKind,
-    SyncError, SyncErrorKind, SyncOptions, SyncOutcome, Validation,
-    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot, sync_unresolved,
+    Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
+    SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
+    sync_from_snapshot, sync_unresolved,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,

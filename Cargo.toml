@@ -32,7 +32,7 @@ gat-command = { path = "gat-command" }
 gat-core = { path = "gat-core" }
 gat-engine = { path = "gat-engine" }
 gat-io = { path = "gat-io" }
-gix = { version = "0.91", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
+gix = { version = "0.91", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "pack-cache-lru-dynamic", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
 indicatif = "0.18"
 opendal = "0.60"
 # Must resolve to the same reqsign-core as opendal: gat-io downcasts opendal's

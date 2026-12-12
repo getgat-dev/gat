@@ -89,10 +89,9 @@ impl From<MountError> for Failure {
             MountError::Source {
                 kind, ref location, ..
             } => match kind {
-                MountSourceErrorKind::Cancelled => Self::expected(Diagnostic::new(
-                    ErrorCode::Interrupted,
-                    "Source clone cancelled",
-                )),
+                MountSourceErrorKind::Cancelled => {
+                    Self::expected(super::super::cancelled("Source clone cancelled"))
+                }
                 MountSourceErrorKind::InvalidLocation => Self::expected(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,

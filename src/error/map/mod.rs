@@ -36,33 +36,21 @@ mod sync;
 mod ui_layout_tests;
 mod worktree_path;
 
-use super::ErrorCode;
+use super::{Diagnostic, ErrorCode};
 use crate::presentation::UserLine;
 use gat_core::config::ConfigScope;
 use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 
+/// The summary for a local object cache that could not be accessed.
+const CACHE_UNAVAILABLE_SUMMARY: &str = "Could not access the local object cache";
+
 // Classify the typed OS category only; raw messages and source chains are private.
-pub(super) fn io_code(source: &std::io::Error) -> ErrorCode {
+fn io_code(source: &std::io::Error) -> ErrorCode {
     match source.kind() {
         std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
         std::io::ErrorKind::StorageFull => ErrorCode::StorageExhausted,
         _ => ErrorCode::FilesystemUnavailable,
     }
-}
-
-/// "Use `command`" then `suffix`: a hint naming a command to run, with the
-/// command kept on one line.
-fn command_hint(command: &'static str, suffix: &'static str) -> UserLine {
-    UserLine::compose([
-        UserLine::authored("Use "),
-        UserLine::compose([
-            UserLine::authored("`"),
-            UserLine::authored(command),
-            UserLine::authored("`"),
-        ])
-        .unbroken(),
-        UserLine::authored(suffix),
-    ])
 }
 
 /// `prefix`, the scope's word, then `suffix`, e.g. "Could not load the project gat.yaml".
@@ -84,7 +72,7 @@ fn config_load_summary(scope: Option<ConfigScope>) -> UserLine {
     }
 }
 
-pub(super) const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
+const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
     match kind {
         FilesystemFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
         FilesystemFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
@@ -92,7 +80,7 @@ pub(super) const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
     }
 }
 
-pub(super) const fn state_code(kind: StateFailureKind) -> ErrorCode {
+const fn state_code(kind: StateFailureKind) -> ErrorCode {
     match kind {
         StateFailureKind::Busy => ErrorCode::StateBusy,
         StateFailureKind::Corrupt => ErrorCode::StateCorrupt,
@@ -103,7 +91,25 @@ pub(super) const fn state_code(kind: StateFailureKind) -> ErrorCode {
     }
 }
 
-pub(super) const fn lock_code(kind: LockFailureKind) -> ErrorCode {
+/// The diagnostic for a failure of Gat's local state, whichever workflow hit it.
+fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {
+    let summary = match kind {
+        StateFailureKind::Busy
+        | StateFailureKind::PermissionDenied
+        | StateFailureKind::StorageExhausted
+        | StateFailureKind::Unavailable => "Could not read or write Gat's local state",
+        StateFailureKind::Corrupt => "Gat's local state is corrupted",
+        StateFailureKind::Incompatible => "Gat's local state uses an unsupported format version",
+    };
+    Diagnostic::new(state_code(kind), summary)
+}
+
+/// The diagnostic for work stopped by a cancellation request.
+fn cancelled(summary: &'static str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::Interrupted, summary)
+}
+
+const fn lock_code(kind: LockFailureKind) -> ErrorCode {
     match kind {
         LockFailureKind::Corrupt => ErrorCode::StateCorrupt,
         LockFailureKind::Incompatible => ErrorCode::StateIncompatible,
@@ -118,9 +124,7 @@ pub(super) const fn lock_code(kind: LockFailureKind) -> ErrorCode {
     }
 }
 
-pub(super) const fn repository_access_code(
-    kind: gat_engine::RepositoryAccessFailureKind,
-) -> ErrorCode {
+const fn repository_access_code(kind: gat_engine::RepositoryAccessFailureKind) -> ErrorCode {
     match kind {
         gat_engine::RepositoryAccessFailureKind::Filesystem(kind) => filesystem_code(kind),
         gat_engine::RepositoryAccessFailureKind::Lock(kind) => lock_code(kind),

@@ -503,9 +503,9 @@ pub use remote::{
     FileWritePhase, InterpolateError, InvalidFileRemoteReason, OpenRemoteError,
     PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedObjectRead,
     PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteAccessDenial,
-    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteObject,
-    RemoteObjectLister, RemoteRead, RemoteRequestBudget, RemoteUnavailability, TRANSFER_CHUNK_SIZE,
-    initialize_backends,
+    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteErrorClass,
+    RemoteObject, RemoteObjectLister, RemoteRead, RemoteRequestBudget, RemoteUnavailability,
+    TRANSFER_CHUNK_SIZE, initialize_backends,
 };
 pub use repository_layout::{LayoutError, RepositoryLayout};
 

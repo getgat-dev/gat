@@ -1,8 +1,7 @@
-//! `Failure` mapping for `gat_command::MergeDriverError`.
+//! `Failure` mapping for `gat_engine::MergeDriverError`.
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
-use gat_command::MergeDriverError;
 use gat_core::lock::MergeConflict;
 use gat_core::oid::Oid;
 use gat_engine::MergeDriverError as EngineError;
@@ -20,9 +19,8 @@ fn describe(value: Option<&Oid>) -> UserLine {
     }
 }
 
-impl From<MergeDriverError> for Failure {
-    fn from(err: MergeDriverError) -> Self {
-        let MergeDriverError::Engine(err) = err;
+impl From<EngineError> for Failure {
+    fn from(err: EngineError) -> Self {
         match err {
             EngineError::Read {
                 ref path,
@@ -127,9 +125,7 @@ mod tests {
                 theirs: Some(gat_core::oid::Oid::from_hex(&"e".repeat(64)).unwrap()),
             },
         ];
-        let err = MergeDriverError::Engine(EngineError::SemanticConflict(MergeConflict::Paths(
-            conflicts,
-        )));
+        let err = EngineError::SemanticConflict(MergeConflict::Paths(conflicts));
         let failure: Failure = err.into();
         let detail = failure
             .diagnostic()
@@ -142,12 +138,10 @@ mod tests {
 
     #[test]
     fn prefix_conflict_is_expected_and_escapes_path_controls() {
-        let failure: Failure = MergeDriverError::Engine(EngineError::SemanticConflict(
-            MergeConflict::DirectoryPrefix {
-                ancestor: "data\nINJECTED".to_owned(),
-                descendant: "data\nINJECTED/child".to_owned(),
-            },
-        ))
+        let failure: Failure = EngineError::SemanticConflict(MergeConflict::DirectoryPrefix {
+            ancestor: "data\nINJECTED".to_owned(),
+            descendant: "data\nINJECTED/child".to_owned(),
+        })
         .into();
         assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
         let detail = failure.diagnostic().detail().unwrap();
@@ -160,10 +154,10 @@ mod tests {
     #[test]
     fn parse_failure_retains_the_core_lock_error_without_io_rewrapping() {
         let source = gat_core::lock::Lock::parse("not-a-lock").unwrap_err();
-        let failure: Failure = MergeDriverError::Engine(EngineError::Parse {
+        let failure: Failure = EngineError::Parse {
             stage: MergeStage::Ours,
             source,
-        })
+        }
         .into();
 
         assert_eq!(failure.diagnostic().code(), ErrorCode::StateIncompatible);
@@ -210,7 +204,7 @@ mod tests {
                         source,
                     }
                 };
-                let failure: Failure = MergeDriverError::Engine(error).into();
+                let failure: Failure = error.into();
                 assert_eq!(failure.diagnostic().code(), code);
                 crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
             }

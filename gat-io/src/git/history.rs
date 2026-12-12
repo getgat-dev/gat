@@ -1901,7 +1901,7 @@ mod ownership_tests {
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
         lock.upsert(lock_path("data/c.bin"), lock_oid('c'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             gat_core::lock::LockShardLevels::FLAT,
@@ -2013,7 +2013,7 @@ mod ownership_tests {
         let tmp = test_repo();
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             gat_core::lock::LockShardLevels::FLAT,
@@ -2045,7 +2045,7 @@ mod ownership_tests {
         lock.upsert(lock_path("data/a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
         let levels = gat_core::lock::LockShardLevels::new(2).unwrap();
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             levels,
@@ -2060,7 +2060,7 @@ mod ownership_tests {
 
         write_commit(tmp.path(), "unrelated.txt", "one", "unchanged lock");
         lock.upsert(lock_path("data/a.bin"), lock_oid('c'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             levels,

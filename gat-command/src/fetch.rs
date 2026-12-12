@@ -1,6 +1,7 @@
 //! Streaming current- and history-aware fetch orchestration.
 
 use super::selection::{self, ResolvedSelection};
+use super::transfer::TransferRequest;
 use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
@@ -12,26 +13,10 @@ use gat_core::progress::{
 use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, Downloader, HistoryError, Operation, ProgressUpdates, ReceiveError,
-    ReceiveObject, RemoteCatalog, RemoteCatalogError, RemoteId, RemoteSessionError, Repository,
-    SelectedObject, SelectionOperation, UnknownRemoteOverrideError, visit_current_state_objects,
-    visit_history_objects,
+    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, SelectedObject,
+    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug)]
-pub enum FetchSource<'a> {
-    Current,
-    History(&'a HistorySelection),
-    CurrentAndHistory(Option<&'a HistorySelection>),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct FetchRequest<'a> {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<&'a Selection>,
-    pub remote: Option<&'a RemoteName>,
-    pub source: FetchSource<'a>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchOutcome {
@@ -102,7 +87,7 @@ impl From<gat_engine::RepoSnapshotError> for FetchError {
 
 pub fn fetch(
     repo: &Repository,
-    request: FetchRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<FetchOutcome, FetchError> {
     let mut desired = DesiredOperation::acquire(repo, progress)?;
@@ -111,17 +96,54 @@ pub fn fetch(
 
 pub fn fetch_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
-    request: FetchRequest<'_>,
+    request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<FetchOutcome, FetchError> {
-    let (mut operation, desired_view) = desired.split_for_selection();
-    let repo = operation.repo();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection, operation.config())?;
-    let (include_current, history) = match request.source {
-        FetchSource::Current => (true, None),
-        FetchSource::History(history) => (false, Some(history)),
-        FetchSource::CurrentAndHistory(history) => (true, history),
+        selection::resolve(request.selection.as_ref(), desired.operation().config())?;
+    let history = request.history.as_ref();
+    let fetched = fetch_selected(
+        desired,
+        &selection,
+        request.remote.as_ref(),
+        history.map_or(FetchStates::Current, FetchStates::History),
+        progress,
+    )?;
+    Ok(FetchOutcome {
+        scope,
+        fetched: fetched.fetched,
+        shallow: fetched.shallow,
+    })
+}
+
+/// The desired states whose objects a fetch walks.
+#[derive(Clone, Copy)]
+pub(crate) enum FetchStates<'a> {
+    Current,
+    History(&'a HistorySelection),
+    CurrentAndHistory(&'a HistorySelection),
+}
+
+pub(crate) struct Fetched {
+    pub fetched: usize,
+    pub shallow: bool,
+}
+
+/// Fetches the objects `states` require within an already resolved
+/// `selection`.
+pub(crate) fn fetch_selected(
+    desired: &mut DesiredOperation<'_>,
+    selection: &Selection,
+    remote: Option<&RemoteName>,
+    states: FetchStates<'_>,
+    progress: &dyn ProgressReporter,
+) -> Result<Fetched, FetchError> {
+    let (mut transfers, desired_view) = desired.split_for_selection();
+    let repo = transfers.operation().repo();
+    let (current, history) = match states {
+        FetchStates::Current => (true, None),
+        FetchStates::History(history) => (false, Some(history)),
+        FetchStates::CurrentAndHistory(history) => (true, Some(history)),
     };
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
@@ -134,18 +156,16 @@ pub fn fetch_with_desired_operation(
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, downloader, saw_any) = {
-        let mut downloads = Downloads::new(
-            operation.downloader(ProgressUpdates::new(task)),
-            request.remote,
-        );
+        let mut downloads =
+            Downloads::new(transfers.downloader(ProgressUpdates::new(task)), remote);
         let mut walk = || -> Result<bool, FetchError> {
-            if include_current {
-                visit_current_state_objects(desired_view, &selection, |object| {
+            if current {
+                visit_current_state_objects(desired_view, selection, |object| {
                     downloads.record(object)
                 })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, &selection, |object| downloads.record(object))
+                visit_history_objects(repo, history, selection, |object| downloads.record(object))
             })
         };
         let walked = walk();
@@ -160,21 +180,17 @@ pub fn fetch_with_desired_operation(
     let fetched = finished?.map_or(0, |outcome| outcome.downloaded);
     let shallow = walked?;
 
-    if !saw_any && let Some(name) = request.remote {
-        validate_remote_override(&operation, name)?;
+    if !saw_any && let Some(name) = remote {
+        validate_remote_override(transfers.operation(), name)?;
     }
 
-    Ok(FetchOutcome {
-        scope,
-        fetched,
-        shallow,
-    })
+    Ok(Fetched { fetched, shallow })
 }
 
 /// Resolves and validates an explicit `--remote` override without opening it,
 /// so an unknown or unusable name fails even when nothing is transferred.
 pub(crate) fn validate_remote_override(
-    operation: &impl RemoteValidation,
+    operation: &Operation<'_>,
     name: &RemoteName,
 ) -> Result<(), FetchError> {
     let id = operation.remotes_catalog().resolve(Some(name))?;
@@ -213,30 +229,6 @@ pub(crate) fn fetch_objects(
     fetching.finish();
     finished?;
     walked
-}
-
-/// Remote validation shared by a full operation and desired-state selection.
-pub(crate) trait RemoteValidation {
-    fn remotes_catalog(&self) -> &RemoteCatalog;
-    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError>;
-}
-
-impl RemoteValidation for Operation<'_> {
-    fn remotes_catalog(&self) -> &RemoteCatalog {
-        Operation::remotes_catalog(self)
-    }
-    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
-        Operation::validate_remote(self, id)
-    }
-}
-
-impl RemoteValidation for SelectionOperation<'_, '_> {
-    fn remotes_catalog(&self) -> &RemoteCatalog {
-        SelectionOperation::remotes_catalog(self)
-    }
-    fn validate_remote(&self, id: RemoteId) -> Result<(), RemoteSessionError> {
-        SelectionOperation::validate_remote(self, id)
-    }
 }
 
 /// Routes and globally deduplicates streamed objects into one downloader.

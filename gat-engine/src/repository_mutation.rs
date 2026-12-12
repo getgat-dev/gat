@@ -8,7 +8,7 @@
 use crate::SyncError;
 use crate::cache_session::CacheSession;
 use crate::repository::Repository;
-use gat_core::config::{Config, DEFAULT_INGEST_STRATEGY, IngestStrategy};
+use gat_core::config::{Config, IngestStrategy};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
@@ -19,7 +19,7 @@ use gat_io::{
     DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
     MaterializationPreparationError, PreparedMaterialization,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -43,12 +43,35 @@ impl From<gat_io::GitPathStatus> for GitPathStatus {
     }
 }
 
-/// A path eligible for add preparation, optionally carrying the desired OID
-/// already obtained by directory discovery.
+/// A path eligible for add preparation, carrying what is already known about
+/// its desired entry so preparation looks up only what discovery did not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddCandidate {
-    pub path: GatPath,
-    pub desired_oid: Option<Oid>,
+    path: GatPath,
+    desired: DesiredOid,
+}
+
+impl AddCandidate {
+    /// A path named directly, whose desired entry is not yet known.
+    #[must_use]
+    pub const fn new(path: GatPath) -> Self {
+        Self {
+            path,
+            desired: DesiredOid::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub const fn path(&self) -> &GatPath {
+        &self.path
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesiredOid {
+    Known(Oid),
+    Absent,
+    Unknown,
 }
 
 /// An engine-owned semantic entry paired with private I/O proof state.
@@ -307,10 +330,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     }
 
     pub fn ingest_strategy(&self) -> IngestStrategy {
-        self.config
-            .cache
-            .ingest_strategy
-            .unwrap_or(DEFAULT_INGEST_STRATEGY)
+        self.config.cache.ingest_strategy()
     }
 
     pub fn is_gatignored(&self, path: &GatPath) -> bool {
@@ -331,9 +351,31 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         candidates: Vec<AddCandidate>,
         presence: Option<&gat_io::CachePresence>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
+        let unknown: Vec<GatPath> = candidates
+            .iter()
+            .filter(|candidate| candidate.desired == DesiredOid::Unknown)
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        let looked_up: HashMap<GatPath, Oid> = if unknown.is_empty() {
+            HashMap::new()
+        } else {
+            self.session
+                .desired_entries_exact(&unknown)
+                .map_err(RepositoryStateError::read)?
+                .into_iter()
+                .map(|entry| (entry.path, entry.oid))
+                .collect()
+        };
         let candidates = candidates
             .into_iter()
-            .map(|candidate| (candidate.path, candidate.desired_oid))
+            .map(|candidate| {
+                let oid = match candidate.desired {
+                    DesiredOid::Known(oid) => Some(oid),
+                    DesiredOid::Absent => None,
+                    DesiredOid::Unknown => looked_up.get(&candidate.path).copied(),
+                };
+                (candidate.path, oid)
+            })
             .collect();
         let (reused, to_hash) = self
             .session
@@ -354,7 +396,10 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
             .map(|candidates| {
                 candidates
                     .into_iter()
-                    .map(|(path, desired_oid)| AddCandidate { path, desired_oid })
+                    .map(|(path, desired_oid)| AddCandidate {
+                        path,
+                        desired: desired_oid.map_or(DesiredOid::Absent, DesiredOid::Known),
+                    })
                     .collect()
             })
             .map_err(|source: AddCandidateDiscoveryError| match source {

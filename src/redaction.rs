@@ -12,6 +12,7 @@
 //! type -- it only turns a raw `&str` into an already-redacted
 //! [`RedactedUrl`].
 
+use crate::presentation::sanitize_line;
 use std::fmt;
 
 /// An already-redacted remote URL, safe to embed in any user-facing
@@ -340,39 +341,23 @@ fn redacted_query_keys(query: &str) -> Option<String> {
     Some(serializer.finish())
 }
 
-/// Renders a scp-like Git location (`[user@]host:path`) for diagnostics:
-/// userinfo is always dropped (it's either a username of no diagnostic
-/// value or, worse, a credential smuggled into the "user" position), while
-/// the host and repository path -- including whether the path was
-/// relative or absolute -- are preserved so the rendered form still
-/// identifies which repository was addressed.
+/// Renders a scp-like Git location (`[user@]host:path`) for diagnostics.
+/// Userinfo is always dropped (it may be a credential in the "user"
+/// position); the host and the relative or absolute path are kept so the
+/// location stays identifiable. An IPv6 host is shown bracketed
+/// (`[::1]:repo`).
 ///
-/// Unlike `gix`'s URL-syntax schemes (`https://`, `ssh://`, ...), scp-like
-/// shorthand isn't URI syntax, so `gix` never percent-decodes it: a
-/// `%0A`/`%1B` sequence in the input is preserved as that literal
-/// four-character text in `location.path`, not turned into a real control
-/// byte. What scp-like shorthand *does* allow through untouched is a
-/// literal raw control byte typed directly into the host or path (a real
-/// `\n`/`\x1b`/etc., no percent-encoding involved) -- `gix` performs no
-/// sanitization of its own, and there is no upstream `gix`/`gix-url` API
-/// (its own `write_to`/`to_bstring` serializers don't re-escape the path
-/// for this scheme either) that guarantees a safely escaped rendering.
-/// Rather than ever format `location.host`/`location.path` directly (which
-/// would let a crafted location inject a real newline or terminal escape
-/// sequence into diagnostic output), every character that alters terminal
-/// layout is rendered through `escape_debug` (`\n`, `\r`, `\u{1b}`,
-/// `\u{202e}`, ...) -- every other
-/// character, including `\`, `'` and `"`, is shown untouched. An IPv6 host
-/// is shown bracketed (`[::1]:repo`).
+/// Scp-like shorthand is not URI syntax: `gix` neither percent-decodes nor
+/// sanitizes it, so a raw control byte typed into the host or path reaches
+/// `location` untouched. Every rendered part therefore goes through
+/// [`crate::presentation::sanitize_line`]; percent sequences stay literal,
+/// matching the URL policy of showing paths as encoded.
 ///
-/// `gix` also keeps everything after the host's `:` in `location.path`,
-/// including a `?query` and `#fragment`. They get the same treatment as a
-/// URL's: the path is split at the first `?` or `#`, the raw query is
-/// rendered by `render_query` (`None` drops it), and any fragment becomes
-/// `#REDACTED`. An `@` left in the path fails closed: scp-like syntax has no
-/// userinfo after the host, so it is indistinguishable from a misparsed
-/// `user:password@host:path` (which `gix` reads as host `user`). Percent
-/// sequences stay literal, matching the URL policy of showing paths as encoded.
+/// `gix` keeps a `?query` and `#fragment` in `location.path`. They get a
+/// URL's treatment: the query is rendered by `render_query` (`None` drops
+/// it) and a fragment becomes `#REDACTED`. An `@` left in the path fails
+/// closed: it is indistinguishable from a misparsed
+/// `user:password@host:path` (which `gix` reads as host `user`).
 fn redacted_scp_like(
     raw: &str,
     render_query: impl FnOnce(&str) -> Option<String>,
@@ -382,17 +367,6 @@ fn redacted_scp_like(
         return None;
     }
 
-    let escape = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if crate::presentation::alters_terminal_layout(c) {
-                    c.escape_debug().to_string()
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect()
-    };
     let full_path = String::from_utf8_lossy(location.path.as_ref());
     let (path, suffix) = full_path
         .find(['?', '#'])
@@ -411,11 +385,11 @@ fn redacted_scp_like(
 
     // `gix-url` keeps the brackets of an IPv6 host, so its colons cannot read
     // as the host/path separator.
-    let host = escape(location.host().unwrap_or_default());
-    let mut shown = format!("{host}:{}", escape(path));
+    let host = sanitize_line(location.host().unwrap_or_default());
+    let mut shown = format!("{host}:{}", sanitize_line(path));
     if let Some(query) = query.and_then(render_query) {
         shown.push('?');
-        shown.push_str(&escape(&query));
+        shown.push_str(&sanitize_line(&query));
     }
     if fragment.is_some() {
         shown.push_str("#REDACTED");

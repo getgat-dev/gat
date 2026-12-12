@@ -41,7 +41,7 @@ fn source_repo(entries: &[(&str, char)]) -> tempfile::TempDir {
     let dir = test_support_git::empty_git_repo();
     std::fs::write(dir.path().join("README"), "fixture").unwrap();
     let repo = gat_engine::test_support::repository(dir.path());
-    repo.save_lock(&Lock {
+    repo.publish_lock_fixture(&Lock {
         entries: entries
             .iter()
             .map(|(path, digit)| Entry {
@@ -251,7 +251,7 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
         .unwrap()
         .repository_at(source_path.clone());
     source
-        .save_lock(&Lock {
+        .publish_lock_fixture(&Lock {
             entries: vec![Entry {
                 path: gp("asset.bin"),
                 oid: Oid::from_hex(&"c".repeat(64)).unwrap(),
@@ -292,7 +292,7 @@ fn add_rejects_root_owned_rows_without_mutating_config() {
     let source = source_repo(&[("asset.bin", 'd')]);
     let destination = git_repo();
     let repo = gat_engine::test_support::repository(destination.path());
-    repo.save_lock(&Lock {
+    repo.publish_lock_fixture(&Lock {
         entries: vec![Entry {
             path: gp("vendor/local.bin"),
             oid: Oid::from_hex(&"e".repeat(64)).unwrap(),
