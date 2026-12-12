@@ -15,35 +15,39 @@ named `gat` with this URL and select **No authentication**.
 https://getgat.dev/mcp
 ```
 
-<Tabs sync={false}>
+<Tabs sync={false} className="gat-mcp-tabs">
   <Tab title="Claude">
-    <Steps>
-      <Step title="Connect your account">
-        **Individual account** — Open **Customize → Connectors → + Add → Add custom connector**.
-        Enter `https://getgat.dev/mcp` and click **Continue**. Confirm the name
-        `gat` and sign-in method **No sign-in**, then click **Add**.
+    <AccordionGroup>
+      <Accordion title="Claude app" defaultOpen>
+        <Steps>
+          <Step title="Connect your account">
+            **Individual account** — Open **Customize → Connectors → + Add → Add custom connector**.
+            Enter `https://getgat.dev/mcp` and click **Continue**. Confirm the name
+            `gat` and sign-in method **No sign-in**, then click **Add**.
 
-        **Team or Enterprise** — Ask an owner to [add the connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
-        Under **Customize → Connectors**, find `gat` and click **Connect**.
-      </Step>
-      <Step title="Enable gat in chat">
-        Open **+ → Connectors** and enable `gat`.
-      </Step>
-    </Steps>
-  </Tab>
-  <Tab title="Claude Code">
-    <Steps>
-      <Step title="Add the server">
-        Run this in your terminal to add `gat` to [Claude Code](https://code.claude.com/docs/en/mcp) for all projects.
+            **Team or Enterprise** — Ask an owner to [add the connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+            Under **Customize → Connectors**, find `gat` and click **Connect**.
+          </Step>
+          <Step title="Enable gat in chat">
+            Open **+ → Connectors** and enable `gat`.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="Claude Code">
+        <Steps>
+          <Step title="Add the server">
+            Run this in your terminal to add `gat` to [Claude Code](https://code.claude.com/docs/en/mcp) for all projects.
 
-        ```bash
-        claude mcp add --transport http --scope user gat https://getgat.dev/mcp
-        ```
-      </Step>
-      <Step title="Check the connection">
-        Start Claude Code and run `/mcp` to check that `gat` is connected.
-      </Step>
-    </Steps>
+            ```bash
+            claude mcp add --transport http --scope user gat https://getgat.dev/mcp
+            ```
+          </Step>
+          <Step title="Check the connection">
+            Start Claude Code and run `/mcp` to check that `gat` is connected.
+          </Step>
+        </Steps>
+      </Accordion>
+    </AccordionGroup>
   </Tab>
   <Tab title="Codex">
     <Steps>
@@ -68,7 +72,7 @@ https://getgat.dev/mcp
       </Step>
     </Steps>
   </Tab>
-  <Tab title="Grok Build (Cursor)">
+  <Tab title="Grok">
     <Steps>
       <Step title="Configure the server">
         Create `.cursor/mcp.json` for one project or `~/.cursor/mcp.json` for all
@@ -88,10 +92,10 @@ https://getgat.dev/mcp
       </Step>
     </Steps>
   </Tab>
-  <Tab title="VS Code / Copilot">
+  <Tab title="Copilot">
     <Steps>
       <Step title="Add an HTTP server">
-        Select Copilot and run **Chat: Open Customizations** from the Command Palette.
+        In VS Code, select Copilot and run **Chat: Open Customizations** from the Command Palette.
         Open **MCP Servers**. Under **User**, select **Add Server (+) → HTTP**.
       </Step>
       <Step title="Save the connection">
@@ -110,50 +114,54 @@ https://getgat.dev/mcp
       ```
     </Accordion>
   </Tab>
-  <Tab title="Gemini app">
-    [Custom apps](https://support.google.com/gemini/answer/17209137?hl=en) require
-    a personal Google Account with History on. You must be 18 or older, in the US,
-    and using Gemini in English.
+  <Tab title="Gemini">
+    <AccordionGroup>
+      <Accordion title="Gemini app" defaultOpen>
+        [Custom apps](https://support.google.com/gemini/answer/17209137?hl=en) require
+        a personal Google Account with History on. You must be 18 or older, in the US,
+        and using Gemini in English.
 
-    <Steps>
-      <Step title="Open Connected Apps">
-        On a computer, open [Gemini](https://gemini.google.com/) and go to
-        **Settings → Connected Apps**. If needed, look under **Personal Intelligence**.
-      </Step>
-      <Step title="Add gat">
-        Under **Custom apps**, click **Add a custom app** if shown.
-        Enter `https://getgat.dev/mcp`, click **Next**, and follow the prompts.
-      </Step>
-      <Step title="Use gat in chat">
-        In a web or mobile chat, type `@` and select `gat`.
-      </Step>
-    </Steps>
-  </Tab>
-  <Tab title="Antigravity CLI">
-    <Steps>
-      <Step title="Add the server">
-        Run this in your terminal to add `gat` to [Antigravity CLI](https://antigravity.google/docs/cli/mcp/) for all projects.
+        <Steps>
+          <Step title="Open Connected Apps">
+            On a computer, open [Gemini](https://gemini.google.com/) and go to
+            **Settings → Connected Apps**. If needed, look under **Personal Intelligence**.
+          </Step>
+          <Step title="Add gat">
+            Under **Custom apps**, click **Add a custom app** if shown.
+            Enter `https://getgat.dev/mcp`, click **Next**, and follow the prompts.
+          </Step>
+          <Step title="Use gat in chat">
+            In a web or mobile chat, type `@` and select `gat`.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="Antigravity CLI">
+        <Steps>
+          <Step title="Add the server">
+            Run this in your terminal to add `gat` to [Antigravity CLI](https://antigravity.google/docs/cli/mcp/) for all projects.
 
-        ```bash
-        agy mcp add --type http gat https://getgat.dev/mcp
-        ```
+            ```bash
+            agy mcp add --type http gat https://getgat.dev/mcp
+            ```
 
-        <Accordion title="Configure one workspace instead">
-          Add `gat` to `mcpServers` in `.agents/mcp_config.json` at the workspace root.
+            <Accordion title="Configure one workspace instead">
+              Add `gat` to `mcpServers` in `.agents/mcp_config.json` at the workspace root.
 
-          ```json
-          {
-            "mcpServers": {
-              "gat": { "serverUrl": "https://getgat.dev/mcp" }
-            }
-          }
-          ```
-        </Accordion>
-      </Step>
-      <Step title="Check the connection">
-        Start `agy` and run `/mcp` to check that `gat` is connected.
-      </Step>
-    </Steps>
+              ```json
+              {
+                "mcpServers": {
+                  "gat": { "serverUrl": "https://getgat.dev/mcp" }
+                }
+              }
+              ```
+            </Accordion>
+          </Step>
+          <Step title="Check the connection">
+            Start `agy` and run `/mcp` to check that `gat` is connected.
+          </Step>
+        </Steps>
+      </Accordion>
+    </AccordionGroup>
   </Tab>
 </Tabs>
 
