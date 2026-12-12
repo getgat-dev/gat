@@ -10,6 +10,56 @@
     "dark": "/images/favicon-white.png",
     "light": "/images/favicon-original.png"
   },
+  "footer": {
+    "links": [
+      {
+        "header": "Docs",
+        "items": [
+          {
+            "href": "/installation",
+            "label": "Installation"
+          },
+          {
+            "href": "/quickstart",
+            "label": "Quickstart"
+          },
+          {
+            "href": "/commands/add",
+            "label": "Commands"
+          }
+        ]
+      },
+      {
+        "header": "Guides",
+        "items": [
+          {
+            "href": "/guides/migrating-from-git-lfs",
+            "label": "Migrating from Git LFS"
+          },
+          {
+            "href": "/guides/migrating-from-dvc",
+            "label": "Migrating from DVC"
+          }
+        ]
+      },
+      {
+        "header": "Project",
+        "items": [
+          {
+            "href": "https://github.com/getgat-dev/gat",
+            "label": "GitHub"
+          },
+          {
+            "href": "https://github.com/getgat-dev/gat/releases",
+            "label": "Releases"
+          }
+        ]
+      }
+    ],
+    "socials": {
+      "github": "https://github.com/getgat-dev/gat"
+    }
+  },
   "integrations": {
     "gtm": {
       "tagId": "GTM-NV5TV492"
@@ -22,6 +72,14 @@
   "name": "gat",
   "navbar": {
     "links": [
+      {
+        "href": "/quickstart",
+        "label": "Docs"
+      },
+      {
+        "href": "/commands/add",
+        "label": "Commands"
+      },
       {
         "href": "https://github.com/getgat-dev/gat",
         "label": "GitHub"
