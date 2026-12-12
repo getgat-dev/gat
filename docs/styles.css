@@ -62,18 +62,6 @@ body:has(#gat-home) #navbar button.text-left:focus-visible {
   }
 }
 
-.gat-mcp-tabs[role="tablist"] {
-  column-gap: 0.5rem;
-}
-
-.gat-mcp-tabs [role="tab"] {
-  flex: 1;
-}
-
-.gat-mcp-tabs [data-component-part="tab-button"] {
-  justify-content: center;
-}
-
 /* Homepage (docs/index.mdx): widen the content column set above. */
 body:has(#gat-home) #content-area {
   max-width: 1152px !important;

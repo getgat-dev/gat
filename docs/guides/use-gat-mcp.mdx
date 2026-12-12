@@ -1,21 +1,22 @@
 ---
-title: "Search Gat docs with MCP"
-description: "Connect your AI assistant to the Gat docs and test your first search."
+title: "Use Gat MCP in tools"
+description: "Connect your AI assistant to the gat documentation with MCP."
 ---
 
-Gat's Model Context Protocol (MCP) server searches the public docs. It can't
-run commands in your repository. You don't need to install Gat or provide an API key.
+The gat documentation provides a <Tooltip tip="A protocol that lets AI tools use external information sources.
+This server provides documentation search; it does not run Gat commands in your repository.">
+Model Context Protocol (MCP)</Tooltip> server. Connect your AI assistant to search the docs for help with commands,
+storage configuration, and workflows.
 
 ## Connect your assistant
 
-Choose your assistant below. For other clients, add a remote HTTP server
-named `gat` with this URL and select **No authentication**.
+Each tool connects to the same remote MCP server:
 
 ```text MCP server URL
 https://getgat.dev/mcp
 ```
 
-<Tabs sync={false} className="gat-mcp-tabs">
+<Tabs sync={false}>
   <Tab title="Claude">
     <AccordionGroup>
       <Accordion title="Claude app" defaultOpen>
@@ -232,17 +233,35 @@ https://getgat.dev/mcp
   </Tab>
 </Tabs>
 
-## Test the connection
+<Tip>
+  For another MCP client, add a remote HTTP server named `gat` with the URL
+  above. The settings format depends on the client.
+</Tip>
 
-Paste this prompt into your assistant and approve the search if prompted.
+## Ask about gat
 
-```text
-Use the gat MCP server to search for "how to set up an S3 remote".
-Show the command without running it and link to the source.
-```
+Try asking your assistant:
 
-Look for a `search_gat` call in the chat's tool activity. The answer should
-include `gat remote add`, as shown in [Set up a remote](/set-up-a-remote).
+- “How do I set up an S3 remote with gat?”
+- “How do I restore large files after switching branches?”
+- “How do I choose which files to push?”
 
-If your assistant skips the search, check that `gat` is enabled and its search
-tool is available in the current chat, then retry.
+Ask it to use the gat documentation and link to the relevant pages so you can
+review the commands and options.
+
+## Explore the documentation
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Track, upload, and restore your first file.
+  </Card>
+  <Card title="Set up a remote" icon="cloud" href="/set-up-a-remote">
+    Connect object storage or a local directory.
+  </Card>
+  <Card title="Automatic sync" icon="arrows-rotate" href="/concepts/automatic-sync">
+    Restore working files after Git operations.
+  </Card>
+  <Card title="Path selection" icon="filter" href="/concepts/path-selection">
+    Choose which files to transfer and restore.
+  </Card>
+</CardGroup>
