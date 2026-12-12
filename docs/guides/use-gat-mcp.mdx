@@ -1,14 +1,15 @@
 ---
-title: "Use Gat MCP in tools"
-description: "Connect your AI assistant to the gat documentation with MCP."
+title: "Search Gat docs with MCP"
+description: "Connect your AI assistant to the Gat docs and test your first search."
 ---
 
-Use gat's Model Context Protocol (MCP) server to search the public docs.
-It requires no API key or sign-in and can't run commands in your repository.
+Gat's Model Context Protocol (MCP) server searches the public docs. It can't
+run commands in your repository. You don't need to install Gat or provide an API key.
 
 ## Connect your assistant
 
-Add a remote HTTP server named `gat` with this URL:
+Choose your assistant below. For other clients, add a remote HTTP server
+named `gat` with this URL and select **No authentication**.
 
 ```text MCP server URL
 https://getgat.dev/mcp
@@ -16,16 +17,19 @@ https://getgat.dev/mcp
 
 <Tabs sync={false}>
   <Tab title="Claude">
+    **Team or Enterprise** — Ask an owner to [add the connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+    Under **Customize → Connectors**, find `gat` and click **Connect**.
+
+    **Individual account** — Add the connector yourself.
+
     1. Open **Customize → Connectors → + Add → Add custom connector**.
     2. Enter `https://getgat.dev/mcp` and click **Continue**.
-    3. Confirm `gat` and **No sign-in**, then click **Add**.
-    4. In chat, enable `gat` under **+ → Connectors**.
+    3. Confirm the name `gat` and sign-in method **No sign-in**, then click **Add**.
 
-    On Team or Enterprise, ask an owner to [add the connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
-    first. Then click **Connect** under **Customize → Connectors**.
+    In chat, enable `gat` under **+ → Connectors**.
   </Tab>
   <Tab title="Claude Code">
-    Add `gat` [across projects](https://code.claude.com/docs/en/mcp):
+    Run this in your terminal to add `gat` to [Claude Code](https://code.claude.com/docs/en/mcp) for all projects.
 
     ```bash
     claude mcp add --transport http --scope user gat https://getgat.dev/mcp
@@ -34,13 +38,15 @@ https://getgat.dev/mcp
     Start Claude Code and run `/mcp` to check that `gat` is connected.
   </Tab>
   <Tab title="Codex">
+    Run this in your terminal.
+
     ```bash
     codex mcp add gat --url https://getgat.dev/mcp
     ```
 
     Start a new Codex CLI session and run `/mcp` to check that `gat` is active.
 
-    <Accordion title="Configure Codex manually">
+    <Accordion title="Configure Codex manually instead">
       Add this entry to [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp):
 
       ```toml
@@ -50,8 +56,8 @@ https://getgat.dev/mcp
     </Accordion>
   </Tab>
   <Tab title="Grok Build (Cursor)">
-    Add `gat` to `mcpServers` in `.cursor/mcp.json` for one project or
-    `~/.cursor/mcp.json` for all projects.
+    Create `.cursor/mcp.json` for one project or `~/.cursor/mcp.json` for all
+    projects. If the file exists, add only the `gat` entry under `mcpServers`.
 
     ```json
     {
@@ -92,7 +98,7 @@ https://getgat.dev/mcp
     3. In a web or mobile chat, type `@` and select `gat`.
   </Tab>
   <Tab title="Antigravity CLI">
-    Add `gat` across projects in [Antigravity CLI](https://antigravity.google/docs/cli/mcp/):
+    Run this in your terminal to add `gat` to [Antigravity CLI](https://antigravity.google/docs/cli/mcp/) for all projects.
 
     ```bash
     agy mcp add --type http gat https://getgat.dev/mcp
@@ -116,9 +122,15 @@ https://getgat.dev/mcp
 
 ## Test the connection
 
-Ask your assistant:
+Paste this prompt into your assistant and approve the search if prompted.
 
-> Search the gat docs for how to set up an S3 remote. Show me the commands
-> and link to the guide.
+```text
+Use the gat MCP server to search for "how to set up an S3 remote".
+Show the command without running it and link to the source.
+```
 
-Check that the answer links to [Set up a remote](/set-up-a-remote).
+Look for a `search_gat` call in the chat's tool activity. The answer should
+include `gat remote add`, as shown in [Set up a remote](/set-up-a-remote).
+
+If your assistant skips the search, check that `gat` is enabled and its search
+tool is available in the current chat, then retry.
