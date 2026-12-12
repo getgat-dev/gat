@@ -35,16 +35,23 @@ pub(crate) fn alters_terminal_layout(c: char) -> bool {
 
 /// Replaces every character of `text` that [`alters_terminal_layout`] with
 /// its Rust escape sequence (`\n`, `\u{1b}`, ...).
-pub(crate) fn sanitize_line(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if alters_terminal_layout(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
+pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = text
+        .char_indices()
+        .filter(|&(_, c)| alters_terminal_layout(c))
+        .peekable();
+    if chars.peek().is_none() {
+        return std::borrow::Cow::Borrowed(text);
     }
-    out
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, c) in chars {
+        out.push_str(&text[start..index]);
+        out.extend(c.escape_default());
+        start = index + c.len_utf8();
+    }
+    out.push_str(&text[start..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Approved user-visible text with its wrapping metadata. There is no
@@ -76,9 +83,9 @@ impl UserLine {
     /// Authored prose is sanitized separately and allows whitespace breaks.
     fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
         let text = text.into();
-        let text = match text {
-            std::borrow::Cow::Owned(text) if !text.chars().any(alters_terminal_layout) => text,
-            text => sanitize_line(&text),
+        let text = match sanitize_line(&text) {
+            std::borrow::Cow::Borrowed(_) => text.into_owned(),
+            std::borrow::Cow::Owned(escaped) => escaped,
         };
         Self(LineStorage::Identity(text.into()))
     }
@@ -86,12 +93,7 @@ impl UserLine {
     /// Approved static product prose; borrows literals that need no sanitization.
     #[must_use]
     pub fn authored(text: &'static str) -> Self {
-        let text = if text.chars().any(alters_terminal_layout) {
-            std::borrow::Cow::Owned(sanitize_line(text))
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        };
-        Self(LineStorage::Prose(text))
+        Self(LineStorage::Prose(sanitize_line(text)))
     }
 
     /// Keep already-approved fragments together during prose wrapping, for

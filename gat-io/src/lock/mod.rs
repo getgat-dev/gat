@@ -98,8 +98,7 @@ impl LockStore {
     /// path, such as the `%A` file supplied by Git's merge-driver protocol.
     /// Reject duplicate paths and file/directory conflicts before any write.
     pub fn publish_file_atomic(lock: &Lock, path: &std::path::Path) -> Result<()> {
-        lock.validate()?;
-        persistence::save_file_atomic(lock, path)
+        persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
     /// Stream selected typed rows while preserving whole-lock validation.
@@ -117,16 +116,26 @@ impl LockStore {
         )
     }
 
-    pub(crate) fn visit_selected(
+    /// Visit every tracked object ID after whole-lock validation. Order is
+    /// unspecified and paths sharing content yield the same ID repeatedly.
+    pub fn visit_repository_oids(
+        layout: &crate::RepositoryLayout,
+        visit: impl FnMut(gat_core::oid::Oid),
+    ) -> Result<()> {
+        persistence::visit_oids(layout.root_path(), visit)
+    }
+
+    pub(crate) fn visit_selected<E: From<LockError>>(
         root: &std::path::Path,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
-        keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<()>,
-    ) -> Result<()> {
-        persistence::visit_lock_rows_validated(
+        visit: impl FnMut(
+            gat_core::lexical_path::GatPathRef<'_>,
+            gat_core::oid::Oid,
+        ) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        persistence::visit_borrowed_rows(
             root,
             exact_path.map(gat_core::lexical_path::GatPath::as_str),
-            keep,
             visit,
         )
     }
@@ -142,8 +151,7 @@ impl LockStore {
         lock: &'lock Lock,
         shard_levels: LockShardLevels,
     ) -> Result<FullLockEvidence<'lock>> {
-        lock.validate()?;
-        persistence::publish_complete_with_evidence(layout, lock, shard_levels)
+        persistence::publish_complete_with_evidence(layout, lock.validated_entries()?, shard_levels)
     }
 
     /// Prepare a reshape when the current physical representation differs

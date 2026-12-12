@@ -490,6 +490,29 @@ pub fn list_items<'a>(
     items.map(move |item| layout.render(&item))
 }
 
+/// Full reports have no width cap. Only labels with details participate
+/// in alignment, so measure their escaped widths without retaining rows.
+pub(super) fn full_path_lines<'a>(
+    aligned_paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
+    rows: impl Iterator<Item = super::rows::ListRow>,
+) -> impl Iterator<Item = String> {
+    let layout = RowColumns {
+        total: None,
+        label: aligned_paths
+            .map(|path| crate::presentation::sanitize_line(path.as_str()).width())
+            .max()
+            .unwrap_or(0),
+        metadata: None,
+    };
+    rows.map(move |row| {
+        layout.render(&ListItem {
+            status: row.status(),
+            path: row.path(),
+            metadata: row.metadata(super::layout::DetailMode::Full),
+        })
+    })
+}
+
 pub(super) fn list_label(path: &UserLine, status: Status, columns: Option<usize>) -> String {
     RowColumns {
         total: columns,
@@ -892,6 +915,20 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(plain(&only), "A  short  new");
+    }
+
+    #[test]
+    fn full_path_alignment_does_not_project_unwritten_rows() {
+        let path = gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap();
+        let projected = std::cell::Cell::new(0);
+        let rows = (0..100).map(|_| {
+            projected.set(projected.get() + 1);
+            crate::output::rows::ListRow::new(Status::Success, UserLine::gat_path(&path))
+        });
+        let mut lines = super::full_path_lines(std::iter::empty(), rows);
+        assert_eq!(projected.get(), 0);
+        assert!(lines.next().is_some());
+        assert_eq!(projected.get(), 1);
     }
 
     #[test]

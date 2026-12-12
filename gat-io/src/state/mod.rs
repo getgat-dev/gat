@@ -99,11 +99,25 @@ use crate::lock::LockShardId;
 #[cfg(test)]
 use crate::lock::LockShardLevels;
 use crate::repository_layout::RepositoryLayout;
+use crate::sql::{sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::path::Path;
+
+// A single OR predicate makes SQLite sort the entire scope before yielding
+// its first row. The exact key and descendant interval are disjoint, so
+// UNION ALL can merge two ordered index searches without a temporary tree.
+macro_rules! ordered_scope_sql {
+    ($select:literal $(, $tail:literal)?) => {
+        concat!(
+            $select, " AND path = ?1 UNION ALL ",
+            $select, " AND path >= ?2 AND path < ?3 ORDER BY path"
+            $(, $tail)?
+        )
+    };
+}
 
 mod desired;
 mod error;
@@ -138,9 +152,9 @@ use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{ExcludeRecord, RemovedShard, StoredShard};
 pub use self::repository::{
-    AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
-    DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
-    ExcludeState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, ExcludeState,
+    MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -210,37 +224,6 @@ fn clear_exact_paths_tx<'path>(
     Ok(())
 }
 
-/// Total bound-variable budget a single chunked statement should stay
-/// under -- comfortably below `SQLite`'s default
-/// `SQLITE_LIMIT_VARIABLE_NUMBER` (32766 as of `SQLite` 3.32), with margin
-/// for any statement-level params (e.g. an optional `shard_id` filter)
-/// added on top of the per-row binds. This is purely a transport/bind
-/// budget, not an algorithmic crossover threshold -- code that decides
-/// between a sparse and a bulk *plan* (e.g.
-/// `SPARSE_DIRECTORY_CONFLICT_PATHS`) must pick its own threshold rather
-/// than reuse this value.
-const SQL_BIND_BUDGET: usize = 30_000;
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row, derived from [`SQL_BIND_BUDGET`]
-/// rather than fixed: a single-column `IN (...)` chunk (1 bind/row) can
-/// batch far more rows per statement than a 3-column upsert (3
-/// binds/row) before hitting the same bind-variable ceiling.
-const fn sql_chunk_size(binds_per_row: usize) -> usize {
-    SQL_BIND_BUDGET / binds_per_row
-}
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row *plus* `shared_binds` variables
-/// bound once for the whole statement (e.g. a single shard ID reused
-/// via one numbered parameter across every row) -- the shared binds are
-/// subtracted from the budget once, up front, rather than counted
-/// `chunk.len()` times the way [`sql_chunk_size`] would if the shared
-/// value were still bound per row.
-const fn sql_chunk_size_with_shared_binds(binds_per_row: usize, shared_binds: usize) -> usize {
-    (SQL_BIND_BUDGET - shared_binds) / binds_per_row
-}
-
 /// State-local stack buffer for binding canonical shard IDs to `SQLite`.
 ///
 /// The representation is deliberately owned by this I/O boundary rather than
@@ -262,8 +245,12 @@ impl CanonicalShardIdBuf {
         buffer
     }
 
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
     fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len]).expect("canonical shard id is always ASCII")
+        std::str::from_utf8(self.as_bytes()).expect("canonical shard id is always ASCII")
     }
 }
 
@@ -425,6 +412,24 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
     })
 }
 
+/// Ordered shard queries encounter consecutive rows with the same spelling.
+/// Cache only the last certified ID, and revalidate every spelling change.
+#[derive(Default)]
+struct ShardIdDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
+
+impl ShardIdDecoder {
+    fn decode(&mut self, raw: &str) -> Result<LockShardId> {
+        if let Some((previous, id)) = &self.0
+            && previous.as_bytes() == raw.as_bytes()
+        {
+            return Ok(*id);
+        }
+        let id = decode_shard_id(raw, "desired_shard_id")?;
+        self.0 = Some((CanonicalShardIdBuf::encode(id), id));
+        Ok(id)
+    }
+}
+
 /// Decode one `SQLite` `TEXT` path column into a strictly-validated
 /// [`GatPath`], wrapping [`GatPath::from_canonical_string`] in the
 /// state-store's own `InvalidRow` failure mode so every call site
@@ -453,19 +458,37 @@ fn decode_oid(bytes: &[u8], path: &GatPath, context: &str) -> Result<Oid> {
         })
 }
 
+fn invalid_column_type(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    actual: rusqlite::types::Type,
+) -> rusqlite::Error {
+    rusqlite::Error::InvalidColumnType(
+        index,
+        row.as_ref()
+            .column_name(index)
+            .expect("get_ref validated the column index")
+            .to_owned(),
+        actual,
+    )
+}
+
+/// Borrow TEXT with the same type and UTF-8 diagnostics as `Row::get::<_, String>`.
+fn text_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map_err(|error| rusqlite::Error::Utf8Error(index, error))
+        }
+        other => Err(invalid_column_type(row, index, other.data_type())),
+    }
+}
+
 /// Borrow a BLOB while preserving the column-type error produced by `Row::get`.
 fn blob_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row [u8]> {
     let value = row.get_ref(index)?;
-    value.as_blob().map_err(|_| {
-        rusqlite::Error::InvalidColumnType(
-            index,
-            row.as_ref()
-                .column_name(index)
-                .expect("get_ref validated the column index")
-                .to_owned(),
-            value.data_type(),
-        )
-    })
+    value
+        .as_blob()
+        .map_err(|_| invalid_column_type(row, index, value.data_type()))
 }
 
 fn optional_blob_column<'row>(
@@ -497,6 +520,15 @@ fn decode_desired_row_raw(path: String, oid: &[u8]) -> Result<DesiredRow> {
         oid: decode_oid(oid, &path, "desired-state row")?,
         path,
     })
+}
+
+/// Deduplicate before chunking so a key requested in separate SQL chunks
+/// cannot reach an ordered merge twice. Only borrow the canonical text.
+fn sorted_unique_paths<'a>(paths: impl IntoIterator<Item = &'a GatPath>) -> Vec<&'a str> {
+    let mut keys: Vec<_> = paths.into_iter().map(GatPath::as_str).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 fn load_materialized_rows<P: rusqlite::Params>(
@@ -620,14 +652,6 @@ impl MaterializedRows<'_> {
 /// bound of everything starting with `path + "/"`.
 fn descendant_range(path: &str) -> (String, String) {
     (format!("{path}/"), format!("{path}0"))
-}
-
-/// `n` copies of `unit` (e.g. `"?"` or `"(?, ?, ?)"`), comma-joined, for a
-/// chunked multi-row `IN (...)`/`VALUES (...), (...)` statement -- shared
-/// by every bulk read/write below instead of each repeating
-/// `vec![unit; n].join(", ")` inline.
-fn sql_placeholders(unit: &str, n: usize) -> String {
-    vec![unit; n].join(", ")
 }
 
 impl StateStore {
@@ -2128,6 +2152,23 @@ mod tests {
             load_materialized_rows(&conn, sql, ([7u8; 32], "not a blob")),
             Err(StateStoreError::QueryFailed { .. })
         ));
+    }
+
+    #[test]
+    fn borrowed_text_preserves_sqlite_type_and_encoding_errors() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT 'é', NULL, 42, X'FF', CAST(X'FF' AS TEXT)")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(text_column(row, 0).unwrap(), "é");
+        for index in 1..=4 {
+            assert_eq!(
+                text_column(row, index).unwrap_err(),
+                row.get::<_, String>(index).unwrap_err()
+            );
+        }
     }
 
     #[test]

@@ -453,6 +453,7 @@ mod local_directory;
 mod lock;
 mod remote;
 mod repository_layout;
+mod sql;
 mod state;
 mod worktree;
 
@@ -516,14 +517,14 @@ pub use git::{
     lock_snapshot_test_support as git_lock_snapshot_test_support, test_support as git_test_support,
 };
 pub use state::{
-    AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
-    DesiredMutationSession, DesiredPathExclusions, DesiredPublicationError, DesiredQuery,
-    DesiredRefresh, DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError,
-    DesiredStateSession, DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow,
-    MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
-    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
-    StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,
-    inspect_database, rebuild_atomically, remove_stale_sidecars,
+    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPathExclusions, DesiredPublicationError, DesiredQuery, DesiredRefresh,
+    DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError, DesiredStateSession,
+    DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
+    MountReplayResult, PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth,
+    StateDatabaseUnreadable, StateMaintenanceError, StateMutation, StateSqlError,
+    StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars, inspect_database,
+    rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
     DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,

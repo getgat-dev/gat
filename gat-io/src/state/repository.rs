@@ -19,6 +19,7 @@ use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
+use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,29 +94,6 @@ pub enum AddCandidateDiscoveryError {
     Git(#[from] GitDiscoveryError),
     #[error("desired-state candidate lookup failed")]
     State(#[from] StateStoreError),
-}
-
-/// One semantic bound for a desired-state candidate scan.
-///
-/// This deliberately describes only the caller's logical search space. The
-/// `SQLite` query plan selected for it remains private to this module.
-#[derive(Clone, Debug)]
-pub enum DesiredCandidateScope {
-    Any,
-    Subtree(GatPath),
-    Prefix(String),
-    Exact(GatPath),
-}
-
-impl DesiredCandidateScope {
-    fn as_bound(&self) -> CandidateBound<'_> {
-        match self {
-            Self::Any => CandidateBound::Any,
-            Self::Subtree(path) => CandidateBound::scope(path.as_str()),
-            Self::Prefix(prefix) => CandidateBound::prefix(prefix),
-            Self::Exact(path) => CandidateBound::exact(path.as_str()),
-        }
-    }
 }
 
 /// An entry paired with the private filesystem proof established for exactly
@@ -213,7 +191,10 @@ impl<'repo> DesiredStateSession<'repo> {
 
     /// Desired entries for exactly `paths`, in path order; a path without a
     /// desired entry is omitted.
-    pub fn desired_entries_exact(&self, paths: &[GatPath]) -> Result<Vec<Entry>, StateStoreError> {
+    pub fn desired_entries_exact<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a GatPath>,
+    ) -> Result<Vec<Entry>, StateStoreError> {
         self.store.desired_rows(DesiredQuery::exact(paths))
     }
 
@@ -229,9 +210,8 @@ impl<'repo> DesiredStateSession<'repo> {
         let desired_paths = candidates
             .iter()
             .filter(|(_, desired_oid)| desired_oid.is_some())
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let materialized = self.store.materialized_rows_for(&desired_paths)?;
+            .map(|(path, _)| path);
+        let materialized = self.store.materialized_rows_for(desired_paths)?;
         let materialized_by_path = materialized
             .iter()
             .map(|row| (&row.path, row))
@@ -268,13 +248,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         return Ok(None);
                     }
                 };
-                Ok(Some(PreparedMaterialization::new(
-                    Entry {
-                        path: path.clone(),
-                        oid: *desired_oid,
-                    },
-                    proof,
-                )))
+                Ok(Some((*desired_oid, proof)))
             })
             .collect::<Vec<Result<_, MaterializationPreparationError>>>();
 
@@ -286,7 +260,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         .as_ref()
                         .ok()
                         .and_then(|entry| entry.as_ref())
-                        .map(|entry| entry.entry.oid)
+                        .map(|(oid, _)| *oid)
                 })
                 .collect();
             oids.into_par_iter()
@@ -298,15 +272,16 @@ impl<'repo> DesiredStateSession<'repo> {
         let mut reused = Vec::new();
         let mut to_hash = Vec::new();
         for ((path, _), result) in candidates.into_iter().zip(results) {
-            if let Some(mut entry) = result? {
-                if let Some(inspected) = cached.remove(&entry.entry.oid) {
+            if let Some((oid, proof)) = result? {
+                if let Some(inspected) = cached.remove(&oid) {
                     let exists = inspected?;
-                    cached.insert(entry.entry.oid, Ok(exists));
+                    cached.insert(oid, Ok(exists));
                     if !exists {
                         to_hash.push(path);
                         continue;
                     }
                 }
+                let mut entry = PreparedMaterialization::new(Entry { path, oid }, proof);
                 entry.unchanged_desired = true;
                 reused.push(entry);
             } else {
@@ -564,7 +539,7 @@ impl<'repo> DesiredStateSession<'repo> {
         if paths.is_empty() {
             return Ok(());
         }
-        let desired = self.store.desired_rows(DesiredQuery::exact(paths))?;
+        let desired = self.store.desired_rows(DesiredQuery::exact(paths.iter()))?;
         let desired: HashSet<_> = desired.iter().map(|entry| &entry.path).collect();
         for path in paths.drain(..) {
             if desired.contains(&path) {
@@ -789,9 +764,9 @@ impl<'repo> DesiredMutationSession<'repo> {
         }))
     }
 
-    pub fn resolve_removals(
+    pub fn resolve_removals<'a>(
         &mut self,
-        scopes: &[DesiredCandidateScope],
+        scopes: impl IntoIterator<Item = DesiredScope<'a>>,
         mut remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), StateStoreError> {
         if !self.shape_lock.can_publish_incrementally() {
@@ -801,10 +776,12 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(());
         }
 
-        let bounds = scopes
-            .iter()
-            .map(DesiredCandidateScope::as_bound)
-            .collect::<Vec<_>>();
+        let bounds = scopes.into_iter().map(|scope| match scope {
+            DesiredScope::Any => CandidateBound::Any,
+            DesiredScope::Subtree(path) => CandidateBound::scope(path.as_str()),
+            DesiredScope::Prefix(prefix) => CandidateBound::prefix(prefix),
+            DesiredScope::Exact(path) => CandidateBound::exact(path),
+        });
         self.store
             .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |mut rows| {
                 while let Some(row) = rows.next()? {
@@ -1599,7 +1576,7 @@ mod tests {
             let mut mutation = DesiredMutationSession::acquire(&layout, target).unwrap();
             let mut paths = Vec::new();
             mutation
-                .resolve_removals(&[DesiredCandidateScope::Any], |path| {
+                .resolve_removals([DesiredScope::Any], |path| {
                     paths.push(path.clone());
                     true
                 })

@@ -231,9 +231,8 @@ pub use repository_access::{
     StateFailureKind,
 };
 pub use repository_mutation::{
-    AddCandidate, DesiredMutation, DesiredScope, DesiredState, GitPathStatus,
-    MaterializationSession, MaterializedEntry, PreparedMove, RepositoryMutationError,
-    RepositoryStateError,
+    AddCandidate, DesiredMutation, DesiredState, GitPathStatus, MaterializationSession,
+    MaterializedEntry, PreparedMove, RepositoryMutationError, RepositoryStateError,
 };
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;

@@ -24,7 +24,7 @@
 
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{Entry, LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
@@ -178,31 +178,84 @@ impl Unchanged {
     }
 }
 
+/// Git rows borrow from a certified blob. SQLite rows and materialized
+/// shards already own their paths, which can move straight into the output.
+enum RowPath<'a> {
+    Borrowed(GatPathRef<'a>),
+    Owned(GatPath),
+}
+
+impl RowPath<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(path) => path.as_str(),
+            Self::Owned(path) => path.as_str(),
+        }
+    }
+
+    fn into_owned(self) -> GatPath {
+        match self {
+            Self::Borrowed(path) => path.to_owned(),
+            Self::Owned(path) => path,
+        }
+    }
+}
+
+struct MergeRow<'a> {
+    path: RowPath<'a>,
+    oid: Oid,
+}
+
+impl From<Entry> for MergeRow<'_> {
+    fn from(entry: Entry) -> Self {
+        Self {
+            path: RowPath::Owned(entry.path),
+            oid: entry.oid,
+        }
+    }
+}
+
+impl From<DesiredRow> for MergeRow<'_> {
+    fn from(row: DesiredRow) -> Self {
+        row.into_entry().into()
+    }
+}
+
+impl<'a> From<(GatPathRef<'a>, Oid)> for MergeRow<'a> {
+    fn from((path, oid): (GatPathRef<'a>, Oid)) -> Self {
+        Self {
+            path: RowPath::Borrowed(path),
+            oid,
+        }
+    }
+}
+
 /// Merge two path-ordered sources, retaining at most one pending row per side.
 /// Both persisted and current rows carry native OIDs; conversion from a
 /// desired-state row moves its fields without allocation.
-fn merge_ordered(
-    mut left: impl FnMut() -> Result<Option<Entry>>,
-    mut right: impl FnMut() -> Result<Option<Entry>>,
+fn merge_ordered<'l, 'r>(
+    mut left: impl FnMut() -> Result<Option<MergeRow<'l>>>,
+    mut right: impl FnMut() -> Result<Option<MergeRow<'r>>>,
     unchanged: Unchanged,
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
     let mut l = left()?;
     let mut r = right()?;
-    while let Some(pair) = take_ordered(&mut l, &mut r, |from, to| from.path.cmp(&to.path)) {
+    while let Some(pair) = take_ordered(&mut l, &mut r, |from, to| {
+        from.path.as_str().cmp(to.path.as_str())
+    }) {
         match pair {
             OrderedPair::Left(from) => {
                 out.push(ChangedRow {
-                    path: from.path,
+                    path: from.path.into_owned(),
                     change: RowChange::Removed,
                 });
                 l = left()?;
             }
             OrderedPair::Right(to) => {
-                let Entry { path, oid } = to;
                 out.push(ChangedRow {
-                    path,
-                    change: RowChange::Added { oid },
+                    path: to.path.into_owned(),
+                    change: RowChange::Added { oid: to.oid },
                 });
                 r = right()?;
             }
@@ -211,7 +264,10 @@ fn merge_ordered(
                 if !same || unchanged.keeps() {
                     let oid = to.oid;
                     out.push(ChangedRow {
-                        path: from.path,
+                        path: match from.path {
+                            RowPath::Owned(path) => path,
+                            RowPath::Borrowed(_) => to.path.into_owned(),
+                        },
                         change: if same {
                             RowChange::Unchanged { oid }
                         } else {
@@ -258,9 +314,11 @@ fn take_ordered<L, R>(
     }
 }
 
-fn entry_source(entries: impl IntoIterator<Item = Entry>) -> impl FnMut() -> Result<Option<Entry>> {
+fn entry_source<'a>(
+    entries: impl IntoIterator<Item = impl Into<MergeRow<'a>>>,
+) -> impl FnMut() -> Result<Option<MergeRow<'a>>> {
     let mut iter = entries.into_iter();
-    move || Ok(iter.next())
+    move || Ok(iter.next().map(Into::into))
 }
 
 /// Pair shards by logical ID, retaining which side supplies each shard.
@@ -324,11 +382,11 @@ fn stream_shards(
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
     match pair {
-        OrderedPair::Left(l) => from.with_shard_rows_pull(l, selection, |left| {
-            merge_ordered(left, || Ok(None), unchanged, out)
+        OrderedPair::Left(l) => from.with_shard_rows(l, selection, |left| {
+            merge_ordered(entry_source(left), || Ok(None), unchanged, out)
         }),
-        OrderedPair::Right(r) => to.with_shard_rows_pull(r, selection, |right| {
-            merge_ordered(|| Ok(None), right, unchanged, out)
+        OrderedPair::Right(r) => to.with_shard_rows(r, selection, |right| {
+            merge_ordered(|| Ok(None), entry_source(right), unchanged, out)
         }),
         OrderedPair::Both(l, r)
             if selection.scope_path().is_some() || !from.shard_levels().is_flat() =>
@@ -337,13 +395,13 @@ fn stream_shards(
             // right. Scoped rows or one shard stay bounded without retaining
             // two full backing blobs for a potentially tiny selection.
             let left = from.shard_rows_selected(l, selection)?;
-            to.with_shard_rows_pull(r, selection, |right| {
-                merge_ordered(entry_source(left), right, unchanged, out)
+            to.with_shard_rows(r, selection, |right| {
+                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
             })
         }
-        OrderedPair::Both(l, r) => from.with_shard_rows_pull(l, selection, |left| {
-            to.with_shard_rows_pull(r, selection, |right| {
-                merge_ordered(left, right, unchanged, out)
+        OrderedPair::Both(l, r) => from.with_shard_rows(l, selection, |left| {
+            to.with_shard_rows(r, selection, |right| {
+                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
             })
         }),
     }
@@ -364,10 +422,10 @@ fn compare_snapshots(
                 && left.has_same_blob(right)
             {
                 if unchanged.keeps() {
-                    from.with_shard_rows_pull(left, selection, |pull| {
-                        while let Some(Entry { path, oid }) = pull()? {
+                    from.with_shard_rows(left, selection, |rows| {
+                        for (path, oid) in rows {
                             out.push(ChangedRow {
-                                path,
+                                path: path.to_owned(),
                                 change: RowChange::Unchanged { oid },
                             });
                         }
@@ -426,28 +484,18 @@ fn merge_persisted_shards_with_current_groups(
     while let Some(pair) = take_ordered(&mut left, &mut right, |shard, (id, _)| shard.id.cmp(id)) {
         match pair {
             OrderedPair::Left(shard) => {
-                from.with_shard_rows_pull(shard, selection, |rows| {
-                    merge_ordered(rows, || Ok(None), unchanged, out)
+                from.with_shard_rows(shard, selection, |rows| {
+                    merge_ordered(entry_source(rows), || Ok(None), unchanged, out)
                 })?;
                 left = persisted.next();
             }
             OrderedPair::Right((_, rows)) => {
-                merge_ordered(
-                    || Ok(None),
-                    entry_source(rows.into_iter().map(DesiredRow::into_entry)),
-                    unchanged,
-                    out,
-                )?;
+                merge_ordered(|| Ok(None), entry_source(rows), unchanged, out)?;
                 right = next_current_group()?;
             }
             OrderedPair::Both(shard, (_, rows)) => {
-                from.with_shard_rows_pull(shard, selection, |left| {
-                    merge_ordered(
-                        left,
-                        entry_source(rows.into_iter().map(DesiredRow::into_entry)),
-                        unchanged,
-                        out,
-                    )
+                from.with_shard_rows(shard, selection, |left| {
+                    merge_ordered(entry_source(left), entry_source(rows), unchanged, out)
                 })?;
                 left = persisted.next();
                 right = next_current_group()?;
@@ -563,10 +611,10 @@ fn compare_snapshot_with_current(
     let mut out = Vec::new();
     if from.shard_levels().is_flat() {
         store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            let right = || Ok(rows.next()?.map(DesiredRow::into_entry));
+            let right = || Ok(rows.next()?.map(MergeRow::from));
             match from.shards().first() {
-                Some(shard) => from.with_shard_rows_pull(shard, selection, |left| {
-                    merge_ordered(left, right, unchanged, &mut out)
+                Some(shard) => from.with_shard_rows(shard, selection, |left| {
+                    merge_ordered(entry_source(left), right, unchanged, &mut out)
                 }),
                 None => merge_ordered(|| Ok(None), right, unchanged, &mut out),
             }
@@ -633,7 +681,7 @@ fn compare_snapshot_with_current(
         store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
             merge_ordered(
                 entry_source(left_rows),
-                || Ok(rows.next()?.map(DesiredRow::into_entry)),
+                || Ok(rows.next()?.map(MergeRow::from)),
                 unchanged,
                 &mut out,
             )
@@ -935,6 +983,42 @@ mod tests {
     }
 
     #[test]
+    fn matching_snapshot_rows_reuse_the_owned_path_on_either_side() {
+        let path = gp("data/é\t.bin");
+        for owned_left in [true, false] {
+            let owned = entry(path.as_str(), "original");
+            let allocation = owned.path.as_str().as_ptr();
+            let borrowed = (path.as_borrowed(), oid("changed"));
+            let mut out = Vec::new();
+            if owned_left {
+                merge_ordered(
+                    entry_source([owned]),
+                    entry_source([borrowed]),
+                    Unchanged::Drop,
+                    &mut out,
+                )
+                .unwrap();
+            } else {
+                merge_ordered(
+                    entry_source([borrowed]),
+                    entry_source([owned]),
+                    Unchanged::Drop,
+                    &mut out,
+                )
+                .unwrap();
+            }
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].path.as_str().as_ptr(), allocation);
+            assert_eq!(
+                out[0].change,
+                RowChange::Modified {
+                    oid: oid(if owned_left { "changed" } else { "original" })
+                }
+            );
+        }
+    }
+
+    #[test]
     fn ordered_merge_preserves_failure_and_does_not_read_ahead() {
         let mut calls = 0;
         let mut right_calls = 0;
@@ -943,7 +1027,7 @@ mod tests {
             || {
                 calls += 1;
                 if calls == 1 {
-                    Ok(Some(entry("a", "a")))
+                    Ok(Some(entry("a", "a").into()))
                 } else {
                     Err(CompareError::new(
                         CompareErrorKind::GitObject,
@@ -953,7 +1037,7 @@ mod tests {
             },
             || {
                 right_calls += 1;
-                Ok(Some(entry("z", "z")))
+                Ok(Some(entry("z", "z").into()))
             },
             Unchanged::Keep,
             &mut output,

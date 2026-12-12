@@ -13,10 +13,11 @@ use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
+use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
-    AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
-    DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
+    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
     MaterializationPreparationError, PreparedMaterialization,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -95,26 +96,6 @@ impl PartialEq for MaterializedEntry {
 }
 
 impl Eq for MaterializedEntry {}
-
-/// Semantic bounds for a command-owned desired-state candidate scan.
-#[derive(Clone, Debug)]
-pub enum DesiredScope {
-    Any,
-    Subtree(GatPath),
-    Prefix(String),
-    Exact(GatPath),
-}
-
-impl DesiredScope {
-    fn into_io(self) -> DesiredCandidateScope {
-        match self {
-            Self::Any => DesiredCandidateScope::Any,
-            Self::Subtree(path) => DesiredCandidateScope::Subtree(path),
-            Self::Prefix(prefix) => DesiredCandidateScope::Prefix(prefix),
-            Self::Exact(path) => DesiredCandidateScope::Exact(path),
-        }
-    }
-}
 
 /// Semantic preparation/read stages for repository mutation workflows.
 #[derive(Debug, thiserror::Error)]
@@ -351,16 +332,16 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         candidates: Vec<AddCandidate>,
         presence: Option<&gat_io::CachePresence>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        let unknown: Vec<GatPath> = candidates
+        let mut unknown = candidates
             .iter()
             .filter(|candidate| candidate.desired == DesiredOid::Unknown)
-            .map(|candidate| candidate.path.clone())
-            .collect();
-        let looked_up: HashMap<GatPath, Oid> = if unknown.is_empty() {
+            .map(|candidate| &candidate.path)
+            .peekable();
+        let looked_up: HashMap<GatPath, Oid> = if unknown.peek().is_none() {
             HashMap::new()
         } else {
             self.session
-                .desired_entries_exact(&unknown)
+                .desired_entries_exact(unknown)
                 .map_err(RepositoryStateError::read)?
                 .into_iter()
                 .map(|entry| (entry.path, entry.oid))
@@ -568,18 +549,14 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
             .map_err(RepositoryMutationError::read)
     }
 
-    pub fn resolve_removals(
+    pub fn resolve_removals<'a>(
         &mut self,
-        scopes: Vec<DesiredScope>,
+        scopes: impl IntoIterator<Item = DesiredScope<'a>>,
         mut remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), RepositoryMutationError> {
-        let scopes = scopes
-            .into_iter()
-            .map(DesiredScope::into_io)
-            .collect::<Vec<_>>();
         let track = self.exclude_edit.is_some();
         let mut accepted = BTreeSet::new();
-        let resolved = self.session.resolve_removals(&scopes, |path| {
+        let resolved = self.session.resolve_removals(scopes, |path| {
             let removed = remove(path);
             if removed && track {
                 accepted.insert(path.clone());

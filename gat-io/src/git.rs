@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::history::HistorySelection;
-use gat_core::lock::Entry;
+use gat_core::lexical_path::GatPathRef;
+use gat_core::oid::Oid;
 
 use crate::RepositoryLayout;
 
@@ -140,13 +141,12 @@ impl GitReader {
     pub fn visit_history_lock_entries<E>(
         &self,
         selection: &HistorySelection,
-        keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<(), E>,
+        visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
     ) -> Result<HistoryStats, E>
     where
         E: From<GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        history::visit_history_lock_entries_with(&self.repo, selection, keep, visit)
+        history::visit_history_lock_entries_with(&self.repo, selection, visit)
     }
 }
 

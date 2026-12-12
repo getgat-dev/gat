@@ -29,8 +29,8 @@ use std::borrow::Cow;
 
 use super::{
     Connection, DesiredRow, DesiredStateWrite, Entry, Result, StateResultExt, StateStore,
-    StateStoreError, decode_desired_row, decode_shard_id, descendant_range, params_from_iter,
-    sql_chunk_size, sql_placeholders,
+    StateStoreError, decode_desired_row, descendant_range, params_from_iter, sql_chunk_size,
+    sql_placeholders,
 };
 use gat_core::globs::GlobBound;
 use gat_core::selection::Selection;
@@ -48,7 +48,7 @@ pub(crate) enum DesiredSpan<'a> {
     /// resolved as an exact point plus a descendant range (see [`descendant_range`]).
     Scope(&'a gat_core::lexical_path::GatPath),
     /// Exactly the named paths (chunked `IN (...)` lookups, never a scan).
-    Exact(&'a [gat_core::lexical_path::GatPath]),
+    Exact(Vec<&'a str>),
     /// One coalesced union of disjoint lexical ranges and exact points.
     Union(UnionPlan),
 }
@@ -165,9 +165,9 @@ impl<'a> DesiredQuery<'a> {
     /// Exactly `paths`, resolved by chunked primary-key lookups. Never
     /// broadened into a scan, however many paths are named.
     #[must_use]
-    pub const fn exact(paths: &'a [gat_core::lexical_path::GatPath]) -> Self {
+    pub fn exact(paths: impl IntoIterator<Item = &'a gat_core::lexical_path::GatPath>) -> Self {
         Self {
-            span: DesiredSpan::Exact(paths),
+            span: DesiredSpan::Exact(super::sorted_unique_paths(paths)),
             residual: None,
         }
     }
@@ -355,24 +355,8 @@ fn retain_uncovered_exacts(exact: &mut Vec<String>, ranges: &[LexicalRange]) {
     });
 }
 
-/// `SELECT {columns}` over the desired rows of an `All` (`scope = None`) or
-/// `Scope` span, so the scope range is composed in exactly one place for
-/// both row cursors and counts.
-fn scope_sql(
-    columns: &str,
-    scope: Option<&gat_core::lexical_path::GatPath>,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let mut sql = format!("SELECT {columns} FROM state WHERE desired_oid IS NOT NULL");
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(scope) = scope {
-        let (lower, upper) = descendant_range(scope.as_str());
-        sql.push_str(" AND (path = ? OR (path >= ? AND path < ?))");
-        params.push(scope.as_str().to_string().into());
-        params.push(lower.into());
-        params.push(upper.into());
-    }
-    (sql, params)
-}
+const DESIRED_SCOPE_SQL: &str =
+    ordered_scope_sql!("SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL");
 
 /// One bounded, keyset-paginated fetch of a [`LexicalRange`]: `path`
 /// strictly after `frontier` (or `>= lower` for the first fetch), below
@@ -491,42 +475,43 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
         }
     }
 
-    fn buffered(&self) -> Option<&DesiredRow> {
-        self.buffer.as_slice().first()
-    }
-
     fn lower_bound(&self) -> Option<&str> {
-        self.buffered()
+        self.buffer
+            .as_slice()
+            .first()
             .map(|row| row.path.as_str())
             .or_else(|| self.paths.get(self.next).map(AsRef::as_ref))
     }
 
-    fn fill(&mut self, prepare_context: &'static str, query_context: &'static str) -> Result<()> {
-        while self.buffered().is_none() && self.next < self.paths.len() {
-            let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
-            let chunk = &self.paths[self.next..end];
-            self.next = end;
-            let sql = exact_chunk_sql(chunk.len());
-            let params = chunk.iter().map(AsRef::as_ref);
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_sql_statement_prepared();
-            let mut stmt = self
-                .conn
-                .prepare_cached(&sql)
-                .state_context(prepare_context)?;
-            let mut rows = stmt
-                .query(params_from_iter(params))
-                .state_context(query_context)?;
-            let mut decoded = Vec::new();
-            while let Some(row) = rows.next().state_context("reading desired-state row")? {
-                #[cfg(any(test, feature = "test-support"))]
-                test_support::record_candidate_row_visited();
-                decoded.push(decode_desired_row(row)?);
-            }
-            self.buffer = decoded.into_iter();
-        }
+    /// Fetch just one chunk, even if it is empty. In a union, the next
+    /// range may sort before the following exact chunk.
+    fn fill(&mut self) -> Result<()> {
+        let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
+        let chunk = &self.paths[self.next..end];
+        let sql = exact_chunk_sql(chunk.len());
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_sql_statement_prepared();
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .state_context("preparing desired-state exact cursor")?;
+        let rows = stmt
+            .query(params_from_iter(chunk.iter().map(AsRef::as_ref)))
+            .state_context("querying desired-state exact rows")?;
+        self.buffer = decode_page(rows)?.into_iter();
+        self.next = end;
         Ok(())
     }
+}
+
+fn decode_page(mut rows: rusqlite::Rows<'_>) -> Result<Vec<DesiredRow>> {
+    let mut decoded = Vec::new();
+    while let Some(row) = rows.next().state_context("reading desired-state row")? {
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_candidate_row_visited();
+        decoded.push(decode_desired_row(row)?);
+    }
+    Ok(decoded)
 }
 
 /// Page size for one bounded fetch of a union plan's range stream --
@@ -536,7 +521,7 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
 /// matter how many rows `LIMIT` returns, so the bind budget gives no
 /// reason to buffer tens of thousands of rows per page; this is purely
 /// a memory/laziness knob bounding how much of the *current* range
-/// [`RangeStream::advance`] may hold before the caller (or the union
+/// [`RangeStream::fill`] may hold before the caller (or the union
 /// cursor's other stream) is given a chance to run.
 const RANGE_STREAM_PAGE_ROWS: usize = 512;
 
@@ -545,10 +530,6 @@ const RANGE_STREAM_PAGE_ROWS: usize = 512;
 /// disjoint sequence, so walking them in order and keyset-paginating
 /// only the *current* range yields a globally `path`-ordered stream
 /// without ever holding more than one range's current page in memory.
-/// The next range is only opened once the current one is confirmed
-/// exhausted (an empty fetch), so a plan with many populated ranges
-/// never touches a later range before the caller has drained the
-/// earlier ones.
 struct RangeStream<'a> {
     conn: &'a Connection,
     ranges: Vec<LexicalRange>,
@@ -559,79 +540,51 @@ struct RangeStream<'a> {
     /// `lower` bound inclusively.
     frontier: Option<gat_core::lexical_path::GatPath>,
     buffer: std::vec::IntoIter<DesiredRow>,
-    peeked: Option<DesiredRow>,
 }
 
 impl RangeStream<'_> {
-    /// Make sure `self.peeked` holds the next row (fetching more,
-    /// possibly through a fresh statement over the current or a
-    /// subsequent range, as needed). A no-op once every range is
-    /// exhausted or a row is already peeked.
-    fn advance(&mut self) -> Result<()> {
-        if self.peeked.is_some() {
-            return Ok(());
-        }
-        loop {
-            if let Some(row) = self.buffer.next() {
-                self.peeked = Some(row);
-                return Ok(());
-            }
-            if self.range_idx >= self.ranges.len() {
-                return Ok(());
-            }
-            let range = &self.ranges[self.range_idx];
-            let (sql, params) = range_chunk_sql(
-                &range.lower,
-                range.upper.as_deref(),
-                self.frontier
-                    .as_ref()
-                    .map(gat_core::lexical_path::GatPath::as_str),
-                RANGE_STREAM_PAGE_ROWS,
-            );
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_sql_statement_prepared();
-            let mut stmt = self
-                .conn
-                .prepare_cached(&sql)
-                .state_context("preparing desired-state union range cursor")?;
-            let mut rows = stmt
-                .query(params_from_iter(params.iter()))
-                .state_context("querying desired-state union range rows")?;
-            let mut decoded = Vec::new();
-            while let Some(row) = rows.next().state_context("reading desired-state row")? {
-                #[cfg(any(test, feature = "test-support"))]
-                test_support::record_candidate_row_visited();
-                decoded.push(decode_desired_row(row)?);
-            }
-            if decoded.is_empty() {
-                // This range is exhausted: move on to the next one
-                // without ever having opened a statement for it early.
-                self.range_idx += 1;
-                self.frontier = None;
-                continue;
-            }
-            self.frontier = Some(decoded[decoded.len() - 1].path.clone());
-            self.buffer = decoded.into_iter();
-        }
+    fn lower_bound(&self) -> Option<&str> {
+        self.buffer
+            .as_slice()
+            .first()
+            .map(|row| row.path.as_str())
+            .or_else(|| {
+                self.ranges
+                    .get(self.range_idx)
+                    .map(|range| range.lower.as_str())
+            })
     }
 
-    /// A cheap lower bound on the path this stream's next row (if any)
-    /// could have, without preparing or advancing any statement: the
-    /// already-peeked row's path if one is buffered, the current
-    /// in-memory page's next row if one is still queued, otherwise the
-    /// current range's own `lower` bound (the real next row, once
-    /// fetched, can only be `>=` it). Returns `None` once every range is
-    /// confirmed exhausted. Used by [`UnionCursor::next_row`] to decide
-    /// which side could possibly hold the next logical row without
-    /// forcing this stream to fetch just to find out.
-    fn lower_bound(&self) -> Option<&str> {
-        if let Some(row) = &self.peeked {
-            return Some(row.path.as_str());
+    fn fill(&mut self) -> Result<()> {
+        let range = &self.ranges[self.range_idx];
+        let (sql, params) = range_chunk_sql(
+            &range.lower,
+            range.upper.as_deref(),
+            self.frontier
+                .as_ref()
+                .map(gat_core::lexical_path::GatPath::as_str),
+            RANGE_STREAM_PAGE_ROWS,
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_sql_statement_prepared();
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .state_context("preparing desired-state union range cursor")?;
+        let rows = stmt
+            .query(params_from_iter(params.iter()))
+            .state_context("querying desired-state union range rows")?;
+        let decoded = decode_page(rows)?;
+        // A short page proves exhaustion. Only a full page needs a
+        // continuation key and another query against this range.
+        if decoded.len() == RANGE_STREAM_PAGE_ROWS {
+            self.frontier = Some(decoded[RANGE_STREAM_PAGE_ROWS - 1].path.clone());
+        } else {
+            self.range_idx += 1;
+            self.frontier = None;
         }
-        if let Some(row) = self.buffer.as_slice().first() {
-            return Some(row.path.as_str());
-        }
-        self.ranges.get(self.range_idx).map(|r| r.lower.as_str())
+        self.buffer = decoded.into_iter();
+        Ok(())
     }
 }
 
@@ -651,7 +604,6 @@ impl<'a> UnionCursor<'a> {
             range_idx: 0,
             frontier: None,
             buffer: Vec::new().into_iter(),
-            peeked: None,
         };
         let exact = ExactCursor::new(conn, plan.exact);
         Self { ranges, exact }
@@ -659,40 +611,27 @@ impl<'a> UnionCursor<'a> {
 
     fn next_row(&mut self) -> Result<Option<DesiredRow>> {
         loop {
-            let ranges_bound = self.ranges.lower_bound();
-            let exact_bound = self.exact.lower_bound();
-            match (ranges_bound, exact_bound) {
-                (None, None) => return Ok(None),
-                (Some(_), None) => {
-                    self.ranges.advance()?;
-                    return Ok(self.ranges.peeked.take());
+            // Recompare after every fetch: a missing key or empty range
+            // can change which stream has the earlier lower bound.
+            let exact = self.exact.lower_bound();
+            if self
+                .ranges
+                .lower_bound()
+                .is_some_and(|range| exact.is_none_or(|key| range <= key))
+            {
+                if let Some(row) = self.ranges.buffer.next() {
+                    return Ok(Some(row));
                 }
-                (None, Some(_)) => {
-                    self.fill_exact()?;
-                    return Ok(self.exact.buffer.next());
+                self.ranges.fill()?;
+            } else if exact.is_some() {
+                if let Some(row) = self.exact.buffer.next() {
+                    return Ok(Some(row));
                 }
-                (Some(rb), Some(eb)) => {
-                    if self.ranges.peeked.is_some() && rb <= eb {
-                        return Ok(self.ranges.peeked.take());
-                    }
-                    if self.exact.buffered().is_some() && eb <= rb {
-                        return Ok(self.exact.buffer.next());
-                    }
-                    if rb <= eb {
-                        self.ranges.advance()?;
-                    } else {
-                        self.fill_exact()?;
-                    }
-                }
+                self.exact.fill()?;
+            } else {
+                return Ok(None);
             }
         }
-    }
-
-    fn fill_exact(&mut self) -> Result<()> {
-        self.exact.fill(
-            "preparing desired-state union exact cursor",
-            "querying desired-state union exact rows",
-        )
     }
 }
 
@@ -724,10 +663,9 @@ impl DesiredRows<'_> {
                 // (or mistime) how much storage work an early exit like
                 // `desired_any()` actually did.
                 RowSource::Exact(cursor) => {
-                    cursor.fill(
-                        "preparing desired-state exact cursor",
-                        "querying desired-state exact rows",
-                    )?;
+                    while cursor.buffer.as_slice().is_empty() && cursor.next < cursor.paths.len() {
+                        cursor.fill()?;
+                    }
                     let Some(row) = cursor.buffer.next() else {
                         return Ok(None);
                     };
@@ -764,35 +702,35 @@ where
             source: RowSource::Empty,
             residual: query.residual,
         }),
-        DesiredSpan::Exact(paths) => {
-            let mut sorted: Vec<&str> = paths
-                .iter()
-                .map(gat_core::lexical_path::GatPath::as_str)
-                .collect();
-            sorted.sort_unstable();
-            sorted.dedup();
-            f(DesiredRows {
-                source: RowSource::Exact(ExactCursor::new(conn, sorted)),
-                residual: query.residual,
-            })
-        }
+        DesiredSpan::Exact(paths) => f(DesiredRows {
+            source: RowSource::Exact(ExactCursor::new(conn, paths)),
+            residual: query.residual,
+        }),
         DesiredSpan::All | DesiredSpan::Scope(_) => {
             let scope = match query.span {
                 DesiredSpan::Scope(scope) => Some(scope),
                 _ => None,
             };
-            let (mut sql, params) = scope_sql("path, desired_oid", scope);
-            sql.push_str(" ORDER BY path");
+            let sql = if scope.is_some() {
+                DESIRED_SCOPE_SQL
+            } else {
+                "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path"
+            };
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_sql_statement_prepared();
             let mut stmt = conn
-                .prepare(&sql)
+                .prepare_cached(sql)
                 .state_context("preparing desired-state cursor")
                 .map_err(E::from)?;
-            let rows = stmt
-                .query(params_from_iter(params.iter()))
-                .state_context("opening desired-state cursor")
-                .map_err(E::from)?;
+            let rows = match scope {
+                Some(path) => {
+                    let (lower, upper) = descendant_range(path.as_str());
+                    stmt.query((path.as_str(), lower, upper))
+                }
+                None => stmt.query([]),
+            }
+            .state_context("opening desired-state cursor")
+            .map_err(E::from)?;
             f(DesiredRows {
                 source: RowSource::Range(rows),
                 residual: query.residual,
@@ -836,13 +774,27 @@ fn count_scope_rows(
     conn: &Connection,
     scope: Option<&gat_core::lexical_path::GatPath>,
 ) -> Result<u64> {
-    let (sql, params) = scope_sql("COUNT(*)", scope);
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_sql_statement_prepared();
-    conn.query_row(&sql, params_from_iter(params.iter()), |row| {
+    let decode = |row: &rusqlite::Row<'_>| {
         let count = row.get::<_, i64>(0)?;
         u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
-    })
+    };
+    if let Some(scope) = scope {
+        let (lower, upper) = descendant_range(scope.as_str());
+        conn.query_row(
+            "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL
+             AND (path = ?1 OR (path >= ?2 AND path < ?3))",
+            (scope.as_str(), lower, upper),
+            decode,
+        )
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL",
+            [],
+            decode,
+        )
+    }
     .state_context("counting desired-state rows")
 }
 
@@ -1008,40 +960,6 @@ struct ShardedDesiredRow {
     row: DesiredRow,
 }
 
-/// Decode `value` (the `desired_shard_id` column) into a
-/// [`crate::lock::LockShardId`], reusing `last_shard`'s already-
-/// parsed id when this row's raw spelling matches it -- an allocation-
-/// free `LockShardId: PartialEq<str>` comparison -- instead of running
-/// `LockShardId::parse_canonical` on every row. Since the traversal is
-/// ordered by `desired_shard_id`, a mismatch only ever happens on the
-/// first row of a new group, so a malformed spelling is caught
-/// immediately rather than silently reused across the group.
-fn decode_or_reuse_shard_id(
-    last_shard: &mut Option<(String, crate::lock::LockShardId)>,
-    value: rusqlite::types::ValueRef<'_>,
-    path: &str,
-) -> Result<crate::lock::LockShardId> {
-    let raw = match value {
-        rusqlite::types::ValueRef::Null => {
-            return Err(StateStoreError::InvalidRow {
-                detail: format!("desired-state row {path:?} has no desired_shard_id"),
-            });
-        }
-        other => other
-            .as_str()
-            .map_err(rusqlite::Error::from)
-            .state_context("reading desired-state row")?,
-    };
-    if let Some((last_raw, id)) = last_shard.as_ref()
-        && last_raw == raw
-    {
-        return Ok(*id);
-    }
-    let id = decode_shard_id(raw, "desired_shard_id")?;
-    *last_shard = Some((raw.to_string(), id));
-    Ok(id)
-}
-
 /// A full desired-state traversal, ordered by `(desired_shard_id, path)`
 /// using each row's already-stored shard id, produced by
 /// [`StateStore::with_current_shard_groups`]. Rows are decoded and
@@ -1053,9 +971,7 @@ pub struct CurrentShardGroups<'a> {
     rows: rusqlite::Rows<'a>,
     residual: Option<&'a Selection>,
     pending: Option<ShardedDesiredRow>,
-    /// The most recently decoded `(raw spelling, typed id)` pair -- see
-    /// [`decode_or_reuse_shard_id`].
-    last_shard: Option<(String, crate::lock::LockShardId)>,
+    shard_ids: super::ShardIdDecoder,
 }
 
 impl CurrentShardGroups<'_> {
@@ -1070,7 +986,14 @@ impl CurrentShardGroups<'_> {
             };
             let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
             let path: String = row.get(1).state_context("reading desired-state row")?;
-            let shard_id = decode_or_reuse_shard_id(&mut self.last_shard, shard_value, &path)?;
+            let raw = shard_value
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)
+                .state_context("reading desired-state row")?
+                .ok_or_else(|| StateStoreError::InvalidRow {
+                    detail: format!("desired-state row {path:?} has no desired_shard_id"),
+                })?;
+            let shard_id = self.shard_ids.decode(raw)?;
             let row = ShardedDesiredRow {
                 shard_id,
                 row: super::decode_desired_row_raw(
@@ -1152,7 +1075,7 @@ impl StateStore {
             rows,
             residual,
             pending: None,
-            last_shard: None,
+            shard_ids: super::ShardIdDecoder::default(),
         })
     }
 }
@@ -1496,6 +1419,63 @@ mod tests {
     }
 
     #[test]
+    fn scoped_cursor_seeks_to_the_first_hit_without_sorting_the_subtree() {
+        let (_tmp, store) = store_with(&["data.bin", "data0"]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO state(path, desired_oid, desired_shard_id)
+             SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;",
+            )
+            .unwrap();
+        let mut stmt = store.conn.prepare(DESIRED_SCOPE_SQL).unwrap();
+        let first: String = stmt
+            .query_row(("data", "data/", "data0"), |row| row.get(0))
+            .unwrap();
+        assert_eq!(first, "data/00000");
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
+        assert!(stmt.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+    }
+
+    #[test]
+    fn dirty_pages_seek_past_the_exact_key_and_skipped_siblings() {
+        let (_tmp, mut store) = store_with(&["a", "data.bin", "data/a", "data/b", "data0", "z"]);
+        store.upsert_many(&[entry("data", 1)]).unwrap();
+        let scope = gp("data");
+        for (after, expected) in [
+            (None, Some("data")),
+            (Some("a"), Some("data")),
+            (Some("data"), Some("data/a")),
+            (Some("data.bin"), Some("data/a")),
+            (Some("data/a"), Some("data/b")),
+            (Some("data/b"), None),
+            (Some("z"), None),
+        ] {
+            let rows = store
+                .dirty_rows_in_scope_after(Some(&scope), after.map(gp).as_ref(), 1)
+                .unwrap();
+            assert!(rows.len() <= 1);
+            assert_eq!(
+                rows.first().map(|row| row.path.as_str()),
+                expected,
+                "{after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn materialized_exact_keys_are_ordered_and_unique_across_chunks() {
+        let (_tmp, mut store) = store_with(&[]);
+        store.upsert_many(&[entry("a", 1), entry("z", 2)]).unwrap();
+        let mut keys = vec![gp("z")];
+        keys.extend((0..sql_chunk_size(1)).map(|i| gp(&format!("missing-{i}"))));
+        keys.extend([gp("z"), gp("a")]);
+        let rows = store.materialized_rows_for(&keys).unwrap();
+        assert!(rows.iter().map(|row| row.path().as_str()).eq(["a", "z"]));
+    }
+
+    #[test]
     fn scope_span_returns_the_exact_path_and_its_descendants_only() {
         let (_tmp, store) =
             store_with(&["data", "data.bin", "data/a.bin", "data/n/b.bin", "z.bin"]);
@@ -1686,6 +1666,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn short_range_pages_need_no_empty_probe_and_full_pages_resume() {
+        let mut keys: Vec<_> = (0..=RANGE_STREAM_PAGE_ROWS)
+            .map(|i| format!("a/{i:04}"))
+            .collect();
+        keys.extend(["b".to_owned(), "c/x".to_owned()]);
+        let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+        let (_tmp, store) = store_with(&refs);
+        let query = DesiredQuery::from_candidate_bounds([
+            CandidateBound::prefix("c/"),
+            CandidateBound::exact("b"),
+            CandidateBound::prefix("a/"),
+        ]);
+        let before = test_support::snapshot();
+        assert_eq!(paths(store.desired_rows(query).unwrap()), keys);
+        assert_eq!(test_support::snapshot().0 - before.0, 4);
+    }
+
+    #[test]
+    fn empty_range_returns_control_to_an_earlier_exact_hit() {
+        let (_tmp, store) = store_with(&["b", "z/last"]);
+        let query = DesiredQuery::from_candidate_bounds([
+            CandidateBound::prefix("a/"),
+            CandidateBound::exact("b"),
+            CandidateBound::prefix("c/"),
+            CandidateBound::prefix("z/"),
+        ]);
+        let before = test_support::snapshot();
+        assert!(store.desired_any(query).unwrap());
+        let after = test_support::snapshot();
+        assert_eq!(after.0 - before.0, 2);
+        assert_eq!(after.3 - before.3, 1);
+    }
+
     /// `desired_any()` over a union plan with many disjoint, *all
     /// populated*, lexically later ranges must still stop at the first
     /// range's first row: it must neither prepare a statement for any
@@ -1730,7 +1744,7 @@ mod tests {
     /// empty ranges: `UnionCursor::next_row` must compare cheap lower
     /// bounds and see that the exact stream's actual row already sorts
     /// before every range's own `lower` bound, so it can return without
-    /// ever calling `RangeStream::advance`.
+    /// ever calling `RangeStream::fill`.
     #[test]
     fn desired_any_does_not_touch_many_later_empty_ranges_after_an_early_exact_hit() {
         let range_count = 50;
@@ -2111,7 +2125,7 @@ mod tests {
 
     /// The parse-once-per-group cache introduced for this cursor must
     /// never let a malformed `desired_shard_id` slip through: since
-    /// `decode_or_reuse_shard_id` only reuses the previous row's typed
+    /// `ShardIdDecoder` only reuses the previous row's typed
     /// id when the raw spelling still matches it, a spelling change --
     /// including a change *into* garbage -- always re-parses and fails
     /// immediately, rather than being silently reused from the last

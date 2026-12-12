@@ -26,6 +26,11 @@ impl CachePresenceSession {
         }
     }
 
+    /// A worker-local version of [`Self::contains`] for repeated checks.
+    pub fn checker(&self) -> impl FnMut(&Oid) -> bool + '_ {
+        self.cache.checker()
+    }
+
     /// Whether the object path currently exists.
     ///
     /// Invalid physical cache paths are treated as absent, preserving the

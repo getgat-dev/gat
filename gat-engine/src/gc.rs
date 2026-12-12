@@ -192,27 +192,17 @@ fn mark_repository(
 ) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_entries::<MarkError>(
-            selection,
-            |_| true,
-            |entry| {
-                keep.insert(entry.oid);
-                Ok(())
-            },
-        )?
+        repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+            keep.insert(oid);
+            Ok(())
+        })?
         .shallow
     } else {
         false
     };
-    gat_io::LockStore::visit_repository(
-        repo.layout(),
-        None,
-        |_| true,
-        |entry| {
-            keep.insert(entry.oid);
-            Ok(())
-        },
-    )?;
+    gat_io::LockStore::visit_repository_oids(repo.layout(), |oid| {
+        keep.insert(oid);
+    })?;
     Ok((keep, shallow))
 }
 
@@ -296,14 +286,10 @@ fn mark_bare_repository(
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
     let mut keep = HashSet::new();
-    let stats = repo.visit_history_lock_entries::<MarkError>(
-        selection,
-        |_| true,
-        |entry| {
-            keep.insert(entry.oid);
-            Ok(())
-        },
-    )?;
+    let stats = repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+        keep.insert(oid);
+        Ok(())
+    })?;
     Ok((keep, stats.shallow))
 }
 

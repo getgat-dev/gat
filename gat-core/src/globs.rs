@@ -268,14 +268,59 @@ const fn match_options() -> glob::MatchOptions {
     }
 }
 
-/// A compiled set of include/exclude glob patterns, ready to be matched
-/// against many paths without recompiling a pattern per path/call --
-/// [`glob::Pattern::new`] parses the pattern text once here, so
-/// [`Self::matches`] only ever does the (cheap) match itself.
+/// Keep the original order for query planning. Index only large lists, and
+/// only when a candidate actually reaches the residual filter.
+#[derive(Clone, Debug, Default)]
+struct PatternSet {
+    patterns: Vec<GatGlobPattern>,
+    index: OnceLock<Arc<PatternIndex>>,
+}
+
+#[derive(Debug)]
+struct PatternIndex {
+    literals: Vec<usize>,
+    wildcards: Vec<usize>,
+}
+
+impl PatternSet {
+    const fn new(patterns: Vec<GatGlobPattern>) -> Self {
+        Self {
+            patterns,
+            index: OnceLock::new(),
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        if self.patterns.len() <= 16 {
+            return self.patterns.iter().any(|pattern| pattern.matches(path));
+        }
+        self.matches_indexed(path)
+    }
+
+    fn matches_indexed(&self, path: &str) -> bool {
+        let patterns = &self.patterns;
+        let index = self.index.get_or_init(|| {
+            let (mut literals, wildcards): (Vec<_>, Vec<_>) = (0..patterns.len())
+                .partition(|&i| matches!(patterns[i].bound(), GlobBound::Exact(_)));
+            literals.sort_unstable_by_key(|&i| patterns[i].as_str());
+            Arc::new(PatternIndex {
+                literals,
+                wildcards,
+            })
+        });
+        index
+            .literals
+            .binary_search_by_key(&path, |&i| patterns[i].as_str())
+            .is_ok()
+            || index.wildcards.iter().any(|&i| patterns[i].matches(path))
+    }
+}
+
+/// A compiled set of include/exclude patterns evaluated relative to a scope.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GlobFilter {
-    include: Vec<GatGlobPattern>,
-    exclude: Vec<GatGlobPattern>,
+    include: PatternSet,
+    exclude: PatternSet,
 }
 
 impl GlobFilter {
@@ -283,17 +328,20 @@ impl GlobFilter {
         include: Vec<GatGlobPattern>,
         exclude: Vec<GatGlobPattern>,
     ) -> Self {
-        Self { include, exclude }
+        Self {
+            include: PatternSet::new(include),
+            exclude: PatternSet::new(exclude),
+        }
     }
 
     /// Whether `rel_path` is selected: everything matches when `include`
     /// is empty, otherwise only paths matching some `include` pattern;
     /// `exclude` always wins over `include`.
     pub fn matches(&self, rel_path: &str) -> bool {
-        if !self.include.is_empty() && !any_match(&self.include, rel_path) {
+        if !self.include.patterns.is_empty() && !self.include.matches(rel_path) {
             return false;
         }
-        !any_match(&self.exclude, rel_path)
+        !self.exclude.matches(rel_path)
     }
 
     /// Whether this filter selects everything unconditionally (no
@@ -301,21 +349,45 @@ impl GlobFilter {
     /// a [`GlobFilter`] (or calling [`Self::matches`] per path) entirely
     /// on the common, unrestricted path.
     pub const fn is_unrestricted(&self) -> bool {
-        self.include.is_empty() && self.exclude.is_empty()
+        self.include.patterns.is_empty() && self.exclude.patterns.is_empty()
     }
 
     pub(crate) fn include_globs(&self) -> &[GatGlobPattern] {
-        &self.include
+        &self.include.patterns
     }
-}
-
-fn any_match(patterns: &[GatGlobPattern], rel_path: &str) -> bool {
-    patterns.iter().any(|pattern| pattern.matches(rel_path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_mixed_filters_match_linear_evaluation_and_preserve_order() {
+        let patterns = |extra: [&str; 3]| {
+            (0..64)
+                .rev()
+                .map(|i| GatGlobPattern::parse(&format!("data/{i}")).unwrap())
+                .chain(extra.map(|p| GatGlobPattern::parse(p).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let include = patterns(["**/*.bin", "日本/α", "data/1"]);
+        let exclude = patterns(["tmp/**", "data/x.bin", "other"]);
+        let filter = GlobFilter::from_patterns(include.clone(), exclude.clone());
+        for path in [
+            "data/1",
+            "data/64",
+            "日本/α",
+            "tmp/x.bin",
+            "data/x.bin",
+            "x.bin",
+            "other",
+        ] {
+            let expected =
+                include.iter().any(|p| p.matches(path)) && !exclude.iter().any(|p| p.matches(path));
+            assert_eq!(filter.matches(path), expected, "{path}");
+        }
+        assert_eq!(filter.include_globs(), include);
+    }
 
     #[test]
     fn has_glob_metacharacters_detects_wildcards() {

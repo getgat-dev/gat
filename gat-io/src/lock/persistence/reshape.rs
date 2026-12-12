@@ -18,23 +18,24 @@ use super::{
 use crate::lock::reshape_record::{
     PREPARED_PHASE, PreparedRecord, TxnRecord, read_record, reshape_root, transaction_directories,
 };
+use gat_core::lock::validated::OrderedEntries;
 use std::path::{Path, PathBuf};
 
-/// Both locks have unique paths, but their entry order may differ
-/// because a sharded load groups entries by shard.
-fn same_entries(staged: &Lock, expected: &Lock) -> bool {
-    if staged.entries.len() != expected.entries.len() {
-        return false;
+/// A flat staged lock is already in path order. Sharded loads group
+/// entries by shard, so compare those through a borrowed lookup table.
+fn same_entries(staged: &Lock, expected: &OrderedEntries<'_>, shape: OnDiskShape) -> bool {
+    if shape == OnDiskShape::Flat {
+        return expected.rows().eq(&staged.entries);
     }
-    let expected_oids: std::collections::HashMap<_, _> = expected
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), entry.oid))
+    let mut remaining: std::collections::HashMap<_, _> = expected
+        .rows()
+        .map(|entry| (&entry.path, &entry.oid))
         .collect();
     staged
         .entries
         .iter()
-        .all(|entry| expected_oids.get(entry.path.as_str()) == Some(&entry.oid))
+        .all(|entry| remaining.remove(&entry.path) == Some(&entry.oid))
+        && remaining.is_empty()
 }
 
 /// Transactionally replace the live `<root>/gat.lock` with `lock` in the
@@ -46,7 +47,11 @@ fn same_entries(staged: &Lock, expected: &Lock) -> bool {
 ///
 /// Fails when nothing is tracked, the staged copy does not match `lock`,
 /// or a leftover transaction needs explicit recovery.
-pub fn reshape_transactional(root: &Path, lock: &Lock, target: LockShardLevels) -> Result<()> {
+pub(super) fn reshape_transactional(
+    root: &Path,
+    lock: &OrderedEntries<'_>,
+    target: LockShardLevels,
+) -> Result<()> {
     cleanup_completed_reshape(root)?;
 
     let (live_path, source_shape) = live_shape(root)?;
@@ -86,7 +91,7 @@ fn live_shape(root: &Path) -> Result<(PathBuf, OnDiskShape)> {
 /// and staging path for the second rename.
 fn prepare_and_commit_first_rename(
     root: &Path,
-    lock: &Lock,
+    lock: &OrderedEntries<'_>,
     source_shape: OnDiskShape,
     target_shape: OnDiskShape,
 ) -> Result<(PathBuf, PathBuf)> {
@@ -133,7 +138,7 @@ fn prepare_and_commit_first_rename(
             source: Box::new(err),
         })
     })?;
-    if !same_entries(&staged_lock, lock) {
+    if !same_entries(&staged_lock, lock, target_shape) {
         return Err(LockError::Persistence(
             PersistenceError::StagedOidMapMismatch { staging_path },
         ));
@@ -178,7 +183,7 @@ pub fn simulate_crash_after_first_rename(
 ) -> Result<()> {
     let (_, source_shape) = live_shape(root)?;
     let target_shape = OnDiskShape::for_levels(target_levels);
-    prepare_and_commit_first_rename(root, lock, source_shape, target_shape)?;
+    prepare_and_commit_first_rename(root, &lock.ordered_entries(), source_shape, target_shape)?;
     Ok(())
 }
 
@@ -454,6 +459,32 @@ mod tests {
     }
 
     #[test]
+    fn staged_comparison_checks_paths_and_oids_in_both_shapes() {
+        let mut expected = sample_lock();
+        assert!(expected.entries.len() >= 2);
+        expected
+            .entries
+            .sort_unstable_by(|a, b| b.path.cmp(&a.path));
+        let ordered = expected.ordered_entries();
+        for shape in [
+            OnDiskShape::Flat,
+            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
+        ] {
+            let mut staged = expected.clone();
+            if shape == OnDiskShape::Flat {
+                staged.entries.reverse();
+            }
+            assert!(same_entries(&staged, &ordered, shape));
+            let original = staged.entries[0].oid;
+            staged.entries[0].oid = gat_core::oid::Oid::from_bytes([17; 32]);
+            assert!(!same_entries(&staged, &ordered, shape));
+            staged.entries[0].oid = original;
+            staged.entries.pop();
+            assert!(!same_entries(&staged, &ordered, shape));
+        }
+    }
+
+    #[test]
     fn reshape_transactional_flat_to_sharded_preserves_entries_and_cleans_up_scratch_space() {
         let tmp = tempfile::tempdir().unwrap();
         let lock = sample_lock();
@@ -466,7 +497,7 @@ mod tests {
 
         reshape_transactional(
             tmp.path(),
-            &lock,
+            &lock.ordered_entries(),
             crate::lock::LockShardLevels::new(2).unwrap(),
         )
         .unwrap();
@@ -497,7 +528,7 @@ mod tests {
 
         reshape_transactional(
             tmp.path(),
-            &lock,
+            &lock.ordered_entries(),
             crate::lock::LockShardLevels::new(0).unwrap(),
         )
         .unwrap();
@@ -522,7 +553,7 @@ mod tests {
 
         reshape_transactional(
             tmp.path(),
-            &lock,
+            &lock.ordered_entries(),
             crate::lock::LockShardLevels::new(2).unwrap(),
         )
         .unwrap();
@@ -589,7 +620,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (txn, _, backup) =
                 write_prepared_txn(root.path(), OnDiskShape::Flat, OnDiskShape::Flat);
-            save_file_atomic(&sample_lock(), &backup).unwrap();
+            save_file_atomic(&sample_lock().ordered_entries(), &backup).unwrap();
             let record = txn.join("txn.json");
             let target = root.path().join("record-target");
             std::fs::rename(&record, &target).unwrap();
@@ -625,7 +656,7 @@ mod tests {
                 staging_path: txn.join("new"),
                 phase: PREPARED_PHASE.into(),
             };
-            save_file_atomic(&sample_lock(), &record.backup_path).unwrap();
+            save_file_atomic(&sample_lock().ordered_entries(), &record.backup_path).unwrap();
             std::fs::write(txn.join("txn.json"), serde_json::to_vec(&record).unwrap()).unwrap();
             assert!(matches!(
                 recover_prepared_reshape(root.path(), &txn, ReshapeRecoveryChoice::RestoreBackup),
@@ -655,7 +686,7 @@ mod tests {
             staging_path: txn.join("new"),
             phase: PREPARED_PHASE.into(),
         };
-        save_file_atomic(&sample_lock(), &record.backup_path).unwrap();
+        save_file_atomic(&sample_lock().ordered_entries(), &record.backup_path).unwrap();
         std::fs::write(txn.join("txn.json"), serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(
             recover_prepared_reshape(root.path(), &txn, ReshapeRecoveryChoice::RestoreBackup)
@@ -743,7 +774,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
 
         cleanup_completed_reshape(tmp.path()).unwrap();
 
@@ -778,7 +814,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
         assert!(!tmp.path().join("gat.lock").exists());
 
@@ -821,7 +862,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
         std::fs::rename(&staging_path, tmp.path().join("gat.lock")).unwrap();
 
@@ -880,7 +926,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
         std::fs::rename(tmp.path().join("gat.lock"), &backup_path).unwrap();
 
         // Neither `on_disk_shape` nor `load` may silently repair
@@ -929,7 +980,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
         // Simulate a crash right after the first commit rename: the
         // live path is missing, exactly the window the refresh path
         // must never mistake for "nothing tracked".
@@ -1037,7 +1093,12 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(&lock, &staging_path, LockShardLevels::new(2).unwrap()).unwrap();
+        save_sharded(
+            &lock.ordered_entries(),
+            &staging_path,
+            LockShardLevels::new(2).unwrap(),
+        )
+        .unwrap();
         let live_path = tmp.path().join("gat.lock");
         // Reproduce the crash window: first commit rename already ran
         // (old flat file moved aside to `backup_path`), second commit

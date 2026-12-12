@@ -359,14 +359,12 @@ impl PreparedBareGitRepository {
     pub fn visit_history_lock_entries<E>(
         &self,
         selection: &gat_core::history::HistorySelection,
-        keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&gat_core::lock::Entry) -> Result<(), E>,
+        visit: impl FnMut(gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid) -> Result<(), E>,
     ) -> Result<super::HistoryStats, E>
     where
         E: From<super::GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        self.reader
-            .visit_history_lock_entries(selection, keep, visit)
+        self.reader.visit_history_lock_entries(selection, visit)
     }
 }
 

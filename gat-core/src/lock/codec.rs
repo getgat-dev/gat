@@ -80,13 +80,6 @@ pub(super) fn validate_path(path: &str, line: usize) -> Result<()> {
     .into())
 }
 
-/// Pull selected owned rows from a completely certified file.
-pub struct FilteredRowCursor<'a, F> {
-    view: super::reader::ValidatedLockFile<'a>,
-    next: usize,
-    keep: F,
-}
-
 /// Whether `ancestor` is a directory prefix of `path`, i.e. `path` is
 /// exactly `ancestor` followed by `/` and at least one more character --
 /// the same relationship the ordered conflict validators check.
@@ -115,32 +108,6 @@ pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
     }
 }
 
-impl<'a, F: FnMut(&str) -> bool> FilteredRowCursor<'a, F> {
-    /// Validate the complete source before invoking selection or returning rows.
-    pub fn new(text: &'a str, keep: F) -> Result<Self> {
-        Ok(Self {
-            view: super::reader::ValidatedLockFile::parse(text)?,
-            next: 0,
-            keep,
-        })
-    }
-}
-
-impl<F: FnMut(&str) -> bool> Iterator for FilteredRowCursor<'_, F> {
-    type Item = Entry;
-
-    /// Return the next selected row, allocating only its retained path.
-    fn next(&mut self) -> Option<Entry> {
-        while let Some((path, oid)) = self.view.row(self.next) {
-            self.next += 1;
-            if (self.keep)(path.as_str()) {
-                return Some(entry_from_validated_parts(path, oid));
-            }
-        }
-        None
-    }
-}
-
 /// Certify every row and whole-file invariant before invoking either callback.
 pub fn visit_rows_validated(
     text: &str,
@@ -154,15 +121,6 @@ pub fn visit_rows_validated(
         }
     }
     Ok(())
-}
-
-/// Validate the complete file, then visit matching rows in path order.
-pub fn visit_filtered_matching(
-    text: &str,
-    mut keep: impl FnMut(&str) -> bool,
-    visit: impl FnMut(Entry) -> Result<()>,
-) -> Result<()> {
-    visit_rows_validated(text, |path, _| Ok(keep(path)), visit)
 }
 
 /// Fails on a duplicate or a `/`-delimited directory-prefix conflict among
@@ -215,31 +173,54 @@ pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result
     Ok(())
 }
 
-impl Lock {
-    /// Validate uniqueness and file/directory consistency of resident entries.
-    /// Sorted inputs are scanned in place; unordered inputs sort references,
-    /// without cloning paths. Validation is linear in path bytes after ordering.
-    pub fn validate(&self) -> Result<()> {
-        validate_sorted_paths(self.sorted_entries().map(|entry| entry.path.as_str()))
+/// A reusable path-ordered view. Only unordered input needs a reference
+/// vector. Ordering alone does not certify uniqueness or prefix consistency.
+pub struct OrderedEntries<'a> {
+    direct: &'a [Entry],
+    sorted: Vec<&'a Entry>,
+}
+
+impl<'a> OrderedEntries<'a> {
+    #[must_use]
+    pub fn new(entries: &'a [Entry]) -> Self {
+        if entries.is_sorted_by(|left, right| left.path <= right.path) {
+            Self {
+                direct: entries,
+                sorted: Vec::new(),
+            }
+        } else {
+            let mut sorted: Vec<_> = entries.iter().collect();
+            sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            Self {
+                direct: &[],
+                sorted,
+            }
+        }
     }
 
-    /// Entries in path order. Already sorted entries, such as parsed ones, are
-    /// borrowed in place; otherwise references are sorted without cloning paths.
-    pub(super) fn sorted_entries(&self) -> impl Iterator<Item = &Entry> {
-        let order = if self
-            .entries
-            .is_sorted_by(|left, right| left.path <= right.path)
-        {
-            None
-        } else {
-            let mut order: Vec<_> = self.entries.iter().collect();
-            order.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-            Some(order)
-        };
-        self.entries
-            .iter()
-            .enumerate()
-            .map(move |(index, entry)| order.as_ref().map_or(entry, |order| order[index]))
+    /// Repeated scans, including cloned iterators, share the same ordering.
+    pub fn rows(&self) -> impl Iterator<Item = &'a Entry> + Clone + '_ {
+        self.direct.iter().chain(self.sorted.iter().copied())
+    }
+}
+
+impl Lock {
+    /// Borrow entries in path order without changing their stored order.
+    #[must_use]
+    pub fn ordered_entries(&self) -> OrderedEntries<'_> {
+        OrderedEntries::new(&self.entries)
+    }
+
+    /// Validate once and retain the same ordering for publication.
+    pub fn validated_entries(&self) -> Result<OrderedEntries<'_>> {
+        let ordered = self.ordered_entries();
+        validate_sorted_paths(ordered.rows().map(|entry| entry.path.as_str()))?;
+        Ok(ordered)
+    }
+
+    /// Validate uniqueness and file/directory consistency of resident entries.
+    pub fn validate(&self) -> Result<()> {
+        self.validated_entries().map(drop)
     }
 
     /// Parse and validate a complete lock-v1 file before materializing entries.
@@ -278,35 +259,52 @@ impl Lock {
 
     /// Insert or update rows in input order, each exactly as
     /// [`Lock::upsert`] would (including which row a duplicate path
-    /// updates). Index existing paths for batches so each update takes
-    /// amortized constant time after the initial scan.
+    /// updates). Temporary storage is proportional to the batch size,
+    /// independent of the number of paths already tracked.
     pub fn upsert_many(&mut self, new_entries: impl IntoIterator<Item = Entry>) {
-        let mut new_entries = new_entries.into_iter().peekable();
-        let Some(first) = new_entries.next() else {
-            return;
-        };
-        if new_entries.peek().is_none() {
-            // A scan avoids hashing and cloning every path for a single edit.
-            self.upsert(first.path, first.oid);
+        use std::collections::{HashMap, hash_map::Entry as Slot};
+
+        let mut batch: Vec<_> = new_entries.into_iter().collect();
+        if batch.len() <= 1 {
+            if let Some(entry) = batch.pop() {
+                self.upsert(entry.path, entry.oid);
+            }
             return;
         }
 
-        // Collected in reverse so a duplicate path indexes its first row.
-        let mut index: std::collections::HashMap<crate::lexical_path::GatPath, usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, e)| (e.path.clone(), i))
-            .collect();
-        for e in std::iter::once(first).chain(new_entries) {
-            if let Some(&i) = index.get(&e.path) {
-                self.entries[i] = e;
-            } else {
-                index.insert(e.path.clone(), self.entries.len());
-                self.entries.push(e);
+        // Borrow keys from the batch. The first occurrence determines insertion
+        // order, but the last occurrence supplies the value.
+        let mut append = vec![true; batch.len()];
+        let mut pending = HashMap::with_capacity(batch.len());
+        for (entry, keep) in batch.iter_mut().zip(&mut append) {
+            match pending.entry(&entry.path) {
+                Slot::Vacant(slot) => {
+                    slot.insert((&mut entry.oid, keep));
+                }
+                Slot::Occupied(mut slot) => {
+                    *slot.get_mut().0 = entry.oid;
+                    *keep = false;
+                }
             }
         }
+        for existing in &mut self.entries {
+            if let Some((oid, keep)) = pending.remove(&existing.path) {
+                existing.oid = *oid;
+                *keep = false;
+                if pending.is_empty() {
+                    return;
+                }
+            }
+        }
+        let additions = pending.len();
+        drop(pending);
+        self.entries.reserve(additions);
+        self.entries.extend(
+            batch
+                .into_iter()
+                .zip(append)
+                .filter_map(|(entry, keep)| keep.then_some(entry)),
+        );
     }
 
     /// Remove the row for `path` and any row nested under it (`path/...`),
@@ -329,7 +327,8 @@ impl Lock {
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        self.sorted_entries()
+        self.ordered_entries()
+            .rows()
             .try_for_each(|entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path)))
     }
 }
