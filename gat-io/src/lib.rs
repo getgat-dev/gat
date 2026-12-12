@@ -453,6 +453,7 @@ mod local_directory;
 mod lock;
 mod remote;
 mod repository_layout;
+mod sql;
 mod state;
 mod worktree;
 

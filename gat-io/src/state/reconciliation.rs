@@ -1234,32 +1234,30 @@ fn query_dirty_rows(
     match scope {
         Some(scope) => {
             let (lower, upper) = descendant_range(scope.as_str());
-            if let Some(after) = after {
+            if let Some(after) = after.filter(|path| *path >= scope) {
+                // The exact key has already been passed. Seek straight to the
+                // frontier, even if earlier dirty rows remain unprocessed.
+                let start = lower.as_str().max(after.as_str());
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT path, desired_oid, materialized_oid
-                         FROM state
-                         WHERE dirty = 1 AND (path = ?1 OR (path >= ?2 AND path < ?3))
-                           AND path > ?4
-                         ORDER BY path
-                         LIMIT ?5",
+                         FROM state WHERE dirty = 1
+                           AND path >= ?1 AND path < ?2 AND path != ?3
+                         ORDER BY path LIMIT ?4",
                     )
                     .state_context("preparing scoped dirty-rows page query")?;
                 collect_dirty_rows(
                     &mut stmt,
-                    (scope.as_str(), &lower, &upper, after.as_str(), limit),
+                    (start, &upper, after.as_str(), limit),
                     "querying scoped dirty rows page",
                     "reading scoped dirty rows page",
                 )
             } else {
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT path, desired_oid, materialized_oid
-                         FROM state
-                         WHERE dirty = 1 AND (path = ?1 OR (path >= ?2 AND path < ?3))
-                         ORDER BY path
-                         LIMIT ?4",
-                    )
+                    .prepare_cached(ordered_scope_sql!(
+                        "SELECT path, desired_oid, materialized_oid FROM state WHERE dirty = 1",
+                        " LIMIT ?4"
+                    ))
                     .state_context("preparing scoped dirty-rows query")?;
                 collect_dirty_rows(
                     &mut stmt,

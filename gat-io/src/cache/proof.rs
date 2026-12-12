@@ -67,6 +67,7 @@ use crate::cache::object::{cache_path_oid, hash_file_oid};
 use crate::file_state::{
     IdentityCheck, StatProof, check_known_oid, decode_stat_proof, encode_stat_proof,
 };
+use crate::sql::{sql_chunk_size, sql_placeholders};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashMap;
@@ -203,24 +204,6 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// the materialized-state store's own busy timeout.
 const BUSY_TIMEOUT_MS: u32 = 10_000;
 
-/// Total bound-variable budget a single chunked statement should stay
-/// under -- comfortably below `SQLite`'s default
-/// `SQLITE_LIMIT_VARIABLE_NUMBER` (32766 as of `SQLite` 3.32). Mirrors the
-/// repository-local materialized store's budget: a
-/// logical set-based proof read/write over N oids maps to
-/// `O(N / SQL_CHUNK)` physical statements, never one statement per oid,
-/// even when N exceeds `SQLite`'s bind ceiling.
-const SQL_BIND_BUDGET: usize = 30_000;
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row -- a single-column `IN (...)`/exact
-/// lookup (1 bind/row) can batch far more oids per statement than a
-/// two-column proof upsert (2 binds/row) before hitting the same
-/// bind-variable ceiling.
-const fn sql_chunk_size(binds_per_row: usize) -> usize {
-    SQL_BIND_BUDGET / binds_per_row
-}
-
 /// Bounds how many deltas a single [`CacheState::apply_many`] mutation
 /// transaction covers, independent of `SQL_BIND_BUDGET`/`sql_chunk_size`
 /// (which only bound how many *physical statements* one transaction maps
@@ -231,12 +214,6 @@ const fn sql_chunk_size(binds_per_row: usize) -> usize {
 /// per-window bound most callers already use, so windowed callers keep
 /// committing exactly one transaction per call.
 const TRANSACTION_CHUNK: usize = 4096;
-
-/// `n` copies of `unit` (e.g. `"?"` or `"(?, ?)"`), comma-joined, for a
-/// chunked multi-row `IN (...)`/`VALUES (...), (...)` statement.
-fn sql_placeholders(unit: &str, n: usize) -> String {
-    vec![unit; n].join(", ")
-}
 
 /// A single pending change to the shared proof index, produced by the
 /// pure filesystem verifier (`verify_object_fs`) or a DB-free

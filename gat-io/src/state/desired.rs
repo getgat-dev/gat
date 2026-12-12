@@ -747,16 +747,16 @@ impl StateStore {
         self.desired_write(|desired| {
             let mut touched = std::collections::BTreeSet::new();
             for window in entries.chunks(4096) {
-                let paths: Vec<_> = window
+                let mut paths = window
                     .iter()
                     .filter(|entry| !entry.unchanged_desired())
-                    .map(|entry| entry.entry().path.clone())
-                    .collect();
-                if paths.is_empty() {
+                    .map(|entry| &entry.entry().path)
+                    .peekable();
+                if paths.peek().is_none() {
                     continue;
                 }
                 let existing = desired
-                    .desired_rows(DesiredQuery::exact(&paths))
+                    .desired_rows(DesiredQuery::exact(paths))
                     .map_err(E::from)?;
                 let existing: std::collections::HashMap<_, _> =
                     existing.iter().map(|entry| (&entry.path, entry)).collect();

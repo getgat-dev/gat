@@ -191,7 +191,10 @@ impl<'repo> DesiredStateSession<'repo> {
 
     /// Desired entries for exactly `paths`, in path order; a path without a
     /// desired entry is omitted.
-    pub fn desired_entries_exact(&self, paths: &[GatPath]) -> Result<Vec<Entry>, StateStoreError> {
+    pub fn desired_entries_exact<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a GatPath>,
+    ) -> Result<Vec<Entry>, StateStoreError> {
         self.store.desired_rows(DesiredQuery::exact(paths))
     }
 
@@ -207,9 +210,8 @@ impl<'repo> DesiredStateSession<'repo> {
         let desired_paths = candidates
             .iter()
             .filter(|(_, desired_oid)| desired_oid.is_some())
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        let materialized = self.store.materialized_rows_for(&desired_paths)?;
+            .map(|(path, _)| path);
+        let materialized = self.store.materialized_rows_for(desired_paths)?;
         let materialized_by_path = materialized
             .iter()
             .map(|row| (&row.path, row))
@@ -246,13 +248,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         return Ok(None);
                     }
                 };
-                Ok(Some(PreparedMaterialization::new(
-                    Entry {
-                        path: path.clone(),
-                        oid: *desired_oid,
-                    },
-                    proof,
-                )))
+                Ok(Some((*desired_oid, proof)))
             })
             .collect::<Vec<Result<_, MaterializationPreparationError>>>();
 
@@ -264,7 +260,7 @@ impl<'repo> DesiredStateSession<'repo> {
                         .as_ref()
                         .ok()
                         .and_then(|entry| entry.as_ref())
-                        .map(|entry| entry.entry.oid)
+                        .map(|(oid, _)| *oid)
                 })
                 .collect();
             oids.into_par_iter()
@@ -276,15 +272,16 @@ impl<'repo> DesiredStateSession<'repo> {
         let mut reused = Vec::new();
         let mut to_hash = Vec::new();
         for ((path, _), result) in candidates.into_iter().zip(results) {
-            if let Some(mut entry) = result? {
-                if let Some(inspected) = cached.remove(&entry.entry.oid) {
+            if let Some((oid, proof)) = result? {
+                if let Some(inspected) = cached.remove(&oid) {
                     let exists = inspected?;
-                    cached.insert(entry.entry.oid, Ok(exists));
+                    cached.insert(oid, Ok(exists));
                     if !exists {
                         to_hash.push(path);
                         continue;
                     }
                 }
+                let mut entry = PreparedMaterialization::new(Entry { path, oid }, proof);
                 entry.unchanged_desired = true;
                 reused.push(entry);
             } else {
@@ -542,7 +539,7 @@ impl<'repo> DesiredStateSession<'repo> {
         if paths.is_empty() {
             return Ok(());
         }
-        let desired = self.store.desired_rows(DesiredQuery::exact(paths))?;
+        let desired = self.store.desired_rows(DesiredQuery::exact(paths.iter()))?;
         let desired: HashSet<_> = desired.iter().map(|entry| &entry.path).collect();
         for path in paths.drain(..) {
             if desired.contains(&path) {

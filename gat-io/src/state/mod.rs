@@ -99,11 +99,25 @@ use crate::lock::LockShardId;
 #[cfg(test)]
 use crate::lock::LockShardLevels;
 use crate::repository_layout::RepositoryLayout;
+use crate::sql::{sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::path::Path;
+
+// A single OR predicate makes SQLite sort the entire scope before yielding
+// its first row. The exact key and descendant interval are disjoint, so
+// UNION ALL can merge two ordered index searches without a temporary tree.
+macro_rules! ordered_scope_sql {
+    ($select:literal $(, $tail:literal)?) => {
+        concat!(
+            $select, " AND path = ?1 UNION ALL ",
+            $select, " AND path >= ?2 AND path < ?3 ORDER BY path"
+            $(, $tail)?
+        )
+    };
+}
 
 mod desired;
 mod error;
@@ -208,37 +222,6 @@ fn clear_exact_paths_tx<'path>(
         }
     }
     Ok(())
-}
-
-/// Total bound-variable budget a single chunked statement should stay
-/// under -- comfortably below `SQLite`'s default
-/// `SQLITE_LIMIT_VARIABLE_NUMBER` (32766 as of `SQLite` 3.32), with margin
-/// for any statement-level params (e.g. an optional `shard_id` filter)
-/// added on top of the per-row binds. This is purely a transport/bind
-/// budget, not an algorithmic crossover threshold -- code that decides
-/// between a sparse and a bulk *plan* (e.g.
-/// `SPARSE_DIRECTORY_CONFLICT_PATHS`) must pick its own threshold rather
-/// than reuse this value.
-const SQL_BIND_BUDGET: usize = 30_000;
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row, derived from [`SQL_BIND_BUDGET`]
-/// rather than fixed: a single-column `IN (...)` chunk (1 bind/row) can
-/// batch far more rows per statement than a 3-column upsert (3
-/// binds/row) before hitting the same bind-variable ceiling.
-const fn sql_chunk_size(binds_per_row: usize) -> usize {
-    SQL_BIND_BUDGET / binds_per_row
-}
-
-/// Row-chunk size for a chunked multi-row statement that binds
-/// `binds_per_row` variables per row *plus* `shared_binds` variables
-/// bound once for the whole statement (e.g. a single shard ID reused
-/// via one numbered parameter across every row) -- the shared binds are
-/// subtracted from the budget once, up front, rather than counted
-/// `chunk.len()` times the way [`sql_chunk_size`] would if the shared
-/// value were still bound per row.
-const fn sql_chunk_size_with_shared_binds(binds_per_row: usize, shared_binds: usize) -> usize {
-    (SQL_BIND_BUDGET - shared_binds) / binds_per_row
 }
 
 /// State-local stack buffer for binding canonical shard IDs to `SQLite`.
@@ -499,6 +482,15 @@ fn decode_desired_row_raw(path: String, oid: &[u8]) -> Result<DesiredRow> {
     })
 }
 
+/// Deduplicate before chunking so a key requested in separate SQL chunks
+/// cannot reach an ordered merge twice. Only borrow the canonical text.
+fn sorted_unique_paths<'a>(paths: impl IntoIterator<Item = &'a GatPath>) -> Vec<&'a str> {
+    let mut keys: Vec<_> = paths.into_iter().map(GatPath::as_str).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 fn load_materialized_rows<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
@@ -620,14 +612,6 @@ impl MaterializedRows<'_> {
 /// bound of everything starting with `path + "/"`.
 fn descendant_range(path: &str) -> (String, String) {
     (format!("{path}/"), format!("{path}0"))
-}
-
-/// `n` copies of `unit` (e.g. `"?"` or `"(?, ?, ?)"`), comma-joined, for a
-/// chunked multi-row `IN (...)`/`VALUES (...), (...)` statement -- shared
-/// by every bulk read/write below instead of each repeating
-/// `vec![unit; n].join(", ")` inline.
-fn sql_placeholders(unit: &str, n: usize) -> String {
-    vec![unit; n].join(", ")
 }
 
 impl StateStore {

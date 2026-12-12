@@ -261,10 +261,10 @@ fn desired_only_intent(
 fn prior_only_action(
     worktree: WorktreeClient<'_>,
     cache: &CacheClient,
-    prior: &MaterializedRow,
+    prior: MaterializedRow,
 ) -> Result<SyncAction> {
-    let path = prior.path().clone();
-    let status = worktree.file_status(cache, prior)?;
+    let status = worktree.file_status(cache, &prior)?;
+    let path = prior.into_entry().path;
     Ok(match status.kind() {
         FileStatus::Absent => SyncAction::Forget(path),
         FileStatus::Matches => SyncAction::Remove(path),
@@ -444,9 +444,7 @@ pub(super) fn plan_paths_into_sink(
     merge_window: NonZeroUsize,
     sink: &mut dyn super::PlanSink,
 ) -> Result<()> {
-    let mut prior = store.materialized_rows_for(paths)?;
-    prior.sort_unstable_by(|left, right| left.path().cmp(right.path()));
-    let mut prior = prior.into_iter();
+    let mut prior = store.materialized_rows_for(paths)?.into_iter();
     store.with_desired_rows(DesiredQuery::exact(paths), |mut desired| {
         merge_desired_with_prior(
             repo,
@@ -520,7 +518,7 @@ fn merge_desired_with_prior<'a>(
     let mut current_prior = next_prior_checked!();
 
     loop {
-        match (current_desired.take(), current_prior.as_ref()) {
+        match (current_desired.take(), current_prior.take()) {
             (Some(desired), Some(prior)) if &desired.path == prior.path() => {
                 let target_matches_prior = desired.oid == prior.oid();
                 let rematerialize = target_matches_prior && policy.rematerialize();
@@ -528,7 +526,7 @@ fn merge_desired_with_prior<'a>(
                     (!target_matches_prior)
                         .then_some(MaterializationIntent::Publish(PublishKind::Replace))
                 } else {
-                    let status = worktree.file_status(cache, prior)?;
+                    let status = worktree.file_status(cache, &prior)?;
                     match status.kind() {
                         FileStatus::Absent => {
                             Some(MaterializationIntent::Publish(PublishKind::Materialize))
@@ -559,7 +557,12 @@ fn merge_desired_with_prior<'a>(
                 current_desired = next_desired_checked!();
                 current_prior = next_prior_checked!();
             }
-            (Some(desired), prior) if prior.is_none_or(|prior| &desired.path < prior.path()) => {
+            (Some(desired), prior)
+                if prior
+                    .as_ref()
+                    .is_none_or(|prior| &desired.path < prior.path()) =>
+            {
+                current_prior = prior;
                 // Materialization prepares the new representation privately
                 // before publishing it, so trusting state can skip the probe:
                 // a failed strategy leaves existing data intact.
@@ -575,7 +578,7 @@ fn merge_desired_with_prior<'a>(
                 current_desired = desired;
                 // Trusting state removes without looking.
                 let action = if validation == Validation::TrustState {
-                    SyncAction::Remove(prior.path().clone())
+                    SyncAction::Remove(prior.into_entry().path)
                 } else {
                     prior_only_action(worktree, cache, prior)?
                 };

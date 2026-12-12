@@ -332,16 +332,16 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         candidates: Vec<AddCandidate>,
         presence: Option<&gat_io::CachePresence>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        let unknown: Vec<GatPath> = candidates
+        let mut unknown = candidates
             .iter()
             .filter(|candidate| candidate.desired == DesiredOid::Unknown)
-            .map(|candidate| candidate.path.clone())
-            .collect();
-        let looked_up: HashMap<GatPath, Oid> = if unknown.is_empty() {
+            .map(|candidate| &candidate.path)
+            .peekable();
+        let looked_up: HashMap<GatPath, Oid> = if unknown.peek().is_none() {
             HashMap::new()
         } else {
             self.session
-                .desired_entries_exact(&unknown)
+                .desired_entries_exact(unknown)
                 .map_err(RepositoryStateError::read)?
                 .into_iter()
                 .map(|entry| (entry.path, entry.oid))
