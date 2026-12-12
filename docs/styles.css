@@ -534,34 +534,38 @@ body:has(#gat-home) #content-area {
 }
 
 .gat-home-switch-toggle {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+  display: inline-flex;
+  max-width: 100%;
+  gap: 0.25rem;
+  padding: 0.25rem;
   margin: 1.5rem 0 1rem;
+  border: 1px solid var(--gat-home-border);
+  border-radius: 0.875rem;
+  background: var(--gat-home-surface);
 }
 
 .gat-home-switch-toggle button {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.625rem 0.875rem;
+  justify-content: center;
+  gap: 0.375rem;
+  padding: 0 clamp(0.5rem, 2vw, 1rem);
   min-height: 2.75rem;
-  border: 1px solid var(--gat-home-border);
   border-radius: 0.625rem;
-  font-size: 0.8125rem;
-  background: var(--gat-home-surface);
-  color: var(--gat-home-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--gat-home-muted);
+  cursor: pointer;
 }
 
-.gat-home-switch-toggle button:hover,
-.gat-home-switch-toggle button[aria-pressed="true"] {
-  border-color: var(--gat-home-accent-ink);
+.gat-home-switch-toggle button[aria-pressed="false"]:hover {
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 10%, transparent);
+  color: var(--gat-home-accent-ink);
 }
 
 .gat-home-switch-toggle button[aria-pressed="true"] {
-  background: var(--gat-home-ink);
+  background: var(--gat-home-accent-ink);
   color: var(--gat-home-surface);
-  border-color: var(--gat-home-ink);
 }
 
 .gat-home-switch-terminal {
@@ -688,7 +692,6 @@ body:has(#gat-home) #content-area {
   color: var(--gat-home-accent-ink);
 }
 
-/* Each diagram occupies one quarter of the SVG strip. */
 .gat-home-workflow .gat-home-links a {
   grid-template-columns: 1fr auto;
   gap: 0.5rem;
@@ -696,42 +699,31 @@ body:has(#gat-home) #content-area {
   transition: border-color 0.15s;
 }
 
-.gat-home-diagram {
-  grid-column: 1 / -1;
-  width: 9rem;
-  max-width: 100%;
-  aspect-ratio: 2;
-  justify-self: center;
+.gat-home-feature-icon {
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0.625rem;
   margin-bottom: 0.375rem;
-  background: url("/images/gat-features.svg") 0 center / 400% auto no-repeat;
+  border-radius: 0.75rem;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-.gat-home-branches { background-position-x: 33.333%; }
-.gat-home-sync { background-position-x: 66.667%; }
-.gat-home-cache { background-position-x: 100%; }
-
 .gat-home-workflow .gat-home-links a::after {
-  grid-area: 2 / 2;
+  grid-area: 1 / 2;
+}
+
+.gat-home-workflow .gat-home-link-title {
+  grid-column: 1 / -1;
 }
 
 @media (max-width: 599px) {
   .gat-home-workflow .gat-home-links {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .gat-home-diagram {
-    grid-area: 1 / 1;
-    width: 7rem;
-    justify-self: start;
-    margin: 0;
-  }
-
-  .gat-home-workflow .gat-home-links a::after {
-    grid-area: 1 / 2;
-  }
-
-  .gat-home-workflow .gat-home-link-title {
-    grid-column: 1 / -1;
   }
 }
 

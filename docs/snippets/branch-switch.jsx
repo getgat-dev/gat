@@ -20,10 +20,16 @@ export const BranchSwitch = () => {
               aria-pressed={branch === name}
               onClick={() => setSelection(name)}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                <path d="M6 3v12m0 0c0-6 12 0 12-9" />
-                <circle cx="6" cy="18" r="3" />
-                <circle cx="18" cy="5" r="3" />
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                {branch === name ? (
+                  <path d="m5 12 4 4L19 6" />
+                ) : (
+                  <g>
+                    <path d="M6 3v12m0 0c0-6 12 0 12-7" />
+                    <circle cx="6" cy="18" r="3" />
+                    <circle cx="18" cy="5" r="3" />
+                  </g>
+                )}
               </svg>
               {name}
             </button>

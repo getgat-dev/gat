@@ -38,22 +38,34 @@ import { InstallCommand } from "/snippets/install-command.jsx";
 <div className="gat-home-workflow">
 <div className="gat-home-links">
   <a href="/set-up-a-remote">
-    <span className="gat-home-diagram gat-home-storage" aria-hidden="true" />
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 19a4.5 4.5 0 0 1-.7-8.95 7 7 0 0 1 13.5-.85A5 5 0 0 1 18 19Z" fill="currentColor" fillOpacity=".12" />
+    </svg>
     <span className="gat-home-link-title">No server to run</span>
     <span>Use a cloud bucket or a local directory you control.</span>
   </a>
   <a href="/guides/branching-and-merging">
-    <span className="gat-home-diagram gat-home-branches" aria-hidden="true" />
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 8v8m12 0v-5a5 5 0 0 0-5-5h-2m3-3-3 3 3 3" />
+      <path d="M6 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Z" />
+      <path d="M18 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Z" fill="currentColor" />
+    </svg>
     <span className="gat-home-link-title">Familiar reviews</span>
     <span>Review file versions and code in one pull request.</span>
   </a>
   <a href="/concepts/automatic-sync">
-    <span className="gat-home-diagram gat-home-sync" aria-hidden="true" />
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 9a9.5 9.5 0 0 1 16-3l2 2m0-5v5h-5M21 15a9.5 9.5 0 0 1-16 3l-2-2m0 5v-5h5" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
     <span className="gat-home-link-title">Automatic sync</span>
     <span>Restore files on branch switches, merges, and rebases.</span>
   </a>
   <a href="/concepts/how-gat-works#content-identity-is-independent-of-path">
-    <span className="gat-home-diagram gat-home-cache" aria-hidden="true" />
+    <svg className="gat-home-feature-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m12 2 10 5-10 5L2 7Z" fill="currentColor" fillOpacity=".12" />
+      <path d="m2 12 10 5 10-5M2 17l10 5 10-5" />
+    </svg>
     <span className="gat-home-link-title">Efficient caching</span>
     <span>Cache identical content once, even across different paths.</span>
   </a>
