@@ -3,8 +3,16 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     groups:
+      # gix and its gix-* crates are one release family. gat-io uses gix
+      # re-exports; the root crate's gix-url is pinned to the version gix
+      # requires. A partial update that leaves two family versions in
+      # Cargo.lock fails gat-check's workspace/gitoxide rule, so it cannot merge.
       gitoxide:
         patterns: ["gix", "gix-*"]
+      # gat-io downcasts opendal's signing errors to reqsign-core's type, so
+      # both must move to the release opendal itself depends on.
+      opendal:
+        patterns: ["opendal", "reqsign-core"]
     cooldown:
       default-days: 7
     schedule:

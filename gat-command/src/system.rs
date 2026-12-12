@@ -1,6 +1,5 @@
 //! Use-case orchestration for `gat system`.
 
-use gat_core::lifecycle;
 use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit};
 use gat_engine::{LockRepairRequest, MaintenanceError, Repository};
 
@@ -29,7 +28,7 @@ pub enum SystemVerb {
 }
 
 /// Raw maintenance input. Execution accepts only the private validated form,
-/// constructed after lifecycle observation and before repository work.
+/// constructed before repository work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemRequest {
     Inspect {
@@ -113,9 +112,7 @@ pub fn system(
     repo: &Repository,
     request: SystemRequest,
     progress: &dyn ProgressReporter,
-    observe: &dyn Fn(lifecycle::Surface<'_>),
 ) -> Result<SystemOutcome, SystemError> {
-    observe(lifecycle::Surface::Command("system"));
     match ValidatedSystemRequest::try_from(request)? {
         ValidatedSystemRequest::Inspect(scope) => inspect(repo, scope, progress),
         ValidatedSystemRequest::Repair(request) => repair(repo, request, progress),
@@ -466,32 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_is_observed_before_validation_fails() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
-        let observed = std::cell::Cell::new(false);
-
-        let error = system(
-            &repo,
-            SystemRequest::Repair {
-                scope: SystemScope::All,
-                transaction: Some("txn".to_string()),
-                recovery: None,
-            },
-            &gat_core::progress::NoopProgress,
-            &|surface| {
-                observed.set(matches!(surface, lifecycle::Surface::Command("system")));
-            },
-        )
-        .unwrap_err();
-
-        assert!(matches!(error, SystemError::TransactionChoiceRequired));
-        assert!(observed.get());
-    }
-
-    #[test]
     fn cache_inspection_loads_config_once_without_registering_cache_usage() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
@@ -506,7 +477,6 @@ mod tests {
                 scope: SystemScope::Cache,
             },
             &gat_core::progress::NoopProgress,
-            &|_| {},
         )
         .unwrap();
 
@@ -531,7 +501,6 @@ mod tests {
                 scope: SystemScope::All,
             },
             &progress,
-            &|_| {},
         )
         .unwrap();
 
@@ -555,7 +524,6 @@ mod tests {
                 scope: SystemScope::Cache,
             },
             &progress,
-            &|_| {},
         )
         .unwrap();
 
@@ -579,7 +547,6 @@ mod tests {
                 scope: SystemScope::All,
             },
             &progress,
-            &|_| {},
         )
         .unwrap_err();
 
@@ -605,7 +572,6 @@ mod tests {
                 recovery: None,
             },
             &progress,
-            &|_| {},
         )
         .unwrap_err();
 

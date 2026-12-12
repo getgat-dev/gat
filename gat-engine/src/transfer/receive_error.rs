@@ -24,8 +24,7 @@ pub enum ReceiveError {
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
-        /// Shared because one failed open fails every object routed to it.
-        source: Arc<RemoteSessionError>,
+        source: RemoteSessionError,
     },
     RemoteRead {
         kind: ReceiveRemoteFailureKind,
@@ -51,12 +50,26 @@ pub enum ReceiveError {
 }
 
 impl ReceiveError {
+    /// Whether the failure lies with a remote (opening or reading it, or
+    /// bytes it served that do not match their OID) rather than with local
+    /// state such as the cache, or with cancellation. A best-effort caller
+    /// may ignore remote failures; every other failure must propagate.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        match self {
+            Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
+            Self::Identity(_) | Self::Cancelled | Self::Cache { .. } | Self::TaskFailed { .. } => {
+                false
+            }
+        }
+    }
+
     /// A failure to open the remote `object` is routed to.
     pub(super) fn remote_open(
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
         object: &ReceiveObject,
-        source: Arc<RemoteSessionError>,
+        source: RemoteSessionError,
     ) -> Self {
         let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
         Self::RemoteOpen {
@@ -171,7 +184,7 @@ impl Error for ReceiveError {
         match self {
             Self::Identity(source) => Some(source),
             Self::Cancelled | Self::HashMismatch { .. } => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
+            Self::RemoteOpen { source, .. } => Some(source),
             Self::RemoteRead { source, .. } => Some(source.as_ref()),
             Self::Cache { source, .. } => Some(source),
             Self::TaskFailed { source, .. } => Some(source),

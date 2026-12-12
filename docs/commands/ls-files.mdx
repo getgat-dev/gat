@@ -7,15 +7,28 @@ List paths from the current `gat.lock`, including files missing from disk.
 Filters match tracked paths without walking the filesystem. Use
 [Path selection](/concepts/path-selection#preview-your-selection) to preview a working set,
 or [gat status](/commands/status) to compare the working lock with the staged lock.
+`gat ls` is the same command.
+
+## Output formats
+
+`--format` selects how the selected files are written:
+
+| Format | Output |
+| --- | --- |
+| `default` | A report with a heading, counts, and hints. Rows and long paths are limited. |
+| `raw` | One `gat.lock` row per file (`<oid><TAB><path>`), without the version line. Path bytes below `0x20` are `\xhh`-escaped; others are written as stored and can affect a terminal. |
+| `jsonl` | One [JSON Lines](https://jsonlines.org) object per file: `{"path":"…","oid":"…"}`. Control and bidirectional formatting characters in the path are `\u`-escaped. |
 
 <Note>
-Output includes headings, counts, and hints. Rows and long paths are limited
-by default; use `gat ls-files --full-output` for all rows and complete paths. This
-remains a human report, not a plain path stream for scripts.
+Use `raw` or `jsonl` in scripts. Both write every selected file in lock order
+with nothing else on standard output, and an empty selection writes nothing.
+When a selection limits the listing, a hint on standard error says so.
+The `default` report is for people and may change; `--full-output` shows all
+of its rows and complete paths.
 </Note>
 
 Without path flags, use the default named selection, or all paths if none is set.
-Explicit filters replace that selection; `--path .` selects the whole repository.
+Explicit filters replace that selection; `--path .` selects the current directory (the whole repository at its root).
 
 <Accordion title="Path selection rules">
   | Selector | Selection used |
@@ -24,7 +37,7 @@ Explicit filters replace that selection; `--path .` selects the whole repository
   | `--path`, `--include`, or `--exclude` | <Tooltip tip="Path, include, and exclude flags supplied directly to this command. These replace the saved selection as a whole, so repeat any exclusions you still need." cta="Selection precedence" href="/concepts/path-selection">A complete inline selection</Tooltip>. |
 
   Named and inline selectors cannot be combined. Paths are relative to the
-  repository root; patterns are relative to the selected path.
+  current directory; patterns are relative to the selected path.
   See [Path selection](/concepts/path-selection) and [gat selection](/commands/selection).
 </Accordion>
 
@@ -40,30 +53,47 @@ Usage: gat ls-files [OPTIONS]
 Usage: gat ls-files [OPTIONS]
 
 Options:
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - default: Report with a heading, limited rows, hints, and a count
+          - raw:     Every file as a `gat.lock` row: `<oid><TAB><escaped path>`
+          - jsonl:   Every file as a JSON Lines object with `path` and `oid`
+
+          [default: default]
+
   -o, --full-output
           Show all rows and complete details
 
       --selection <NAME>
-          Use this saved selection for this operation without changing the
-          default
+          Use this saved selection without changing the default
+
+          Applies to this operation only.
 
       --path <PATH>
-          Select this file or subtree. Any explicit --path, --include, or
-          --exclude replaces the complete configured selection. Use --path . for
-          the whole repository. For mount add, omission selects the source root;
-          repository selection defaults never apply to mounts
+          Select this file or subtree
+
+          When selecting from this repository, the path is relative to the
+          current directory, like Git, and is stored and displayed relative to
+          the repository root: `--path .` selects the current directory (the
+          whole repository when run from its root). Any explicit `--path`,
+          `--include`, or `--exclude` replaces the complete configured
+          selection.
 
       --include <INCLUDE>
-          Glob pattern (matched relative to `--path`) selecting which paths to
-          include. Repeatable. Component-aware: `*.bin` matches only immediate
-          children, while `**/*.bin` matches recursively. Empty means everything
-          under `--path`
+          Include paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Component-aware: `*.bin` matches only
+          immediate children, while `**/*.bin` matches recursively. Empty means
+          everything under `--path`.
 
       --exclude <EXCLUDE>
-          Glob pattern (matched relative to `--path`) excluded from `--include`
+          Exclude paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Excludes from the `--include` matches
           (or from everything under `--path`, if `--include` is empty).
-          Repeatable. Component-aware like `--include`; exclude always wins over
-          include
+          Component-aware like `--include`; exclude always wins over include.
 
   -h, --help
           Print help (see a summary with '-h')
@@ -107,6 +137,15 @@ Replace the complete configured selection with an explicit repository-root selec
 
 ```sh
 gat ls-files --path .
+```
+
+</Tab>
+<Tab title="Scripting">
+
+Write every selected file as a JSON Lines record.
+
+```sh
+gat ls-files --format jsonl
 ```
 
 </Tab>

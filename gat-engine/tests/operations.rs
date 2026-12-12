@@ -29,7 +29,7 @@ fn lock_with(path: &str, byte: char) -> Lock {
 #[test]
 fn desired_operation_exposes_one_coherent_view_and_finishes_into_its_operation() {
     let (_temp, repo) = repository();
-    repo.save_lock(&lock_with("data.bin", '1'))
+    repo.publish_lock_fixture(&lock_with("data.bin", '1'))
         .expect("publish desired state");
 
     let desired = DesiredOperation::acquire(&repo, &NoopProgress).expect("acquire operation");
@@ -51,7 +51,7 @@ fn desired_operation_exposes_one_coherent_view_and_finishes_into_its_operation()
 #[test]
 fn repository_revision_and_desired_view_reject_stale_state() {
     let (_temp, repo) = repository();
-    repo.save_lock(&lock_with("first.bin", '1'))
+    repo.publish_lock_fixture(&lock_with("first.bin", '1'))
         .expect("publish initial desired state");
 
     let revision = repo
@@ -65,7 +65,7 @@ fn repository_revision_and_desired_view_reject_stale_state() {
         .expect("visit current desired state");
     assert_eq!(seen, vec![GatPath::parse_canonical("first.bin").unwrap()]);
 
-    repo.save_lock(&lock_with("second.bin", '2'))
+    repo.publish_lock_fixture(&lock_with("second.bin", '2'))
         .expect("publish changed desired state");
     assert!(matches!(
         repo.revalidate_desired_revision(&revision),
@@ -76,8 +76,12 @@ fn repository_revision_and_desired_view_reject_stale_state() {
 #[test]
 fn repository_revision_treats_missing_or_corrupt_state_as_an_optional_accelerator() {
     let (temp, repo) = repository();
-    repo.save_lock(&lock_with("data.bin", '1'))
-        .expect("publish desired state");
+    gat_io::lock_test_support::write_lock_externally(
+        &gat_io::RepositoryLayout::at(temp.path().to_path_buf()),
+        &lock_with("data.bin", '1'),
+        gat_core::lock::LockShardLevels::FLAT,
+    )
+    .expect("check out desired state without accelerator state");
     let database = temp.path().join(".gat/state/state.sqlite3");
 
     let expected = repo
@@ -107,7 +111,7 @@ fn repository_revision_treats_missing_or_corrupt_state_as_an_optional_accelerato
 #[test]
 fn repository_revision_reuses_warm_state_without_reading_or_hashing_lock_content() {
     let (_temp, repo) = repository();
-    repo.save_lock(&lock_with("data.bin", '1'))
+    repo.publish_lock_fixture(&lock_with("data.bin", '1'))
         .expect("publish desired state");
     DesiredOperation::acquire(&repo, &NoopProgress).expect("seed desired accelerator");
 
@@ -154,7 +158,7 @@ fn acquired_operations_keep_their_config_snapshot() {
 #[test]
 fn public_acquisition_paths_load_config_once_without_reobserving_warm_desired_state() {
     let (_temp, repo) = repository();
-    repo.save_lock(&lock_with("data.bin", '3'))
+    repo.publish_lock_fixture(&lock_with("data.bin", '3'))
         .expect("publish desired state");
 
     DesiredOperation::acquire(&repo, &NoopProgress).expect("warm desired state");

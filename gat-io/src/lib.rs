@@ -467,8 +467,8 @@ pub use cache::{
     VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject, object_key_oid, parse_object_key,
 };
 pub use config::{
-    CONFIG_VERSION, ConfigError, ConfigRevision, ConfigStore, ConfigWriteError, ScopedConfigError,
-    ScopedConfigWriteError,
+    CONFIG_VERSION, ConfigDecodeError, ConfigError, ConfigRevision, ConfigStore, ConfigWriteError,
+    ScopedConfigError, ScopedConfigWriteError,
 };
 pub use env::{
     EnvironmentName, InputValueReason, InvocationInputError, InvocationInputs, TemplateResolver,
@@ -502,9 +502,10 @@ pub use remote::{
     FileObjectScan, FileObjectWriter, FileReceiveError, FileUploadError, FileWriteError,
     FileWritePhase, InterpolateError, InvalidFileRemoteReason, OpenRemoteError,
     PreparedFilePresence, PreparedFileRead, PreparedFileWrite, PreparedObjectRead,
-    PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteBackendError,
-    RemoteCapability, RemoteClient, RemoteError, RemoteObject, RemoteObjectLister, RemoteRead,
-    RemoteRequestBudget, TRANSFER_CHUNK_SIZE, initialize_backends,
+    PreparedObjectWrite, PreparedRemoteRead, PreparedRemoteWrite, RemoteAccessDenial,
+    RemoteBackendError, RemoteCapability, RemoteClient, RemoteError, RemoteErrorClass,
+    RemoteObject, RemoteObjectLister, RemoteRead, RemoteRequestBudget, RemoteUnavailability,
+    TRANSFER_CHUNK_SIZE, initialize_backends,
 };
 pub use repository_layout::{LayoutError, RepositoryLayout};
 

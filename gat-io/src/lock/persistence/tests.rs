@@ -1,5 +1,10 @@
 use super::*;
 
+/// [`save_with_publication`] for tests that only inspect the files.
+pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
+    save_with_publication(lock, root, shard_levels).map(drop)
+}
+
 fn layout(root: &std::path::Path) -> crate::RepositoryLayout {
     crate::RepositoryLayout::at(root.to_path_buf())
 }
@@ -9,7 +14,7 @@ fn layout(root: &std::path::Path) -> crate::RepositoryLayout {
 fn save_matching_disk_shape(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
     match on_disk_shape(root)? {
         None => save(lock, root, shard_levels),
-        Some(shape) => save_for_shape(lock, root, shape),
+        Some(shape) => save_for_shape_with_publication(lock, root, shape).map(drop),
     }
 }
 
@@ -2443,27 +2448,6 @@ fn publish_rendered_shard_missing_path_reads_nothing_and_writes() {
 }
 
 #[test]
-fn complete_reshape_publishes_flat_destination_once() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
-    let mut old = Lock::default();
-    insert(&mut old, "old.bin", "a".repeat(64));
-    save(&old, temp.path(), LockShardLevels::new(1).unwrap()).unwrap();
-    let mut replacement = Lock::default();
-    insert(&mut replacement, "new.bin", "b".repeat(64));
-
-    let renders = super::super::test_support::render_entries_calls();
-    publish_complete(&layout, &replacement, LockShardLevels::FLAT).unwrap();
-
-    assert_eq!(
-        super::super::test_support::render_entries_calls() - renders,
-        1
-    );
-    assert!(temp.path().join("gat.lock").is_file());
-    assert_eq!(load(temp.path()).unwrap().entries, replacement.entries);
-}
-
-#[test]
 fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
     let temp = tempfile::tempdir().unwrap();
     let layout = layout(temp.path());
@@ -2490,14 +2474,12 @@ fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
     assert_eq!(rows, [(entry.path.as_str(), entry.oid)]);
 }
 
-/// Ordinary [`save`]/[`save_matching_disk_shape`]
-/// (the proof-agnostic path every mutation command uses when it
-/// doesn't consume publish evidence) must never compute a
-/// [`super::super::ShardContentIdentity`] BLAKE3 hash or mint a
-/// [`crate::file_state::StatProof`] merely to discard it -- both the
+/// The unproven writers used by the merge driver and reshape staging must
+/// never compute a [`super::super::ShardContentIdentity`] BLAKE3 hash or
+/// mint a [`crate::file_state::StatProof`] merely to discard it -- both the
 /// flat and sharded shapes.
 #[test]
-fn ordinary_save_never_computes_identity_or_proof_values_it_would_discard() {
+fn unproven_saves_never_compute_identity_or_proof_values() {
     use crate::lock::identity_test_support;
 
     // Flat shape: `save_file_atomic` runs on the calling thread, so a
@@ -2509,12 +2491,7 @@ fn ordinary_save_never_computes_identity_or_proof_values_it_would_discard() {
     }
     let hash_before = identity_test_support::hash_shard_bytes_call_count();
     let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
+    save_file_atomic(&lock, &tmp.path().join("gat.lock")).unwrap();
     assert_eq!(
         identity_test_support::hash_shard_bytes_call_count(),
         hash_before,
@@ -2524,23 +2501,6 @@ fn ordinary_save_never_computes_identity_or_proof_values_it_would_discard() {
         crate::file_state::test_support::stat_proof_from_metadata_call_count(),
         proof_before,
         "flat save must not mint a StatProof it discards"
-    );
-
-    // Re-save unchanged (tier-2 coherent-read-compare branch, still
-    // proof-agnostic): still no identity hash, and the proof that
-    // `coherent_observation` returns for free from its own mandatory
-    // before/after stat is still discarded rather than driving any
-    // extra work.
-    save_matching_disk_shape(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        identity_test_support::hash_shard_bytes_call_count(),
-        hash_before,
-        "an unchanged flat re-save must not compute a ShardContentIdentity either"
     );
 
     // Sharded shape: `save_sharded`'s bucket writes run in parallel via
@@ -2555,9 +2515,9 @@ fn ordinary_save_never_computes_identity_or_proof_values_it_would_discard() {
     let (hash_delta, proof_delta) = pool.install(|| {
         let hash_before = identity_test_support::hash_shard_bytes_call_count();
         let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
-        save(
+        save_sharded(
             &lock,
-            sharded_tmp.path(),
+            &sharded_tmp.path().join("gat.lock"),
             crate::lock::LockShardLevels::new(4).unwrap(),
         )
         .unwrap();
@@ -2832,7 +2792,7 @@ fn sharded_save_never_follows_a_symlinked_directory_while_pruning_stale_shards()
     std::os::unix::fs::symlink(external.path(), tmp.path().join("gat.lock/zz")).unwrap();
 
     for result in [
-        save_for_shape(&lock, tmp.path(), OnDiskShape::Sharded(levels)),
+        save_for_shape_with_publication(&lock, tmp.path(), OnDiskShape::Sharded(levels)).map(drop),
         save(&lock, tmp.path(), levels),
     ] {
         assert!(matches!(
@@ -2911,7 +2871,8 @@ fn sharded_save_never_writes_through_a_symlinked_fan_out_directory() {
         insert(&mut lock, &victim, "c".repeat(64));
 
         assert_symlink_rejected(if incremental {
-            save_for_shape(&lock, tmp.path(), OnDiskShape::Sharded(levels))
+            save_for_shape_with_publication(&lock, tmp.path(), OnDiskShape::Sharded(levels))
+                .map(drop)
         } else {
             save(&lock, tmp.path(), levels)
         });

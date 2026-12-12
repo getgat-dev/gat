@@ -395,6 +395,36 @@ fn status_and_diff_append_effective_mount_ownership_to_existing_metadata() {
     }
 }
 
+/// Record formats are data: a redirected process must write their bytes
+/// unaltered. The presentation stream strips ANSI sequences and, with them,
+/// DEL -- a valid path byte that `raw` writes as stored.
+#[test]
+fn redirected_records_keep_every_path_byte() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    // DEL only: other unusual characters depend on how the filesystem stores names.
+    let name = "a\u{7f}b.bin";
+    std::fs::write(dir.join(name), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "."]), "add file");
+    let oid = blake3::hash(b"payload").to_hex();
+    for (format, expected) in [
+        ("raw", format!("{oid}\t{name}\n")),
+        (
+            "jsonl",
+            format!("{{\"path\":\"a\\u007fb.bin\",\"oid\":\"{oid}\"}}\n"),
+        ),
+    ] {
+        for args in [
+            &["ls", "--format", format][..],
+            &["ls", "--format", format, "--full-output"],
+        ] {
+            let out = gat(dir, args);
+            assert_ok(&out, "record list");
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        }
+    }
+}
+
 #[test]
 fn redirected_lists_are_bounded_and_full_output_is_global() {
     use unicode_width::UnicodeWidthStr;

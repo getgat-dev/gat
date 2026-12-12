@@ -18,13 +18,9 @@ pub(super) fn desired_state_changed_diagnostic() -> Diagnostic {
 impl From<DesiredRevisionError> for Failure {
     fn from(err: DesiredRevisionError) -> Self {
         match err {
-            DesiredRevisionError::Lock(source) => {
+            DesiredRevisionError::Access(source) => {
                 let kind = source.kind();
-                repository_access_failure(kind, DesiredRevisionError::Lock(source))
-            }
-            DesiredRevisionError::Atomic(source) => {
-                let kind = source.kind();
-                repository_access_failure(kind, DesiredRevisionError::Atomic(source))
+                repository_access_failure(kind, DesiredRevisionError::Access(source))
             }
             DesiredRevisionError::Repository(source) => source.into(),
             DesiredRevisionError::Stale(_) => Self::expected(desired_state_changed_diagnostic()),
@@ -41,7 +37,7 @@ mod tests {
     #[test]
     fn desired_revision_lock_failure_hides_physical_paths_and_retains_the_outer_error() {
         const SENTINEL: &str = "sentinel-private-sync-lock";
-        let err = DesiredRevisionError::Atomic(RepositoryAccessError::for_test(
+        let err = DesiredRevisionError::Access(RepositoryAccessError::for_test(
             RepositoryAccessFailureKind::RepositoryLocked,
             std::io::Error::other(SENTINEL),
         ));

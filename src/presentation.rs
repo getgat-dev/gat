@@ -1,29 +1,19 @@
-//! The dedicated presentation layer: [`UserLine`] is the single approved
-//! single-line, user-visible text type, and this module is the only
-//! place it is defined. `error` (`Diagnostic`/`Failure`/`UserProblem`)
-//! and `output` (rows, messages, progress wording, notices) both build
-//! their user-facing text out of `UserLine`, but neither owns the type
-//! itself -- keeping it in its own module makes the ownership split
-//! explicit: `error` classifies *what kind* of failure occurred,
-//! `output` decides *how* to present outcomes/progress/notices, and
-//! `presentation` alone decides what counts as safe, approved,
-//! single-line text.
+//! [`UserLine`], the single approved type for single-line, user-visible
+//! text. `error` and `output` both build their wording from it; this module
+//! alone decides what counts as safe text.
 //!
-//! ## The two output classes
+//! Safety invariant: every constructor escapes each character that
+//! [`alters_terminal_layout`] (including `\n`, `ESC`, and bidirectional
+//! controls), so a `UserLine` can never inject a line break, forge a
+//! `hint:`/`error:` line, or emit a terminal control sequence. Only the
+//! renderer introduces physical line breaks. Constructors that approve
+//! dynamic values are crate-visible so code outside the root crate cannot
+//! turn arbitrary text into a `UserLine`; within the crate, only `error::map`
+//! and `output` call them by convention.
 //!
-//! Not every value gat prints is human presentation, and `UserLine`
-//! deliberately does not try to cover both classes:
-//!
-//! - **Human presentation** -- headings, list rows, messages, progress
-//!   wording, notices: anything a person reads as prose or as a styled
-//!   terminal row. This class always goes through `UserLine`; there is
-//!   no raw `format!`/`println!` escape hatch for it (`output::terminal`,
-//!   `output::render`, `output::progress`).
-//! - **Structured/machine-readable command output** must come from a
-//!   specific validated or redacted domain representation, never an
-//!   arbitrary error-derived string. This is distinct from human
-//!   presentation: `gat config` reads are human-readable reports with
-//!   values and a dim source line, and therefore use `UserLine` too.
+//! Machine-readable records are not presentation: `output::records` writes
+//! them from validated domain values through `Output::stdout_records`,
+//! bypassing `UserLine` and the ANSI-stripping presentation stream.
 
 use std::fmt;
 use std::path::Path;
@@ -43,11 +33,9 @@ pub(crate) fn alters_terminal_layout(c: char) -> bool {
         )
 }
 
-/// Escapes every character of `text` that [`alters_terminal_layout`],
-/// replacing it with its Rust `\u{..}`/`\r`/`\n`/`\t`-style escape sequence so
-/// it can never reach a terminal raw -- including `\n`, so only the renderer
-/// can introduce physical line breaks into an approved logical line.
-fn sanitize_line(text: &str) -> String {
+/// Replaces every character of `text` that [`alters_terminal_layout`] with
+/// its Rust escape sequence (`\n`, `\u{1b}`, ...).
+pub(crate) fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if alters_terminal_layout(c) {
@@ -59,36 +47,13 @@ fn sanitize_line(text: &str) -> String {
     out
 }
 
-/// The single approved user-visible presentation type. `UserLine`
-/// means: intentionally approved for user-visible output. Terminal
-/// sanitization (escaping every control character, including `\n`, `\r`,
-/// `ESC`, `BEL`, backspace, `NUL`, `DEL`, ... to its printable Rust
-/// `\u{..}`-style form) happens exactly once, inside `UserLine`'s own
-/// constructors, so a `UserLine` can never inject a raw newline, forge a
-/// fake `hint:`/`error:` line, or emit an ANSI control sequence when
-/// interpolated into rendered output. `UserLine` is used for every
-/// semantic role a `Diagnostic`/`Message`/`ListRow` needs to express --
-/// summary, subject, hint, row label, title, footer, message text --
-/// with the field or container itself expressing which role a given
-/// `UserLine` plays, rather than a family of narrowly named wrapper
-/// types.
-///
-/// The conversion graph is closed by construction: there is no
-/// `From<String>`, no blanket `From<T: Into<String>>`, and no
-/// `From<dyn Error>`/generic `Display` conversion, so an error's
-/// `Display`, a `format!`-composed `String`, or any other arbitrary text
-/// cannot become a `UserLine` by accident. The only ways to build one
-/// are:
-/// - [`UserLine::authored`] -- a `&'static str` literal baked into the
-///   binary by a developer (the ergonomic common case, safe because
-///   `String` does not implement `Into<UserLine>`);
-/// - `UserLine::compose` -- an explicit, closed set of safe fragments
-///   (static text, a sanitized identifier, a bounded number);
-/// - the narrow, domain-specific, crate-visible dynamic-identity
-///   constructors below (`UserLine::path`, `UserLine::path_text`,
-///   `UserLine::identifier`, `UserLine::config_key`,
-///   `UserLine::oid`, `UserLine::redacted_url`), each of which
-///   documents exactly what kind of value it approves.
+/// Approved user-visible text with its wrapping metadata. There is no
+/// `From<String>`, `From<dyn Error>`, or generic `Display` conversion, so
+/// arbitrary text cannot become a `UserLine` by accident. Build one from:
+/// - [`UserLine::authored`] -- static product prose;
+/// - `UserLine::compose` -- already approved fragments;
+/// - a domain-specific constructor (`UserLine::path`, `UserLine::identifier`,
+///   `UserLine::redacted_url`, ...) documenting what kind of value it approves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UserLine(LineStorage);
 
@@ -137,16 +102,7 @@ impl UserLine {
         Self(LineStorage::Identity(self.into_text()))
     }
 
-    /// Composes approved prose by concatenating already-approved
-    /// [`UserLine`] values. Composition itself performs no semantic
-    /// approval -- every element must already have crossed an approval
-    /// boundary ([`UserLine::authored`], `UserLine::identifier`,
-    /// [`UserLine::number`], ...) before it can appear here, so there is
-    /// deliberately no way to hand this function an arbitrary
-    /// `Display`/`String`. Crate-visible (not `pub(in crate::presentation)`)
-    /// because both `error::map` (mapper authors composing dynamic
-    /// diagnostics) and `output` (composing outcome prose from already safe,
-    /// typed domain fields -- never a raw technical error) call it.
+    /// Concatenates already-approved values; composition approves nothing new.
     pub(crate) fn compose(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut out = String::new();
         let mut protected = Vec::new();
@@ -170,6 +126,35 @@ impl UserLine {
         }
     }
 
+    /// Static command-line text (a command or flag) in backticks, kept on one
+    /// line by prose wrapping.
+    pub(crate) fn command(command: &'static str) -> Self {
+        Self::compose([
+            Self::authored("`"),
+            Self::authored(command),
+            Self::authored("`"),
+        ])
+        .unbroken()
+    }
+
+    /// "Run `command`" then `suffix`: a hint naming a command to run.
+    pub(crate) fn run_hint(command: &'static str, suffix: &'static str) -> Self {
+        Self::command_hint("Run ", command, suffix)
+    }
+
+    /// "Use `command`" then `suffix`: a hint naming a command or flag to use.
+    pub(crate) fn use_hint(command: &'static str, suffix: &'static str) -> Self {
+        Self::command_hint("Use ", command, suffix)
+    }
+
+    fn command_hint(verb: &'static str, command: &'static str, suffix: &'static str) -> Self {
+        Self::compose([
+            Self::authored(verb),
+            Self::command(command),
+            Self::authored(suffix),
+        ])
+    }
+
     /// Join approved values without erasing their individual wrapping boundaries.
     pub(crate) fn join(parts: impl IntoIterator<Item = Self>, separator: &'static str) -> Self {
         Self::compose(parts.into_iter().enumerate().flat_map(|(index, part)| {
@@ -180,9 +165,7 @@ impl UserLine {
         }))
     }
 
-    /// Convenience wrapper around `UserLine::compose` for the common
-    /// "prefix, one approved dynamic value, suffix" shape, so callers
-    /// don't need to spell a three-element array for the routine case.
+    /// `prefix`, one approved identifier, then `suffix`.
     pub(crate) fn with_identifier(prefix: &'static str, value: &str, suffix: &'static str) -> Self {
         Self::compose([
             Self::authored(prefix),
@@ -197,33 +180,18 @@ impl UserLine {
         Self::raw(path.to_string_lossy())
     }
 
-    /// A path-shaped value that is currently represented as `String`
-    /// rather than `Path`/`PathBuf` in its subsystem error type (e.g. a
-    /// repo-relative row path parsed out of `gat.lock`, or an object
-    /// storage key). This constructor is separate from
-    /// `UserLine::identifier` so a path is never conflated with an
-    /// ordinary short domain name or label.
+    /// A path held as text (e.g. a `gat.lock` row path or an object storage
+    /// key), kept distinct from a short domain identifier.
     pub(crate) fn path_text(path: &str) -> Self {
         Self::raw(path)
     }
 
-    /// A canonical, root-relative Gat tracked path
-    /// ([`gat_core::lexical_path::GatPath`]). The typed counterpart of
-    /// `UserLine::path_text` for call sites that already hold a
-    /// validated `GatPath` rather than a bare `String`/`&str` -- so a
-    /// canonical tracked path can be rendered without a caller needing to
-    /// downcast it to `&str` first just to satisfy this constructor.
+    /// A canonical, root-relative Gat tracked path.
     pub(crate) fn gat_path(path: &gat_core::lexical_path::GatPath) -> Self {
         Self::raw(path.as_str())
     }
 
-    /// A canonical Gat subpath ([`gat_core::lexical_path::GatSubpath`]),
-    /// rendering [`gat_core::lexical_path::GatSubpath::Root`] as `.`
-    /// and a non-root subpath as its canonical path text -- the typed
-    /// counterpart of [`UserLine::gat_path`] for call sites that already
-    /// hold a `GatSubpath` rather than a non-root `GatPath`, so a mount's
-    /// source subpath can be rendered without first flattening it through
-    /// `Display`/`to_string()`.
+    /// A canonical Gat subpath; the root renders as `.`.
     pub(crate) fn gat_subpath(path: &gat_core::lexical_path::GatSubpath) -> Self {
         match path.as_path() {
             Some(path) => Self::raw(path.as_str()),
@@ -231,45 +199,28 @@ impl UserLine {
         }
     }
 
-    /// A remote/mount/route name, revision, or other short non-path
-    /// domain identifier that a diagnostic or output row is about.
-    /// Crate-visible (not `pub`): the compiler only guarantees that nothing
-    /// outside the root crate (in particular `gat-command`) can turn
-    /// arbitrary text into a `UserLine` through this constructor. Within the
-    /// crate, `error::map` and `output` are its production callers by
-    /// convention and review; Rust visibility cannot name two sibling
-    /// modules, and no checker rule enforces it.
+    /// A remote/mount/route name, revision, or other short non-path domain
+    /// identifier.
     pub(crate) fn identifier(value: &str) -> Self {
         Self::raw(value)
     }
 
-    /// A config key that a diagnostic is about. Crate-visible for the
-    /// same reason as `UserLine::identifier`; only
-    /// config error mapping calls it in practice.
+    /// A config key that a diagnostic is about.
     pub(crate) fn config_key(value: &str) -> Self {
         Self::raw(value)
     }
 
-    /// An object id (or object-id-shaped prefix) that a diagnostic or
-    /// output row is about, kept distinct from an ordinary domain
-    /// identifier. Crate-visible like `UserLine::identifier`.
+    /// An object id or object-id-shaped prefix.
     pub(crate) fn oid(value: &str) -> Self {
         Self::raw(value)
     }
 
-    /// The typed counterpart of `UserLine::oid` for call sites that
-    /// already hold a native [`gat_core::oid::Oid`] -- so a canonical
-    /// object id can be rendered without a caller needing to hex-encode
-    /// it first just to satisfy this constructor.
+    /// A native object id, rendered as hex.
     pub(crate) fn oid_value(oid: &gat_core::oid::Oid) -> Self {
         Self::raw(oid.to_hex())
     }
 
-    /// A bounded numeric value (a count, a version, a byte size, ...)
-    /// rendered in decimal. Crate-visible for the same reason as
-    /// `UserLine::identifier`: numbers are never a leak vector on
-    /// their own, but keeping construction explicit avoids an implicit
-    /// `impl From<i64>`/`Display` conversion path.
+    /// A bounded numeric value rendered in decimal.
     pub(crate) fn number(value: i64) -> Self {
         Self::raw(value.to_string())
     }
@@ -293,11 +244,8 @@ impl UserLine {
         ])
     }
 
-    /// A remote URL that a diagnostic is about. Takes a
-    /// `crate::redaction::RedactedUrl` rather than a raw `&str`/
-    /// `String` -- the type itself is the proof that userinfo/query
-    /// secrets have already been stripped, so it is not possible to
-    /// construct a URL subject that skips redaction.
+    /// A remote URL; the `RedactedUrl` type proves secrets were already
+    /// stripped.
     pub(crate) fn redacted_url(url: &crate::redaction::RedactedUrl) -> Self {
         Self::raw(url.as_str())
     }
@@ -363,36 +311,22 @@ impl fmt::Display for UserLine {
     }
 }
 
-/// Allows the common case (`Diagnostic::new(code, "...")`,
-/// `.with_hint("...")`, `UserProblem::new("...")`, ...) to take an
-/// authored literal directly instead of requiring
-/// `UserLine::authored("...")` at every call site. This remains safe only
-/// because `String` does not implement `Into<UserLine>` -- there is no
-/// corresponding `impl From<String> for UserLine` or blanket
-/// `impl<T: Into<String>> From<T> for UserLine`, so `err.to_string()`
-/// still does not satisfy `impl Into<UserLine>` and remains a compile
-/// error at every call site that accepts one.
+/// Lets APIs taking `impl Into<UserLine>` accept authored literals; a runtime
+/// `String` still does not convert.
 impl From<&'static str> for UserLine {
     fn from(text: &'static str) -> Self {
         Self::authored(text)
     }
 }
 
-/// A canonical [`gat_core::lexical_path::GatPath`] is already a
-/// validated domain value (never arbitrary user-supplied text), so
-/// letting it convert into a [`UserLine`] directly is as safe as the
-/// `&'static str` impl above -- unlike a blanket `From<String>`, this
-/// can't be satisfied by an unapproved runtime string.
+/// A canonical tracked path is a validated domain value.
 impl From<&gat_core::lexical_path::GatPath> for UserLine {
     fn from(path: &gat_core::lexical_path::GatPath) -> Self {
         Self::gat_path(path)
     }
 }
 
-/// A native [`gat_core::oid::Oid`] is already a validated, fixed-size
-/// domain value (never arbitrary user-supplied text), so letting it
-/// convert into a [`UserLine`] directly is as safe as the `GatPath` impl
-/// above.
+/// A native object id is a validated, fixed-size domain value.
 impl From<&gat_core::oid::Oid> for UserLine {
     fn from(oid: &gat_core::oid::Oid) -> Self {
         Self::oid_value(oid)
@@ -440,6 +374,22 @@ mod tests {
         );
         assert!(!command.as_str().contains('\n'));
         assert!(!command.as_str().contains('\u{1b}'));
+    }
+
+    #[test]
+    fn command_hints_keep_their_verb_and_an_unbroken_command() {
+        let hint = UserLine::run_hint("gat sync --repair", " to retry.");
+        assert_eq!(hint.as_str(), "Run `gat sync --repair` to retry.");
+        assert_eq!(
+            hint.wrapping_words().collect::<Vec<_>>(),
+            ["Run", "`gat sync --repair`", "to", "retry."]
+        );
+        let hint = UserLine::use_hint("--force", ".");
+        assert_eq!(hint.as_str(), "Use `--force`.");
+        assert_eq!(
+            hint.wrapping_words().collect::<Vec<_>>(),
+            ["Use", "`--force`."]
+        );
     }
 
     #[test]

@@ -152,9 +152,38 @@ impl Repository {
         let git = gat_io::GitIntegration::open(self.layout())?;
         Ok(InitializationService { repo: self, git })
     }
+
+    /// Whether a live `gat.lock` exists, as in a clone of a repository that
+    /// already uses Gat. One `lstat`; an unobservable lock reports `false`.
+    #[must_use]
+    pub fn tracks_content(&self) -> bool {
+        gat_io::LockStore::repository_lock_present(self.layout()).unwrap_or(false)
+    }
+
+    /// Whether this repository tracks content in `gat.lock` but `gat init`
+    /// never ran in this clone, leaving hooks and the merge driver unset.
+    ///
+    /// Costs one `lstat` and, only when a lock exists, one isolated
+    /// repository open whose parsed local configuration supplies the answer.
+    /// Advisory: any failure to observe either input reports `false` so a
+    /// failed probe never adds output.
+    #[must_use]
+    pub fn git_integration_missing(&self) -> bool {
+        self.tracks_content()
+            && gat_io::GitIntegration::initialized_at(self.layout())
+                .is_ok_and(|initialized| !initialized)
+    }
 }
 
 impl InitializationService<'_> {
+    /// Records that initialization converged, so later commands can tell a
+    /// clone that never ran `gat init` from one that opted out of hooks or
+    /// the merge driver.
+    pub fn record_initialized(&self) -> Result<(), InitializationError> {
+        self.git.record_initialized()?;
+        Ok(())
+    }
+
     pub fn install_merge_driver(&self) -> Result<IntegrationStatus, InitializationError> {
         self.git
             .install_merge_driver()
@@ -187,7 +216,7 @@ impl InitializationService<'_> {
         let mut changed = Vec::new();
         for hook in ManagedHook::ALL {
             let existing = self.git.read_hook(hook)?.unwrap_or_default();
-            let body = format!("gat hook {} \"$@\" || exit $?\n", hook.as_str());
+            let body = hook_body(hook);
             let updated = managed_block::upsert(&existing, BEGIN, END, &body);
             let updated = if existing.is_empty() {
                 format!("#!/bin/sh\n{updated}")
@@ -241,9 +270,48 @@ impl InitializationService<'_> {
     }
 }
 
+/// The managed block for `hook`. Git GUIs and IDEs often run hooks without
+/// the user's shell `PATH`; a missing `gat` then reports one line and leaves
+/// the Git command and any user hook code after the block unaffected.
+///
+/// The notice is part of the persisted hook script, not gat output: it runs
+/// precisely when no gat process exists to render wording, and init's
+/// idempotence compares these exact bytes.
+fn hook_body(hook: ManagedHook) -> String {
+    format!(
+        concat!(
+            "if command -v gat >/dev/null 2>&1; then\n",
+            "    gat hook {hook} \"$@\" || exit $?\n",
+            "else\n",
+            "    echo 'gat: not found on PATH; skipped automatic sync. ",
+            "Run \"gat sync\" once gat is available.' >&2\n",
+            "fi\n",
+        ),
+        hook = hook.as_str()
+    )
+}
+
 const fn map_status(status: gat_io::GitIntegrationStatus) -> IntegrationStatus {
     match status {
         gat_io::GitIntegrationStatus::Changed => IntegrationStatus::Changed,
         gat_io::GitIntegrationStatus::Unchanged => IntegrationStatus::Unchanged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_body_dispatches_only_when_gat_resolves_and_never_fails_otherwise() {
+        for hook in ManagedHook::ALL {
+            let body = hook_body(hook);
+            let dispatch = format!("    gat hook {} \"$@\" || exit $?\n", hook.as_str());
+            assert_eq!(body.matches(&dispatch).count(), 1, "{body}");
+            assert_eq!(body.matches("exit").count(), 1, "{body}");
+            assert!(body.starts_with("if command -v gat >/dev/null 2>&1; then\n"));
+            assert!(body.ends_with("fi\n"));
+            assert!(body.contains("not found on PATH"));
+        }
     }
 }

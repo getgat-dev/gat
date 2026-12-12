@@ -48,10 +48,12 @@ pub struct RefreshResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LockFailureKind;
     use crate::SyncError;
     use crate::test_harness::git_repo;
     use crate::test_harness::repository;
-    use crate::workspace::sync::{LockFailureKind, SyncErrorKind};
+    use crate::workspace::sync::SyncErrorKind;
+    use crate::workspace::sync::test_fixtures::checkout_lock;
     use gat_core::lexical_path::GatPath;
     use gat_core::lock::{Lock, LockShardId};
     use gat_io::lock_race_test_hooks as race_test_hooks;
@@ -92,7 +94,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(content);
         lock.upsert(GatPath::parse_canonical(path).unwrap(), oid);
-        repo.save_lock(&lock).unwrap();
+        checkout_lock(repo, &lock);
     }
 
     /// A changed shard's identity and rows must derive from the same byte
@@ -110,7 +112,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let replacement_oid = content_oid(&b"updated"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), replacement_oid);
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(0).unwrap(),
@@ -221,7 +223,7 @@ mod tests {
                 oid,
             );
         }
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -240,7 +242,7 @@ mod tests {
             GatPath::parse_canonical("file-0.bin").unwrap(),
             replacement_oid,
         );
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -276,7 +278,7 @@ mod tests {
                     oid,
                 );
             }
-            gat_io::LockStore::publish_repository(
+            gat_io::lock_test_support::write_lock_externally(
                 repo.layout(),
                 &lock,
                 gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -294,7 +296,7 @@ mod tests {
             lock.upsert(GatPath::parse_canonical("dir/file-0.bin").unwrap(), oid);
             let oid = content_oid(&b"another replacement"[..]);
             lock.upsert(GatPath::parse_canonical("dir/extra.bin").unwrap(), oid);
-            gat_io::LockStore::publish_repository(
+            gat_io::lock_test_support::write_lock_externally(
                 repo.layout(),
                 lock,
                 gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -499,7 +501,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"before"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
-        repo.save_lock(&lock).unwrap();
+        checkout_lock(&repo, &lock);
 
         // Precompute a still-valid, but different-length, rewrite of the
         // shard (an extra tracked path) so the hook below only has to
@@ -559,7 +561,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"fresh-checkout"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
-        repo.save_lock(&lock).unwrap();
+        checkout_lock(&repo, &lock);
 
         let mut store = StateStore::open(repo.layout()).unwrap();
         refresh(&repo, &mut store).unwrap();
@@ -586,7 +588,7 @@ mod tests {
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         let oid = content_oid(&b"hello"[..]);
         lock.upsert(GatPath::parse_canonical("a.bin").unwrap(), oid);
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(1).unwrap(),
@@ -623,7 +625,7 @@ mod tests {
         assert!(!store.has_dirty().unwrap());
 
         let lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -911,7 +913,7 @@ mod tests {
                 oid,
             );
         }
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(2).unwrap(),
@@ -939,7 +941,7 @@ mod tests {
                 oid,
             );
         }
-        gat_io::LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &lock,
             gat_core::lock::LockShardLevels::new(1).unwrap(),

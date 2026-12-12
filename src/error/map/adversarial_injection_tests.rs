@@ -89,15 +89,4 @@ fn every_named_dynamic_surface_never_forges_an_extra_rendered_line() {
     for failure in &failures {
         assert_no_forged_line(failure.diagnostic());
     }
-    for kind in [
-        gat_engine::RemoteOpenFailureKind::PermissionDenied,
-        gat_engine::RemoteOpenFailureKind::ReadinessTimedOut {
-            budget: std::time::Duration::from_secs(10),
-        },
-    ] {
-        let diagnostic = super::remote::readiness_diagnostic(&kind, PAYLOAD)
-            .expect("readiness failures have readiness wording");
-        assert!(diagnostic.summary().contains("evil"));
-        assert_no_forged_line(&diagnostic);
-    }
 }

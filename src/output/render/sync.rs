@@ -89,37 +89,24 @@ pub(super) fn render(
     if !sync.missing.is_empty() {
         hints.push(UserLine::compose([
             UserLine::authored("Run "),
-            UserLine::authored("`gat fetch`").unbroken(),
+            UserLine::command("gat fetch"),
             UserLine::authored(" or "),
-            UserLine::authored("`gat pull`").unbroken(),
+            UserLine::command("gat pull"),
             UserLine::authored(" to retrieve missing objects, or configure a remote."),
         ]));
     }
     if !sync.conflicts.is_empty() {
         hints.push(UserLine::compose([
             UserLine::authored("Locally modified files were left untouched. Use "),
-            UserLine::authored("`gat sync --force`").unbroken(),
+            UserLine::command("gat sync --force"),
             UserLine::authored(" to overwrite them."),
         ]));
     }
     if !sync.obstructed.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored(
-                "Data gat does not manage blocks some files, and gat never removes it, \
-                 even with ",
-            ),
-            UserLine::authored("`--force`").unbroken(),
-            UserLine::authored(". Move or remove what is in the way, then run "),
-            UserLine::authored("`gat sync`").unbroken(),
-            UserLine::authored(" again."),
-        ]));
+        hints.push(obstruction_hint());
     }
     if !sync.corrupted.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::authored("`gat sync --repair`").unbroken(),
-            UserLine::authored(" to re-fetch corrupted objects from a remote."),
-        ]));
+        hints.push(corruption_hint());
     }
     if repair_count > 0 && output.layout(Stream::Stderr).detail_mode() == DetailMode::Compact {
         hints.push(UserLine::authored(
@@ -225,9 +212,9 @@ fn missing_rows(
                 UserLine::authored("object "),
                 UserLine::oid_value(oid),
                 UserLine::authored(" missing from cache; run "),
-                UserLine::authored("`gat fetch`").unbroken(),
+                UserLine::command("gat fetch"),
                 UserLine::authored(" or "),
-                UserLine::authored("`gat pull`").unbroken(),
+                UserLine::command("gat pull"),
                 UserLine::authored(", or configure a remote"),
             ]))
             .with_annotation("uncached"),
@@ -281,7 +268,7 @@ fn corrupted_rows(
                 UserLine::authored("cache object "),
                 UserLine::oid_value(oid),
                 UserLine::authored(" is corrupted; run "),
-                UserLine::authored("`gat sync --repair`").unbroken(),
+                UserLine::command("gat sync --repair"),
                 UserLine::authored(" to re-fetch it from a remote"),
             ]))
             .with_annotation("corrupt"),
@@ -305,6 +292,28 @@ fn repair_failure_rows(
             RowDetail::composed(prefix, problem, "").with_annotation("repair failed"),
         )
     })
+}
+
+/// The hint for files blocked by data gat does not manage.
+fn obstruction_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored(
+            "Data gat does not manage blocks some files, and gat never removes it, \
+             even with ",
+        ),
+        UserLine::command("--force"),
+        UserLine::authored(". Move or remove what is in the way, then run "),
+        UserLine::command("gat sync"),
+        UserLine::authored("."),
+    ])
+}
+
+/// The hint for corrupted cache objects.
+fn corruption_hint() -> UserLine {
+    UserLine::run_hint(
+        "gat sync --repair",
+        " to re-fetch corrupted objects from a remote.",
+    )
 }
 
 #[cfg(test)]
@@ -491,7 +500,7 @@ mod tests {
                 text.contains("gat never removes it, even with `--force`"),
                 "{text}"
             );
-            assert!(text.contains("then run `gat sync` again."), "{text}");
+            assert!(text.contains("then run `gat sync`."), "{text}");
             assert!(!text.contains("Conflicts"));
             assert!(!text.contains("--force` to"));
             assert!(!text.contains("gat sync --force"));

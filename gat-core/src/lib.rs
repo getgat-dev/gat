@@ -95,6 +95,7 @@ pub mod lock;
 pub mod managed_block;
 pub mod name;
 pub mod oid;
+pub mod pathspec;
 pub mod progress;
 pub mod selection;
 pub mod settings;

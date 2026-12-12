@@ -4,7 +4,6 @@ use crate::limits::RemoteConcurrency;
 use crate::remote_catalog::RemoteId;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
 
 pub(super) const GLOBAL_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const REMOTE_BYTES: usize = 128 * 1024 * 1024;
@@ -66,22 +65,25 @@ impl State {
         ticket
     }
 
-    fn remove_waiter(&mut self, remote: RemoteId) -> bool {
-        let Some(waiter) = self.waiting.remove(&remote) else {
-            return false;
-        };
-        self.eligible.remove(&waiter.ticket);
-        if self.waiting.is_empty() {
-            self.next_ticket = 0;
+    fn remove_waiter(&mut self, remote: RemoteId) {
+        if let Some(waiter) = self.waiting.remove(&remote) {
+            self.eligible.remove(&waiter.ticket);
+            if self.waiting.is_empty() {
+                self.next_ticket = 0;
+            }
         }
-        true
     }
 }
 
+/// One operation's transfer admission. It never waits and wakes no one when
+/// capacity frees: a coordinator whose work was refused retries only as its
+/// own spawned transfers complete. That suffices because an operation runs
+/// its transfer coordinators one at a time, so every held lease belongs to
+/// the waiting coordinator's own work, and with nothing held admission
+/// refuses nothing.
 pub(super) struct Admission {
     limits: RemoteConcurrency,
     state: Mutex<State>,
-    changed: Notify,
 }
 
 pub(crate) struct TransferLease {
@@ -102,23 +104,12 @@ impl Drop for TransferLease {
             state.remotes.remove(&self.remote);
         }
         state.update_eligibility(self.remote, self.admission.limits);
-        drop(state);
-        self.admission.changed.notify_waiters();
     }
 }
 
 impl Admission {
-    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.changed.notified()
-    }
-
     pub(super) fn forget_waiter(&self, remote: RemoteId) {
-        let mut state = self.state.lock().unwrap();
-        let removed = state.remove_waiter(remote);
-        drop(state);
-        if removed {
-            self.changed.notify_waiters();
-        }
+        self.state.lock().unwrap().remove_waiter(remote);
     }
 
     pub(super) fn try_acquire(
@@ -151,9 +142,6 @@ impl Admission {
         usage.jobs += 1;
         usage.bytes += bytes;
         drop(state);
-        if !uncontended {
-            self.changed.notify_waiters();
-        }
         Some(TransferLease {
             admission: Arc::clone(self),
             remote,
@@ -165,34 +153,7 @@ impl Admission {
         Arc::new(Self {
             limits,
             state: Mutex::new(State::default()),
-            changed: Notify::new(),
         })
-    }
-
-    #[cfg(test)]
-    pub(super) async fn acquire(self: &Arc<Self>, remote: RemoteId, bytes: usize) -> TransferLease {
-        struct Waiting {
-            admission: Arc<Admission>,
-            remote: RemoteId,
-        }
-        impl Drop for Waiting {
-            fn drop(&mut self) {
-                self.admission.forget_waiter(self.remote);
-            }
-        }
-        let _waiting = Waiting {
-            admission: Arc::clone(self),
-            remote,
-        };
-        loop {
-            let changed = self.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if let Some(lease) = self.try_acquire(remote, bytes) {
-                return lease;
-            }
-            changed.await;
-        }
     }
 }
 
@@ -200,28 +161,6 @@ impl Admission {
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
-
-    #[test]
-    fn forgetting_an_absent_waiter_does_not_wake_coordinators() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a", "b"]);
-        let admission = Admission::new(RemoteConcurrency {
-            global: NonZeroUsize::new(1).unwrap(),
-            per_remote: NonZeroUsize::new(1).unwrap(),
-        });
-        let _held = admission.try_acquire(handles[0].id(), 1).unwrap();
-        assert!(admission.try_acquire(handles[1].id(), 1).is_none());
-        runtime.block_on(async {
-            let changed = admission.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            admission.forget_waiter(handles[0].id());
-            assert!(futures::poll!(&mut changed).is_pending());
-            admission.forget_waiter(handles[1].id());
-            assert!(futures::poll!(&mut changed).is_ready());
-        });
-    }
 
     #[test]
     fn last_lease_removes_idle_accounting_without_losing_a_waiter() {

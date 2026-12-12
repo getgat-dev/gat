@@ -300,7 +300,9 @@ fn resolve_selection<'repo>(
         traversal: selection.traversal,
         time: selection.time,
         parents: selection.parents,
-        shallow: repo.is_shallow(),
+        shallow: repo
+            .is_shallow()
+            .map_err(|source| traversal("checking for a shallow repository", source))?,
     })
 }
 
@@ -481,7 +483,7 @@ impl SeenLockContent {
                 .map_err(|source| traversal(operation, source))?;
             operation = "traversing sharded gat.lock tree";
             for entry in tree.iter() {
-                let entry = entry.map_err(|source| traversal(operation, source.into_error()))?;
+                let entry = entry.map_err(|source| traversal(operation, source))?;
                 let oid = entry.object_id();
                 if entry.mode().is_tree() {
                     if self.trees.insert(oid) {
@@ -563,12 +565,12 @@ mod test_support {
 
 /// Parses a CLI date through Git's date grammar into a semantic timestamp.
 pub fn parse_cli_date(input: &str) -> Result<GitTimestamp, GitHistoryError> {
-    gix::date::parse(input, Some(gix::date::Zoned::now()))
+    gix::date::parse(input, Some(gix::date::ZonedDateTime::now()))
         .map(|time| GitTimestamp::from(time.seconds))
         .map_err(|source| {
             GitHistoryError(HistoryFailure::InvalidDate {
                 input: input.to_owned(),
-                source: Box::new(source.into_error()),
+                source: Box::new(source),
             })
         })
 }
@@ -1875,7 +1877,7 @@ mod ownership_tests {
             &["clone", "--depth", "1", &source_url, "."],
         );
         let shallow_repo = open_repo(shallow_dir.path());
-        assert!(shallow_repo.is_shallow());
+        assert!(shallow_repo.is_shallow().unwrap());
 
         let selection = HistorySelection::conservative_default();
         let resolved = resolve_selection(&shallow_repo, &selection).unwrap();
@@ -1899,7 +1901,7 @@ mod ownership_tests {
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
         lock.upsert(lock_path("data/c.bin"), lock_oid('c'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             gat_core::lock::LockShardLevels::FLAT,
@@ -2011,7 +2013,7 @@ mod ownership_tests {
         let tmp = test_repo();
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             gat_core::lock::LockShardLevels::FLAT,
@@ -2043,7 +2045,7 @@ mod ownership_tests {
         lock.upsert(lock_path("data/a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
         let levels = gat_core::lock::LockShardLevels::new(2).unwrap();
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             levels,
@@ -2058,7 +2060,7 @@ mod ownership_tests {
 
         write_commit(tmp.path(), "unrelated.txt", "one", "unchanged lock");
         lock.upsert(lock_path("data/a.bin"), lock_oid('c'));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
             levels,

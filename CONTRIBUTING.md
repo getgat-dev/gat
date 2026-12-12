@@ -4,19 +4,21 @@ Thanks for contributing!
 
 ## Get started
 
-Install [rustup](https://rustup.rs/), [`task`](https://taskfile.dev), and
-[`cargo-nextest`](https://nexte.st), then:
+Install [rustup](https://rustup.rs/) and [`task`](https://taskfile.dev), then:
 
 ```sh
 git clone https://github.com/getgat-dev/gat
 cd gat
-rustup toolchain install
+task setup
 task build
 task test
 ```
 
-If `task` is unavailable, use [Taskfile.yml](Taskfile.yml) as the command reference. If
-`cargo-nextest` is unavailable, use `cargo test --all-features --locked`.
+`task setup` installs the pinned Rust toolchain and
+[`cargo-nextest`](https://nexte.st). If `task` is unavailable, use
+[Taskfile.yml](Taskfile.yml) as the command reference. Without `cargo-nextest`,
+`task test` falls back to the slower `cargo test --all-features --locked` and
+`task test:stress` cannot run.
 
 Common commands:
 
@@ -26,7 +28,9 @@ task run -- status  # run gat with arguments
 task fmt            # format
 task lint           # clippy with warnings denied
 task test           # test suite
-task check          # formatting, linting, and tests
+task check          # every check a pull request must pass locally
+task rust:msrv      # check and test with the minimum supported Rust
+task clean          # remove build artifacts (target/ grows to tens of GB)
 task docs:generate  # regenerate CLI and configuration docs
 task docs:validate  # verify generated docs and the docs site
 ```
@@ -36,8 +40,20 @@ task docs:validate  # verify generated docs and the docs site
 1. Fork the repository and create a branch from `main`.
 2. Make a focused change and add tests for new or changed behavior.
 3. Run the smallest relevant tests while developing; follow the [test guidelines](#tests).
-4. Run `task check` before opening a pull request.
+4. Run the [checks for each change](#checks-for-each-change) before opening a pull request.
 5. Explain what changed and why in the pull request.
+
+### Checks for each change
+
+`task check` is the complete local gate. It runs formatting, clippy, the
+repository policy checker and its tests, the test suite, doctests, and the
+installer fixture tests concurrently; [AGENTS.md](AGENTS.md) lists the
+equivalent commands for environments without `task`. In addition:
+
+- After changing the CLI or persisted configuration, run `task docs:generate`
+  and `task docs:validate`.
+- After changing a workspace manifest, a dependency, or language features, run
+  `task rust:msrv`.
 
 Prefix commit messages and pull request titles with a
 [gitmoji](https://gitmoji.dev/), for example:

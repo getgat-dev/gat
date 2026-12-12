@@ -12,7 +12,7 @@ use gat_io::{PruneError, WorktreeMutationError, WorktreePathError};
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
-pub use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 use crate::repository_access::{classify_atomic_filesystem, classify_io, classify_state};
 
 /// Semantic local-cache failure classes needed by root diagnostics.
@@ -58,7 +58,7 @@ pub enum ExcludesFailureKind {
 }
 
 /// Semantic mutation-authority failure classes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MutationAuthorityFailureKind {
     Cancelled,
     Lock(LockFailureKind),
@@ -355,12 +355,10 @@ fn classify_mutation_authority(
     use crate::repository_state::DesiredRevisionError;
 
     match source {
-        DesiredRevisionError::Lock(source) | DesiredRevisionError::Atomic(source) => {
-            classify_access(source.kind())
-        }
+        DesiredRevisionError::Access(source) => classify_access(source.kind()),
         DesiredRevisionError::Repository(source) => match source {
             RepoError::Config(source) => classify_repository(source),
-            RepoError::Lock(source) | RepoError::Atomic(source) => classify_access(source.kind()),
+            RepoError::Access(source) => classify_access(source.kind()),
             RepoError::RemoteConfig(_) => MutationAuthorityFailureKind::InvalidArgument,
         },
         DesiredRevisionError::Stale(_) => MutationAuthorityFailureKind::Conflict,

@@ -2,6 +2,7 @@ use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
 use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
+use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressTask, ProgressUnit,
 };
@@ -38,7 +39,9 @@ impl AddLimits {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddRequest {
-    pub paths: Vec<GatSubpath>,
+    /// Resolved arguments: a literal path, or a wildcard when nothing exists
+    /// at that path.
+    pub paths: Vec<Pathspec>,
     pub force: bool,
 }
 
@@ -153,8 +156,8 @@ fn add_with_limits(
             context.discovery_activity(ProgressActivity::ClassifyingSelectors);
             let classified = desired.with_git_path_status_lookup(|lookup| -> Result<()> {
                 let mut selectors = HashSet::new();
-                for scope in &request.paths {
-                    let path = match scope {
+                for spec in &request.paths {
+                    let path = match spec.path() {
                         GatSubpath::Root => None,
                         GatSubpath::Path(path) => Some(path),
                     };
@@ -198,20 +201,21 @@ fn add_with_limits(
                             {
                                 return Err(AddError::IgnoredByGit { path: path.clone() });
                             }
-                            context.queue_candidate(
-                                AddCandidate {
-                                    path: path.clone(),
-                                    desired_oid: None,
-                                },
-                                true,
-                            )?;
+                            context.queue_candidate(AddCandidate::new(path.clone()), true)?;
                         }
                         EntryKind::Other => {
                             return Err(AddError::UnsupportedFileType { path: path.clone() });
                         }
-                        EntryKind::Missing => {
-                            add_glob(&mut context, &policy, path, request.force)?;
-                        }
+                        EntryKind::Missing => match spec.wildcard()? {
+                            Some(glob) => {
+                                add_glob(&mut context, &policy, path, &glob, request.force)?;
+                            }
+                            None => {
+                                return Err(AddError::NoMatch {
+                                    pattern: path.clone(),
+                                });
+                            }
+                        },
                     }
                 }
                 Ok(())
@@ -288,12 +292,12 @@ impl AddContext<'_, '_, '_, '_> {
     }
 
     fn queue_candidate(&mut self, candidate: AddCandidate, show_path: bool) -> Result<bool> {
-        if !self.seen.insert(candidate.path.clone()) {
+        if !self.seen.insert(candidate.path().clone()) {
             return Ok(false);
         }
         if show_path {
             self.rows.push(AddedRow {
-                path: GatSubpath::Path(candidate.path.clone()),
+                path: GatSubpath::Path(candidate.path().clone()),
                 file_count: None,
             });
         }
@@ -387,14 +391,16 @@ fn add_dir(
     Ok(count)
 }
 
+/// Adds the files matching `glob`; `pattern` is the argument as resolved,
+/// which reports progress and a miss.
 fn add_glob(
     context: &mut AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
     pattern: &GatPath,
+    glob: &GatGlobPattern,
     force: bool,
 ) -> Result<()> {
-    let glob = GatGlobPattern::parse(pattern.as_str())?;
-    let directory = match glob_traversal_dir(&glob) {
+    let directory = match glob_traversal_dir(glob) {
         "" => None,
         directory => Some(GatPath::parse_canonical(directory)?),
     };
@@ -404,7 +410,7 @@ fn add_glob(
     let excluded_before = excluded_count(context.exclusions);
     let candidates = context
         .desired
-        .discover_add_candidates(directory.as_ref(), Some(&glob), force, context.exclusions)
+        .discover_add_candidates(directory.as_ref(), Some(glob), force, context.exclusions)
         .map_err(Box::new)?;
     if candidates.is_empty() && excluded_count(context.exclusions) == excluded_before {
         return Err(AddError::NoMatch {
@@ -431,7 +437,7 @@ fn process_candidates(
     // Check ownership for the whole selector before any of its candidates
     // can trigger a hashing window.
     for candidate in &candidates {
-        assert_root_owned(policy, &candidate.path)?;
+        assert_root_owned(policy, candidate.path())?;
     }
     let mut count = 0;
     for candidate in candidates {

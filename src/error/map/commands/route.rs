@@ -16,7 +16,7 @@ impl From<RouteError> for Failure {
                     ErrorCode::InvalidConfig,
                     UserLine::compose([
                         UserLine::authored("Route name `*` is reserved for "),
-                        UserLine::authored("`gat route list`").unbroken(),
+                        UserLine::command("gat route list"),
                         UserLine::authored("'s synthetic default-remote row"),
                     ]),
                 )

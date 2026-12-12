@@ -1,6 +1,6 @@
 //! Streaming object selection for current desired state and Git history.
 
-use crate::desired_snapshot::DesiredView;
+use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;

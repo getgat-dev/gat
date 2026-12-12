@@ -2,6 +2,7 @@
 
 use super::selection::{self, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
+use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
@@ -9,42 +10,59 @@ use gat_core::selection::Selection;
 use gat_engine::{ChangedRow, CompareError, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
-struct CacheProbe {
-    entries: u64,
-    present: bool,
+/// Whether the cache holds each distinct object, ordered by object ID.
+struct CacheProbes(Vec<(Oid, CachePresence)>);
+
+impl CacheProbes {
+    fn presence(&self, oid: Oid) -> CachePresence {
+        let index = self
+            .0
+            .binary_search_by_key(&oid, |&(probed, _)| probed)
+            .expect("every tracked object was probed");
+        self.0[index].1
+    }
 }
 
+/// Probes each distinct object among `rows` once, reporting every row as
+/// `checked` when its object's probe completes; removed rows have no object
+/// and complete first.
 fn probe_cache(
-    rows_by_path: &[ChangedRow],
-    contains: impl Fn(&gat_core::oid::Oid) -> bool + Sync,
+    rows: &[ChangedRow],
+    contains: impl Fn(&Oid) -> bool + Sync,
     checked: impl Fn(u64) + Sync,
-) -> std::collections::HashMap<gat_core::oid::Oid, CacheProbe> {
-    let mut presence = std::collections::HashMap::<_, CacheProbe>::new();
-    let mut removed = 0;
-    for row in rows_by_path {
-        match row.change {
+) -> CacheProbes {
+    let mut oids: Vec<Oid> = rows
+        .iter()
+        .filter_map(|row| match row.change {
             RowChange::Added { oid }
             | RowChange::Modified { oid }
-            | RowChange::Unchanged { oid } => {
-                presence
-                    .entry(oid)
-                    .or_insert(CacheProbe {
-                        entries: 0,
-                        present: false,
-                    })
-                    .entries += 1;
-            }
-            RowChange::Removed => removed += 1,
-        }
-    }
+            | RowChange::Unchanged { oid } => Some(oid),
+            RowChange::Removed => None,
+        })
+        .collect();
+    let removed = rows.len() - oids.len();
     if removed != 0 {
-        checked(removed);
+        checked(removed as u64);
     }
-    presence.par_iter_mut().for_each(|(oid, probe)| {
-        probe.present = contains(oid);
-        checked(probe.entries);
-    });
-    presence
+    // Sorting groups shared content, and keeps consecutive probes in the
+    // same cache fan-out directory.
+    oids.par_sort_unstable();
+    let shared: Vec<&[Oid]> = oids.chunk_by(|left, right| left == right).collect();
+    CacheProbes(
+        shared
+            .into_par_iter()
+            .map(|sharing| {
+                let oid = sharing[0];
+                let presence = if contains(&oid) {
+                    CachePresence::Present
+                } else {
+                    CachePresence::Missing
+                };
+                checked(sharing.len() as u64);
+                (oid, presence)
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -73,18 +91,9 @@ pub enum CachePresence {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusChange {
-    Added {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
-    Modified {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
-    Unchanged {
-        oid: gat_core::oid::Oid,
-        cache: CachePresence,
-    },
+    Added { oid: Oid, cache: CachePresence },
+    Modified { oid: Oid, cache: CachePresence },
+    Unchanged { oid: Oid, cache: CachePresence },
     Removed,
 }
 
@@ -142,7 +151,7 @@ pub fn status(
         selection::resolve(request.selection.as_ref(), config)?;
     // Snapshot validation, comparison, and result preparation all scale with
     // tracked entries even when the desired-state mirror was already current.
-    let rows_by_path = with_progress(
+    let changes = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComparingState),
         |_| -> Result<_, StatusError> {
@@ -150,7 +159,7 @@ pub fn status(
         },
     )?;
 
-    if rows_by_path.is_empty() {
+    if changes.is_empty() {
         return Ok(if scope == super::SelectionScope::Unrestricted {
             StatusOutcome::NoTrackedFiles
         } else {
@@ -165,37 +174,30 @@ pub fn status(
         ProgressSpec::items(
             ProgressOperation::InspectingCache,
             ProgressUnit::Entries,
-            Some(rows_by_path.len() as u64),
+            Some(changes.len() as u64),
         ),
         |inspect| -> Result<Vec<StatusRow>, StatusError> {
             let inspect = inspect.handle();
-            let presence = probe_cache(
-                &rows_by_path,
+            let probes = probe_cache(
+                &changes,
                 |oid| cache.contains(oid),
                 |count| inspect.inc(count),
             );
-            Ok(rows_by_path
+            Ok(changes
                 .into_par_iter()
                 .map(|ChangedRow { path, change }| {
-                    let cache = |oid| {
-                        if presence[&oid].present {
-                            CachePresence::Present
-                        } else {
-                            CachePresence::Missing
-                        }
-                    };
                     let change = match change {
                         RowChange::Added { oid } => StatusChange::Added {
                             oid,
-                            cache: cache(oid),
+                            cache: probes.presence(oid),
                         },
                         RowChange::Modified { oid } => StatusChange::Modified {
                             oid,
-                            cache: cache(oid),
+                            cache: probes.presence(oid),
                         },
                         RowChange::Unchanged { oid } => StatusChange::Unchanged {
                             oid,
-                            cache: cache(oid),
+                            cache: probes.presence(oid),
                         },
                         RowChange::Removed => StatusChange::Removed,
                     };
@@ -228,12 +230,12 @@ pub enum LsFilesError {
     DesiredState(#[from] gat_engine::RepositoryStateError),
 }
 
-/// Visit selected tracked paths in repository order.
+/// Visit selected tracked entries in repository order.
 pub fn visit_ls_files(
     repo: &Repository,
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(GatPath),
+    mut visit: impl FnMut(gat_core::lock::Entry),
 ) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;
@@ -243,7 +245,7 @@ pub fn visit_ls_files(
         |task| -> Result<(), LsFilesError> {
             let handle = task.handle();
             repo.visit_current_desired_entries(&selection, |entry| {
-                visit(entry.path);
+                visit(entry);
                 handle.inc(1);
             })?;
             Ok(())
@@ -258,7 +260,7 @@ mod tests {
 
     #[test]
     fn cache_presence_probes_shared_content_once_and_skips_removals() {
-        let oid = gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap();
+        let oid = Oid::from_hex(&"a".repeat(64)).unwrap();
         let rows = vec![
             ChangedRow {
                 path: GatPath::parse_canonical("a").unwrap(),
@@ -291,14 +293,13 @@ mod tests {
             },
         );
         assert_eq!(probes.into_inner(), 1);
-        assert_eq!(result.len(), 1);
-        assert!(!result[&oid].present);
+        assert_eq!(result.0, [(oid, CachePresence::Missing)]);
         assert_eq!(checked.into_inner(), rows.len() as u64);
     }
     #[test]
     fn completed_probe_reports_while_another_probe_is_blocked() {
-        let first = gat_core::oid::Oid::from_bytes([1; 32]);
-        let second = gat_core::oid::Oid::from_bytes([2; 32]);
+        let first = Oid::from_bytes([1; 32]);
+        let second = Oid::from_bytes([2; 32]);
         let rows = [
             ChangedRow {
                 path: GatPath::parse_canonical("a").unwrap(),

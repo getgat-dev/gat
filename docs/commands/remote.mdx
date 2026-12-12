@@ -41,14 +41,9 @@ Commands:
   default  Show or choose the default remote. Adding a remote never chooses it
   list     List all configured remotes
   add      Add a named remote
-  update   Update an existing remote, preserving its stable name. Omitted flags
-           keep their current values
+  update   Update an existing remote, preserving its stable name
   remove   Remove a named remote
-  show     Show a remote's redacted URL, default status, and defining scope.
-           Reads the effective configuration merged across every scope. Whole
-           `${VAR}` query references and sanitized Azure endpoints remain
-           visible. Userinfo, literal query secrets, and fragments are hidden.
-           Display never reads environment variables or opens a backend
+  show     Show a remote's redacted URL, default status, and defining scope
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -92,28 +87,31 @@ Arguments:
           Name to add the remote under (`default` is reserved)
 
   <URL>
-          Remote URL (`file://`, `s3://`, `azblob://`, `gcs://`, or `oss://`,
-          subject to enabled build features); may contain `${VAR}` references,
-          expanded from the environment every time gat runs (quote the argument
-          so your shell doesn't expand it first), instead of writing a
-          secret-bearing URL (e.g. one with a SAS token or embedded credentials)
-          into `gat.yaml`
+          Remote URL (`file://`, `s3://`, `azblob://`, `gcs://`, or `oss://`)
+
+          May contain `${VAR}` references, expanded from the environment every
+          time gat runs (quote the argument so your shell doesn't expand it
+          first), instead of writing a secret-bearing URL (e.g. one with a SAS
+          token or embedded credentials) into `gat.yaml`.
 
 Options:
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
   -o, --full-output
           Show all rows and complete details
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -180,16 +178,19 @@ Options:
           Remove this scope's choice and inherit from lower layers
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -259,19 +260,22 @@ Arguments:
 
 Options:
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
   -o, --full-output
           Show all rows and complete details
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')
@@ -351,16 +355,19 @@ Options:
           New URL template; may contain `${VAR}` references (see `add`)
 
       --global
-          Write to the global config (`~/.gat/gat.yaml`), applying to every
-          repository for this user
+          Write to the global config (`~/.gat/gat.yaml`)
+
+          Applies to every repository for this user.
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), committed to git
-          and shared with everyone who clones the repo. The default
+          Write to the project config (`<repo_root>/gat.yaml`), the default
+
+          Committed to Git and shared with everyone who clones the repository.
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`), repo-local
-          and never committed (`.gat/` isn't tracked)
+          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+
+          Repository-local and never committed (`.gat/` is not tracked).
 
   -h, --help
           Print help (see a summary with '-h')

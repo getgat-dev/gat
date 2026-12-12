@@ -13,11 +13,14 @@
 //! [`crate::atomic::write_atomic`]
 //! without duplicating decode/encode logic.
 
+mod decode;
+
 use gat_core::config::{
-    CacheConfig, Config, ConfigScope, GitConfig, LockConfig, MountConfig, MountsConfig,
-    RESERVED_DEFAULT_ROUTE_NAME, RemotesConfig, RouteConfig, RoutesConfig, SelectionsConfig,
-    SyncConfig,
+    CacheConfig, Config, ConfigDocumentLocation, ConfigDocumentProblem, ConfigKeyPath, ConfigScope,
+    GitConfig, LockConfig, MountConfig, MountsConfig, RESERVED_DEFAULT_ROUTE_NAME, RemotesConfig,
+    RouteConfig, RoutesConfig, SelectionsConfig, SyncConfig,
 };
+use gat_core::config_keys::{ConfigResource, ResourceField, SettingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,10 +31,8 @@ use crate::{LayoutError, RepositoryLayout};
 pub const CONFIG_VERSION: u32 = 1;
 
 /// Every way a `gat.yaml` config file can fail to be read or decoded
-/// into the pure semantic [`Config`]: a filesystem/I/O-owned failure
-/// specific to this on-disk loader (`Unreadable`/`InvalidUtf8`/
-/// `InvalidSyntax`/`UnsupportedVersion`), or a pure semantic/config-value
-/// failure from [`gat_core::config`] (wrapped as [`Self::Domain`]).
+/// into the pure semantic [`Config`]: the file could not be read, or its
+/// contents were rejected for the typed [`ConfigDocumentProblem`] reason.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The config file exists but could not be read (permissions, I/O
@@ -43,50 +44,38 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    /// The config file's bytes are not valid UTF-8.
-    #[error("{} is not valid UTF-8", path.display())]
-    InvalidUtf8 {
+    /// The config file's contents are invalid. `problem` and `location`
+    /// are the safe structured account; the parser or value error behind
+    /// them is retained only as the technical source.
+    #[error("{} is not a valid gat.yaml", path.display())]
+    Invalid {
         path: PathBuf,
+        problem: ConfigDocumentProblem,
+        location: Option<ConfigDocumentLocation>,
         #[source]
-        source: std::str::Utf8Error,
+        source: Option<ConfigDecodeError>,
     },
+}
 
-    /// The config file's contents could not be parsed as YAML, or don't
-    /// match `gat.yaml`'s schema. `line`/`column` are the parser's own
-    /// stable position info (safe to surface as structured detail); the
-    /// underlying parser message/type names are kept only as the hidden
-    /// technical source, never rendered directly.
-    #[error("{} has invalid syntax or does not match gat.yaml's schema", path.display())]
-    InvalidSyntax {
-        path: PathBuf,
-        line: Option<usize>,
-        column: Option<usize>,
-        #[source]
-        source: yaml_serde::Error,
-    },
+impl ConfigError {
+    /// The file this failure is about.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Unreadable { path, .. } | Self::Invalid { path, .. } => path,
+        }
+    }
+}
 
-    /// The config file declares a `version` this build does not
-    /// understand.
-    #[error(
-        "{} has version {found} but this gat only understands version {expected}",
-        path.display()
-    )]
-    UnsupportedVersion {
-        path: PathBuf,
-        found: u32,
-        expected: u32,
-    },
-
-    /// A pure semantic/config-value failure -- parsing, validating, or
-    /// resolving `gat.yaml`'s schema and values once decoded, independent
-    /// of any filesystem or on-disk state. See
-    /// [`gat_core::config::ConfigError`].
-    #[error("{} contains an invalid configuration value: {source}", path.display())]
-    Domain {
-        path: PathBuf,
-        #[source]
-        source: Box<gat_core::config::ConfigError>,
-    },
+/// The technical cause behind [`ConfigError::Invalid`].
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigDecodeError {
+    #[error(transparent)]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error(transparent)]
+    Yaml(#[from] yaml_serde::Error),
+    #[error(transparent)]
+    Value(#[from] Box<gat_core::config::ConfigError>),
 }
 
 /// Every way writing a `gat.yaml` config file back out can fail:
@@ -184,6 +173,7 @@ struct ConfigDocument<'a> {
 /// here, the same diagnostic `gat config lock.shard_levels 3` already
 /// gives, instead of deserializing successfully and only failing later.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct LockConfigInput {
     #[serde(default)]
     shard_levels: Option<u8>,
@@ -201,12 +191,13 @@ impl LockConfigInput {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(transparent)]
 struct RoutesConfigInput {
-    #[serde(flatten)]
     by_name: BTreeMap<String, RouteConfigInput>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RouteConfigInput {
     path: String,
     remote: String,
@@ -237,12 +228,13 @@ impl RouteConfigInput {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(transparent)]
 struct MountsConfigInput {
-    #[serde(flatten)]
     by_name: BTreeMap<String, MountConfigInput>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MountConfigInput {
     url: String,
     target: String,
@@ -273,9 +265,9 @@ impl MountConfigInput {
     fn into_mount_config(
         self,
         name: &str,
-    ) -> std::result::Result<MountConfig, gat_core::config::ConfigError> {
-        let target = gat_core::lexical_path::GatPath::normalize(&self.target).map_err(
-            |source| match source {
+    ) -> std::result::Result<MountConfig, (ResourceField, gat_core::config::ConfigError)> {
+        let target = gat_core::lexical_path::GatPath::normalize(&self.target)
+            .map_err(|source| match source {
                 gat_core::lexical_path::LexicalPathError::EmptyPath { .. } => {
                     gat_core::config::ConfigError::MountTargetIsRoot {
                         name: Some(name.to_string()),
@@ -285,17 +277,20 @@ impl MountConfigInput {
                     input: self.target,
                     source: Box::new(source),
                 },
-            },
-        )?;
+            })
+            .map_err(|error| (ResourceField::MountTarget, error))?;
         let path = gat_core::lexical_path::GatSubpath::normalize(&self.path).map_err(|source| {
-            gat_core::config::ConfigError::InvalidMountSourcePath {
-                name: name.to_string(),
-                path: self.path.clone(),
-                source: Box::new(source),
-            }
+            (
+                ResourceField::MountPath,
+                gat_core::config::ConfigError::InvalidMountSourcePath {
+                    name: name.to_string(),
+                    path: self.path.clone(),
+                    source: Box::new(source),
+                },
+            )
         })?;
-        let include = parse_mount_glob_patterns(name, "include", self.include)?;
-        let exclude = parse_mount_glob_patterns(name, "exclude", self.exclude)?;
+        let include = parse_mount_glob_patterns(name, ResourceField::MountInclude, self.include)?;
+        let exclude = parse_mount_glob_patterns(name, ResourceField::MountExclude, self.exclude)?;
         Ok(MountConfig {
             url: gat_core::git_location::GitLocationSpec::from_string(self.url),
             target,
@@ -314,19 +309,25 @@ impl MountConfigInput {
 /// resulting diagnostic.
 fn parse_mount_glob_patterns(
     name: &str,
-    field: &'static str,
+    field: ResourceField,
     patterns: Vec<String>,
-) -> std::result::Result<Vec<gat_core::globs::GatGlobPattern>, gat_core::config::ConfigError> {
+) -> std::result::Result<
+    Vec<gat_core::globs::GatGlobPattern>,
+    (ResourceField, gat_core::config::ConfigError),
+> {
     patterns
         .into_iter()
         .map(|pattern| {
             gat_core::globs::GatGlobPattern::parse(&pattern).map_err(|source| {
-                gat_core::config::ConfigError::InvalidMountGlobPattern {
-                    name: name.to_string(),
+                (
                     field,
-                    pattern,
-                    source: Box::new(source),
-                }
+                    gat_core::config::ConfigError::InvalidMountGlobPattern {
+                        name: name.to_string(),
+                        field: field.name(),
+                        pattern,
+                        source: Box::new(source),
+                    },
+                )
             })
         })
         .collect()
@@ -341,31 +342,49 @@ impl ConfigInput {
     /// default-remote row) is rejected here as well as against the merged
     /// effective route set by
     /// [`gat_core::config::RoutesConfig::validate_effective`].
-    fn into_config(self) -> std::result::Result<Config, gat_core::config::ConfigError> {
+    ///
+    /// A rejected value is returned with the document key it came from.
+    fn into_config(
+        self,
+    ) -> std::result::Result<Config, (ConfigKeyPath, gat_core::config::ConfigError)> {
         if self
             .routes
             .by_name
             .contains_key(RESERVED_DEFAULT_ROUTE_NAME)
         {
-            return Err(gat_core::config::ConfigError::ReservedRouteName);
+            return Err((
+                ConfigKeyPath::resource(ConfigResource::Route, RESERVED_DEFAULT_ROUTE_NAME),
+                gat_core::config::ConfigError::ReservedRouteName,
+            ));
         }
         let mut routes_by_name = BTreeMap::new();
         for (name, route) in self.routes.by_name {
-            let route = route.into_route_config(&name)?;
+            let route = route.into_route_config(&name).map_err(|error| {
+                (
+                    ConfigKeyPath::resource_field(ResourceField::RoutePath, &name),
+                    error,
+                )
+            })?;
             routes_by_name.insert(gat_core::name::RouteName::from_string(name), route);
         }
         let mut mounts_by_name = BTreeMap::new();
         for (name, mount) in self.mounts.by_name {
-            let mount = mount.into_mount_config(&name)?;
+            let mount = mount
+                .into_mount_config(&name)
+                .map_err(|(field, error)| (ConfigKeyPath::resource_field(field, &name), error))?;
             mounts_by_name.insert(gat_core::name::MountName::from_string(name), mount);
         }
+        let lock = self
+            .lock
+            .into_lock_config()
+            .map_err(|error| (ConfigKeyPath::setting(SettingKey::LockShardLevels), error))?;
         Ok(Config {
             network: self.network,
             remotes: self.remotes,
             cache: self.cache,
             sync: self.sync,
             selections: self.selections,
-            lock: self.lock.into_lock_config()?,
+            lock,
             mounts: MountsConfig {
                 by_name: mounts_by_name,
             },
@@ -532,29 +551,42 @@ impl ConfigStore {
     }
 
     fn decode(path: &Path, bytes: &[u8]) -> std::result::Result<Config, ConfigError> {
-        let text = std::str::from_utf8(bytes).map_err(|source| ConfigError::InvalidUtf8 {
+        let invalid = |problem, location, source| ConfigError::Invalid {
             path: path.to_path_buf(),
+            problem,
+            location,
             source,
+        };
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            invalid(
+                ConfigDocumentProblem::InvalidUtf8,
+                None,
+                Some(source.into()),
+            )
         })?;
-        let input: ConfigInput = yaml_serde::from_str(text).map_err(|source| {
-            let location = source.location();
-            ConfigError::InvalidSyntax {
-                path: path.to_path_buf(),
-                line: location.as_ref().map(yaml_serde::Location::line),
-                column: location.as_ref().map(yaml_serde::Location::column),
-                source,
-            }
+        let input: ConfigInput = decode::decode(text).map_err(|rejection| {
+            invalid(
+                rejection.problem,
+                rejection.location,
+                Some(rejection.source.into()),
+            )
         })?;
         if input.version != CONFIG_VERSION {
-            return Err(ConfigError::UnsupportedVersion {
-                path: path.to_path_buf(),
-                found: input.version,
-                expected: CONFIG_VERSION,
-            });
+            return Err(invalid(
+                ConfigDocumentProblem::UnsupportedVersion {
+                    found: input.version,
+                    expected: CONFIG_VERSION,
+                },
+                None,
+                None,
+            ));
         }
-        input.into_config().map_err(|source| ConfigError::Domain {
-            path: path.to_path_buf(),
-            source: Box::new(source),
+        input.into_config().map_err(|(key, source)| {
+            invalid(
+                ConfigDocumentProblem::InvalidValue(key),
+                None,
+                Some(Box::new(source).into()),
+            )
         })
     }
 
@@ -587,6 +619,13 @@ mod tests {
         gat_core::lexical_path::GatPath::parse_canonical(path).unwrap()
     }
 
+    fn problem(result: Result<Config, ConfigError>) -> ConfigDocumentProblem {
+        match result {
+            Err(ConfigError::Invalid { problem, .. }) => problem,
+            other => panic!("expected an invalid document, got {other:?}"),
+        }
+    }
+
     #[test]
     fn load_file_of_a_nonexistent_path_returns_the_default_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -598,12 +637,24 @@ mod tests {
     fn remote_schema_rejects_missing_urls_and_unknown_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
-        for remote in ["{}", "{url: file:///storage, unexpected: true}"] {
+        for (remote, expected) in [
+            (
+                "{}",
+                ConfigDocumentProblem::MissingKey(ConfigKeyPath::from_keys([
+                    "remotes", "origin", "url",
+                ])),
+            ),
+            (
+                "{url: file:///storage, unexpected: true}",
+                ConfigDocumentProblem::UnknownKey(ConfigKeyPath::from_keys([
+                    "remotes",
+                    "origin",
+                    "unexpected",
+                ])),
+            ),
+        ] {
             std::fs::write(&path, format!("remotes:\n  origin: {remote}\n")).unwrap();
-            assert!(matches!(
-                ConfigStore::load_file(&path),
-                Err(ConfigError::InvalidSyntax { .. })
-            ));
+            assert_eq!(problem(ConfigStore::load_file(&path)), expected);
         }
     }
 
@@ -612,10 +663,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, "gc:\n  repository_concurrency: 4\n").unwrap();
-        assert!(matches!(
-            ConfigStore::load_file(&path),
-            Err(ConfigError::InvalidSyntax { .. })
-        ));
+        assert_eq!(
+            problem(ConfigStore::load_file(&path)),
+            ConfigDocumentProblem::UnknownKey(ConfigKeyPath::from_keys(["gc"]))
+        );
     }
 
     #[test]
@@ -652,19 +703,20 @@ mod tests {
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"not: [valid").unwrap();
         let err = ConfigStore::load_file(&path).unwrap_err();
-        let ConfigError::InvalidSyntax {
-            line,
-            column,
-            source,
+        let ConfigError::Invalid {
+            problem: ConfigDocumentProblem::InvalidYaml,
+            location: Some(location),
+            source: Some(ConfigDecodeError::Yaml(source)),
             ..
         } = err
         else {
-            panic!("expected invalid syntax");
+            panic!("expected located invalid YAML, got {err:?}");
         };
-        assert_eq!(line, source.location().map(|location| location.line()));
-        assert_eq!(column, source.location().map(|location| location.column()));
-        assert!(line.is_some());
-        assert!(column.is_some());
+        let parser = source.location().unwrap();
+        assert_eq!(
+            (location.line, location.column),
+            (parser.line(), parser.column())
+        );
     }
 
     #[test]
@@ -675,7 +727,14 @@ mod tests {
 
         let err = ConfigStore::load_file(&path).unwrap_err();
 
-        assert!(matches!(err, ConfigError::InvalidUtf8 { path: p, .. } if p == path));
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                path: p,
+                problem: ConfigDocumentProblem::InvalidUtf8,
+                ..
+            } if p == path
+        ));
     }
 
     #[test]
@@ -683,15 +742,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"version: 999\n").unwrap();
-        let err = ConfigStore::load_file(&path).unwrap_err();
-        let ConfigError::UnsupportedVersion {
-            found, expected, ..
-        } = &err
-        else {
-            panic!("expected ConfigError::UnsupportedVersion, got {err:?}");
-        };
-        assert_eq!(*found, 999);
-        assert_eq!(*expected, CONFIG_VERSION);
+        assert_eq!(
+            problem(ConfigStore::load_file(&path)),
+            ConfigDocumentProblem::UnsupportedVersion {
+                found: 999,
+                expected: CONFIG_VERSION
+            }
+        );
     }
 
     #[test]
@@ -720,14 +777,22 @@ mod tests {
         )
         .unwrap();
         let err = ConfigStore::load_file(&path).unwrap_err();
-        let ConfigError::Domain {
+        let ConfigError::Invalid {
             path: error_path,
-            source,
+            problem,
+            source: Some(ConfigDecodeError::Value(source)),
+            ..
         } = err
         else {
             panic!("expected a path-qualified mount-target error");
         };
         assert_eq!(error_path, path);
+        assert_eq!(
+            problem,
+            ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys([
+                "mounts", "models", "target"
+            ]))
+        );
         assert!(matches!(
             *source,
             gat_core::config::ConfigError::MountTargetIsRoot { .. }
@@ -787,10 +852,12 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(matches!(
-            ConfigStore::load_file(&path),
-            Err(ConfigError::Domain { .. })
-        ));
+        assert_eq!(
+            problem(ConfigStore::load_file(&path)),
+            ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys([
+                "routes", "models", "path"
+            ]))
+        );
     }
 
     #[test]
@@ -807,10 +874,22 @@ mod tests {
         )
         .unwrap();
         let err = ConfigStore::load_file(&path).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("reserved"),
-            "expected an actionable reserved-name diagnostic, got: {err:#}"
+        let ConfigError::Invalid {
+            problem,
+            source: Some(ConfigDecodeError::Value(source)),
+            ..
+        } = err
+        else {
+            panic!("expected a reserved-name value error, got {err:?}");
+        };
+        assert_eq!(
+            problem,
+            ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys(["routes", "*"]))
         );
+        assert!(matches!(
+            *source,
+            gat_core::config::ConfigError::ReservedRouteName
+        ));
     }
 
     #[test]
@@ -880,6 +959,72 @@ mod tests {
             assert_eq!(ConfigStore::load_file(&path).unwrap(), config);
         }
     }
+
+    /// Every section, both named-resource defaults, and every entry field:
+    /// a canonical document loads and saves back byte for byte.
+    #[test]
+    fn a_canonical_document_round_trips_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gat.yaml");
+        let document = format!("version: {CONFIG_VERSION}\n{CANONICAL_BODY}");
+        std::fs::write(&path, &document).unwrap();
+        let config = ConfigStore::load_file(&path).unwrap();
+        ConfigStore::save_file(&path, &config).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
+    }
+
+    const CANONICAL_BODY: &str = "\
+network:
+  readiness_timeout_seconds: 5
+  operation_timeout_seconds: 60
+  io_timeout_seconds: 60
+  request_concurrency: 8
+remotes:
+  default: origin
+  backup:
+    url: s3://bucket/backup
+  origin:
+    url: file:///storage
+cache:
+  location: /mnt/cache
+  materialization_strategy:
+  - reflink
+  - copy
+  ingest_strategy: safe
+sync:
+  trust_state: true
+  auto_fetch: false
+  auto_repair: true
+selections:
+  default: models
+  all: {}
+  models:
+    path: models
+    include:
+    - '*.bin'
+    exclude:
+    - tmp/**
+lock:
+  shard_levels: 2
+mounts:
+  vendor:
+    url: ../source
+    target: vendor
+    path: exports
+    rev: main
+    rev_lock: 0123456789abcdef0123456789abcdef01234567
+    include:
+    - '**/*.onnx'
+    exclude:
+    - tests/**
+routes:
+  models:
+    path: models
+    remote: backup
+git:
+  ignore_patterns:
+  - '*.safetensors'
+";
 
     #[test]
     fn save_file_creates_missing_parent_directories() {

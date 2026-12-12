@@ -583,7 +583,7 @@ mod ownership_tests {
                 })
                 .collect(),
         };
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             shard_levels,
@@ -873,7 +873,7 @@ mod ownership_tests {
 
         let mut lock = crate::LockStore::load_all(&root).unwrap();
         lock.upsert(gp("c.bin"), oid(format!("{:064x}", 99)));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             gat_core::lock::LockShardLevels::new(1).unwrap(),
@@ -943,7 +943,7 @@ mod ownership_tests {
 
         let mut lock = crate::LockStore::load_all(&root).unwrap();
         lock.upsert(gp("c.bin"), oid(format!("{:064x}", 99)));
-        crate::LockStore::publish_repository(
+        crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(root.clone()),
             &lock,
             gat_core::lock::LockShardLevels::new(0).unwrap(),

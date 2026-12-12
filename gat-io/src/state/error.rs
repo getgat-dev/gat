@@ -203,7 +203,7 @@ mod tests {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error {
                 code,
-                extended_code: 0,
+                extended_code: std::num::NonZeroI32::MIN,
             },
             Some("internal sqlite detail".to_string()),
         )

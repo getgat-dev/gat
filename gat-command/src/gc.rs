@@ -1,7 +1,6 @@
 //! Use-case boundary for `gat gc`.
 
 use gat_core::history::{HistoryRequest, HistorySelection};
-use gat_core::lifecycle;
 use gat_core::name::RemoteName;
 use gat_core::progress::ProgressReporter;
 use gat_engine::{GcOptions, Repository};
@@ -38,9 +37,7 @@ pub fn gc(
     repo: &Repository,
     request: GcRequest,
     progress: &dyn ProgressReporter,
-    observe: &dyn Fn(lifecycle::Surface<'_>),
 ) -> Result<GcOutcome, GcError> {
-    observe(lifecycle::Surface::Command("gc"));
     let history = match request.history {
         HistoryRequest::CommandDefault => Some(HistorySelection::conservative_default()),
         HistoryRequest::Disabled => None,

@@ -20,7 +20,7 @@ impl From<RemoteError> for Failure {
                 .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(UserLine::compose([
                     UserLine::authored("Change or unset the default with "),
-                    UserLine::authored("`gat remote default`").unbroken(),
+                    UserLine::command("gat remote default"),
                     UserLine::authored(" before removing this definition."),
                 ])),
             ),

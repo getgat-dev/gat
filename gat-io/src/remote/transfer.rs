@@ -23,10 +23,6 @@ pub const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
 pub const DOWNLOAD_BUFFER_BYTES: usize =
     2 * TRANSFER_CHUNK_SIZE + std::mem::size_of::<crate::CacheIngest>();
 
-// Locked OpenDAL 0.58.2 MultipartWriter retains completed task inputs (including
-// payloads) until collection, with this prefetch ceiling in ConcurrentTasks.
-const COMPLETED_PART_PREFETCH: usize = 8192;
-
 /// Backend options are opaque; the coordinator only sees retained payload cost.
 /// Only [`RemoteClient::prepare_write`] creates one, and only for a network
 /// remote.
@@ -237,6 +233,10 @@ pub enum PreparedObjectRead {
 
 /// How one object is written: file remotes through an admitted local
 /// transfer, network remotes through async object I/O.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Returned once per object and unpacked at once; boxing adds a per-object allocation"
+)]
 pub enum PreparedObjectWrite {
     File(super::PreparedFileWrite),
     Network(PreparedRemoteWrite),
@@ -281,21 +281,17 @@ impl RemoteClient {
         let cap = self.backend.capability;
         let whole = size <= TRANSFER_CHUNK_SIZE as u64;
         let mut options = tuning::upload_write_options(size, cap)?;
-        options.if_not_exists = cap.write_with_if_not_exists;
+        options.if_not_exists = cap.write_with_if_not_exists();
         let envelope = |options: &opendal::options::WriteOptions| {
             if whole {
                 TRANSFER_CHUNK_SIZE
             } else {
+                // OpenDAL 0.60's concurrent writers queue at most `concurrent` parts
+                // (zero prefetch) and a part's payload is released when its task
+                // succeeds, so only in-flight or failed parts retain payloads.
                 let chunk = options.chunk.unwrap_or(TRANSFER_CHUNK_SIZE);
-                let retained_parts = if options.concurrent > 1 {
-                    usize::try_from(size.div_ceil(chunk as u64))
-                        .unwrap_or(usize::MAX)
-                        .min(options.concurrent.saturating_add(COMPLETED_PART_PREFETCH))
-                } else {
-                    options.concurrent
-                };
                 chunk
-                    .saturating_mul(retained_parts.saturating_add(2))
+                    .saturating_mul(options.concurrent.saturating_add(2))
                     .saturating_add(2 * TRANSFER_CHUNK_SIZE)
             }
         };
@@ -1122,7 +1118,7 @@ mod tests {
     fn download_reuses_the_supplied_buffer_and_rejects_oversized_capacity() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let size = 2 * TRANSFER_CHUNK_SIZE + 17;
-        let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
+        let fixture = HttpFixture::new(vec![42; size], "200 OK");
         let client = fixture.client(&runtime);
         runtime.block_on(async {
             let mut reader = client
@@ -1149,24 +1145,24 @@ mod tests {
         assert!(requests[0].starts_with("GET "));
     }
 
+    /// The S3 backend needs the object size from `Content-Length` or
+    /// `Content-Range`; a response carrying neither fails the read at once,
+    /// with no `HEAD` fallback and no retry.
     #[test]
-    fn missing_content_length_streams_empty_tiny_and_large_bodies_without_head() {
+    fn a_response_without_a_content_length_fails_after_one_get() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for size in [0, 7, 3 * TRANSFER_CHUNK_SIZE + 17] {
-            let payload = vec![42; size];
-            let fixture = HttpFixture::with_chunked_response(payload.clone(), "200 OK", true);
+            let fixture = HttpFixture::with_chunked_response(vec![42; size], "200 OK", true);
             let client = fixture.client(&runtime);
             runtime.block_on(async {
-                let mut reader = client
+                let opened = client
                     .open_read(PreparedRemoteRead(Oid::from_bytes([1; 32])))
-                    .await
-                    .unwrap();
-                let mut received = Vec::new();
-                while let Some(chunk) = reader.next().await.unwrap() {
-                    assert!(chunk.len() <= TRANSFER_CHUNK_SIZE);
-                    received.extend(chunk);
-                }
-                assert_eq!(received, payload);
+                    .await;
+                let failed = match opened {
+                    Ok(mut reader) => reader.next().await.is_err(),
+                    Err(_) => true,
+                };
+                assert!(failed, "size {size}");
             });
             let requests = fixture.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1258,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn multipart_buffer_requirement_includes_all_parts_and_falls_back_before_admission() {
+    fn multipart_buffer_requirement_covers_in_flight_parts_and_falls_back_before_admission() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client(&runtime);
@@ -1268,14 +1264,15 @@ mod tests {
         assert_eq!(parallel.options.concurrent, 4);
         assert_eq!(
             parallel.buffer_bytes(),
-            10 * parallel.options.chunk.unwrap() + 2 * TRANSFER_CHUNK_SIZE
+            6 * parallel.options.chunk.unwrap() + 2 * TRANSFER_CHUNK_SIZE
         );
         let large = client
             .prepare_network_write(1024 * 1024 * 1024, 128 * 1024 * 1024)
             .unwrap();
         assert_eq!(
-            large.options.concurrent, 1,
-            "completed multipart payloads must fit too"
+            (large.options.concurrent, large.buffer_bytes()),
+            (4, parallel.buffer_bytes()),
+            "the requirement does not grow with the number of parts"
         );
         let sequential = client
             .prepare_network_write(64 * 1024 * 1024, 32 * 1024 * 1024)

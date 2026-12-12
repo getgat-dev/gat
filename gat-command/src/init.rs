@@ -104,6 +104,8 @@ pub struct InitOutcome {
     pub merge_driver: InitGitIntegrationOutcome,
     pub attributes: InitGitIntegrationOutcome,
     pub config: Option<InitConfigOutcome>,
+    /// Whether the repository already tracks content, as in a fresh clone.
+    pub tracks_content: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,12 +156,15 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
     let cache_location = service
         .initialize_cache()
         .map_err(|e| InitError::Repository(Box::new(e)))?;
+    // Recorded last, so an interrupted init still prompts for a rerun.
+    service.record_initialized()?;
     Ok(InitOutcome {
         cache_location,
         hooks,
         merge_driver,
         attributes,
         config,
+        tracks_content: repo.tracks_content(),
     })
 }
 

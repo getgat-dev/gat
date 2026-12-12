@@ -14,7 +14,7 @@ fn history_visitors_preserve_callback_errors_and_stop_immediately() {
             Oid::from_hex(&"1".repeat(64)).unwrap(),
         );
     }
-    repo.save_lock(&lock).unwrap();
+    repo.publish_lock_fixture(&lock).unwrap();
     test_support_git::commit_all(temp.path(), "tracked files");
     let selection = HistorySelection {
         roots: vec![HistoryRoot::Head],

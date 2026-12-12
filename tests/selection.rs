@@ -2,10 +2,9 @@
 mod common;
 
 use gat_command::{
-    DiffOutcome, DiffRequest, DiffTarget, FetchRequest, FetchSource, HookRequest, LsFilesRequest,
-    PullRequest, PushRequest, PushSource, RemoteStatusRequest, SelectionScope, StatusOutcome,
-    StatusRequest, SyncRequest, diff, fetch, hook, pull, push, remote_status, status, sync,
-    visit_ls_files,
+    DiffOutcome, DiffRequest, DiffTarget, LsFilesRequest, SelectionScope, StatusOutcome,
+    StatusRequest, SyncRequest, TransferRequest, diff, fetch, hook, pull, push, remote_status,
+    status, sync, visit_ls_files,
 };
 use gat_core::config::{Config, SelectionConfig};
 use gat_core::globs::GatGlobPattern;
@@ -54,7 +53,7 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
                 selection: selection.clone(),
             },
             &NoopProgress,
-            |path| listed.push(path),
+            |entry| listed.push(entry.path),
         )
         .unwrap();
         assert_eq!(listed.len(), count);
@@ -96,24 +95,14 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         gat_io::remote_file_url_for_test(remote.path()),
     )
     .unwrap();
-    let published = push(
-        &repo,
-        PushRequest {
-            selection: None,
-            remote: None,
-            source: PushSource::Current,
-        },
-        &NoopProgress,
-    )
-    .unwrap();
+    let published = push(&repo, TransferRequest::default(), &NoopProgress).unwrap();
     assert_eq!(published.total, 1);
-    for (selection, checked, missing) in [(None, 1, 0), (Some(&root), 3, 2)] {
+    for (selection, checked, missing) in [(None, 1, 0), (Some(root.clone()), 3, 2)] {
         let presence = remote_status(
             &repo,
-            RemoteStatusRequest {
+            TransferRequest {
                 selection,
-                remote: None,
-                history: None,
+                ..TransferRequest::default()
             },
             &NoopProgress,
         )
@@ -123,10 +112,9 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     }
     let published = push(
         &repo,
-        PushRequest {
-            selection: Some(&root),
-            remote: None,
-            source: PushSource::Current,
+        TransferRequest {
+            selection: Some(root.clone()),
+            ..TransferRequest::default()
         },
         &NoopProgress,
     )
@@ -155,13 +143,12 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         assert_eq!(paths.map(|path| temp.path().join(path).exists()), expected);
     };
     clear();
-    for (selection, count) in [(None, 1), (Some(&root), 2)] {
+    for (selection, count) in [(None, 1), (Some(root.clone()), 2)] {
         let fetched = fetch(
             &repo,
-            FetchRequest {
+            TransferRequest {
                 selection,
-                remote: None,
-                source: FetchSource::Current,
+                ..TransferRequest::default()
             },
             &NoopProgress,
         )
@@ -191,10 +178,9 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     {
         let pulled = pull(
             &repo,
-            PullRequest {
+            TransferRequest {
                 selection,
-                remote: None,
-                history: None,
+                ..TransferRequest::default()
             },
             &NoopProgress,
         )
@@ -205,6 +191,6 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     for path in paths {
         std::fs::remove_file(temp.path().join(path)).unwrap();
     }
-    hook(&repo, HookRequest, &NoopProgress).unwrap();
+    hook(&repo, &NoopProgress).unwrap();
     assert_materialized([true, false, false]);
 }

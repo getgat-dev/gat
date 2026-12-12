@@ -6,7 +6,7 @@ mod common;
 mod network;
 
 use common::RecordingProgress;
-use gat_core::config::{MountConfig, RouteConfig};
+use gat_core::config::{MaterializationMode, MountConfig, RouteConfig};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
 use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
@@ -48,10 +48,10 @@ fn push(
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
     gat_command::push(
         repo,
-        gat_command::PushRequest {
-            selection,
-            remote,
-            source: gat_command::PushSource::Current,
+        gat_command::TransferRequest {
+            selection: selection.cloned(),
+            remote: remote.cloned(),
+            history: None,
         },
         progress,
     )
@@ -66,10 +66,10 @@ fn push_with_history(
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
     gat_command::push(
         repo,
-        gat_command::PushRequest {
-            selection: Some(selection),
-            remote,
-            source: gat_command::PushSource::History(history),
+        gat_command::TransferRequest {
+            selection: Some(selection.clone()),
+            remote: remote.cloned(),
+            history: Some(history.clone()),
         },
         progress,
     )
@@ -80,13 +80,12 @@ fn push_selected(
     remote: Option<&RemoteName>,
     progress: &dyn ProgressReporter,
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
-    let selection = Selection::root();
     gat_command::test_support::push_with_desired_operation(
         &mut desired,
-        gat_command::PushRequest {
-            selection: Some(&selection),
-            remote,
-            source: gat_command::PushSource::Current,
+        gat_command::TransferRequest {
+            selection: Some(Selection::root()),
+            remote: remote.cloned(),
+            history: None,
         },
         progress,
     )
@@ -113,10 +112,10 @@ fn fetch_current(
 ) -> Result<gat_command::FetchOutcome, gat_command::FetchError> {
     gat_command::fetch(
         repo,
-        gat_command::FetchRequest {
-            selection: Some(selection),
-            remote,
-            source: gat_command::FetchSource::Current,
+        gat_command::TransferRequest {
+            selection: Some(selection.clone()),
+            remote: remote.cloned(),
+            history: None,
         },
         progress,
     )
@@ -131,10 +130,10 @@ fn fetch_history(
 ) -> Result<gat_command::FetchOutcome, gat_command::FetchError> {
     gat_command::fetch(
         repo,
-        gat_command::FetchRequest {
-            selection: Some(selection),
-            remote,
-            source: gat_command::FetchSource::History(history),
+        gat_command::TransferRequest {
+            selection: Some(selection.clone()),
+            remote: remote.cloned(),
+            history: Some(history.clone()),
         },
         progress,
     )
@@ -148,10 +147,10 @@ fn fetch_selected(
 ) -> Result<gat_command::FetchOutcome, gat_command::FetchError> {
     gat_command::test_support::fetch_with_desired_operation(
         desired,
-        gat_command::FetchRequest {
-            selection: Some(selection),
-            remote,
-            source: gat_command::FetchSource::Current,
+        gat_command::TransferRequest {
+            selection: Some(selection.clone()),
+            remote: remote.cloned(),
+            history: None,
         },
         progress,
     )
@@ -165,7 +164,7 @@ fn pull_current(
 ) -> Result<gat_command::SyncOutcome, gat_command::SyncError> {
     gat_command::pull(
         repo,
-        gat_command::PullRequest {
+        gat_command::TransferRequest {
             selection: Some(selection),
             remote,
             history: None,
@@ -183,7 +182,7 @@ fn pull_selected(
 ) -> Result<gat_command::SyncOutcome, gat_command::SyncError> {
     gat_command::test_support::pull_with_desired_operation(
         desired,
-        gat_command::PullRequest {
+        gat_command::TransferRequest {
             selection: Some(selection),
             remote,
             history,
@@ -490,7 +489,7 @@ fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
     let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&gat_core::config::Config {
         cache: gat_core::config::CacheConfig {
-            materialization_strategy: Some("copy".parse().unwrap()),
+            materialization_strategy: Some(MaterializationMode::Copy.into()),
             ..Default::default()
         },
         ..Default::default()
@@ -513,7 +512,7 @@ fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
     let mut cfg = repo
         .load_config_scoped(gat_core::config::ConfigScope::Project)
         .unwrap();
-    cfg.cache.materialization_strategy = Some("symlink".parse().unwrap());
+    cfg.cache.materialization_strategy = Some(MaterializationMode::Symlink.into());
     repo.write_scoped_config_fixture(&cfg, gat_core::config::ConfigScope::Project)
         .unwrap();
 
@@ -673,7 +672,7 @@ fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
     let repo = ::test_support::repository(tmp.path());
     repo.write_config_fixture(&gat_core::config::Config {
         cache: gat_core::config::CacheConfig {
-            materialization_strategy: Some("copy".parse().unwrap()),
+            materialization_strategy: Some(MaterializationMode::Copy.into()),
             ..Default::default()
         },
         sync: gat_core::config::SyncConfig {
@@ -1181,11 +1180,7 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     repo.write_config_fixture(&cfg).unwrap();
     let configured = gat_command::push(
         &repo,
-        gat_command::PushRequest {
-            selection: None,
-            remote: None,
-            source: gat_command::PushSource::Current,
-        },
+        gat_command::TransferRequest::default(),
         &NoopProgress,
     )
     .unwrap();
@@ -2995,10 +2990,9 @@ fn batch_cache_failures_are_attributed_identically_for_every_in_flight_limit() {
                 DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
             gat_command::test_support::fetch_with_desired_operation(
                 &mut desired,
-                gat_command::FetchRequest {
-                    selection: Some(&Selection::root()),
-                    remote: None,
-                    source: gat_command::FetchSource::Current,
+                gat_command::TransferRequest {
+                    selection: Some(Selection::root()),
+                    ..gat_command::TransferRequest::default()
                 },
                 &NoopProgress,
             )
@@ -3198,7 +3192,8 @@ fn seed_progress_objects(repo: &Repo, object_root: &Path, count: usize) {
             }
         })
         .collect();
-    repo.save_lock(&gat_core::lock::Lock { entries }).unwrap();
+    repo.publish_lock_fixture(&gat_core::lock::Lock { entries })
+        .unwrap();
 }
 
 /// Pushing many objects concurrently
@@ -3632,7 +3627,6 @@ fn push_stops_admitting_after_the_first_obligation_fails() {
         err,
         gat_command::PushError::Upload(
             gat_engine::UploadError::FileWrite { remote_name, .. }
-            | gat_engine::UploadError::RemoteOpen { remote_name, .. }
             | gat_engine::UploadError::WriterOpen { remote_name, .. }
         ) | gat_command::PushError::Presence(
             gat_engine::RemotePresenceError::RemoteOpen { remote_name, .. }
@@ -3676,13 +3670,11 @@ fn status_remote_streams_bounded_presence_checks_instead_of_materializing_the_wh
     let before = gat_engine::test_support::transfer_admissions();
     let mut desired_op =
         DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
-    let selection = Selection::root();
     let outcome = gat_command::test_support::remote_status_with_desired_operation(
         &mut desired_op,
-        gat_command::RemoteStatusRequest {
-            selection: Some(&selection),
-            remote: None,
-            history: None,
+        gat_command::TransferRequest {
+            selection: Some(Selection::root()),
+            ..gat_command::TransferRequest::default()
         },
         &NoopProgress,
     )
@@ -4190,13 +4182,12 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     // get checked/reported down to just the selected revision's, not its
     // full ancestry.
     let selection = rev_history_selection("HEAD~1");
-    let path_selection = Selection::root();
     let outcome = gat_command::remote_status(
         &repo,
-        gat_command::RemoteStatusRequest {
-            selection: Some(&path_selection),
+        gat_command::TransferRequest {
+            selection: Some(Selection::root()),
             remote: None,
-            history: Some(&selection),
+            history: Some(selection),
         },
         &NoopProgress,
     )
@@ -4569,13 +4560,12 @@ fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
     write_dangling_ref(tmp.path(), "custom/dangling");
 
     let selection = all_history_selection();
-    let path_selection = Selection::root();
     let result = gat_command::remote_status(
         &repo,
-        gat_command::RemoteStatusRequest {
-            selection: Some(&path_selection),
+        gat_command::TransferRequest {
+            selection: Some(Selection::root()),
             remote: None,
-            history: Some(&selection),
+            history: Some(selection),
         },
         &NoopProgress,
     );

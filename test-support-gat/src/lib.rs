@@ -33,7 +33,7 @@ pub fn add(
 ) -> Result<gat_command::AddOutcome, gat_command::AddError> {
     let paths = paths
         .iter()
-        .map(gat_core::lexical_path::GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<Result<Vec<_>, _>>()?;
     gat_command::add(
         repo,
@@ -109,7 +109,7 @@ pub fn route_add(
     remote: &str,
     path: &str,
 ) -> std::result::Result<gat_command::RouteOutcome, Box<dyn std::error::Error>> {
-    let path = gat_core::config::normalize_route_path(path)?;
+    let path = gat_core::lexical_path::GatPath::normalize(path)?;
     gat_command::route(
         repo,
         gat_command::RouteRequest::Add {
@@ -130,7 +130,7 @@ pub fn remove(
 ) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
     let paths = paths
         .iter()
-        .map(gat_core::lexical_path::GatSubpath::normalize)
+        .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<Result<Vec<_>, _>>()?;
     gat_command::remove(
         repo,

@@ -42,8 +42,8 @@ pub enum CompareErrorKind {
     Revision(GitRevisionSpec),
     GitObject,
     InvalidSnapshot { label: String },
-    State(crate::SyncStateFailureKind),
-    Lock(crate::SyncLockFailureKind),
+    State(crate::StateFailureKind),
+    Lock(crate::LockFailureKind),
     DesiredState(crate::SyncErrorKind),
 }
 
@@ -692,7 +692,7 @@ mod tests {
                 .unwrap();
             lock.upsert(gp(path.to_str().unwrap()), ingested.oid);
         }
-        repo.save_lock(&lock).unwrap();
+        repo.publish_lock_fixture(&lock).unwrap();
     }
 
     fn refreshed_desired_store(
@@ -754,10 +754,20 @@ mod tests {
         let repo = crate::test_harness::repository(&root);
         let mut lock = Lock::default();
         lock.upsert(gp("file.bin"), Oid::from_hex(&"1".repeat(64)).unwrap());
-        gat_io::LockStore::publish_repository(repo.layout(), &lock, LockShardLevels::FLAT).unwrap();
+        gat_io::StateStore::publish_repository_for_test(
+            repo.layout(),
+            &lock,
+            LockShardLevels::FLAT,
+        )
+        .unwrap();
         commit_all(&root, "first lock");
         lock.upsert(gp("file.bin"), Oid::from_hex(&"2".repeat(64)).unwrap());
-        gat_io::LockStore::publish_repository(repo.layout(), &lock, LockShardLevels::FLAT).unwrap();
+        gat_io::StateStore::publish_repository_for_test(
+            repo.layout(),
+            &lock,
+            LockShardLevels::FLAT,
+        )
+        .unwrap();
         commit_all(&root, "second lock");
 
         let before = gat_io::git_test_support::repository_opens();
@@ -988,7 +998,7 @@ mod tests {
             ],
         };
         for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
-            gat_io::LockStore::publish_repository(&layout, &lock, levels).unwrap();
+            gat_io::StateStore::publish_repository_for_test(&layout, &lock, levels).unwrap();
             crate::test_harness::git(tmp.path(), &["add", "-A"]);
             let snapshot = LockSnapshot::staged(&layout).unwrap();
             for scope in ["data", "data/a", "absent"] {
@@ -1255,7 +1265,7 @@ mod tests {
                 oid: Oid::from_hex(&format!("{:064x}", 2)).unwrap(),
             },
         ]);
-        gat_io::LockStore::publish_repository(
+        gat_io::StateStore::publish_repository_for_test(
             &layout,
             &flat_lock,
             gat_core::lock::LockShardLevels::new(0).unwrap(),
@@ -1268,7 +1278,7 @@ mod tests {
         std::fs::remove_file(root.join("gat.lock")).unwrap();
         let mut sharded_lock = Lock::default();
         sharded_lock.upsert(gp("foo"), Oid::from_hex(&format!("{:064x}", 3)).unwrap());
-        gat_io::LockStore::publish_repository(
+        gat_io::StateStore::publish_repository_for_test(
             &layout,
             &sharded_lock,
             gat_core::lock::LockShardLevels::new(1).unwrap(),
@@ -1384,7 +1394,7 @@ mod coherent_context_tests {
             path: GatPath::parse_canonical("original.bin").unwrap(),
             oid: Oid::from_hex(&"a".repeat(64)).unwrap(),
         };
-        repo.save_lock(&gat_core::lock::Lock {
+        repo.publish_lock_fixture(&gat_core::lock::Lock {
             entries: vec![entry.clone()],
         })
         .unwrap();
@@ -1392,7 +1402,8 @@ mod coherent_context_tests {
         let current = repo.comparisons().current(&NoopProgress).unwrap();
         assert_eq!(crate::test_support::config_loads() - before, 1);
         repo.save_config(&Config::default()).unwrap();
-        repo.save_lock(&gat_core::lock::Lock::default()).unwrap();
+        repo.publish_lock_fixture(&gat_core::lock::Lock::default())
+            .unwrap();
         let mut writer = StateStore::open(repo.layout()).unwrap();
         crate::workspace::sync::refresh_desired_index(&repo, &mut writer).unwrap();
         assert_eq!(current.config(), &original);

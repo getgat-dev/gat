@@ -17,7 +17,8 @@ use super::in_flight::InFlight;
 use super::presence::{PresenceGroups, PresenceProbeError, RemotePresenceError, presence_stream};
 use super::spawned::Spawned;
 use super::upload::{
-    ExecutedUpload, PreparedUpload, UploadError, cache_error_kind, execute_upload, worker_error,
+    ExecutedUpload, PreparedUpload, UploadError, WorkerError, cache_error_kind, execute_upload,
+    worker_error,
 };
 use super::{RemotePresenceObligation, Routing, TransferServices};
 use crate::ProgressUpdates;
@@ -25,12 +26,14 @@ use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
 use crate::remote_executor::RemoteExecutor;
-use crate::remote_session::RemoteHandle;
 use futures::StreamExt;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
-use gat_io::{CacheError, CompletedCacheVerification, VerifiedCacheEntry, VerifiedCacheObject};
+use gat_io::{
+    CacheError, CompletedCacheVerification, RemoteClient, RemoteError, VerifiedCacheEntry,
+    VerifiedCacheObject,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const VERIFICATION_BATCH_SIZE: usize = 128;
@@ -680,10 +683,10 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
 }
 
 /// One operation's long-lived presence pipeline: the services it drives,
-/// remote handles opened on first use, and every spawned request.
+/// the clients of remotes opened so far, and every spawned request.
 struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
     services: TransferServices<'op>,
-    handles: BTreeMap<RemoteId, RemoteHandle>,
+    clients: BTreeMap<RemoteId, RemoteClient>,
     state: PipelineState<T, M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
     progress: ProgressUpdates,
@@ -694,7 +697,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
         Self {
             services,
-            handles: BTreeMap::new(),
+            clients: BTreeMap::new(),
             state: PipelineState::default(),
             spawned: Spawned::default(),
             progress,
@@ -725,25 +728,20 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         Ok(())
     }
 
-    /// Validates the obligation's remote and opens its handle on first use,
+    /// Validates the obligation's remote and opens its client on first use,
     /// attributing a failure to the obligation that needed it. Opening runs
     /// on the coordinator: a readiness check blocks on the runtime.
     fn open_remote(&mut self, index: usize) -> Result<(), RemotePresenceError> {
         let obligation = self.state.in_flight.get(index);
         let remote = obligation.resolved_remote();
         self.services.validate_remote(remote)?;
-        let std::collections::btree_map::Entry::Vacant(entry) = self.handles.entry(remote.id())
+        let std::collections::btree_map::Entry::Vacant(entry) = self.clients.entry(remote.id())
         else {
             return Ok(());
         };
-        let handle = self
+        let client = self
             .services
-            .remotes
-            .open_handle(
-                self.services.remotes_catalog,
-                remote.id(),
-                Some(self.progress.task()),
-            )
+            .open_remote(remote.id(), self.progress.task())
             .map_err(|source| {
                 RemotePresenceError::remote_open(
                     self.services.remotes_catalog,
@@ -752,7 +750,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                     source,
                 )
             })?;
-        entry.insert(handle);
+        entry.insert(client);
         Ok(())
     }
 
@@ -805,7 +803,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                 // This pipeline is its operation's only transfer coordinator
                 // and admission never refuses work while nothing is held, so
                 // with nothing running every queued request was just started.
-                debug_assert!(
+                assert!(
                     self.stopping()
                         || (self.state.queues.iter().all(|(_, queue)| queue.is_empty())
                             && !self.state.presence_groups.has_buffered()),
@@ -843,7 +841,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                     lease,
                 } => {
                     let oid = self.state.in_flight.get(index).oid();
-                    let limit = self.handles[&remote_id].client().presence_batch_limit();
+                    let limit = self.clients[&remote_id].presence_batch_limit();
                     if let Some(group) =
                         self.state
                             .presence_groups
@@ -863,7 +861,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     }
 
     fn spawn_presence(&mut self, id: RemoteId, entries: Vec<super::presence::AdmittedPresence>) {
-        let client = self.handles[&id].client().clone();
+        let client = self.clients[&id].clone();
         self.spawned.spawn_stream(
             presence_stream(self.services.remote_executor.clone(), client, entries)
                 .map(|(index, result)| RemoteCompletion::Presence { index, result }),
@@ -949,7 +947,17 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
             let status = match verification {
                 VerifiedCacheEntry::Valid(source) => {
                     for &index in waiting.iter() {
-                        enqueue_upload(&mut self.state, &self.handles, index, source.clone());
+                        if let Err(source) =
+                            enqueue_upload(&mut self.state, &self.clients, index, source.clone())
+                        {
+                            let error = worker_error(
+                                self.services.remotes_catalog,
+                                self.services.policy,
+                                self.state.in_flight.get(index),
+                                WorkerError::WriterOpen(source),
+                            );
+                            self.state.record_error(index, PublishError::Upload(error));
+                        }
                     }
                     continue;
                 }
@@ -963,18 +971,20 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
     }
 }
 
+/// Queues `index`'s upload on its remote unless an earlier failure excludes
+/// it. A remote that cannot prepare the write fails it without queueing.
 fn enqueue_upload<T: RemotePresenceObligation>(
     state: &mut PipelineState<T, Publish>,
-    handles: &BTreeMap<RemoteId, RemoteHandle>,
+    clients: &BTreeMap<RemoteId, RemoteClient>,
     index: usize,
     source: VerifiedCacheObject,
-) {
+) -> Result<(), RemoteError> {
     if state.error.excludes(index) {
-        return;
+        return Ok(());
     }
     let object = state.in_flight.get(index);
     let id = object.resolved_remote().id();
-    let upload = PreparedUpload::new(object.oid(), handles[&id].client(), source, index);
+    let upload = PreparedUpload::new(object.oid(), &clients[&id], source, index)?;
     let position = state.positions[&id];
     let queue = &mut state.queues[position].1;
     if queue.is_empty() {
@@ -985,6 +995,7 @@ fn enqueue_upload<T: RemotePresenceObligation>(
         buffer_bytes: upload.buffer_bytes(),
         upload,
     });
+    Ok(())
 }
 
 fn cache_verification_error(path: GatPath, source: CacheVerificationError) -> UploadError {
@@ -1296,9 +1307,9 @@ mod tests {
             crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b"]);
         let [a, b] = [handles[0].id(), handles[1].id()];
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
-        let handles: BTreeMap<_, _> = handles
+        let clients: BTreeMap<_, _> = handles
             .into_iter()
-            .map(|handle| (handle.id(), handle))
+            .map(|handle| (handle.id(), handle.client().clone()))
             .collect();
         let cache_dir = tempfile::tempdir().unwrap();
         let cache_root =
@@ -1324,7 +1335,7 @@ mod tests {
         objects[0].oid = ingested.oid;
         let mut state = admitted_state(&objects);
         state.queues[0].1.presence.clear();
-        enqueue_upload(&mut state, &handles, 0, source);
+        enqueue_upload(&mut state, &clients, 0, source).unwrap();
 
         // Remote `a` is saturated, so its queued upload waits for admission
         // and owns the next opportunity once `a` has room again.
@@ -1375,7 +1386,7 @@ mod tests {
         let cache = cache_root.open_client();
         let (_remotes, handles) = crate::remote_session::test_support::open_handles(&["a"]);
         let remote = handles[0].id();
-        let handles = BTreeMap::from([(remote, handles[0].clone())]);
+        let clients = BTreeMap::from([(remote, handles[0].client().clone())]);
         let objects = (0..3)
             .map(|tag| {
                 let (ingested, _) = cache_root
@@ -1404,7 +1415,7 @@ mod tests {
             let VerifiedCacheEntry::Valid(source) = source else {
                 panic!("fixture source must be verified");
             };
-            enqueue_upload(&mut state, &handles, index, source);
+            enqueue_upload(&mut state, &clients, index, source).unwrap();
         }
         let ready = &state.queues[state.positions[&remote]].1.uploads;
         assert_eq!(ready.len(), 1);
@@ -1419,9 +1430,9 @@ mod tests {
             crate::remote_session::test_support::open_handles_on_current_runtime(&["a", "b", "c"]);
         let [a, b, c] = [handles[0].id(), handles[1].id(), handles[2].id()];
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::tiny().remote);
-        let handles = handles
+        let clients = handles
             .into_iter()
-            .map(|handle| (handle.id(), handle))
+            .map(|handle| (handle.id(), handle.client().clone()))
             .collect();
         let cache_dir = tempfile::tempdir().unwrap();
         let cache_root =
@@ -1459,7 +1470,7 @@ mod tests {
         }
         let b_position = state.positions[&b];
         assert!(!state.scheduled.contains(&b_position));
-        enqueue_upload(&mut state, &handles, 1, source);
+        enqueue_upload(&mut state, &clients, 1, source).unwrap();
         assert!(state.scheduled.contains(&b_position));
 
         for index in [2, 3] {

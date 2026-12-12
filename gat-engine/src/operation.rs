@@ -18,7 +18,7 @@ use crate::repository::Repository;
 ///
 /// `Operation` has no `desired`/`desired_view` field or method anywhere in
 /// this module -- only the higher-level `DesiredOperation`,
-/// which wraps an `Operation` plus an explicit `DesiredSnapshot`, exposes
+/// which wraps an `Operation` plus an explicit desired-state mirror, exposes
 /// desired-row reads. A desired-free command (`sync`, dry-run planning,
 /// repair) therefore cannot reach desired rows by construction: there is no
 /// method to call, not merely a runtime check that would reject one.
@@ -57,6 +57,16 @@ impl<'op> TransferServices<'op> {
         self.remotes_catalog
             .validate_id(remote.id())
             .and_then(|()| self.policy.validate_remote(remote))
+    }
+
+    /// Opens remote `id` through the operation's remote session, which
+    /// remembers every outcome, a failure included, for later objects.
+    pub(crate) fn open_remote(
+        &mut self,
+        id: super::remote_catalog::RemoteId,
+        progress: &gat_core::progress::ProgressHandle,
+    ) -> Result<gat_io::RemoteClient, super::remote_session::RemoteSessionError> {
+        self.remotes.open(self.remotes_catalog, id, Some(progress))
     }
 }
 
@@ -235,7 +245,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let config = repo.load_config().unwrap();
         let desired_revision = repo.current_desired_revision().unwrap();
-        let snapshot = Snapshot::new(repo.snapshot_input(config, desired_revision)).unwrap();
+        let snapshot = repo.snapshot(config, desired_revision).unwrap();
         let session = Session::for_test();
 
         let remote_opens_before = crate::remote_session::test_support::remote_opens();
@@ -254,7 +264,7 @@ mod contract_tests {
     use crate::{DesiredOperation, Operation, Repository as Repo};
     use gat_core::lock::{Entry, Lock, LockShardLevels};
     use gat_core::{lexical_path::GatPath, oid::Oid};
-    use gat_io::{LockStore, StateStore};
+    use gat_io::StateStore;
 
     fn entry(path: &str, byte: u8) -> Entry {
         Entry {
@@ -266,7 +276,7 @@ mod contract_tests {
     fn tracked_repo() -> (crate::test_harness::TestRepo, Repo) {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1)],
         })
         .unwrap();
@@ -343,7 +353,7 @@ mod contract_tests {
         let (_tmp, repo) = tracked_repo();
         let mut operation = operation(&repo);
 
-        repo.save_lock(&Lock {
+        repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1), entry("b.bin", 2)],
         })
         .unwrap();
@@ -375,7 +385,7 @@ mod contract_tests {
             lock.entries.push(added.clone());
             lock.entries
                 .sort_by(|left, right| left.path.cmp(&right.path));
-            repo.save_lock(&lock).unwrap();
+            repo.publish_lock_fixture(&lock).unwrap();
 
             let mut writer = StateStore::open(repo.layout()).unwrap();
             writer
@@ -425,7 +435,7 @@ mod contract_tests {
             std::thread::spawn(move || {
                 start_rx.recv().unwrap();
                 let _lock = gat_io::RepoLock::acquire_repository(&layout).unwrap();
-                LockStore::publish_repository(
+                gat_io::lock_test_support::write_lock_externally(
                     &layout,
                     &Lock {
                         entries: vec![entry("a.bin", 1), entry("concurrent.bin", 2)],
@@ -489,7 +499,7 @@ mod contract_tests {
         let expected = operation.desired_revision().identity();
         let guard = operation.mutate().unwrap();
 
-        LockStore::publish_repository(
+        gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &Lock {
                 entries: vec![entry("a.bin", 1), entry("external-bypass.bin", 2)],

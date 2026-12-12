@@ -2,9 +2,17 @@ use gat_command::{
     AddError, AddOutcome, AddRequest, MoveError, MoveOutcome, MoveRequest, RemoveError,
     RemoveOutcome, RemoveRequest,
 };
-use gat_core::lexical_path::{GatPath, GatSubpath};
+use gat_core::lexical_path::GatPath;
+use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::NoopProgress;
 use gat_engine::Repository;
+
+/// A relative argument, as resolved from the repository root.
+fn spec(path: impl AsRef<std::path::Path>) -> Pathspec {
+    PathspecBase::at_root("repo".into())
+        .pathspec(path.as_ref())
+        .unwrap()
+}
 
 fn add(repo: &Repository, request: AddRequest) -> Result<AddOutcome, AddError> {
     gat_command::add(repo, request, &NoopProgress, &|_| {})
@@ -20,9 +28,7 @@ fn remove(repo: &Repository, request: RemoveRequest) -> Result<RemoveOutcome, Re
 
 fn repository() -> (tempfile::TempDir, Repository) {
     let tmp = test_support_git::empty_git_repo();
-    let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .unwrap()
-        .repository_at(tmp.path().to_path_buf());
+    let repo = gat_engine::test_support::repository(tmp.path());
     (tmp, repo)
 }
 
@@ -35,7 +41,7 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
     let added = add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("a.bin").unwrap()],
+            paths: vec![spec("a.bin")],
             force: false,
         },
     )
@@ -57,7 +63,7 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
     let removed = remove(
         &repo,
         RemoveRequest {
-            paths: vec![GatSubpath::normalize("b.bin").unwrap()],
+            paths: vec![spec("b.bin")],
             cached: false,
         },
     )
@@ -85,10 +91,7 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     std::fs::write(tmp.path().join("top.bin"), b"top").unwrap();
     std::fs::write(tmp.path().join("nested/child.bin"), b"child").unwrap();
     let request = AddRequest {
-        paths: vec![
-            GatSubpath::normalize("top.bin").unwrap(),
-            GatSubpath::normalize("nested").unwrap(),
-        ],
+        paths: vec![spec("top.bin"), spec("nested")],
         force: false,
     };
 
@@ -152,11 +155,7 @@ fn add_error_after_multiple_batches_drops_one_cache_session_without_publishing_s
     let error = add(
         &repo,
         AddRequest {
-            paths: vec![
-                GatSubpath::normalize("top.bin").unwrap(),
-                GatSubpath::normalize("nested").unwrap(),
-                GatSubpath::normalize("missing*").unwrap(),
-            ],
+            paths: vec![spec("top.bin"), spec("nested"), spec("missing*")],
             force: false,
         },
     )
@@ -185,7 +184,7 @@ fn move_reports_the_typed_destination_collision_without_mutating_files() {
     add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("a.bin").unwrap()],
+            paths: vec![spec("a.bin")],
             force: false,
         },
     )
@@ -219,7 +218,7 @@ fn add_repairs_deleted_cache_objects_and_whole_cache() {
         std::fs::write(tmp.path().join(name), b"shared payload").unwrap();
     }
     let request = AddRequest {
-        paths: vec![GatSubpath::normalize("*.bin").unwrap()],
+        paths: vec![spec("*.bin")],
         force: false,
     };
     add(&repo, request.clone()).unwrap();
@@ -270,7 +269,7 @@ fn add_counts_overlapping_selectors_once() {
         &repo,
         AddRequest {
             paths: ["data/a.bin", "data", "data/*.bin", "data/b.bin", "data"]
-                .map(|path| GatSubpath::normalize(path).unwrap())
+                .map(spec)
                 .to_vec(),
             force: false,
         },
@@ -299,7 +298,7 @@ fn add_reports_ignored_entries_with_bounded_sorted_samples() {
     let outcome = add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("**/*.bin").unwrap()],
+            paths: vec![spec("**/*.bin")],
             force: false,
         },
     )
@@ -332,7 +331,7 @@ fn add_infrastructure_is_unconditional_but_nested_basenames_are_allowed() {
         let error = add(
             &repo,
             AddRequest {
-                paths: vec![GatSubpath::normalize(path).unwrap()],
+                paths: vec![spec(path)],
                 force: true,
             },
         )
@@ -347,7 +346,7 @@ fn add_infrastructure_is_unconditional_but_nested_basenames_are_allowed() {
     let outcome = add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("assets").unwrap()],
+            paths: vec![spec("assets")],
             force: true,
         },
     )
@@ -367,26 +366,24 @@ fn tiny_windows_bound_explicit_and_directory_preparation() {
                 std::fs::create_dir(tmp.path().join(&directory)).unwrap();
                 let path = format!("{directory}/file.bin");
                 std::fs::write(tmp.path().join(&path), path.as_bytes()).unwrap();
-                GatSubpath::normalize(path).unwrap()
+                spec(path)
             })
             .collect();
         let request = AddRequest {
             paths: match selection {
                 "files" => paths,
-                "directory" => vec![GatSubpath::normalize("data").unwrap()],
+                "directory" => vec![spec("data")],
                 "directories" => (0..13)
-                    .map(|index| GatSubpath::normalize(format!("data/{index:02}")).unwrap())
+                    .map(|index| spec(format!("data/{index:02}")))
                     .collect(),
                 "globs" => (0..13)
-                    .map(|index| GatSubpath::normalize(format!("data/{index:02}/*.bin")).unwrap())
+                    .map(|index| spec(format!("data/{index:02}/*.bin")))
                     .collect(),
                 _ => unreachable!(),
             },
             force: false,
         };
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(tmp.path().to_path_buf());
+        let repo = gat_engine::test_support::repository(tmp.path());
         for _ in 0..2 {
             let (result, high_water) = gat_command::test_support::add_with_window(
                 &repo,
@@ -406,7 +403,7 @@ fn add_rejects_nonregular_cache_objects_without_publishing() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     let request = AddRequest {
-        paths: vec![GatSubpath::normalize("a.bin").unwrap()],
+        paths: vec![spec("a.bin")],
         force: false,
     };
     add(&repo, request.clone()).unwrap();
@@ -448,7 +445,7 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
         .unwrap();
     }
     let request = AddRequest {
-        paths: vec![GatSubpath::normalize("data").unwrap()],
+        paths: vec![spec("data")],
         force: false,
     };
     add(&repo, request.clone()).unwrap();
@@ -489,7 +486,7 @@ fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
     let error = add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("*.bin").unwrap()],
+            paths: vec![spec("*.bin")],
             force: false,
         },
     )
@@ -506,7 +503,7 @@ fn unmatched_glob_does_not_count_an_incompatible_ignored_directory() {
     let error = add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("d?/*.bin").unwrap()],
+            paths: vec![spec("d?/*.bin")],
             force: false,
         },
     )
@@ -524,7 +521,7 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
         let outcome = add(
             &repo,
             AddRequest {
-                paths: vec![GatSubpath::normalize(pattern).unwrap()],
+                paths: vec![spec(pattern)],
                 force: false,
             },
         )
@@ -549,7 +546,7 @@ fn tracked_descendants_do_not_hide_an_unsearched_ignored_scope() {
     add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("data/kept.txt").unwrap()],
+            paths: vec![spec("data/kept.txt")],
             force: false,
         },
     )
@@ -561,7 +558,7 @@ fn tracked_descendants_do_not_hide_an_unsearched_ignored_scope() {
         let outcome = add(
             &repo,
             AddRequest {
-                paths: vec![GatSubpath::normalize(selector).unwrap()],
+                paths: vec![spec(selector)],
                 force: false,
             },
         )
@@ -597,10 +594,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         add(
             &repo,
             AddRequest {
-                paths: paths
-                    .iter()
-                    .map(|path| GatSubpath::normalize(path).unwrap())
-                    .collect(),
+                paths: paths.iter().map(spec).collect(),
                 force: false,
             },
         )
@@ -610,7 +604,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
             RemoveRequest {
                 paths: ["single", "branch/a", "branch", "*.log", "single", "absent"]
                     .iter()
-                    .map(|path| GatSubpath::normalize(path).unwrap())
+                    .map(spec)
                     .collect(),
                 cached,
             },
@@ -631,7 +625,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         let remaining = remove(
             &repo,
             RemoveRequest {
-                paths: vec![GatSubpath::normalize(".").unwrap()],
+                paths: vec![spec(".")],
                 cached: true,
             },
         )
@@ -651,7 +645,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     add(
         &repo,
         AddRequest {
-            paths: vec![GatSubpath::normalize("mounted").unwrap()],
+            paths: vec![spec("mounted")],
             force: false,
         },
     )
@@ -674,10 +668,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     let error = remove(
         &repo,
         RemoveRequest {
-            paths: ["**/*.log", "**/*.bin"]
-                .into_iter()
-                .map(|path| GatSubpath::normalize(path).unwrap())
-                .collect(),
+            paths: ["**/*.log", "**/*.bin"].into_iter().map(spec).collect(),
             cached: true,
         },
     )
@@ -691,7 +682,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         &repo,
         gat_command::LsFilesRequest { selection: None },
         &NoopProgress,
-        |path| remaining.push(path),
+        |entry| remaining.push(entry.path),
     )
     .unwrap();
     assert_eq!(

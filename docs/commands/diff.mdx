@@ -1,12 +1,13 @@
 ---
 title: "gat diff"
-description: "Compare files across revisions or against the working tree."
+description: "Compare tracked files across revisions or against the working lock."
 ---
 
 Compare tracked paths and content IDs across <Tooltip tip="Git commit identifiers such as a branch, tag, commit hash, or HEAD~2. Gat reads the lock at each selected commit to compare file versions." cta="Resolve ambiguous names" href="/concepts/history-selection#when-a-branch-and-tag-share-a-name">revisions</Tooltip>.
 This shows which file versions changed, not differences within binary contents.
-When comparing the current lock, run [gat add](/commands/add) first to include unrecorded
-file edits. Mount-owned entries show their mount name.
+With fewer than two revisions, the right side is the working lock: the current
+`gat.lock` on disk, shown as `working lock`. Diff never reads working files; run
+[gat add](/commands/add) first to include unrecorded edits, or `gat sync --dry-run` to find them. Mount-owned entries show their mount name.
 
 | Revisions supplied | Comparison |
 | --- | --- |
@@ -18,7 +19,7 @@ To compare the working lock with Git’s staged lock, use [gat status](/commands
 see [Branching and merging](/guides/branching-and-merging#typical-workflows).
 
 Without path flags, use the default named selection, or all paths if none is set.
-Explicit filters replace that selection; `--path .` selects the whole repository.
+Explicit filters replace that selection; `--path .` selects the current directory (the whole repository at its root).
 
 <Accordion title="Path selection rules">
   | Selector | Selection used |
@@ -27,7 +28,7 @@ Explicit filters replace that selection; `--path .` selects the whole repository
   | `--path`, `--include`, or `--exclude` | <Tooltip tip="Path, include, and exclude flags supplied directly to this command. These replace the saved selection as a whole, so repeat any exclusions you still need." cta="Selection precedence" href="/concepts/path-selection">A complete inline selection</Tooltip>. |
 
   Named and inline selectors cannot be combined. Paths are relative to the
-  repository root; patterns are relative to the selected path.
+  current directory; patterns are relative to the selected path.
   See [Path selection](/concepts/path-selection) and [gat selection](/commands/selection).
 </Accordion>
 
@@ -44,38 +45,47 @@ Usage: gat diff [OPTIONS] [REV1] [REV2]
 
 Arguments:
   [REV1]
-          First revision to compare. Defaults to `HEAD`. When only this is
-          given, compares it against the current working tree
+          First revision to compare (default: `HEAD`)
+
+          When only this is given, compares it against the working `gat.lock`.
 
   [REV2]
-          Second revision to compare `rev1` against. Defaults to the current
-          (unstaged) working tree when omitted
+          Second revision to compare `rev1` against
+
+          Defaults to the working (unstaged) `gat.lock` when omitted.
 
 Options:
   -o, --full-output
           Show all rows and complete details
 
       --selection <NAME>
-          Use this saved selection for this operation without changing the
-          default
+          Use this saved selection without changing the default
+
+          Applies to this operation only.
 
       --path <PATH>
-          Select this file or subtree. Any explicit --path, --include, or
-          --exclude replaces the complete configured selection. Use --path . for
-          the whole repository. For mount add, omission selects the source root;
-          repository selection defaults never apply to mounts
+          Select this file or subtree
+
+          When selecting from this repository, the path is relative to the
+          current directory, like Git, and is stored and displayed relative to
+          the repository root: `--path .` selects the current directory (the
+          whole repository when run from its root). Any explicit `--path`,
+          `--include`, or `--exclude` replaces the complete configured
+          selection.
 
       --include <INCLUDE>
-          Glob pattern (matched relative to `--path`) selecting which paths to
-          include. Repeatable. Component-aware: `*.bin` matches only immediate
-          children, while `**/*.bin` matches recursively. Empty means everything
-          under `--path`
+          Include paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Component-aware: `*.bin` matches only
+          immediate children, while `**/*.bin` matches recursively. Empty means
+          everything under `--path`.
 
       --exclude <EXCLUDE>
-          Glob pattern (matched relative to `--path`) excluded from `--include`
+          Exclude paths matching this glob under `--path`; repeatable
+
+          Matched relative to `--path`. Excludes from the `--include` matches
           (or from everything under `--path`, if `--include` is empty).
-          Repeatable. Component-aware like `--include`; exclude always wins over
-          include
+          Component-aware like `--include`; exclude always wins over include.
 
   -h, --help
           Print help (see a summary with '-h')

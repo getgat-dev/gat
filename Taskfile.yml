@@ -1,10 +1,16 @@
 version: '3'
 
 tasks:
+  setup:
+    desc: Install the pinned Rust toolchain and the development tools the other tasks expect
+    cmds:
+      - rustup toolchain install
+      - cargo install --locked cargo-nextest
+
   build:
     desc: Build the debug binary
     cmds:
-      - cargo build
+      - cargo build --locked
 
   release:
     desc: Build the optimized release binary
@@ -102,6 +108,16 @@ tasks:
           cargo nextest run --all-features --locked -E "$filter"
         done
 
+  rust:msrv:
+    desc: Check and test the workspace with the minimum supported Rust version from Cargo.toml
+    vars:
+      MSRV:
+        sh: sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml
+    cmds:
+      - rustup toolchain install {{.MSRV}} --profile minimal --no-self-update
+      - cargo +{{.MSRV}} check --workspace --all-targets --all-features --locked
+      - cargo +{{.MSRV}} test --workspace --all-features --locked
+
   coverage:
     desc: Run tests under llvm-cov and print a per-file coverage summary
     cmds:
@@ -113,10 +129,10 @@ tasks:
       - cargo run --quiet --locked -p gat-check -- all
 
   check:
-    desc: Run formatting, lint, architecture, unit, integration, and doc checks (excludes installer scripts)
+    desc: Run formatting, lint, architecture, unit, integration, doc, and installer checks
     summary: |
-      Run formatting, lint, architecture, unit, integration, and doc checks concurrently.
-      Installer script checks are excluded; run `task test:install` separately.
+      Run formatting, lint, architecture, unit, integration, doc, and installer
+      checks concurrently. This is the complete pre-PR gate listed in AGENTS.md.
     # Dependencies run concurrently; keep every required check in this list.
     # Cargo shares target/ and serializes build phases with its build lock,
     # so parallel tasks can overlap execution without duplicating build caches.
@@ -127,6 +143,7 @@ tasks:
       - task: check:hygiene
       - task: test
       - task: test:doc
+      - task: test:install
 
   clean:
     desc: Remove build artifacts

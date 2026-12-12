@@ -22,8 +22,8 @@ or data-integrity guarantees apply.
   </Card>
 
   <Card title="Deprecated" icon="triangle-exclamation">
-    Still supported. Migrate to the documented replacement where one
-    exists, ahead of a possible removal.
+    Still supported, but may be removed. Plan to move off it ahead of a
+    possible removal.
   </Card>
 </Columns>
 
@@ -37,10 +37,10 @@ Their flags, output, configuration keys, or behavior may change or be removed.
 <Tooltip tip="Information saved for later commands or clones, such as tracked content IDs and cached bytes. It differs from an individual command’s flags or printed output." cta="Where Gat stores state" href="/concepts/how-gat-works#what-lives-where">Persistent state</Tooltip> written by Experimental features, including `gat.lock` and the
 cache, has the same readability and migration guarantees as Stable state.
 
-## Deprecation and replacements
+## Deprecation
 
-Deprecated commands and settings remain supported. Follow the replacement named
-in the notice, when one exists.
+Deprecated commands and settings remain supported. The notice states what to
+use instead, when there is an alternative.
 
 Deprecation communicates an **earliest possible removal**, not a promised
 exact release: normal deprecations give users time to migrate, but a
@@ -53,7 +53,7 @@ disabling than originally planned.
 | --- | --- |
 | `--help` | The command's lifecycle status. |
 | CLI notices | A notice when running an Experimental command or reading/writing a Deprecated key or value. |
-| Command pages, such as [gat system](/commands/system) | An Experimental or Deprecated tag and callout. Individual options can have their own callouts. |
+| Command pages, such as [gat system](/commands/system) | An Experimental or Deprecated tag and callout. |
 | [Configuration](/references/configuration) | Status labels on individual keys and allowed values. |
 
 <Accordion title="Do lifecycle notices affect scripts?">

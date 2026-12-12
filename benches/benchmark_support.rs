@@ -90,13 +90,15 @@ impl RepoFixture {
             .expect("load benchmark fixture gat.lock")
     }
 
-    /// Persists the desired-state lock with the requested shard layout.
+    /// Persists the desired-state lock with the requested shard layout
+    /// through the production complete-publication path, which also updates
+    /// the desired-state mirror.
     ///
     /// # Panics
     ///
     /// Panics if the benchmark fixture's desired-state lock cannot be persisted.
     pub fn save_lock(&self, lock: &Lock, levels: LockShardLevels) {
-        gat_io::LockStore::publish_repository(
+        gat_io::StateStore::publish_repository_for_test(
             &gat_io::RepositoryLayout::at(self.root().to_path_buf()),
             lock,
             levels,

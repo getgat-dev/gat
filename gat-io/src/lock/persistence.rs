@@ -113,6 +113,15 @@ fn no_follow_leaf_kind(path: &Path) -> Result<Option<LeafKind>> {
     }
 }
 
+pub(crate) fn live_lock_present(root: &Path) -> Result<bool> {
+    let path = root.join("gat.lock");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(LockError::io("reading", &path, e)),
+    }
+}
+
 /// Remove the managed object of `kind` at `path` without following links.
 fn remove_leaf(path: &Path, kind: LeafKind) -> Result<()> {
     match kind {
@@ -206,24 +215,9 @@ pub(crate) fn begin_reshape(
     }
 }
 
-/// Publish the complete logical lock at `target`. When the shape changes,
-/// the reshape transaction publishes the final bytes itself.
-pub(crate) fn publish_complete(
-    layout: &crate::RepositoryLayout,
-    lock: &Lock,
-    target: LockShardLevels,
-) -> Result<()> {
-    let root = layout.root_path();
-    let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    match on_disk_shape(root)? {
-        Some(shape) if shape.shard_levels() != target => reshape_transactional(root, lock, target),
-        Some(shape) => save_for_shape(lock, root, shape),
-        None => save(lock, root, target),
-    }
-}
-
-/// Evidence-returning sibling of [`publish_complete`]. After a reshape, the
-/// evidence is observed from the bytes the transaction already published.
+/// Publish the complete logical lock at `target` and return the evidence of
+/// every shard it holds. When the shape changes, the reshape transaction
+/// publishes the final bytes itself and the evidence is observed from them.
 pub(crate) fn publish_complete_with_evidence<'lock>(
     layout: &crate::RepositoryLayout,
     lock: &'lock Lock,
@@ -388,17 +382,6 @@ fn publish_rendered_shard(
     Ok(evidence(published.proof))
 }
 
-/// Proof-agnostic [`publish_rendered_shard`] without a prior: publish
-/// `rendered` at `path`, unless `!always_write` and the leaf already holds
-/// exactly those bytes. Never hashes the content or stats the written file
-/// for a proof the caller would discard.
-fn publish_rendered_shard_content(path: &Path, rendered: &str, always_write: bool) -> Result<()> {
-    if always_write || existing_content_proof(path, rendered)?.is_none() {
-        crate::atomic::write_atomic(path, rendered)?;
-    }
-    Ok(())
-}
-
 /// The stat proof of the existing leaf at `path` when it is a regular file
 /// holding exactly `rendered`, or `None` when it is missing or differs. A
 /// size mismatch proves inequality without a read; an equal size costs one
@@ -456,7 +439,7 @@ pub(crate) enum OnDiskShape {
 
 impl OnDiskShape {
     /// The `shard_levels` value that would leave this shape unchanged if
-    /// passed to [`save`].
+    /// passed to [`publish_complete_with_evidence`].
     pub const fn shard_levels(self) -> LockShardLevels {
         match self {
             Self::Flat => LockShardLevels::FLAT,
@@ -1080,23 +1063,14 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
     unreachable!("two-attempt retry loop must return or continue at most once")
 }
 
-/// Replace `<root>/gat.lock` with `lock` in the shape `shard_levels` calls
-/// for, rewriting every shard file and removing any other representation:
-/// a flat file sorted by path, or a `gat.lock/` tree of fan-out files keyed
-/// by the leading bytes of `blake3(path)`. Each file is published
-/// atomically. Not a crash-safe reshape on its own; see
-/// [`reshape_transactional`].
-pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
-    let path = root.join("gat.lock");
-    if shard_levels.is_flat() {
-        remove_other_representation(&path, LeafKind::File)?;
-        save_file_atomic(lock, &path)
-    } else {
-        save_sharded(lock, &path, shard_levels, false)
-    }
-}
-
-/// [`save`], returning the evidence of every shard file it published.
+/// Publishes `lock` at `<root>/gat.lock` in the shape `shard_levels` calls
+/// for and returns the evidence of every shard file it published.
+///
+/// The shape is either a flat file sorted by path or a `gat.lock/` tree of
+/// fan-out files keyed by the leading bytes of `blake3(path)`. Every shard
+/// file is rewritten and any other representation is removed. Each file is
+/// published atomically, but switching shape is not crash-safe on its own;
+/// [`reshape_transactional`] provides that.
 fn save_with_publication<'lock>(
     lock: &'lock Lock,
     root: &Path,
@@ -1113,18 +1087,8 @@ fn save_with_publication<'lock>(
 }
 
 /// Publish `lock` in the existing on-disk `shape`. In a sharded tree, only
-/// shard files whose bytes change are rewritten. Computes no identity or
-/// stat proof.
-pub(crate) fn save_for_shape(lock: &Lock, root: &Path, shape: OnDiskShape) -> Result<()> {
-    let path = root.join("gat.lock");
-    match shape {
-        OnDiskShape::Flat => save_file_atomic(lock, &path),
-        OnDiskShape::Sharded(levels) => save_sharded(lock, &path, levels, true),
-    }
-}
-
-/// [`save_for_shape`], returning the evidence of every shard file it
-/// published or confirmed unchanged.
+/// shard files whose bytes change are rewritten. Returns the evidence of
+/// every shard file it published or confirmed unchanged.
 pub(crate) fn save_for_shape_with_publication<'lock>(
     lock: &'lock Lock,
     root: &Path,
@@ -1180,18 +1144,17 @@ fn preserve_missing_shard_error(error: LockError) -> LockError {
 
 /// Publish `lock` as a `gat.lock/` tree at `shard_levels`, in parallel, then
 /// remove every shard file outside the new target set (stale depths and
-/// emptied shards). With `incremental`, a shard file is rewritten only when
-/// its bytes change; otherwise every shard file is written. Computes no
-/// identity or stat proof.
-fn save_sharded(
-    lock: &Lock,
-    path: &Path,
-    shard_levels: LockShardLevels,
-    incremental: bool,
-) -> Result<()> {
+/// emptied shards). Every shard file is written; no identity or stat proof
+/// is computed.
+fn save_sharded(lock: &Lock, path: &Path, shard_levels: LockShardLevels) -> Result<()> {
     publish_shard_buckets(lock, path, shard_levels, |file, _, entries, rendered| {
-        publish_ordered_shard(file, entries.iter().copied(), rendered, incremental, None)
-            .map(|_| ())
+        publish_ordered_shard(
+            file,
+            entries.iter().copied(),
+            rendered,
+            ShardWrite::Unproven,
+        )
+        .map(|_| ())
     })?;
     Ok(())
 }
@@ -1213,30 +1176,48 @@ fn publish_shard_buckets<'lock, T: Send>(
     Ok(published)
 }
 
+/// How a complete publication writes one shard file.
+#[derive(Clone, Copy)]
+enum ShardWrite {
+    /// Unconditionally replace the file without minting evidence.
+    Unproven,
+    /// Mint evidence for `shard_id`. With `incremental`, a file already
+    /// holding the rendered bytes is confirmed rather than rewritten.
+    Evidence {
+        shard_id: LockShardId,
+        incremental: bool,
+    },
+}
+
 fn publish_ordered_shard<'rows>(
     path: &Path,
     entries: impl Iterator<Item = &'rows Entry> + Clone,
     rendered: &mut String,
-    incremental: bool,
-    shard_id: Option<LockShardId>,
+    write: ShardWrite,
 ) -> Result<Option<ShardEvidence>> {
+    let (shard_id, incremental) = match write {
+        ShardWrite::Unproven => (None, false),
+        ShardWrite::Evidence {
+            shard_id,
+            incremental,
+        } => (Some(shard_id), incremental),
+    };
     if !incremental && large_shard(entries.clone()) {
         return stream_ordered_shard(path, entries, shard_id);
     }
 
     render_ordered_entries(entries, rendered);
-    if let Some(shard_id) = shard_id {
-        let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
-        let policy = if incremental {
-            ShardPublishPolicy::SkipIfUnchanged { prior: None }
-        } else {
-            ShardPublishPolicy::AlwaysWrite
-        };
-        publish_rendered_shard(path, shard_id, rendered, identity, policy).map(Some)
+    let Some(shard_id) = shard_id else {
+        crate::atomic::write_atomic(path, rendered)?;
+        return Ok(None);
+    };
+    let identity = super::identity::hash_shard_bytes(rendered.as_bytes());
+    let policy = if incremental {
+        ShardPublishPolicy::SkipIfUnchanged { prior: None }
     } else {
-        publish_rendered_shard_content(path, rendered, !incremental)?;
-        Ok(None)
-    }
+        ShardPublishPolicy::AlwaysWrite
+    };
+    publish_rendered_shard(path, shard_id, rendered, identity, policy).map(Some)
 }
 
 /// Only unconditional replacement may stream before content identity is known.
@@ -1392,8 +1373,10 @@ fn save_sharded_with_publication<'lock>(
                 file,
                 entries.iter().copied(),
                 rendered,
-                incremental,
-                Some(shard_id),
+                ShardWrite::Evidence {
+                    shard_id,
+                    incremental,
+                },
             )?
             .expect("evidence requested");
             Ok(FullShardEvidence {
@@ -1430,16 +1413,15 @@ pub(super) fn read_file_if_present(path: &Path) -> Result<Option<String>> {
 /// collision-safe sibling temp file, then rename into place), so a
 /// process interrupted mid-write never leaves a truncated/corrupt file
 /// at `path`, and concurrent writers to the same path never clobber
-/// each other's temp file. Used for both `gat.lock` itself (via
-/// [`save`]) and the materialized sync state, which must survive
-/// interruption.
+/// each other's temp file. Used for self-contained lock documents such as
+/// the merge driver's output and reshape staging.
 ///
 /// Paths are validated by `GatPath` and escaped by the shared control-escape writer.
 ///
 /// The caller receives no proof, so publication skips hashing the encoded
 /// bytes and collecting a stat proof.
 pub(super) fn save_file_atomic(lock: &Lock, path: &Path) -> Result<()> {
-    write_flat_lock(lock, path, None).map(|_| ())
+    write_flat_lock(lock, path, ShardWrite::Unproven).map(|_| ())
 }
 
 /// Publish a flat file and retain the exact ordered rows as borrowed evidence.
@@ -1447,7 +1429,14 @@ fn save_file_atomic_with_publication<'lock>(
     lock: &'lock Lock,
     path: &Path,
 ) -> Result<FullShardEvidence<'lock>> {
-    let (evidence, entries) = write_flat_lock(lock, path, Some(LockShardId::flat()))?;
+    let (evidence, entries) = write_flat_lock(
+        lock,
+        path,
+        ShardWrite::Evidence {
+            shard_id: LockShardId::flat(),
+            incremental: false,
+        },
+    )?;
     Ok(FullShardEvidence {
         evidence: evidence.expect("evidence requested"),
         entries,
@@ -1457,21 +1446,19 @@ fn save_file_atomic_with_publication<'lock>(
 fn write_flat_lock<'lock>(
     lock: &'lock Lock,
     path: &Path,
-    shard_id: Option<LockShardId>,
+    write: ShardWrite,
 ) -> Result<(Option<ShardEvidence>, EvidenceRows<'lock>)> {
     let mut rendered = String::new();
     if lock
         .entries
         .is_sorted_by(|left, right| left.path <= right.path)
     {
-        let evidence =
-            publish_ordered_shard(path, lock.entries.iter(), &mut rendered, false, shard_id)?;
+        let evidence = publish_ordered_shard(path, lock.entries.iter(), &mut rendered, write)?;
         Ok((evidence, EvidenceRows::Flat(&lock.entries)))
     } else {
         let mut sorted: Vec<_> = lock.entries.iter().collect();
         sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        let evidence =
-            publish_ordered_shard(path, sorted.iter().copied(), &mut rendered, false, shard_id)?;
+        let evidence = publish_ordered_shard(path, sorted.iter().copied(), &mut rendered, write)?;
         Ok((evidence, EvidenceRows::Sorted(sorted)))
     }
 }

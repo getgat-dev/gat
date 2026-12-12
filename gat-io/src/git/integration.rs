@@ -11,6 +11,11 @@ const ATTR_BODY: &str =
     "/gat.lock merge=gat-lock text eol=lf\n/gat.lock/** merge=gat-lock text eol=lf\n";
 const MERGE_DRIVER_HUMAN_NAME: &str = "gat.lock semantic merge driver";
 const MERGE_DRIVER_COMMAND: &str = "gat merge-driver %O %A %B";
+/// Repository-local record that `gat init` converged this clone's Git
+/// integration, whatever hooks and merge-driver choices it applied. Git never
+/// copies local configuration, so a fresh clone lacks it.
+const INITIALIZED_SECTION: &str = "gat";
+const INITIALIZED_KEY: &str = "initialized";
 
 /// Whether an idempotent Git integration mutation changed its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,15 +134,28 @@ pub struct GitIntegration {
 
 impl GitIntegration {
     pub fn open(layout: &RepositoryLayout) -> Result<Self, GitIntegrationError> {
-        let root = layout.root_path();
-        let common_dir = super::common_dir_at(root).map_err(|source| GitIntegrationError {
-            kind: GitIntegrationErrorKind::OpenRepository,
-            io_kind: source.io_kind(),
-            path: root.to_path_buf(),
-            operation: format!("opening git repository at {}", root.display()),
-            source: Some(Box::new(source)),
-        })?;
-        Ok(Self { common_dir })
+        let repo = open_repository(layout.root_path())?;
+        Ok(Self {
+            common_dir: repo.common_dir().to_path_buf(),
+        })
+    }
+
+    /// Whether [`Self::record_initialized`] has run for the repository at
+    /// `layout`.
+    ///
+    /// Opens the repository once and reads the flag from the local
+    /// configuration that opening already parsed; it neither re-reads the
+    /// config file nor takes Git's config lock.
+    pub fn initialized_at(layout: &RepositoryLayout) -> Result<bool, GitIntegrationError> {
+        let repo = open_repository(layout.root_path())?;
+        Ok(matches!(
+            repo.config_snapshot().plumbing().boolean_by(
+                INITIALIZED_SECTION,
+                None::<&gix::bstr::BStr>,
+                INITIALIZED_KEY
+            ),
+            Ok(Some(true))
+        ))
     }
 
     /// Only managed hook names can address the hook storage capability.
@@ -225,7 +243,7 @@ impl GitIntegration {
                         GitIntegrationErrorKind::Config,
                         &path,
                         "editing merge.gat-lock section",
-                        source.into_error(),
+                        source,
                     )
                 })?;
             if value_is(&section, "name", MERGE_DRIVER_HUMAN_NAME)
@@ -240,7 +258,7 @@ impl GitIntegration {
                         GitIntegrationErrorKind::Config,
                         &path,
                         "setting merge.gat-lock.name",
-                        source.into_error(),
+                        source,
                     )
                 })?;
             section
@@ -250,7 +268,7 @@ impl GitIntegration {
                         GitIntegrationErrorKind::Config,
                         &path,
                         "setting merge.gat-lock.driver",
-                        source.into_error(),
+                        source,
                     )
                 })?;
             Ok(GitIntegrationStatus::Changed)
@@ -266,6 +284,35 @@ impl GitIntegration {
             {
                 return Ok(GitIntegrationStatus::Unchanged);
             }
+            Ok(GitIntegrationStatus::Changed)
+        })
+    }
+
+    /// Records that `gat init` has converged this repository's integration.
+    pub fn record_initialized(&self) -> Result<GitIntegrationStatus, GitIntegrationError> {
+        let path = self.common_dir.join("config");
+        mutate_config(&path, |file| {
+            let mut section = file
+                .section_mut_or_create_new(INITIALIZED_SECTION, None::<&gix::bstr::BStr>)
+                .map_err(|source| {
+                    GitIntegrationError::new(
+                        GitIntegrationErrorKind::Config,
+                        &path,
+                        "editing gat section",
+                        source,
+                    )
+                })?;
+            if value_is(&section, INITIALIZED_KEY, "true") {
+                return Ok(GitIntegrationStatus::Unchanged);
+            }
+            section.set(INITIALIZED_KEY, "true").map_err(|source| {
+                GitIntegrationError::new(
+                    GitIntegrationErrorKind::Config,
+                    &path,
+                    "setting gat.initialized",
+                    source,
+                )
+            })?;
             Ok(GitIntegrationStatus::Changed)
         })
     }
@@ -296,6 +343,16 @@ impl GitIntegration {
         }
         Ok(GitIntegrationStatus::Changed)
     }
+}
+
+fn open_repository(root: &Path) -> Result<gix::Repository, GitIntegrationError> {
+    super::open_isolated(root).map_err(|source| GitIntegrationError {
+        kind: GitIntegrationErrorKind::OpenRepository,
+        io_kind: source.io_kind(),
+        path: root.to_path_buf(),
+        operation: format!("opening git repository at {}", root.display()),
+        source: Some(Box::new(source)),
+    })
 }
 
 fn read_optional_text(
@@ -352,14 +409,14 @@ fn remove_file(path: &Path) -> Result<(), GitIntegrationError> {
     })
 }
 
-fn value_is(section: &gix_config::file::SectionMut<'_>, key: &str, expected: &str) -> bool {
+fn value_is(section: &gix::config::file::SectionMut<'_>, key: &str, expected: &str) -> bool {
     section.value(key).is_some_and(|value| {
         let bytes: &[u8] = value.as_ref();
         bytes == expected.as_bytes()
     })
 }
 
-fn load_config(path: &Path) -> Result<gix_config::File, GitIntegrationError> {
+fn load_config(path: &Path) -> Result<gix::config::File, GitIntegrationError> {
     let existing = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -372,31 +429,40 @@ fn load_config(path: &Path) -> Result<gix_config::File, GitIntegrationError> {
             ));
         }
     };
-    let meta = gix_config::file::Metadata::try_from_path(path, gix_config::Source::Local)
-        .unwrap_or_else(|_| gix_config::Source::Local.into());
-    gix_config::File::from_bytes_no_includes(&existing, meta, Default::default()).map_err(
+    let meta = gix::config::file::Metadata::try_from_path(path, gix::config::Source::Local)
+        .unwrap_or_else(|_| gix::config::Source::Local.into());
+    gix::config::File::from_bytes_no_includes(&existing, meta, Default::default()).map_err(
         |source| {
             GitIntegrationError::new(
                 GitIntegrationErrorKind::Config,
                 path,
                 format!("parsing {}", path.display()),
-                source.into_error(),
+                source,
             )
         },
+    )
+}
+
+/// Takes Git's `config.lock` for `path`, failing immediately when it is held.
+///
+/// The lock file keeps the umask-derived mode, as
+/// gix does for its own config edits.
+fn lock_config(path: &Path) -> Result<gix::lock::File, gix::Error> {
+    gix::lock::File::acquire_to_update_resource(
+        path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        // `SharedPermissions::Umask`; gix does not re-export the type.
+        Default::default(),
     )
 }
 
 /// Hold Git's config lock across the complete read–modify–write operation.
 fn mutate_config(
     path: &Path,
-    edit: impl FnOnce(&mut gix_config::File) -> Result<GitIntegrationStatus, GitIntegrationError>,
+    edit: impl FnOnce(&mut gix::config::File) -> Result<GitIntegrationStatus, GitIntegrationError>,
 ) -> Result<GitIntegrationStatus, GitIntegrationError> {
-    let mut lock = gix_lock::File::acquire_to_update_resource(
-        path,
-        gix_lock::acquire::Fail::Immediately,
-        None,
-    )
-    .map_err(|source| {
+    let mut lock = lock_config(path).map_err(|source| {
         let io_kind = source
             .downcast_any_ref::<std::io::Error>()
             .map(std::io::Error::kind);
@@ -405,8 +471,7 @@ fn mutate_config(
         } else {
             GitIntegrationErrorKind::Config
         };
-        let mut error =
-            GitIntegrationError::new(kind, path, "locking Git configuration", source.into_error());
+        let mut error = GitIntegrationError::new(kind, path, "locking Git configuration", source);
         error.io_kind = io_kind;
         error
     })?;
@@ -472,12 +537,7 @@ mod error_tests {
         let original = std::fs::read(&config).unwrap();
         let lock_path = config.with_extension("lock");
         std::fs::write(&config, b"[unterminated").unwrap();
-        let lock = gix_lock::File::acquire_to_update_resource(
-            &config,
-            gix_lock::acquire::Fail::Immediately,
-            None,
-        )
-        .unwrap();
+        let lock = lock_config(&config).unwrap();
         for mutate in [
             GitIntegration::install_merge_driver,
             GitIntegration::uninstall_merge_driver,
@@ -527,14 +587,7 @@ mod error_tests {
         let config = temp.path().join(".git/config");
         std::fs::write(&config, "[user]\n\tname = Keep Me\n").unwrap();
         mutate_config(&config, |file| {
-            assert!(
-                gix_lock::File::acquire_to_update_resource(
-                    &config,
-                    gix_lock::acquire::Fail::Immediately,
-                    None,
-                )
-                .is_err()
-            );
+            assert!(lock_config(&config).is_err());
             file.section_mut_or_create_new("merge", "gat-lock")
                 .unwrap()
                 .set("driver", MERGE_DRIVER_COMMAND)

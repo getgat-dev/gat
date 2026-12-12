@@ -80,21 +80,6 @@ pub(super) fn validate_path(path: &str, line: usize) -> Result<()> {
     .into())
 }
 
-/// Fails if any path in `paths` is a `/`-delimited directory prefix of
-/// another path in the set (e.g. `"foo"` and `"foo/bar"` both present) --
-/// a real tree can't have a tracked file *and* tracked descendants under
-/// it at once.
-///
-/// Paths arrive in `str` order from the set itself, so the shared
-/// resident-lock validator scans them once, retaining possible ancestors
-/// across intervening siblings. If several conflicts exist, any conflicting
-/// pair may be reported.
-pub fn validate_no_path_directory_conflicts(
-    paths: &std::collections::BTreeSet<&str>,
-) -> Result<()> {
-    validate_sorted_paths(paths.iter().copied())
-}
-
 /// Pull selected owned rows from a completely certified file.
 pub struct FilteredRowCursor<'a, F> {
     view: super::reader::ValidatedLockFile<'a>,
@@ -114,7 +99,7 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
 
 /// Whether `path >= format!("{ancestor}0")` -- i.e. `path` has reached or
 /// passed `ancestor`'s exclusive directory-descendant upper bound (see
-/// [`validate_no_path_directory_conflicts`]) -- computed by comparing
+/// [`validate_sorted_paths`]) -- computed by comparing
 /// bytes directly instead of allocating that bound as an owned `String`
 /// just to compare against it once. The state store uses this to retire
 /// candidates during ordered directory-conflict checks.
@@ -180,11 +165,23 @@ pub fn visit_filtered_matching(
     visit_rows_validated(text, |path, _| Ok(keep(path)), visit)
 }
 
-// Retain string-prefix candidates, including non-adjacent ancestors such as
-// `a`, `a-`, `a/b`. Each candidate is pushed and popped at most once.
-// `paths` must be in `str` order: both callers pass a `BTreeSet<&str>` or
-// `GatPath`-ordered (i.e. `String`-ordered) entries, so it is by construction.
-fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+/// Fails on a duplicate or a `/`-delimited directory-prefix conflict among
+/// `paths` (e.g. `"foo"` and `"foo/bar"` both present -- a real tree can't
+/// have a tracked file *and* tracked descendants under it at once). `paths`
+/// must already be in `str` order (as `GatPath` order is).
+///
+/// Retains string-prefix candidates, including non-adjacent ancestors such as
+/// `a`, `a-`, `a/b`; each candidate is pushed and popped at most once.
+///
+/// # Errors
+///
+/// [`LockDomainError::DuplicatePath`] or
+/// [`LockDomainError::DirectoryPrefixConflict`] for the first violation found.
+///
+/// # Panics
+///
+/// If `paths` is not in `str` order, which would let conflicts go undetected.
+pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut previous: Option<&str> = None;
     let mut candidates: Vec<&str> = Vec::new();
     for path in paths {
@@ -196,6 +193,7 @@ fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()>
                 }
                 .into());
             }
+            assert!(previous < path, "paths must be in `str` order");
             while candidates.last().is_some_and(|p| !path.starts_with(p)) {
                 candidates.pop();
             }
