@@ -115,7 +115,7 @@ fn prefix_removal_keeps_sibling_prefixes_distinct() {
 
 #[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
-    use gat_core::lock::validated::FilteredRowCursor;
+    use gat_core::lock::validated::ValidatedLockFile;
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",
     ];
@@ -128,9 +128,13 @@ fn escaped_paths_roundtrip_in_decoded_order() {
     assert!(text.contains(r"a\x0dfile"));
     assert!(text.contains("a\"file"));
     assert_eq!(Lock::parse(&text).unwrap(), lock);
-    let mut cursor = FilteredRowCursor::new(&text, |_| true).unwrap();
+    let view = ValidatedLockFile::parse(&text).unwrap();
+    let mut cursor = view.rows();
     for expected in &lock.entries {
-        assert_eq!(cursor.next().as_ref(), Some(expected));
+        assert_eq!(
+            cursor.next(),
+            Some((expected.path.as_borrowed(), expected.oid))
+        );
     }
     assert!(cursor.next().is_none());
     let reversed = format!(
@@ -145,7 +149,7 @@ fn escaped_paths_roundtrip_in_decoded_order() {
             .join("\n")
     );
     assert!(Lock::parse(&reversed).is_err());
-    assert!(FilteredRowCursor::new(&reversed, |_| true).is_err());
+    assert!(ValidatedLockFile::parse(&reversed).is_err());
 }
 
 #[test]

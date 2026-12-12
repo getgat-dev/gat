@@ -175,12 +175,7 @@ impl<'a> ValidatedLockFile<'a> {
     pub fn rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (crate::lexical_path::GatPathRef<'_>, Oid)> + '_ {
-        self.rows.iter().map(|row| {
-            (
-                crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-                row.oid,
-            )
-        })
+        self.rows.iter().map(|row| self.borrow_row(row))
     }
 
     /// Find an exact decoded path in logarithmic time after complete certification.
@@ -190,18 +185,14 @@ impl<'a> ValidatedLockFile<'a> {
             .rows
             .binary_search_by(|row| self.path(row).cmp(path))
             .ok()?;
-        self.row(index)
+        Some(self.borrow_row(&self.rows[index]))
     }
 
-    /// Borrow a certified row by its zero-based index.
-    #[must_use]
-    pub fn row(&self, index: usize) -> Option<(crate::lexical_path::GatPathRef<'_>, Oid)> {
-        self.rows.get(index).map(|row| {
-            (
-                crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-                row.oid,
-            )
-        })
+    fn borrow_row(&self, row: &Row) -> (crate::lexical_path::GatPathRef<'_>, Oid) {
+        (
+            crate::lexical_path::GatPathRef::from_validated(self.path(row)),
+            row.oid,
+        )
     }
 }
 

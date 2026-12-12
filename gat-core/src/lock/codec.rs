@@ -80,13 +80,6 @@ pub(super) fn validate_path(path: &str, line: usize) -> Result<()> {
     .into())
 }
 
-/// Pull selected owned rows from a completely certified file.
-pub struct FilteredRowCursor<'a, F> {
-    view: super::reader::ValidatedLockFile<'a>,
-    next: usize,
-    keep: F,
-}
-
 /// Whether `ancestor` is a directory prefix of `path`, i.e. `path` is
 /// exactly `ancestor` followed by `/` and at least one more character --
 /// the same relationship the ordered conflict validators check.
@@ -112,32 +105,6 @@ pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Equal => p.get(a.len()).is_some_and(|&next| next >= b'0'),
-    }
-}
-
-impl<'a, F: FnMut(&str) -> bool> FilteredRowCursor<'a, F> {
-    /// Validate the complete source before invoking selection or returning rows.
-    pub fn new(text: &'a str, keep: F) -> Result<Self> {
-        Ok(Self {
-            view: super::reader::ValidatedLockFile::parse(text)?,
-            next: 0,
-            keep,
-        })
-    }
-}
-
-impl<F: FnMut(&str) -> bool> Iterator for FilteredRowCursor<'_, F> {
-    type Item = Entry;
-
-    /// Return the next selected row, allocating only its retained path.
-    fn next(&mut self) -> Option<Entry> {
-        while let Some((path, oid)) = self.view.row(self.next) {
-            self.next += 1;
-            if (self.keep)(path.as_str()) {
-                return Some(entry_from_validated_parts(path, oid));
-            }
-        }
-        None
     }
 }
 

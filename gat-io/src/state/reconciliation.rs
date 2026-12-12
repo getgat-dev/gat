@@ -687,8 +687,7 @@ impl StateStore {
 
         // Still-open prefix candidates from the merged stream so far,
         // each paired with which side it came from; each candidate's
-        // exclusive upper bound (`path + "0"`, same as
-        // `FilteredRowCursor::open_ancestors`) is tested via
+        // exclusive upper bound (`path + "0"`) is tested via
         // `exceeds_directory_upper_bound` against the path directly
         // rather than stored as an owned `String`. Bounded by live
         // nesting/overlap between the two sorted sequences, not by the
@@ -1007,8 +1006,7 @@ fn next_non_excluded_row(
 
 /// One step of [`StateStore::find_directory_conflict`]'s merge-walk:
 /// retire every still-open candidate whose upper bound `path` has reached
-/// or passed (same rule as [`gat_core::lock::validated::FilteredRowCursor`]'s
-/// `open_ancestors`), report a conflict if `path` is a directory prefix
+/// or passed, report a conflict if `path` is a directory prefix
 /// of (or the descendant of) a still-open candidate from the *other*
 /// side, and otherwise open `path` itself as a new candidate. Same-side
 /// conflicts are never reported here: changed-vs-changed conflicts are
