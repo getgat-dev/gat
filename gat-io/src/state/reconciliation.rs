@@ -151,11 +151,11 @@ fn shard_identities_query(
             .state_context("preparing shard catalog query")?;
         let mut rows = stmt.query(params).state_context("querying shard catalog")?;
         while let Some(row) = rows.next().state_context("reading shard catalog")? {
-            let shard_id: String = row.get(0).state_context("reading shard catalog")?;
+            let shard_id = super::text_column(row, 0).state_context("reading shard catalog")?;
             let identity = super::blob_column(row, 1).state_context("reading shard catalog")?;
             let proof =
                 super::optional_blob_column(row, 2).state_context("reading shard catalog")?;
-            let shard_id = decode_shard_id(&shard_id, "stored shard id")?;
+            let shard_id = decode_shard_id(shard_id, "stored shard id")?;
             let identity =
                 ShardIdentity::decode(identity).map_err(|source| StateStoreError::InvalidRow {
                     detail: format!(
@@ -579,18 +579,13 @@ impl StateStore {
                 .next()
                 .state_context("reading sparse directory-conflict descendant row")?
             {
-                let existing_path: String = row.get(0)?;
-                let shard_id: Option<String> = row.get(1)?;
-                let shard_id = shard_id
-                    .map(|id| decode_shard_id(&id, "desired_shard_id"))
-                    .transpose()?;
-                #[cfg(any(test, feature = "test-support"))]
-                super::query::test_support::record_existing_row_visited();
-                if shard_id.is_some_and(|id| exclude_shard_ids.contains(&id)) {
+                let Some(existing_path) = included_path(row, exclude_shard_ids)? else {
                     continue;
-                }
-                let existing_path =
-                    super::decode_path(existing_path, "sparse directory-conflict descendant row")?;
+                };
+                let existing_path = super::decode_path(
+                    existing_path.to_owned(),
+                    "sparse directory-conflict descendant row",
+                )?;
                 return Ok(Some((path.clone(), existing_path)));
             }
         }
@@ -626,19 +621,12 @@ impl StateStore {
                 .next()
                 .state_context("reading sparse directory-conflict ancestor row")?
             {
-                let existing_path: String = row.get(0)?;
-                let shard_id: Option<String> = row.get(1)?;
-                let shard_id = shard_id
-                    .map(|id| decode_shard_id(&id, "desired_shard_id"))
-                    .transpose()?;
-                #[cfg(any(test, feature = "test-support"))]
-                super::query::test_support::record_existing_row_visited();
-                if shard_id.is_some_and(|id| exclude_shard_ids.contains(&id)) {
+                let Some(existing_path) = included_path(row, exclude_shard_ids)? else {
                     continue;
-                }
-                if let Some(&descendant) = ancestor_to_descendant.get(existing_path.as_str()) {
+                };
+                if let Some(&descendant) = ancestor_to_descendant.get(existing_path) {
                     let existing_path = super::decode_path(
-                        existing_path,
+                        existing_path.to_owned(),
                         "sparse directory-conflict ancestor row",
                     )?;
                     return Ok(Some((existing_path, descendant.clone())));
@@ -685,50 +673,32 @@ impl StateStore {
             .query([])
             .state_context("querying directory-conflict merge-walk")?;
 
-        // Still-open prefix candidates from the merged stream so far,
-        // each paired with which side it came from; each candidate's
-        // exclusive upper bound (`path + "0"`) is tested via
-        // `exceeds_directory_upper_bound` against the path directly
-        // rather than stored as an owned `String`. Bounded by live
-        // nesting/overlap between the two sorted sequences, not by the
-        // total number of existing rows.
-        let mut open: Vec<(gat_core::lexical_path::GatPath, bool)> = Vec::new();
-        let mut pending_existing = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
-
+        let mut open = Vec::new();
+        let mut pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
         for &path in sorted_paths {
-            while let Some(existing_path) = &pending_existing {
-                if existing_path.as_str() >= path.as_str() {
-                    break;
-                }
-                if let Some(conflict) = merge_walk_check_and_open(&mut open, existing_path, false) {
+            while let Some(existing) = pending.take_if(|existing| &*existing < path) {
+                if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
                     return Ok(Some(conflict));
                 }
-                pending_existing = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
+                pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
             }
-            if let Some(conflict) = merge_walk_check_and_open(&mut open, path, true) {
+            if let Some(conflict) = check_and_open(&mut open, Candidate::Changed(path)) {
                 return Ok(Some(conflict));
             }
         }
 
-        // Drain existing rows for as long as some still-open changed
-        // path's descendant range could still contain them; once the
-        // cursor passes every open changed path's upper bound, no
-        // further existing row can conflict with anything already seen.
-        while let Some(existing_path) = &pending_existing {
-            let still_in_range = open.iter().any(|(ancestor, is_changed)| {
-                *is_changed
-                    && !gat_core::lock::validated::exceeds_directory_upper_bound(
-                        existing_path.as_str(),
-                        ancestor.as_str(),
-                    )
-            });
-            if !still_in_range {
+        // Stop once no changed path can contain another existing row.
+        while let Some(existing) = pending {
+            if !open
+                .iter()
+                .any(|candidate| candidate.is_changed() && candidate.in_range(&existing))
+            {
                 break;
             }
-            if let Some(conflict) = merge_walk_check_and_open(&mut open, existing_path, false) {
+            if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
                 return Ok(Some(conflict));
             }
-            pending_existing = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
+            pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
         }
 
         Ok(None)
@@ -976,6 +946,25 @@ impl StateStore {
     }
 }
 
+/// The sparse and bulk queries return the same two columns. Check the
+/// shard before copying any path out of SQLite's current row.
+fn included_path<'row>(
+    row: &'row rusqlite::Row<'_>,
+    excluded: &std::collections::HashSet<LockShardId>,
+) -> Result<Option<&'row str>> {
+    let path = super::text_column(row, 0)?;
+    let shard_id = match row.get_ref(1)? {
+        rusqlite::types::ValueRef::Null => None,
+        _ => Some(decode_shard_id(
+            super::text_column(row, 1)?,
+            "desired_shard_id",
+        )?),
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::query::test_support::record_existing_row_visited();
+    Ok((!shard_id.is_some_and(|id| excluded.contains(&id))).then_some(path))
+}
+
 /// Pull the next row from [`StateStore::find_directory_conflict`]'s
 /// `ORDER BY path` cursor whose `desired_shard_id` isn't in
 /// `exclude_shard_ids`, skipping any that is -- the row-at-a-time
@@ -989,54 +978,71 @@ fn next_non_excluded_row(
         .next()
         .state_context("reading directory-conflict merge-walk row")?
     {
-        let path: String = row.get(0)?;
-        let shard_id: Option<String> = row.get(1)?;
-        let shard_id = shard_id
-            .map(|id| decode_shard_id(&id, "desired_shard_id"))
-            .transpose()?;
-        #[cfg(any(test, feature = "test-support"))]
-        super::query::test_support::record_existing_row_visited();
-        if shard_id.is_some_and(|id| exclude_shard_ids.contains(&id)) {
-            continue;
+        if let Some(path) = included_path(row, exclude_shard_ids)? {
+            return super::decode_path(path.to_owned(), "directory-conflict merge-walk row")
+                .map(Some);
         }
-        return super::decode_path(path, "directory-conflict merge-walk row").map(Some);
     }
     Ok(None)
 }
 
-/// One step of [`StateStore::find_directory_conflict`]'s merge-walk:
-/// retire every still-open candidate whose upper bound `path` has reached
-/// or passed, report a conflict if `path` is a directory prefix
-/// of (or the descendant of) a still-open candidate from the *other*
-/// side, and otherwise open `path` itself as a new candidate. Same-side
-/// conflicts are never reported here: changed-vs-changed conflicts are
-/// already checked in-memory before this runs, and existing-vs-existing
-/// rows were already valid when persisted.
-fn merge_walk_check_and_open(
-    open: &mut Vec<(gat_core::lexical_path::GatPath, bool)>,
-    path: &gat_core::lexical_path::GatPath,
-    is_changed: bool,
-) -> Option<(
-    gat_core::lexical_path::GatPath,
-    gat_core::lexical_path::GatPath,
-)> {
-    open.retain(|(ancestor, _)| {
-        !gat_core::lock::validated::exceeds_directory_upper_bound(path.as_str(), ancestor.as_str())
-    });
-    let conflict = open
-        .iter()
-        .find(|(other_path, other_is_changed)| {
-            *other_is_changed != is_changed
-                && gat_core::lock::validated::is_directory_prefix(
-                    other_path.as_str(),
-                    path.as_str(),
-                )
-        })
-        .map(|(other_path, _)| (other_path.clone(), path.clone()));
-    if conflict.is_none() {
-        open.push((path.clone(), is_changed));
+/// Only SQLite rows need owned storage beyond the current cursor position.
+enum Candidate<'a> {
+    Existing(GatPath),
+    Changed(&'a GatPath),
+}
+
+impl Candidate<'_> {
+    const fn is_changed(&self) -> bool {
+        matches!(self, Self::Changed(_))
     }
-    conflict
+
+    fn in_range(&self, next: &GatPath) -> bool {
+        !gat_core::lock::validated::exceeds_directory_upper_bound(
+            next.as_str(),
+            self.path().as_str(),
+        )
+    }
+
+    const fn path(&self) -> &GatPath {
+        match self {
+            Self::Existing(path) => path,
+            Self::Changed(path) => path,
+        }
+    }
+
+    fn into_path(self) -> GatPath {
+        match self {
+            Self::Existing(path) => path,
+            Self::Changed(path) => path.clone(),
+        }
+    }
+}
+
+/// Both inputs are independently valid. Only cross-input pairs can conflict.
+/// In sorted order a surviving candidate is a prefix of every later open
+/// candidate, so expired ranges always form a suffix of the stack.
+fn check_and_open<'a>(
+    open: &mut Vec<Candidate<'a>>,
+    next: Candidate<'a>,
+) -> Option<(GatPath, GatPath)> {
+    while open
+        .last()
+        .is_some_and(|candidate| !candidate.in_range(next.path()))
+    {
+        open.pop();
+    }
+    if let Some(ancestor) = open.iter().find(|candidate| {
+        candidate.is_changed() != next.is_changed()
+            && gat_core::lock::validated::is_directory_prefix(
+                candidate.path().as_str(),
+                next.path().as_str(),
+            )
+    }) {
+        return Some((ancestor.path().clone(), next.into_path()));
+    }
+    open.push(next);
+    None
 }
 
 /// One row of a shard's content identity as stored in `lock_shards`:
@@ -1421,6 +1427,50 @@ mod tests {
         Entry {
             path: gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
             oid: Oid::from_bytes([byte; 32]),
+        }
+    }
+
+    #[test]
+    fn both_conflict_plans_see_ancestors_across_punctuation_and_excluded_shards() {
+        for (stored, changed) in [
+            (vec!["a", "a!", "a!x", "a.b"], vec!["a-", "a/child"]),
+            (vec!["a-", "a/child"], vec!["a", "a!", "a!x", "a.b"]),
+        ] {
+            let tmp = state_directory();
+            let repo = Repo::at(tmp.path().to_path_buf());
+            let mut store = StateStore::open(&repo).unwrap();
+            let shard = sid("gat.lock/aa.tsv");
+            seed_shard(
+                &mut store,
+                shard,
+                10,
+                stored.into_iter().map(|name| entry(name, 10)).collect(),
+            );
+            let paths: Vec<_> = changed
+                .into_iter()
+                .map(|name| entry(name, 11).path)
+                .collect();
+            let changed: Vec<_> = paths.iter().collect();
+            for exclude in [
+                std::collections::HashSet::new(),
+                std::collections::HashSet::from([shard]),
+            ] {
+                let expected = exclude
+                    .is_empty()
+                    .then(|| (entry("a", 10).path, entry("a/child", 11).path));
+                assert_eq!(
+                    store
+                        .find_directory_conflict_bulk(&changed, &exclude)
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    store
+                        .find_directory_conflict_sparse(&changed, &exclude)
+                        .unwrap(),
+                    expected
+                );
+            }
         }
     }
 

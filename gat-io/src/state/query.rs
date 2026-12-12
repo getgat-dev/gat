@@ -29,8 +29,8 @@ use std::borrow::Cow;
 
 use super::{
     Connection, DesiredRow, DesiredStateWrite, Entry, Result, StateResultExt, StateStore,
-    StateStoreError, decode_desired_row, decode_shard_id, descendant_range, params_from_iter,
-    sql_chunk_size, sql_placeholders,
+    StateStoreError, decode_desired_row, descendant_range, params_from_iter, sql_chunk_size,
+    sql_placeholders,
 };
 use gat_core::globs::GlobBound;
 use gat_core::selection::Selection;
@@ -960,40 +960,6 @@ struct ShardedDesiredRow {
     row: DesiredRow,
 }
 
-/// Decode `value` (the `desired_shard_id` column) into a
-/// [`crate::lock::LockShardId`], reusing `last_shard`'s already-
-/// parsed id when this row's raw spelling matches it -- an allocation-
-/// free `LockShardId: PartialEq<str>` comparison -- instead of running
-/// `LockShardId::parse_canonical` on every row. Since the traversal is
-/// ordered by `desired_shard_id`, a mismatch only ever happens on the
-/// first row of a new group, so a malformed spelling is caught
-/// immediately rather than silently reused across the group.
-fn decode_or_reuse_shard_id(
-    last_shard: &mut Option<(String, crate::lock::LockShardId)>,
-    value: rusqlite::types::ValueRef<'_>,
-    path: &str,
-) -> Result<crate::lock::LockShardId> {
-    let raw = match value {
-        rusqlite::types::ValueRef::Null => {
-            return Err(StateStoreError::InvalidRow {
-                detail: format!("desired-state row {path:?} has no desired_shard_id"),
-            });
-        }
-        other => other
-            .as_str()
-            .map_err(rusqlite::Error::from)
-            .state_context("reading desired-state row")?,
-    };
-    if let Some((last_raw, id)) = last_shard.as_ref()
-        && last_raw == raw
-    {
-        return Ok(*id);
-    }
-    let id = decode_shard_id(raw, "desired_shard_id")?;
-    *last_shard = Some((raw.to_string(), id));
-    Ok(id)
-}
-
 /// A full desired-state traversal, ordered by `(desired_shard_id, path)`
 /// using each row's already-stored shard id, produced by
 /// [`StateStore::with_current_shard_groups`]. Rows are decoded and
@@ -1005,9 +971,7 @@ pub struct CurrentShardGroups<'a> {
     rows: rusqlite::Rows<'a>,
     residual: Option<&'a Selection>,
     pending: Option<ShardedDesiredRow>,
-    /// The most recently decoded `(raw spelling, typed id)` pair -- see
-    /// [`decode_or_reuse_shard_id`].
-    last_shard: Option<(String, crate::lock::LockShardId)>,
+    shard_ids: super::ShardIdDecoder,
 }
 
 impl CurrentShardGroups<'_> {
@@ -1022,7 +986,14 @@ impl CurrentShardGroups<'_> {
             };
             let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
             let path: String = row.get(1).state_context("reading desired-state row")?;
-            let shard_id = decode_or_reuse_shard_id(&mut self.last_shard, shard_value, &path)?;
+            let raw = shard_value
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)
+                .state_context("reading desired-state row")?
+                .ok_or_else(|| StateStoreError::InvalidRow {
+                    detail: format!("desired-state row {path:?} has no desired_shard_id"),
+                })?;
+            let shard_id = self.shard_ids.decode(raw)?;
             let row = ShardedDesiredRow {
                 shard_id,
                 row: super::decode_desired_row_raw(
@@ -1104,7 +1075,7 @@ impl StateStore {
             rows,
             residual,
             pending: None,
-            last_shard: None,
+            shard_ids: super::ShardIdDecoder::default(),
         })
     }
 }
@@ -2154,7 +2125,7 @@ mod tests {
 
     /// The parse-once-per-group cache introduced for this cursor must
     /// never let a malformed `desired_shard_id` slip through: since
-    /// `decode_or_reuse_shard_id` only reuses the previous row's typed
+    /// `ShardIdDecoder` only reuses the previous row's typed
     /// id when the raw spelling still matches it, a spelling change --
     /// including a change *into* garbage -- always re-parses and fails
     /// immediately, rather than being silently reused from the last

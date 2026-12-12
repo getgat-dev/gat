@@ -511,12 +511,12 @@ fn query_shard_ids(
     params: impl rusqlite::Params,
     shard_ids: &mut std::collections::BTreeSet<LockShardId>,
 ) -> Result<()> {
-    let rows = stmt
-        .query_map(params, |row| row.get::<_, String>(0))
+    let mut rows = stmt
+        .query(params)
         .state_context("querying desired-shard-id lookup")?;
-    for row in rows {
-        let text = row.state_context("reading desired-shard-id row")?;
-        shard_ids.insert(decode_shard_id(&text, "desired_shard_id")?);
+    while let Some(row) = rows.next().state_context("reading desired-shard-id row")? {
+        let text = super::text_column(row, 0).state_context("reading desired-shard-id row")?;
+        shard_ids.insert(decode_shard_id(text, "desired_shard_id")?);
     }
     Ok(())
 }
@@ -560,14 +560,7 @@ fn desired_rows_by_shard_ids_inner(
                 bufs.iter().map(CanonicalShardIdBuf::as_str),
             ))
             .state_context("querying desired-shard rows")?;
-        // `ORDER BY desired_shard_id, path` means every row sharing one
-        // spelling arrives contiguously: `last_shard` remembers that
-        // spelling next to its already-parsed `LockShardId` so a whole
-        // group is priced as one `parse_canonical` call (plus allocation-
-        // free `LockShardId: PartialEq<str>` comparisons for the rest of
-        // the group) rather than once per row. Reset per chunk since a
-        // new statement's first row always needs its own comparison.
-        let mut last_shard: Option<(String, LockShardId)> = None;
+        let mut decoder = super::ShardIdDecoder::default();
         while let Some(row) = rows.next().state_context("reading desired-shard row")? {
             let raw = row
                 .get_ref(0)
@@ -575,14 +568,7 @@ fn desired_rows_by_shard_ids_inner(
                 .as_str()
                 .map_err(rusqlite::Error::from)
                 .state_context("reading desired-shard row")?;
-            let shard_id = match &last_shard {
-                Some((last_raw, id)) if last_raw == raw => *id,
-                _ => {
-                    let id = decode_shard_id(raw, "desired_shard_id")?;
-                    last_shard = Some((raw.to_string(), id));
-                    id
-                }
-            };
+            let shard_id = decoder.decode(raw)?;
             let path: String = row.get(1).state_context("reading desired-shard row")?;
             let oid = super::blob_column(row, 2).state_context("reading desired-shard row")?;
             rows_by_shard

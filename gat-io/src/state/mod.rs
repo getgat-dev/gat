@@ -245,8 +245,12 @@ impl CanonicalShardIdBuf {
         buffer
     }
 
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
     fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len]).expect("canonical shard id is always ASCII")
+        std::str::from_utf8(self.as_bytes()).expect("canonical shard id is always ASCII")
     }
 }
 
@@ -408,6 +412,24 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
     })
 }
 
+/// Ordered shard queries encounter consecutive rows with the same spelling.
+/// Cache only the last certified ID, and revalidate every spelling change.
+#[derive(Default)]
+struct ShardIdDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
+
+impl ShardIdDecoder {
+    fn decode(&mut self, raw: &str) -> Result<LockShardId> {
+        if let Some((previous, id)) = &self.0
+            && previous.as_bytes() == raw.as_bytes()
+        {
+            return Ok(*id);
+        }
+        let id = decode_shard_id(raw, "desired_shard_id")?;
+        self.0 = Some((CanonicalShardIdBuf::encode(id), id));
+        Ok(id)
+    }
+}
+
 /// Decode one `SQLite` `TEXT` path column into a strictly-validated
 /// [`GatPath`], wrapping [`GatPath::from_canonical_string`] in the
 /// state-store's own `InvalidRow` failure mode so every call site
@@ -436,19 +458,37 @@ fn decode_oid(bytes: &[u8], path: &GatPath, context: &str) -> Result<Oid> {
         })
 }
 
+fn invalid_column_type(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    actual: rusqlite::types::Type,
+) -> rusqlite::Error {
+    rusqlite::Error::InvalidColumnType(
+        index,
+        row.as_ref()
+            .column_name(index)
+            .expect("get_ref validated the column index")
+            .to_owned(),
+        actual,
+    )
+}
+
+/// Borrow TEXT with the same type and UTF-8 diagnostics as `Row::get::<_, String>`.
+fn text_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map_err(|error| rusqlite::Error::Utf8Error(index, error))
+        }
+        other => Err(invalid_column_type(row, index, other.data_type())),
+    }
+}
+
 /// Borrow a BLOB while preserving the column-type error produced by `Row::get`.
 fn blob_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row [u8]> {
     let value = row.get_ref(index)?;
-    value.as_blob().map_err(|_| {
-        rusqlite::Error::InvalidColumnType(
-            index,
-            row.as_ref()
-                .column_name(index)
-                .expect("get_ref validated the column index")
-                .to_owned(),
-            value.data_type(),
-        )
-    })
+    value
+        .as_blob()
+        .map_err(|_| invalid_column_type(row, index, value.data_type()))
 }
 
 fn optional_blob_column<'row>(
@@ -2112,6 +2152,23 @@ mod tests {
             load_materialized_rows(&conn, sql, ([7u8; 32], "not a blob")),
             Err(StateStoreError::QueryFailed { .. })
         ));
+    }
+
+    #[test]
+    fn borrowed_text_preserves_sqlite_type_and_encoding_errors() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT 'é', NULL, 42, X'FF', CAST(X'FF' AS TEXT)")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(text_column(row, 0).unwrap(), "é");
+        for index in 1..=4 {
+            assert_eq!(
+                text_column(row, index).unwrap_err(),
+                row.get::<_, String>(index).unwrap_err()
+            );
+        }
     }
 
     #[test]
