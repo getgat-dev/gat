@@ -276,9 +276,57 @@ body:has(#gat-home) #content-area {
   white-space: nowrap;
 }
 
-/* Hero code is a size smaller so the commands fit their columns. */
-.gat-home-hero :is(pre, code) {
+/* Frame the native code block like the other homepage panels. Keep Mintlify's
+   syntax highlighting, horizontal scrolling and copy button. */
+#gat-home .gat-home-hero-example .code-block {
+  margin: 0;
+  border-color: var(--gat-home-border);
+  border-radius: 0.75rem;
+  background-color: var(--gat-home-surface);
+}
+
+#gat-home .gat-home-hero-example .code-block > [data-component-part="code-block-header"] {
+  border-bottom-color: var(--gat-home-border);
+  border-radius: 0.75rem 0.75rem 0 0;
+  background-color: color-mix(in srgb, var(--gat-home-accent-ink) 6%, var(--gat-home-surface));
+  color: var(--gat-home-ink);
+  font-family: var(--gat-home-sans);
+}
+
+/* The example's native copy action should be visible without hover. */
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"] {
+  width: 2rem;
+  height: 2rem;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 10%, transparent);
+}
+
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"] svg {
+  color: var(--gat-home-accent-ink);
+}
+
+#gat-home .gat-home-hero-example [data-testid="copy-code-button"]:hover {
+  background: color-mix(in srgb, var(--gat-home-accent-ink) 18%, transparent);
+}
+
+@media (pointer: coarse) {
+  #gat-home .gat-home-hero-example [data-testid="copy-code-button"] {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+}
+
+#gat-home .gat-home-hero-example [data-component-part="code-block-root"] {
+  border-radius: 0 0 0.75rem 0.75rem;
+}
+
+#gat-home .gat-home-hero-example :is(pre, code) {
   font-size: 0.8125rem !important;
+}
+
+#gat-home .gat-home-hero-example :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--gat-home-accent-ink);
+  outline-offset: -2px;
 }
 
 /* Branch-switch illustration (snippets/branch-switch.jsx) */
@@ -565,10 +613,10 @@ body:has(#gat-home) #content-area {
     display: flex;
     flex: 1;
     flex-direction: column;
-    margin: 0 !important;
+    min-width: 0;
   }
 
-  .gat-home-hero-example .code-block > :nth-child(2) {
+  .gat-home-hero-example .code-block > [data-component-part="code-block-root"] {
     flex: 1;
   }
 
