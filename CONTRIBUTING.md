@@ -75,6 +75,10 @@ validation as a job that `ci` needs rather than as a separate workflow. Only
 runs on `main` save build caches; pull request and merge queue runs restore
 them.
 
+For changes limited to `.md` files and the `docs/` site, the CI workflow runs
+only path detection, documentation checks, and the required `ci` job. Changes
+to `docs/install.sh` or `docs/install.ps1` run full CI, including installer tests.
+
 ### Dependabot merge automation setup
 
 The [Dependabot auto-merge workflow](.github/workflows/dependabot-auto-merge.yml)
