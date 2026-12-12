@@ -142,7 +142,7 @@ impl<'op> Downloader<'op> {
     pub fn finish(mut self) -> Result<DownloadOutcome, ReceiveError> {
         self.drain();
         if self.stopping() {
-            return Err(self.stop());
+            return Err(self.error.take_or(|| ReceiveError::Cancelled));
         }
         debug_assert_eq!(self.in_flight.len(), 0, "every admitted object completes");
         Ok(DownloadOutcome {
