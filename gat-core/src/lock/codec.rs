@@ -278,35 +278,52 @@ impl Lock {
 
     /// Insert or update rows in input order, each exactly as
     /// [`Lock::upsert`] would (including which row a duplicate path
-    /// updates). Index existing paths for batches so each update takes
-    /// amortized constant time after the initial scan.
+    /// updates). Temporary storage is proportional to the batch size,
+    /// independent of the number of paths already tracked.
     pub fn upsert_many(&mut self, new_entries: impl IntoIterator<Item = Entry>) {
-        let mut new_entries = new_entries.into_iter().peekable();
-        let Some(first) = new_entries.next() else {
-            return;
-        };
-        if new_entries.peek().is_none() {
-            // A scan avoids hashing and cloning every path for a single edit.
-            self.upsert(first.path, first.oid);
+        use std::collections::{HashMap, hash_map::Entry as Slot};
+
+        let mut batch: Vec<_> = new_entries.into_iter().collect();
+        if batch.len() <= 1 {
+            if let Some(entry) = batch.pop() {
+                self.upsert(entry.path, entry.oid);
+            }
             return;
         }
 
-        // Collected in reverse so a duplicate path indexes its first row.
-        let mut index: std::collections::HashMap<crate::lexical_path::GatPath, usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, e)| (e.path.clone(), i))
-            .collect();
-        for e in std::iter::once(first).chain(new_entries) {
-            if let Some(&i) = index.get(&e.path) {
-                self.entries[i] = e;
-            } else {
-                index.insert(e.path.clone(), self.entries.len());
-                self.entries.push(e);
+        // Borrow keys from the batch. The first occurrence determines insertion
+        // order, but the last occurrence supplies the value.
+        let mut append = vec![true; batch.len()];
+        let mut pending = HashMap::with_capacity(batch.len());
+        for (entry, keep) in batch.iter_mut().zip(&mut append) {
+            match pending.entry(&entry.path) {
+                Slot::Vacant(slot) => {
+                    slot.insert((&mut entry.oid, keep));
+                }
+                Slot::Occupied(mut slot) => {
+                    *slot.get_mut().0 = entry.oid;
+                    *keep = false;
+                }
             }
         }
+        for existing in &mut self.entries {
+            if let Some((oid, keep)) = pending.remove(&existing.path) {
+                existing.oid = *oid;
+                *keep = false;
+                if pending.is_empty() {
+                    return;
+                }
+            }
+        }
+        let additions = pending.len();
+        drop(pending);
+        self.entries.reserve(additions);
+        self.entries.extend(
+            batch
+                .into_iter()
+                .zip(append)
+                .filter_map(|(entry, keep)| keep.then_some(entry)),
+        );
     }
 
     /// Remove the row for `path` and any row nested under it (`path/...`),

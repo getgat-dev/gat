@@ -19,6 +19,7 @@ use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
+use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,29 +94,6 @@ pub enum AddCandidateDiscoveryError {
     Git(#[from] GitDiscoveryError),
     #[error("desired-state candidate lookup failed")]
     State(#[from] StateStoreError),
-}
-
-/// One semantic bound for a desired-state candidate scan.
-///
-/// This deliberately describes only the caller's logical search space. The
-/// `SQLite` query plan selected for it remains private to this module.
-#[derive(Clone, Debug)]
-pub enum DesiredCandidateScope {
-    Any,
-    Subtree(GatPath),
-    Prefix(String),
-    Exact(GatPath),
-}
-
-impl DesiredCandidateScope {
-    fn as_bound(&self) -> CandidateBound<'_> {
-        match self {
-            Self::Any => CandidateBound::Any,
-            Self::Subtree(path) => CandidateBound::scope(path.as_str()),
-            Self::Prefix(prefix) => CandidateBound::prefix(prefix),
-            Self::Exact(path) => CandidateBound::exact(path.as_str()),
-        }
-    }
 }
 
 /// An entry paired with the private filesystem proof established for exactly
@@ -789,9 +767,9 @@ impl<'repo> DesiredMutationSession<'repo> {
         }))
     }
 
-    pub fn resolve_removals(
+    pub fn resolve_removals<'a>(
         &mut self,
-        scopes: &[DesiredCandidateScope],
+        scopes: impl IntoIterator<Item = DesiredScope<'a>>,
         mut remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), StateStoreError> {
         if !self.shape_lock.can_publish_incrementally() {
@@ -801,10 +779,12 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(());
         }
 
-        let bounds = scopes
-            .iter()
-            .map(DesiredCandidateScope::as_bound)
-            .collect::<Vec<_>>();
+        let bounds = scopes.into_iter().map(|scope| match scope {
+            DesiredScope::Any => CandidateBound::Any,
+            DesiredScope::Subtree(path) => CandidateBound::scope(path.as_str()),
+            DesiredScope::Prefix(prefix) => CandidateBound::prefix(prefix),
+            DesiredScope::Exact(path) => CandidateBound::exact(path),
+        });
         self.store
             .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |mut rows| {
                 while let Some(row) = rows.next()? {
@@ -1599,7 +1579,7 @@ mod tests {
             let mut mutation = DesiredMutationSession::acquire(&layout, target).unwrap();
             let mut paths = Vec::new();
             mutation
-                .resolve_removals(&[DesiredCandidateScope::Any], |path| {
+                .resolve_removals([DesiredScope::Any], |path| {
                     paths.push(path.clone());
                     true
                 })

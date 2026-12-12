@@ -1,6 +1,6 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
-use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
+use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
 use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
@@ -144,7 +144,7 @@ fn add_with_limits(
                 desired: &desired,
                 materialization: desired.materialization_session(),
                 seen: HashSet::new(),
-                directories: Vec::new(),
+                directories: HashSet::new(),
                 pending: Vec::new(),
                 added: Vec::new(),
                 rows: Vec::new(),
@@ -265,7 +265,7 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
     exclusions: &'a mut Vec<AddExclusion>,
     limits: &'a AddLimits,
     seen: HashSet<GatPath>,
-    directories: Vec<Option<GatPath>>,
+    directories: HashSet<Option<GatPathRef<'a>>>,
     pending: Vec<AddCandidate>,
     added: Vec<MaterializedEntry>,
     rows: Vec<AddedRow>,
@@ -368,17 +368,18 @@ fn ingest_files(
     })?)
 }
 
-fn add_dir(
-    context: &mut AddContext<'_, '_, '_, '_>,
+fn add_dir<'a>(
+    context: &mut AddContext<'a, '_, '_, '_>,
     policy: &MountOwnership,
-    path: Option<&GatPath>,
+    path: Option<&'a GatPath>,
     force: bool,
 ) -> Result<usize> {
-    if context.directories.iter().any(|prior| match (prior, path) {
-        (None, _) => true,
-        (Some(prior), Some(path)) => path.is_or_under(prior),
-        _ => false,
-    }) {
+    if context.directories.contains(&None)
+        || path.is_some_and(|path| {
+            path.ancestors()
+                .any(|prefix| context.directories.contains(&Some(prefix)))
+        })
+    {
         return Ok(0);
     }
     context.discovery_activity(ProgressActivity::WalkingDirectory);
@@ -387,7 +388,7 @@ fn add_dir(
         .discover_add_candidates(path, None, force, context.exclusions)
         .map_err(Box::new)?;
     let count = process_candidates(context, policy, candidates, false)?;
-    context.directories.push(path.cloned());
+    context.directories.insert(path.map(GatPath::as_borrowed));
     Ok(count)
 }
 

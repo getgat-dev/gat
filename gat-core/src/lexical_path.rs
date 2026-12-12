@@ -179,6 +179,16 @@ impl GatPath {
         GatPathRef(&self.0)
     }
 
+    /// The path itself followed by its parent directories, most specific first.
+    /// The repository root has no `GatPath` and is omitted.
+    pub fn ancestors(&self) -> impl Iterator<Item = GatPathRef<'_>> {
+        std::iter::successors(Some(self.as_borrowed()), |path| {
+            path.as_str()
+                .rsplit_once('/')
+                .map(|(parent, _)| GatPathRef(parent))
+        })
+    }
+
     /// Whether `self` is exactly `prefix` or a directory descendant of it
     /// (`prefix/...`). Sibling prefixes do not match: `data` does not
     /// include `data.bin`.
@@ -578,6 +588,16 @@ mod tests {
             LexicalPath::Path(path) => path.as_str().to_string(),
             LexicalPath::Empty => panic!("expected a canonical path"),
         }
+    }
+
+    #[test]
+    fn ancestors_include_self_and_stop_before_root() {
+        let path = GatPath::parse_canonical("a/日本/leaf.bin").unwrap();
+        assert!(
+            path.ancestors()
+                .map(GatPathRef::as_str)
+                .eq(["a/日本/leaf.bin", "a/日本", "a"])
+        );
     }
 
     #[test]

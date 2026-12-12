@@ -56,6 +56,26 @@ fn bulk_upsert_preserves_last_write_semantics_without_repeated_scans() {
 }
 
 #[test]
+fn every_short_batch_matches_sequential_updates() {
+    // Exercise repeated replacements, new paths, and their insertion order.
+    let keys = ["first", "new-z", "last", "new-a"];
+    for mut combination in 0..keys.len().pow(4) {
+        let mut batched = Lock {
+            entries: vec![entry("first", 'a'), entry("last", 'b')],
+        };
+        let mut sequential = batched.clone();
+        let updates = ['c', 'd', 'e', 'f'].map(|digit| {
+            let key = keys[combination % keys.len()];
+            combination /= keys.len();
+            sequential.upsert(path(key), oid(digit));
+            entry(key, digit)
+        });
+        batched.upsert_many(updates);
+        assert_eq!(batched, sequential);
+    }
+}
+
+#[test]
 fn bulk_upsert_handles_empty_and_single_entry_batches() {
     let mut lock = Lock {
         entries: vec![entry("first.bin", 'a'), entry("second.bin", 'b')],

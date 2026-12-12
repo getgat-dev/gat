@@ -27,6 +27,17 @@
 use crate::globs::{GatGlobPattern, GlobFilter};
 use crate::lexical_path::GatSubpath;
 
+/// Candidate paths for a desired-state scan. A subtree includes the named
+/// path and its descendants. A lexical prefix may end inside a component.
+/// The caller still applies its predicate to every candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredScope<'a> {
+    Any,
+    Subtree(&'a crate::lexical_path::GatPath),
+    Prefix(&'a str),
+    Exact(&'a str),
+}
+
 /// A validated path selection: a scope plus an include/exclude filter
 /// matched relative to that scope. Input boundaries normalize paths and compile
 /// patterns before construction. Configuration precedence belongs in command

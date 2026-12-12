@@ -138,9 +138,9 @@ use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{ExcludeRecord, RemovedShard, StoredShard};
 pub use self::repository::{
-    AddCandidateDiscoveryError, DesiredCandidateScope, DesiredMutationOpenError,
-    DesiredMutationSession, DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
-    ExcludeState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, ExcludeState,
+    MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]

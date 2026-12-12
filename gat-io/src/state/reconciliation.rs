@@ -220,15 +220,6 @@ pub(crate) fn shard_identities_for_tx(
     shard_identities_query(tx, Some(shard_ids))
 }
 
-/// The proper ancestor directory paths of `path` in root-to-leaf order,
-/// e.g. `"a"`, `"a/b"` for `"a/b/c"` -- excludes `path` itself. Used for
-/// look up whether any of `path`'s ancestors is itself already a tracked
-/// file elsewhere (the "nested under an already-tracked ancestor" half
-/// of the directory-conflict invariant).
-fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(move |(i, _)| &path[..i])
-}
-
 /// `.git/info/exclude`'s currently recorded generating-input fingerprint,
 /// managed-block content identity, path count, and optional shared
 /// `StatProof`, as read back from `reconciliation_meta` in one query --
@@ -610,8 +601,10 @@ impl StateStore {
         // report which changed path a hit conflicts with.
         let mut ancestor_to_descendant = std::collections::BTreeMap::new();
         for &path in sorted_paths {
-            for ancestor in path_ancestors(path.as_str()) {
-                ancestor_to_descendant.entry(ancestor).or_insert(path);
+            for ancestor in path.ancestors().skip(1) {
+                ancestor_to_descendant
+                    .entry(ancestor.as_str())
+                    .or_insert(path);
             }
         }
         let ancestor_paths: Vec<_> = ancestor_to_descendant.keys().copied().collect();

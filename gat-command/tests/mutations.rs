@@ -287,6 +287,35 @@ fn add_counts_overlapping_selectors_once() {
 }
 
 #[test]
+fn directory_coverage_respects_component_boundaries_and_root() {
+    let (tmp, repo) = repository();
+    for dir in ["data/inner", "data.old", "other"] {
+        let directory = tmp.path().join(dir);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("file"), dir).unwrap();
+    }
+    let outcome = add(
+        &repo,
+        AddRequest {
+            paths: ["data", "data/inner", "data.old", ".", "other"]
+                .map(spec)
+                .to_vec(),
+            force: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.added_count, 3);
+    assert_eq!(
+        outcome
+            .rows
+            .iter()
+            .filter_map(|row| row.file_count)
+            .collect::<Vec<_>>(),
+        [1, 0, 1, 1, 0]
+    );
+}
+
+#[test]
 fn add_reports_ignored_entries_with_bounded_sorted_samples() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join(".gitignore"), "*.bin\nblocked/\n").unwrap();

@@ -660,6 +660,7 @@ mod tests {
     use super::*;
     use crate::test_harness::git_repo;
     use crate::workspace::sync::desired_index;
+    use gat_core::selection::DesiredScope;
     use gat_io::StateStore;
 
     fn insert(lock: &mut Lock, path: &str, oid_digit: char) {
@@ -1573,7 +1574,7 @@ mod tests {
     fn remove_exact(repo: &Repo, cfg: &gat_core::config::Config, removed: &str) {
         let mut mutation = repo.desired_mutation(cfg).unwrap();
         mutation
-            .resolve_removals(vec![crate::DesiredScope::Exact(path(removed))], |_| true)
+            .resolve_removals([DesiredScope::Exact(removed)], |_| true)
             .unwrap();
         mutation.publish_removals(&[path(removed)], &[]).unwrap();
         mutation.sync_excludes().unwrap();
@@ -1790,7 +1791,7 @@ mod tests {
         assert_mutation_renders(&SEED, Baseline::Recorded, false, &|repo, cfg, _| {
             let mut mutation = repo.desired_mutation(cfg).unwrap();
             mutation
-                .resolve_removals(vec![crate::DesiredScope::Prefix("dir/".into())], |path| {
+                .resolve_removals([DesiredScope::Prefix("dir/")], |path| {
                     path.as_str().starts_with("dir/")
                 })
                 .unwrap();
@@ -1819,7 +1820,7 @@ mod tests {
                 .unwrap();
             mutation.sync_excludes().unwrap();
             mutation
-                .resolve_removals(vec![crate::DesiredScope::Exact(path("y.bin"))], |_| true)
+                .resolve_removals([DesiredScope::Exact("y.bin")], |_| true)
                 .unwrap();
             mutation.publish_removals(&[path("y.bin")], &[]).unwrap();
             mutation.sync_excludes().unwrap();
