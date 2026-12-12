@@ -3,13 +3,12 @@ title: "Use Gat MCP in tools"
 description: "Connect your AI assistant to the gat documentation with MCP."
 ---
 
-The gat documentation provides a <Tooltip tip="A protocol that lets AI tools use external information sources. This server provides documentation search; it does not run Gat commands in your repository.">Model Context Protocol (MCP)</Tooltip> server. Connect
-your AI assistant to search the docs for help with commands, storage
-configuration, and workflows.
+Use gat's Model Context Protocol (MCP) server to search the public docs.
+It requires no API key or sign-in and can't run commands in your repository.
 
 ## Connect your assistant
 
-Each tool connects to the same remote MCP server:
+Add a remote HTTP server named `gat` with this URL:
 
 ```text MCP server URL
 https://getgat.dev/mcp
@@ -17,179 +16,109 @@ https://getgat.dev/mcp
 
 <Tabs sync={false}>
   <Tab title="Claude">
-    <Steps>
-      <Step title="Add a custom connector">
-        Open **Customize → Connectors** in Claude, then choose **+ → Add
-        custom connector**. Enter `gat` as the name and
-        `https://getgat.dev/mcp` as the remote MCP server URL, then click **Add**.
+    1. Open **Customize → Connectors → + Add → Add custom connector**.
+    2. Enter `https://getgat.dev/mcp` and click **Continue**.
+    3. Confirm `gat` and **No sign-in**, then click **Add**.
+    4. In chat, enable `gat` under **+ → Connectors**.
 
-        For a managed workspace, an organization owner may need to add the
-        connector. See [Claude's custom connector setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
-        for account requirements.
-      </Step>
-      <Step title="Enable it in a conversation">
-        In a chat, open **+ → Connectors** and enable `gat`. Ask Claude to
-        search the gat documentation using one of the prompts below.
-      </Step>
-    </Steps>
+    On Team or Enterprise, ask an owner to [add the connector](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+    first. Then click **Connect** under **Customize → Connectors**.
   </Tab>
   <Tab title="Claude Code">
-    <Steps>
-      <Step title="Register the server">
-        Run this in your terminal to make the server available across projects:
+    Add `gat` [across projects](https://code.claude.com/docs/en/mcp):
 
-        ```bash
-        claude mcp add --transport http --scope user gat https://getgat.dev/mcp
-        ```
-      </Step>
-      <Step title="Check the connection">
-        Start Claude Code and run `/mcp` to view the server's status and tools.
-        Then ask it to search the gat docs.
-      </Step>
-    </Steps>
+    ```bash
+    claude mcp add --transport http --scope user gat https://getgat.dev/mcp
+    ```
 
-    See [Claude Code's MCP documentation](https://code.claude.com/docs/en/mcp)
-    for configuration scopes and server management.
+    Start Claude Code and run `/mcp` to check that `gat` is connected.
   </Tab>
   <Tab title="Codex">
-    <Steps>
-      <Step title="Register the server">
-        Run this in your terminal:
+    ```bash
+    codex mcp add gat --url https://getgat.dev/mcp
+    ```
 
-        ```bash
-        codex mcp add gat --url https://getgat.dev/mcp
-        ```
+    Start a new Codex CLI session and run `/mcp` to check that `gat` is active.
 
-        <Accordion title="Configure it manually instead">
-          Add this entry to `~/.codex/config.toml`:
+    <Accordion title="Configure Codex manually">
+      Add this entry to [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp):
 
-          ```toml
-          [mcp_servers.gat]
-          url = "https://getgat.dev/mcp"
-          ```
-        </Accordion>
-      </Step>
-      <Step title="Check the connection">
-        Start a new Codex CLI session and run `/mcp` to see active servers.
-        Ask Codex to use `gat` to search the documentation.
-      </Step>
-    </Steps>
-
-    See [Codex's MCP documentation](https://developers.openai.com/codex/mcp)
-    for IDE setup and configuration options.
+      ```toml
+      [mcp_servers.gat]
+      url = "https://getgat.dev/mcp"
+      ```
+    </Accordion>
   </Tab>
-  <Tab title="Cursor">
-    <Steps>
-      <Step title="Add the configuration">
-        Create or edit `.cursor/mcp.json` in your project. Add `gat` to the
-        `mcpServers` object, preserving any existing servers:
+  <Tab title="Grok Build (Cursor)">
+    Add `gat` to `mcpServers` in `.cursor/mcp.json` for one project or
+    `~/.cursor/mcp.json` for all projects.
 
-        ```json .cursor/mcp.json
-        {
-          "mcpServers": {
-            "gat": {
-              "url": "https://getgat.dev/mcp"
-            }
-          }
-        }
-        ```
+    ```json
+    {
+      "mcpServers": {
+        "gat": { "url": "https://getgat.dev/mcp" }
+      }
+    }
+    ```
 
-        To use the server across projects, put the configuration in
-        `~/.cursor/mcp.json` instead.
-      </Step>
-      <Step title="Use it in Agent">
-        Open Cursor's MCP settings and check that `gat` is available. In an
-        Agent conversation, ask it to search the gat documentation and approve
-        the tool call when prompted.
-      </Step>
-    </Steps>
-
-    See [Cursor's MCP documentation](https://cursor.com/docs/mcp)
-    for configuration and tool controls.
+    Open [Customize](https://docs.grok.com/build/agents-window/mcp) in the sidebar
+    and check that `gat` is enabled.
   </Tab>
   <Tab title="VS Code / Copilot">
-    <Steps>
-      <Step title="Add the workspace server">
-        Create or edit `.vscode/mcp.json` in your project. Add `gat` to the
-        `servers` object, preserving any existing servers:
+    1. Select Copilot and run **Chat: Open Customizations** from the Command Palette.
+    2. Open **MCP Servers**. Under **User**, select **Add Server (+) → HTTP**.
+    3. Enter `https://getgat.dev/mcp` and use `gat` as the server ID.
+    4. Choose [**Global → Copilot Global**](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
+       to share the server with Copilot CLI. Review any trust prompts.
 
-        ```json .vscode/mcp.json
-        {
-          "servers": {
-            "gat": {
-              "type": "http",
-              "url": "https://getgat.dev/mcp"
-            }
-          }
-        }
-        ```
-      </Step>
-      <Step title="Start the server and use it in chat">
-        Run **MCP: List Servers** from the Command Palette, select `gat`, and
-        start it. Confirm trust if prompted. Open Copilot Chat in Agent mode
-        and ask it to search the gat documentation.
-      </Step>
-    </Steps>
+    <Accordion title="Set up Copilot CLI separately">
+      Run these [Copilot CLI commands](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers):
 
-    <Info>For [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers),
-    register the server with `copilot mcp add --transport http gat https://getgat.dev/mcp`.
-    Use `copilot mcp list` to list configured servers.</Info>
-
-    See [VS Code's MCP documentation](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
-    for server controls and troubleshooting.
-
+      ```bash
+      copilot mcp add --transport http gat https://getgat.dev/mcp
+      copilot mcp list
+      ```
+    </Accordion>
   </Tab>
-  <Tab title="Gemini CLI">
-    <Steps>
-      <Step title="Register the server">
-        Run this in your terminal to make the server available across projects:
+  <Tab title="Gemini app">
+    [Custom apps](https://support.google.com/gemini/answer/17209137?hl=en) require
+    a personal Google Account with History on. You must be 18 or older, in the US,
+    and using Gemini in English.
 
-        ```bash
-        gemini mcp add --transport http --scope user gat https://getgat.dev/mcp
-        ```
+    1. On a computer, open [Gemini](https://gemini.google.com/) and go to
+       **Settings → Connected Apps**. If needed, look under **Personal Intelligence**.
+    2. Under **Custom apps**, click **Add a custom app** if shown.
+       Enter `https://getgat.dev/mcp`, click **Next**, and follow the prompts.
+    3. In a web or mobile chat, type `@` and select `gat`.
+  </Tab>
+  <Tab title="Antigravity CLI">
+    Add `gat` across projects in [Antigravity CLI](https://antigravity.google/docs/cli/mcp/):
 
-        Use `--scope project` instead to save it for the current project only.
-      </Step>
-      <Step title="Check the connection">
-        Run `gemini mcp list` to check the connection, then start Gemini CLI
-        and ask it to search the gat documentation.
-      </Step>
-    </Steps>
+    ```bash
+    agy mcp add --type http gat https://getgat.dev/mcp
+    ```
 
-    See [Gemini CLI's MCP documentation](https://geminicli.com/docs/tools/mcp-server/)
-    for configuration and server management.
+    Start `agy` and run `/mcp` to check that `gat` is connected.
+
+    <Accordion title="Configure one workspace instead">
+      Add `gat` to `mcpServers` in `.agents/mcp_config.json` at the workspace root.
+
+      ```json
+      {
+        "mcpServers": {
+          "gat": { "serverUrl": "https://getgat.dev/mcp" }
+        }
+      }
+      ```
+    </Accordion>
   </Tab>
 </Tabs>
 
-<Tip>
-  For another MCP client, add a remote HTTP server named `gat` with the URL
-  above. The settings format depends on the client.
-</Tip>
+## Test the connection
 
-## Ask about gat
+Ask your assistant:
 
-Try asking your assistant:
+> Search the gat docs for how to set up an S3 remote. Show me the commands
+> and link to the guide.
 
-- “How do I set up an S3 remote with gat?”
-- “How do I restore large files after switching branches?”
-- “How do I choose which files to push?”
-
-Ask it to use the gat documentation and link to the relevant pages so you can
-review the commands and options.
-
-## Explore the documentation
-
-<CardGroup cols={2}>
-  <Card title="Quickstart" icon="rocket" href="/quickstart">
-    Track, upload, and restore your first file.
-  </Card>
-  <Card title="Set up a remote" icon="cloud" href="/set-up-a-remote">
-    Connect object storage or a local directory.
-  </Card>
-  <Card title="Automatic sync" icon="arrows-rotate" href="/concepts/automatic-sync">
-    Restore working files after Git operations.
-  </Card>
-  <Card title="Path selection" icon="filter" href="/concepts/path-selection">
-    Choose which files to transfer and restore.
-  </Card>
-</CardGroup>
+Check that the answer links to [Set up a remote](/set-up-a-remote).
