@@ -1,56 +1,53 @@
-// Homepage illustration: switching branches restores large files from the
-// local cache. Sizes and object ids are illustrative.
+// The file size and object IDs illustrate a local cache hit.
 export const BranchSwitch = () => {
-  const branches = ["main", "experiment"];
-  const files = [
-    { path: "models/encoder.safetensors", size: "4.2 GB", main: "9f2c1a7", experiment: "c7e55d0" },
-    { path: "decoder.safetensors", size: "3.9 GB", main: "41d08be", experiment: "b03a9e4" },
-    { path: "vocab.json", size: "2 MB", main: "5a1e7f2", experiment: "5a1e7f2" },
-  ];
-  // `run` counts switches; it re-keys the changed rows to replay their animation.
-  const [{ branch, run }, setState] = useState({ branch: "main", run: 0 });
-
-  const switchTo = (next) =>
-    setState((state) =>
-      state.branch === next ? state : { branch: next, run: state.run + 1 },
-    );
+  const versions = { main: "9f2c1a7", experiment: "c7e55d0" };
+  const [selection, setSelection] = useState(null);
+  const branch = selection ?? "main";
 
   return (
     <div className="gat-home-switch">
-      <div className="gat-home-switch-control">
-        <code>git switch</code>
+      <div>
+        <h2 id="gat-home-speed" className="gat-home-heading">Built for speed</h2>
+        <p className="gat-home-note">
+          Switch branches to restore a different version of the model from the local cache.
+          No repeat download needed.
+        </p>
         <div className="gat-home-switch-toggle" role="group" aria-label="Branch">
-          {branches.map((name) => (
+          {Object.keys(versions).map((name) => (
             <button
               key={name}
               type="button"
               aria-pressed={branch === name}
-              onClick={() => switchTo(name)}
+              onClick={() => setSelection(name)}
             >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <path d="M6 3v12m0 0c0-6 12 0 12-9" />
+                <circle cx="6" cy="18" r="3" />
+                <circle cx="18" cy="5" r="3" />
+              </svg>
               {name}
             </button>
           ))}
         </div>
+        <div className="gat-home-switch-terminal">
+          <code>git switch {branch}</code>
+          <div role="status">
+            <div key={branch} className={selection ? "gat-home-switch-file is-restoring" : "gat-home-switch-file"}>
+              <span className="gat-home-switch-path">models/encoder.safetensors</span>
+              <span className="gat-home-switch-id">Version {versions[branch]}</span>
+              <span className="gat-home-switch-state">Restored from cache</span>
+            </div>
+          </div>
+        </div>
       </div>
-      <ul className="gat-home-switch-files" aria-live="polite">
-        {files.map((file, order) => {
-          const changed = file.main !== file.experiment;
-          return (
-            <li
-              key={changed ? `${file.path}-${run}` : file.path}
-              className={changed && run > 0 ? "is-restoring" : undefined}
-              style={{ "--gat-home-switch-order": order }}
-            >
-              <span className="gat-home-switch-path">{file.path}</span>
-              <span className="gat-home-switch-size">{file.size}</span>
-              <code className="gat-home-switch-oid">{file[branch]}</code>
-              <span className="gat-home-switch-state">
-                {changed ? "from cache" : "unchanged"}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+      <div className="gat-home-art" aria-hidden="true">
+        <div className="gat-home-label gat-home-label-git">
+          gat.lock<span>{branch}</span>
+        </div>
+        <div className="gat-home-label gat-home-label-storage">
+          encoder.safetensors<span>4.2 GB · {versions[branch]}</span>
+        </div>
+      </div>
     </div>
   );
 };
