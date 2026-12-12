@@ -50,27 +50,46 @@ https://getgat.dev/mcp
     </AccordionGroup>
   </Tab>
   <Tab title="Codex">
-    <Steps>
-      <Step title="Add the server">
-        Run this in your terminal.
+    The [ChatGPT desktop app and Codex CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=desktop)
+    share MCP settings on the same Codex host. Set up `gat` once using either option.
 
-        ```bash
-        codex mcp add gat --url https://getgat.dev/mcp
-        ```
+    <AccordionGroup>
+      <Accordion title="ChatGPT desktop app" defaultOpen>
+        <Steps>
+          <Step title="Add the server">
+            Open **Settings → MCP servers → Add server**. Name it `gat`,
+            choose **Streamable HTTP**, and enter `https://getgat.dev/mcp`.
+          </Step>
+          <Step title="Restart and check the connection">
+            Save the server and select **Restart**. Type `/mcp` in the
+            message box and check that `gat` is connected.
+          </Step>
+        </Steps>
+      </Accordion>
+      <Accordion title="Codex CLI">
+        <Steps>
+          <Step title="Add the server">
+            Run this in your terminal.
 
-        <Accordion title="Configure Codex manually instead">
-          Add this entry to [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp):
+            ```bash
+            codex mcp add gat --url https://getgat.dev/mcp
+            ```
 
-          ```toml
-          [mcp_servers.gat]
-          url = "https://getgat.dev/mcp"
-          ```
-        </Accordion>
-      </Step>
-      <Step title="Check the connection">
-        Start a new Codex CLI session and run `/mcp` to check that `gat` is active.
-      </Step>
-    </Steps>
+            <Accordion title="Configure Codex manually instead">
+              Add this entry to [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp):
+
+              ```toml
+              [mcp_servers.gat]
+              url = "https://getgat.dev/mcp"
+              ```
+            </Accordion>
+          </Step>
+          <Step title="Check the connection">
+            Start a new Codex CLI session and run `/mcp` to check that `gat` is active.
+          </Step>
+        </Steps>
+      </Accordion>
+    </AccordionGroup>
   </Tab>
   <Tab title="Grok">
     <AccordionGroup>
