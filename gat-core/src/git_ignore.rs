@@ -11,6 +11,12 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// The line opening the block Gat manages in `.git/info/exclude`. Every rule
+/// between it and [`MANAGED_EXCLUDE_END`] is Gat's own output.
+pub const MANAGED_EXCLUDE_BEGIN: &str = "# >>> gat >>>";
+/// The line closing the block [`MANAGED_EXCLUDE_BEGIN`] opens.
+pub const MANAGED_EXCLUDE_END: &str = "# <<< gat <<<";
+
 /// An ignore entry must be one non-negated line.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GitIgnorePatternError {

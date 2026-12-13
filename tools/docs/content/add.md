@@ -3,7 +3,8 @@ paths and <Tooltip tip="A BLAKE3 hash of the file bytes. Identical content share
 See [the file lifecycle](/concepts/how-gat-works#follow-one-file-through-a-change)
 for how this becomes a shared Git version.
 
-Ignore rules from `.gatignore` and Git apply during expansion. `--force` bypasses
+Ignore rules from `.gatignore` and Git apply during expansion, except the
+rules Gat itself writes to keep managed files out of Git. `--force` bypasses
 ignore filtering only for the requested paths. It still rejects Git-tracked files,
 mount-owned paths, unsupported file types, and Gat or Git infrastructure paths.
 As in Git, a `!` pattern cannot re-include a file beneath an ignored directory:

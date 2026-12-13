@@ -606,23 +606,20 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     pub fn sync_excludes(
         &mut self,
     ) -> Result<crate::excludes::SyncStatus, RepositoryMutationError> {
-        let synced = crate::excludes::sync_proven(
+        // Later publications edit the block now recorded, if it has an edit;
+        // a failed sync leaves none.
+        let edit = self.exclude_edit.take();
+        let (status, next_edit) = crate::excludes::sync_proven(
             self.repo,
             &mut self.session.exclude_state(),
             self.config,
-            self.exclude_edit.as_ref(),
-        );
-        // Later publications edit the block now recorded, if one is.
-        self.exclude_edit = synced
-            .as_ref()
-            .ok()
-            .and_then(|(_, identity)| *identity)
-            .map(crate::excludes::ExcludeEdit::from_baseline);
-        synced.map(|(status, _)| status).map_err(|source| {
-            RepositoryMutationError::RegenerateExcludes {
-                source: Box::new(Box::new(source).into()),
-            }
-        })
+            edit.as_ref(),
+        )
+        .map_err(|source| RepositoryMutationError::RegenerateExcludes {
+            source: Box::new(Box::new(source).into()),
+        })?;
+        self.exclude_edit = next_edit;
+        Ok(status)
     }
 }
 

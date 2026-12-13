@@ -132,9 +132,20 @@ impl Source {
 }
 
 fn path(layout: &RepositoryLayout) -> Result<PathBuf, InfoExcludeError> {
-    Ok(super::common_dir_at(layout.root_path())?
-        .join("info")
-        .join("exclude"))
+    Ok(path_in(&super::common_dir_at(layout.root_path())?))
+}
+
+/// The exclude file of the repository whose common Git directory is given.
+pub(super) fn path_in(common_dir: &Path) -> PathBuf {
+    common_dir.join("info").join("exclude")
+}
+
+/// Coherently reads the exclude file at `path`, `None` when it is absent.
+pub(super) fn read_at(path: &Path) -> Result<Option<String>, InfoExcludeError> {
+    Ok(match acquire(path)? {
+        Source::Missing => None,
+        Source::Present(observation) => Some(observation.value),
+    })
 }
 
 fn acquire(path: &Path) -> Result<Source, InfoExcludeError> {
@@ -184,12 +195,7 @@ fn source_is_current(path: &Path, source: &Source) -> bool {
 pub fn read_info_exclude(
     layout: &RepositoryLayout,
 ) -> Result<Option<InfoExcludeSnapshot>, InfoExcludeError> {
-    Ok(match acquire(&path(layout)?)? {
-        Source::Missing => None,
-        Source::Present(observation) => Some(InfoExcludeSnapshot {
-            contents: observation.value,
-        }),
-    })
+    Ok(read_at(&path(layout)?)?.map(|contents| InfoExcludeSnapshot { contents }))
 }
 
 /// Verify the recorded managed block without exposing filesystem evidence.
@@ -200,8 +206,6 @@ pub fn read_info_exclude(
 pub(crate) fn verify_info_exclude(
     layout: &RepositoryLayout,
     record: &ExcludeRecord,
-    begin: &str,
-    end: &str,
 ) -> Result<InfoExcludeVerification, InfoExcludeError> {
     let path = path(layout)?;
     if let Some(prior) = record.proof()
@@ -216,8 +220,12 @@ pub(crate) fn verify_info_exclude(
     let Source::Present(observation) = acquire(&path)? else {
         return Ok(InfoExcludeVerification(Verification::Stale));
     };
-    let identity = gat_core::managed_block::extract_body(&observation.value, begin, end)
-        .map(|body| *blake3::hash(body.as_bytes()).as_bytes());
+    let identity = gat_core::managed_block::extract_body(
+        &observation.value,
+        gat_core::git_ignore::MANAGED_EXCLUDE_BEGIN,
+        gat_core::git_ignore::MANAGED_EXCLUDE_END,
+    )
+    .map(|body| *blake3::hash(body.as_bytes()).as_bytes());
     let verification = if identity.is_some() && identity == record.block_identity() {
         Verification::Current {
             refreshed_proof: Some(observation.proof),

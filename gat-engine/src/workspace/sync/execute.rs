@@ -1097,8 +1097,8 @@ mod tests {
         .unwrap();
 
         let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains("data/a.bin"));
-        assert!(exclude.contains("other.bin"));
+        assert!(exclude.contains("/data/\n"));
+        assert!(exclude.contains("/other.bin\n"));
     }
 
     #[test]

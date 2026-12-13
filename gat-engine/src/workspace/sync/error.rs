@@ -331,6 +331,7 @@ fn classify_excludes(source: &crate::excludes::ExcludesError) -> ExcludesFailure
             ExcludesFailureKind::Configuration(scope, source.config_failure_kind())
         }
         ExcludesError::StateStore(source) => ExcludesFailureKind::State(classify_state(source)),
+        ExcludesError::TrackedDirectories(_) => ExcludesFailureKind::Repository,
         ExcludesError::Io(source) => match source {
             InfoExcludeError::OpenRepository(_) => ExcludesFailureKind::Repository,
             InfoExcludeError::Read { source, .. } | InfoExcludeError::Remove { source, .. } => {

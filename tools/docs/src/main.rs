@@ -191,11 +191,6 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
         (ConfigValueSpec::Enum { values }, ConfigDocValue::String(value))
             if values.contains(&value) =>
         {
-            if spec.path.canonical() == "cache.ingest_strategy" {
-                value
-                    .parse::<config::IngestStrategy>()
-                    .context("parse cache.ingest_strategy example")?;
-            }
             Ok(())
         }
         (
@@ -655,6 +650,7 @@ fn complete_config() -> Config {
             ]),
         },
         git: GitConfig {
+            exclude_granularity: Some(config::ExcludeGranularity::File),
             ignore_patterns: Some(vec![
                 gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors").unwrap(),
                 gat_core::git_ignore::GitIgnorePattern::parse("/artifacts/**/*.bin").unwrap(),
@@ -823,6 +819,7 @@ fn render_setting_default(key: gat_core::settings::SettingKey) -> String {
             value.to_string()
         }
         A::LockShardLevels(value) => value.get().to_string(),
+        A::GitExcludeGranularity(value) => value.as_str().to_string(),
         A::GitIgnorePatterns(value) => format!(
             "{:?}",
             value

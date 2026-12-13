@@ -5,16 +5,63 @@
 //! The rendered block contains, in order:
 //! 1. `git.ignore_patterns` -- user-configured, written verbatim, in
 //!    configured order.
-//! 2. Exact per-file rules -- one per `gat.lock` entry, except for a file
-//!    already covered by (1), so that adding a broad pattern (e.g. a
-//!    directory pattern for a large Gat-only tree) never leaves a
-//!    redundant exact rule behind.
+//! 2. One rule per `gat.lock` entry that (1) does not already cover, as
+//!    broad as `git.exclude_granularity` allows ([`PathRules`]).
 //!
-//! By default (`git.ignore_patterns` empty) every Gat-tracked path without
-//! LF gets its own exact exclude rule -- deterministic and safe, since it can
-//! never accidentally hide an unrelated untracked file. Patterns are an
-//! opt-in, hand-authored optimization for users who want broader coverage
-//! (e.g. a large, homogeneous directory) instead of one rule per file.
+//! Git matches every untracked path against every rule, so a rule per file
+//! costs Git time quadratic in the tracked path count. A directory rule
+//! covers every path below it at once, but hides whatever else is untracked
+//! there, so it is written only for a directory Git tracks nothing in.
+
+/// How a desired path that no configured pattern covers is excluded.
+pub(super) enum PathRules {
+    /// An exact rule per path.
+    File,
+    /// One rule for the highest directory above a path that Git tracks
+    /// nothing in; an exact rule where every directory above it holds a
+    /// tracked path.
+    Directory(gat_io::GitTrackedDirectories),
+}
+
+impl PathRules {
+    /// The rules `cfg` asks for when each stands for exactly one desired
+    /// path, so a change to the desired set is the same change to the rules.
+    /// Only those are known without observing Git.
+    pub fn per_path(cfg: &gat_core::config::Config) -> Option<Self> {
+        match cfg.git.exclude_granularity() {
+            gat_core::config::ExcludeGranularity::File => Some(Self::File),
+            gat_core::config::ExcludeGranularity::Directory => None,
+        }
+    }
+
+    /// The directory whose rule excludes `path`, if a directory rule may.
+    pub fn directory_of<'path>(&self, path: &'path str) -> Option<&'path str> {
+        let Self::Directory(tracked) = self else {
+            return None;
+        };
+        // Tracked directories are closed under ancestry, so the first
+        // untracked ancestor from the root is the highest one.
+        path.match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .find(|directory| !tracked.contains(directory))
+    }
+
+    /// Whether these are [`Self::per_path`] rules.
+    pub const fn is_per_path(&self) -> bool {
+        matches!(self, Self::File)
+    }
+
+    /// Fold everything that decides [`Self::directory_of`] into `hasher`.
+    pub fn fingerprint_into(&self, hasher: &mut blake3::Hasher) {
+        match self {
+            Self::File => hasher.update(b"file\0"),
+            Self::Directory(tracked) => {
+                tracked.fingerprint_into(hasher.update(b"directory\0"));
+                hasher
+            }
+        };
+    }
+}
 
 /// Proven literal-directory coverage plus the unchanged Git-ignore matcher
 /// for patterns whose syntax cannot safely be translated to lexical ranges.
@@ -89,6 +136,55 @@ mod tests {
         raw.iter()
             .map(|p| GitIgnorePattern::parse(*p).unwrap())
             .collect()
+    }
+
+    fn directory_rules(tracked: &[&str]) -> PathRules {
+        PathRules::Directory(gat_io::GitTrackedDirectories::of(
+            tracked.iter().map(|path| path.as_bytes()),
+        ))
+    }
+
+    #[test]
+    fn directory_rule_is_the_highest_directory_git_tracks_nothing_in() {
+        let rules = directory_rules(&["README.md", "src/main.rs", "data/README.md", "a/b/c/x"]);
+        for (path, directory) in [
+            ("assets/model.bin", Some("assets")),
+            ("assets/deep/er/model.bin", Some("assets")),
+            ("data/raw/model.bin", Some("data/raw")),
+            ("data/raw/deep/model.bin", Some("data/raw")),
+            ("a/b/c/d/model.bin", Some("a/b/c/d")),
+            ("a/b/sibling/model.bin", Some("a/b/sibling")),
+            ("data0/model.bin", Some("data0")),
+            ("data/model.bin", None),
+            ("src/model.bin", None),
+            ("a/b/c/model.bin", None),
+            ("model.bin", None),
+        ] {
+            assert_eq!(rules.directory_of(path), directory, "{path}");
+            assert_eq!(PathRules::File.directory_of(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_file_rules_are_per_path() {
+        assert!(PathRules::File.is_per_path());
+        assert!(!directory_rules(&[]).is_per_path());
+    }
+
+    #[test]
+    fn fingerprint_separates_granularities_and_tracked_directories() {
+        let fingerprint = |rules: &PathRules| {
+            let mut hasher = blake3::Hasher::new();
+            rules.fingerprint_into(&mut hasher);
+            *hasher.finalize().as_bytes()
+        };
+        let untracked = fingerprint(&directory_rules(&[]));
+        assert_ne!(fingerprint(&PathRules::File), untracked);
+        assert_ne!(fingerprint(&directory_rules(&["src/x"])), untracked);
+        assert_eq!(
+            fingerprint(&directory_rules(&["src/x"])),
+            fingerprint(&directory_rules(&["src/y", "top"]))
+        );
     }
 
     #[test]

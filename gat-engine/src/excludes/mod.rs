@@ -1,6 +1,7 @@
-//! Managed Git exclusions derived from desired paths and explicit ignore
-//! patterns. Sync and mutations maintain one marked `.git/info/exclude`
-//! block; unchanged inputs and a valid output proof avoid regeneration.
+//! Managed Git exclusions derived from desired paths, explicit ignore
+//! patterns, and -- for directory rules -- the directories Git tracks paths
+//! in. Sync and mutations maintain one marked `.git/info/exclude` block;
+//! unchanged inputs and a valid output proof avoid regeneration.
 
 use crate::repository::Repository as Repo;
 use gat_core::lock::Lock;
@@ -15,8 +16,7 @@ mod error;
 pub use error::ExcludesError;
 use error::Result;
 
-const BEGIN: &str = "# >>> gat >>>";
-const END: &str = "# <<< gat <<<";
+use gat_core::git_ignore::{MANAGED_EXCLUDE_BEGIN as BEGIN, MANAGED_EXCLUDE_END as END};
 
 /// Whether `sync` changed `.git/info/exclude`, and how many paths are now
 /// managed there, for a `uv sync`-style status line after every command.
@@ -27,16 +27,15 @@ pub struct SyncStatus {
 }
 
 /// Regenerate the gat-managed block in `.git/info/exclude` from the
-/// on-disk `gat.lock` and `git.ignore_patterns`. By default every `gat.lock` entry gets its
-/// own exact rule except paths containing LF, which Git cannot express
-/// exactly and which are recorded as comments instead;
-/// a `git.ignore_patterns` entry (opt-in, hand-authored) can cover a
-/// whole directory or glob at once, in which case any tracked file it
-/// already covers doesn't also get a redundant exact rule. Anything
-/// outside the marker lines is left untouched. No-op write if nothing
-/// changed. Pass `dry_run: true` (from `gat sync --dry-run`) to compute
-/// and report what would change without touching `.git/info/exclude` at
-/// all.
+/// on-disk `gat.lock`, `git.ignore_patterns`, and `git.exclude_granularity`.
+/// A `git.ignore_patterns` entry (hand-authored) is written verbatim; every
+/// `gat.lock` entry it leaves uncovered gets the broadest rule the
+/// granularity allows (see [`compact::PathRules`]). A path containing LF
+/// has no exact rule, which Git cannot express, and is recorded as a
+/// comment instead. Anything outside the marker lines is left untouched.
+/// No-op write if nothing changed. Pass `dry_run: true` (from
+/// `gat sync --dry-run`) to compute and report what would change without
+/// touching `.git/info/exclude` at all.
 pub fn sync(repo: &Repo, dry_run: bool) -> Result<SyncStatus> {
     // Justified full read: the managed exclude block names every
     // tracked path, so this operation's *result* is the full desired state.
@@ -46,21 +45,32 @@ pub fn sync(repo: &Repo, dry_run: bool) -> Result<SyncStatus> {
     sync_from_lock(repo, &lock, dry_run)
 }
 
+/// How `repo`'s uncovered desired paths become rules under `cfg`. Only
+/// directory rules observe Git: exact rules never read its index.
+fn path_rules(repo: &Repo, cfg: &gat_core::config::Config) -> Result<compact::PathRules> {
+    Ok(match compact::PathRules::per_path(cfg) {
+        Some(rules) => rules,
+        None => compact::PathRules::Directory(gat_io::GitTrackedDirectories::read(repo.layout())?),
+    })
+}
+
 /// Combine a desired-lock-set fingerprint (see
-/// [`gat_io::StateStore::desired_fingerprint`])
-/// with `git.ignore_patterns` into the single fingerprint that decides
+/// [`gat_io::StateStore::desired_fingerprint`]) with `rules` and
+/// `git.ignore_patterns` into the single fingerprint that decides
 /// whether the gat-managed `.git/info/exclude` block needs regenerating.
 /// Any input that can change what [`sync_from_lock`] would write (the
-/// desired lock set's content identity, or the configured exclude
-/// patterns) must be folded in here so an unchanged fingerprint really
-/// does mean an unchanged managed block.
-pub(crate) fn fingerprint(
+/// desired lock set's content identity, how its paths become rules, or the
+/// configured exclude patterns) must be folded in here so an unchanged
+/// fingerprint really does mean an unchanged managed block.
+fn fingerprint(
     desired_fingerprint: &[u8; 32],
+    rules: &compact::PathRules,
     ignore_patterns: &[gat_core::git_ignore::GitIgnorePattern],
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gat-excludes-v5\0");
+    hasher.update(b"gat-excludes-v6\0");
     hasher.update(desired_fingerprint);
+    rules.fingerprint_into(&mut hasher);
     for pattern in ignore_patterns {
         // Patterns can contain NUL; a delimiter alone cannot frame the list.
         hasher.update(&(pattern.as_str().len() as u64).to_le_bytes());
@@ -88,11 +98,12 @@ pub(crate) fn sync_from_lock_with_config(
     dry_run: bool,
     cfg: &gat_core::config::Config,
 ) -> Result<SyncStatus> {
+    let rules = path_rules(repo, cfg)?;
     let plan = compact::IgnoreCoveragePlan::new(cfg.git.effective_ignore_patterns());
     let mut body = ExcludeBody::new(cfg);
     for entry in &lock.entries {
         if !plan.covers(&entry.path) {
-            body.push_path(entry.path.as_str());
+            body.push_path(&rules, entry.path.as_str());
         }
     }
     Ok(render_with_proof(repo, body.finish(), dry_run)?.0)
@@ -126,7 +137,7 @@ pub(crate) fn sync_from_store_with_config(
     dry_run: bool,
     cfg: &gat_core::config::Config,
 ) -> Result<SyncStatus> {
-    let body = body_from_paths(cfg, |excluded, visit| {
+    let body = body_from_paths(cfg, &path_rules(repo, cfg)?, |excluded, visit| {
         store.visit_desired_paths_excluding(excluded, visit)
     })?;
     Ok(render_with_proof(repo, body.finish(), dry_run)?.0)
@@ -137,6 +148,7 @@ pub(crate) fn sync_from_store_with_config(
 /// Path order almost always is rule order, so normalization rarely sorts.
 fn body_from_paths(
     cfg: &gat_core::config::Config,
+    rules: &compact::PathRules,
     visit_paths: impl FnOnce(
         &gat_io::DesiredPathExclusions,
         &mut dyn FnMut(&gat_core::lexical_path::GatPath) -> Result<()>,
@@ -146,7 +158,7 @@ fn body_from_paths(
     let mut body = ExcludeBody::new(cfg);
     visit_paths(&plan.excluded, &mut |path| {
         if !plan.residual_matches(path) {
-            body.push_path(path.as_str());
+            body.push_path(rules, path.as_str());
         }
         Ok(())
     })?;
@@ -160,18 +172,22 @@ struct RenderedBlock {
 }
 
 /// Builds the canonical managed block: configured patterns verbatim, then
-/// one line per uncovered desired path (an exact rule, or a comment for an
-/// LF path), sorted bytewise and unique. Every rule here excludes, so line
-/// order has no Git meaning; the canonical order lets a mutation edit the
-/// block line by line ([`apply_delta`]) with the same result as a render.
+/// the line of each uncovered desired path (its directory's rule, an exact
+/// rule, or a comment for an LF path), sorted bytewise and unique. Every
+/// rule here excludes, so line order has no Git meaning; the canonical order
+/// lets a mutation edit a block of per-path rules line by line
+/// ([`apply_delta`]) with the same result as a render.
 struct ExcludeBody {
     body: String,
     patterns: usize,
     rules_start: usize,
     last_line: usize,
-    /// Exact rules among the lines after the patterns.
+    /// Rules among the lines after the patterns.
     rules: usize,
     canonical: bool,
+    /// The directory, up to and including its closing `/`, that the rule
+    /// written for the last path names; empty when that rule names the path.
+    covered: String,
 }
 
 impl ExcludeBody {
@@ -193,18 +209,28 @@ impl ExcludeBody {
             patterns: patterns.len(),
             rules: 0,
             canonical: true,
+            covered: String::new(),
         }
     }
 
-    fn push_path(&mut self, path: &str) {
-        let start = self.body.len();
-        render_path_line(&mut self.body, path);
-        self.end_line(start);
-        if self.canonical && start > self.rules_start {
-            let previous = &self.body[self.last_line..start - 1];
-            let current = &self.body[start..self.body.len() - 1];
-            self.canonical = previous < current;
+    fn push_path(&mut self, rules: &compact::PathRules, path: &str) {
+        // Paths arrive sorted, so the paths one directory rule covers arrive
+        // together and all but the first need no look at `rules`. `finish`
+        // drops the duplicate lines of paths that arrive in any other order.
+        if !self.covered.is_empty() && path.starts_with(&self.covered) {
+            return;
         }
+        let start = self.body.len();
+        self.covered.clear();
+        if let Some(directory) = render_path_line(&mut self.body, rules, path) {
+            self.covered.push_str(directory);
+            self.covered.push('/');
+        }
+        if start > self.rules_start {
+            let previous = &self.body[self.last_line..start - 1];
+            self.canonical &= previous < &self.body[start..];
+        }
+        self.end_line(start);
         self.last_line = start;
     }
 
@@ -243,16 +269,32 @@ impl ExcludeBody {
     }
 }
 
-/// One managed-block line for `path`: exact rules start with `/`, the
+/// The managed-block line excluding `path`: a rule starts with `/` and names
+/// either the directory `rules` chose (ending in `/`) or `path` itself; the
 /// comment Git needs instead for an LF path starts with `#`. Distinct paths
-/// render distinct lines.
-fn render_path_line(out: &mut String, path: &str) {
-    if path.contains('\n') {
-        out.push_str("# No exact Git exclusion for LF path: ");
-        append_quoted_path(out, path);
-    } else {
-        append_exact_exclude_pattern(out, path);
+/// render distinct lines unless one directory rule covers them. Returns the
+/// directory a rule was written for.
+fn render_path_line<'path>(
+    out: &mut String,
+    rules: &compact::PathRules,
+    path: &'path str,
+) -> Option<&'path str> {
+    // A line cannot name an LF directory, and every rule below it has LF too.
+    let directory = rules
+        .directory_of(path)
+        .filter(|directory| !directory.contains('\n'));
+    match directory {
+        Some(directory) => {
+            append_exact_exclude_pattern(out, directory);
+            out.push('/');
+        }
+        None if path.contains('\n') => {
+            out.push_str("# No exact Git exclusion for LF path: ");
+            append_quoted_path(out, path);
+        }
+        None => append_exact_exclude_pattern(out, path),
     }
+    directory
 }
 
 /// Quote `path` on one line: `\` and `"` are backslash-escaped and control
@@ -282,6 +324,10 @@ fn append_quoted_path(out: &mut String, path: &str) {
 /// block recorded for the desired state the mutation started from, and how
 /// that state has changed since. The current desired set is
 /// `(baseline set - removed) | inserted`, with the two disjoint.
+///
+/// Only a block of per-path rules ([`compact::PathRules::per_path`]) has an
+/// edit: a directory rule stays until the last path below it goes, which no
+/// delta records, so that block is always rendered.
 #[derive(Debug)]
 pub(crate) struct ExcludeEdit {
     baseline: [u8; 32],
@@ -306,7 +352,8 @@ impl ExcludeEdit {
         desired: std::result::Result<[u8; 32], E>,
         record: impl FnOnce() -> std::result::Result<(Option<[u8; 32]>, Option<[u8; 32]>), E>,
     ) -> Option<Self> {
-        let expected = fingerprint(&desired.ok()?, cfg.git.effective_ignore_patterns());
+        let rules = compact::PathRules::per_path(cfg)?;
+        let expected = fingerprint(&desired.ok()?, &rules, cfg.git.effective_ignore_patterns());
         let (recorded, identity) = record().ok()?;
         identity
             .filter(|_| recorded == Some(expected))
@@ -314,7 +361,7 @@ impl ExcludeEdit {
     }
 
     /// An edit of the block identified by `baseline`, with nothing changed yet.
-    pub const fn from_baseline(baseline: [u8; 32]) -> Self {
+    const fn from_baseline(baseline: [u8; 32]) -> Self {
         Self {
             baseline,
             inserted: std::collections::BTreeSet::new(),
@@ -450,7 +497,7 @@ fn publish_edit(
         let mut lines: Vec<String> = paths
             .map(|path| {
                 let mut line = String::new();
-                render_path_line(&mut line, path.as_str());
+                render_path_line(&mut line, &compact::PathRules::File, path.as_str());
                 line
             })
             .collect();
@@ -529,8 +576,9 @@ pub fn remove_managed_block(repo: &Repo) -> Result<bool> {
     Ok(update.changed())
 }
 
-/// Combine `store`'s desired-lock-set fingerprint with `git.ignore_patterns`,
-/// then decide whether `.git/info/exclude`'s gat-managed block still needs
+/// Combine `store`'s desired-lock-set fingerprint with `git.ignore_patterns`
+/// and how `git.exclude_granularity` turns paths into rules, then decide
+/// whether `.git/info/exclude`'s gat-managed block still needs
 /// regenerating -- the one coordinator both `Validation::TrustState` and
 /// `Validation::Validate` call, so a warm default validated sync gets the
 /// same "prove nothing
@@ -540,7 +588,7 @@ pub fn remove_managed_block(repo: &Repo) -> Result<bool> {
 /// Three tiers, cheapest first:
 /// 1. **Proof hit**: the recorded fingerprint still matches and a stat of
 ///    the current output file exactly matches the
-///    recorded stat proof -- unchanged, zero file reads.
+///    recorded stat proof -- unchanged, the output file is never read.
 /// 2. **Proof miss, inputs unchanged**: the recorded fingerprint still
 ///    matches but the stat proof didn't confirm (moved or never minted)
 ///    -- read the file exactly once through the shared coherent-
@@ -554,6 +602,9 @@ pub fn remove_managed_block(repo: &Repo) -> Result<bool> {
 ///    preserving every other line, then mint a fresh proof from one
 ///    post-write observation and record the new fingerprint/count/block
 ///    identity/proof.
+///
+/// Directory rules depend on the directories Git tracks paths in, so their
+/// fingerprint reads the Git index once, ahead of every tier.
 pub(crate) fn sync_from_store_fast_path(
     repo: &Repo,
     store: &mut StateStore,
@@ -564,28 +615,35 @@ pub(crate) fn sync_from_store_fast_path(
 
 /// The three-tier coordinator described on [`sync_from_store_fast_path`],
 /// shared by sync and every repository mutation. A mutation's `edit`
-/// replaces the tier-3 render when it applies. Also returns the identity of
-/// the block now recorded, when one is.
+/// replaces the tier-3 render when it applies. Also returns the edit later
+/// publications may extend: one of the block now recorded, when it has one.
 pub(crate) fn sync_proven(
     repo: &Repo,
     state: &mut gat_io::ExcludeState<'_>,
     cfg: &gat_core::config::Config,
     edit: Option<&ExcludeEdit>,
-) -> Result<(SyncStatus, Option<[u8; 32]>)> {
+) -> Result<(SyncStatus, Option<ExcludeEdit>)> {
+    let rules = path_rules(repo, cfg)?;
+    let next_edit = |block_identity: Option<[u8; 32]>| {
+        block_identity
+            .filter(|_| rules.is_per_path())
+            .map(ExcludeEdit::from_baseline)
+    };
     let expected_fingerprint = fingerprint(
         &state.desired_fingerprint()?,
+        &rules,
         cfg.git.effective_ignore_patterns(),
     );
     let record = state.exclude_record()?;
     if record.fingerprint() == Some(expected_fingerprint) {
-        let verification = record.verify_info_exclude(repo.layout(), BEGIN, END)?;
+        let verification = record.verify_info_exclude(repo.layout())?;
         if verification.is_current() {
             state.refresh_exclude_verification(verification)?;
             let status = SyncStatus {
                 changed: false,
                 count: record.count(),
             };
-            return Ok((status, record.block_identity()));
+            return Ok((status, next_edit(record.block_identity())));
         }
     }
 
@@ -602,13 +660,13 @@ pub(crate) fn sync_proven(
         // any bytes outside gat's markers. The rebuilt block's identity and
         // (when a write happened) its write proof come straight back from
         // `render_with_proof`, without re-reading the file.
-        let body = body_from_paths(cfg, |excluded, visit| {
+        let body = body_from_paths(cfg, &rules, |excluded, visit| {
             state.visit_desired_paths::<ExcludesError>(excluded, visit)
         })?;
         render_with_proof(repo, body.finish(), false)?
     };
     state.record_exclude_output(expected_fingerprint, status.count, block_identity, update)?;
-    Ok((status, Some(block_identity)))
+    Ok((status, next_edit(Some(block_identity))))
 }
 
 #[cfg(test)]
@@ -660,6 +718,7 @@ mod tests {
     use super::*;
     use crate::test_harness::git_repo;
     use crate::workspace::sync::desired_index;
+    use gat_core::config::ExcludeGranularity;
     use gat_core::selection::DesiredScope;
     use gat_io::StateStore;
 
@@ -750,8 +809,16 @@ mod tests {
         let second = repo.load_config().unwrap();
         let desired = store.desired_fingerprint().unwrap();
         assert_ne!(
-            fingerprint(&desired, first.git.effective_ignore_patterns()),
-            fingerprint(&desired, second.git.effective_ignore_patterns()),
+            fingerprint(
+                &desired,
+                &compact::PathRules::File,
+                first.git.effective_ignore_patterns()
+            ),
+            fingerprint(
+                &desired,
+                &compact::PathRules::File,
+                second.git.effective_ignore_patterns()
+            ),
         );
         let status = sync_from_store_fast_path(&repo, &mut store, &second).unwrap();
         assert!(status.changed);
@@ -772,6 +839,7 @@ mod tests {
     fn pruned_store_and_lock_render_like_the_original_matcher() {
         let tmp = git_repo();
         let repo = crate::test_harness::repository(tmp.path());
+        set_granularity(&repo, ExcludeGranularity::File);
         let mut lock = Lock::default();
         for path in [
             "data/a",
@@ -816,7 +884,7 @@ mod tests {
             exact.dedup();
             let mut body = ExcludeBody::new(&cfg);
             for path in exact {
-                body.push_path(path);
+                body.push_path(&compact::PathRules::File, path);
             }
             let expected_count = render_with_proof(&repo, body.finish(), false)
                 .unwrap()
@@ -905,6 +973,7 @@ mod tests {
     fn literal_metacharacter_directory_is_ignored_via_git_semantics() {
         let tmp = git_repo();
         let repo = crate::test_harness::repository(tmp.path());
+        set_granularity(&repo, ExcludeGranularity::File);
         let mut lock = Lock::default();
         insert(&mut lock, "data/[foo]/model.bin", 'a');
         repo.publish_lock_fixture(&lock).unwrap();
@@ -924,6 +993,7 @@ mod tests {
     fn literal_metacharacter_filename_is_ignored_without_wildcarding_to_siblings() {
         let tmp = git_repo();
         let repo = crate::test_harness::repository(tmp.path());
+        set_granularity(&repo, ExcludeGranularity::File);
         let mut lock = Lock::default();
         insert(&mut lock, "data/model?.bin", 'a');
         insert(&mut lock, "data/file[1].bin", 'b');
@@ -938,6 +1008,203 @@ mod tests {
         // plain Git-ignore syntax -- neither must wildcard to a sibling.
         assert!(!is_ignored(&text, "data/modelx.bin"));
         assert!(!is_ignored(&text, "data/file1.bin"));
+    }
+
+    fn set_granularity(repo: &Repo, granularity: ExcludeGranularity) {
+        let mut cfg = repo.load_config().unwrap();
+        cfg.git.exclude_granularity = Some(granularity);
+        repo.save_config(&cfg).unwrap();
+    }
+
+    /// Makes Git track an empty file at `path`, ignored or not.
+    fn git_track(root: &Path, path: &str) {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        test_support_git::run_git(root, &["add", "--force", "--", path]);
+    }
+
+    /// The lines of the managed block currently in `.git/info/exclude`.
+    fn managed_block(root: &Path) -> String {
+        let text = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        gat_core::managed_block::extract_body(&text, BEGIN, END)
+            .unwrap()
+            .to_owned()
+    }
+
+    fn lock_of(paths: &[&str]) -> Lock {
+        let mut lock = Lock::default();
+        for path in paths {
+            insert(&mut lock, path, 'a');
+        }
+        lock
+    }
+
+    const MIXED_TREE: [&str; 6] = [
+        "data/raw/a.bin",
+        "data/raw/deep/b.bin",
+        "models/c.bin",
+        "src/weights.bin",
+        "src/assets/d.bin",
+        "top.bin",
+    ];
+
+    /// By default one rule covers each highest directory Git tracks nothing
+    /// in, and only a path sharing every directory above it with Git-tracked
+    /// files keeps an exact rule.
+    #[test]
+    fn default_writes_one_rule_per_directory_git_tracks_nothing_in() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        git_track(tmp.path(), "src/main.rs");
+        git_track(tmp.path(), "data/README.md");
+        repo.publish_lock_fixture(&lock_of(&MIXED_TREE)).unwrap();
+
+        let status = sync(&repo, false).unwrap();
+
+        assert_eq!(
+            managed_block(tmp.path()),
+            "/data/raw/\n/models/\n/src/assets/\n/src/weights.bin\n/top.bin\n"
+        );
+        assert_eq!(status.count, 5);
+        let block = managed_block(tmp.path());
+        for path in MIXED_TREE {
+            assert!(is_ignored(&block, path), "{path}");
+        }
+        for visible in ["src/new.rs", "data/NOTES.md", "new.txt", "models.bin"] {
+            assert!(!is_ignored(&block, visible), "{visible}");
+        }
+    }
+
+    #[test]
+    fn file_granularity_writes_an_exact_rule_per_path() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        set_granularity(&repo, ExcludeGranularity::File);
+        repo.publish_lock_fixture(&lock_of(&MIXED_TREE)).unwrap();
+
+        let status = sync(&repo, false).unwrap();
+
+        let block = managed_block(tmp.path());
+        let mut exact = MIXED_TREE.map(|path| format!("/{path}"));
+        exact.sort_unstable();
+        assert_eq!(block.lines().collect::<Vec<_>>(), exact);
+        assert_eq!(status.count, MIXED_TREE.len());
+        assert!(!is_ignored(&block, "models/unrelated.txt"));
+    }
+
+    /// Once Git tracks a file below a directory rule, the proof of that rule
+    /// is stale: the next sync narrows it without any change to `gat.lock`.
+    #[test]
+    fn tracking_a_file_below_a_directory_rule_narrows_it_on_the_next_sync() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let cfg = repo.load_config().unwrap();
+        let mut store = store_with_lock(&repo, &lock_of(&MIXED_TREE));
+        sync_from_store_fast_path(&repo, &mut store, &cfg).unwrap();
+        assert_eq!(
+            managed_block(tmp.path()),
+            "/data/\n/models/\n/src/\n/top.bin\n"
+        );
+        assert!(
+            !sync_from_store_fast_path(&repo, &mut store, &cfg)
+                .unwrap()
+                .changed
+        );
+
+        git_track(tmp.path(), "data/raw/README.md");
+        let status = sync_from_store_fast_path(&repo, &mut store, &cfg).unwrap();
+        assert!(status.changed);
+        assert_eq!(
+            managed_block(tmp.path()),
+            "/data/raw/a.bin\n/data/raw/deep/\n/models/\n/src/\n/top.bin\n"
+        );
+
+        // A tracked file in an already tracked directory changes nothing, and
+        // the block is proven current without being read.
+        git_track(tmp.path(), "data/raw/CHANGELOG.md");
+        let reads = gat_io::git_info_exclude_test_support::content_read_count();
+        assert!(
+            !sync_from_store_fast_path(&repo, &mut store, &cfg)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            gat_io::git_info_exclude_test_support::content_read_count(),
+            reads
+        );
+    }
+
+    /// Changing the granularity alone regenerates the block both ways.
+    #[test]
+    fn sync_regenerates_excludes_after_the_granularity_changes_alone() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut store = store_with_lock(&repo, &lock_of(&["data/a.bin", "data/b.bin"]));
+        let directory = repo.load_config().unwrap();
+        sync_from_store_fast_path(&repo, &mut store, &directory).unwrap();
+        assert_eq!(managed_block(tmp.path()), "/data/\n");
+
+        set_granularity(&repo, ExcludeGranularity::File);
+        let file = repo.load_config().unwrap();
+        assert!(
+            sync_from_store_fast_path(&repo, &mut store, &file)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(managed_block(tmp.path()), "/data/a.bin\n/data/b.bin\n");
+
+        assert!(
+            sync_from_store_fast_path(&repo, &mut store, &directory)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(managed_block(tmp.path()), "/data/\n");
+    }
+
+    /// A directory rule also covers an LF path, which has no exact rule. An
+    /// LF directory has no rule of its own, so its paths fall back to one
+    /// each.
+    #[test]
+    fn directory_rules_cover_lf_paths_but_never_name_an_lf_directory() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let lock = lock_of(&["data/odd\nname", "odd\ndir/a.bin", "glob*dir /b.bin"]);
+        repo.publish_lock_fixture(&lock).unwrap();
+
+        let status = sync(&repo, false).unwrap();
+
+        assert_eq!(
+            managed_block(tmp.path()),
+            "# No exact Git exclusion for LF path: \"odd\\x0adir/a.bin\"\n\
+             /data/\n\
+             /glob\\*dir\\ /\n"
+        );
+        assert_eq!(status.count, 2);
+        let block = managed_block(tmp.path());
+        assert!(is_ignored(&block, "data/odd\nname"));
+        assert!(is_ignored(&block, "glob*dir /b.bin"));
+        assert!(!is_ignored(&block, "globXdir /b.bin"));
+    }
+
+    /// The streamed store render and the lock render agree on directory
+    /// rules, whatever order the lock's entries are in.
+    #[test]
+    fn sync_from_store_matches_sync_from_lock_with_directory_rules() {
+        let tmp = git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        git_track(tmp.path(), "src/main.rs");
+        let mut lock = lock_of(&MIXED_TREE);
+        lock.entries.reverse();
+        let store = store_with_lock(&repo, &lock);
+
+        sync_from_lock(&repo, &lock, false).unwrap();
+        let from_lock = managed_block(tmp.path());
+        assert!(!sync_from_store(&repo, &store, true).unwrap().changed);
+        assert_eq!(
+            from_lock,
+            "/data/\n/models/\n/src/assets/\n/src/weights.bin\n/top.bin\n"
+        );
     }
 
     #[test]
@@ -1391,7 +1658,7 @@ mod tests {
         let plan = compact::IgnoreCoveragePlan::new(cfg.git.effective_ignore_patterns());
         let mut body = ExcludeBody::new(cfg);
         for path in paths.iter().filter(|path| !plan.covers(path)) {
-            body.push_path(path.as_str());
+            body.push_path(&compact::PathRules::File, path.as_str());
         }
         body.finish()
     }
@@ -1477,7 +1744,7 @@ mod tests {
                     .into_iter()
                     .map(|path| {
                         let mut line = String::new();
-                        render_path_line(&mut line, path.as_str());
+                        render_path_line(&mut line, &compact::PathRules::File, path.as_str());
                         line
                     })
                     .collect();
@@ -1518,7 +1785,7 @@ mod tests {
     #[test]
     fn lf_path_comment_escapes_controls_quotes_and_backslashes() {
         let mut line = String::new();
-        render_path_line(&mut line, "a\n\"b\\\r\t\u{7f}é");
+        render_path_line(&mut line, &compact::PathRules::File, "a\n\"b\\\r\t\u{7f}é");
         assert_eq!(
             line,
             r#"# No exact Git exclusion for LF path: "a\x0a\"b\\\x0d\x09\x7fé""#
@@ -1529,9 +1796,14 @@ mod tests {
     /// block to edit; it never fails the mutation that asked.
     #[test]
     fn unreadable_exclude_record_means_no_edit_baseline() {
-        let cfg = gat_core::config::Config::default();
+        let mut cfg = gat_core::config::Config::default();
+        cfg.git.exclude_granularity = Some(ExcludeGranularity::File);
         let desired = [7; 32];
-        let expected = fingerprint(&desired, cfg.git.effective_ignore_patterns());
+        let expected = fingerprint(
+            &desired,
+            &compact::PathRules::File,
+            cfg.git.effective_ignore_patterns(),
+        );
         let identity = [9; 32];
         let recorded = || Ok::<_, ()>((Some(expected), Some(identity)));
         assert!(ExcludeEdit::recorded(&cfg, Err(()), recorded).is_none());
@@ -1543,6 +1815,11 @@ mod tests {
         assert_eq!(
             ExcludeEdit::recorded(&cfg, Ok(desired), recorded).map(|edit| edit.baseline),
             Some(identity)
+        );
+        cfg.git.exclude_granularity = Some(ExcludeGranularity::Directory);
+        assert!(
+            ExcludeEdit::recorded(&cfg, Ok(desired), recorded).is_none(),
+            "a block of directory rules has no edit"
         );
     }
 
@@ -1632,16 +1909,24 @@ mod tests {
     /// published block must equal both a full render of the resulting lock
     /// and the SQL-pruned tier-3 render of the refreshed store; the next sync
     /// must prove it current from a stat; and the edit path, not the full
-    /// render, must have published it exactly when `edits` says so.
+    /// render, must have published it exactly when `edits` says so and the
+    /// granularity has per-path rules.
     fn assert_mutation_renders(seed: &[&str], baseline: Baseline, edits: bool, mutate: &Mutate) {
-        for shard_levels in [0, 1] {
+        let shapes = [0, 1].into_iter().flat_map(|shard_levels| {
+            ExcludeGranularity::ALL.map(|granularity| (shard_levels, granularity))
+        });
+        for (shard_levels, granularity) in shapes {
+            // Only per-path rules can be edited; directory rules render.
+            let edits = edits && granularity == ExcludeGranularity::File;
             for patterns in [&[][..], &["/dir/", "*.txt"][..]] {
-                let case = format!("{seed:?} {shard_levels} {patterns:?} {baseline:?}");
+                let case =
+                    format!("{seed:?} {shard_levels} {granularity} {patterns:?} {baseline:?}");
                 let tmp = git_repo();
                 let repo = crate::test_harness::repository(tmp.path());
                 let mut cfg = repo.load_config().unwrap();
                 cfg.lock.shard_levels =
                     Some(gat_core::lock::LockShardLevels::new(shard_levels).unwrap());
+                cfg.git.exclude_granularity = Some(granularity);
                 repo.save_config(&cfg).unwrap();
                 set_ignore_patterns(&repo, patterns);
                 let cfg = repo.load_config().unwrap();
@@ -1692,6 +1977,7 @@ mod tests {
                 let record = store.exclude_record().unwrap();
                 let expected = fingerprint(
                     &store.desired_fingerprint().unwrap(),
+                    &path_rules(&repo, &cfg).unwrap(),
                     cfg.git.effective_ignore_patterns(),
                 );
                 assert_eq!(record.fingerprint(), Some(expected), "{case}: recorded");
@@ -1824,7 +2110,8 @@ mod tests {
                 .unwrap();
             mutation.publish_removals(&[path("y.bin")], &[]).unwrap();
             mutation.sync_excludes().unwrap();
-            assert_eq!(edits_published() - edits, 1);
+            let editable = cfg.git.exclude_granularity() == ExcludeGranularity::File;
+            assert_eq!(edits_published() - edits, usize::from(editable));
             // Leave the counter as the full render alone would.
             EDITS_PUBLISHED.with(|count| count.set(edits));
         });
@@ -1837,6 +2124,7 @@ mod tests {
     fn single_path_mutation_edits_the_recorded_block() {
         let tmp = git_repo();
         let repo = crate::test_harness::repository(tmp.path());
+        set_granularity(&repo, ExcludeGranularity::File);
         let cfg = repo.load_config().unwrap();
         let mut lock = Lock::default();
         for path in ["a[1].bin", "dir/b.bin"] {
@@ -1853,6 +2141,7 @@ mod tests {
         .unwrap();
         let recorded = fingerprint(
             &store.desired_fingerprint().unwrap(),
+            &compact::PathRules::File,
             cfg.git.effective_ignore_patterns(),
         );
         store

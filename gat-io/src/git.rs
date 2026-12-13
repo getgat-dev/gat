@@ -19,6 +19,7 @@ mod history;
 mod integration;
 mod location;
 mod lock_snapshot;
+mod tracked;
 
 pub use discovery::{
     AddExclusion, AddExclusionReason, GatIgnore, GatIgnoreError, GitDiscovery, GitDiscoveryError,
@@ -43,6 +44,7 @@ pub use location::{
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
 pub use lock_snapshot::{LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, SnapshotShard};
+pub use tracked::{GitTrackedDirectories, GitTrackedDirectoriesError};
 
 /// Git's own `core.deltaBaseCacheLimit` default.
 const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;

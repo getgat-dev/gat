@@ -146,8 +146,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
          -- empty-catalog case required anywhere to make that true.
          --
          -- `exclude_fingerprint`/`exclude_count` cache the fingerprint
-         -- (desired fingerprint plus `git.ignore_patterns`) and path
-         -- count that `.git/info/exclude`'s gat-managed block was last
+         -- (desired fingerprint plus the `git` settings and the Git state
+         -- they observe) and rule count that `.git/info/exclude`'s gat-managed block was last
          -- regenerated from. The fingerprint
          -- proves only that the *inputs* to that regeneration are
          -- unchanged; `exclude_block_identity` (BLAKE3 of exactly the

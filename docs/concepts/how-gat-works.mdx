@@ -139,8 +139,14 @@ local bookkeeping stay out of Git.
     Gat maintains local exclusions so `git add -A` skips managed working files.
     Your project's `.gitignore` remains separate.
 
+    A directory that holds managed files and nothing Git tracks gets one rule
+    for the whole directory; other managed files get an exact rule each. See
+    [Combine file exclusions](/guides/improving-performance#combine-file-exclusions)
+    for the tradeoff and how to change it.
+
     Git cannot express exact ignore rules for filenames containing newlines.
-    Those files need a broader ignore pattern or a different name.
+    Those files need a directory rule, a broader ignore pattern, or a
+    different name.
   </Accordion>
 </AccordionGroup>
 

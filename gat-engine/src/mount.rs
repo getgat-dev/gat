@@ -1170,7 +1170,7 @@ mod tests {
         );
         let excludes =
             std::fs::read_to_string(destination_dir.path().join(".git/info/exclude")).unwrap();
-        assert!(excludes.contains("/models/weights.bin"));
+        assert!(excludes.contains("/models/\n"));
         assert!(
             !destination_dir
                 .path()

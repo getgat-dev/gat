@@ -13,6 +13,9 @@ fn config_scalar_line(value: &gat_command::ConfigScalarValue) -> UserLine {
         gat_command::ConfigScalarValue::IngestStrategy(value) => {
             UserLine::identifier(&value.to_string())
         }
+        gat_command::ConfigScalarValue::ExcludeGranularity(value) => {
+            UserLine::identifier(value.as_str())
+        }
         gat_command::ConfigScalarValue::Boolean(value) => {
             UserLine::authored(if *value { "true" } else { "false" })
         }

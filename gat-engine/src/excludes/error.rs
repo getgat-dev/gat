@@ -26,6 +26,11 @@ pub enum ExcludesError {
     #[error(transparent)]
     StateStore(#[from] StateStoreError),
 
+    /// The directories Git tracks paths in, which decide where a directory
+    /// rule is safe, could not be read.
+    #[error(transparent)]
+    TrackedDirectories(#[from] gat_io::GitTrackedDirectoriesError),
+
     /// Physical observation/publication of `.git/info/exclude` failed.
     #[error(transparent)]
     Io(#[from] gat_io::InfoExcludeError),

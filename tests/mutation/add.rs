@@ -1849,9 +1849,9 @@ fn add_dir_revisits_modified_managed_descendant() {
     assert_eq!(new_oid, oid(blake3::hash(b"new").to_hex().as_ref()));
 }
 
-/// After the first `gat add`, managed paths appear in
+/// After the first `gat add`, the managed directory appears in
 /// `.git/info/exclude`. A subsequent `gat add <dir>` must
-/// still discover those paths — gat's own exclude block must not hide
+/// still discover its paths — gat's own exclude block must not hide
 /// them from the directory walk.
 #[test]
 fn add_dir_not_hidden_by_managed_exclude() {
@@ -1864,12 +1864,81 @@ fn add_dir_not_hidden_by_managed_exclude() {
     // Confirm it's in .git/info/exclude
     let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
     assert!(
-        exclude.contains("data/a.bin"),
-        "managed path should be in .git/info/exclude"
+        exclude.contains("/data/\n"),
+        "the managed directory should be in .git/info/exclude"
     );
 
     // Re-add: should still discover data/a.bin despite it being excluded
     let outcome = add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    assert_eq!(outcome.added_count, 1);
+}
+
+/// A managed directory rule excludes a whole directory from Git. Gat must
+/// still add new files below it, by path and by directory walk, while every
+/// ignore rule that is not Gat's own keeps applying there -- including the
+/// user's own lines beside Gat's block in `.git/info/exclude`.
+#[test]
+fn add_reaches_new_files_below_a_managed_directory_rule() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join(".gitignore"), "*.tmp\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("data/nested")).unwrap();
+    std::fs::write(tmp.path().join("data/a.bin"), b"a").unwrap();
+    add(&repo, &[PathBuf::from("data/a.bin")], &NoopProgress).unwrap();
+    let exclude_path = tmp.path().join(".git/info/exclude");
+    let exclude = std::fs::read_to_string(&exclude_path).unwrap();
+    assert!(exclude.contains("/data/\n"));
+    std::fs::write(&exclude_path, format!("*.log\n{exclude}*.bak\n")).unwrap();
+
+    for file in [
+        "data/b.bin",
+        "data/nested/c.bin",
+        "data/junk.tmp",
+        "data/run.log",
+        "data/nested/old.bak",
+    ] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    let by_path = add(&repo, &[PathBuf::from("data/b.bin")], &NoopProgress).unwrap();
+    assert_eq!(by_path.added_count, 1);
+    assert!(matches!(
+        add(&repo, &[PathBuf::from("data/junk.tmp")], &NoopProgress),
+        Err(AddError::IgnoredByGit { .. })
+    ));
+
+    let by_walk = add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    assert_eq!(by_walk.added_count, 3);
+    assert_eq!(by_walk.exclusions.len(), 1);
+    assert_eq!(
+        by_walk.exclusions[0].reason,
+        gat_engine::AddExclusionReason::GitIgnore
+    );
+    assert_eq!(
+        by_walk.exclusions[0].samples,
+        [
+            gp("data/junk.tmp"),
+            gp("data/nested/old.bak"),
+            gp("data/run.log")
+        ]
+    );
+}
+
+/// A configured `git.ignore_patterns` entry is Gat's own rule as well: it
+/// must not hide the files it was written for from `gat add`.
+#[test]
+fn add_reaches_new_files_matching_a_configured_ignore_pattern() {
+    let tmp = test_repo();
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "git:\n  ignore_patterns:\n  - '*.safetensors'\n",
+    )
+    .unwrap();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.safetensors"), b"a").unwrap();
+    add(&repo, &[PathBuf::from("a.safetensors")], &NoopProgress).unwrap();
+
+    std::fs::write(tmp.path().join("b.safetensors"), b"b").unwrap();
+    let outcome = add(&repo, &[PathBuf::from("b.safetensors")], &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 1);
 }
 
@@ -2086,9 +2155,10 @@ fn add_dot_reusing_many_existing_gat_tracked_files_issues_one_desired_state_quer
 }
 
 /// Discovery already proves a new file has no desired entry, so preparation
-/// must not look it up again. Adding new files therefore reads desired state
-/// exactly once more than re-adding them unchanged: publication's check of
-/// the entries it writes.
+/// must not look it up again. Re-adding files unchanged reads desired state
+/// only for discovery's overlay; adding new files reads it exactly twice
+/// more, both in publication: its check of the entries it writes and its
+/// rewrite of the lock.
 #[test]
 fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
     let tmp = test_repo();
@@ -2105,9 +2175,10 @@ fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
 
     let adding = desired_rows_calls();
     let re_adding = desired_rows_calls();
+    assert_eq!(re_adding, 1, "an unchanged re-add reads only the overlay");
     assert_eq!(
         adding,
-        re_adding + 1,
+        re_adding + 2,
         "adding new files must not look up their desired entries again"
     );
 }

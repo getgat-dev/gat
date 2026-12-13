@@ -128,6 +128,11 @@ pub enum ConfigError {
     )]
     InvalidGitIgnorePattern { pattern: String },
 
+    /// `git.exclude_granularity`'s value names a granularity gat does not
+    /// know.
+    #[error("unknown exclude granularity `{value}`")]
+    InvalidExcludeGranularity { value: String },
+
     /// Each ignore-pattern value must represent exactly one line.
     #[error("git.ignore_patterns entry `{pattern}` contains a line break")]
     MultilineGitIgnorePattern { pattern: String },
@@ -1067,23 +1072,91 @@ pub fn parse_shard_levels(
     validate_shard_levels(levels)
 }
 
+/// How broadly one managed `.git/info/exclude` rule covers Gat-tracked
+/// paths that no `git.ignore_patterns` entry already covers. Unset
+/// `git.exclude_granularity` means the default, [`Self::Directory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExcludeGranularity {
+    /// Default. One rule for the highest directory above a path that holds
+    /// no Git-tracked file, and an exact rule only where no such directory
+    /// exists. Git matches every untracked path against every rule, so the
+    /// rule count must follow directories, not files, to keep Git fast. A
+    /// file Git does not track yet stays hidden from `git status` while it
+    /// sits inside such a directory.
+    #[default]
+    Directory,
+    /// One exact rule per path. Never hides an unrelated file, at a Git
+    /// cost that grows with the square of the tracked path count.
+    File,
+}
+
+/// Valid `git.exclude_granularity` values, in the order `gat config` should
+/// list them.
+pub const EXCLUDE_GRANULARITIES: &[&str] = &{
+    let mut names = [""; ExcludeGranularity::ALL.len()];
+    let mut index = 0;
+    while index < names.len() {
+        names[index] = ExcludeGranularity::ALL[index].as_str();
+        index += 1;
+    }
+    names
+};
+
+impl ExcludeGranularity {
+    /// Every variant, in the order configuration and documentation list them.
+    pub const ALL: [Self; 2] = [Self::Directory, Self::File];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::File => "file",
+        }
+    }
+}
+
+impl std::fmt::Display for ExcludeGranularity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExcludeGranularity {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, ConfigError> {
+        Self::ALL
+            .into_iter()
+            .find(|granularity| granularity.as_str() == s)
+            .ok_or_else(|| ConfigError::InvalidExcludeGranularity {
+                value: s.to_owned(),
+            })
+    }
+}
+
 /// `.git/info/exclude` derivation policy, nested under `git:` in
-/// `gat.yaml`. The managed block is always rebuilt from `gat.lock`, `.gat/`,
-/// and the
-/// settings here -- never from directory ownership metadata persisted in
-/// `gat.lock` itself, and never from a filesystem or git-index walk.
+/// `gat.yaml`. The managed block is always rebuilt from `gat.lock`, the
+/// settings here, and -- for directory rules -- which directories hold
+/// Git-tracked files; never from directory ownership metadata persisted in
+/// `gat.lock` itself, and never from a filesystem walk.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
+    /// See [`ExcludeGranularity`]. Unset means its default. Set with
+    /// `gat config git.exclude_granularity <granularity>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_granularity: Option<ExcludeGranularity>,
     /// Ordered list of Git-ignore-style patterns written verbatim into
     /// gat's managed `.git/info/exclude` block, e.g. `*.safetensors` or
     /// `/artifacts/**/*.bin`. Interpreted with `.gitignore`/
     /// `.git/info/exclude` semantics, not filesystem-glob semantics.
     /// Line breaks and negated (`!`-prefixed) patterns are rejected. Unset
-    /// (the default) means every Gat-tracked file without LF gets its own
-    /// exact exclude rule instead; add patterns here (e.g. a directory
-    /// pattern like `/data/`) to opt into broader, hand-authored coverage
-    /// and skip the per-file rules it makes redundant. `None` means unset in
+    /// (the default) leaves every Gat-tracked path to
+    /// `git.exclude_granularity`; add patterns here (e.g. `*.safetensors`,
+    /// or `/data/` for a directory that also holds Git-tracked files) for
+    /// hand-authored coverage and to skip the rules it makes redundant.
+    /// `None` means unset in
     /// this layer (inherit from a lower-priority layer); `Some(vec![])`
     /// is an explicit empty override -- see [`crate::settings::SettingsLayer`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1715,6 +1788,29 @@ mod tests {
     }
 
     #[test]
+    fn exclude_granularity_names_agree_with_parsing_and_persisted_values() {
+        assert_eq!(ExcludeGranularity::default(), ExcludeGranularity::Directory);
+        for granularity in ExcludeGranularity::ALL {
+            let name = granularity.as_str();
+            assert_eq!(name.parse::<ExcludeGranularity>().unwrap(), granularity);
+            assert_eq!(
+                yaml_serde::from_str::<ExcludeGranularity>(name).unwrap(),
+                granularity
+            );
+            assert_eq!(yaml_serde::to_string(&granularity).unwrap().trim(), name);
+        }
+    }
+
+    #[test]
+    fn exclude_granularity_from_str_reports_the_invalid_value() {
+        let err = "bogus".parse::<ExcludeGranularity>().unwrap_err();
+        let ConfigError::InvalidExcludeGranularity { value } = err else {
+            panic!("expected ConfigError::InvalidExcludeGranularity");
+        };
+        assert_eq!(value, "bogus");
+    }
+
+    #[test]
     fn parse_shard_levels_rejects_a_non_numeric_value() {
         let err = parse_shard_levels("not-a-number").unwrap_err();
         assert!(matches!(err, ConfigError::InvalidShardLevels { .. }));
@@ -1764,6 +1860,7 @@ mod tests {
         let layer = Config {
             git: GitConfig {
                 ignore_patterns: Some(patterns),
+                ..GitConfig::default()
             },
             ..Default::default()
         };
@@ -1776,6 +1873,7 @@ mod tests {
         let empty = Config {
             git: GitConfig {
                 ignore_patterns: Some(Vec::new()),
+                ..GitConfig::default()
             },
             ..Default::default()
         };
@@ -2348,6 +2446,7 @@ mod tests {
                 ignore_patterns: Some(vec![
                     crate::git_ignore::GitIgnorePattern::parse("/data/").unwrap(),
                 ]),
+                ..GitConfig::default()
             },
             ..Config::default()
         };

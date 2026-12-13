@@ -3,7 +3,7 @@
 
 use crate::cache_location::CacheLocation;
 use crate::config::{
-    CacheConfig, Config, ConfigError, GitConfig, IngestStrategy, LockConfig,
+    CacheConfig, Config, ConfigError, ExcludeGranularity, GitConfig, IngestStrategy, LockConfig,
     MaterializationStrategy, SyncConfig,
 };
 use crate::config_keys::{
@@ -271,6 +271,9 @@ settings! {
     LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, required(LockShardLevels::FLAT),
         "Number of hash fan-out directory levels used by the persisted lock.",
         [ConfigDocValue::Unsigned(2)];
+    GitExcludeGranularity, exclude_granularity: ExcludeGranularity => git.exclude_granularity, required(ExcludeGranularity::default()),
+        "How broadly one managed `.git/info/exclude` rule covers Gat-tracked paths: a whole directory without Git-tracked files, or one file.",
+        [ConfigDocValue::String("file")];
     GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, required(Vec::new()),
         "Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.",
         [ConfigDocValue::List(&["*.safetensors", "/artifacts/**/*.bin"])];
@@ -363,6 +366,12 @@ impl LockConfig {
 
 impl GitConfig {
     #[must_use]
+    pub fn exclude_granularity(&self) -> ExcludeGranularity {
+        self.exclude_granularity
+            .unwrap_or_else(defaults::exclude_granularity)
+    }
+
+    #[must_use]
     /// The configured patterns, or the catalog default (no patterns) when unset.
     pub fn effective_ignore_patterns(&self) -> &[GitIgnorePattern] {
         self.ignore_patterns.as_deref().unwrap_or_default()
@@ -408,6 +417,14 @@ impl SettingDomain for CacheLocation {
 impl SettingDomain for IngestStrategy {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
         values: crate::config::INGEST_STRATEGIES,
+    };
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+        scalar(key, values)?.parse()
+    }
+}
+impl SettingDomain for ExcludeGranularity {
+    const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
+        values: crate::config::EXCLUDE_GRANULARITIES,
     };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         scalar(key, values)?.parse()

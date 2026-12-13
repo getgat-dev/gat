@@ -264,11 +264,9 @@ impl ExcludeRecord {
     pub fn verify_info_exclude(
         &self,
         layout: &crate::RepositoryLayout,
-        begin: &str,
-        end: &str,
     ) -> std::result::Result<crate::git::InfoExcludeVerification, crate::git::InfoExcludeError>
     {
-        crate::git::verify_info_exclude(layout, self, begin, end)
+        crate::git::verify_info_exclude(layout, self)
     }
 
     pub(crate) const fn proof(&self) -> Option<StatProof> {

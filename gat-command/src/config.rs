@@ -1,7 +1,7 @@
 //! `gat config` orchestration over semantic configuration values.
 
 use gat_core::cache_location::CacheLocation;
-use gat_core::config::{ConfigScope, IngestStrategy};
+use gat_core::config::{ConfigScope, ExcludeGranularity, IngestStrategy};
 use gat_core::config_keys::{ConfigResource, SettingKey, ValueCardinality};
 use gat_core::lifecycle::Surface;
 use gat_core::lock::LockShardLevels;
@@ -54,6 +54,7 @@ pub enum ConfigScalarValue {
     CacheLocation(CacheLocation),
     Path(PathBuf),
     IngestStrategy(IngestStrategy),
+    ExcludeGranularity(ExcludeGranularity),
     Boolean(bool),
     ShardLevels(LockShardLevels),
     Unsigned(u32),
@@ -212,6 +213,7 @@ fn present_assignment(
             Scalar(ConfigScalarValue::Boolean(value))
         }
         A::LockShardLevels(value) => Scalar(ConfigScalarValue::ShardLevels(value)),
+        A::GitExcludeGranularity(value) => Scalar(ConfigScalarValue::ExcludeGranularity(value)),
         A::GitIgnorePatterns(value) => List(value.iter().map(|v| v.as_str().to_owned()).collect()),
         A::NetworkReadinessTimeout(value)
         | A::NetworkOperationTimeout(value)

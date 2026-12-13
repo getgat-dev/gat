@@ -228,6 +228,7 @@ mod tests {
                 | SettingKey::SyncAutoFetch
                 | SettingKey::SyncAutoRepair => vec!["true".into()],
                 SettingKey::LockShardLevels => vec!["2".into()],
+                SettingKey::GitExcludeGranularity => vec!["file".into()],
                 SettingKey::GitIgnorePatterns => vec!["a,b/**".into(), "space name/**".into()],
                 _ => vec!["7".into()],
             };

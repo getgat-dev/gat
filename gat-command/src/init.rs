@@ -63,6 +63,7 @@ fn example_config() -> gat_core::config::Config {
                 gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors")
                     .expect("valid example ignore pattern"),
             ]),
+            ..GitConfig::default()
         },
         ..Config::default()
     }

@@ -130,6 +130,7 @@ routes:
     path: releases/resnet50
     remote: origin
 git:
+  exclude_granularity: file
   ignore_patterns:
   - '*.safetensors'
   - /artifacts/**/*.bin
@@ -519,6 +520,21 @@ routes:
 </ResponseField>
 
 ### Git integration
+
+<ResponseField name="git.exclude_granularity" type="enum">
+  How broadly one managed `.git/info/exclude` rule covers Gat-tracked paths: a whole directory without Git-tracked files, or one file.
+
+  **Default:** `directory`
+
+  **Set with:** [`gat config git.exclude_granularity <value>`](/commands/config)
+
+  <Accordion title="Configuration details" id="git-exclude-granularity">
+    - **Values:** `directory` | `file`
+    - **Persisted default:** unset
+    - **Environment override:** `GAT_GIT_EXCLUDE_GRANULARITY`
+    - **Example:** `file`
+  </Accordion>
+</ResponseField>
 
 <ResponseField name="git.ignore_patterns" type="list">
   Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.

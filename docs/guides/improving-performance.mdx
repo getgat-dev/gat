@@ -19,22 +19,37 @@ workload. Keep the defaults unless a change helps. Start with the
 
 ## Combine file exclusions
 
-By default, Gat writes an exact `.git/info/exclude` rule for each tracked path
-that has no newline. For a directory used only for Gat assets, replace thousands
-of exact rules with a broad pattern:
-
-```sh
-gat config git.ignore_patterns '/data/' '/models/'
-```
-
-Gat omits redundant exact rules for paths covered by these patterns. Use one
-argument per pattern; commas do not separate list elements. Negated patterns
-such as `!keep.txt` are unsupported.
+Git compares every untracked path with every rule in `.git/info/exclude`, so
+one rule per managed file slows `git status` and `git add` with the square of
+the file count. By default, Gat instead writes one rule for the highest
+directory that holds managed files and nothing Git tracks. Only a managed file
+that shares every directory above it with Git-tracked files gets an exact rule.
 
 <Warning>
-  These rules also hide files Gat does not track. Use them only for directories
-  that should stay entirely out of ordinary Git tracking.
+  A directory rule also hides new files there that Git does not track yet. Add
+  one with `git add --force <path>`; the next `gat sync` then narrows the rule
+  to the directories and files below it that still qualify.
 </Warning>
+
+To keep unrelated files visible everywhere, write an exact rule per file:
+
+```sh
+gat config git.exclude_granularity file
+```
+
+Expect Git to slow down noticeably from about 10,000 managed files.
+
+Where managed files sit next to Git-tracked files, cover them with a broad
+pattern instead of one rule each:
+
+```sh
+gat config git.ignore_patterns '*.safetensors' '/data/raw/'
+```
+
+Gat omits its own rules for paths these patterns cover. Use one argument per
+pattern; commas do not separate list elements. Negated patterns such as
+`!keep.txt` are unsupported. Patterns hide matching files Gat does not track
+too.
 
 <AccordionGroup>
   <Accordion title="Keep temporary files out of Gat">
