@@ -93,6 +93,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Release version bump fixtures
+        run: bash tools/check/test-bump-version.sh
       - name: Checker tests
         run: cargo test --locked -p gat-check
       - name: Repository policy checks

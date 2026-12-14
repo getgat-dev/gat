@@ -47,8 +47,9 @@ task docs:validate  # verify generated docs and the docs site
 
 `task check` is the complete local gate. It runs formatting, clippy, the
 repository policy checker and its tests, the test suite, doctests, and the
-installer fixture tests concurrently; [AGENTS.md](AGENTS.md) lists the
-equivalent commands for environments without `task`. In addition:
+installer and release fixture tests concurrently. Without `task`, run the
+commands in [AGENTS.md](AGENTS.md) and, on Unix,
+`bash tools/check/test-bump-version.sh`. In addition:
 
 - After changing the CLI or persisted configuration, run `task docs:generate`
   and `task docs:validate`.
@@ -241,6 +242,10 @@ and record historical rationale in an ADR rather than in code comments.
 For performance investigations, use the [benchmarking guide](benches/README.md).
 
 ## Releases
+
+Run `task release:bump` (requires Bash) for a patch release. For a minor or
+major release, use `task release:bump -- minor` or `task release:bump -- major`.
+Review and commit the changes to `Cargo.toml` and `Cargo.lock` together.
 
 The [release workflow](.github/workflows/release.yml) defines validation,
 packaging, and publishing. Push a `vX.Y.Z` tag matching the package version

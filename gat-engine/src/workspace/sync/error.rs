@@ -237,6 +237,7 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
 fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKind, Option<String>) {
     match source {
         WorktreePathError::NotMaterializable { path }
+        | WorktreePathError::NestedRepository { path }
         | WorktreePathError::SymlinkAncestor { path, .. } => (
             WorktreePathFailureKind::OutsideRepository,
             Some(path.clone()),

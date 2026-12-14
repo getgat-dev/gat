@@ -15,8 +15,8 @@ use crate::error::map::problem;
 use crate::presentation::UserLine;
 use gat_command::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateOutcome, DomainFact,
-    GitClean, GitFact, GitInspect, GitRepair, LiveLockState, LockClean, LockFact, LockRepair,
-    LockState, PreparedTxnStatus, RecoveryChoice, StateClean, StateDbState, StateFact,
+    GitClean, GitFact, GitIgnoreClean, GitInspect, GitRepair, LiveLockState, LockClean, LockFact,
+    LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, StateClean, StateDbState, StateFact,
     StateInspect, StateRepair, TransactionKind, TransactionState,
 };
 
@@ -705,9 +705,7 @@ fn validation_required_footer() -> UserLine {
     UserLine::compose([
         UserLine::authored("Run "),
         UserLine::command("gat sync"),
-        UserLine::authored(" (or "),
-        UserLine::command("gat status"),
-        UserLine::authored(") to validate the materialized worktree."),
+        UserLine::authored(" without path restrictions to validate the materialized worktree."),
     ])
 }
 
@@ -1085,28 +1083,35 @@ fn render_git_repair(repair: &GitRepair) -> (SystemGroup, Vec<UserLine>) {
 }
 
 fn render_git_clean(clean: &GitClean) -> (SystemGroup, Vec<UserLine>) {
-    let (status, annotation, detail) = match clean {
-        GitClean::Unmanaged => UNMANAGED,
-        GitClean::NoManagedArtifacts => {
-            (SystemStatus::Success, "absent", "no managed block present")
-        }
-        GitClean::RemovedStale => (
+    let (status, annotation, detail) = match clean.gitignore {
+        GitIgnoreClean::Unmanaged => UNMANAGED,
+        GitIgnoreClean::Absent => (SystemStatus::Success, "absent", "no managed block present"),
+        GitIgnoreClean::RemovedStale => (
             SystemStatus::Success,
             "removed",
             "removed stale managed block",
         ),
-        GitClean::NoStaleArtifacts => (
+        GitIgnoreClean::Current => (
             SystemStatus::Success,
             "current",
             "managed block already current",
         ),
-        GitClean::PreservedUnvalidated => (
+        GitIgnoreClean::PreservedUnvalidated => (
             SystemStatus::Warning,
             "unvalidated",
             "managed block could not be validated, preserved",
         ),
     };
-    git_group(status, annotation, detail)
+    let (mut group, hints) = git_group(status, annotation, detail);
+    if clean.removed_legacy_excludes {
+        group.rows.push(SystemRow::new(
+            SystemStatus::Success,
+            UserLine::authored("info/exclude"),
+            "removed",
+            RowDetail::authored("removed legacy managed block"),
+        ));
+    }
+    (group, hints)
 }
 
 #[cfg(test)]

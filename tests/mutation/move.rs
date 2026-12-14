@@ -34,6 +34,72 @@ fn mv_with_progress(
 }
 
 #[test]
+fn mv_rejects_infrastructure_before_touching_the_worktree_or_lock() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let src = Path::new("a.bin");
+    std::fs::write(tmp.path().join(src), b"payload").unwrap();
+    add(&repo, &[src.to_owned()], &NoopProgress).unwrap();
+    let read = |name: &str| std::fs::read(tmp.path().join(name)).unwrap();
+    let ignore = read(".gitignore");
+    let lock = read("gat.lock");
+
+    for dst in [
+        ".gitignore",
+        ".GITIGNORE",
+        "Gat.Lock/ab.tsv",
+        ".gatignore",
+        "gat.lock/46.tsv",
+        "gat.yaml",
+        ".git/config",
+        "vendor/.GiT/config",
+        ".gat/state",
+    ] {
+        for force in [false, true] {
+            assert!(
+                matches!(
+                    mv(&repo, src, Path::new(dst), force),
+                    Err(MoveError::Path(
+                        gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+                    ))
+                ),
+                "{dst} force={force}"
+            );
+        }
+    }
+    assert_eq!(read("a.bin"), b"payload");
+    assert_eq!(read(".gitignore"), ignore);
+    assert_eq!(read("gat.lock"), lock);
+}
+
+#[test]
+fn mv_cannot_move_infrastructure_named_in_an_existing_lock() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let ignore = tmp.path().join(".gitignore");
+    std::fs::write(&ignore, b"# user settings\n").unwrap();
+    let mut lock = gat_core::lock::Lock::default();
+    lock.upsert(gp(".gitignore"), gat_core::oid::Oid::from_bytes([1; 32]));
+    repo.publish_lock_fixture(&lock).unwrap();
+
+    let result = mv(&repo, Path::new(".gitignore"), Path::new("other"), true);
+    assert!(matches!(
+        result,
+        Err(MoveError::Path(
+            gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+        ))
+    ));
+    assert_eq!(std::fs::read(ignore).unwrap(), b"# user settings\n");
+    assert!(!tmp.path().join("other").exists());
+    assert_eq!(
+        gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries,
+        lock.entries
+    );
+}
+
+#[test]
 fn mv_gitignore_failure_reports_completed_move_and_retry_cannot_resume() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());

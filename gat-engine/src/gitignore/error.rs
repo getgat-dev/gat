@@ -10,9 +10,7 @@ pub(crate) type Result<T> = std::result::Result<T, GitIgnoreError>;
 /// `.gitignore` block.
 #[derive(Debug, thiserror::Error)]
 pub enum GitIgnoreError {
-    /// `gat.lock` failed to load/parse (only [`super::sync`]'s
-    /// full-lock path reads it directly; the store-backed paths go
-    /// through [`GitIgnoreError::StateStore`] instead).
+    /// Maintenance could not read or parse `gat.lock`.
     #[error(transparent)]
     Lock(#[from] LockError),
 

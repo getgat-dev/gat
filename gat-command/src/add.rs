@@ -10,7 +10,7 @@ use gat_core::progress::{
 use gat_engine::{
     AddCandidate, AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
     MountOwnership, PathPolicyError, Repository, RepositoryError, RepositoryMutationError,
-    RepositoryStateError, WorktreePathError, inspect_read_path, reject_infrastructure_path,
+    RepositoryStateError, WorktreePathError, inspect_read_path,
 };
 use std::collections::HashSet;
 
@@ -282,7 +282,6 @@ fn add_selectors<'a>(
             add_directory(context, policy, spec.path(), request.force, proposed)?;
             continue;
         };
-        reject_infrastructure_path(path)?;
         let kind = inspect_read_path(repo, path)?;
         match kind {
             EntryKind::Symlink => {

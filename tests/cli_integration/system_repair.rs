@@ -61,12 +61,16 @@ fn system_repair_state_rebuilds_a_corrupt_database() {
     assert_ok(&inspect, "gat system inspect state");
     assert!(stdout(&inspect).contains("unreadable"));
 
-    assert_ok(
-        &gat(dir, &["system", "repair", "state"]),
-        "gat system repair state",
-    );
+    let repair = gat(dir, &["system", "repair", "state"]);
+    assert_ok(&repair, "gat system repair state");
     let reinspect = gat(dir, &["system", "inspect", "state"]);
     assert_ok(&reinspect, "gat system inspect state (after repair)");
+    for report in [stdout(&repair), stdout(&reinspect)] {
+        assert!(
+            report.contains("Run `gat sync` without path restrictions"),
+            "{report}"
+        );
+    }
     assert!(stdout(&reinspect).contains("desired"));
     assert!(stdout(&reinspect).contains("current"));
 }
@@ -178,6 +182,33 @@ fn system_repair_git_regenerates_the_managed_gitignore_block() {
     assert!(gitignore.contains("# >>> gat >>>"));
     assert!(gitignore.contains("asset.bin"));
     assert!(gitignore.contains("# user-managed"));
+}
+
+#[test]
+fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let exclude = dir.join(".git/info/exclude");
+    let legacy = "# >>> gat >>>\r\n/old.bin\r\n# <<< gat <<<\r\n";
+    std::fs::write(&exclude, format!("before\r\n{legacy}after")).unwrap();
+
+    let clean = || {
+        let output = gat(dir, &["system", "clean", "git"]);
+        assert_ok(&output, "gat system clean git");
+        stdout(&output).contains("info/exclude")
+    };
+    assert!(clean());
+    assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
+    assert!(!clean());
+    assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
+
+    std::fs::write(&exclude, format!("\r\n{legacy}")).unwrap();
+    assert!(clean());
+    assert_eq!(std::fs::read(&exclude).unwrap(), b"\r\n");
+
+    std::fs::write(&exclude, legacy).unwrap();
+    assert!(clean());
+    assert!(!exclude.exists());
 }
 
 /// With `git.manage_gitignore` off, the Git domain reports that it has

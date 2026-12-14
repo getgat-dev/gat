@@ -346,6 +346,20 @@ impl GitIntegration {
         })
     }
 
+    /// Removes the block written before v0.1.0 from the common Git
+    /// directory shared by all linked worktrees. Returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be safely read or updated.
+    pub fn remove_legacy_excludes(&self) -> Result<bool, super::GitIgnoreFileError> {
+        let path = self.common_dir.join("info").join("exclude");
+        let (update, ()) = super::gitignore::mutate_at(path, None, |existing| {
+            Ok::<_, super::GitIgnoreFileError>((managed_block::converge(existing, ""), ()))
+        })?;
+        Ok(update.changed())
+    }
+
     /// Converges Gat's block in `info/attributes` on exactly the `wanted`
     /// attributes; with none wanted the block goes, and the file with it
     /// once nothing else is left.

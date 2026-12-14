@@ -150,7 +150,7 @@ pub fn converge(existing: &str, body: &str) -> Edit {
     } else {
         with_body(existing, marked.as_ref(), body)
     };
-    if updated.trim().is_empty() {
+    if updated.is_empty() {
         Edit::Remove
     } else {
         Edit::Replace(updated)
@@ -177,6 +177,10 @@ mod tests {
         assert_eq!(converge("user\n", ""), Edit::Unchanged);
         let only = format!("{BEGIN}\n/a\n{END}\n");
         assert_eq!(converge(&only, ""), Edit::Remove);
+        assert_eq!(
+            converge(&format!("\r\n{only} "), ""),
+            Edit::Replace("\r\n ".to_owned())
+        );
         assert_eq!(converge("", "/a\n"), Edit::Replace(only));
     }
 

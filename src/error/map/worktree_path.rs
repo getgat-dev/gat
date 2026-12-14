@@ -12,7 +12,7 @@ pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
         ErrorCode::InvalidPath,
         "This path is gat/git infrastructure and can never be tracked",
     )
-    .with_hint("Root `.git`, `.gat`, `gat.lock`, and `gat.yaml` paths can never be tracked.")
+    .with_hint("Gat reserves `.git` at any depth and `.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore` at the root.")
 }
 
 pub(super) fn symlink_diagnostic() -> Diagnostic {
@@ -40,6 +40,12 @@ fn worktree_path_diagnostic(err: &WorktreePathError) -> Option<Diagnostic> {
         )
         .with_subject(UserLine::path_text(path))
         .with_hint("Remove or replace the symlinked ancestor directory before retrying."),
+        WorktreePathError::NestedRepository { path } => Diagnostic::new(
+            ErrorCode::InvalidPath,
+            "This path is inside a nested Git repository",
+        )
+        .with_subject(UserLine::path_text(path))
+        .with_hint("Run gat from inside that repository to track its files."),
         WorktreePathError::ForbiddenInfrastructurePath { path } => {
             infrastructure_path_diagnostic().with_subject(UserLine::path_text(path))
         }

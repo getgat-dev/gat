@@ -17,6 +17,11 @@ tasks:
     cmds:
       - cargo build --release --locked
 
+  release:bump:
+    desc: Bump the gat package version for release (patch by default, or pass -- minor or -- major)
+    cmds:
+      - bash tools/bump-version.sh {{.CLI_ARGS | default "patch" | shellQuote}}
+
   run:
     desc: Run gat (pass args via -- e.g. `task run -- status`)
     cmds:
@@ -61,6 +66,12 @@ tasks:
         else
           cargo test --all-features --locked
         fi
+
+  test:release:
+    desc: Test release version bumps in a temporary Cargo project
+    cmds:
+      - cmd: bash tools/check/test-bump-version.sh
+        platforms: [linux, darwin, freebsd, openbsd, netbsd]
 
   test:install:
     desc: Test native installer checksums and failure recovery with local release fixtures
@@ -129,10 +140,10 @@ tasks:
       - cargo run --quiet --locked -p gat-check -- all
 
   check:
-    desc: Run formatting, lint, architecture, unit, integration, doc, and installer checks
+    desc: Run formatting, lint, architecture, unit, integration, doc, installer, and release checks
     summary: |
-      Run formatting, lint, architecture, unit, integration, doc, and installer
-      checks concurrently. This is the complete pre-PR gate listed in AGENTS.md.
+      Run formatting, lint, architecture, unit, integration, documentation,
+      installer, and release checks concurrently.
     # Dependencies run concurrently; keep every required check in this list.
     # Cargo shares target/ and serializes build phases with its build lock,
     # so parallel tasks can overlap execution without duplicating build caches.
@@ -144,6 +155,7 @@ tasks:
       - task: test
       - task: test:doc
       - task: test:install
+      - task: test:release
 
   clean:
     desc: Remove build artifacts

@@ -888,17 +888,7 @@ fn add_literal_filename_containing_glob_metacharacters() {
     assert_eq!(lock.entries[0].path, "file[1].bin");
 }
 
-/// A *directory* argument containing glob metacharacters (`*`, `?`,
-/// `[`, `]`) must be treated as a literal, top-rooted path by
-/// discovery -- not an implicitly-patterned gix pathspec that could
-/// (mis)interpret those characters as wildcards. A directory named
-/// `a[b]` must select only that literal directory, not also `ab`
-/// (which an unescaped `[]` pathspec would also match). This is a
-/// defense-in-depth regression test for `:(literal,top)` in
-/// `discover_add_candidates`: the current gix dirwalk already
-/// happens to scope by literal path segment rather than glob-
-/// expanding `dir`, so this guards against that changing silently
-/// (e.g. on a gix upgrade), not a currently-reproducible bug.
+/// Literal directory names take precedence over glob syntax.
 #[test]
 fn add_directory_with_glob_metacharacters_in_its_name_is_treated_literally() {
     let tmp = test_repo();
@@ -1287,12 +1277,37 @@ fn add_directory_reports_already_git_tracked_members() {
     assert_eq!(lock.entries[0].path, "data/untracked.bin");
 }
 
-/// A Gat-tracked path in the desired overlay must never be
-/// reselected by a directory add once it becomes plain-Git-tracked
-/// (e.g. `git add -f`'d and committed after gat already recorded
-/// it): the desired overlay exists only to keep already-Gat-tracked
-/// paths addable despite Git ignores, never to override the plain-
-/// Git-tracked refusal itself.
+#[test]
+fn add_never_reselects_a_tracked_file_inside_a_new_nested_repository() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let file = tmp.path().join("vendor/lib/a.bin");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"before").unwrap();
+    add(&repo, &[PathBuf::from("vendor")], &NoopProgress).unwrap();
+    let lock = || std::fs::read(tmp.path().join("gat.lock")).unwrap();
+    let before = lock();
+
+    git(&tmp.path().join("vendor"), &["init", "-q"]);
+    std::fs::write(&file, b"after").unwrap();
+    for selector in [".", "vendor"] {
+        let outcome = add_with_options(&repo, &[selector.into()], true, &NoopProgress).unwrap();
+        assert_eq!(outcome.added_count, 0);
+    }
+    for selector in ["vendor/lib", "vendor/lib/a.bin", "vendor/lib/*.bin"] {
+        assert!(
+            matches!(
+                add_with_options(&repo, &[selector.into()], true, &NoopProgress),
+                Err(AddError::Path(
+                    gat_engine::WorktreePathError::NestedRepository { .. }
+                ))
+            ),
+            "{selector}"
+        );
+    }
+    assert_eq!(lock(), before);
+}
+
 #[test]
 fn add_directory_overlay_never_reselects_a_path_that_became_git_tracked() {
     let tmp = test_repo();
@@ -2296,6 +2311,25 @@ fn add_in_sharded_repo_keeps_gitignore_in_sync() {
     let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
     assert!(gitignore.contains("a.bin"), "a.bin must still be ignored");
     assert!(gitignore.contains("b.bin"), "b.bin must now be ignored too");
+}
+
+#[test]
+fn add_recursive_tsv_glob_keeps_lock_shards_visible_to_git() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let mut cfg = repo.load_config().unwrap();
+    cfg.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(1).unwrap());
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::write(tmp.path().join("data.tsv"), b"data").unwrap();
+
+    add(&repo, &[PathBuf::from("**/*.tsv")], &NoopProgress).unwrap();
+    let visible = git(
+        tmp.path(),
+        &["ls-files", "--others", "--exclude-standard", "--", "*.tsv"],
+    );
+    let paths = String::from_utf8(visible.stdout).unwrap();
+    assert_eq!(paths.lines().count(), 1, "{paths}");
+    assert!(paths.starts_with("gat.lock/"), "{paths}");
 }
 
 /// An already-sharded `gat add <directory>` with nested

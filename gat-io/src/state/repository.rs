@@ -7,8 +7,7 @@
 //! publication evidence, and materialized proof rows.
 
 use super::{
-    CandidateBound, DesiredQuery, DesiredRefreshError, DesiredRows, MaterializedRow, StateStore,
-    StateStoreError,
+    CandidateBound, DesiredQuery, DesiredRefreshError, MaterializedRow, StateStore, StateStoreError,
 };
 use crate::GatIgnore;
 use crate::cache::{CacheClient, CacheError, IngestStrategy};
@@ -170,10 +169,11 @@ impl<'repo> DesiredStateSession<'repo> {
     }
 
     fn git(&self) -> Result<&GitDiscovery, GitDiscoveryError> {
-        if self.git.get().is_none() {
-            let _ = self.git.set(GitDiscovery::open(self.layout)?);
+        if let Some(git) = self.git.get() {
+            return Ok(git);
         }
-        Ok(self.git.get().expect("initialized above"))
+        let git = GitDiscovery::open(self.layout)?;
+        Ok(self.git.get_or_init(|| git))
     }
 
     /// Whether `path` is present in the plain-Git index.
@@ -370,14 +370,9 @@ impl<'repo> DesiredStateSession<'repo> {
         }
     }
 
-    /// Discover add candidates with one Git index open and one streamed
-    /// desired overlay from this session's already-refreshed store.
-    /// `gatignore` is `None` when the add is forced past it; `residual`
-    /// narrows the files below `dir` to those a glob selects.
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "The merge arm has already matched the desired entry as Some"
-    )]
+    /// Only the filesystem walk selects candidates. Match its sorted paths
+    /// against one ordered cursor to reuse existing content IDs without
+    /// inspecting excluded files or directories again.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
@@ -385,68 +380,28 @@ impl<'repo> DesiredStateSession<'repo> {
         gatignore: Option<&GatIgnore>,
         exclusions: &mut Vec<AddExclusion>,
     ) -> Result<Vec<(GatPath, Option<Oid>)>, AddCandidateDiscoveryError> {
-        let git = self.git()?;
-        let selected = |path: &GatPath| residual.is_none_or(|glob| glob.matches(path.as_str()));
-        let ignored = |path: &GatPath| gatignore.is_some_and(|ignore| ignore.is_ignored(path));
-        let discovered = git.discover_files(dir, residual, gatignore, exclusions)?;
-        let discovered_len = discovered.len();
-        let discovered = discovered.into_iter().map(|path| (path, None));
-
-        let query = dir.map_or_else(DesiredQuery::all, DesiredQuery::scope);
-        let next_desired = |rows: &mut DesiredRows<'_>| {
-            while let Some(row) = rows.next()? {
-                if !selected(&row.path)
-                    || worktree::is_infrastructure_path(row.path.as_str())
-                    || git.is_tracked(&row.path)
-                    || ignored(&row.path)
-                {
-                    continue;
-                }
-                let Ok((_, kind)) = worktree::inspect_read_path(self.layout.root_path(), &row.path)
-                else {
-                    continue;
-                };
-                if kind != worktree::EntryKind::File {
-                    continue;
-                }
-                return Ok(Some((row.path, Some(row.oid))));
-            }
-            Ok::<_, StateStoreError>(None)
+        let discovered = self
+            .git()?
+            .discover_files(dir, residual, gatignore, exclusions)?;
+        let (Some(first), Some(last)) = (discovered.first(), discovered.last()) else {
+            return Ok(Vec::new());
         };
 
+        let query = DesiredQuery::between(first, last);
         self.store.with_desired_rows(query, move |mut rows| {
-            let mut candidates = Vec::with_capacity(discovered_len);
-            let mut discovered = discovered.peekable();
-            let mut desired = next_desired(&mut rows)?;
-            loop {
-                match (discovered.peek(), &desired) {
-                    (None, None) => break,
-                    (None, Some(_)) => {
-                        candidates.push(desired.take().expect("matched Some"));
-                        desired = next_desired(&mut rows)?;
-                    }
-                    (Some(_), None) => {
-                        candidates.push(discovered.next().expect("matched Some"));
-                    }
-                    (Some((discovered_path, _)), Some((desired_path, _))) => {
-                        match discovered_path.cmp(desired_path) {
-                            std::cmp::Ordering::Less => {
-                                candidates.push(discovered.next().expect("matched Some"));
-                            }
-                            std::cmp::Ordering::Greater => {
-                                candidates.push(desired.take().expect("matched Some"));
-                                desired = next_desired(&mut rows)?;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                candidates.push(desired.take().expect("matched Some"));
-                                discovered.next();
-                                desired = next_desired(&mut rows)?;
-                            }
-                        }
-                    }
+            let mut candidates = Vec::with_capacity(discovered.len());
+            let mut desired = rows.next()?;
+            for path in discovered {
+                while desired.as_ref().is_some_and(|row| row.path < path) {
+                    desired = rows.next()?;
                 }
+                let oid = desired
+                    .as_ref()
+                    .filter(|row| row.path == path)
+                    .map(|row| row.oid);
+                candidates.push((path, oid));
             }
-            Ok::<_, AddCandidateDiscoveryError>(candidates)
+            Ok(candidates)
         })
     }
 
@@ -1409,6 +1364,49 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reads_only_the_span_of_selected_paths() {
+        let temp = test_support_git::empty_git_repo();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let entries = ["a", "m1", "m3", "z"]
+            .map(|name| Entry {
+                path: gp(name),
+                oid: oid('a'),
+            })
+            .to_vec();
+        StateStore::publish_repository_for_test(&layout, &Lock { entries }, LockShardLevels::FLAT)
+            .unwrap();
+        for name in ["a", "m1", "m2", "m3", "z"] {
+            std::fs::write(temp.path().join(name), b"x").unwrap();
+        }
+        let session = DesiredStateSession::open(&layout).unwrap();
+        for (pattern, expected) in [
+            (
+                "m*",
+                vec![
+                    (gp("m1"), Some(oid('a'))),
+                    (gp("m2"), None),
+                    (gp("m3"), Some(oid('a'))),
+                ],
+            ),
+            ("*3", vec![(gp("m3"), Some(oid('a')))]),
+            ("*2", vec![(gp("m2"), None)]),
+        ] {
+            let glob = GatGlobPattern::parse(pattern).unwrap();
+            let before = test_support::snapshot();
+            let candidates = session
+                .discover_add_candidates(None, Some(&glob), None, &mut Vec::new())
+                .unwrap();
+            let after = test_support::snapshot();
+            assert_eq!(candidates, expected);
+            assert_eq!(
+                after.3 - before.3,
+                expected.iter().filter(|(_, oid)| oid.is_some()).count(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn ignored_directory_summaries_do_not_query_each_desired_subtree() {
         let temp = test_support_git::empty_git_repo();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
@@ -1442,12 +1440,7 @@ mod tests {
             .unwrap();
         let after = test_support::snapshot();
         assert!(candidates.is_empty());
-        assert_eq!(
-            after.0 - before.0,
-            1,
-            "only the desired overlay should query state"
-        );
-        assert_eq!(after.1 - before.1, 1);
+        assert_eq!(after, before, "an empty walk needs no desired-state query");
         let ignored = exclusions
             .iter()
             .find(|item| item.reason == crate::AddExclusionReason::GatIgnore)

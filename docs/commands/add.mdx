@@ -14,7 +14,8 @@ part, because what Git ignores is often exactly what Gat should track: a broad
 unless `.gatignore` lists them. `gat init` writes a starter `.gatignore` for
 that reason. `--force` bypasses `.gatignore` only for the requested paths. It
 still rejects Git-tracked files, mount-owned paths, unsupported file types, and
-Gat or Git infrastructure paths.
+Gat or Git infrastructure paths. Directory walks skip nested Git repositories.
+To add a file inside one, run Gat from that repository.
 As in Git, a `!` pattern cannot re-include a file beneath an ignored directory:
 ignore the directory's contents (`data/*`) instead of the directory (`data/`).
 

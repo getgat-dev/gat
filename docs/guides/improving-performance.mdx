@@ -35,9 +35,18 @@ block it manages in the root `.gitignore`:
 
 The root is a directory like any other: `/*` ignores every root entry. Files
 Git already tracks stay tracked, and anything new you want in Git needs
-`git add -f` once. The block always closes with `!/gat.lock`, `!/gat.yaml`,
-`!/.gitignore`, and `!/.gatignore`, so no rule above them, Gat's or your own,
-hides Gat's files from Git.
+`git add -f` once. The block ends with exceptions for `gat.lock`, all its
+shards (`!/gat.lock/**`), `gat.yaml`, `.gitignore`, and `.gatignore`. These keep
+Gat's files visible to Git even when an earlier rule matches them.
+
+Gat v0.1.0 moves managed rules from `.git/info/exclude` to `.gitignore`.
+When upgrading from v0.0.15 or earlier, follow these steps.
+
+1. If Gat tracked the root `.gitignore` or `.gatignore`, use
+   `gat rm --cached` with that path to keep the file and remove its lock entry.
+2. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
+3. Run `gat system clean git` once per clone to remove the old block.
+   Linked worktrees share the old file. Gat preserves your other rules.
 
 Prefer directory and glob arguments over long lists of files. Every `add`,
 `mv`, `rm`, and `sync` then reconciles the block the same way: each tracked

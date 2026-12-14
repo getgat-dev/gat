@@ -219,9 +219,16 @@ pub(crate) fn verify_gitignore(
 pub fn mutate_gitignore<T, E: From<GitIgnoreFileError>>(
     layout: &RepositoryLayout,
     observed: Option<GitIgnoreObservation>,
+    derive: impl FnMut(&str) -> Result<(Edit, T), E>,
+) -> Result<(GitIgnoreUpdate, T), E> {
+    mutate_at(layout.gitignore_path(), observed, derive)
+}
+
+pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
+    path: PathBuf,
+    observed: Option<GitIgnoreObservation>,
     mut derive: impl FnMut(&str) -> Result<(Edit, T), E>,
 ) -> Result<(GitIgnoreUpdate, T), E> {
-    let path = layout.gitignore_path();
     let mut observed = observed.map(|observation| observation.0);
     for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
         let source = match observed.take() {

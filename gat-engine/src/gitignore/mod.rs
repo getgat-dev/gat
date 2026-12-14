@@ -65,7 +65,7 @@ impl<'cfg> BlockConfig<'cfg> {
     /// (see [`gat_io::StateStore::desired_fingerprint`]).
     fn fingerprint(&self, desired_fingerprint: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gat-gitignore-v2\0");
+        hasher.update(b"gat-gitignore-v3\0");
         hasher.update(desired_fingerprint);
         // Either text can contain NUL, so lengths frame both lists.
         hasher.update(&(self.pinned.len() as u64).to_le_bytes());
@@ -107,6 +107,8 @@ impl<'cfg> BlockConfig<'cfg> {
             body.push_str(name);
             body.push('\n');
         }
+        // Reopening the directory alone leaves shards subject to globs like /**/*.tsv.
+        body.push_str("!/gat.lock/**\n");
         body
     }
 
@@ -244,56 +246,74 @@ fn publish(
     Ok((status, update))
 }
 
-/// How maintenance finds the managed block.
+/// How the root `.gitignore` compares with the rules required by the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockInspection {
-    /// Whether `.gitignore` holds a block at all, whatever is in it.
-    pub present: bool,
-    pub state: BlockState,
-}
-
-/// The managed block, held against what reconciling it now would write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockState {
-    /// `git.manage_gitignore` is off: nothing to hold it against.
+pub enum GitInspect {
+    /// `git.manage_gitignore` is off.
     Unmanaged,
     Current,
     Stale,
-    /// What it should hold could not be worked out.
-    Unvalidated,
+    /// The block exists, but its expected contents could not be determined.
+    PresentButUnvalidated,
+    /// No block exists and it is unclear whether one is needed.
+    UnableToDeriveExpected,
 }
 
-/// Inspect the managed block without touching `.gitignore`.
-pub fn inspect(repo: &Repo) -> Result<BlockInspection> {
+pub(crate) fn inspect(repo: &Repo) -> Result<GitInspect> {
     let existing = gat_io::read_gitignore(repo.layout())?.unwrap_or_default();
-    let stale = || -> Result<Option<bool>> {
+    Ok(inspect_existing(repo, &existing))
+}
+
+fn inspect_existing(repo: &Repo, existing: &str) -> GitInspect {
+    let preview = || -> Result<Option<GitIgnoreStatus>> {
         let cfg = repo.load_config().map_err(Box::new)?;
         let Some(block) = BlockConfig::of(&cfg) else {
             return Ok(None);
         };
         // Justified full read: see [`reconcile`].
         let lock = LockStore::load_repository(repo.layout())?;
-        Ok(Some(block.preview(&existing, &lock)?.changed))
+        block.preview(existing, &lock).map(Some)
     };
-    Ok(BlockInspection {
-        present: managed_block::extract_body(&existing).is_some(),
-        state: match stale() {
-            Ok(None) => BlockState::Unmanaged,
-            Ok(Some(true)) => BlockState::Stale,
-            Ok(Some(false)) => BlockState::Current,
-            Err(_) => BlockState::Unvalidated,
-        },
-    })
+    match preview() {
+        Ok(None) => GitInspect::Unmanaged,
+        Ok(Some(status)) if status.changed => GitInspect::Stale,
+        Ok(Some(_)) => GitInspect::Current,
+        Err(_) if managed_block::extract_body(existing).is_some() => {
+            GitInspect::PresentButUnvalidated
+        }
+        Err(_) => GitInspect::UnableToDeriveExpected,
+    }
 }
 
-/// Remove only Gat's managed block from `.gitignore`, leaving every other
-/// line untouched, and the file itself once nothing else is left in it.
-/// Returns whether there was a block to remove.
-pub fn remove_managed_block(repo: &Repo) -> Result<bool> {
-    let (update, ()) = gat_io::mutate_gitignore(repo.layout(), None, |existing| {
-        Ok::<_, GitIgnoreError>((managed_block::converge(existing, ""), ()))
+/// Outcome of cleaning the root `.gitignore` in this worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitIgnoreClean {
+    Absent,
+    Unmanaged,
+    Current,
+    RemovedStale,
+    PreservedUnvalidated,
+}
+
+/// Always validate the file generation being edited, including on retry.
+pub(crate) fn clean(repo: &Repo) -> Result<GitIgnoreClean> {
+    let (_, outcome) = gat_io::mutate_gitignore(repo.layout(), None, |existing| -> Result<_> {
+        if managed_block::extract_body(existing).is_none() {
+            return Ok((Edit::Unchanged, GitIgnoreClean::Absent));
+        }
+        Ok(match inspect_existing(repo, existing) {
+            GitInspect::Unmanaged => (Edit::Unchanged, GitIgnoreClean::Unmanaged),
+            GitInspect::Current => (Edit::Unchanged, GitIgnoreClean::Current),
+            GitInspect::Stale => (
+                managed_block::converge(existing, ""),
+                GitIgnoreClean::RemovedStale,
+            ),
+            GitInspect::PresentButUnvalidated | GitInspect::UnableToDeriveExpected => {
+                (Edit::Unchanged, GitIgnoreClean::PreservedUnvalidated)
+            }
+        })
     })?;
-    Ok(update.changed())
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -345,7 +365,7 @@ mod tests {
     }
 
     /// The lines closing every block, which keep Gat's own files in Git.
-    const KEPT: &str = "!/gat.lock\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n";
+    const KEPT: &str = "!/gat.lock\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n!/gat.lock/**\n";
 
     /// What the managed block ignores: its body up to the closing [`KEPT`]
     /// lines. `None` when `.gitignore` holds no block.
@@ -634,12 +654,12 @@ mod tests {
             format!("{END}\n*.user\n{BEGIN}\n"),
         ] {
             std::fs::write(&path, &user).unwrap();
-            assert!(!inspect(&repo).unwrap().present);
-            assert!(!remove_managed_block(&repo).unwrap());
+            assert_eq!(inspect(&repo).unwrap(), GitInspect::Current);
+            assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
             reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
-            assert!(inspect(&repo).unwrap().present);
-            assert!(remove_managed_block(&repo).unwrap());
+            assert_eq!(inspect(&repo).unwrap(), GitInspect::Stale);
+            assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::RemovedStale);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
         }
     }
@@ -662,7 +682,7 @@ mod tests {
                 KEPT.replace('\n', "\r\n")
             )
         );
-        assert!(remove_managed_block(&repo).unwrap());
+        assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::RemovedStale);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# my own rule\r\n*.log\r\n"
@@ -670,13 +690,29 @@ mod tests {
     }
 
     #[test]
-    fn remove_managed_block_deletes_a_file_that_was_only_the_block() {
+    fn invalid_config_distinguishes_an_absent_block_from_one_to_preserve() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        std::fs::write(tmp.path().join("gat.yaml"), "git: [").unwrap();
+        assert_eq!(inspect(&repo).unwrap(), GitInspect::UnableToDeriveExpected);
+        assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
+
+        let path = gitignore(tmp.path());
+        let original = format!("{BEGIN}\n/big.bin\n{END}\n");
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(inspect(&repo).unwrap(), GitInspect::PresentButUnvalidated);
+        assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::PreservedUnvalidated);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn cleanup_deletes_a_file_that_was_only_the_stale_block() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         let path = gitignore(tmp.path());
         std::fs::write(&path, format!("{BEGIN}\r\n/big.bin\r\n{END}\r\n")).unwrap();
 
-        assert!(remove_managed_block(&repo).unwrap());
+        assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::RemovedStale);
 
         assert!(!path.exists());
     }
@@ -815,6 +851,24 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_a_block_repaired_before_publication() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["current.bin"]);
+        repo.publish_lock_fixture(&lock).unwrap();
+        let path = gitignore(tmp.path());
+        std::fs::write(&path, format!("{BEGIN}\n/stale.bin\n{END}\n")).unwrap();
+        let repaired = format!("{BEGIN}\n/current.bin\n{KEPT}{END}\n");
+        let replacement = repaired.clone();
+        hooks::set_before_revalidate(move |path| std::fs::write(path, &replacement).unwrap());
+        let result = clean(&repo);
+        hooks::clear_before_revalidate();
+
+        assert_eq!(result.unwrap(), GitIgnoreClean::Current);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), repaired);
+    }
+
+    #[test]
     fn concurrent_edits_on_every_attempt_surface_a_clear_error() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
@@ -822,7 +876,7 @@ mod tests {
 
         hooks::set_before_revalidate(rewrite_on(tmp.path()));
         let synced = reconcile_lock(&repo, &lock_of(&["a.bin", "b.bin"]));
-        let removed = remove_managed_block(&repo);
+        let removed = clean(&repo);
         hooks::clear_before_revalidate();
 
         for message in [

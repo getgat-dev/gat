@@ -34,8 +34,8 @@ pub enum RemoveError {
 ///
 /// # Errors
 ///
-/// Fails when `path` is not materializable on this host, crosses a symlinked
-/// ancestor, or cannot be inspected.
+/// Fails when `path` is reserved, cannot be materialized on this host,
+/// crosses a symlink or nested repository, or cannot be inspected.
 pub fn inspect_read_path(
     repo: &Repository,
     path: &GatPath,
@@ -48,8 +48,8 @@ pub fn inspect_read_path(
 ///
 /// # Errors
 ///
-/// Fails when `path` is not materializable on this host or crosses a
-/// symlinked ancestor.
+/// Fails when `path` is reserved, cannot be materialized on this host,
+/// or crosses a symlinked ancestor.
 pub fn validate_mutation_path(repo: &Repository, path: &GatPath) -> Result<(), WorktreePathError> {
     repo.worktree_client().validate_mutation(path)
 }
@@ -67,8 +67,7 @@ pub fn validate_mutation_paths(
     repo.worktree_client().validate_mutations(paths)
 }
 
-/// Rejects paths reserved for repository infrastructure (`.git`, `.gat`,
-/// `gat.lock`, `gat.yaml`).
+/// Rejects reserved root names and Git metadata at any depth, including case variants.
 ///
 /// # Errors
 ///

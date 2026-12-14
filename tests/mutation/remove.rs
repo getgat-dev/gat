@@ -28,6 +28,27 @@ fn rm_with_progress(
 }
 
 #[test]
+fn rm_requires_cached_to_untrack_a_previously_allowed_ignore_file() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let ignore = tmp.path().join(".gatignore");
+    std::fs::write(&ignore, b"private/\n").unwrap();
+    let mut lock = Lock::default();
+    lock.upsert(gp(".gatignore"), gat_core::oid::Oid::from_bytes([1; 32]));
+    repo.publish_lock_fixture(&lock).unwrap();
+
+    let paths = [PathBuf::from(".gatignore")];
+    assert!(matches!(
+        rm(&repo, &paths, false),
+        Err(RemoveError::Path(
+            gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+        ))
+    ));
+    assert_eq!(rm(&repo, &paths, true).unwrap().paths, [gp(".gatignore")]);
+    assert_eq!(std::fs::read(ignore).unwrap(), b"private/\n");
+}
+
+#[test]
 #[cfg(unix)]
 fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
     use std::os::unix::fs::PermissionsExt;

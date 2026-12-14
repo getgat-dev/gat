@@ -7,7 +7,7 @@ use gat_core::progress::{
 use gat_engine::{
     DestinationKind, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
     WorktreeMoveError, WorktreePathError, WorktreeRollbackError, inspect_move_destination,
-    move_worktree_path, validate_mutation_path,
+    move_worktree_path, reject_infrastructure_path, validate_mutation_path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +99,7 @@ pub fn move_path(
     progress: &dyn ProgressReporter,
 ) -> Result<MoveOutcome> {
     let MoveRequest { src, dst, force } = request;
+    reject_infrastructure_path(&dst)?;
     repo.with_desired_mutation(progress, |cfg, mut desired| {
         let policy = MountOwnership::new(&cfg.mounts)?;
         assert_root_owned(&policy, &dst)?;

@@ -143,9 +143,9 @@ pub use self::maintenance::{
 };
 use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_version};
 
+pub(crate) use self::query::CandidateBound;
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
-pub(crate) use self::query::{CandidateBound, DesiredRows};
 pub use self::query::{DesiredQuery, DesiredWalk};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
