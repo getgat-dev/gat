@@ -1,5 +1,6 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
-use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
+use gat_core::git_ignore::GitIgnoreRule;
+use gat_core::globs::{GatGlobPattern, GlobError};
 use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
 use gat_core::pathspec::Pathspec;
@@ -64,8 +65,6 @@ pub enum AddError {
     Snapshot(Box<gat_engine::RepoSnapshotError>),
     #[error("`{path}` is already tracked by git")]
     AlreadyGitTracked { path: GatPath },
-    #[error("`{path}` is ignored by git")]
-    IgnoredByGit { path: GatPath },
     #[error("`{path}` is ignored by .gatignore")]
     IgnoredByGatignore { path: GatPath },
     #[error(transparent)]
@@ -136,6 +135,9 @@ fn add_with_limits(
         let policy = MountOwnership::new(&cfg.mounts)?;
 
         let mut exclusions = Vec::new();
+        // The Git rule each argument asks for; `.gitignore` keeps those
+        // that cover a path this add tracks.
+        let mut proposed = Vec::new();
         let (added, rows) = {
             let mut context = AddContext {
                 progress,
@@ -152,74 +154,9 @@ fn add_with_limits(
                 discovering: None,
                 hashing: None,
             };
-            // Opening the Git index/ignore lookup can itself be expensive.
+            // Opening the Git index can itself be expensive.
             context.discovery_activity(ProgressActivity::ClassifyingSelectors);
-            let classified = desired.with_git_path_status_lookup(|lookup| -> Result<()> {
-                let mut selectors = HashSet::new();
-                for spec in &request.paths {
-                    let path = match spec.path() {
-                        GatSubpath::Root => None,
-                        GatSubpath::Path(path) => Some(path),
-                    };
-                    if !selectors.insert(path) {
-                        continue;
-                    }
-                    let Some(path) = path else {
-                        let count = add_dir(&mut context, &policy, None, request.force)?;
-                        context.rows.push(AddedRow {
-                            path: GatSubpath::Root,
-                            file_count: Some(count),
-                        });
-                        continue;
-                    };
-                    reject_infrastructure_path(path)?;
-                    let kind = inspect_read_path(repo, path)?;
-                    match kind {
-                        EntryKind::Symlink => {
-                            return Err(AddError::Path(
-                                WorktreePathError::UnsupportedLeafSymlink {
-                                    path: path.to_string(),
-                                },
-                            ));
-                        }
-                        EntryKind::Directory => {
-                            let count = add_dir(&mut context, &policy, Some(path), request.force)?;
-                            context.rows.push(AddedRow {
-                                path: GatSubpath::Path(path.clone()),
-                                file_count: Some(count),
-                            });
-                        }
-                        EntryKind::File => {
-                            assert_addable(&context, &policy, path, request.force)?;
-                            let status = lookup(path.as_str())?;
-                            if status.tracked {
-                                return Err(AddError::AlreadyGitTracked { path: path.clone() });
-                            }
-                            if !request.force
-                                && status.gitignored
-                                && !desired.desired_any_exact(path).map_err(Box::new)?
-                            {
-                                return Err(AddError::IgnoredByGit { path: path.clone() });
-                            }
-                            context.queue_candidate(AddCandidate::new(path.clone()), true)?;
-                        }
-                        EntryKind::Other => {
-                            return Err(AddError::UnsupportedFileType { path: path.clone() });
-                        }
-                        EntryKind::Missing => match spec.wildcard()? {
-                            Some(glob) => {
-                                add_glob(&mut context, &policy, path, &glob, request.force)?;
-                            }
-                            None => {
-                                return Err(AddError::NoMatch {
-                                    pattern: path.clone(),
-                                });
-                            }
-                        },
-                    }
-                }
-                Ok(())
-            });
+            let classified = add_selectors(&mut context, &policy, repo, &request, &mut proposed);
             // Earlier candidates must finish before reporting a later selector error.
             context.flush_candidates()?;
             classified?;
@@ -240,11 +177,13 @@ fn add_with_limits(
         ));
         let mut desired = desired.into_mutation().map_err(Box::new)?;
         applying.set_activity(ProgressActivity::PublishingDesiredState);
-        desired.publish_upserts(added).map_err(Box::new)?;
+        let published = desired.publish_upserts(added).map_err(Box::new)?;
         applying.set_activity(ProgressActivity::RecordingMaterializedState);
         desired.record_published_materialized().map_err(Box::new)?;
-        applying.set_activity(ProgressActivity::RegeneratingExcludes);
-        desired.sync_excludes().map_err(Box::new)?;
+        applying.set_activity(ProgressActivity::ReconcilingGitIgnore);
+        desired
+            .reconcile_gitignore(published, &proposed)
+            .map_err(Box::new)?;
         applying.finish();
 
         Ok(AddOutcome {
@@ -323,6 +262,64 @@ impl AddContext<'_, '_, '_, '_> {
     }
 }
 
+/// Queues what each argument selects and collects, in `proposed`, the Git
+/// rule each asks for. Stops at the first argument that cannot be added.
+fn add_selectors<'a>(
+    context: &mut AddContext<'a, '_, '_, '_>,
+    policy: &MountOwnership,
+    repo: &Repository,
+    request: &'a AddRequest,
+    proposed: &mut Vec<GitIgnoreRule<'static>>,
+) -> Result<()> {
+    let mut selectors = HashSet::new();
+    for spec in &request.paths {
+        let path = spec.path().as_path();
+        if !selectors.insert(path) {
+            continue;
+        }
+        // The root is a directory that needs no inspecting.
+        let Some(path) = path else {
+            add_directory(context, policy, spec.path(), request.force, proposed)?;
+            continue;
+        };
+        reject_infrastructure_path(path)?;
+        let kind = inspect_read_path(repo, path)?;
+        match kind {
+            EntryKind::Symlink => {
+                return Err(AddError::Path(WorktreePathError::UnsupportedLeafSymlink {
+                    path: path.to_string(),
+                }));
+            }
+            EntryKind::Directory => {
+                add_directory(context, policy, spec.path(), request.force, proposed)?;
+            }
+            EntryKind::File => {
+                assert_addable(context, policy, path, request.force)?;
+                if context.desired.is_git_tracked(path)? {
+                    return Err(AddError::AlreadyGitTracked { path: path.clone() });
+                }
+                context.queue_candidate(AddCandidate::new(path.clone()), true)?;
+                proposed.push(GitIgnoreRule::path(path));
+            }
+            EntryKind::Other => {
+                return Err(AddError::UnsupportedFileType { path: path.clone() });
+            }
+            EntryKind::Missing => match spec.wildcard()? {
+                Some(glob) => {
+                    add_glob(context, policy, path, &glob, request.force)?;
+                    proposed.push(GitIgnoreRule::glob(&glob));
+                }
+                None => {
+                    return Err(AddError::NoMatch {
+                        pattern: path.clone(),
+                    });
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
 fn assert_addable(
     context: &AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
@@ -368,28 +365,40 @@ fn ingest_files(
     })?)
 }
 
-fn add_dir<'a>(
+/// Adds what is below `directory`, the root included, and proposes the one
+/// rule that covers it.
+fn add_directory<'a>(
     context: &mut AddContext<'a, '_, '_, '_>,
     policy: &MountOwnership,
-    path: Option<&'a GatPath>,
+    directory: &'a GatSubpath,
     force: bool,
-) -> Result<usize> {
-    if context.directories.contains(&None)
+    proposed: &mut Vec<GitIgnoreRule<'static>>,
+) -> Result<()> {
+    let path = directory.as_path();
+    // A directory already walked took everything below it.
+    let walked = context.directories.contains(&None)
         || path.is_some_and(|path| {
             path.ancestors()
                 .any(|prefix| context.directories.contains(&Some(prefix)))
-        })
-    {
-        return Ok(0);
-    }
-    context.discovery_activity(ProgressActivity::WalkingDirectory);
-    let candidates = context
-        .desired
-        .discover_add_candidates(path, None, force, context.exclusions)
-        .map_err(Box::new)?;
-    let count = process_candidates(context, policy, candidates, false)?;
-    context.directories.insert(path.map(GatPath::as_borrowed));
-    Ok(count)
+        });
+    let count = if walked {
+        0
+    } else {
+        context.discovery_activity(ProgressActivity::WalkingDirectory);
+        let candidates = context
+            .desired
+            .discover_add_candidates(path, None, force, context.exclusions)
+            .map_err(Box::new)?;
+        let count = process_candidates(context, policy, candidates, false)?;
+        context.directories.insert(path.map(GatPath::as_borrowed));
+        count
+    };
+    context.rows.push(AddedRow {
+        path: directory.clone(),
+        file_count: Some(count),
+    });
+    proposed.push(GitIgnoreRule::directory(directory));
+    Ok(())
 }
 
 /// Adds the files matching `glob`; `pattern` is the argument as resolved,
@@ -448,13 +457,8 @@ fn process_candidates(
 }
 
 fn glob_traversal_dir(glob: &GatGlobPattern) -> &str {
-    match glob.bound() {
-        GlobBound::Any => "",
-        GlobBound::Prefix(prefix) | GlobBound::Exact(prefix) => match prefix.rfind('/') {
-            Some(index) => &prefix[..index],
-            None => "",
-        },
-    }
+    let prefix = glob.bound().literal_prefix();
+    prefix.rfind('/').map_or("", |index| &prefix[..index])
 }
 
 /// Adds with at most `window` candidates in flight and returns the observed

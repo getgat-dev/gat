@@ -363,18 +363,6 @@ impl From<gat_core::config::ConfigError> for Failure {
                         UserLine::authored("."),
                     ])),
             ),
-            DomainError::InvalidExcludeGranularity { value } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "Unknown exclude granularity",
-                )
-                .with_subject(UserLine::identifier(value))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Valid granularities are: "),
-                    enumerated(gat_core::config::EXCLUDE_GRANULARITIES),
-                    UserLine::authored("."),
-                ])),
-            ),
             DomainError::InvalidShardLevels { value, .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,

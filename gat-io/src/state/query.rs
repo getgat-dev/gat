@@ -9,8 +9,8 @@
 //! `matches()` remains the semantic authority. This module owns the
 //! `IN (...)` chunking, the lexical range bounds, the ordering guarantee,
 //! and whether a caller streams rows through a cursor or collects them
-//! into a `Vec` containing all matches. Path-only exclusion scans reuse these range
-//! predicates to enumerate the complement of [`DesiredPathExclusions`].
+//! into a `Vec` containing all matches. A path-only walk reuses these range
+//! predicates to seek past the subtrees its visitor skips ([`DesiredWalk`]).
 //!
 //! Two rules keep that split honest:
 //!
@@ -87,40 +87,33 @@ struct LexicalRange {
     upper: Option<String>,
 }
 
-/// Canonical descendant ranges to omit from desired-path enumeration.
-/// The exact directory name remains eligible as a file path.
-#[derive(Default)]
-pub struct DesiredPathExclusions {
-    ranges: Vec<LexicalRange>,
+/// How a walk over the desired paths goes on after one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesiredWalk {
+    /// With the next path.
+    Next,
+    /// With the next path that is not below this directory.
+    SkipBelow(gat_core::lexical_path::GatPath),
 }
 
-impl DesiredPathExclusions {
-    #[must_use]
-    pub fn new(directories: impl IntoIterator<Item = gat_core::lexical_path::GatPath>) -> Self {
-        let mut ranges = directories
-            .into_iter()
-            .map(|path| {
-                let (lower, upper) = descendant_range(path.as_str());
-                LexicalRange {
-                    lower,
-                    upper: Some(upper),
-                }
-            })
-            .collect();
-        coalesce_ranges(&mut ranges);
-        Self { ranges }
-    }
-
-    #[must_use]
-    pub fn contains(&self, path: &gat_core::lexical_path::GatPath) -> bool {
-        let index = self
-            .ranges
-            .partition_point(|range| range.lower.as_str() <= path.as_str());
-        index > 0
-            && self.ranges[index - 1]
-                .upper
-                .as_deref()
-                .is_none_or(|upper| path.as_str() < upper)
+impl DesiredWalk {
+    /// Walk the paths of a loaded `lock` in their order, passing over what
+    /// `visit` skips. [`StateStore::walk_desired_paths`] is the same walk
+    /// over the store, which never reads what is skipped.
+    pub fn over_lock<E>(
+        lock: &gat_core::lock::Lock,
+        mut visit: impl FnMut(&gat_core::lexical_path::GatPath) -> std::result::Result<Self, E>,
+    ) -> std::result::Result<(), E> {
+        let mut entries = lock.entries.iter().peekable();
+        while let Some(entry) = entries.next() {
+            if let Self::SkipBelow(directory) = visit(&entry.path)? {
+                while entries
+                    .next_if(|entry| entry.path.is_or_under(&directory))
+                    .is_some()
+                {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -370,34 +363,7 @@ fn range_chunk_sql(
     frontier: Option<&str>,
     limit: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
-    lexical_range_sql(
-        DesiredProjection::PathAndOid,
-        lower,
-        upper,
-        frontier,
-        Some(limit),
-    )
-}
-
-#[derive(Clone, Copy)]
-enum DesiredProjection {
-    Path,
-    PathAndOid,
-}
-
-/// Shared index-range predicates for paged desired rows and path-only scans.
-fn lexical_range_sql(
-    projection: DesiredProjection,
-    lower: &str,
-    upper: Option<&str>,
-    frontier: Option<&str>,
-    limit: Option<usize>,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let columns = match projection {
-        DesiredProjection::Path => "path",
-        DesiredProjection::PathAndOid => "path, desired_oid",
-    };
-    let mut sql = format!("SELECT {columns} FROM state WHERE desired_oid IS NOT NULL");
+    let mut sql = String::from("SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL");
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(after) = frontier {
         sql.push_str(" AND path > ?");
@@ -410,13 +376,15 @@ fn lexical_range_sql(
         sql.push_str(" AND path < ?");
         params.push(upper.to_string().into());
     }
-    sql.push_str(" ORDER BY path");
-    if let Some(limit) = limit {
-        sql.push_str(" LIMIT ?");
-        params.push((limit as i64).into());
-    }
+    sql.push_str(" ORDER BY path LIMIT ?");
+    params.push((limit as i64).into());
     (sql, params)
 }
+
+/// The desired paths from a lower bound on, in order: the one statement a
+/// [`StateStore::walk_desired_paths`] seeks with.
+const DESIRED_PATHS_FROM: &str =
+    "SELECT path FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 ORDER BY path";
 
 /// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`, ordered
 /// so the concatenation of chunks over a globally sorted path list stays
@@ -821,68 +789,48 @@ pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Re
 }
 
 impl StateStore {
-    /// Visit desired paths in lexical order, seeking past excluded subtrees.
-    /// Complement intervals share the desired query layer's range predicates.
-    /// One read transaction keeps all interval scans on a coherent snapshot.
+    /// Walk the desired paths in lexical order, seeking past each subtree
+    /// `visit` skips instead of reading its rows.
+    /// One read transaction keeps every seek on a coherent snapshot.
     /// The callback must not write through this store or open another transaction.
-    /// Callback failures stop enumeration and release the snapshot.
-    pub fn visit_desired_paths_excluding<E>(
+    /// Callback failures stop the walk and release the snapshot.
+    pub fn walk_desired_paths<E>(
         &self,
-        excluded: &DesiredPathExclusions,
-        mut visit: impl FnMut(&gat_core::lexical_path::GatPath) -> std::result::Result<(), E>,
+        mut visit: impl FnMut(&gat_core::lexical_path::GatPath) -> std::result::Result<DesiredWalk, E>,
     ) -> std::result::Result<(), E>
     where
         E: From<StateStoreError>,
     {
-        if excluded.ranges.is_empty() {
-            return self.with_desired_paths(|mut paths| {
-                while let Some(path) = paths.next().map_err(E::from)? {
-                    visit(&path)?;
-                }
-                Ok(())
-            });
-        }
         let snapshot = self
             .conn
             .unchecked_transaction()
-            .state_context("opening pruned desired-path snapshot")
+            .state_context("opening desired-path walk snapshot")
             .map_err(E::from)?;
-        let mut lower = "";
-        for next in excluded
-            .ranges
-            .iter()
-            .map(Some)
-            .chain(std::iter::once(None))
         {
-            let (sql, params) = lexical_range_sql(
-                DesiredProjection::Path,
-                lower,
-                next.map(|range| range.lower.as_str()),
-                None,
-                None,
-            );
+            // One statement serves every seek; only its lower bound moves.
             let mut statement = snapshot
-                .prepare_cached(&sql)
-                .state_context("preparing pruned desired-path interval")
+                .prepare_cached(DESIRED_PATHS_FROM)
+                .state_context("preparing desired-path walk")
                 .map_err(E::from)?;
-            let rows = statement
-                .query(params_from_iter(params.iter()))
-                .state_context("opening pruned desired-path interval")
-                .map_err(E::from)?;
-            let mut paths = super::DesiredPaths { rows };
-            while let Some(path) = paths.next().map_err(E::from)? {
-                visit(&path)?;
-            }
-            if let Some(range) = next {
-                match range.upper.as_deref() {
-                    Some(upper) => lower = upper,
-                    None => break,
+            let mut lower = String::new();
+            'seek: loop {
+                let rows = statement
+                    .query([lower.as_str()])
+                    .state_context("seeking in desired-path walk")
+                    .map_err(E::from)?;
+                let mut paths = super::DesiredPaths { rows };
+                while let Some(path) = paths.next().map_err(E::from)? {
+                    if let DesiredWalk::SkipBelow(directory) = visit(&path)? {
+                        lower = descendant_range(directory.as_str()).1;
+                        continue 'seek;
+                    }
                 }
+                break;
             }
         }
         snapshot
             .commit()
-            .state_context("closing pruned desired-path snapshot")
+            .state_context("closing desired-path walk snapshot")
             .map_err(E::from)
     }
 
@@ -1332,90 +1280,81 @@ mod tests {
         after.3 - before.3
     }
 
+    /// The paths a walk visits when it skips below each of `skipped` on
+    /// first meeting a path there.
+    fn walk_skipping(store: &StateStore, skipped: &[&str]) -> Vec<String> {
+        let mut visited = Vec::new();
+        store
+            .walk_desired_paths(|path| -> Result<DesiredWalk> {
+                visited.push(path.as_str().to_owned());
+                let above = path
+                    .ancestors()
+                    .skip(1)
+                    .find(|ancestor| skipped.contains(&ancestor.as_str()));
+                Ok(above.map_or(DesiredWalk::Next, |directory| {
+                    DesiredWalk::SkipBelow(directory.to_owned())
+                }))
+            })
+            .unwrap();
+        visited
+    }
+
     #[test]
-    fn pruned_path_callback_failure_releases_the_read_snapshot() {
+    fn walk_callback_failure_releases_the_read_snapshot() {
         let (_tmp, store) = store_with(&["a", "covered/x", "z"]);
-        let excluded = DesiredPathExclusions::new([gp("covered")]);
         let mut visited = 0;
-        let result: std::result::Result<(), Box<dyn std::error::Error>> = store
-            .visit_desired_paths_excluding(&excluded, |_| {
+        let result: std::result::Result<(), Box<dyn std::error::Error>> =
+            store.walk_desired_paths(|_| {
                 visited += 1;
-                Err("stop enumeration".into())
+                Err("stop the walk".into())
             });
         assert!(result.is_err());
         assert_eq!(visited, 1);
         assert!(store.conn.is_autocommit());
-        let mut paths = Vec::new();
-        store
-            .visit_desired_paths_excluding(&excluded, |path| -> Result<()> {
-                paths.push(path.as_str().to_owned());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(paths, ["a", "z"]);
+        assert_eq!(walk_skipping(&store, &[]), ["a", "covered/x", "z"]);
     }
 
     #[test]
-    fn pruned_desired_paths_seek_past_covered_and_materialized_only_rows() {
+    fn walk_seeks_past_a_skipped_subtree_and_materialized_only_rows() {
         let (_tmp, store) = store_with(&["a", "data", "data0", "z"]);
         store.conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
             INSERT INTO state(path, desired_oid, desired_shard_id) SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;
             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
             INSERT INTO state(path, materialized_oid) SELECT printf('old/%05d', i), zeroblob(32) FROM n;").unwrap();
-        let excluded = DesiredPathExclusions::new([gp("data/sub"), gp("data"), gp("data")]);
-        assert_eq!(excluded.ranges.len(), 1);
-        let mut visited = Vec::new();
-        store
-            .visit_desired_paths_excluding(&excluded, |path| -> Result<()> {
-                visited.push(path.as_str().to_owned());
-                Ok(())
-            })
+
+        let before = test_support::snapshot();
+        let visited = walk_skipping(&store, &["data"]);
+        let after = test_support::snapshot();
+
+        // The file `data` is no descendant of the directory `data`.
+        assert_eq!(visited, ["a", "data", "data/00000", "data0", "z"]);
+        assert!(
+            after.3 - before.3 < 100,
+            "the walk must seek past both large trees, not read and filter them"
+        );
+        let mut explain = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {DESIRED_PATHS_FROM}"))
             .unwrap();
-        assert_eq!(visited, ["a", "data", "data0", "z"]);
-        for (lower, upper) in [("", Some("data/")), ("data0", None)] {
-            let (sql, params) =
-                lexical_range_sql(DesiredProjection::Path, lower, upper, None, None);
-            let mut explain = store
-                .conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap();
-            let plan: Vec<String> = explain
-                .query_map(params_from_iter(params.iter()), |row| row.get(3))
-                .unwrap()
-                .map(std::result::Result::unwrap)
-                .collect();
-            assert!(
-                plan.iter()
-                    .any(|line| line.contains("SEARCH") && line.contains("state_desired_path")),
-                "{plan:?}"
-            );
-            let mut statement = store.conn.prepare(&sql).unwrap();
-            statement
-                .query_map(params_from_iter(params.iter()), |row| {
-                    row.get::<_, String>(0)
-                })
-                .unwrap()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap();
-            assert!(
-                statement.get_status(rusqlite::StatementStatus::VmStep) < 1000,
-                "query must seek past both large trees, not scan and filter them"
-            );
-        }
+        let plan: Vec<String> = explain
+            .query_map(["data0"], |row| row.get(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("state_desired_path")),
+            "{plan:?}"
+        );
     }
 
     #[test]
-    fn pruned_desired_paths_preserve_order_across_multiple_ranges() {
-        let (_tmp, store) = store_with(&["a", "b/a", "c", "d/a", "e", "é/a", "ê"]);
-        let excluded = DesiredPathExclusions::new([gp("é"), gp("b"), gp("d")]);
-        let mut visited = Vec::new();
-        store
-            .visit_desired_paths_excluding(&excluded, |path| -> Result<()> {
-                visited.push(path.as_str().to_owned());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(visited, ["a", "c", "e", "ê"]);
+    fn walk_keeps_lexical_order_across_several_skips() {
+        let (_tmp, store) = store_with(&["a", "b/a", "b/b", "c", "d/a", "e", "é/a", "é/b", "ê"]);
+        assert_eq!(
+            walk_skipping(&store, &["é", "b", "d"]),
+            ["a", "b/a", "c", "d/a", "e", "é/a", "ê"]
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! exercised end-to-end (dispatch included) without going through real
 //! bootstrap (opendal registry init, a Tokio runtime, actual argv), and
 //! it's the one place command-selection policy -- which commands sync
-//! `.git/info/exclude` first, which suppress routine sync output, how
+//! `.gitignore` first, which suppress routine sync output, how
 //! `gat sync`'s validation/fetch defaults are resolved -- lives, instead
 //! of being spread across process adapters and individual commands.
 //! Process adapters render an `Outcome` through `output::render` and obtain
@@ -611,15 +611,15 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
     let repo = &context.repo;
     let lifecycle_sink = &context.lifecycle;
 
-    // No blanket `.git/info/exclude` refresh here: reconciling excludes on
+    // No blanket `.gitignore` refresh here: reconciling the block on
     // every invocation (even read-only ones like `status`/`ls-files`, or
     // ones that don't touch `gat.lock` like `push`/`fetch`/`gc`) would
-    // write to `.git/info/exclude` when nothing warrants it, and could
+    // write to `.gitignore` when nothing warrants it, and could
     // fail outright if that file happens to be unwritable. Instead, every
     // command that can actually change `gat.lock` (`add`/`rm`/`mv`) or
     // that reconciles the working tree against it (`sync`/`pull`, and Git
-    // hooks via `hook`) refreshes excludes itself, right after saving the
-    // lock. That per-command choice is the explicit exclude-sync policy;
+    // hooks via `hook`) reconciles the block itself, right after saving the
+    // lock. That per-command choice is the explicit `.gitignore` policy;
     // this dispatcher deliberately does not add a second, blanket one.
     let progress = if cli.command.is_git_entrypoint() {
         &NoopProgress as &dyn ProgressReporter

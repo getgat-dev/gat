@@ -8,7 +8,7 @@ use super::{BUSY_TIMEOUT_MS, Connection, Path, Result, StateResultExt, StateStor
 /// A version-`0` database is initialized to this schema. Any other
 /// unsupported version fails closed instead of being migrated or discarded
 /// and rebuilt; see [`check_schema_version`].
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Per-connection pragmas, applied on every open since (aside from
 /// `journal_mode`) none of these persist in the database file itself.
@@ -145,22 +145,22 @@ fn create_schema(conn: &Connection) -> Result<()> {
          -- for a repository with nothing tracked yet, with no special
          -- empty-catalog case required anywhere to make that true.
          --
-         -- `exclude_fingerprint`/`exclude_count` cache the fingerprint
-         -- (desired fingerprint plus the `git` settings and the Git state
-         -- they observe) and rule count that `.git/info/exclude`'s gat-managed block was last
-         -- regenerated from. The fingerprint
-         -- proves only that the *inputs* to that regeneration are
-         -- unchanged; `exclude_block_identity` (BLAKE3 of exactly the
+         -- `gitignore_fingerprint`/`gitignore_count` cache the fingerprint
+         -- (desired fingerprint plus the configured patterns and mount
+         -- targets) and rule count that `.gitignore`'s gat-managed block
+         -- was last reconciled from. The fingerprint
+         -- proves only that the *inputs* to that reconciliation are
+         -- unchanged; `gitignore_block_identity` (BLAKE3 of exactly the
          -- gat-managed block's own bytes, never the whole file -- lines
          -- outside gat's markers are user-owned and are never folded
-         -- into gat's semantic output identity) and `exclude_proof` (one
+         -- into gat's semantic output identity) and `gitignore_proof` (one
          -- optional encoded `crate::file_state::StatProof`, same shape
          -- as `lock_shards.proof`) additionally
          -- prove the *output* file on disk still matches what was last
          -- written -- so an externally deleted or hand-edited
-         -- `.git/info/exclude` is never mistaken for unchanged just
+         -- `.gitignore` is never mistaken for unchanged just
          -- because its generating inputs didn't change. `NULL`
-         -- `exclude_proof` means the block identity is known but must be
+         -- `gitignore_proof` means the block identity is known but must be
          -- re-established from bytes before any stat-only reuse.
          -- `validation_required` records whether `gat system repair state`
          -- destructively rebuilt this database's materialized ledger
@@ -171,19 +171,19 @@ fn create_schema(conn: &Connection) -> Result<()> {
          -- separate marker file, so there is no window where the ledger
          -- is reset but the reduced-trust condition isn't yet durable.
          CREATE TABLE IF NOT EXISTS reconciliation_meta (
-             id                    INTEGER PRIMARY KEY CHECK (id = 1),
-             desired_fingerprint   BLOB NOT NULL CHECK (typeof(desired_fingerprint) = 'blob' AND length(desired_fingerprint) = 32),
-             exclude_fingerprint   BLOB CHECK (
-                 exclude_fingerprint IS NULL OR (typeof(exclude_fingerprint) = 'blob' AND length(exclude_fingerprint) = 32)
+             id                       INTEGER PRIMARY KEY CHECK (id = 1),
+             desired_fingerprint      BLOB NOT NULL CHECK (typeof(desired_fingerprint) = 'blob' AND length(desired_fingerprint) = 32),
+             gitignore_fingerprint    BLOB CHECK (
+                 gitignore_fingerprint IS NULL OR (typeof(gitignore_fingerprint) = 'blob' AND length(gitignore_fingerprint) = 32)
              ),
-             exclude_count         INTEGER NOT NULL DEFAULT 0 CHECK (typeof(exclude_count) = 'integer' AND exclude_count >= 0),
-             exclude_block_identity BLOB CHECK (
-                 exclude_block_identity IS NULL OR (typeof(exclude_block_identity) = 'blob' AND length(exclude_block_identity) = 32)
+             gitignore_count          INTEGER NOT NULL DEFAULT 0 CHECK (typeof(gitignore_count) = 'integer' AND gitignore_count >= 0),
+             gitignore_block_identity BLOB CHECK (
+                 gitignore_block_identity IS NULL OR (typeof(gitignore_block_identity) = 'blob' AND length(gitignore_block_identity) = 32)
              ),
-             exclude_proof         BLOB CHECK (exclude_proof IS NULL OR exclude_block_identity IS NOT NULL),
-             validation_required   INTEGER NOT NULL DEFAULT 0 CHECK (validation_required IN (0, 1)),
-             CHECK ((exclude_fingerprint IS NULL) = (exclude_block_identity IS NULL)),
-             CHECK (exclude_fingerprint IS NOT NULL OR exclude_count = 0)
+             gitignore_proof          BLOB CHECK (gitignore_proof IS NULL OR gitignore_block_identity IS NOT NULL),
+             validation_required      INTEGER NOT NULL DEFAULT 0 CHECK (validation_required IN (0, 1)),
+             CHECK ((gitignore_fingerprint IS NULL) = (gitignore_block_identity IS NULL)),
+             CHECK (gitignore_fingerprint IS NOT NULL OR gitignore_count = 0)
          );
 
          INSERT OR IGNORE INTO reconciliation_meta (id, desired_fingerprint)
@@ -333,28 +333,28 @@ mod tests {
     }
 
     #[test]
-    fn metadata_rejects_invalid_hashes_and_incomplete_exclude_records() {
+    fn metadata_rejects_invalid_hashes_and_incomplete_gitignore_records() {
         let conn = database();
         for sql in [
             "INSERT INTO lock_shards(shard_id, identity) VALUES('gat.lock', zeroblob(31))",
             "INSERT INTO lock_shards(shard_id, identity) VALUES('gat.lock', '01234567890123456789012345678901')",
             "UPDATE reconciliation_meta SET desired_fingerprint = zeroblob(31)",
             "UPDATE reconciliation_meta SET desired_fingerprint = '01234567890123456789012345678901'",
-            "UPDATE reconciliation_meta SET exclude_fingerprint = zeroblob(32)",
-            "UPDATE reconciliation_meta SET exclude_block_identity = zeroblob(32)",
-            "UPDATE reconciliation_meta SET exclude_proof = zeroblob(25)",
-            "UPDATE reconciliation_meta SET exclude_count = 1",
-            "UPDATE reconciliation_meta SET exclude_count = -1",
-            "UPDATE reconciliation_meta SET exclude_count = 0.5",
+            "UPDATE reconciliation_meta SET gitignore_fingerprint = zeroblob(32)",
+            "UPDATE reconciliation_meta SET gitignore_block_identity = zeroblob(32)",
+            "UPDATE reconciliation_meta SET gitignore_proof = zeroblob(25)",
+            "UPDATE reconciliation_meta SET gitignore_count = 1",
+            "UPDATE reconciliation_meta SET gitignore_count = -1",
+            "UPDATE reconciliation_meta SET gitignore_count = 0.5",
             "UPDATE reconciliation_meta SET validation_required = 2",
-            "UPDATE reconciliation_meta SET exclude_fingerprint = zeroblob(31), exclude_block_identity = zeroblob(32)",
-            "UPDATE reconciliation_meta SET exclude_fingerprint = zeroblob(32), exclude_block_identity = '01234567890123456789012345678901'",
+            "UPDATE reconciliation_meta SET gitignore_fingerprint = zeroblob(31), gitignore_block_identity = zeroblob(32)",
+            "UPDATE reconciliation_meta SET gitignore_fingerprint = zeroblob(32), gitignore_block_identity = '01234567890123456789012345678901'",
         ] {
             rejects_check(&conn, sql);
         }
         conn.execute_batch("INSERT INTO lock_shards(shard_id, identity) VALUES('gat.lock', zeroblob(32));
-            UPDATE reconciliation_meta SET exclude_fingerprint = zeroblob(32), exclude_block_identity = zeroblob(32), exclude_count = 3;
-            UPDATE reconciliation_meta SET exclude_proof = zeroblob(25), validation_required = 1;
-            UPDATE reconciliation_meta SET exclude_fingerprint = NULL, exclude_block_identity = NULL, exclude_count = 0, exclude_proof = NULL;").unwrap();
+            UPDATE reconciliation_meta SET gitignore_fingerprint = zeroblob(32), gitignore_block_identity = zeroblob(32), gitignore_count = 3;
+            UPDATE reconciliation_meta SET gitignore_proof = zeroblob(25), validation_required = 1;
+            UPDATE reconciliation_meta SET gitignore_fingerprint = NULL, gitignore_block_identity = NULL, gitignore_count = 0, gitignore_proof = NULL;").unwrap();
     }
 }

@@ -130,19 +130,18 @@ pub(super) fn render(
     .filter(|(count, _)| *count > 0)
     .map(|(count, label)| count_line(count, label))
     .collect();
-    if sync.excludes_changed {
-        parts.push(if sync.dry_run {
-            UserLine::compose([
-                UserLine::authored("would update excludes ("),
-                UserLine::counted(sync.excludes_count, "path", "paths"),
-                UserLine::authored(")"),
-            ])
-        } else {
-            UserLine::compose([
-                UserLine::counted(sync.excludes_count, "path", "paths"),
-                UserLine::authored(" excluded"),
-            ])
-        });
+    if let Some(gitignore) = sync.gitignore
+        && gitignore.changed
+    {
+        parts.push(UserLine::compose([
+            UserLine::authored(if sync.dry_run {
+                "would update .gitignore ("
+            } else {
+                "updated .gitignore ("
+            }),
+            UserLine::counted(gitignore.count, "rule", "rules"),
+            UserLine::authored(")"),
+        ]));
     }
     let summary = if parts.is_empty() {
         UserLine::authored("no changes")

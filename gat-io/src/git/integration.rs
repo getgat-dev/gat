@@ -5,10 +5,39 @@ use super::BoxedSource;
 use crate::RepositoryLayout;
 use gat_core::git::ManagedHook;
 
-const ATTR_BEGIN: &str = "# >>> gat >>>";
-const ATTR_END: &str = "# <<< gat <<<";
-const ATTR_BODY: &str =
-    "/gat.lock merge=gat-lock text eol=lf\n/gat.lock/** merge=gat-lock text eol=lf\n";
+use gat_core::managed_block::{self, Edit};
+
+/// Which merge attributes Gat keeps in this clone's `info/attributes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeAttributes {
+    /// `gat.lock` merges through Gat's semantic merge driver.
+    pub lock: bool,
+    /// The root `.gitignore` merges by Git's built-in union. Two branches
+    /// extend Gat's managed block there side by side; a union keeps both
+    /// sides' rules instead of conflicting, and the next reconciliation
+    /// drops whatever the merged lock no longer needs.
+    pub gitignore: bool,
+}
+
+impl MergeAttributes {
+    const LOCK: &str = "/gat.lock merge=gat-lock text eol=lf\n\
+                        /gat.lock/** merge=gat-lock text eol=lf\n";
+    const GITIGNORE: &str = "/.gitignore merge=union\n";
+
+    /// Whether no attribute is wanted at all.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.lock && !self.gitignore
+    }
+
+    fn body(self) -> String {
+        [(self.lock, Self::LOCK), (self.gitignore, Self::GITIGNORE)]
+            .into_iter()
+            .filter_map(|(wanted, lines)| wanted.then_some(lines))
+            .collect()
+    }
+}
+
 const MERGE_DRIVER_HUMAN_NAME: &str = "gat.lock semantic merge driver";
 const MERGE_DRIVER_COMMAND: &str = "gat merge-driver %O %A %B";
 /// Repository-local record that `gat init` converged this clone's Git
@@ -317,29 +346,19 @@ impl GitIntegration {
         })
     }
 
-    pub fn install_merge_attributes(&self) -> Result<GitIntegrationStatus, GitIntegrationError> {
+    /// Converges Gat's block in `info/attributes` on exactly the `wanted`
+    /// attributes; with none wanted the block goes, and the file with it
+    /// once nothing else is left.
+    pub fn set_merge_attributes(
+        &self,
+        wanted: MergeAttributes,
+    ) -> Result<GitIntegrationStatus, GitIntegrationError> {
         let path = self.common_dir.join("info").join("attributes");
         let existing = read_optional_text(&path, false)?.unwrap_or_default();
-        let updated = gat_core::managed_block::upsert(&existing, ATTR_BEGIN, ATTR_END, ATTR_BODY);
-        if updated == existing {
-            return Ok(GitIntegrationStatus::Unchanged);
-        }
-        write_text(&path, &updated)?;
-        Ok(GitIntegrationStatus::Changed)
-    }
-
-    pub fn uninstall_merge_attributes(&self) -> Result<GitIntegrationStatus, GitIntegrationError> {
-        let path = self.common_dir.join("info").join("attributes");
-        let Some(existing) = read_optional_text(&path, false)? else {
-            return Ok(GitIntegrationStatus::Unchanged);
-        };
-        let Some(updated) = gat_core::managed_block::remove(&existing, ATTR_BEGIN, ATTR_END) else {
-            return Ok(GitIntegrationStatus::Unchanged);
-        };
-        if updated.trim().is_empty() {
-            remove_file(&path)?;
-        } else {
-            write_text(&path, &updated)?;
+        match managed_block::converge(&existing, &wanted.body()) {
+            Edit::Unchanged => return Ok(GitIntegrationStatus::Unchanged),
+            Edit::Replace(updated) => write_text(&path, &updated)?,
+            Edit::Remove => remove_file(&path)?,
         }
         Ok(GitIntegrationStatus::Changed)
     }
@@ -514,6 +533,53 @@ fn make_executable(path: &Path) -> Result<(), GitIntegrationError> {
 #[cfg(test)]
 mod error_tests {
     use super::*;
+
+    #[test]
+    fn merge_attributes_converge_on_exactly_the_wanted_set() {
+        let temp = test_support_git::empty_git_repo();
+        let integration = GitIntegration::open(&RepositoryLayout::at(temp.path().into())).unwrap();
+        let path = temp.path().join(".git/info/attributes");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let block = |wanted: MergeAttributes| {
+            let status = integration.set_merge_attributes(wanted).unwrap();
+            assert_eq!(
+                integration.set_merge_attributes(wanted).unwrap(),
+                GitIntegrationStatus::Unchanged
+            );
+            let text = std::fs::read_to_string(&path).ok();
+            let body = text
+                .as_deref()
+                .and_then(|text| managed_block::extract_body(text).map(str::to_owned));
+            (status, body)
+        };
+        let both = MergeAttributes {
+            lock: true,
+            gitignore: true,
+        };
+        let neither = MergeAttributes {
+            lock: false,
+            gitignore: false,
+        };
+
+        assert_eq!(block(neither), (GitIntegrationStatus::Unchanged, None));
+        assert!(!path.exists());
+        let (status, body) = block(both);
+        assert_eq!(status, GitIntegrationStatus::Changed);
+        assert_eq!(
+            body.unwrap(),
+            "/gat.lock merge=gat-lock text eol=lf\n\
+             /gat.lock/** merge=gat-lock text eol=lf\n\
+             /.gitignore merge=union\n"
+        );
+        let (status, body) = block(MergeAttributes {
+            lock: false,
+            ..both
+        });
+        assert_eq!(status, GitIntegrationStatus::Changed);
+        assert_eq!(body.unwrap(), "/.gitignore merge=union\n");
+        assert_eq!(block(neither), (GitIntegrationStatus::Changed, None));
+        assert!(!path.exists(), "a file holding nothing else goes too");
+    }
 
     #[test]
     fn config_lock_io_failure_retains_its_os_category() {

@@ -9,6 +9,7 @@ use crate::SyncError;
 use crate::cache_session::CacheSession;
 use crate::repository::Repository;
 use gat_core::config::{Config, IngestStrategy};
+use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
@@ -20,29 +21,13 @@ use gat_io::{
     DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
     MaterializationPreparationError, PreparedMaterialization,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Below this size, buffered streaming avoids the setup cost of the
 /// configured large-file copy/hash strategy.
 pub const LARGE_FILE_INGEST_THRESHOLD: u64 = 64 * 1024 * 1024;
-
-/// Git's semantic status for one root-relative path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GitPathStatus {
-    pub tracked: bool,
-    pub gitignored: bool,
-}
-
-impl From<gat_io::GitPathStatus> for GitPathStatus {
-    fn from(status: gat_io::GitPathStatus) -> Self {
-        Self {
-            tracked: status.tracked,
-            gitignored: status.gitignored,
-        }
-    }
-}
 
 /// A path eligible for add preparation, carrying what is already known about
 /// its desired entry so preparation looks up only what discovery did not.
@@ -186,6 +171,12 @@ impl RepositoryStateError {
     }
 }
 
+/// Proof that a mutation published a new desired state. `.gitignore` is
+/// then behind it until [`DesiredMutation::reconcile_gitignore`] takes this.
+#[derive(Debug)]
+#[must_use = "`.gitignore` must be reconciled with a published desired state"]
+pub struct Publication(());
+
 /// Semantic mutation stages for desired/materialized repository state.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryMutationError {
@@ -216,14 +207,27 @@ pub enum RepositoryMutationError {
         #[source]
         source: Box<SyncError>,
     },
-    #[error("could not regenerate repository excludes")]
-    RegenerateExcludes {
+    #[error("could not reconcile the repository .gitignore")]
+    ReconcileGitIgnore {
         #[source]
         source: Box<SyncError>,
     },
 }
 
 impl RepositoryMutationError {
+    /// Whether the mutation had already published its desired state when
+    /// it failed, so that what is tracked changed and only bookkeeping is
+    /// behind.
+    #[must_use]
+    pub const fn is_after_publication(&self) -> bool {
+        matches!(
+            self,
+            Self::RecordMaterialized { .. }
+                | Self::ForgetMaterialized { .. }
+                | Self::ReconcileGitIgnore { .. }
+        )
+    }
+
     fn acquire(source: DesiredMutationOpenError) -> Self {
         let source = match source {
             DesiredMutationOpenError::Stale => return Self::Stale,
@@ -294,12 +298,6 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         })
     }
 
-    pub fn desired_any_exact(&self, path: &GatPath) -> Result<bool, RepositoryStateError> {
-        self.session
-            .desired_any_exact(path)
-            .map_err(RepositoryStateError::read)
-    }
-
     /// Create the side-effect-free cache capability shared by every
     /// materialization batch in one add invocation.
     pub fn materialization_session(&self) -> MaterializationSession<'_, 'repo, 'config> {
@@ -315,7 +313,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     }
 
     pub fn is_gatignored(&self, path: &GatPath) -> bool {
-        self.gatignore.is_ignored(path.as_str())
+        self.gatignore.is_ignored(path)
     }
 
     /// Splits candidates into entries whose worktree identity is unchanged and
@@ -365,6 +363,8 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok((reused.into_iter().map(MaterializedEntry).collect(), to_hash))
     }
 
+    /// The files an add of `dir` (or of the root) would track, narrowed to
+    /// those `residual` selects. `force` adds past `.gatignore`.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
@@ -372,8 +372,9 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         force: bool,
         exclusions: &mut Vec<crate::AddExclusion>,
     ) -> Result<Vec<AddCandidate>, RepositoryStateError> {
+        let gatignore = (!force).then_some(&self.gatignore);
         self.session
-            .discover_add_candidates(dir, residual, &self.gatignore, force, exclusions)
+            .discover_add_candidates(dir, residual, gatignore, exclusions)
             .map(|candidates| {
                 candidates
                     .into_iter()
@@ -389,25 +390,11 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
             })
     }
 
-    pub fn with_git_path_status_lookup<T, E>(
-        &self,
-        f: impl FnOnce(&mut dyn FnMut(&str) -> Result<GitPathStatus, E>) -> Result<T, E>,
-    ) -> Result<T, E>
-    where
-        E: From<RepositoryStateError>,
-    {
+    /// Whether Git itself tracks `path`.
+    pub fn is_git_tracked(&self, path: &GatPath) -> Result<bool, RepositoryStateError> {
         self.session
-            .with_git_path_status_lookup(|lookup| {
-                let mut adapted = |rel: &str| {
-                    lookup(rel)
-                        .map(GitPathStatus::from)
-                        .map_err(RepositoryStateError::discover)
-                        .map_err(E::from)
-                };
-                f(&mut adapted)
-            })
+            .is_git_tracked(path)
             .map_err(RepositoryStateError::discover)
-            .map_err(E::from)?
     }
 
     pub fn into_mutation(self) -> Result<DesiredMutation<'repo, 'config>, RepositoryMutationError> {
@@ -465,13 +452,6 @@ pub struct DesiredMutation<'repo, 'config> {
     repo: &'repo Repository,
     config: &'config Config,
     session: DesiredMutationSession<'repo>,
-    /// The recorded exclude block and every desired path published since,
-    /// observed under mutation authority. `None` when there is no recorded
-    /// block or a publication is not known path by path, which forces a full
-    /// exclude render.
-    exclude_edit: Option<crate::excludes::ExcludeEdit>,
-    /// Paths the last removal resolution accepted, while an edit is tracked.
-    resolved_removals: Option<BTreeSet<GatPath>>,
 }
 
 impl<'repo, 'config> DesiredMutation<'repo, 'config> {
@@ -484,18 +464,15 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         Ok(Self::new(repo, config, session))
     }
 
-    fn new(
+    const fn new(
         repo: &'repo Repository,
         config: &'config Config,
-        mut session: DesiredMutationSession<'repo>,
+        session: DesiredMutationSession<'repo>,
     ) -> Self {
-        let exclude_edit = crate::excludes::ExcludeEdit::begin(&session.exclude_state(), config);
         Self {
             repo,
             config,
             session,
-            exclude_edit,
-            resolved_removals: None,
         }
     }
 
@@ -508,18 +485,11 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     pub fn publish_upserts(
         &mut self,
         entries: Vec<MaterializedEntry>,
-    ) -> Result<(), RepositoryMutationError> {
-        let paths: Vec<_> = entries
-            .iter()
-            .map(|entry| entry.entry().path.clone())
-            .collect();
-        let published = self
-            .session
-            .publish_upserts(entries.into_iter().map(|entry| entry.0).collect());
-        track_exclude_edit(&mut self.exclude_edit, published.is_ok(), |edit| {
-            edit.insert(paths);
-        });
-        published.map_err(RepositoryMutationError::publish)
+    ) -> Result<Publication, RepositoryMutationError> {
+        self.session
+            .publish_upserts(entries.into_iter().map(|entry| entry.0).collect())
+            .map(Publication)
+            .map_err(RepositoryMutationError::publish)
     }
 
     pub fn record_published_materialized(&mut self) -> Result<(), RepositoryMutationError> {
@@ -535,58 +505,31 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         src: &GatPath,
         dst: &GatPath,
     ) -> Result<Option<PreparedMove<'_, 'repo>>, RepositoryMutationError> {
-        let exclude_edit = &mut self.exclude_edit;
         self.session
             .prepare_move(src, dst)
-            .map(|plan| {
-                plan.map(|plan| PreparedMove {
-                    plan,
-                    src: src.clone(),
-                    dst: dst.clone(),
-                    exclude_edit,
-                })
-            })
+            .map(|plan| plan.map(|plan| PreparedMove { plan }))
             .map_err(RepositoryMutationError::read)
     }
 
     pub fn resolve_removals<'a>(
         &mut self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        mut remove: impl FnMut(&GatPath) -> bool,
+        remove: impl FnMut(&GatPath) -> bool,
     ) -> Result<(), RepositoryMutationError> {
-        let track = self.exclude_edit.is_some();
-        let mut accepted = BTreeSet::new();
-        let resolved = self.session.resolve_removals(scopes, |path| {
-            let removed = remove(path);
-            if removed && track {
-                accepted.insert(path.clone());
-            }
-            removed
-        });
-        self.resolved_removals = (resolved.is_ok() && track).then_some(accepted);
-        resolved.map_err(RepositoryMutationError::read)
+        self.session
+            .resolve_removals(scopes, remove)
+            .map_err(RepositoryMutationError::read)
     }
 
     pub fn publish_removals(
         &mut self,
         exact_paths: &[GatPath],
         prefixes: &[GatPath],
-    ) -> Result<(), RepositoryMutationError> {
-        let published = self.session.publish_removals(exact_paths, prefixes);
-        // Every publication shape removes exactly the resolved paths when
-        // they are also the exact paths requested. Otherwise (prefixes, or no
-        // resolution) the removed set is not known here; render in full.
-        let resolved = self.resolved_removals.take();
-        let known = published.is_ok()
-            && prefixes.is_empty()
-            && resolved.as_ref().is_some_and(|resolved| {
-                resolved.len() == exact_paths.len()
-                    && exact_paths.iter().all(|path| resolved.contains(path))
-            });
-        track_exclude_edit(&mut self.exclude_edit, known, |edit| {
-            edit.remove(resolved.into_iter().flatten());
-        });
-        published.map_err(RepositoryMutationError::publish)
+    ) -> Result<Publication, RepositoryMutationError> {
+        self.session
+            .publish_removals(exact_paths, prefixes)
+            .map(Publication)
+            .map_err(RepositoryMutationError::publish)
     }
 
     pub fn forget_materialized(
@@ -600,26 +543,25 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         })
     }
 
-    /// Bring the managed Git exclusions up to date and record their
-    /// generating inputs, so a following sync proves them current without
-    /// regenerating them.
-    pub fn sync_excludes(
+    /// Reconcile Gat's managed `.gitignore` block with the desired state
+    /// this mutation `published` and record the result, so a following sync
+    /// proves it current without reconciling again. `proposed` holds the
+    /// rules this mutation suggests for the paths it tracked;
+    /// reconciliation keeps those that cover a tracked path.
+    pub fn reconcile_gitignore(
         &mut self,
-    ) -> Result<crate::excludes::SyncStatus, RepositoryMutationError> {
-        // Later publications edit the block now recorded, if it has an edit;
-        // a failed sync leaves none.
-        let edit = self.exclude_edit.take();
-        let (status, next_edit) = crate::excludes::sync_proven(
+        _published: Publication,
+        proposed: &[GitIgnoreRule<'_>],
+    ) -> Result<Option<crate::gitignore::GitIgnoreStatus>, RepositoryMutationError> {
+        crate::gitignore::reconcile_proven(
             self.repo,
-            &mut self.session.exclude_state(),
+            &mut self.session.gitignore_state(),
             self.config,
-            edit.as_ref(),
+            proposed,
         )
-        .map_err(|source| RepositoryMutationError::RegenerateExcludes {
+        .map_err(|source| RepositoryMutationError::ReconcileGitIgnore {
             source: Box::new(Box::new(source).into()),
-        })?;
-        self.exclude_edit = next_edit;
-        Ok(status)
+        })
     }
 }
 
@@ -647,9 +589,6 @@ pub fn record_materialized_for_test(
 /// A repository-locked move, consumed when its prepared state is published.
 pub struct PreparedMove<'session, 'repo> {
     plan: gat_io::PreparedRepositoryMove<'session, 'repo>,
-    src: GatPath,
-    dst: GatPath,
-    exclude_edit: &'session mut Option<crate::excludes::ExcludeEdit>,
 }
 
 impl PreparedMove<'_, '_> {
@@ -660,39 +599,12 @@ impl PreparedMove<'_, '_> {
     pub fn collisions(&self) -> &[Entry] {
         self.plan.collisions()
     }
-    /// Publish the move: every source path moves below `dst`, and tracked
-    /// destination collisions are dropped.
-    pub fn publish(self) -> Result<(), RepositoryMutationError> {
-        let moved: Vec<GatPath> = self.plan.source_paths().cloned().collect();
-        let collisions: Vec<GatPath> = self
-            .plan
-            .collisions()
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        let published = self.plan.publish();
-        track_exclude_edit(self.exclude_edit, published.is_ok(), |edit| {
-            let destinations: Vec<GatPath> = moved
-                .iter()
-                .map(|path| path.with_replaced_prefix(&self.src, &self.dst))
-                .collect();
-            edit.remove(moved.into_iter().chain(collisions));
-            edit.insert(destinations);
-        });
-        published.map_err(RepositoryMutationError::publish)
-    }
-}
-
-/// Extend the exclude edit after a publication, or forget it (baseline and
-/// delta) when the publication failed (it may still have landed) or is not
-/// known path by path.
-fn track_exclude_edit(
-    edit: &mut Option<crate::excludes::ExcludeEdit>,
-    known: bool,
-    apply: impl FnOnce(&mut crate::excludes::ExcludeEdit),
-) {
-    match edit {
-        Some(edit) if known => apply(edit),
-        _ => *edit = None,
+    /// Publish the move: every source path moves below its destination, and
+    /// tracked destination collisions are dropped.
+    pub fn publish(self) -> Result<Publication, RepositoryMutationError> {
+        self.plan
+            .publish()
+            .map(Publication)
+            .map_err(RepositoryMutationError::publish)
     }
 }

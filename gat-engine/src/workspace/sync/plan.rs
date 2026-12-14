@@ -2,7 +2,7 @@
 //! against the last materialized state and the current working-tree/cache
 //! state, and classifying every path into a [`super::SyncAction`].
 //!
-//! Nothing here mutates the working tree, `.git/info/exclude`, the
+//! Nothing here mutates the working tree, `.gitignore`, the
 //! materialized state -- it only inspects
 //! file metadata/content and the local object cache's directory listing.
 //! Only `super::execute` is allowed to write.

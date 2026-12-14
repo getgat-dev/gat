@@ -66,7 +66,7 @@ pub(super) fn render(
         "gat.lock semantic merge driver",
         outcome.merge_driver,
     )?;
-    render_git_integration_step(output, "gat.lock merge attributes", outcome.attributes)?;
+    render_git_integration_step(output, "Git merge attributes", outcome.attributes)?;
     match &outcome.config {
         Some(gat_command::InitConfigOutcome::Created) => {
             ui::success(
@@ -78,6 +78,18 @@ pub(super) fn render(
             ui::success(output, &UserLine::authored("gat.yaml already present."))?;
         }
         None => {}
+    }
+    if outcome.gatignore_created {
+        ui::success(
+            output,
+            &UserLine::compose([
+                UserLine::authored("Created "),
+                UserLine::identifier(".gatignore"),
+                UserLine::authored(" (what "),
+                UserLine::command("gat add"),
+                UserLine::authored(" skips; edit as needed)."),
+            ]),
+        )?;
     }
     ui::action(output, &initialization_guidance(outcome.tracks_content))?;
     Ok(())

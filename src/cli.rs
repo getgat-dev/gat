@@ -307,10 +307,14 @@ pub enum Command {
     /// hooks (`post-checkout`, `post-merge`, `post-rewrite`, so `gat
     /// sync` runs automatically after checkout, merge/pull, and
     /// rebase/amend) and the `gat.lock` semantic merge driver
-    /// (`merge.gat-lock.*` Git config plus an `info/attributes` entry, so
+    /// (`merge.gat-lock.*` Git config plus `info/attributes` entries, so
     /// Git merges/rebases resolve independent `gat.lock` changes
     /// automatically instead of reporting false conflicts) are ensured
     /// present -- installed if missing, left alone if already installed.
+    /// While `git.manage_gitignore` is on, `info/attributes` also makes
+    /// Git merge the root `.gitignore` by union, so that two branches'
+    /// managed rules combine instead of conflicting; neither flag
+    /// affects that.
     /// With `--no-hooks` and/or `--no-merge-driver`, the corresponding
     /// integration is ensured absent instead -- actively removed if
     /// present, left alone if already absent. Re-running `gat init` at
@@ -320,6 +324,8 @@ pub enum Command {
     /// `--example-config` is passed and the project doesn't have one yet;
     /// an existing `gat.yaml` is always left untouched. Without
     /// `--example-config`, `gat init` never touches `gat.yaml`.
+    /// Writes a starter `.gatignore` (secrets, dependency directories)
+    /// when the project has none, since `gat add` consults nothing else.
     #[command(
         about = "Initialize Gat with hooks, merge support, and a local cache.",
         long_about
@@ -336,8 +342,8 @@ pub enum Command {
 
         /// Ensure the `gat.lock` merge driver is absent instead of installed
         ///
-        /// Removes the `merge.gat-lock.*` Git config and gat's managed
-        /// `info/attributes` block if present. Hooks (unless `--no-hooks` is
+        /// Removes the `merge.gat-lock.*` Git config and the `gat.lock`
+        /// entries of gat's managed `info/attributes` block if present. Hooks (unless `--no-hooks` is
         /// also passed) and the local cache dir still converge to
         /// installed/set up.
         #[arg(long)]
@@ -354,24 +360,23 @@ pub enum Command {
 
     /// Start tracking a file, directory, or glob pattern with gat: hashes
     /// the content into the local cache, records a row in `gat.lock`, and
-    /// excludes the real path via `.git/info/exclude`. Refuses a path
-    /// already tracked by plain git, and any path matching `.gatignore`
-    /// (a gat-only, `.gitignore`-syntax exclude file); directory and glob
-    /// arguments report skipped `.gatignore` members instead. A new,
-    /// untracked path also covered by `.gitignore` / `.git/info/exclude`
-    /// / global excludes is likewise skipped (or refused, if named
-    /// explicitly) unless it's already gat-tracked -- already-tracked
-    /// paths stay addable even though gat's own managed excludes make
-    /// them git-ignored. `--force` follows git's own style: normal
-    /// argument selection determines what's in scope (an explicit path,
-    /// a whole directory, or a glob's matches), and `--force` disables
-    /// ignore filtering *within* that scope rather than widening it, so
-    /// an explicitly-named ignored path, or an ignored file that would
-    /// otherwise be skipped inside a directory or glob's scope,
-    /// is included instead. `--force` never bypasses the plain-git-tracked
-    /// or root `.git`, `.gat`, `gat.lock`, and `gat.yaml` infrastructure refusals, repository/mount
-    /// ownership confinement, or the symlink/non-regular-file
-    /// restriction.
+    /// hides the real path from Git with a rule in Gat's block of the root
+    /// `.gitignore`: the path, the directory, or the glob itself,
+    /// translated for Git. Refuses a path already tracked by plain git,
+    /// and any path matching `.gatignore` (a gat-only, `.gitignore`-syntax
+    /// file); directory and glob arguments report skipped `.gatignore`
+    /// members instead. Git's own ignore rules play no part: what Git
+    /// ignores is often exactly what Gat should track. `--force` follows
+    /// git's own style: normal argument selection determines what's in
+    /// scope (an explicit path, a whole directory, or a glob's matches),
+    /// and `--force` disables `.gatignore` filtering *within* that scope
+    /// rather than widening it, so an explicitly-named ignored path, or an
+    /// ignored file that would otherwise be skipped inside a directory or
+    /// glob's scope, is included instead. `--force` never bypasses the
+    /// plain-git-tracked or root `.git`, `.gat`, `gat.lock`, `gat.yaml`,
+    /// `.gitignore`, and `.gatignore` infrastructure refusals,
+    /// repository/mount ownership confinement, or the
+    /// symlink/non-regular-file restriction.
     #[command(
         about = "Track files and directories and store them in the local cache.",
         long_about
@@ -387,8 +392,7 @@ pub enum Command {
 
         /// Include ignored paths within the selected scope
         ///
-        /// Disables `.gatignore`/Git-ignore (`.gitignore`/`.git/info/exclude`
-        /// /global excludes) filtering within the selection scope: an
+        /// Disables `.gatignore` filtering within the selection scope: an
         /// explicitly-named ignored path, or an ignored file that a
         /// directory or glob argument would otherwise skip, is
         /// included instead. Does not widen the selection scope itself,
@@ -400,7 +404,7 @@ pub enum Command {
 
     /// Stop tracking paths (files, directories recursively, or glob
     /// patterns matched against `gat.lock` itself): removes their rows
-    /// from `gat.lock`, un-excludes the real paths, and deletes the
+    /// from `gat.lock`, drops their `.gitignore` rules, and deletes the
     /// working-tree files — like `git rm`. Pass `--cached` to keep the
     /// files on disk and only drop them from `gat.lock`. Unlike `gat
     /// add`'s glob support, matching is purely against `gat.lock`'s rows,
@@ -835,7 +839,7 @@ pub enum Command {
     /// at the explicit maintenance boundary: authoritative lock state
     /// (`gat.lock`), the derived repo-local state databases under
     /// `.gat/state/`, the local cache's metadata/temporary artifacts under
-    /// `.gat/objects/`, and Gat's managed block in `.git/info/exclude`.
+    /// `.gat/objects/`, and Gat's managed block in `.gitignore`.
     /// Normal Gat commands stay focused on normal operation and never
     /// opportunistically repair or clean these internals on the user's
     /// behalf. Omit the scope to target every domain (`all`).
@@ -882,7 +886,7 @@ pub enum Command {
     },
 
     /// Rename or move a tracked file or directory: updates the `gat.lock`
-    /// rows, moves the real files on disk, and re-syncs excludes — like
+    /// rows, moves the real files on disk, and updates `.gitignore` — like
     /// `git mv`, but for gat-tracked paths. Both paths must be within the
     /// repository; moving into an existing directory (`gat mv a dir/`) is
     /// not supported, name the destination file/directory explicitly.
@@ -1054,7 +1058,7 @@ pub enum SystemAction {
     ///
     /// Restores invariants deliberately: recovers authoritative `gat.lock`
     /// state only via an explicit recovery choice, and rebuilds derived
-    /// state (`SQLite` mirrors, cache metadata, managed Git excludes) when
+    /// state (`SQLite` mirrors, cache metadata, managed `.gitignore` rules) when
     /// needed. Omit the scope to target every domain.
     #[command(long_about)]
     Repair(SystemRepairArgs),

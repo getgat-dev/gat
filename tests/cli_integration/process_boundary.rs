@@ -11,17 +11,17 @@ use crate::common::{
 fn first_local_config_command_and_next_process_repair_keep_git_clean() {
     let temp = test_support::TestRepo::empty_git_repo();
     let ignore = temp.path().join(".gat/.gitignore");
-    let exclude = temp.path().join(".git/info/exclude");
-    let before = std::fs::read(&exclude).unwrap();
     assert!(!ignore.exists());
     for _ in 0..2 {
         let out = gat(
             temp.path(),
             &["config", "sync.auto_fetch", "false", "--local"],
         );
-        assert_ok(&out, "writing local configuration before exclude sync");
+        assert_ok(
+            &out,
+            "writing local configuration before any managed rule exists",
+        );
         assert_eq!(std::fs::read(&ignore).unwrap(), b"*\n");
-        assert_eq!(std::fs::read(&exclude).unwrap(), before);
         assert!(
             git(
                 temp.path(),

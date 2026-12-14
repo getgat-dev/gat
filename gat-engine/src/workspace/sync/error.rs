@@ -45,10 +45,9 @@ pub enum FileStateFailureKind {
     Conflict,
 }
 
-/// Semantic `.git/info/exclude` regeneration failure classes.
+/// Semantic failure classes of reconciling the managed `.gitignore` block.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExcludesFailureKind {
-    Repository,
+pub enum GitIgnoreFailureKind {
     Lock(LockFailureKind),
     Configuration(Option<ConfigScope>, crate::ConfigAccessFailureKind),
     State(StateFailureKind),
@@ -85,7 +84,7 @@ pub enum SyncErrorKind {
         kind: FilesystemFailureKind,
         path: Option<String>,
     },
-    Excludes(ExcludesFailureKind),
+    GitIgnore(GitIgnoreFailureKind),
     Prune(FilesystemFailureKind),
     MutationAuthority(MutationAuthorityFailureKind),
 }
@@ -146,7 +145,7 @@ impl std::fmt::Display for SyncError {
             SyncErrorKind::Lock(_) => "read or write gat.lock",
             SyncErrorKind::State(_) => "read or write local state",
             SyncErrorKind::Cache(_) => "access the local object cache",
-            SyncErrorKind::Excludes(_) => "regenerate .git/info/exclude",
+            SyncErrorKind::GitIgnore(_) => "reconcile .gitignore",
             SyncErrorKind::MutationAuthority(_) => "confirm synchronization authority",
         };
         write!(formatter, "could not {stage}")
@@ -317,33 +316,31 @@ fn classify_repository(
     }
 }
 
-fn classify_excludes(source: &crate::excludes::ExcludesError) -> ExcludesFailureKind {
-    use crate::excludes::ExcludesError;
-    use gat_io::InfoExcludeError;
+fn classify_gitignore(source: &crate::gitignore::GitIgnoreError) -> GitIgnoreFailureKind {
+    use crate::gitignore::GitIgnoreError;
+    use gat_io::GitIgnoreFileError;
 
     match source {
-        ExcludesError::Lock(source) => ExcludesFailureKind::Lock(classify_lock(source)),
-        ExcludesError::Config(source) => {
+        GitIgnoreError::Lock(source) => GitIgnoreFailureKind::Lock(classify_lock(source)),
+        GitIgnoreError::Config(source) => {
             let scope = match classify_repository(source) {
                 MutationAuthorityFailureKind::Configuration(scope, _) => scope,
                 _ => None,
             };
-            ExcludesFailureKind::Configuration(scope, source.config_failure_kind())
+            GitIgnoreFailureKind::Configuration(scope, source.config_failure_kind())
         }
-        ExcludesError::StateStore(source) => ExcludesFailureKind::State(classify_state(source)),
-        ExcludesError::TrackedDirectories(_) => ExcludesFailureKind::Repository,
-        ExcludesError::Io(source) => match source {
-            InfoExcludeError::OpenRepository(_) => ExcludesFailureKind::Repository,
-            InfoExcludeError::Read { source, .. } | InfoExcludeError::Remove { source, .. } => {
-                ExcludesFailureKind::Filesystem(classify_io(source))
+        GitIgnoreError::StateStore(source) => GitIgnoreFailureKind::State(classify_state(source)),
+        GitIgnoreError::Io(source) => match source {
+            GitIgnoreFileError::Read { source, .. } | GitIgnoreFileError::Remove { source, .. } => {
+                GitIgnoreFailureKind::Filesystem(classify_io(source))
             }
-            InfoExcludeError::NotRegularFile { .. } => ExcludesFailureKind::UnsupportedFileType,
-            InfoExcludeError::Write(source) => {
-                ExcludesFailureKind::Filesystem(classify_atomic_filesystem(source))
+            GitIgnoreFileError::NotRegularFile { .. } => GitIgnoreFailureKind::UnsupportedFileType,
+            GitIgnoreFileError::Write(source) => {
+                GitIgnoreFailureKind::Filesystem(classify_atomic_filesystem(source))
             }
-            InfoExcludeError::ConcurrentModification { .. } => ExcludesFailureKind::Conflict,
-            InfoExcludeError::FileState(_) => {
-                ExcludesFailureKind::Filesystem(FilesystemFailureKind::Unavailable)
+            GitIgnoreFileError::ConcurrentModification { .. } => GitIgnoreFailureKind::Conflict,
+            GitIgnoreFileError::FileState(_) => {
+                GitIgnoreFailureKind::Filesystem(FilesystemFailureKind::Unavailable)
             }
         },
     }
@@ -423,9 +420,9 @@ impl From<WorktreeMutationError> for SyncError {
     }
 }
 
-impl From<Box<crate::excludes::ExcludesError>> for SyncError {
-    fn from(source: Box<crate::excludes::ExcludesError>) -> Self {
-        let kind = SyncErrorKind::Excludes(classify_excludes(&source));
+impl From<Box<crate::gitignore::GitIgnoreError>> for SyncError {
+    fn from(source: Box<crate::gitignore::GitIgnoreError>) -> Self {
+        let kind = SyncErrorKind::GitIgnore(classify_gitignore(&source));
         Self::new(kind, source)
     }
 }

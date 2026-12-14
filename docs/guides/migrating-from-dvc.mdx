@@ -62,13 +62,13 @@ to migrate, and start with a <Tooltip tip="A checkout with no pending changes yo
     gat ls-files --path .
     ```
 
-    Confirm all intended files are listed. If old ignore rules still match,
-    remove those rules or use `gat add --force` for the intended paths.
+    Confirm all intended files are listed. Gat skips only what `.gatignore`
+    lists; the `.gitignore` entries DVC wrote do not hide files from it.
   </Step>
   <Step title="Commit and publish">
     ```sh
     git add -u
-    git add gat.yaml gat.lock
+    git add gat.yaml gat.lock .gitignore
     git diff --cached --stat
     git commit -m "Migrate data from DVC to Gat"
     gat push --path .
@@ -121,9 +121,9 @@ for as long as pre-migration revisions must remain reproducible.
     Keep `.dvc` files and pipeline metadata that still serve unmigrated data.
   </Accordion>
   <Accordion title="Gat skips a migrated file">
-    Run `git check-ignore -v PATH` and inspect `.gatignore`. Remove stale rules
-    or use `gat add --force PATH`. Force bypasses ignore filtering, but still
-    rejects Git-tracked files and other unsafe selections.
+    Inspect `.gatignore`: it alone filters `gat add`. Remove stale rules or use
+    `gat add --force PATH`. Force bypasses `.gatignore`, but still rejects
+    Git-tracked files and other unsafe selections.
   </Accordion>
   <Accordion title="I used --outs and the files disappeared">
     Restore the DVC definition, then download the data again:

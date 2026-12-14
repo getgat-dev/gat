@@ -3,7 +3,7 @@
 
 use crate::cache_location::CacheLocation;
 use crate::config::{
-    CacheConfig, Config, ConfigError, ExcludeGranularity, GitConfig, IngestStrategy, LockConfig,
+    CacheConfig, Config, ConfigError, GitConfig, IngestStrategy, LockConfig,
     MaterializationStrategy, SyncConfig,
 };
 use crate::config_keys::{
@@ -271,11 +271,11 @@ settings! {
     LockShardLevels, shard_levels: LockShardLevels => lock.shard_levels, required(LockShardLevels::FLAT),
         "Number of hash fan-out directory levels used by the persisted lock.",
         [ConfigDocValue::Unsigned(2)];
-    GitExcludeGranularity, exclude_granularity: ExcludeGranularity => git.exclude_granularity, required(ExcludeGranularity::default()),
-        "How broadly one managed `.git/info/exclude` rule covers Gat-tracked paths: a whole directory without Git-tracked files, or one file.",
-        [ConfigDocValue::String("file")];
+    GitManageGitignore, manage_gitignore: bool => git.manage_gitignore, required(true),
+        "Keep a managed block of rules in the root `.gitignore` that hides every Gat-tracked path from Git.",
+        [ConfigDocValue::Boolean(false)];
     GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, required(Vec::new()),
-        "Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.",
+        "Single-line, non-negated Git-ignore patterns Gat always writes into its managed `.gitignore` block.",
         [ConfigDocValue::List(&["*.safetensors", "/artifacts/**/*.bin"])];
     NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, required(const { TimeoutSeconds::checked_default(5) }),
         "Total budget in seconds for establishing remote readiness.",
@@ -365,10 +365,11 @@ impl LockConfig {
 }
 
 impl GitConfig {
+    /// Whether Gat maintains its managed `.gitignore` block.
     #[must_use]
-    pub fn exclude_granularity(&self) -> ExcludeGranularity {
-        self.exclude_granularity
-            .unwrap_or_else(defaults::exclude_granularity)
+    pub fn manage_gitignore(&self) -> bool {
+        self.manage_gitignore
+            .unwrap_or_else(defaults::manage_gitignore)
     }
 
     #[must_use]
@@ -417,14 +418,6 @@ impl SettingDomain for CacheLocation {
 impl SettingDomain for IngestStrategy {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
         values: crate::config::INGEST_STRATEGIES,
-    };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        scalar(key, values)?.parse()
-    }
-}
-impl SettingDomain for ExcludeGranularity {
-    const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
-        values: crate::config::EXCLUDE_GRANULARITIES,
     };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         scalar(key, values)?.parse()

@@ -76,14 +76,14 @@ mod tests {
     use super::*;
     use crate::error::map::assert_sentinel_hidden_but_retained;
 
-    /// A maintenance failure's physical source (here the Git open error,
-    /// which names the repository path) stays technical.
+    /// A maintenance failure's physical source (here the unusable
+    /// `.gitignore`, whose error names the repository path) stays technical.
     #[test]
     fn maintenance_failure_hides_its_source_text_but_retains_it() {
         const SENTINEL: &str = "SENTINEL-maintenance-git-root-41d2";
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join(SENTINEL);
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".gitignore")).unwrap();
         let error = ::test_support::repository(&root)
             .maintenance()
             .repair_git()

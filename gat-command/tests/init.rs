@@ -15,6 +15,18 @@ fn git_repo() -> tempfile::TempDir {
     test_support_git::empty_git_repo()
 }
 
+/// A repository whose `.gitignore` Gat leaves alone, so that the merge
+/// driver's entries are all its `info/attributes` block holds.
+fn git_repo_with_unmanaged_gitignore() -> tempfile::TempDir {
+    let tmp = git_repo();
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "git:\n  manage_gitignore: false\n",
+    )
+    .expect("gat.yaml");
+    tmp
+}
+
 fn converge(repo: &Repository, request: InitRequest) -> InitOutcome {
     init(repo, request).expect("init")
 }
@@ -57,7 +69,7 @@ fn converges_all_hook_and_merge_driver_flag_combinations() {
 
 #[test]
 fn repeated_convergence_reports_stable_state() {
-    let tmp = git_repo();
+    let tmp = git_repo_with_unmanaged_gitignore();
     let repo = gat_engine::test_support::repository(tmp.path());
     converge(&repo, InitRequest::default());
 
@@ -172,7 +184,7 @@ fn example_config_creation_is_inert() {
 
 #[test]
 fn hook_and_git_content_survive_install_and_removal() {
-    let tmp = git_repo();
+    let tmp = git_repo_with_unmanaged_gitignore();
     let repo = gat_engine::test_support::repository(tmp.path());
     let hooks = tmp.path().join(".git/hooks");
     std::fs::create_dir_all(&hooks).expect("hooks dir");
@@ -308,7 +320,7 @@ fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
         "#!/bin/sh\necho '# >>> gat >>>'\necho custom\necho '# <<< gat <<<'\n",
         "#!/bin/sh\n# <<< gat <<<\necho custom\n# >>> gat >>>\n",
     ] {
-        let tmp = git_repo();
+        let tmp = git_repo_with_unmanaged_gitignore();
         let repo = gat_engine::test_support::repository(tmp.path());
         let hook = tmp.path().join(".git/hooks/post-checkout");
         let attributes = tmp.path().join(".git/info/attributes");
@@ -429,4 +441,33 @@ fn integration_is_missing_only_with_a_lock_and_until_any_init_runs() {
             "init with no_hooks={no_hooks} no_merge_driver={no_merge_driver} is a deliberate choice"
         );
     }
+}
+
+#[test]
+fn gitignore_union_merge_follows_the_setting_not_the_merge_driver_flag() {
+    let tmp = git_repo();
+    let repo = gat_engine::test_support::repository(tmp.path());
+    let without_driver = InitRequest {
+        no_merge_driver: true,
+        ..InitRequest::default()
+    };
+
+    let managed = converge(&repo, without_driver);
+    assert_eq!(
+        managed.merge_driver,
+        InitGitIntegrationOutcome::AlreadyAbsent
+    );
+    assert_eq!(managed.attributes, InitGitIntegrationOutcome::Installed);
+    let attributes = tmp.path().join(".git/info/attributes");
+    let text = std::fs::read_to_string(&attributes).expect("attributes");
+    assert!(text.contains("/.gitignore merge=union") && !text.contains("gat-lock"));
+
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "git:\n  manage_gitignore: false\n",
+    )
+    .expect("gat.yaml");
+    let unmanaged = converge(&repo, without_driver);
+    assert_eq!(unmanaged.attributes, InitGitIntegrationOutcome::Removed);
+    assert!(!attributes.exists());
 }

@@ -1040,7 +1040,7 @@ fn git_group(
             "Git",
             vec![SystemRow::new(
                 status,
-                UserLine::authored("excludes"),
+                UserLine::authored(".gitignore"),
                 annotation,
                 RowDetail::authored(detail),
             )],
@@ -1049,10 +1049,18 @@ fn git_group(
     )
 }
 
+/// How every Git-domain report reads where `git.manage_gitignore` is off.
+const UNMANAGED: (SystemStatus, &str, &str) = (
+    SystemStatus::Success,
+    "unmanaged",
+    "not managed (git.manage_gitignore is off)",
+);
+
 fn render_git_inspect(inspect: &GitInspect) -> (SystemGroup, Vec<UserLine>) {
     let (status, annotation, detail) = match inspect {
+        GitInspect::Unmanaged => UNMANAGED,
         GitInspect::Current => (SystemStatus::Success, "current", "current"),
-        GitInspect::Stale => (SystemStatus::Warning, "stale", "stale, will be regenerated"),
+        GitInspect::Stale => (SystemStatus::Warning, "stale", "stale, will be reconciled"),
         GitInspect::PresentButUnvalidated => (
             SystemStatus::Warning,
             "unvalidated",
@@ -1061,7 +1069,7 @@ fn render_git_inspect(inspect: &GitInspect) -> (SystemGroup, Vec<UserLine>) {
         GitInspect::UnableToDeriveExpected => (
             SystemStatus::Error,
             "unavailable",
-            "could not determine the expected excludes",
+            "could not determine the expected managed block",
         ),
     };
     git_group(status, annotation, detail)
@@ -1069,6 +1077,7 @@ fn render_git_inspect(inspect: &GitInspect) -> (SystemGroup, Vec<UserLine>) {
 
 fn render_git_repair(repair: &GitRepair) -> (SystemGroup, Vec<UserLine>) {
     let (status, annotation, detail) = match repair {
+        GitRepair::Unmanaged => UNMANAGED,
         GitRepair::Rebuilt => (SystemStatus::Success, "rebuilt", "rebuilt"),
         GitRepair::AlreadyCurrent => (SystemStatus::Success, "current", "already current"),
     };
@@ -1077,25 +1086,24 @@ fn render_git_repair(repair: &GitRepair) -> (SystemGroup, Vec<UserLine>) {
 
 fn render_git_clean(clean: &GitClean) -> (SystemGroup, Vec<UserLine>) {
     let (status, annotation, detail) = match clean {
-        GitClean::NoManagedArtifacts => (
-            SystemStatus::Success,
-            "absent",
-            "no managed excludes present",
-        ),
+        GitClean::Unmanaged => UNMANAGED,
+        GitClean::NoManagedArtifacts => {
+            (SystemStatus::Success, "absent", "no managed block present")
+        }
         GitClean::RemovedStale => (
             SystemStatus::Success,
             "removed",
-            "removed stale managed excludes",
+            "removed stale managed block",
         ),
         GitClean::NoStaleArtifacts => (
             SystemStatus::Success,
             "current",
-            "managed excludes already current",
+            "managed block already current",
         ),
         GitClean::PreservedUnvalidated => (
             SystemStatus::Warning,
             "unvalidated",
-            "managed excludes could not be validated, preserved",
+            "managed block could not be validated, preserved",
         ),
     };
     git_group(status, annotation, detail)
@@ -1605,7 +1613,7 @@ mod tests {
                 );
                 assert_eq!(
                     words
-                        .matches("excludes: present but could not be validated")
+                        .matches(".gitignore: present but could not be validated")
                         .count(),
                     1
                 );
@@ -1629,7 +1637,7 @@ mod tests {
                 );
                 for line in styled
                     .lines()
-                    .filter(|line| line.contains("excludes:") || line.contains("gat.lock:"))
+                    .filter(|line| line.contains(".gitignore:") || line.contains("gat.lock:"))
                 {
                     assert!(!line.contains("\x1b[2m"));
                 }

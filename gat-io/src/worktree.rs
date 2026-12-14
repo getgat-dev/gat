@@ -313,10 +313,9 @@ fn confine_read(root: &Path, path: &GatPath) -> PathResult<PathBuf> {
 }
 
 pub(crate) fn is_infrastructure_path(rel: &str) -> bool {
-    matches!(
-        rel.split('/').next(),
-        Some(".git" | ".gat" | "gat.lock" | "gat.yaml")
-    )
+    rel.split('/')
+        .next()
+        .is_some_and(|name| crate::repository_layout::RESERVED_ROOT_NAMES.contains(&name))
 }
 
 fn reject_infrastructure_path(rel: &str) -> PathResult<()> {

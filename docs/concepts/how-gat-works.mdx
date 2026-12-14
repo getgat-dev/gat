@@ -30,8 +30,8 @@ Suppose `data/model.bin` contains version A, and you want to share it.
 <Steps>
   <Step title="Record the bytes with Gat">
     `gat add data/model.bin` hashes the file, caches its content, and records
-    its path and content ID in `gat.lock`. Gat also excludes the working file
-    from Git locally.
+    its path and content ID in `gat.lock`. Gat also adds a rule to its block
+    in `.gitignore`, so Git leaves the working file alone.
 
     This updates Gat's metadata; it does not create a Git commit or upload bytes.
   </Step>
@@ -82,6 +82,7 @@ does not check out those versions: Git chooses the revision to restore.
 - my-repo/
   - gat.yaml
   - gat.lock
+  - .gitignore
   - data/
     - model.bin
   - .gat/
@@ -89,11 +90,9 @@ does not check out those versions: Git chooses the revision to restore.
     - objects/
     - state/
   - .git/
-    - info/
-      - exclude
 </FileTree>
 
-Commit `gat.lock` and project `gat.yaml`. The cache, managed working files, and
+Commit `gat.lock`, `.gitignore`, and project `gat.yaml`. The cache, managed working files, and
 local bookkeeping stay out of Git.
 
 <Accordion title="How Gat keeps local storage out of Git">
@@ -102,8 +101,8 @@ local bookkeeping stay out of Git.
   database reads can create coordination files. Reading an absent database
   leaves local storage absent.
 
-  Managed working files use separate Git exclusions. See
-  [ignore rules](/guides/improving-performance#combine-file-exclusions) to
+  Managed working files are hidden by rules in the root `.gitignore`. See
+  [ignore rules](/guides/improving-performance#keep-ignore-rules-broad) to
   understand which files Git and Gat each ignore.
 </Accordion>
 
@@ -135,18 +134,20 @@ local bookkeeping stay out of Git.
     For maintenance and recovery, see the experimental
     [gat system](/commands/system) commands.
   </Accordion>
-  <Accordion title=".git/info/exclude: keep managed files out of Git">
-    Gat maintains local exclusions so `git add -A` skips managed working files.
-    Your project's `.gitignore` remains separate.
+  <Accordion title=".gitignore: keep managed files out of Git">
+    Gat maintains one block of rules in the root `.gitignore` so `git add -A`
+    skips managed working files. Everything outside the block stays yours.
+    Commit the file with `gat.lock`, so every clone hides the same paths.
 
-    A directory that holds managed files and nothing Git tracks gets one rule
-    for the whole directory; other managed files get an exact rule each. See
-    [Combine file exclusions](/guides/improving-performance#combine-file-exclusions)
-    for the tradeoff and how to change it.
-
-    Git cannot express exact ignore rules for filenames containing newlines.
-    Those files need a directory rule, a broader ignore pattern, or a
-    different name.
+    Each rule is as broad as the `gat add` argument it came from: a file, a
+    directory, or a glob. See
+    [Keep ignore rules broad](/guides/improving-performance#keep-ignore-rules-broad)
+    for how Gat chooses rules and how to manage them yourself.
+  </Accordion>
+  <Accordion title=".gatignore: what gat add skips">
+    Only `.gatignore` filters `gat add`; Git's own ignore rules play no part.
+    `gat init` writes a starter file listing secrets and dependency
+    directories.
   </Accordion>
 </AccordionGroup>
 

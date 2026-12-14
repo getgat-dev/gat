@@ -26,6 +26,14 @@ use gat_core::progress::{
     ProgressTask, ProgressUnit,
 };
 
+/// A `.gitignore` that holds only Gat's managed block, ignoring by `rules`:
+/// one line each. Spelled out in full to pin what Gat writes.
+pub fn managed_gitignore(rules: &str) -> String {
+    format!(
+        "# >>> gat >>>\n{rules}!/gat.lock\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n# <<< gat <<<\n"
+    )
+}
+
 /// Enters a fresh Tokio runtime until the end of the enclosing block and
 /// registers the remote backends as the binary does at startup; remote
 /// transfers block on the entered runtime's handle. Pass an identifier to

@@ -1,28 +1,23 @@
-//! [`GitIgnorePattern`]: one validated `git.ignore_patterns` entry.
+//! What ignores paths in Gat's managed block of `.gitignore`: the rules it
+//! derives ([`GitIgnoreRule`]) and the user-configured
+//! `git.ignore_patterns` entries ([`GitIgnorePattern`]). The lines closing
+//! the block, which keep Gat's own files in Git, are the writer's.
 //!
-//! Wraps a single, already-validated pattern string as gat itself
-//! restricts it (single-line and exclusion-only: no leading `!`), while
-//! leaving Git's `.gitignore`/`.git/info/exclude` grammar -- anchoring, directory
-//! semantics, character classes, and matching itself -- entirely to
-//! `gix::ignore::Search` behind `gat-io`. This type does not reimplement
-//! that grammar; it only carries the text through, validated once at the
-//! `gat.yaml`/`gat config` boundary instead of re-checking it every time
-//! excludes are rendered.
+//! A [`GitIgnorePattern`] is user-authored Git syntax, carried through
+//! verbatim and only restricted to one non-negated line; matching it is left
+//! to `gix::ignore::Search` behind `gat-io`.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The line opening the block Gat manages in `.git/info/exclude`. Every rule
-/// between it and [`MANAGED_EXCLUDE_END`] is Gat's own output.
-pub const MANAGED_EXCLUDE_BEGIN: &str = "# >>> gat >>>";
-/// The line closing the block [`MANAGED_EXCLUDE_BEGIN`] opens.
-pub const MANAGED_EXCLUDE_END: &str = "# <<< gat <<<";
+mod rule;
+
+pub use rule::{GitIgnoreRule, GitIgnoreScope};
 
 /// An ignore entry must be one non-negated line.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GitIgnorePatternError {
-    /// The pattern starts with `!` (negation), which gat's derived
-    /// excludes do not support: they only ever subtract paths, never
-    /// re-include one after a broader pattern already excluded it.
+    /// The pattern starts with `!`. A pinned pattern only ever hides
+    /// paths; re-including one is not for configuration to ask.
     #[error(
         "git.ignore_patterns entry `{pattern}` is negated (`!`); negated patterns are not \
          supported"
@@ -33,19 +28,16 @@ pub enum GitIgnorePatternError {
     Multiline { pattern: String },
 }
 
-/// A single `git.ignore_patterns` entry, validated against gat's one
-/// policy (one line, no negated `!`-prefixed patterns -- gat's derived
-/// excludes are exclusion-only). Everything else about the pattern text
-/// (glob syntax, anchoring, directory trailing-slash semantics, ...)
-/// is left for `gix::ignore::Search` to interpret at match time.
+/// A single `git.ignore_patterns` entry: one line that does not negate.
+/// Everything else about the pattern text (glob syntax, anchoring,
+/// directory trailing-slash semantics, ...) is left for
+/// `gix::ignore::Search` to interpret at match time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitIgnorePattern(String);
 
 impl GitIgnorePattern {
-    /// Validate and wrap one pattern. Reject line breaks and a leading
-    /// `!` (negation) -- gat's generated excludes only ever subtract
-    /// paths, never re-include one after a broader pattern already
-    /// excluded it.
+    /// Validate and wrap one pattern, rejecting line breaks and a leading
+    /// `!`.
     pub fn parse(pattern: impl Into<String>) -> Result<Self, GitIgnorePatternError> {
         let pattern = pattern.into();
         if pattern.contains(['\r', '\n']) {
@@ -57,8 +49,8 @@ impl GitIgnorePattern {
         Ok(Self(pattern))
     }
 
-    /// The verbatim pattern text, as written into gat's managed
-    /// `.git/info/exclude` block or matched by `gix::ignore::Search`.
+    /// The verbatim pattern text, as written into Gat's managed
+    /// `.gitignore` block or matched by `gix::ignore::Search`.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

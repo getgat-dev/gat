@@ -184,7 +184,7 @@ impl MountWorkflowError {
             | Self::DeleteRows { .. }
             | Self::PublishConfig { .. }
             | Self::ReplayRows { .. }
-            | Self::SyncExcludes { .. } => MountRecoveryFailureKind::RepositoryState,
+            | Self::ReconcileGitIgnore { .. } => MountRecoveryFailureKind::RepositoryState,
             #[cfg(any(test, feature = "test-support"))]
             Self::Fault(_) => MountRecoveryFailureKind::RepositoryState,
         }
@@ -193,7 +193,7 @@ impl MountWorkflowError {
 
 fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
     use crate::workspace::sync::{
-        CacheFailureKind, ExcludesFailureKind, FileStateFailureKind, MutationAuthorityFailureKind,
+        CacheFailureKind, FileStateFailureKind, GitIgnoreFailureKind, MutationAuthorityFailureKind,
         SyncErrorKind, WorktreePathFailureKind,
     };
 
@@ -221,16 +221,15 @@ fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
             FileStateFailureKind::UnsupportedFileType => RepoSnapshotErrorKind::InvalidPath,
             FileStateFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
         },
-        SyncErrorKind::Excludes(kind) => match kind {
-            ExcludesFailureKind::Repository => RepoSnapshotErrorKind::Repository,
-            ExcludesFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
-            ExcludesFailureKind::Configuration(scope, kind) => {
+        SyncErrorKind::GitIgnore(kind) => match kind {
+            GitIgnoreFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
+            GitIgnoreFailureKind::Configuration(scope, kind) => {
                 RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
             }
-            ExcludesFailureKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
-            ExcludesFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
-            ExcludesFailureKind::UnsupportedFileType => RepoSnapshotErrorKind::InvalidPath,
-            ExcludesFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
+            GitIgnoreFailureKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
+            GitIgnoreFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
+            GitIgnoreFailureKind::UnsupportedFileType => RepoSnapshotErrorKind::InvalidPath,
+            GitIgnoreFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
         },
         SyncErrorKind::MutationAuthority(kind) => match kind {
             MutationAuthorityFailureKind::Cancelled => RepoSnapshotErrorKind::Cancelled,

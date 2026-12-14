@@ -83,7 +83,22 @@ pub struct RepositoryLayout {
     local_directory: Arc<crate::local_directory::LocalDirectory>,
 }
 
+const LOCK: &str = "gat.lock";
+const CONFIG: &str = "gat.yaml";
+const GITIGNORE: &str = ".gitignore";
+const GATIGNORE: &str = ".gatignore";
+
+/// The names at the repository root that are Gat's or Git's own. Nothing at
+/// or below one of them is ever a tracked path.
+pub(crate) const RESERVED_ROOT_NAMES: [&str; 6] =
+    [".git", ".gat", LOCK, CONFIG, GITIGNORE, GATIGNORE];
+
 impl RepositoryLayout {
+    /// The names at the repository root that Gat writes for Git to keep:
+    /// its lock, the project config and the two ignore files. The managed
+    /// `.gitignore` block closes with a line re-including each.
+    pub const COMMITTED_ROOT_NAMES: [&str; 4] = [LOCK, CONFIG, GITIGNORE, GATIGNORE];
+
     /// Discover the repository containing the current working directory
     /// by walking up to find a `.git` marker. Also returns where that
     /// directory anchors the invocation's path arguments; this is the only
@@ -147,7 +162,19 @@ impl RepositoryLayout {
 
     /// `<repo_root>/gat.yaml` (the project-scope config location).
     pub(crate) fn config_path(&self) -> PathBuf {
-        self.root.join("gat.yaml")
+        self.root.join(CONFIG)
+    }
+
+    /// The root `.gitignore`, where Gat keeps its managed block.
+    #[must_use]
+    pub fn gitignore_path(&self) -> PathBuf {
+        self.root.join(GITIGNORE)
+    }
+
+    /// The `.gatignore` that says what `gat add` skips.
+    #[must_use]
+    pub fn gatignore_path(&self) -> PathBuf {
+        self.root.join(GATIGNORE)
     }
 
     /// The repo-local `SQLite` database backing materialized state.

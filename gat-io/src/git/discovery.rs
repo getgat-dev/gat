@@ -1,22 +1,21 @@
 use std::path::{Path, PathBuf};
 
+use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, LexicalPathError};
-use gix::bstr::ByteSlice;
 
 use super::BoxedSource;
-use crate::RepositoryLayout;
+use crate::{GatIgnore, RepositoryLayout};
 
-/// Semantic stage at which Git path discovery failed.
+/// Semantic stage at which path discovery failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitDiscoveryErrorKind {
     OpenRepository,
     ReadIndex,
-    ConfigureWalk,
     Walk,
     InvalidPath,
 }
 
-/// Failure to discover or classify worktree paths through Git.
+/// Failure to discover or classify worktree paths.
 #[derive(Debug)]
 pub struct GitDiscoveryError {
     kind: GitDiscoveryErrorKind,
@@ -72,20 +71,11 @@ impl std::error::Error for GitDiscoveryError {
     }
 }
 
-/// Git's semantic status for one root-relative path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GitPathStatus {
-    pub tracked: bool,
-    pub gitignored: bool,
-}
-
 /// Why an observed add input was excluded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AddExclusionReason {
-    GitIgnore,
     GatIgnore,
     GitTracked,
-    Infrastructure,
 }
 
 /// Counts describe observed entries only; pruned directory contents are unknown.
@@ -98,12 +88,7 @@ pub struct AddExclusion {
 }
 
 impl AddExclusion {
-    pub fn record(
-        summary: &mut Vec<Self>,
-        reason: AddExclusionReason,
-        path: GatPath,
-        directory: bool,
-    ) {
+    fn record(summary: &mut Vec<Self>, reason: AddExclusionReason, path: GatPath, directory: bool) {
         let index = summary
             .iter()
             .position(|item| item.reason == reason)
@@ -122,26 +107,25 @@ impl AddExclusion {
         } else {
             item.files += 1;
         }
-        match item.samples.binary_search(&path) {
-            Ok(_) => {}
-            Err(index) if index < 3 => {
-                item.samples.insert(index, path);
-                item.samples.truncate(3);
-            }
-            Err(_) => {}
+        if let Err(index) = item.samples.binary_search(&path)
+            && index < 3
+        {
+            item.samples.insert(index, path);
+            item.samples.truncate(3);
         }
     }
 }
 
-/// An opened Git path-discovery capability.
+/// Discovery of the worktree files Gat may add: every regular file that is
+/// neither Gat's or Git's own, nor tracked by Git, nor ignored by
+/// `.gatignore`.
 ///
-/// Repository, index, exclude-stack, and dirwalk types remain private.
+/// Git's ignore rules are deliberately not consulted. They say what Git
+/// leaves alone, which is exactly what Gat is for, and Gat's own managed
+/// `.gitignore` block is among them.
 pub struct GitDiscovery {
     root: PathBuf,
-    repo: gix::Repository,
     index: gix::worktree::Index,
-    /// Git's repository-independent ignore rules, without Gat's own.
-    unmanaged_excludes: UnmanagedExcludes,
 }
 
 impl std::fmt::Debug for GitDiscovery {
@@ -153,7 +137,7 @@ impl std::fmt::Debug for GitDiscovery {
 }
 
 impl GitDiscovery {
-    /// Opens a repository and its index for repeated discovery queries.
+    /// Opens a repository's index for repeated discovery queries.
     pub fn open(layout: &RepositoryLayout) -> Result<Self, GitDiscoveryError> {
         let root = layout.root_path();
         let repo = gix::open(root).map_err(|source| {
@@ -172,449 +156,162 @@ impl GitDiscovery {
                 source,
             )
         })?;
-        let unmanaged_excludes = UnmanagedExcludes::read(&repo, root)?;
         Ok(Self {
             root: root.to_path_buf(),
-            repo,
             index,
-            unmanaged_excludes,
         })
     }
 
-    /// Git's exclude stack as Gat consults it: every ignore rule Git applies
-    /// except Gat's own managed block. That block keeps Gat's files out of
-    /// Git; it must not also hide them, or anything else below a managed
-    /// directory rule, from Gat.
-    fn excludes(&self) -> gix::worktree::Stack {
-        let UnmanagedExcludes { rules, case } = &self.unmanaged_excludes;
-        let state =
-            gix::worktree::stack::State::IgnoreStack(gix::worktree::stack::state::Ignore::new(
-                gix::ignore::Search::default(),
-                rules.clone(),
-                None,
-                gix::worktree::stack::state::ignore::Source::default(),
-                GIT_IGNORE_SYNTAX,
-            ));
-        let ignore_files =
-            state.id_mappings_from_index(&self.index, self.index.path_backing(), *case);
-        gix::worktree::Stack::new(
-            self.repo.workdir().unwrap_or_else(|| self.repo.git_dir()),
-            state,
-            *case,
-            Vec::new(),
-            ignore_files,
-        )
-    }
-
     /// Whether `path` is present in the plain-Git index.
+    #[must_use]
     pub fn is_tracked(&self, path: &GatPath) -> bool {
         self.index
             .entry_by_path(gix::bstr::BStr::new(path.as_str().as_bytes()))
             .is_some()
     }
 
-    /// Discovers regular files under a literal root-relative directory.
+    /// Discovers, in path order, the addable regular files below the
+    /// directory `dir`, or below the root, that `selector` matches; all of
+    /// them without one. `gatignore` is `None` when the add is forced past
+    /// it.
+    ///
+    /// Each entry that is excluded although the selector reaches it is
+    /// recorded in `exclusions`. No excluded directory is entered, nor one
+    /// the selector cannot match below.
+    /// Gat's and Git's own files, symbolic links and nested repositories
+    /// are passed over in silence: they are never candidates.
     pub fn discover_files(
         &self,
         dir: Option<&GatPath>,
-        force: bool,
+        selector: Option<&GatGlobPattern>,
+        gatignore: Option<&GatIgnore>,
+        exclusions: &mut Vec<AddExclusion>,
     ) -> Result<Vec<GatPath>, GitDiscoveryError> {
-        self.discover_files_observing(dir, force, &mut |_, _, _| true)
+        let mut walk = Walk {
+            discovery: self,
+            selector,
+            gatignore,
+            exclusions,
+            files: Vec::new(),
+        };
+        match dir {
+            // The walk judges entries one by one as it descends; where it
+            // starts has ancestors it never saw.
+            Some(dir) if gatignore.is_some_and(|ignore| ignore.is_ignored_directory(dir)) => {
+                walk.exclude(dir.clone(), AddExclusionReason::GatIgnore, true);
+            }
+            dir => walk.directory(dir)?,
+        }
+        walk.files.sort_unstable();
+        Ok(walk.files)
+    }
+}
+
+struct Walk<'a> {
+    discovery: &'a GitDiscovery,
+    selector: Option<&'a GatGlobPattern>,
+    gatignore: Option<&'a GatIgnore>,
+    exclusions: &'a mut Vec<AddExclusion>,
+    files: Vec<GatPath>,
+}
+
+impl Walk<'_> {
+    fn exclude(&mut self, path: GatPath, reason: AddExclusionReason, directory: bool) {
+        AddExclusion::record(self.exclusions, reason, path, directory);
     }
 
-    /// Like [`Self::discover_files`], reporting each excluded entry to
-    /// `observe` as `(path, reason, is_directory)`. Returning `false` from
-    /// `observe` stops the walk early.
-    pub fn discover_files_observing(
-        &self,
-        dir: Option<&GatPath>,
-        force: bool,
-        observe: &mut dyn FnMut(&str, AddExclusionReason, bool) -> bool,
-    ) -> Result<Vec<GatPath>, GitDiscoveryError> {
-        let mut collect = PruneInfraDelegate {
-            paths: Vec::new(),
-            observe,
-            excludes: (!force).then(|| self.excludes()),
-            objects: &self.repo.objects,
-            failure: None,
-        };
-        let mut options = self.repo.dirwalk_options().map_err(|source| {
-            GitDiscoveryError::new(
-                GitDiscoveryErrorKind::ConfigureWalk,
-                &self.root,
-                "configuring git directory walk",
-                source,
-            )
-        })?;
-        options = options
-            .emit_ignored(Some(gix::dir::walk::EmissionMode::Matching))
-            .emit_tracked(true);
-        let patterns: Vec<gix::bstr::BString> = dir
-            .map(|dir| gix::bstr::BString::from(format!(":(literal,top){dir}")))
-            .into_iter()
-            .collect();
-        let walked = self.repo.dirwalk(
-            &self.index,
-            patterns,
-            &Default::default(),
-            options,
-            &mut collect,
-        );
-        if let Some(source) = collect.failure {
-            return Err(GitDiscoveryError::new(
-                GitDiscoveryErrorKind::ConfigureWalk,
-                &self.root,
-                "checking git excludes",
-                source,
-            ));
-        }
-        walked.map_err(|source| {
+    fn directory(&mut self, dir: Option<&GatPath>) -> Result<(), GitDiscoveryError> {
+        let root = &self.discovery.root;
+        let failed = |source: std::io::Error| {
             GitDiscoveryError::new(
                 GitDiscoveryErrorKind::Walk,
-                &self.root,
+                root,
                 format!("walking directory {}", dir.map_or("", GatPath::as_str)),
                 source,
             )
-        })?;
+        };
+        let mut entries = Vec::new();
+        let listing = dir
+            .map_or_else(|| root.clone(), |dir| root.join(dir.as_str()))
+            .read_dir()
+            .map_err(failed)?;
+        for entry in listing {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name();
+            // A directory with its own `.git` is another repository's worktree.
+            if dir.is_some() && name == ".git" {
+                return Ok(());
+            }
+            entries.push((name, entry.file_type().map_err(failed)?));
+        }
+        for (name, kind) in entries {
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            let path = self.path_of(dir, &name)?;
+            if !self.reaches(&path, kind.is_dir()) {
+                continue;
+            }
+            match self.exclusion(&path, kind.is_dir()) {
+                Some(reason) => self.exclude(path, reason, kind.is_dir()),
+                None if kind.is_dir() => self.directory(Some(&path))?,
+                None => self.files.push(path),
+            }
+        }
+        Ok(())
+    }
 
-        collect.paths.sort_unstable();
-        collect
-            .paths
-            .into_iter()
-            .map(|path| {
-                let rel = String::from_utf8(path.into()).map_err(|error| {
-                    GitDiscoveryError::new(
-                        GitDiscoveryErrorKind::InvalidPath,
-                        &self.root,
-                        "decoding discovered git path",
-                        LexicalPathError::NonUtf8 {
-                            display: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-                        },
-                    )
-                })?;
-                GatPath::from_canonical_string(rel).map_err(|source| {
-                    GitDiscoveryError::new(
-                        GitDiscoveryErrorKind::InvalidPath,
-                        &self.root,
-                        "validating discovered git path",
-                        source,
-                    )
-                })
+    /// Whether the entry could hold a candidate at all: it is not Gat's or
+    /// Git's own, and the selector matches it or something below it.
+    fn reaches(&self, path: &GatPath, directory: bool) -> bool {
+        !crate::worktree::is_infrastructure_path(path.as_str())
+            && self.selector.is_none_or(|glob| {
+                if directory {
+                    glob.can_match_descendant(path.as_str())
+                } else {
+                    glob.matches(path.as_str())
+                }
             })
-            .collect()
     }
 
-    /// Runs repeated index/exclude-stack lookups without reopening Git.
-    pub fn with_path_status_lookup<T, E>(
-        &self,
-        f: impl FnOnce(&mut dyn FnMut(&str) -> Result<GitPathStatus, GitDiscoveryError>) -> Result<T, E>,
-    ) -> Result<Result<T, E>, GitDiscoveryError> {
-        let mut excludes = self.excludes();
-        let mut lookup = |rel: &str| -> Result<GitPathStatus, GitDiscoveryError> {
-            let tracked = self
-                .index
-                .entry_by_path(gix::bstr::BStr::new(rel.as_bytes()))
-                .is_some();
-            let gitignored = is_excluded(&mut excludes, &self.repo.objects, rel.into(), false)
-                .map_err(|source| {
-                    GitDiscoveryError::new(
-                        GitDiscoveryErrorKind::ConfigureWalk,
-                        &self.root,
-                        format!("checking git excludes for {rel}"),
-                        source,
-                    )
-                })?;
-            Ok(GitPathStatus {
-                tracked,
-                gitignored,
-            })
-        };
-        Ok(f(&mut lookup))
-    }
-}
-
-/// Whether a rule in `excludes` ignores `path`, a directory or not.
-fn is_excluded(
-    excludes: &mut gix::worktree::Stack,
-    objects: &gix::OdbHandle,
-    path: &gix::bstr::BStr,
-    directory: bool,
-) -> std::io::Result<bool> {
-    let mode = if directory {
-        gix::index::entry::Mode::DIR
-    } else {
-        gix::index::entry::Mode::FILE
-    };
-    Ok(excludes.at_entry(path, Some(mode), objects)?.is_excluded())
-}
-
-/// The ignore rules Git reads for a repository as a whole -- the user's
-/// global excludes file and `.git/info/exclude` -- with Gat's managed block
-/// left out of the latter. gix cannot leave lines out of the files it loads,
-/// so this assembles what `gix::Repository::excludes` would from the rest.
-struct UnmanagedExcludes {
-    rules: gix::ignore::Search,
-    case: gix::glob::pattern::Case,
-}
-
-/// How Git itself reads ignore patterns.
-const GIT_IGNORE_SYNTAX: gix::ignore::search::Ignore = gix::ignore::search::Ignore {
-    support_precious: false,
-};
-
-impl UnmanagedExcludes {
-    fn read(repo: &gix::Repository, root: &Path) -> Result<Self, GitDiscoveryError> {
-        fn unreadable(
-            root: &Path,
-            source: impl std::error::Error + Send + Sync + 'static,
-        ) -> GitDiscoveryError {
-            GitDiscoveryError::new(
-                GitDiscoveryErrorKind::ConfigureWalk,
-                root,
-                "reading git excludes",
-                source,
-            )
-        }
-
-        let mut rules = gix::ignore::Search::default();
-        // Later lists win, as in Git: the repository's file after the user's.
-        let global = repo
-            .config_snapshot()
-            .trusted_path("core.excludesFile")
-            .map_err(|source| unreadable(root, source))?
-            // Git's default when none is configured, located as gix locates
-            // the rest of Git's per-user configuration.
-            .or_else(|| gix::path::env::xdg_config("ignore", &mut gix::path::env::var));
-        if let Some(global) = global {
-            let list = gix::glob::search::pattern::List::from_file(
-                global,
-                None,
-                true,
-                &mut Vec::new(),
-                GIT_IGNORE_SYNTAX,
-            );
-            rules
-                .patterns
-                .extend(list.map_err(|source| unreadable(root, source))?);
-        }
-        let info_exclude = super::exclude::path_in(repo.common_dir());
-        let contents = super::exclude::read_at(&info_exclude)
-            .map_err(|source| unreadable(root, source))?
-            .unwrap_or_default();
-        let unmanaged = gat_core::managed_block::remove(
-            &contents,
-            gat_core::git_ignore::MANAGED_EXCLUDE_BEGIN,
-            gat_core::git_ignore::MANAGED_EXCLUDE_END,
-        )
-        .unwrap_or(contents);
-        rules
-            .add_patterns_buffer(unmanaged.as_bytes(), info_exclude, None, GIT_IGNORE_SYNTAX)
-            .map_err(|source| unreadable(root, source))?;
-        let filesystem = repo
-            .filesystem_options()
-            .map_err(|source| unreadable(root, source))?;
-        let case = if filesystem.ignore_case {
-            gix::glob::pattern::Case::Fold
-        } else {
-            gix::glob::pattern::Case::Sensitive
-        };
-        Ok(Self { rules, case })
-    }
-}
-
-struct PruneInfraDelegate<'a> {
-    paths: Vec<gix::bstr::BString>,
-    observe: &'a mut dyn FnMut(&str, AddExclusionReason, bool) -> bool,
-    /// Decides for an entry the walk reports ignored, which also counts
-    /// Gat's own managed rules, whether any other rule ignores it. `None`
-    /// when the walk is forced past every ignore rule.
-    excludes: Option<gix::worktree::Stack>,
-    objects: &'a gix::OdbHandle,
-    failure: Option<std::io::Error>,
-}
-
-impl PruneInfraDelegate<'_> {
-    /// Whether Git ignores `entry` by a rule that is not Gat's own.
-    fn ignored(&mut self, entry: &gix::dir::EntryRef<'_>) -> bool {
-        let Some(excludes) = &mut self.excludes else {
-            return false;
-        };
-        if !matches!(entry.status, gix::dir::entry::Status::Ignored(_)) {
-            return false;
-        }
-        let ignored = is_excluded(
-            excludes,
-            self.objects,
-            entry.rela_path.as_ref(),
-            is_directory(entry.disk_kind),
-        );
-        ignored.unwrap_or_else(|error| {
-            self.failure.get_or_insert(error);
-            true
-        })
-    }
-}
-
-const fn is_directory(kind: Option<gix::dir::entry::Kind>) -> bool {
-    matches!(
-        kind,
-        Some(gix::dir::entry::Kind::Directory | gix::dir::entry::Kind::Repository)
-    )
-}
-
-impl gix::dir::walk::Delegate for PruneInfraDelegate<'_> {
-    fn emit(
-        &mut self,
-        entry: gix::dir::EntryRef<'_>,
-        _collapsed_directory_status: Option<gix::dir::entry::Status>,
-    ) -> gix::dir::walk::Action {
-        let rel = entry.rela_path.to_str_lossy();
-        let reason = if crate::worktree::is_infrastructure_path(&rel) {
-            Some(AddExclusionReason::Infrastructure)
-        } else if matches!(entry.status, gix::dir::entry::Status::Tracked) {
+    fn exclusion(&self, path: &GatPath, directory: bool) -> Option<AddExclusionReason> {
+        if !directory && self.discovery.is_tracked(path) {
             Some(AddExclusionReason::GitTracked)
-        } else if self.ignored(&entry) {
-            Some(AddExclusionReason::GitIgnore)
+        } else if self
+            .gatignore
+            .is_some_and(|ignore| ignore.matches(path, directory))
+        {
+            Some(AddExclusionReason::GatIgnore)
         } else {
             None
-        };
-        if self.failure.is_some() {
-            return gix::dir::walk::Action::Break(());
         }
-        if let Some(reason) = reason {
-            if !(self.observe)(&rel, reason, is_directory(entry.disk_kind)) {
-                return gix::dir::walk::Action::Break(());
-            }
-            return gix::dir::walk::Action::Continue(());
-        }
-        if entry.disk_kind == Some(gix::dir::entry::Kind::File) {
-            self.paths.push(entry.rela_path.as_ref().to_owned());
-        }
-        gix::dir::walk::Action::Continue(())
     }
 
-    fn can_recurse(
-        &mut self,
-        entry: gix::dir::EntryRef<'_>,
-        for_deletion: Option<gix::dir::walk::ForDeletionMode>,
-        worktree_root_is_repository: bool,
-    ) -> bool {
-        let rel = entry.rela_path.to_str_lossy();
-        if crate::worktree::is_infrastructure_path(&rel) {
-            return false;
-        }
-        if matches!(entry.status, gix::dir::entry::Status::Ignored(_))
-            && is_recursable_dir(entry.disk_kind, worktree_root_is_repository)
-            && !self.ignored(&entry)
-        {
-            return true;
-        }
-        entry.status.can_recurse(
-            entry.disk_kind,
-            entry.pathspec_match,
-            for_deletion,
-            worktree_root_is_repository,
-        )
-    }
-}
-
-const fn is_recursable_dir(
-    kind: Option<gix::dir::entry::Kind>,
-    worktree_root_is_repository: bool,
-) -> bool {
-    match kind {
-        Some(gix::dir::entry::Kind::Directory) => true,
-        Some(gix::dir::entry::Kind::Repository) => worktree_root_is_repository,
-        _ => false,
-    }
-}
-
-/// Failure to load a repository's optional `.gatignore`.
-#[derive(Debug, thiserror::Error)]
-#[error("could not read {}", path.display())]
-pub struct GatIgnoreError {
-    path: PathBuf,
-    #[source]
-    source: std::io::Error,
-}
-
-impl GatIgnoreError {
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
-    pub fn into_source(self) -> std::io::Error {
-        self.source
-    }
-}
-
-/// A parsed root `.gatignore`, or an empty matcher when the file is absent.
-pub struct GatIgnore(Option<GitIgnoreMatcher>);
-
-impl GatIgnore {
-    pub fn load(layout: &RepositoryLayout) -> Result<Self, GatIgnoreError> {
-        let path = layout.root_path().join(".gatignore");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self(None));
-            }
-            Err(source) => return Err(GatIgnoreError { path, source }),
-        };
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect();
-        Ok(Self(
-            (!lines.is_empty()).then(|| GitIgnoreMatcher::new(lines)),
-        ))
-    }
-
-    #[must_use]
-    pub fn is_ignored(&self, rel: &str) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|matcher| matcher.is_ignored(rel))
-    }
-}
-
-/// An opaque Git-ignore pattern matcher backed by Gix semantics.
-pub struct GitIgnoreMatcher(gix::ignore::Search);
-
-impl GitIgnoreMatcher {
-    pub fn new<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(gix::ignore::Search::from_overrides(
-            patterns,
-            gix::ignore::search::Ignore::default(),
-        ))
-    }
-
-    /// Whether the root-relative file path `rel` is ignored.
-    ///
-    /// As in Git, a file below an ignored ancestor directory stays ignored
-    /// even when a negated pattern matches the file itself.
-    #[must_use]
-    pub fn is_ignored(&self, rel: &str) -> bool {
-        let bytes = rel.as_bytes();
-        bytes
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'/')
-            .any(|(index, _)| self.excludes(&bytes[..index], true))
-            || self.excludes(bytes, false)
-    }
-
-    fn excludes(&self, path: &[u8], is_dir: bool) -> bool {
-        self.0
-            .pattern_matching_relative_path(
-                gix::bstr::BStr::new(path),
-                Some(is_dir),
-                gix::glob::pattern::Case::Sensitive,
+    /// The root-relative path of the entry `name` in `dir`.
+    fn path_of(
+        &self,
+        dir: Option<&GatPath>,
+        name: &std::ffi::OsStr,
+    ) -> Result<GatPath, GitDiscoveryError> {
+        let invalid = |operation, source| {
+            GitDiscoveryError::new(
+                GitDiscoveryErrorKind::InvalidPath,
+                &self.discovery.root,
+                operation,
+                source,
             )
-            .is_some_and(|matched| !matched.pattern.is_negative())
+        };
+        let name = name.to_str().ok_or_else(|| {
+            invalid(
+                "decoding discovered path",
+                LexicalPathError::NonUtf8 {
+                    display: name.to_string_lossy().into_owned(),
+                },
+            )
+        })?;
+        let path = dir.map_or_else(|| name.to_owned(), |dir| format!("{dir}/{name}"));
+        GatPath::from_canonical_string(path)
+            .map_err(|source| invalid("validating discovered path", source))
     }
 }
 
@@ -622,29 +319,202 @@ impl GitIgnoreMatcher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ignore_matcher_follows_git_ancestor_and_negation_semantics() {
-        let matcher = GitIgnoreMatcher::new(["build/", "!build/keep.bin", "*.tmp", "!keep.tmp"]);
-        for (path, ignored) in [
-            ("build/out.bin", true),
-            // Git cannot re-include a file below an ignored directory.
-            ("build/keep.bin", true),
-            ("nested/build/out.bin", true),
-            ("build", false),
-            ("scratch.tmp", true),
-            ("keep.tmp", false),
-            ("dir/keep.tmp", false),
-            ("src/main.rs", false),
-        ] {
-            assert_eq!(matcher.is_ignored(path), ignored, "{path}");
+    fn path(raw: &str) -> GatPath {
+        GatPath::parse_canonical(raw).unwrap()
+    }
+
+    /// A repository holding `files`, each created with its parents.
+    fn worktree(files: &[&str]) -> (tempfile::TempDir, RepositoryLayout) {
+        let temp = test_support_git::empty_git_repo();
+        for file in files {
+            let full = temp.path().join(file);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"x").unwrap();
+        }
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        (temp, layout)
+    }
+
+    /// The files discovered below `dir`, and the exclusions observed.
+    fn discover(
+        layout: &RepositoryLayout,
+        dir: Option<&str>,
+        respect_gatignore: bool,
+    ) -> (Vec<String>, Vec<AddExclusion>) {
+        discover_selecting(layout, dir, None, respect_gatignore)
+    }
+
+    fn discover_selecting(
+        layout: &RepositoryLayout,
+        dir: Option<&str>,
+        selector: Option<&str>,
+        respect_gatignore: bool,
+    ) -> (Vec<String>, Vec<AddExclusion>) {
+        let selector = selector.map(|glob| GatGlobPattern::parse(glob).unwrap());
+        let gatignore = GatIgnore::load(layout).unwrap();
+        let mut excluded = Vec::new();
+        let files = GitDiscovery::open(layout)
+            .unwrap()
+            .discover_files(
+                dir.map(path).as_ref(),
+                selector.as_ref(),
+                respect_gatignore.then_some(&gatignore),
+                &mut excluded,
+            )
+            .unwrap();
+        (files.iter().map(ToString::to_string).collect(), excluded)
+    }
+
+    /// The summary of `files` files and `directories` directories ignored
+    /// by `.gatignore`, `samples` among them.
+    fn gatignored(files: usize, directories: usize, samples: &[&str]) -> AddExclusion {
+        AddExclusion {
+            reason: AddExclusionReason::GatIgnore,
+            files,
+            directories,
+            samples: samples.iter().copied().map(path).collect(),
         }
     }
 
     #[test]
-    fn negated_ancestor_match_does_not_hide_a_leaf_rule() {
-        let matcher = GitIgnoreMatcher::new(["data/*", "!data/keep/", "*.bin"]);
-        assert!(!matcher.is_ignored("data/keep/notes.txt"));
-        assert!(matcher.is_ignored("data/keep/weights.bin"));
-        assert!(matcher.is_ignored("data/other/notes.txt"));
+    fn discovery_ignores_git_ignore_rules_everywhere_git_reads_them() {
+        let (temp, layout) = worktree(&["data/a.bin", "data/sub/b.bin", "c.log", "d.txt"]);
+        std::fs::write(temp.path().join(".gitignore"), "/data/\n*.log\n").unwrap();
+        std::fs::write(temp.path().join("data/.gitignore"), "*\n").unwrap();
+        std::fs::write(temp.path().join(".git/info/exclude"), "d.txt\n").unwrap();
+
+        let (files, excluded) = discover(&layout, None, true);
+
+        assert_eq!(
+            files,
+            [
+                "c.log",
+                "d.txt",
+                "data/.gitignore",
+                "data/a.bin",
+                "data/sub/b.bin"
+            ]
+        );
+        // `.git` and the root `.gitignore` are no candidates, and no news.
+        assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn discovery_prunes_what_gatignore_ignores_unless_forced() {
+        let (temp, layout) = worktree(&[
+            "node_modules/pkg/index.js",
+            "data/keep/a.bin",
+            "data/drop/b.bin",
+            "data/c.tmp",
+            "e.bin",
+        ]);
+        std::fs::write(
+            temp.path().join(".gatignore"),
+            "node_modules/\ndata/*\n!data/keep/\n",
+        )
+        .unwrap();
+
+        let (files, excluded) = discover(&layout, None, true);
+        assert_eq!(files, ["data/keep/a.bin", "e.bin"]);
+        assert_eq!(
+            excluded,
+            [gatignored(
+                1,
+                2,
+                &["data/c.tmp", "data/drop", "node_modules"]
+            )]
+        );
+
+        let (files, _) = discover(&layout, None, false);
+        assert_eq!(
+            files,
+            [
+                "data/c.tmp",
+                "data/drop/b.bin",
+                "data/keep/a.bin",
+                "e.bin",
+                "node_modules/pkg/index.js"
+            ]
+        );
+    }
+
+    #[test]
+    fn discovery_below_an_ignored_directory_finds_nothing() {
+        let (temp, layout) = worktree(&["node_modules/pkg/index.js"]);
+        std::fs::write(temp.path().join(".gatignore"), "node_modules/\n").unwrap();
+
+        for dir in ["node_modules", "node_modules/pkg"] {
+            let (files, excluded) = discover(&layout, Some(dir), true);
+            assert!(files.is_empty(), "{dir}");
+            assert_eq!(excluded, [gatignored(0, 1, &[dir])]);
+        }
+        let (files, _) = discover(&layout, Some("node_modules"), false);
+        assert_eq!(files, ["node_modules/pkg/index.js"]);
+    }
+
+    #[test]
+    fn discovery_skips_git_tracked_files_nested_repositories_and_links() {
+        let (temp, layout) = worktree(&["tracked.txt", "data/a.bin", "vendor/lib/x.bin"]);
+        test_support_git::run_git(temp.path(), &["add", "tracked.txt"]);
+        test_support_git::run_git(&temp.path().join("vendor"), &["init", "-q"]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("data", temp.path().join("linked-dir")).unwrap();
+            std::os::unix::fs::symlink("data/a.bin", temp.path().join("linked-file")).unwrap();
+        }
+
+        let (files, excluded) = discover(&layout, None, true);
+
+        assert_eq!(files, ["data/a.bin"]);
+        assert_eq!(
+            excluded,
+            [AddExclusion {
+                reason: AddExclusionReason::GitTracked,
+                files: 1,
+                directories: 0,
+                samples: vec![path("tracked.txt")],
+            }]
+        );
+        let (files, _) = discover(&layout, Some("vendor"), true);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn a_selector_narrows_the_walk_and_what_it_reports() {
+        let (temp, layout) = worktree(&[
+            "data/a.bin",
+            "data/a.tmp",
+            "data/b.txt",
+            "data/deep/c.bin",
+            "data/scratch/d.bin",
+            "other/e.bin",
+        ]);
+        std::fs::write(temp.path().join(".gatignore"), "*.tmp\nscratch/\nother/\n").unwrap();
+
+        // `other` is ignored too, but `data/*` cannot reach it.
+        let (files, excluded) = discover_selecting(&layout, None, Some("data/*"), true);
+        assert_eq!(files, ["data/a.bin", "data/b.txt"]);
+        assert_eq!(excluded, [gatignored(1, 0, &["data/a.tmp"])]);
+
+        let (files, excluded) = discover_selecting(&layout, None, Some("data/**/*.bin"), true);
+        assert_eq!(files, ["data/a.bin", "data/deep/c.bin"]);
+        assert_eq!(excluded, [gatignored(0, 1, &["data/scratch"])]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_selector_keeps_the_walk_out_of_directories_it_cannot_match() {
+        use std::os::unix::fs::PermissionsExt;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let (temp, layout) = worktree(&["data/a.bin", "locked/b.bin"]);
+        let locked = temp.path().join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (files, _) = discover_selecting(&layout, None, Some("data/*.bin"), true);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(files, ["data/a.bin"]);
     }
 }

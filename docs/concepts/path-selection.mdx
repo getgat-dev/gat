@@ -247,8 +247,8 @@ See [gat mount](/commands/mount) for saved settings and update options.
     `./data/` normalizes to `data`, and backslashes normalize to `/`. Tabs and line breaks are valid path characters; Gat escapes them
     in lock files and terminal output. Filesystem restrictions still apply.
 
-    Git ignore rules cannot represent exact filenames containing LF. Such files
-    remain visible to Git unless a broader configured pattern covers them.
+    Git ignore rules cannot spell a line feed. Gat writes `?` in its place, so
+    the rule for such a file also hides a name that differs only there.
 
     Invalid glob syntax, such as an unclosed `[` or a misplaced `**`,
     produces an error. To match literal wildcards or brackets, use the

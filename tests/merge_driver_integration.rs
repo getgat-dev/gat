@@ -89,6 +89,12 @@ fn independent_insertions_into_the_same_sorted_gap_merge_cleanly() {
             .collect::<Vec<_>>(),
         ["a.bin", "b.bin", "c.bin", "d.bin"]
     );
+    // Both branches extended Gat's block in `.gitignore` at the same spot
+    // too; the union merge installed beside the driver keeps every rule.
+    assert_eq!(
+        read(dir, ".gitignore"),
+        common::managed_gitignore("/a.bin\n/b.bin\n/c.bin\n/d.bin\n")
+    );
 }
 
 /// A structurally invalid union must fail the Git driver protocol without
@@ -205,6 +211,7 @@ fn init_installs_local_merge_config_and_attributes() {
     let attrs = read(dir, ".git/info/attributes");
     assert!(attrs.contains("/gat.lock merge=gat-lock text eol=lf"));
     assert!(attrs.contains("/gat.lock/** merge=gat-lock text eol=lf"));
+    assert!(attrs.contains("/.gitignore merge=union"));
     let checked = git(
         dir,
         &[
@@ -252,7 +259,42 @@ fn init_no_merge_driver_still_installs_hooks_but_skips_merge_integration() {
     assert!(dir.join(".git/hooks/post-checkout").exists());
     let config = read(dir, ".git/config");
     assert!(!config.contains("gat-lock"));
+    // The union merge of `.gitignore` follows `git.manage_gitignore`, not
+    // this flag.
+    let attrs = read(dir, ".git/info/attributes");
+    assert!(!attrs.contains("gat-lock"));
+    assert!(attrs.contains("/.gitignore merge=union"));
+}
+
+/// The root `.gitignore` merges by union exactly while Gat manages it, and
+/// rerunning `gat init` follows the setting either way.
+#[test]
+fn init_merges_gitignore_by_union_only_while_gat_manages_it() {
+    let tmp = setup();
+    let dir = tmp.path();
+    assert!(read(dir, ".git/info/attributes").contains("/.gitignore merge=union"));
+
+    assert_ok(
+        &gat(dir, &["config", "git.manage_gitignore", "false"]),
+        "gat config",
+    );
+    assert_ok(&gat(dir, &["init"]), "gat init");
+    let attrs = read(dir, ".git/info/attributes");
+    assert!(attrs.contains("/gat.lock merge=gat-lock"));
+    assert!(!attrs.contains(".gitignore"));
+
+    assert_ok(
+        &gat(dir, &["init", "--no-merge-driver"]),
+        "gat init --no-merge-driver",
+    );
     assert!(!dir.join(".git/info/attributes").exists());
+
+    assert_ok(
+        &gat(dir, &["config", "git.manage_gitignore", "true"]),
+        "gat config",
+    );
+    assert_ok(&gat(dir, &["init"]), "gat init");
+    assert!(read(dir, ".git/info/attributes").contains("/.gitignore merge=union"));
 }
 
 /// `gat init --no-hooks` on a repo where everything is already installed
@@ -290,9 +332,7 @@ fn init_no_hooks_no_merge_driver_removes_the_complete_integration() {
     assert!(!dir.join(".git/hooks/post-checkout").exists());
     let config = read(dir, ".git/config");
     assert!(!config.contains("gat-lock"));
-    // The whole file is removed since gat created it from scratch during
-    // `setup`'s `gat init` and nothing else has touched it since.
-    assert!(!dir.join(".git/info/attributes").exists());
+    assert!(!read(dir, ".git/info/attributes").contains("gat-lock"));
 }
 
 /// Re-running `gat init` is idempotent: it doesn't duplicate the

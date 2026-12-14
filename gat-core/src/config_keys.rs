@@ -562,13 +562,6 @@ mod tests {
             ingest.value,
             ConfigValueSpec::Enum { values } if values == crate::config::INGEST_STRATEGIES
         ));
-        let granularity = config_fields()
-            .find(|spec| spec.path.canonical() == "git.exclude_granularity")
-            .unwrap();
-        assert!(matches!(
-            granularity.value,
-            ConfigValueSpec::Enum { values } if values == crate::config::EXCLUDE_GRANULARITIES
-        ));
         assert_eq!(
             ["reflink", "hardlink", "symlink", "copy"],
             crate::config::MaterializationMode::ALL.map(crate::config::MaterializationMode::as_str)

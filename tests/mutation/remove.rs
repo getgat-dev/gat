@@ -43,8 +43,8 @@ fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
     std::fs::write(&path, b"tracked").unwrap();
     add(&repo, &[PathBuf::from("dir/a.bin")], &NoopProgress).unwrap();
     let materialized = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
-    let exclude_path = tmp.path().join(".git/info/exclude");
-    let excludes = std::fs::read(&exclude_path).unwrap();
+    let gitignore_path = tmp.path().join(".gitignore");
+    let gitignore = std::fs::read(&gitignore_path).unwrap();
     // A read-only parent directory rejects unlinking the tracked file.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -63,13 +63,13 @@ fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
             .entries,
         materialized.entries
     );
-    assert_eq!(std::fs::read(&exclude_path).unwrap(), excludes);
+    assert_eq!(std::fs::read(&gitignore_path).unwrap(), gitignore);
 
     let retry = rm(&repo, &[PathBuf::from("dir/a.bin")], false);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(retry.unwrap().paths.is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), b"tracked");
-    assert_eq!(std::fs::read(&exclude_path).unwrap(), excludes);
+    assert_eq!(std::fs::read(&gitignore_path).unwrap(), gitignore);
     assert_eq!(
         gat_engine::test_support::load_materialized_for_test(&repo)
             .unwrap()
@@ -122,7 +122,7 @@ fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
         let repo = ::test_support::repository(tmp.path());
         std::fs::write(tmp.path().join("a.bin"), b"tracked").unwrap();
         add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-        let excludes = std::fs::read(tmp.path().join(".git/info/exclude")).unwrap();
+        let gitignore = std::fs::read(tmp.path().join(".gitignore")).unwrap();
         let connection =
             rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
         connection
@@ -171,25 +171,29 @@ fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
             1
         );
         assert_eq!(
-            std::fs::read(tmp.path().join(".git/info/exclude")).unwrap(),
-            excludes
+            std::fs::read(tmp.path().join(".gitignore")).unwrap(),
+            gitignore
         );
     }
 }
 
 #[test]
-fn rm_exclude_failure_is_post_publication_and_retry_does_not_repair_it() {
+fn rm_gitignore_failure_is_post_publication_and_retry_does_not_repair_it() {
     for cached in [false, true] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
         std::fs::write(tmp.path().join("a.bin"), b"tracked").unwrap();
         add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-        let exclude = tmp.path().join(".git/info/exclude");
-        std::fs::remove_file(&exclude).unwrap();
-        std::fs::create_dir(&exclude).unwrap();
+        let gitignore = tmp.path().join(".gitignore");
+        std::fs::remove_file(&gitignore).unwrap();
+        std::fs::create_dir(&gitignore).unwrap();
 
         let error = rm(&repo, &[PathBuf::from("a.bin")], cached).unwrap_err();
-        assert!(matches!(error, RemoveError::SyncExcludes(_)));
+        assert!(matches!(
+            error,
+            RemoveError::RepositoryMutation(source)
+                if matches!(*source, gat_engine::RepositoryMutationError::ReconcileGitIgnore { .. })
+        ));
         assert!(
             gat_io::LockStore::load_repository(&layout(tmp.path()))
                 .unwrap()
@@ -209,12 +213,12 @@ fn rm_exclude_failure_is_post_publication_and_retry_does_not_repair_it() {
                 .paths
                 .is_empty()
         );
-        assert!(exclude.is_dir());
+        assert!(gitignore.is_dir());
     }
 }
 
 /// An `rm` whose selectors match nothing tracked must not
-/// republish `gat.lock` (or touch materialized state/excludes) with
+/// republish `gat.lock` (or touch materialized state/`.gitignore`) with
 /// otherwise-identical content -- verified here by asserting the file
 /// isn't rewritten at all: its modification time is pinned to a fixed past
 /// instant that any in-place write or atomic replacement would change.
@@ -287,7 +291,7 @@ fn rm_seeds_the_desired_mirror_without_a_separate_refresh() {
 }
 
 #[test]
-fn rm_cached_removes_lock_entry_unexcludes_and_keeps_file() {
+fn rm_cached_removes_lock_entry_and_its_rule_and_keeps_file() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
@@ -299,8 +303,8 @@ fn rm_cached_removes_lock_entry_unexcludes_and_keeps_file() {
             .entries
             .is_empty()
     );
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap_or_default();
-    assert!(!exclude.contains("big.bin"));
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap_or_default();
+    assert!(!gitignore.contains("big.bin"));
     assert!(tmp.path().join("big.bin").exists());
 }
 

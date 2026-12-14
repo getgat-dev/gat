@@ -59,8 +59,8 @@ impl From<RepositoryMutationError> for Failure {
             RepositoryMutationError::ForgetMaterialized { source } => {
                 stage_diagnostic(source, "Gat couldn't relinquish the removed working files")
             }
-            RepositoryMutationError::RegenerateExcludes { source } => {
-                stage_diagnostic(source, "Gat couldn't update Git's managed exclusions")
+            RepositoryMutationError::ReconcileGitIgnore { source } => {
+                stage_diagnostic(source, "Gat couldn't reconcile .gitignore")
             }
         };
         Self::with_source(diagnostic, err)
@@ -206,7 +206,7 @@ mod tests {
                     2 => RepositoryMutationError::Publish { source },
                     3 => RepositoryMutationError::RecordMaterialized { source },
                     4 => RepositoryMutationError::ForgetMaterialized { source },
-                    _ => RepositoryMutationError::RegenerateExcludes { source },
+                    _ => RepositoryMutationError::ReconcileGitIgnore { source },
                 };
                 let failure: Failure = error.into();
                 let diagnostic = failure.diagnostic();

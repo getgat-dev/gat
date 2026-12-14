@@ -513,6 +513,8 @@ mod tests {
     #[test]
     fn one_domain_scope_reports_a_total_of_one() {
         let tmp = tempfile::tempdir().unwrap();
+        // The Git domain, last of the four, cannot manage a directory.
+        std::fs::create_dir(tmp.path().join(".gitignore")).unwrap();
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
             .unwrap()
             .repository_at(tmp.path().to_path_buf());
@@ -536,6 +538,8 @@ mod tests {
     #[test]
     fn inspect_stops_progress_before_the_first_failing_domain() {
         let tmp = tempfile::tempdir().unwrap();
+        // The Git domain, last of the four, cannot manage a directory.
+        std::fs::create_dir(tmp.path().join(".gitignore")).unwrap();
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
             .unwrap()
             .repository_at(tmp.path().to_path_buf());
@@ -559,6 +563,8 @@ mod tests {
     #[test]
     fn repair_stops_progress_before_the_first_failing_domain() {
         let tmp = tempfile::tempdir().unwrap();
+        // The Git domain, last of the four, cannot manage a directory.
+        std::fs::create_dir(tmp.path().join(".gitignore")).unwrap();
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
             .unwrap()
             .repository_at(tmp.path().to_path_buf());

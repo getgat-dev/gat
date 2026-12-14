@@ -146,15 +146,15 @@ use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_versi
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
 pub(crate) use self::query::{CandidateBound, DesiredRows};
-pub use self::query::{DesiredPathExclusions, DesiredQuery};
+pub use self::query::{DesiredQuery, DesiredWalk};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
-pub(crate) use self::reconciliation::{ExcludeRecord, RemovedShard, StoredShard};
+pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
 pub use self::repository::{
     AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
-    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, ExcludeState,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, GitIgnoreProof,
+    GitIgnoreState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -563,14 +563,10 @@ pub struct MaterializedRows<'a> {
 }
 
 /// A `path`-ordered cursor over exactly the desired-state `path` column,
-/// produced by [`StateStore::with_desired_paths`]. Unlike
-/// [`StateStore::load_desired_as_lock`], this never decodes a
-/// `desired_oid` into an [`Entry`] -- callers that only
-/// need ordered desired paths (e.g. `.git/info/exclude` regeneration in
-/// `gat-engine`) stream them one at a time
-/// instead of materializing a full `Vec<Entry>`/[`Lock`] just to throw the
-/// oid back away.
-pub struct DesiredPaths<'a> {
+/// behind [`StateStore::walk_desired_paths`]. Unlike
+/// [`StateStore::load_desired_as_lock`], it never decodes a `desired_oid`
+/// into an [`Entry`] only to throw the oid away.
+struct DesiredPaths<'a> {
     rows: rusqlite::Rows<'a>,
 }
 
@@ -2811,62 +2807,56 @@ mod tests {
     }
 
     #[test]
-    fn exclude_record_round_trips_fingerprint_count_identity_and_proof() {
+    fn gitignore_record_round_trips_fingerprint_count_identity_and_proof() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
+        let store = StateStore::open(&repo).unwrap();
 
         // Nothing recorded yet -- every field reads back empty.
-        let empty = store.exclude_record().unwrap();
+        let empty = store.gitignore_record().unwrap();
         assert_eq!(empty.fingerprint(), None);
         assert_eq!(empty.count(), 0);
         assert_eq!(empty.block_identity(), None);
-        assert!(!empty.has_reusable_proof());
+        assert!(empty.proof().is_none());
 
         let proof = crate::file_state::StatProof::for_test(3, 100, 0);
         store
-            .record_exclude_output(
+            .record_gitignore_output(
                 [7u8; 32],
                 3,
-                [1u8; 32],
-                crate::git::InfoExcludeUpdate::for_test(Some(proof)),
+                crate::git::GitIgnoreUpdate::for_test(Some(proof), [1u8; 32]),
             )
             .unwrap();
-        let record = store.exclude_record().unwrap();
+        let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([7u8; 32]));
         assert_eq!(record.count(), 3);
         assert_eq!(record.block_identity(), Some([1u8; 32]));
-        assert!(record.has_reusable_proof());
+        assert!(record.proof().is_some());
 
         // A different fingerprint/count/identity fully replaces the prior
         // record rather than merging with it.
         store
-            .record_exclude_output(
+            .record_gitignore_output(
                 [8u8; 32],
                 5,
-                [2u8; 32],
-                crate::git::InfoExcludeUpdate::for_test(None),
+                crate::git::GitIgnoreUpdate::for_test(None, [2u8; 32]),
             )
             .unwrap();
-        let record = store.exclude_record().unwrap();
+        let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([8u8; 32]));
         assert_eq!(record.count(), 5);
         assert_eq!(record.block_identity(), Some([2u8; 32]));
-        assert!(!record.has_reusable_proof());
+        assert!(record.proof().is_none());
 
         // Refreshing a verification only touches the proof column, leaving
         // fingerprint/count/block_identity untouched -- the "confirmed
-        // unchanged, mint/clear a proof" step of the exclude coordinator.
-        store
-            .refresh_exclude_verification(crate::git::InfoExcludeVerification::current_for_test(
-                Some(proof),
-            ))
-            .unwrap();
-        let record = store.exclude_record().unwrap();
+        // unchanged" step of proving the block current.
+        store.refresh_gitignore_proof(proof).unwrap();
+        let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([8u8; 32]));
         assert_eq!(record.count(), 5);
         assert_eq!(record.block_identity(), Some([2u8; 32]));
-        assert!(record.has_reusable_proof());
+        assert!(record.proof().is_some());
     }
 
     /// Stress test for the pinned desired snapshot's effect on WAL lifetime.

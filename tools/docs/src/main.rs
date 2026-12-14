@@ -47,7 +47,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git exclusions | {{command:config}} |
+| Cache, sync, lock layout, and Git ignore rules | {{command:config}} |
 | Named storage locations and the default remote | {{command:remote}} |
 | Path-to-remote mappings | {{command:route}} |
 | Imported snapshots | {{command:mount}} |
@@ -191,6 +191,11 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
         (ConfigValueSpec::Enum { values }, ConfigDocValue::String(value))
             if values.contains(&value) =>
         {
+            if spec.path.canonical() == "cache.ingest_strategy" {
+                value
+                    .parse::<config::IngestStrategy>()
+                    .context("parse cache.ingest_strategy example")?;
+            }
             Ok(())
         }
         (
@@ -650,7 +655,7 @@ fn complete_config() -> Config {
             ]),
         },
         git: GitConfig {
-            exclude_granularity: Some(config::ExcludeGranularity::File),
+            manage_gitignore: Some(true),
             ignore_patterns: Some(vec![
                 gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors").unwrap(),
                 gat_core::git_ignore::GitIgnorePattern::parse("/artifacts/**/*.bin").unwrap(),
@@ -815,11 +820,11 @@ fn render_setting_default(key: gat_core::settings::SettingKey) -> String {
                 .collect::<Vec<_>>()
         ),
         A::CacheIngestStrategy(value) => value.as_str().to_string(),
-        A::SyncTrustState(value) | A::SyncAutoFetch(value) | A::SyncAutoRepair(value) => {
-            value.to_string()
-        }
+        A::SyncTrustState(value)
+        | A::SyncAutoFetch(value)
+        | A::SyncAutoRepair(value)
+        | A::GitManageGitignore(value) => value.to_string(),
         A::LockShardLevels(value) => value.get().to_string(),
-        A::GitExcludeGranularity(value) => value.as_str().to_string(),
         A::GitIgnorePatterns(value) => format!(
             "{:?}",
             value

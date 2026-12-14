@@ -1,6 +1,6 @@
 //! `gat system` maintenance namespace: inspecting and repairing a
 //! corrupt state database, cache metadata database, or a stale managed
-//! Git exclude block.
+//! `.gitignore` block.
 
 use crate::common::{assert_no_low_level_error_leak, assert_ok, gat, init_repo, stdout};
 
@@ -159,13 +159,13 @@ fn system_clean_cache_refuses_before_purging_temporary_files_for_unsupported_sch
 }
 
 #[test]
-fn system_repair_git_regenerates_the_managed_exclude_block() {
+fn system_repair_git_regenerates_the_managed_gitignore_block() {
     let tmp = init_repo();
     let dir = tmp.path();
     std::fs::write(dir.join("asset.bin"), b"payload").unwrap();
     assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
 
-    std::fs::write(dir.join(".git/info/exclude"), "# user-managed\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "# user-managed\n").unwrap();
     let inspect = gat(dir, &["system", "inspect", "git"]);
     assert_ok(&inspect, "gat system inspect git");
     assert!(stdout(&inspect).contains("stale"));
@@ -174,10 +174,37 @@ fn system_repair_git_regenerates_the_managed_exclude_block() {
         &gat(dir, &["system", "repair", "git"]),
         "gat system repair git",
     );
-    let exclude = std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("# >>> gat >>>"));
-    assert!(exclude.contains("asset.bin"));
-    assert!(exclude.contains("# user-managed"));
+    let gitignore = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+    assert!(gitignore.contains("# >>> gat >>>"));
+    assert!(gitignore.contains("asset.bin"));
+    assert!(gitignore.contains("# user-managed"));
+}
+
+/// With `git.manage_gitignore` off, the Git domain reports that it has
+/// nothing to judge, and neither repairs nor removes the block left behind.
+#[test]
+fn system_git_leaves_an_unmanaged_gitignore_alone() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("asset.bin"), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
+    assert_ok(
+        &gat(dir, &["config", "git.manage_gitignore", "false"]),
+        "gat config",
+    );
+    let stale = "# >>> gat >>>\n/gone.bin\n# <<< gat <<<\n";
+    std::fs::write(dir.join(".gitignore"), stale).unwrap();
+
+    for action in ["inspect", "repair", "clean"] {
+        let output = gat(dir, &["system", action, "git"]);
+        assert_ok(&output, action);
+        assert!(stdout(&output).contains("unmanaged"), "{action}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            stale,
+            "{action}"
+        );
+    }
 }
 
 /// A cache metadata database file that opens as `SQLite` but fails its
@@ -258,12 +285,12 @@ fn corrupt_sqlite_page_data(path: &std::path::Path) {
 
 /// A `gat.lock` that Gat cannot parse (see
 /// `error_leak_adversarial::corrupt_lock_file_failure_leaks_no_low_level_vocabulary`)
-/// also makes `gat system inspect git`'s exclude-validation step take
+/// also makes `gat system inspect git`'s validation step take
 /// its error path (it depends on resolving Gat's lock state to compute
-/// the expected managed exclude block); it must report this without
+/// the expected managed block); it must report this without
 /// leaking parser-internal vocabulary.
 #[test]
-fn system_inspect_git_exclude_validation_failure_leaks_no_low_level_vocabulary() {
+fn system_inspect_git_validation_failure_leaks_no_low_level_vocabulary() {
     let tmp = init_repo();
     let dir = tmp.path();
     let sentinel = "SENTINEL_GIT_INSPECT_LOCK_3fa08e21";

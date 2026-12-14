@@ -47,7 +47,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git exclusions | [gat config](/commands/config) |
+| Cache, sync, lock layout, and Git ignore rules | [gat config](/commands/config) |
 | Named storage locations and the default remote | [gat remote](/commands/remote) |
 | Path-to-remote mappings | [gat route](/commands/route) |
 | Imported snapshots | [gat mount](/commands/mount) |
@@ -130,7 +130,7 @@ routes:
     path: releases/resnet50
     remote: origin
 git:
-  exclude_granularity: file
+  manage_gitignore: true
   ignore_patterns:
   - '*.safetensors'
   - /artifacts/**/*.bin
@@ -521,23 +521,23 @@ routes:
 
 ### Git integration
 
-<ResponseField name="git.exclude_granularity" type="enum">
-  How broadly one managed `.git/info/exclude` rule covers Gat-tracked paths: a whole directory without Git-tracked files, or one file.
+<ResponseField name="git.manage_gitignore" type="boolean">
+  Keep a managed block of rules in the root `.gitignore` that hides every Gat-tracked path from Git.
 
-  **Default:** `directory`
+  **Default:** `true`
 
-  **Set with:** [`gat config git.exclude_granularity <value>`](/commands/config)
+  **Set with:** [`gat config git.manage_gitignore <value>`](/commands/config)
 
-  <Accordion title="Configuration details" id="git-exclude-granularity">
-    - **Values:** `directory` | `file`
+  <Accordion title="Configuration details" id="git-manage-gitignore">
+    - **Values:** `true` | `false`
     - **Persisted default:** unset
-    - **Environment override:** `GAT_GIT_EXCLUDE_GRANULARITY`
-    - **Example:** `file`
+    - **Environment override:** `GAT_GIT_MANAGE_GITIGNORE`
+    - **Example:** `false`
   </Accordion>
 </ResponseField>
 
 <ResponseField name="git.ignore_patterns" type="list">
-  Single-line, non-negated Git-ignore patterns used to derive Gat's managed `.git/info/exclude` block.
+  Single-line, non-negated Git-ignore patterns Gat always writes into its managed `.gitignore` block.
 
   **Default:** `[]`
 

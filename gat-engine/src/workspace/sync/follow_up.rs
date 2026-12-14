@@ -19,7 +19,7 @@ use gat_core::progress::{ProgressActivity, ProgressHandle};
 /// resolves, and removals the retried paths may wait for were applied by
 /// `first`. Paths are planned by exact lookups under `opts`' policy and
 /// force, so `--force` and trust-state mode decide them as `first` would.
-/// The managed exclude block depends only on `gat.lock`, which `first`
+/// The managed `.gitignore` block depends only on `gat.lock`, which `first`
 /// already reconciled.
 ///
 /// The merged outcome adds both passes' work, keeps `first`'s conflicts and
@@ -85,8 +85,7 @@ fn merged(first: SyncOutcome, retried: SyncOutcome) -> SyncOutcome {
         missing: retried.missing,
         corrupted: retried.corrupted,
         dry_run: false,
-        excludes_changed: first.excludes_changed,
-        excludes_count: first.excludes_count,
+        gitignore: first.gitignore,
     }
 }
 
@@ -193,7 +192,7 @@ mod tests {
             assert_eq!(outcome.materialized, first.materialized + 1, "{policy:?}");
             assert_eq!(outcome.replaced, first.replaced);
             assert_eq!(outcome.removed, first.removed);
-            assert_eq!(outcome.excludes_count, first.excludes_count);
+            assert_eq!(outcome.gitignore, first.gitignore);
             assert_eq!(outcome.conflicts, first.conflicts);
             assert_eq!(outcome.obstructed, first.obstructed);
             assert_eq!(

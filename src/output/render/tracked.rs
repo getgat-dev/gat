@@ -60,10 +60,8 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
     let mut ignored = false;
     for exclusion in &outcome.exclusions {
         let reason = match exclusion.reason {
-            gat_engine::AddExclusionReason::GitIgnore => "ignored by Git",
             gat_engine::AddExclusionReason::GatIgnore => "ignored by .gatignore",
             gat_engine::AddExclusionReason::GitTracked => "tracked by Git",
-            gat_engine::AddExclusionReason::Infrastructure => "reserved for Gat/Git infrastructure",
         };
         if exclusion.files != 0 {
             hints.push(UserLine::compose([
@@ -75,32 +73,15 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
             ]));
         }
         if exclusion.directories != 0 {
-            let git_ignored = exclusion.reason == gat_engine::AddExclusionReason::GitIgnore;
             hints.push(UserLine::compose([
-                UserLine::authored(if git_ignored {
-                    "Did not search "
-                } else {
-                    "Skipped "
-                }),
+                UserLine::authored("Skipped "),
                 UserLine::counted(exclusion.directories, "directory", "directories"),
                 UserLine::authored(" "),
                 UserLine::authored(reason),
-                UserLine::authored(if git_ignored {
-                    " for additional files (may contain matches)."
-                } else {
-                    "; contents were not scanned (may contain glob matches)."
-                }),
+                UserLine::authored("; contents were not scanned (may contain glob matches)."),
             ]));
-            if git_ignored {
-                hints.push(UserLine::authored(
-                    "Eligible Gat-tracked files were considered separately.",
-                ));
-            }
         }
-        ignored |= matches!(
-            exclusion.reason,
-            gat_engine::AddExclusionReason::GitIgnore | gat_engine::AddExclusionReason::GatIgnore
-        );
+        ignored |= exclusion.reason == gat_engine::AddExclusionReason::GatIgnore;
     }
     if ignored {
         hints.push(UserLine::authored("Use --force to include ignored files."));
@@ -426,7 +407,7 @@ mod tests {
             }],
             added_count: 0,
             exclusions: vec![gat_engine::AddExclusion {
-                reason: gat_engine::AddExclusionReason::GitIgnore,
+                reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 1000,
                 directories: 0,
                 samples: vec![
@@ -450,36 +431,7 @@ mod tests {
         assert!(hints.iter().all(|line| line.starts_with("\x1b[2mhint:")));
         assert_eq!(
             crate::output::strip_ansi(&styled),
-            "✓ Added: 0 files\n\nhint: Skipped 1000 files ignored by Git.\nhint: Use --force to include ignored files.\n\n0 files\n"
-        );
-    }
-
-    #[test]
-    fn force_hint_is_shared_across_ignore_sources() {
-        let outcome = gat_command::AddOutcome {
-            rows: Vec::new(),
-            added_count: 0,
-            exclusions: [
-                gat_engine::AddExclusionReason::GitIgnore,
-                gat_engine::AddExclusionReason::GatIgnore,
-            ]
-            .into_iter()
-            .map(|reason| gat_engine::AddExclusion {
-                reason,
-                files: 1,
-                directories: 0,
-                samples: Vec::new(),
-            })
-            .collect(),
-        };
-        let hints = add_hints(&outcome);
-        assert_eq!(hints.len(), 3);
-        assert_eq!(
-            hints
-                .iter()
-                .filter(|line| line.as_str().contains("--force"))
-                .count(),
-            1
+            "✓ Added: 0 files\n\nhint: Skipped 1000 files ignored by .gatignore.\nhint: Use --force to include ignored files.\n\n0 files\n"
         );
     }
 
@@ -489,7 +441,7 @@ mod tests {
             rows: Vec::new(),
             added_count: 0,
             exclusions: vec![gat_engine::AddExclusion {
-                reason: gat_engine::AddExclusionReason::GitIgnore,
+                reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 9,
                 directories: 2,
                 samples: vec![
@@ -502,7 +454,7 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(lines.iter().any(|line| {
-            line.contains("Did not search 2 directories ignored by Git for additional files")
+            line.contains("Skipped 2 directories ignored by .gatignore; contents were not scanned")
         }));
         assert!(
             lines
@@ -512,20 +464,15 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("may contain matches"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "Eligible Gat-tracked files were considered separately.")
+                .any(|line| line.contains("may contain glob matches"))
         );
         assert!(lines.iter().any(|line| line.contains("--force")));
         assert!(lines.iter().all(|line| !line.contains('\x1b')));
     }
 
     #[test]
-    fn empty_selection_is_distinct_from_infrastructure_exclusion() {
-        let mut outcome = gat_command::AddOutcome {
+    fn an_empty_selection_says_so_and_does_not_suggest_force() {
+        let outcome = gat_command::AddOutcome {
             rows: Vec::new(),
             added_count: 0,
             exclusions: Vec::new(),
@@ -535,21 +482,6 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(lines, ["No eligible files found."]);
-        outcome.exclusions.push(gat_engine::AddExclusion {
-            reason: gat_engine::AddExclusionReason::Infrastructure,
-            files: 1,
-            directories: 0,
-            samples: Vec::new(),
-        });
-        let lines: Vec<_> = add_hints(&outcome)
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.contains("--force") && !line.contains("No eligible"))
-        );
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use super::query::DesiredQuery;
 use super::reconciliation::{apply_shard_catalog_tx, shard_identities_for_tx};
 use super::{
-    CanonicalShardIdBuf, Connection, DesiredPaths, DesiredStateWrite, Entry, GatPath, Lock,
-    RemovedShard, Result, StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw,
-    decode_shard_id, descendant_range, params_from_iter, sql_chunk_size,
-    sql_chunk_size_with_shared_binds, sql_placeholders,
+    CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
+    StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw, decode_shard_id,
+    descendant_range, params_from_iter, sql_chunk_size, sql_chunk_size_with_shared_binds,
+    sql_placeholders,
 };
 use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard, SparseShardPublish};
 use rusqlite::types::ValueRef;
@@ -996,29 +996,6 @@ impl StateStore {
         Ok(Lock {
             entries: self.desired_rows(DesiredQuery::all())?,
         })
-    }
-
-    /// Every desired path, in lexical order, as a cursor rather than a
-    /// `Vec<Entry>` -- the `path` column alone, with no `desired_oid`
-    /// decode. `path` is this table's primary key, so the cursor is
-    /// already both sorted and duplicate-free.
-    pub fn with_desired_paths<T, E>(
-        &self,
-        f: impl FnOnce(DesiredPaths<'_>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
-    where
-        E: From<StateStoreError>,
-    {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path FROM state WHERE desired_oid IS NOT NULL ORDER BY path")
-            .state_context("preparing desired-path cursor")
-            .map_err(E::from)?;
-        let rows = stmt
-            .query([])
-            .state_context("opening desired-path cursor")
-            .map_err(E::from)?;
-        f(DesiredPaths { rows })
     }
 }
 

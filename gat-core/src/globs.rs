@@ -63,6 +63,18 @@ pub enum GlobBound<'a> {
     Exact(&'a str),
 }
 
+impl<'a> GlobBound<'a> {
+    /// The text every match starts with: all of an exact pattern, nothing
+    /// of one that opens with a wildcard.
+    #[must_use]
+    pub const fn literal_prefix(self) -> &'a str {
+        match self {
+            Self::Any => "",
+            Self::Prefix(prefix) | Self::Exact(prefix) => prefix,
+        }
+    }
+}
+
 /// A normalized, validated, and compiled Gat `--include`/`--exclude` glob
 /// pattern: the same lexical checks any other Gat path goes through
 /// (rooted, `..`, non-UTF-8, ...). Patterns with metacharacters are

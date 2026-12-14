@@ -110,7 +110,7 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::RecordingMaterializedState => {
             UserLine::authored("recording materialized state")
         }
-        ProgressActivity::RegeneratingExcludes => UserLine::authored("regenerating excludes"),
+        ProgressActivity::ReconcilingGitIgnore => UserLine::authored("updating .gitignore"),
         ProgressActivity::CheckingReuseStatus => UserLine::authored("checking reuse status"),
         ProgressActivity::ListingRemoteObjects => UserLine::authored("listing remote objects"),
         ProgressActivity::ReconcilingWorkingTree => {

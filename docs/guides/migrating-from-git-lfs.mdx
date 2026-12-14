@@ -67,7 +67,7 @@ your paths. For a partial migration, preserve LFS rules for files that stay in L
   </Step>
   <Step title="Review and commit the metadata">
     ```sh
-    git add .gitattributes gat.yaml gat.lock
+    git add .gitattributes .gitignore gat.yaml gat.lock
     git diff --cached --stat
     git commit -m "Migrate large files from Git LFS to Gat"
     ```
