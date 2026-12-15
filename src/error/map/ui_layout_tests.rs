@@ -115,7 +115,12 @@ fn resource_hints_distinguish_reads_from_writes_and_keep_commands_copyable() {
         (
             "routes.models.path",
             "gat route show <name>",
-            "gat route update <name> --path <path> --remote <remote>",
+            "gat route update <name> --path <path> --project",
+        ),
+        (
+            "routes.models.remote",
+            "gat route show <name>",
+            "gat route update <name> --remote <remote> --project",
         ),
         (
             "mounts.models.rev_lock",

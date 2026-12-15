@@ -3,7 +3,8 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::{ConfigError, ResourceAction};
-use gat_core::config_keys::ConfigResource;
+use gat_core::config::ConfigKeyPath;
+use gat_core::config_keys::{ConfigPath, ConfigResource, ResourceDefault, ResourceField};
 
 impl From<ConfigError> for Failure {
     fn from(err: ConfigError) -> Self {
@@ -77,69 +78,109 @@ impl From<ConfigError> for Failure {
     }
 }
 
-fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceAction) -> Diagnostic {
-    let (inspect, update, unset, help) = match (resource, key) {
-        (ConfigResource::Remote, "remotes.default") => (
-            "gat remote default",
-            "gat remote default <name>",
-            Some("gat remote default --unset"),
-            "gat remote default --help",
-        ),
-        (ConfigResource::Selection, "selections.default") => (
-            "gat selection default",
-            "gat selection default <name>",
-            Some("gat selection default --unset"),
-            "gat selection default --help",
-        ),
-        (ConfigResource::Remote, _) => (
-            "gat remote show <name>",
-            "gat remote update <name> --url <url>",
-            None,
-            "gat remote --help",
-        ),
-        (ConfigResource::Route, _) => (
-            "gat route show <name>",
-            "gat route update <name> --path <path> --remote <remote>",
-            None,
-            "gat route --help",
-        ),
-        (ConfigResource::Mount, _) => (
-            "gat mount show <name>",
-            "gat mount update <name>",
-            None,
-            "gat mount --help",
-        ),
-        (ConfigResource::Selection, _) => (
-            "gat selection show <name>",
-            "gat selection update <name> --path <path>",
-            None,
-            "gat selection --help",
-        ),
+/// A named entry can contain dots. Match its outer section and final field
+/// against the same schema used for configuration document diagnostics.
+fn resource_path(key: &str) -> Option<ConfigPath> {
+    let (namespace, rest) = key.split_once('.')?;
+    let path = match rest.rsplit_once('.') {
+        Some(("", _)) => return None,
+        Some((name, field)) => ConfigKeyPath::from_keys([namespace, name, field]),
+        None => ConfigKeyPath::from_keys([namespace, rest]),
     };
-    let primary = match action {
-        ResourceAction::Inspect => UserLine::use_hint(
-            inspect,
-            if unset.is_some() {
-                " to inspect the default."
-            } else {
-                " to inspect a named definition."
-            },
-        ),
-        ResourceAction::Edit(scope) | ResourceAction::Unset(scope) => {
-            let (command, suffix) = match (action, unset) {
-                (ResourceAction::Unset(_), Some(command)) => (command, " to restore inheritance."),
-                (_, Some(_)) => (update, " to choose the default."),
-                (_, None) => (
-                    update,
-                    " with the fields to change. Omit fields you want to keep.",
+    path.field_spec().map(|spec| spec.path)
+}
+
+/// Commands are fixed templates. Never copy a name or supplied value into them.
+const fn update_command(field: ResourceField) -> &'static str {
+    match field {
+        ResourceField::RemoteUrl => "gat remote update <name> --url <url>",
+        ResourceField::RoutePath => "gat route update <name> --path <path>",
+        ResourceField::RouteRemote => "gat route update <name> --remote <remote>",
+        ResourceField::MountUrl => "gat mount update <name> --url <url>",
+        ResourceField::MountTarget => "gat mount update <name> --target <target>",
+        ResourceField::MountPath => "gat mount update <name> --path <path>",
+        ResourceField::MountRevision | ResourceField::MountRevisionLock => {
+            "gat mount update <name> --rev <rev>"
+        }
+        ResourceField::MountInclude => "gat mount update <name> --include <pattern>",
+        ResourceField::MountExclude => "gat mount update <name> --exclude <pattern>",
+        ResourceField::SelectionPath => "gat selection update <name> --path <path>",
+        ResourceField::SelectionInclude => "gat selection update <name> --include <pattern>",
+        ResourceField::SelectionExclude => "gat selection update <name> --exclude <pattern>",
+    }
+}
+
+fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceAction) -> Diagnostic {
+    let path = resource_path(key);
+    let (inspect, help) = match resource {
+        ConfigResource::Remote => ("gat remote show <name>", "gat remote --help"),
+        ConfigResource::Route => ("gat route show <name>", "gat route --help"),
+        ConfigResource::Mount => ("gat mount show <name>", "gat mount --help"),
+        ConfigResource::Selection => ("gat selection show <name>", "gat selection --help"),
+    };
+    let change = |command, scope, suffix| {
+        UserLine::compose([
+            UserLine::authored("Use "),
+            UserLine::scoped_command(command, scope),
+            UserLine::authored(suffix),
+        ])
+    };
+    let primary = match (path, action) {
+        (Some(ConfigPath::ResourceDefault(default)), action) => {
+            let (show, choose, unset) = match default {
+                ResourceDefault::Remote => (
+                    "gat remote default",
+                    "gat remote default <name>",
+                    "gat remote default --unset",
+                ),
+                ResourceDefault::Selection => (
+                    "gat selection default",
+                    "gat selection default <name>",
+                    "gat selection default --unset",
                 ),
             };
-            UserLine::compose([
-                UserLine::authored("Use "),
-                UserLine::scoped_command(command, scope),
-                UserLine::authored(suffix),
-            ])
+            match action {
+                ResourceAction::Inspect => UserLine::run_hint(show, " to inspect the default."),
+                ResourceAction::Edit(scope) => change(choose, scope, " to choose the default."),
+                ResourceAction::Reset(scope) => change(unset, scope, " to restore inheritance."),
+            }
         }
+        (Some(ConfigPath::ResourceField(field)), ResourceAction::Edit(scope)) => {
+            let suffix = if resource == ConfigResource::Mount {
+                " to update the field and refresh the mount."
+            } else {
+                " to change the field."
+            };
+            change(update_command(field), scope, suffix)
+        }
+        (Some(ConfigPath::ResourceField(field)), ResourceAction::Reset(scope)) => match field {
+            ResourceField::SelectionInclude => change(
+                "gat selection update <name> --clear-include",
+                scope,
+                " to clear that filter.",
+            ),
+            ResourceField::SelectionExclude => change(
+                "gat selection update <name> --clear-exclude",
+                scope,
+                " to clear that filter.",
+            ),
+            ResourceField::MountInclude => change(
+                "gat mount update <name> --clear-include",
+                scope,
+                " to clear that filter and refresh the mount.",
+            ),
+            ResourceField::MountExclude => change(
+                "gat mount update <name> --clear-exclude",
+                scope,
+                " to clear that filter and refresh the mount.",
+            ),
+            _ => UserLine::run_hint(
+                inspect,
+                " to review the definition. This field cannot be unset individually.",
+            ),
+        },
+        // Unknown fields and bare names must never suggest an unrelated edit.
+        _ => UserLine::run_hint(inspect, " to inspect a named definition."),
     };
     let mut diagnostic = Diagnostic::new(
         ErrorCode::InvalidArgumentValue,
@@ -151,13 +192,8 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceActi
         help,
         " for available operations and options.",
     ));
-    if resource == ConfigResource::Mount
+    if path == Some(ConfigPath::ResourceField(ResourceField::MountRevisionLock))
         && action != ResourceAction::Inspect
-        && key.strip_prefix("mounts.").is_some_and(|field| {
-            field
-                .split_once('.')
-                .is_some_and(|(_, field)| field == "rev_lock")
-        })
     {
         diagnostic = diagnostic.with_detail(
             "`rev_lock` is generated by mount add/update. Use `--rev <rev>` to select a revision.",
@@ -171,33 +207,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_rejections_offer_the_owning_update_command_and_escape_keys() {
-        for (resource, command) in [
-            (
-                ConfigResource::Remote,
-                "gat remote update <name> --url <url>",
-            ),
-            (
-                ConfigResource::Route,
-                "gat route update <name> --path <path> --remote <remote>",
-            ),
-            (ConfigResource::Mount, "gat mount update <name>"),
-            (
-                ConfigResource::Selection,
-                "gat selection update <name> --path <path>",
-            ),
+    fn unrecognized_fields_and_bare_names_only_suggest_inspection() {
+        for resource in [
+            ConfigResource::Remote,
+            ConfigResource::Route,
+            ConfigResource::Mount,
+            ConfigResource::Selection,
         ] {
-            let failure: Failure = ConfigError::ManagedResource {
-                key: "name\nSENTINEL\x1b[31m.field".to_string(),
-                resource,
-                action: ResourceAction::Edit(gat_core::config::ConfigScope::Project),
+            for suffix in ["", ".unknown", ".name\nSENTINEL\x1b[31m.field"] {
+                let key = format!("{}{suffix}", resource.namespace());
+                let diagnostic = resource_diagnostic(
+                    &key,
+                    resource,
+                    ResourceAction::Edit(gat_core::config::ConfigScope::Project),
+                );
+                let subject = diagnostic.subject_line().unwrap().as_str();
+                assert!(!subject.contains(['\n', '\x1b']));
+                let hints = diagnostic.hints().join(" ");
+                assert!(
+                    hints.contains("show <name>") && !hints.contains("update"),
+                    "{hints}"
+                );
             }
-            .into();
-            let diagnostic = failure.diagnostic();
-            let subject = diagnostic.subject_line().unwrap().as_str();
-            assert!(!subject.contains('\n'));
-            assert!(!subject.contains('\x1b'));
-            assert!(diagnostic.hints().iter().any(|hint| hint.contains(command)));
         }
     }
 

@@ -126,9 +126,9 @@ fn resource_list<T>(
 
 fn unset_default_hint(command: &'static str, chosen_in: ConfigScope) -> UserLine {
     UserLine::compose([
-        UserLine::authored("Choose an existing name in the "),
+        UserLine::authored("Choose an existing name as the "),
         scope_line(chosen_in),
-        UserLine::authored(" scope or run "),
+        UserLine::authored(" default or run "),
         UserLine::scoped_command(command, chosen_in),
         UserLine::authored(" to clear the default."),
     ])
@@ -647,7 +647,7 @@ pub(super) fn render_mount(
                 UserLine::compose([
                     UserLine::authored("Removed mount `"),
                     UserLine::identifier(name.as_str()),
-                    UserLine::authored("`; retained "),
+                    UserLine::authored("` and retained "),
                     UserLine::counted(*owned_rows, "owned tracked path", "owned tracked paths"),
                     UserLine::authored(" under `"),
                     UserLine::gat_path(target),
@@ -665,16 +665,16 @@ pub(super) fn render_mount(
                 ])
             };
             ui::success(output, &message)?;
-            if let Some(name) = route_remaining {
+            if let Some(route) = route_remaining {
                 ui::action(
                     output,
                     &UserLine::compose([
                         UserLine::authored("Route `"),
-                        UserLine::identifier(name.as_str()),
+                        UserLine::identifier(route.name.as_str()),
                         UserLine::authored("` still configured at `"),
                         UserLine::gat_path(target),
                         UserLine::authored("`. Use "),
-                        UserLine::command("gat route remove <name>"),
+                        UserLine::scoped_command("gat route remove <name>", route.scope),
                         UserLine::authored(" to remove it separately."),
                     ]),
                 )?;
@@ -758,7 +758,7 @@ fn render_mount_details(
                 UserLine::authored(") → "),
                 route_destination(matched),
             ]),
-            (!matched.remote_defined).then(|| route_recovery(Some(matched.scope))),
+            (!matched.remote_defined).then(|| route_recovery(matched.scope)),
         ),
         None => default_destination(details.default_remote.as_ref()),
     };
@@ -885,7 +885,11 @@ pub(super) fn render_route(
             routes,
             default_remote,
         } => {
-            let broken = routes.iter().filter(|route| !route.remote_defined).count();
+            let mut broken = routes
+                .iter()
+                .filter(|route| !route.remote_defined)
+                .peekable();
+            let broken_scope = broken.peek().map(|route| route.scope);
             let (default_label, hint) = default_destination(default_remote.as_ref());
             let fallback = rows::ListRow::with_metadata(
                 if hint.is_some() {
@@ -896,14 +900,26 @@ pub(super) fn render_route(
                 UserLine::authored("*"),
                 RowDetail::message(default_label),
             );
-            let undefined = broken + usize::from(hint.is_some());
+            let undefined = broken.count() + usize::from(hint.is_some());
             let advice = if undefined == 0 {
                 ListAdvice::WhenEmpty("gat route add <name> <remote> <path>")
             } else {
-                let mut hints = Vec::from_iter(hint);
-                if broken > 0 {
-                    hints.push(route_recovery(None));
-                }
+                // Every write validates the whole candidate. A sequence of
+                // single-route updates cannot fix multiple broken references.
+                let hints = if undefined > 1 {
+                    vec![UserLine::compose([
+                        UserLine::authored(
+                            "Each edit must resolve all destinations. Correct the references together \
+                             in the configuration files for the listed scopes, then run ",
+                        ),
+                        UserLine::command("gat route list -o"),
+                        UserLine::authored("."),
+                    ])]
+                } else {
+                    hint.or_else(|| broken_scope.map(route_recovery))
+                        .into_iter()
+                        .collect()
+                };
                 ListAdvice::Warning {
                     summary: UserLine::counted(
                         undefined,
@@ -977,18 +993,10 @@ fn route_row(route: &gat_command::RouteRecord) -> rows::ListRow {
     )
 }
 
-fn route_recovery(scope: Option<ConfigScope>) -> UserLine {
-    let command = "gat route update <name> --remote <remote>";
-    let change = match scope {
-        Some(scope) => UserLine::scoped_command(command, scope),
-        None => UserLine::compose([
-            UserLine::command(command),
-            UserLine::authored(" in the scope that defines each route"),
-        ]),
-    };
+fn route_recovery(scope: ConfigScope) -> UserLine {
     UserLine::compose([
         UserLine::run_hint("gat remote list", " to check destinations, then use "),
-        change,
+        UserLine::scoped_command("gat route update <name> --remote <remote>", scope),
         UserLine::authored("."),
     ])
 }
@@ -1007,7 +1015,7 @@ fn render_route_details(
         details.name.as_str(),
         &fields,
         details.scope,
-        (!details.remote_defined).then(|| route_recovery(Some(details.scope))),
+        (!details.remote_defined).then(|| route_recovery(details.scope)),
     )
 }
 

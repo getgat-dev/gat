@@ -5,6 +5,19 @@ use crate::presentation::UserLine;
 use gat_command::MountError;
 use gat_engine::MountSourceErrorKind;
 
+fn mount_scope_diagnostic(
+    code: ErrorCode,
+    name: &gat_core::name::MountName,
+    scope: gat_core::config::ConfigScope,
+) -> Diagnostic {
+    Diagnostic::new(code, "The effective mount is defined in another scope")
+        .with_subject(UserLine::identifier(name.as_str()))
+        .with_hint(UserLine::use_hint(
+            super::config_scope_flag(scope),
+            " to target the effective mount.",
+        ))
+}
+
 impl From<MountError> for Failure {
     fn from(err: MountError) -> Self {
         match err {
@@ -33,32 +46,64 @@ impl From<MountError> for Failure {
                         " to see how to change the mount in place.",
                     )),
             ),
-            MountError::ShadowedOnAdd { ref name, .. }
-            | MountError::WouldShadowExisting { ref name, .. }
-            | MountError::ShadowedOnMutate { ref name, .. }
-            | MountError::RemovalWouldRevealOwnershipChange { ref name, .. } => Self::expected(
+            MountError::ShadowedOnAdd {
+                ref name,
+                shadowing_scope: existing_scope,
+            }
+            | MountError::WouldShadowExisting {
+                ref name,
+                existing_scope,
+            } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::Conflict,
-                    "That mount conflicts with another mount definition",
+                    "Another scope already defines this mount",
                 )
-                .with_subject(UserLine::identifier(name.as_str())),
+                .with_subject(UserLine::identifier(name.as_str()))
+                .with_detail(UserLine::compose([
+                    UserLine::authored("Defined in: "),
+                    UserLine::authored(existing_scope.as_str()),
+                ]))
+                .with_hint(UserLine::run_hint(
+                    "gat mount show <name>",
+                    " to review the existing mount or choose a different name.",
+                )),
             ),
+            MountError::RemovalWouldRevealOwnershipChange {
+                ref name,
+                revealed_scope,
+                ref revealed_target,
+            } => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "Removing this mount would change ownership of tracked files",
+                )
+                .with_subject(UserLine::identifier(name.as_str()))
+                .with_detail(UserLine::compose([
+                    UserLine::authored("The "),
+                    UserLine::authored(revealed_scope.as_str()),
+                    UserLine::authored(" mount would take ownership under "),
+                    UserLine::gat_path(revealed_target),
+                    UserLine::authored("."),
+                ]))
+                .with_hint("Review the inherited mount target before removing the override."),
+            ),
+            MountError::ShadowedOnMutate {
+                ref name,
+                shadowing_scope,
+            } => Self::expected(mount_scope_diagnostic(
+                ErrorCode::Conflict,
+                name,
+                shadowing_scope,
+            )),
             MountError::WrongScope {
                 ref name,
                 actual_scope,
                 ..
-            } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "No mount is defined at that scope",
-                )
-                .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Pass `"),
-                    UserLine::authored(super::config_scope_flag(actual_scope)),
-                    UserLine::authored("` to target it there."),
-                ])),
-            ),
+            } => Self::expected(mount_scope_diagnostic(
+                ErrorCode::InvalidArgumentValue,
+                name,
+                actual_scope,
+            )),
             MountError::ExplicitRemoteNotFound { ref name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
@@ -162,7 +207,38 @@ impl From<MountError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_core::config::ConfigScope;
     use gat_engine::MountWorkflowError;
+
+    #[test]
+    fn shadowed_mount_operations_report_the_effective_scope_and_ownership_risk() {
+        let add = Failure::from(MountError::WouldShadowExisting {
+            name: "models".into(),
+            existing_scope: ConfigScope::Project,
+        });
+        assert_eq!(
+            add.diagnostic().detail().as_deref(),
+            Some("Defined in: project")
+        );
+        let update = Failure::from(MountError::ShadowedOnMutate {
+            name: "models".into(),
+            shadowing_scope: ConfigScope::Local,
+        });
+        assert_eq!(update.diagnostic().code(), ErrorCode::Conflict);
+        assert!(update.diagnostic().hints()[0].contains("--local"));
+        let remove = Failure::from(MountError::RemovalWouldRevealOwnershipChange {
+            name: "models".into(),
+            revealed_scope: ConfigScope::Global,
+            revealed_target: gat_core::lexical_path::GatPath::parse_canonical("data/models")
+                .unwrap(),
+        });
+        let detail = remove.diagnostic().detail().unwrap();
+        assert!(
+            detail.contains("global") && detail.contains("data/models"),
+            "{detail}"
+        );
+        assert!(remove.diagnostic().summary().contains("ownership"));
+    }
 
     #[test]
     fn named_mount_rejections_identify_their_subject_on_one_line() {

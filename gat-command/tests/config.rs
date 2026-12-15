@@ -98,8 +98,10 @@ fn resource_keys_are_rejected_before_execution_for_every_config_action() {
         ] {
             let expected_action = match action {
                 ConfigAction::Get => gat_command::ResourceAction::Inspect,
-                ConfigAction::Unset => gat_command::ResourceAction::Unset(ConfigScope::Local),
-                _ => gat_command::ResourceAction::Edit(ConfigScope::Local),
+                ConfigAction::Clear | ConfigAction::Unset => {
+                    gat_command::ResourceAction::Reset(ConfigScope::Local)
+                }
+                ConfigAction::Set(_) => gat_command::ResourceAction::Edit(ConfigScope::Local),
             };
             let error =
                 ConfigRequest::from_raw(key.to_string(), action, ConfigScope::Local).unwrap_err();

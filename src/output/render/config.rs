@@ -22,6 +22,17 @@ fn config_scalar_line(value: &gat_command::ConfigScalarValue) -> UserLine {
     }
 }
 
+fn config_source_line(source: gat_command::ConfigSource) -> UserLine {
+    match source {
+        gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
+        gat_command::ConfigSource::Scope(scope) => scope_line(scope),
+        gat_command::ConfigSource::Environment(key) => UserLine::compose([
+            UserLine::identifier(&key.environment_name()),
+            UserLine::authored(" environment variable"),
+        ]),
+    }
+}
+
 pub(super) fn render(
     output: &mut Output<'_>,
     outcome: &gat_command::ConfigOutcome,
@@ -29,18 +40,16 @@ pub(super) fn render(
     match outcome {
         gat_command::ConfigOutcome::Masked { change, source } => {
             render(output, change)?;
-            let source = match source {
-                gat_command::ConfigSource::Environment(key) => {
-                    UserLine::identifier(&key.environment_name())
-                }
-                gat_command::ConfigSource::Scope(scope) => scope_line(*scope),
-                gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
+            let message = if matches!(change.as_ref(), gat_command::ConfigOutcome::Unset { .. }) {
+                "The effective value still comes from "
+            } else {
+                "Saved configuration is currently overridden by "
             };
             ui::caution(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Saved configuration is currently overridden by "),
-                    source,
+                    UserLine::authored(message),
+                    config_source_line(*source),
                     UserLine::authored("."),
                 ]),
             )?;
@@ -137,15 +146,7 @@ fn render_config_values(
     for value in values {
         ui::paragraph(output, Stream::Stdout, &value, 2, ui::Emphasis::Normal)?;
     }
-    let source = match source {
-        gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
-        gat_command::ConfigSource::Scope(scope) => scope_line(scope),
-        gat_command::ConfigSource::Environment(key) => UserLine::compose([
-            UserLine::identifier(&key.environment_name()),
-            UserLine::authored(" environment variable"),
-        ]),
-    };
-    let metadata = UserLine::compose([UserLine::authored("Source: "), source]);
+    let metadata = UserLine::compose([UserLine::authored("Source: "), config_source_line(source)]);
     ui::paragraph(output, Stream::Stdout, &metadata, 2, ui::Emphasis::Muted)
 }
 

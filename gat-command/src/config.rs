@@ -24,7 +24,8 @@ pub enum ConfigAction {
 pub enum ResourceAction {
     Inspect,
     Edit(ConfigScope),
-    Unset(ConfigScope),
+    /// Both reset flags need the owning resource's field-specific guidance.
+    Reset(ConfigScope),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +48,8 @@ impl ConfigRequest {
                     resource,
                     action: match action {
                         ConfigAction::Get => ResourceAction::Inspect,
-                        ConfigAction::Set(_) | ConfigAction::Clear => ResourceAction::Edit(scope),
-                        ConfigAction::Unset => ResourceAction::Unset(scope),
+                        ConfigAction::Set(_) => ResourceAction::Edit(scope),
+                        ConfigAction::Clear | ConfigAction::Unset => ResourceAction::Reset(scope),
                     },
                 });
             }

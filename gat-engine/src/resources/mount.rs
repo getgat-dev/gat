@@ -121,7 +121,7 @@ pub enum MountOutcome {
         target: GatPath,
         owned_rows: u64,
         detach_only: bool,
-        route_remaining: Option<RouteName>,
+        route_remaining: Option<super::RouteRecord>,
     },
 }
 
@@ -298,8 +298,10 @@ fn remove_mount(
                 scope,
                 &existing.target,
             )?;
+            // Removing a mount leaves all route definitions untouched. The
+            // matching route can belong to a different configuration scope.
             let route_remaining = find_route_by_path(&post_effective.routes, &existing.target)
-                .map(|(name, _)| name.clone());
+                .and_then(|(name, _)| super::RouteRecord::find(&layers, name));
             let owned_rows = if detach_only {
                 let count = mount.desired_count(&existing.target)?;
                 mount.detach(scope, &post_config)?;

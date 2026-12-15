@@ -97,12 +97,14 @@ impl From<RepositoryError> for Failure {
             RepositoryError::UndefinedResourceRemote { name } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
-                    "Configuration references an undefined remote",
+                    "This change would leave an undefined remote",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(UserLine::authored(
-                    "Configure the remote or update the referring route or default choice.",
-                )),
+                .with_hint(UserLine::run_hint(
+                    "gat route list -o",
+                    " to check routes and the default. Keep the remote configured or change the references to it.",
+                ))
+                .with_hint("If several references are broken, correct them together in the configuration files for the listed scopes."),
                 err,
             ),
             RepositoryError::InvalidEffectiveMounts(_) => Self::with_source(
