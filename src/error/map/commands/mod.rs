@@ -40,14 +40,7 @@ fn default_removal_hint(
         UserLine::authored("Choose a replacement in the "),
         UserLine::authored(chosen_in.as_str()),
         UserLine::authored(" scope or run "),
-        UserLine::compose([
-            UserLine::authored("`"),
-            UserLine::authored(command),
-            UserLine::authored(" --unset "),
-            UserLine::authored(config_scope_flag(chosen_in)),
-            UserLine::authored("`"),
-        ])
-        .unbroken(),
+        UserLine::scoped_command(command, chosen_in),
         UserLine::authored(" before removing this definition."),
     ])
 }

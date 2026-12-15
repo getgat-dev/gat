@@ -13,16 +13,18 @@ mod sync;
 mod tracked;
 mod transfer;
 
-pub(crate) use sync::change_summary;
+pub(crate) use sync::{change_summary, interrupted_changes};
 
 use crate::app::Outcome;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 
-/// Final interruption notice, emitted only after owned command work has drained.
-pub fn interrupted(output: &mut Output<'_>) -> Result<(), WriteFailure> {
-    ui::caution(output, &UserLine::authored("Interrupted"))
+/// Report a signal once after work drains. Preserve confirmed effects from
+/// the cancellation diagnostic without suggesting a retry after a signal.
+pub fn interrupted(output: &mut Output<'_>, details: &[UserLine]) -> Result<(), WriteFailure> {
+    ui::caution(output, &UserLine::authored("Interrupted"))?;
+    super::error::details(output, details)
 }
 
 /// Render a completed command's results and coverage notices to borrowed streams.
@@ -104,11 +106,11 @@ fn selection_scope_note(scope: gat_command::SelectionScope) -> Option<UserLine> 
     match scope {
         gat_command::SelectionScope::Unrestricted => None,
         gat_command::SelectionScope::Configured => Some(UserLine::authored(
-            "Configured path selection applied; other paths were not checked.",
+            "Results cover the configured selection only.",
         )),
-        gat_command::SelectionScope::Explicit => Some(UserLine::authored(
-            "Results cover selected paths only; other paths were not checked.",
-        )),
+        gat_command::SelectionScope::Explicit => {
+            Some(UserLine::authored("Results cover selected paths only."))
+        }
     }
 }
 
@@ -122,20 +124,27 @@ fn render_scope_note(
     ui::hints(output, stream, selection_scope_note(scope).as_slice())
 }
 
-fn no_changes_summary(scope: gat_command::SelectionScope) -> UserLine {
-    UserLine::authored(match scope {
-        gat_command::SelectionScope::Unrestricted => "no changes",
-        gat_command::SelectionScope::Explicit | gat_command::SelectionScope::Configured => {
-            "no changes in selected paths"
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gat_command::{DiffOutcome, DiffTarget};
     use gat_core::lexical_path::GatPath;
+
+    #[test]
+    fn interruption_includes_confirmed_effects_once_without_a_success_claim() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        interrupted(
+            &mut Output::new(&mut stdout, &mut stderr),
+            &[UserLine::authored("1 remote object deletion confirmed.")],
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            crate::output::strip_ansi(&String::from_utf8(stderr).unwrap()),
+            "! Interrupted\n\n  1 remote object deletion confirmed.\n"
+        );
+    }
 
     #[test]
     fn scope_hints_follow_the_outcome_on_its_own_stream() {

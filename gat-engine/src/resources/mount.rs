@@ -84,13 +84,6 @@ pub struct MountRouteBootstrap {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MatchedRoute {
-    pub name: RouteName,
-    pub path: GatPath,
-    pub remote: RemoteName,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountDetails {
     pub name: MountName,
     pub location: GitLocationSpec,
@@ -101,8 +94,8 @@ pub struct MountDetails {
     pub include: Vec<GatGlobPattern>,
     pub exclude: Vec<GatGlobPattern>,
     pub tracked_rows: u64,
-    pub route: Option<MatchedRoute>,
-    pub default_remote: Option<RemoteName>,
+    pub route: Option<super::RouteRecord>,
+    pub default_remote: Option<super::RemoteDefault>,
     pub scope: ConfigScope,
 }
 
@@ -260,11 +253,7 @@ fn show_mount(
             let route = effective
                 .routes
                 .route_for(&source.target)
-                .map(|route| MatchedRoute {
-                    name: route.name.clone(),
-                    path: route.route.clone(),
-                    remote: route.remote.clone(),
-                });
+                .and_then(|route| super::RouteRecord::find(&layers, route.name));
             let scope = mount_defining_scope(&layers, &name).unwrap_or(ConfigScope::Project);
             Ok(MountOutcome::Show(Box::new(MountDetails {
                 name,
@@ -277,7 +266,7 @@ fn show_mount(
                 exclude: source.exclude,
                 tracked_rows,
                 route,
-                default_remote: effective.remotes.default,
+                default_remote: super::RemoteDefault::effective(&layers),
                 scope,
             })))
         })

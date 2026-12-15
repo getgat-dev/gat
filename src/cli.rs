@@ -7,6 +7,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "gat",
+    bin_name = "gat",
     version,
     about = "Simple, fast, versioned large-file storage for Git.",
     max_term_width = 100,
@@ -376,10 +377,9 @@ pub enum Command {
 
         /// Check remote object presence instead of local status
         ///
-        /// Bare `--remote` routes each selected path independently -- explicit
-        /// override, then most-specific route, then repository default --
-        /// same as `push`/`fetch`; `--remote <name>` ignores routing and
-        /// checks every selected path against that one named remote.
+        /// With `--remote`, each path uses its most specific route or the
+        /// repository default. Use `--remote <NAME>` to check all selected
+        /// paths against one remote.
         #[arg(long, num_args = 0..=1)]
         remote: Option<Option<String>>,
 
@@ -784,12 +784,11 @@ pub enum SystemAction {
     /// Report system health and findings without changing anything.
     #[command(long_about)]
     Inspect(SystemInspectArgs),
-    /// Restore lock invariants and rebuild derived state.
+    /// Repair local state and recover interrupted lock changes.
     ///
-    /// Restores invariants deliberately: recovers authoritative `gat.lock`
-    /// state only via an explicit recovery choice, and rebuilds derived
-    /// state (`SQLite` mirrors, cache metadata, managed `.gitignore` rules) when
-    /// needed. Omit the scope to target every domain.
+    /// Rebuilds local databases, cache metadata and managed `.gitignore`
+    /// rules as needed. Run `gat system inspect lock` before choosing which
+    /// copy of `gat.lock` to restore. Omit the scope to check all domains.
     #[command(long_about)]
     Repair(SystemRepairArgs),
     /// Remove disposable state. Explicit purge flags can delete needed files.
@@ -858,7 +857,7 @@ pub struct SystemRepairArgs {
     /// Use with `gat system repair lock` to adopt the validated staged lock.
     #[arg(long, conflicts_with = "restore_backup")]
     pub promote_staged: bool,
-    /// Interrupted `gat.lock` reshape transaction id to recover
+    /// Transaction ID reported by `gat system inspect lock`
     ///
     /// Required when more than one exists under `.gat/lock-reshape/`. Only
     /// meaningful with `gat system repair lock`.
@@ -1190,7 +1189,7 @@ pub enum MountAction {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Show everything about one configured mount.
+    /// Show a mount's source, target, filters and storage route.
     ///
     /// Reports its upstream URL (sanitized), source `--path`, tracked target, `--rev`/`rev_lock`,
     /// `--include`/`--exclude`, the count of `gat.lock` rows it owns, the
@@ -1209,19 +1208,15 @@ pub enum MountAction {
 pub enum RouteAction {
     /// List all configured routes and the repository default remote.
     ///
-    /// The default remote appears as a synthetic `*` row; it applies when no
-    /// route matches.
+    /// The `*` row shows which remote applies when no route matches.
     #[command(long_about)]
     List,
     /// Add a named route that stores tracked paths under `PATH` on `REMOTE`.
     ///
     /// Tracked paths at or beneath `PATH` are served by `REMOTE`, unless a more specific route overrides it.
-    /// `REMOTE` must already be a named remote (`gat remote add` it
-    /// first). Fails if `NAME` already exists in the selected scope --
-    /// use `route update` to change an existing route. A route selects
-    /// storage only -- it never changes which mount (if any) owns
-    /// `PATH`. `NAME` `*` is reserved for `route list`'s synthetic
-    /// default-remote row and cannot be used.
+    /// Use an existing remote from `gat remote list`. To change a route in
+    /// the selected scope, use `gat route update`. The name `*` is reserved for
+    /// the default remote. Routes leave mount ownership unchanged.
     #[command(long_about)]
     Add {
         /// Stable route identity and `routes:` config key.
@@ -1272,7 +1267,7 @@ pub enum RouteAction {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Show everything about one configured route.
+    /// Show a route's path, remote and defining scope.
     ///
     /// Reports its name, normalized path, remote, and which config layer
     /// defines it. Reads the effective config merged across every scope.
@@ -1293,6 +1288,49 @@ mod tests {
         let mut full = vec!["gat"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full).unwrap()
+    }
+
+    #[test]
+    fn help_and_usage_use_the_canonical_name_even_when_invoked_by_an_alias() {
+        for arg in ["--help", "--invalid-option"] {
+            let error = Cli::try_parse_from(["other\nname", "status", arg])
+                .err()
+                .unwrap();
+            let text = error.to_string();
+            assert!(text.contains("Usage: gat status"), "{text}");
+            assert!(!text.contains("other\nname"), "{text}");
+        }
+    }
+
+    #[test]
+    fn help_groups_related_flags_and_preserves_selection_requirements() {
+        for flag in ["-h", "--help"] {
+            let help = |args: &[&str]| {
+                let error = Cli::try_parse_from(std::iter::once("gat").chain(args.iter().copied()))
+                    .err()
+                    .expect("display help");
+                assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+                error.to_string()
+            };
+            let status = help(&["status", flag]);
+            assert!(status.contains("gat sync --dry-run"));
+            assert!(status.contains("Remote history:"));
+            assert!(status.find("--remote [").unwrap() < status.find("Path selection:").unwrap());
+            for command in ["push", "pull", "fetch", "gc"] {
+                assert!(help(&[command, flag]).contains("History:"));
+            }
+            let sync = help(&["sync", flag]);
+            assert!(sync.contains("--no-progress"));
+            assert!(sync.find("--force").unwrap() < sync.find("Path selection:").unwrap());
+            assert!(!sync.contains("Local-cache only"));
+            assert!(help(&["system", "clean", flag]).contains("unpublished"));
+            for action in ["add", "update"] {
+                let text = help(&["selection", action, flag]);
+                assert!(text.contains("Supply at least one"));
+                assert!(text.contains("Configuration scope:"));
+                assert!(text.contains(&format!("Usage: gat selection {action} <NAME> [OPTIONS]")));
+            }
+        }
     }
 
     #[test]

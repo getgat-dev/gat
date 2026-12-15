@@ -998,7 +998,9 @@ fn push_skips_entries_missing_from_local_cache_without_erroring() {
     assert_eq!(outcome.skipped[0].path, "big.bin");
     assert_eq!(
         outcome.skipped[0].reason,
-        gat_command::PushSkipReason::CacheMissing
+        gat_command::PushSkipReason::CacheMissing {
+            oid: gat_core::oid::Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+        }
     );
 
     // A missing-from-cache obligation still reaches a terminal outcome
@@ -1081,7 +1083,7 @@ fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
     assert_eq!(outcome.skipped.len(), 1);
     assert_eq!(
         outcome.skipped[0].reason,
-        gat_command::PushSkipReason::CacheCorrupt
+        gat_command::PushSkipReason::CacheCorrupt { oid }
     );
     // A corrupt-cache obligation still reaches a terminal outcome
     // (skipped) and must advance the `Pushing` position exactly once.
@@ -2782,7 +2784,7 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
             outcome.skipped,
             [gat_command::PushSkip {
                 path: gp("first.bin"),
-                reason: gat_command::PushSkipReason::CacheMissing,
+                reason: gat_command::PushSkipReason::CacheMissing { oid },
             }]
         );
         assert_eq!(progress.only(ProgressOperation::Pushing).position, 2);
@@ -2830,8 +2832,8 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
         .unwrap();
     }
     let reason = |i: usize| match i {
-        2 | 7 => gat_command::PushSkipReason::CacheMissing,
-        _ => gat_command::PushSkipReason::CacheCorrupt,
+        2 | 7 => gat_command::PushSkipReason::CacheMissing { oid: oid_of(i) },
+        _ => gat_command::PushSkipReason::CacheCorrupt { oid: oid_of(i) },
     };
     let expected: Vec<_> = [2, 4, 7, 9]
         .into_iter()

@@ -9,8 +9,9 @@ Identical bytes routed to two remotes require a copy at each one.
 
 If a required object cannot be published because the local cache entry is
 missing or corrupt, push reports the affected object once using a representative
-path and exits with status 1. Other objects may already have been uploaded.
-If the working file still has the original content, use `gat add <path>`.
+path and its object ID. Use `-o` for full IDs. Push exits with status 1.
+Other objects may already have been uploaded. If a current file outside a
+mount still has its original content, run `gat add <path>` from the repository root.
 For historical content, use `gat fetch --remote <name>` with the same path
 and history options from a source that holds those bytes. Retry the original
 push before sharing the Git commits. The report goes to stderr.

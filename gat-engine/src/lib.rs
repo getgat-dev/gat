@@ -173,7 +173,7 @@ pub use config_file::{
 pub use desired_operation::{DesiredOperation, SelectionOperation};
 pub use desired_view::DesiredView;
 pub use gc::{
-    GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
+    GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
     GcRepositoryIssue,
 };
 pub use git_location::{GitLocationValidationError, validate_git_location};
@@ -237,8 +237,8 @@ pub use repository_mutation::{
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
-    DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError, PublishObject,
-    PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
+    DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError,
+    PublishObject, PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
     ReceiveRemoteFailureKind, RemotePresenceError, RemotePresenceObligation, RepairObject,
     RepairResult, Routing, SelectedObject, TransferCacheSource, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,

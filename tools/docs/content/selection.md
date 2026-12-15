@@ -44,7 +44,9 @@ Exclusions win. Named and inline selectors cannot be combined.
 
   Setting or unsetting a default confirms the edited scope on stderr and
   shows the effective selection on stdout. If a local choice takes precedence,
-  changing the project choice leaves the local one active.
+  Gat still checks that the new project choice names an existing selection.
+  If a saved default names a missing selection, `gat selection list` and
+  `gat selection default` identify the scope to fix.
 
   `gat selection default --local --unset` restores inheritance. To persist an
   unrestricted choice, save a selection with `--path .` and no filters, then

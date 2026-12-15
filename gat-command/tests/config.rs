@@ -96,13 +96,17 @@ fn resource_keys_are_rejected_before_execution_for_every_config_action() {
             ConfigAction::Clear,
             ConfigAction::Unset,
         ] {
-            let expected_read_only = action == ConfigAction::Get;
+            let expected_action = match action {
+                ConfigAction::Get => gat_command::ResourceAction::Inspect,
+                ConfigAction::Unset => gat_command::ResourceAction::Unset(ConfigScope::Local),
+                _ => gat_command::ResourceAction::Edit(ConfigScope::Local),
+            };
             let error =
                 ConfigRequest::from_raw(key.to_string(), action, ConfigScope::Local).unwrap_err();
             assert!(matches!(
                 error,
-                ConfigError::ManagedResource { key: rejected, resource, read_only }
-                    if rejected == key && resource == expected && read_only == expected_read_only
+                ConfigError::ManagedResource { key: rejected, resource, action }
+                    if rejected == key && resource == expected && action == expected_action
             ));
         }
     }

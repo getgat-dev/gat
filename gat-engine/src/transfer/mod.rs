@@ -23,7 +23,7 @@ pub struct Routing<'op> {
     pub remotes_catalog: &'op crate::RemoteCatalog,
 }
 pub use cache_source::TransferCacheSource;
-pub use download::{DownloadOutcome, Downloader};
+pub use download::{DownloadFailure, DownloadOutcome, Downloader};
 pub use presence::{RemotePresenceError, RemotePresenceObligation};
 pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Publisher};
 pub use receive::ReceiveObject;
@@ -350,7 +350,10 @@ mod tests {
             operation
                 .downloader(updates())
                 .download(ReceiveObject::new(oid, path.clone(), remote)),
-            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
+            Err(DownloadFailure {
+                downloaded: 0,
+                source: ReceiveError::Identity(RemoteIdentityError::ForeignOwner),
+            })
         ));
 
         let object = PublishObject::new(oid, path.clone(), remote);

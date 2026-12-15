@@ -617,6 +617,59 @@ fn sync_fetch_fetches_only_needed_objects_and_fails_when_fetching_fails() {
     assert!(!tmp.path().join("clean-copy.bin").exists());
 }
 
+#[test]
+fn sync_fetch_progress_counts_shared_objects_once() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("copy.bin").unwrap(),
+        old,
+    );
+    repo.publish_lock_fixture(&lock).unwrap();
+    let progress = RecordingProgress::new();
+    let outcome = gat_command::sync(&repo, request(), &progress).unwrap();
+    assert_eq!(outcome.fetched, 1);
+    assert_eq!(outcome.outcome.materialized, 1);
+    assert_eq!(outcome.outcome.replaced, 1);
+    let task = progress.only(gat_core::progress::ProgressOperation::Fetching);
+    assert_eq!(task.position, 1);
+    assert!(task.total.is_none_or(|total| total == task.position));
+}
+
+/// Another clone can fill the shared cache between the two sync passes.
+/// The updater can then use that object without downloading anything itself.
+#[test]
+fn sync_counts_only_downloads_performed_by_this_invocation() {
+    use gat_core::progress::{ProgressOperation, ProgressSpec, ProgressTask};
+
+    struct FillCache(CacheRoot);
+    impl ProgressReporter for FillCache {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == ProgressOperation::Fetching {
+                self.0.writer().ingest(&b"old"[..]).unwrap();
+            }
+            NoopProgress.begin(spec)
+        }
+    }
+
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    drop(remote);
+    let outcome = gat_command::sync(&repo, request(), &FillCache(cache_root(&repo))).unwrap();
+    assert!(outcome.is_clean());
+    assert_eq!(outcome.fetched, 0);
+    assert_eq!(outcome.outcome.replaced, 1);
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
+}
+
 /// Objects that arrive before a fetch fails are written by the follow-up pass,
 /// and the fetch error is returned afterwards.
 #[test]

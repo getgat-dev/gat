@@ -12,7 +12,9 @@ edits. Cache presence does not verify cached bytes.
 </Note>
 
 The compact report lists changed paths first, followed by unchanged paths
-missing cached content. Use `gat status -o` for every row in lock path order.
+missing cached content. When the report needs to omit rows, it keeps at
+least one uncached path visible if any exist. Use `gat status -o` for
+every row in lock path order.
 For paths marked `uncached`, run {{command:fetch}} from the same directory
 with the same selection options. Keep an explicit `--path .` if you used it
 to override the configured default.

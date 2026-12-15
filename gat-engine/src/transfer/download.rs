@@ -37,6 +37,17 @@ pub struct DownloadOutcome {
     pub downloaded: usize,
 }
 
+/// A stopped download pipeline, after every started task has drained.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct DownloadFailure {
+    /// Downloads completed by this pipeline, excluding cache hits.
+    pub downloaded: usize,
+    /// The failure selected according to [`Downloader`]'s error policy.
+    #[source]
+    pub source: ReceiveError,
+}
+
 /// Streams objects into one download pipeline through an operation's shared
 /// cache, remote session and remote executor. Objects the cache already holds
 /// are never downloaded, and no remote is opened for them.
@@ -113,7 +124,7 @@ impl<'op> Downloader<'op> {
     /// Returns the [reported failure](Self#reported-failure), or
     /// cancellation, once started downloads drained and received objects
     /// were published.
-    pub fn download(mut self, object: ReceiveObject) -> Result<Self, ReceiveError> {
+    pub fn download(mut self, object: ReceiveObject) -> Result<Self, DownloadFailure> {
         let index = self.in_flight.admit(object);
         if index == 0 {
             self.progress.set_activity(ProgressActivity::Working);
@@ -129,7 +140,8 @@ impl<'op> Downloader<'op> {
         }
         self.advance(self.services.limits.transfer.in_flight.get() - 1);
         if self.stopping() {
-            return Err(self.stop());
+            self.drain();
+            return Err(self.failure());
         }
         Ok(self)
     }
@@ -139,10 +151,10 @@ impl<'op> Downloader<'op> {
     /// # Errors
     /// Returns the [reported failure](Self#reported-failure), or
     /// cancellation; objects received before it are still published.
-    pub fn finish(mut self) -> Result<DownloadOutcome, ReceiveError> {
+    pub fn finish(mut self) -> Result<DownloadOutcome, DownloadFailure> {
         self.drain();
         if self.stopping() {
-            return Err(self.error.take_or(|| ReceiveError::Cancelled));
+            return Err(self.failure());
         }
         debug_assert_eq!(self.in_flight.len(), 0, "every admitted object completes");
         Ok(DownloadOutcome {
@@ -150,10 +162,12 @@ impl<'op> Downloader<'op> {
         })
     }
 
-    /// Drains a stopping pipeline and returns why it stopped.
-    fn stop(mut self) -> ReceiveError {
-        self.drain();
-        self.error.take_or(|| ReceiveError::Cancelled)
+    /// Capture the count after draining, including concurrently completed work.
+    fn failure(mut self) -> DownloadFailure {
+        DownloadFailure {
+            downloaded: self.downloaded,
+            source: self.error.take_or(|| ReceiveError::Cancelled),
+        }
     }
 
     /// Finishes every started download, then releases queued places and
@@ -406,7 +420,7 @@ mod tests {
     fn download_all(
         mut downloader: Downloader<'_>,
         objects: impl IntoIterator<Item = ReceiveObject>,
-    ) -> Result<DownloadOutcome, ReceiveError> {
+    ) -> Result<DownloadOutcome, DownloadFailure> {
         for object in objects {
             downloader = downloader.download(object)?;
         }
@@ -503,7 +517,13 @@ mod tests {
         let before = crate::remote_session::test_support::remote_open_count_for("unreachable");
         let result = download_all(operation.downloader(updates()), objects);
         assert!(
-            matches!(result, Err(ReceiveError::RemoteOpen { .. })),
+            matches!(
+                result,
+                Err(DownloadFailure {
+                    source: ReceiveError::RemoteOpen { .. },
+                    downloaded: 0
+                })
+            ),
             "{result:?}"
         );
         assert_eq!(
@@ -581,6 +601,7 @@ mod tests {
                 "every object before the failure is received (limit {in_flight})"
             );
             assert_eq!(proof_rows() - rows, received.len(), "limit {in_flight}");
+            assert_eq!(error.downloaded, received.len(), "limit {in_flight}");
             errors.push(error.to_string());
         }
         assert!(errors[0].contains("early"), "{}", errors[0]);
@@ -632,7 +653,7 @@ mod tests {
         assert_eq!(index, first, "the released download completes first");
         downloader.received(index, result);
         releases[second].take().unwrap().send(()).unwrap();
-        downloader.finish().unwrap_err()
+        downloader.finish().unwrap_err().source
     }
 
     /// A local failure is reported over a remote one whether it belongs to
@@ -702,7 +723,10 @@ mod tests {
         downloader.verify();
         assert!(!downloader.queue.is_empty());
         downloader.services.remote_executor.cancellation().cancel();
-        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        assert!(matches!(
+            downloader.finish().unwrap_err().source,
+            ReceiveError::Cancelled
+        ));
         assert!(fixture.oids.iter().all(|oid| !cached(&fixture.repo, oid)));
     }
 
@@ -731,7 +755,10 @@ mod tests {
         downloader.start_downloads();
         assert!(!downloader.spawned.is_idle());
         downloader.services.remote_executor.cancellation().cancel();
-        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        assert!(matches!(
+            downloader.finish().unwrap_err().source,
+            ReceiveError::Cancelled
+        ));
         let received = fixture
             .oids
             .iter()
@@ -760,7 +787,10 @@ mod tests {
         assert_eq!(downloader.unverified.len(), 3, "a partial batch waits");
         let lookups = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests;
         downloader.services.remote_executor.cancellation().cancel();
-        assert!(matches!(downloader.finish(), Err(ReceiveError::Cancelled)));
+        assert!(matches!(
+            downloader.finish().unwrap_err().source,
+            ReceiveError::Cancelled
+        ));
         assert_eq!(
             gat_io::cache_proof_test_support::snapshot().proof_lookup_requests,
             lookups
@@ -827,14 +857,29 @@ mod tests {
             let result = downloader.finish();
             if cancel {
                 assert_eq!(verified, 3, "only the failed batch was verified");
-                assert!(matches!(result, Err(ReceiveError::Cancelled)), "{result:?}");
+                assert!(
+                    matches!(
+                        result,
+                        Err(DownloadFailure {
+                            source: ReceiveError::Cancelled,
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
             } else {
                 assert_eq!(
                     verified, 5,
                     "the batch, then each object up to the broken one"
                 );
                 assert!(
-                    matches!(result, Err(ReceiveError::Cache { .. })),
+                    matches!(
+                        result,
+                        Err(DownloadFailure {
+                            source: ReceiveError::Cache { .. },
+                            ..
+                        })
+                    ),
                     "{result:?}"
                 );
             }

@@ -2,7 +2,8 @@
 
 use super::{render_scope_note, render_shallow_caution};
 use crate::error::map::problem;
-use crate::output::list::render_selected_rows;
+use crate::output::layout::DetailMode;
+use crate::output::list::{render_full_paths, render_selected_rows};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
@@ -63,7 +64,13 @@ pub(super) fn render(
             UserLine::authored(" can overwrite or remove local edits."),
         ]));
     }
-    if !sync.missing.is_empty() {
+    if sync.dry_run && (!sync.missing.is_empty() || !sync.corrupted.is_empty()) {
+        hints.push(UserLine::compose([
+            UserLine::use_hint("gat fetch", " with a trusted source to fill the cache without changing working files. Then repeat "),
+            UserLine::command("gat sync --dry-run"),
+            UserLine::authored("."),
+        ]));
+    } else if !sync.missing.is_empty() {
         hints.push(UserLine::use_hint(
             "gat sync --fetch",
             " with a remote that has the missing objects.",
@@ -80,7 +87,7 @@ pub(super) fn render(
         hints.push(UserLine::authored(
             "Check the remote and restore a verified copy of the object before retrying.",
         ));
-    } else if !sync.corrupted.is_empty() {
+    } else if !sync.dry_run && !sync.corrupted.is_empty() {
         hints.push(UserLine::use_hint(
             "gat sync --repair",
             " with a remote that has a clean copy.",
@@ -117,6 +124,29 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
             parts.push(UserLine::counted(count, singular, plural));
         }
     }
+    append_changes(&mut parts, outcome);
+    if parts.is_empty() {
+        UserLine::authored("no changes")
+    } else {
+        UserLine::join(parts, ", ")
+    }
+}
+
+/// An interrupted fetch has no final check of the unresolved paths. Keep
+/// confirmed work, omitting stale findings and unexecuted plans.
+pub(crate) fn interrupted_changes(outcome: &SyncOutcome) -> Option<UserLine> {
+    let mut parts = Vec::new();
+    if outcome.outcome.dry_run {
+        // The preliminary rematerialization pass only planned the file changes.
+        append_confirmed_changes(&mut parts, outcome);
+    } else {
+        append_changes(&mut parts, outcome);
+    }
+    (!parts.is_empty()).then(|| UserLine::join(parts, ", "))
+}
+
+fn append_changes(parts: &mut Vec<UserLine>, outcome: &SyncOutcome) {
+    let sync = &outcome.outcome;
     for (count, preview, applied) in [
         (sync.materialized, "would restore ", "restored "),
         (sync.replaced, "would replace ", "replaced "),
@@ -129,18 +159,6 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
                 UserLine::counted(count, "file", "files"),
             ]));
         }
-    }
-    if outcome.fetched > 0 {
-        parts.push(UserLine::compose([
-            UserLine::authored("fetched "),
-            UserLine::counted(outcome.fetched, "object", "objects"),
-        ]));
-    }
-    if outcome.repaired > 0 {
-        parts.push(UserLine::compose([
-            UserLine::authored("repaired cache content for "),
-            UserLine::counted(outcome.repaired, "path", "paths"),
-        ]));
     }
     if let Some(gitignore) = sync.gitignore
         && gitignore.changed
@@ -155,6 +173,22 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
             UserLine::authored(")"),
         ]));
     }
+    append_confirmed_changes(parts, outcome);
+}
+
+fn append_confirmed_changes(parts: &mut Vec<UserLine>, outcome: &SyncOutcome) {
+    if outcome.fetched > 0 {
+        parts.push(UserLine::compose([
+            UserLine::authored("fetched "),
+            UserLine::counted(outcome.fetched, "object", "objects"),
+        ]));
+    }
+    if outcome.repaired > 0 {
+        parts.push(UserLine::compose([
+            UserLine::authored("repaired cache content for "),
+            UserLine::counted(outcome.repaired, "path", "paths"),
+        ]));
+    }
     if let Some(levels) = outcome.reshaped {
         let levels = usize::from(levels.get());
         parts.push(if levels == 0 {
@@ -166,11 +200,6 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
             ])
         });
     }
-    if parts.is_empty() {
-        UserLine::authored("no changes")
-    } else {
-        UserLine::join(parts, ", ")
-    }
 }
 
 fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(), WriteFailure> {
@@ -179,7 +208,11 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
         ListRow::with_metadata(
             ListStatus::Conflict,
             UserLine::gat_path(path),
-            RowDetail::authored("local edits preserved"),
+            RowDetail::authored(if sync.dry_run {
+                "would keep local edits"
+            } else {
+                "local edits preserved"
+            }),
         )
     });
     let mut obstructions = sync.obstructed.iter().map(|(path, obstruction)| {
@@ -250,8 +283,16 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
             .with_annotation("corrupted cache object"),
         )
     });
+    let paths = sync
+        .conflicts
+        .iter()
+        .chain(sync.obstructed.iter().map(|(path, _)| path))
+        .chain(sync.missing.iter().map(|(path, _)| path))
+        .chain(outcome.repair_failures.iter().map(|failure| &failure.path))
+        .chain(corrupted.iter().map(|(path, _)| path));
     render_groups(
         output,
+        paths,
         [
             &mut conflicts,
             &mut obstructions,
@@ -264,8 +305,9 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
 
 /// If the list is capped, reserve an example from each problem group before
 /// filling the remaining rows. Full reports retain the original group order.
-fn render_groups<const N: usize>(
+fn render_groups<'a, const N: usize>(
     output: &mut Output<'_>,
+    paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
     mut groups: [&mut dyn ExactSizeIterator<Item = ListRow>; N],
 ) -> Result<(), WriteFailure> {
     let total = groups.iter().map(ExactSizeIterator::len).sum();
@@ -273,7 +315,11 @@ fn render_groups<const N: usize>(
         return Ok(());
     }
     output.section(Stream::Stderr);
-    let selection = output.layout(Stream::Stderr).budget(total).take(total);
+    let layout = output.layout(Stream::Stderr);
+    if layout.detail_mode() == DetailMode::Full {
+        return render_full_paths(output, Stream::Stderr, paths, groups.into_iter().flatten());
+    }
+    let selection = layout.budget(total).take(total);
     let mut examples = Vec::new();
     if selection.omitted > 0 {
         examples.extend(groups.iter_mut().filter_map(Iterator::next));
@@ -335,7 +381,7 @@ mod tests {
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
             output.set_full_output(full);
-            render_groups(&mut output, [&mut large, &mut small]).unwrap();
+            render_groups(&mut output, std::iter::empty(), [&mut large, &mut small]).unwrap();
             let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
             assert_eq!(projected, if full { 1000 } else { 18 });
             assert!(plain.contains("last"));
@@ -406,6 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_planning_reports_only_confirmed_effects() {
+        let mut result = report();
+        result.outcome.dry_run = true;
+        result.outcome.rematerialized = 3;
+        assert!(interrupted_changes(&result).is_none());
+        result.fetched = 1;
+        assert_eq!(
+            interrupted_changes(&result).unwrap().as_str(),
+            "fetched 1 object"
+        );
+    }
+
+    #[test]
     fn previews_name_planned_removal_and_recreation_without_past_tense() {
         let mut result = report();
         result.outcome.removed = 1;
@@ -415,6 +474,33 @@ mod tests {
             text(&result, "Sync", 100, false),
             "→ Sync preview: would recreate 3 files, would remove 1 file\n"
         );
+    }
+
+    #[test]
+    fn preview_recommends_cache_only_recovery_before_rechecking_local_edits() {
+        let mut result = report();
+        result.outcome.dry_run = true;
+        result
+            .outcome
+            .conflicts
+            .push(GatPath::parse_canonical("edited").unwrap());
+        result.outcome.missing.push((
+            GatPath::parse_canonical("missing").unwrap(),
+            Oid::from_bytes([1; 32]),
+        ));
+        result.outcome.corrupted.push((
+            GatPath::parse_canonical("corrupt").unwrap(),
+            Oid::from_bytes([2; 32]),
+        ));
+        let plain = text(&result, "Sync", 39, false);
+        let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("would keep local edits"));
+        assert!(words.contains("same selection options"));
+        assert_eq!(words.matches("`gat fetch`").count(), 1);
+        assert!(words.contains("without changing working files"));
+        assert!(words.contains("`gat sync --dry-run`"));
+        assert!(!words.contains("gat sync --fetch"));
+        assert!(!words.contains("gat sync --repair"));
     }
 
     #[test]

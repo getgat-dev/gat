@@ -5,6 +5,7 @@ use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_command::{GcOutcome, GcRepositoryFailureKind};
+use gat_engine::GcDecision;
 
 pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(), WriteFailure> {
     let report = &outcome.report;
@@ -19,32 +20,24 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
             |name| UserLine::with_identifier("remote `", name.as_str(), "`"),
         ),
     ]);
-    let status = if report.incomplete() {
-        ui::Status::Warning
-    } else if outcome.dry_run {
-        ui::Status::Pending
-    } else {
-        ui::Status::Success
+    let decision = report.decision();
+    let status = match decision {
+        GcDecision::ProtectUncertain | GcDecision::DeleteUncertain => ui::Status::Warning,
+        GcDecision::Delete if outcome.dry_run => ui::Status::Pending,
+        GcDecision::Delete => ui::Status::Success,
     };
-    let summary = if report.incomplete() && !report.forced_incomplete_keep_set {
-        UserLine::compose([
-            UserLine::authored("0 deletions, "),
-            UserLine::counted(report.uncertain, "uncertain object", "uncertain objects"),
-        ])
-    } else {
-        UserLine::compose([
-            UserLine::authored(if outcome.dry_run {
-                "would delete "
-            } else {
-                "deleted "
-            }),
-            if report.forced_incomplete_keep_set {
-                UserLine::counted(report.deleted, "uncertain object", "uncertain objects")
-            } else {
-                UserLine::counted(report.deleted, "object", "objects")
-            },
-        ])
+    let action = match decision {
+        GcDecision::ProtectUncertain => "0 deletions, ",
+        _ if outcome.dry_run => "would delete ",
+        _ => "deleted ",
     };
+    let objects = match decision {
+        GcDecision::Delete => UserLine::counted(report.candidates, "object", "objects"),
+        GcDecision::ProtectUncertain | GcDecision::DeleteUncertain => {
+            UserLine::counted(report.candidates, "uncertain object", "uncertain objects")
+        }
+    };
+    let summary = UserLine::compose([UserLine::authored(action), objects]);
     ui::status_heading(output, Stream::Stderr, status, &label, &summary)?;
 
     if report.shallow {
@@ -58,13 +51,20 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
     if !report.incomplete_repositories.is_empty() {
         peer_problems(output, &report.incomplete_repositories)?;
     }
-    if report.forced_incomplete_keep_set {
-        explanation(
+    match decision {
+        GcDecision::Delete => {}
+        GcDecision::ProtectUncertain => explanation(
+            output,
+            UserLine::authored(
+                "Restore access to the missing history and repeat the same preview.",
+            ),
+        )?,
+        GcDecision::DeleteUncertain => explanation(
             output,
             UserLine::authored(
                 "`--unsafe` allows deletion of objects that other commits may still reference.",
             ),
-        )?;
+        )?,
     }
     Ok(())
 }
@@ -130,16 +130,44 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_candidate_preview_still_reports_every_missing_history_once() {
+        use GcRepositoryFailureKind::{CloneFailed, Inspection, InvalidLocation, ShallowHistory};
+        let outcome = GcOutcome {
+            dry_run: true,
+            remote: None,
+            report: GcReport {
+                candidates: 0,
+                shallow: false,
+                incomplete_repositories: vec![
+                    Inspection,
+                    InvalidLocation,
+                    CloneFailed,
+                    Inspection,
+                    ShallowHistory,
+                ],
+                unsafe_override: false,
+            },
+        };
+        let text = displayed(&outcome, 30);
+        assert!(text.starts_with("! GC preview for local cache: 0 deletions, 0 uncertain objects"));
+        assert!(text.contains("1 additional repository had an invalid location."));
+        assert!(text.contains("1 additional repository could not be cloned."));
+        assert!(text.contains("1 additional repository had shallow history."));
+        assert!(text.contains("2 additional repositories could not be inspected."));
+        assert!(text.contains("repeat the same preview"));
+        assert!(!text.contains("--unsafe"));
+    }
+
+    #[test]
     fn previews_and_deletions_always_name_the_target_and_preserve_uncertainty() {
         let mut outcome = GcOutcome {
             dry_run: true,
             remote: None,
             report: GcReport {
-                deleted: 1,
-                uncertain: 0,
+                candidates: 1,
                 shallow: false,
                 incomplete_repositories: Vec::new(),
-                forced_incomplete_keep_set: false,
+                unsafe_override: false,
             },
         };
         assert_eq!(
@@ -155,8 +183,6 @@ mod tests {
         outcome.dry_run = true;
         outcome.remote = Some("origin".into());
         outcome.report.shallow = true;
-        outcome.report.deleted = 0;
-        outcome.report.uncertain = 1;
         let text = displayed(&outcome, 39);
         assert!(
             text.starts_with("! GC preview for remote `origin`: 0 deletions, 1 uncertain object")
@@ -165,9 +191,7 @@ mod tests {
         assert!(!text.contains("--unsafe"));
 
         outcome.report.incomplete_repositories = vec![GcRepositoryFailureKind::CloneFailed; 2];
-        outcome.report.deleted = 1;
-        outcome.report.uncertain = 0;
-        outcome.report.forced_incomplete_keep_set = true;
+        outcome.report.unsafe_override = true;
         for dry_run in [false, true] {
             outcome.dry_run = dry_run;
             let text = displayed(&outcome, 39);

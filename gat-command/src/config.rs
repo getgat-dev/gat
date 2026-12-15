@@ -18,6 +18,15 @@ pub enum ConfigAction {
     Unset,
 }
 
+/// Intent retained for a rejected resource key. Never carry the supplied
+/// setting values, which may contain endpoint credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceAction {
+    Inspect,
+    Edit(ConfigScope),
+    Unset(ConfigScope),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigRequest {
     key: SettingKey,
@@ -36,7 +45,11 @@ impl ConfigRequest {
                 return Err(ConfigError::ManagedResource {
                     key,
                     resource,
-                    read_only: matches!(action, ConfigAction::Get),
+                    action: match action {
+                        ConfigAction::Get => ResourceAction::Inspect,
+                        ConfigAction::Set(_) | ConfigAction::Clear => ResourceAction::Edit(scope),
+                        ConfigAction::Unset => ResourceAction::Unset(scope),
+                    },
                 });
             }
             return Err(ConfigError::UnknownKey { key });
@@ -99,7 +112,7 @@ pub enum ConfigError {
     ManagedResource {
         key: String,
         resource: ConfigResource,
-        read_only: bool,
+        action: ResourceAction,
     },
 
     #[error("unknown config key `{key}`")]
@@ -241,18 +254,11 @@ const fn validate_action(key: SettingKey, action: &ConfigAction) -> Result<()> {
 }
 
 fn masked(change: ConfigOutcome, source: ConfigSource, scope: ConfigScope) -> ConfigOutcome {
-    let higher = matches!(
-        (scope, source),
-        (_, ConfigSource::Environment(_))
-            | (
-                ConfigScope::Global,
-                ConfigSource::Scope(ConfigScope::Project | ConfigScope::Local)
-            )
-            | (
-                ConfigScope::Project,
-                ConfigSource::Scope(ConfigScope::Local)
-            )
-    );
+    let higher = match source {
+        ConfigSource::Environment(_) => true,
+        ConfigSource::Scope(active) => active.precedence() > scope.precedence(),
+        ConfigSource::Default => false,
+    };
     if higher {
         ConfigOutcome::Masked {
             change: Box::new(change),

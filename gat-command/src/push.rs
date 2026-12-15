@@ -17,15 +17,20 @@ use gat_engine::{
 };
 use std::collections::{BTreeMap, HashSet};
 
-/// Why an object selected for push was not uploaded.
+/// Why an entry selected for push was not uploaded. Different revisions
+/// of the same path can refer to distinct missing or corrupt objects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushSkipReason {
     MountOwned {
         owner_name: MountName,
         owner_target: GatPath,
     },
-    CacheMissing,
-    CacheCorrupt,
+    CacheMissing {
+        oid: Oid,
+    },
+    CacheCorrupt {
+        oid: Oid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,15 +44,20 @@ pub struct PushSkip {
 pub struct PushCounts {
     pub uploaded: usize,
     pub already_present: usize,
+    /// Copies this destination needs but could not receive from the cache.
     pub unpublished: usize,
 }
 
+/// Publication facts for a push that finished its selection walk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushOutcome {
     pub scope: super::SelectionScope,
     /// Unique non-mount-owned objects selected for publication.
     pub total: usize,
+    /// One result per required (remote, object) pair, summed by destination.
     pub destinations: BTreeMap<RemoteName, PushCounts>,
+    /// Mount exclusions by entry and cache problems by distinct object,
+    /// using the first affected path in selection order.
     pub skipped: Vec<PushSkip>,
     pub shallow: bool,
 }
@@ -56,9 +66,9 @@ impl PushOutcome {
     /// Mount exclusions are intentional. Every selected publication must succeed.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.skipped
-            .iter()
-            .all(|skip| matches!(skip.reason, PushSkipReason::MountOwned { .. }))
+        self.destinations
+            .values()
+            .all(|counts| counts.unpublished == 0)
     }
 }
 
@@ -300,8 +310,8 @@ impl Retired {
                 counts.uploaded += 1;
                 return;
             }
-            PublishStatus::CacheMissing => PushSkipReason::CacheMissing,
-            PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt,
+            PublishStatus::CacheMissing => PushSkipReason::CacheMissing { oid: object.oid },
+            PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt { oid: object.oid },
         };
         counts.unpublished += 1;
         // Obligations retire in selection order, so the first skip of an OID

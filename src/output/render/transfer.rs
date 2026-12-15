@@ -2,118 +2,36 @@
 
 use super::{render_scope_note, render_shallow_caution};
 use crate::output::layout::DetailMode;
-use crate::output::list::{render_projected_rows, render_selected_rows};
+use crate::output::list::{
+    render_full_paths, render_full_rows, render_projected_rows, render_selected_rows,
+};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
-use gat_command::{PushCounts, PushOutcome, PushSkipReason};
+use gat_command::{PushCounts, PushOutcome, PushSkip, PushSkipReason};
+use gat_core::lexical_path::GatPath;
+use gat_core::name::MountName;
+use gat_core::oid::Oid;
+use std::collections::BTreeMap;
 
 pub(super) fn render_pushed(
     output: &mut Output<'_>,
     outcome: &PushOutcome,
 ) -> Result<(), WriteFailure> {
-    let mut mounts = std::collections::BTreeMap::new();
-    let mut missing = 0usize;
-    let mut corrupt = 0usize;
-    for skip in &outcome.skipped {
-        match &skip.reason {
-            PushSkipReason::MountOwned {
-                owner_name,
-                owner_target,
-            } => {
-                *mounts.entry((owner_name, owner_target)).or_insert(0usize) += 1;
-            }
-            PushSkipReason::CacheMissing => missing += 1,
-            PushSkipReason::CacheCorrupt => corrupt += 1,
-        }
-    }
-
-    let cache_skips = missing + corrupt;
-    let mut summary = Vec::new();
-    if missing > 0 {
-        summary.push(UserLine::counted(
-            missing,
-            "object missing from cache",
-            "objects missing from cache",
-        ));
-    }
-    if corrupt > 0 {
-        summary.push(UserLine::counted(
-            corrupt,
-            "corrupt cache object",
-            "corrupt cache objects",
-        ));
-    }
-    let excluded = outcome.skipped.len() - cache_skips;
-    if excluded > 0 {
-        summary.push(UserLine::counted(
-            excluded,
-            "mount-owned lock entry excluded",
-            "mount-owned lock entries excluded",
-        ));
-    }
-    let multiple = outcome.destinations.len() > 1;
-    let destination_count = if multiple {
-        outcome.destinations.len()
-    } else {
-        0
-    };
-    let total = cache_skips + mounts.len() + destination_count;
-    let reserve = usize::from(cache_skips > 0) + usize::from(!mounts.is_empty());
+    let report = PushReport::new(outcome);
     let layout = output.layout(Stream::Stderr);
-    let mut budget = layout.budget(total);
-    let destinations_to_show = budget.take_reserving(destination_count, reserve).visible;
-    let problems_to_show = budget
-        .take_reserving(cache_skips, usize::from(!mounts.is_empty()))
-        .visible;
-    let summary = if multiple {
-        summary.push(UserLine::compose([
-            UserLine::counted(outcome.total, "distinct object", "distinct objects"),
-            UserLine::authored(" across "),
-            UserLine::counted(outcome.destinations.len(), "remote", "remotes"),
-        ]));
-        // The number just uploaded cannot be recovered by repeating the push.
-        // Preserve the aggregate when even the destination list is abbreviated.
-        if destinations_to_show < destination_count {
-            let mut counts = PushCounts::default();
-            for published in outcome.destinations.values() {
-                counts.uploaded += published.uploaded;
-                counts.already_present += published.already_present;
-                counts.unpublished += published.unpublished;
-            }
-            summary.push(UserLine::join(
-                [
-                    UserLine::counted(counts.uploaded, "copy uploaded", "copies uploaded"),
-                    UserLine::counted(
-                        counts.already_present,
-                        "copy already present",
-                        "copies already present",
-                    ),
-                    UserLine::counted(counts.unpublished, "copy unpublished", "copies unpublished"),
-                ],
-                ", ",
-            ));
-        }
-        UserLine::join(summary, ", ")
-    } else if let Some((name, counts)) = outcome.destinations.first_key_value() {
-        if counts.uploaded + counts.already_present > 0 {
-            // The heading already explains every cache skip.
-            summary.push(published_counts(PushCounts {
-                unpublished: 0,
-                ..*counts
-            }));
-        }
-        UserLine::compose([
-            UserLine::with_identifier("remote `", name.as_str(), "` · "),
-            UserLine::join(summary, ", "),
-        ])
-    } else if summary.is_empty() {
-        UserLine::authored("no objects selected")
-    } else {
-        UserLine::join(summary, ", ")
-    };
-    let (status, label) = if cache_skips == 0 {
+    let total = report.destination_rows() + report.cache_skips() + report.mounts.len();
+    let selection = layout.budget(total).take(total);
+    // Keep an example of each problem group, even after a long list of remotes.
+    let reserve_mount = usize::from(!report.mounts.is_empty());
+    let reserve = reserve_mount + usize::from(report.cache_skips() > 0);
+    let destinations = report
+        .destination_rows()
+        .min(selection.visible.saturating_sub(reserve));
+    let problems = (selection.visible - destinations).saturating_sub(reserve_mount);
+
+    let (status, label) = if outcome.is_complete() {
         (ListStatus::Success, "Push complete")
     } else {
         (ListStatus::Warning, "Push incomplete")
@@ -123,61 +41,222 @@ pub(super) fn render_pushed(
         Stream::Stderr,
         status,
         &UserLine::authored(label),
-        &summary,
+        &report.summary(destinations < report.destination_rows()),
     )?;
     render_scope_note(output, Stream::Stderr, outcome.scope)?;
     render_shallow_caution(output, outcome.shallow)?;
-
     if total > 0 {
         output.section(Stream::Stderr);
-        let problems = outcome.skipped.iter().filter_map(push_skip_row);
-        let destinations =
-            outcome
-                .destinations
+        let rows = report.rows(destinations, problems, layout.detail_mode());
+        if layout.detail_mode() == DetailMode::Full {
+            let paths = outcome
+                .skipped
                 .iter()
-                .take(destinations_to_show)
-                .map(|(name, counts)| {
-                    ListRow::with_metadata(
-                        ListStatus::Neutral,
-                        UserLine::with_identifier("Remote `", name.as_str(), "`"),
-                        RowDetail::message(published_counts(*counts)),
-                    )
-                });
-        let exclusions = mounts.into_iter().map(|((name, target), count)| {
-            ListRow::with_metadata(
-                ListStatus::Neutral,
-                UserLine::gat_path(target),
-                RowDetail::message(UserLine::compose([
-                    UserLine::counted(count, "entry excluded", "entries excluded"),
-                    UserLine::with_identifier(" by mount `", name.as_str(), "`"),
-                ])),
-            )
-        });
-        render_selected_rows(
-            output,
-            destinations
-                .chain(problems.take(problems_to_show))
-                .chain(exclusions),
-            Stream::Stderr,
-            layout.budget(total).take(total),
-        )?;
+                .filter_map(|skip| {
+                    (!matches!(skip.reason, PushSkipReason::MountOwned { .. }))
+                        .then_some(&skip.path)
+                })
+                .chain(report.mounts.keys().map(|(_, path)| *path));
+            let labels = outcome
+                .destinations
+                .keys()
+                .take(destinations)
+                .map(destination_label);
+            render_full_rows(output, Stream::Stderr, paths, labels, rows)?;
+        } else {
+            render_selected_rows(output, rows, Stream::Stderr, selection)?;
+        }
     }
-    if cache_skips > 0 {
+    if report.cache_skips() > 0 {
         ui::hints(
             output,
             Stream::Stderr,
             &[UserLine::compose([
-                UserLine::authored("For current content, re-add the original working copy with "),
+                UserLine::authored("For a current, root-owned file with its original bytes, run "),
                 UserLine::command("gat add <path>"),
-                UserLine::authored(". To recover from another remote, use "),
+                UserLine::authored(
+                    " from the repository root. To recover from another remote, use ",
+                ),
                 UserLine::command("gat fetch --remote <name>"),
                 UserLine::authored(
-                    " from the same directory with the same path and history options. Choose a source that has the original bytes.",
+                    " from the original directory with the same path and history options. Choose a source that has the original bytes.",
                 ),
             ])],
         )?;
     }
     Ok(())
+}
+
+/// Mount exclusions are reported by owner. Cache issues are already
+/// deduplicated by object, independently of the number of required copies.
+struct PushReport<'a> {
+    outcome: &'a PushOutcome,
+    mounts: BTreeMap<(&'a MountName, &'a GatPath), usize>,
+    missing: usize,
+    corrupt: usize,
+}
+
+impl<'a> PushReport<'a> {
+    fn new(outcome: &'a PushOutcome) -> Self {
+        let mut mounts = BTreeMap::new();
+        let mut missing = 0;
+        let mut corrupt = 0;
+        for skip in &outcome.skipped {
+            match &skip.reason {
+                PushSkipReason::MountOwned {
+                    owner_name,
+                    owner_target,
+                } => {
+                    *mounts.entry((owner_name, owner_target)).or_default() += 1;
+                }
+                PushSkipReason::CacheMissing { .. } => missing += 1,
+                PushSkipReason::CacheCorrupt { .. } => corrupt += 1,
+            }
+        }
+        Self {
+            outcome,
+            mounts,
+            missing,
+            corrupt,
+        }
+    }
+
+    const fn cache_skips(&self) -> usize {
+        self.missing + self.corrupt
+    }
+
+    fn destination_rows(&self) -> usize {
+        match self.outcome.destinations.len() {
+            0 | 1 => 0, // A single destination goes in the heading.
+            count => count,
+        }
+    }
+
+    fn summary(&self, abbreviated: bool) -> UserLine {
+        let mut parts = Vec::new();
+        for (count, singular, plural) in [
+            (
+                self.missing,
+                "object missing from cache",
+                "objects missing from cache",
+            ),
+            (
+                self.corrupt,
+                "corrupt cache object",
+                "corrupt cache objects",
+            ),
+            (
+                self.outcome.skipped.len() - self.cache_skips(),
+                "mount-owned lock entry excluded",
+                "mount-owned lock entries excluded",
+            ),
+        ] {
+            if count > 0 {
+                parts.push(UserLine::counted(count, singular, plural));
+            }
+        }
+
+        let destinations = &self.outcome.destinations;
+        if destinations.len() > 1 {
+            parts.push(UserLine::compose([
+                UserLine::counted(self.outcome.total, "distinct object", "distinct objects"),
+                UserLine::authored(" across "),
+                UserLine::counted(destinations.len(), "remote", "remotes"),
+            ]));
+            if abbreviated {
+                // A repeat push cannot recover how many copies this run uploaded.
+                parts.push(publication_totals(destinations.values()));
+            }
+        } else if let Some((name, counts)) = destinations.first_key_value() {
+            // Cache reasons above account for each unpublished object here.
+            if counts.uploaded + counts.already_present > 0 {
+                parts.push(published_counts(PushCounts {
+                    unpublished: 0,
+                    ..*counts
+                }));
+            }
+            return UserLine::compose([
+                UserLine::with_identifier("remote `", name.as_str(), "` · "),
+                UserLine::join(parts, ", "),
+            ]);
+        } else if parts.is_empty() {
+            return UserLine::authored("no objects selected");
+        }
+        UserLine::join(parts, ", ")
+    }
+
+    fn rows(
+        &self,
+        destinations: usize,
+        problems: usize,
+        mode: DetailMode,
+    ) -> impl Iterator<Item = ListRow> + '_ {
+        // If a remote must be omitted, prefer those with unpublished copies.
+        let abbreviated = destinations < self.destination_rows();
+        let remotes = &self.outcome.destinations;
+        let publications = remotes
+            .iter()
+            .filter(move |(_, counts)| !abbreviated || counts.unpublished > 0)
+            .chain(
+                remotes
+                    .iter()
+                    .filter(move |(_, counts)| abbreviated && counts.unpublished == 0),
+            )
+            .take(destinations)
+            .map(|(name, counts)| {
+                ListRow::with_metadata(
+                    if counts.unpublished > 0 {
+                        ListStatus::Warning
+                    } else {
+                        ListStatus::Neutral
+                    },
+                    destination_label(name),
+                    RowDetail::message(published_counts(*counts)),
+                )
+            });
+        let issues = self
+            .outcome
+            .skipped
+            .iter()
+            .filter_map(move |skip| push_skip_row(skip, mode))
+            .take(problems);
+        let exclusions = self.mounts.iter().map(|((name, target), count)| {
+            ListRow::with_metadata(
+                ListStatus::Neutral,
+                UserLine::gat_path(target),
+                RowDetail::message(UserLine::compose([
+                    UserLine::counted(*count, "entry excluded", "entries excluded"),
+                    UserLine::with_identifier(" by mount `", name.as_str(), "`"),
+                ])),
+            )
+        });
+        publications.chain(issues).chain(exclusions)
+    }
+}
+
+fn destination_label(name: &gat_core::name::RemoteName) -> UserLine {
+    UserLine::with_identifier("Remote `", name.as_str(), "`")
+}
+
+fn publication_totals<'a>(destinations: impl Iterator<Item = &'a PushCounts>) -> UserLine {
+    let mut total = PushCounts::default();
+    for counts in destinations {
+        total.uploaded += counts.uploaded;
+        total.already_present += counts.already_present;
+        total.unpublished += counts.unpublished;
+    }
+    UserLine::join(
+        [
+            UserLine::counted(total.uploaded, "copy uploaded", "copies uploaded"),
+            UserLine::counted(
+                total.already_present,
+                "copy already present",
+                "copies already present",
+            ),
+            UserLine::counted(total.unpublished, "copy unpublished", "copies unpublished"),
+        ],
+        ", ",
+    )
 }
 
 fn published_counts(counts: PushCounts) -> UserLine {
@@ -202,16 +281,27 @@ fn published_counts(counts: PushCounts) -> UserLine {
     )
 }
 
-fn push_skip_row(skip: &gat_command::PushSkip) -> Option<ListRow> {
-    let detail = match &skip.reason {
+fn object_id(oid: &Oid, mode: DetailMode) -> UserLine {
+    let hex = oid.to_hex();
+    UserLine::oid(match mode {
+        DetailMode::Compact => &hex[..12],
+        DetailMode::Full => &hex,
+    })
+}
+
+fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> Option<ListRow> {
+    let (detail, oid) = match &skip.reason {
         PushSkipReason::MountOwned { .. } => return None,
-        PushSkipReason::CacheMissing => "uncached",
-        PushSkipReason::CacheCorrupt => "corrupt cache object",
+        PushSkipReason::CacheMissing { oid } => ("uncached · ", oid),
+        PushSkipReason::CacheCorrupt { oid } => ("corrupt cache object · ", oid),
     };
     Some(ListRow::with_metadata(
         ListStatus::Warning,
         UserLine::gat_path(&skip.path),
-        RowDetail::authored(detail),
+        RowDetail::message(UserLine::compose([
+            UserLine::authored(detail),
+            object_id(oid, mode),
+        ])),
     ))
 }
 
@@ -270,8 +360,8 @@ pub(super) fn render_remote_status(
     render_scope_note(output, Stream::Stdout, outcome.scope)?;
     if !outcome.missing.is_empty() {
         output.section(Stream::Stdout);
-        let compact = output.layout(Stream::Stdout).detail_mode() == DetailMode::Compact;
-        render_projected_rows(output, outcome.missing.iter(), Stream::Stdout, |obj| {
+        let mode = output.layout(Stream::Stdout).detail_mode();
+        let project = |obj: &gat_command::MissingRemoteObject| {
             let mut metadata = vec![UserLine::with_identifier(
                 "missing on `",
                 obj.remote_name.as_str(),
@@ -285,14 +375,23 @@ pub(super) fn render_remote_status(
                 ));
             }
             metadata.push(UserLine::authored(" · "));
-            let hex = obj.object.oid.to_hex();
-            metadata.push(UserLine::oid(if compact { &hex[..12] } else { &hex }));
+            metadata.push(object_id(&obj.object.oid, mode));
             ListRow::with_metadata(
                 ListStatus::Neutral,
                 UserLine::gat_path(&obj.object.representative_path),
                 RowDetail::message(UserLine::compose(metadata)),
             )
-        })?;
+        };
+        let missing = outcome.missing.iter();
+        match mode {
+            DetailMode::Compact => render_projected_rows(output, missing, Stream::Stdout, project)?,
+            DetailMode::Full => render_full_paths(
+                output,
+                Stream::Stdout,
+                missing.clone().map(|obj| &obj.object.representative_path),
+                missing.map(project),
+            )?,
+        }
     }
     render_shallow_caution(output, outcome.shallow)
 }
@@ -322,7 +421,9 @@ mod tests {
             if failed {
                 skipped.push(PushSkip {
                     path: GatPath::parse_canonical("data.bin").unwrap(),
-                    reason: PushSkipReason::CacheCorrupt,
+                    reason: PushSkipReason::CacheCorrupt {
+                        oid: Oid::from_bytes([6; 32]),
+                    },
                 });
             }
             let outcome = Outcome::Pushed(PushOutcome {
@@ -408,7 +509,7 @@ mod tests {
                 total: 25 + remotes - 1,
                 destinations: (0..remotes)
                     .map(|id| {
-                        let counts = if id == 0 {
+                        let counts = if id == remotes - 1 {
                             PushCounts {
                                 unpublished: 25,
                                 ..Default::default()
@@ -428,23 +529,31 @@ mod tests {
                 skipped: (0..25)
                     .map(|id| PushSkip {
                         path: GatPath::parse_canonical(&format!("missing-{id}.bin")).unwrap(),
-                        reason: PushSkipReason::CacheMissing,
+                        reason: PushSkipReason::CacheMissing {
+                            oid: Oid::from_bytes([id; 32]),
+                        },
                     })
                     .collect(),
                 shallow: false,
             };
             let mut stderr = Vec::new();
+            let _ = gat_core::oid::test_support::take_to_hex_calls();
             render_pushed(&mut Output::new(&mut Vec::new(), &mut stderr), &outcome).unwrap();
             let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
             assert!(
-                plain.contains("Remote `remote-00`  25 objects unpublished"),
+                plain.contains(&format!(
+                    "!  Remote `remote-{:02}`  25 objects unpublished",
+                    remotes - 1
+                )),
                 "{plain}"
             );
             assert!(
-                plain.contains("Remote `remote-01`  1 object uploaded"),
+                plain.contains("Remote `remote-00`  1 object uploaded"),
                 "{plain}"
             );
             assert!(plain.contains("missing-0.bin") && plain.contains("use -o"));
+            let visible = plain.matches("uncached").count();
+            assert_eq!(gat_core::oid::test_support::take_to_hex_calls(), visible);
             if remotes > 20 {
                 assert!(
                     plain
@@ -454,6 +563,47 @@ mod tests {
                         .contains("23 copies uploaded"),
                     "{plain}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_revisions_of_the_same_path_have_distinct_ids() {
+        let ids = [Oid::from_bytes([1; 32]), Oid::from_bytes([2; 32])];
+        let outcome = PushOutcome {
+            scope: SelectionScope::Unrestricted,
+            total: 2,
+            destinations: [(
+                "origin".into(),
+                PushCounts {
+                    unpublished: 2,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            skipped: ids
+                .map(|oid| PushSkip {
+                    path: GatPath::parse_canonical("model.bin").unwrap(),
+                    reason: PushSkipReason::CacheMissing { oid },
+                })
+                .into(),
+            shallow: false,
+        };
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_layouts(
+                OutputLayout::default(),
+                OutputLayout::bounded(39).with_full_output(full),
+            );
+            render_pushed(&mut output, &outcome).unwrap();
+            let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
+            assert_eq!(plain.matches("model.bin").count(), 2);
+            for id in ids {
+                let hex = id.to_hex();
+                assert!(plain.contains(&hex[..12]));
+                assert_eq!(plain.contains(&hex), full);
             }
         }
     }
@@ -501,6 +651,98 @@ mod tests {
                 }
                 assert_eq!(plain.contains(&oid.to_hex()), full);
             }
+        }
+    }
+
+    #[test]
+    fn full_reports_stop_projecting_objects_at_the_first_failed_path_write() {
+        struct RejectRow;
+        impl std::io::Write for RejectRow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes
+                    .windows(b"first.bin".len())
+                    .any(|part| part == b"first.bin")
+                {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let paths = ["first.bin", "a-much-longer-file.bin", "last.bin"];
+        let missing: Vec<_> = paths
+            .into_iter()
+            .zip([1, 2, 3])
+            .map(|(path, byte)| {
+                (
+                    GatPath::parse_canonical(path).unwrap(),
+                    Oid::from_bytes([byte; 32]),
+                )
+            })
+            .collect();
+        let scope = SelectionScope::Unrestricted;
+        let remote = Outcome::RemoteStatus(RemoteStatusOutcome {
+            scope,
+            checked: missing.len(),
+            missing: missing
+                .iter()
+                .map(|(path, oid)| MissingRemoteObject {
+                    object: gat_engine::SelectedObject {
+                        representative_path: path.clone(),
+                        oid: *oid,
+                    },
+                    remote_name: "origin".into(),
+                    route: None,
+                })
+                .collect(),
+            shallow: false,
+        });
+        let push = Outcome::Pushed(PushOutcome {
+            scope,
+            total: missing.len(),
+            destinations: [(
+                "origin".into(),
+                PushCounts {
+                    unpublished: missing.len(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            skipped: missing
+                .iter()
+                .map(|(path, oid)| PushSkip {
+                    path: path.clone(),
+                    reason: PushSkipReason::CacheMissing { oid: *oid },
+                })
+                .collect(),
+            shallow: false,
+        });
+        let sync = Outcome::Synced(gat_command::SyncOutcome {
+            scope,
+            outcome: gat_engine::SyncOutcome {
+                missing,
+                ..Default::default()
+            },
+            fetched: 0,
+            repaired: 0,
+            repair_failures: Vec::new(),
+            reshaped: None,
+            shallow: false,
+        });
+        for (outcome, stream) in [
+            (remote, Stream::Stdout),
+            (sync, Stream::Stderr),
+            (push, Stream::Stderr),
+        ] {
+            let _ = gat_core::oid::test_support::take_to_hex_calls();
+            let (mut stdout, mut stderr) = (RejectRow, RejectRow);
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(true);
+            let error = super::super::render(&mut output, outcome).unwrap_err();
+            assert_eq!(error.stream, stream);
+            assert_eq!(gat_core::oid::test_support::take_to_hex_calls(), 1);
         }
     }
 

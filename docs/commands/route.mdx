@@ -25,6 +25,10 @@ Use `gat route update NAME --path PATH` to change the matched path or
 `gat route update NAME --remote REMOTE` to change the destination.
 If the definition stays the same, Gat reports it as unchanged.
 
+`gat route list` shows the fallback remote in the `*` row. A missing default
+is valid. If a route or default names an undefined remote, the list flags
+that destination. Use `gat route show NAME` to see which scope defines a route.
+
 ## Usage
 
 ```text
@@ -41,7 +45,7 @@ Commands:
   add     Add a named route that stores tracked paths under `PATH` on `REMOTE`
   update  Update an existing route in place, preserving its stable `NAME`
   remove  Remove a named route from the selected scope
-  show    Show everything about one configured route
+  show    Show a route's path, remote and defining scope
   help    Print this message or the help of the given subcommand(s)
 
 Options:

@@ -4,6 +4,7 @@
 
 use super::layout::{DetailMode, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
+use gat_core::lexical_path::GatPath;
 
 fn row_items(
     rows: &[rows::ListRow],
@@ -69,11 +70,37 @@ pub(super) fn render_selected_items<'a>(
     render_omission(output, stream, omitted)
 }
 
+/// Stream a full report without collecting projected rows. Only the paths
+/// with adjacent details participate in alignment.
+pub(super) fn render_full_paths<'a>(
+    output: &mut Output<'_>,
+    stream: Stream,
+    aligned_paths: impl Iterator<Item = &'a GatPath>,
+    rows: impl Iterator<Item = rows::ListRow>,
+) -> Result<(), WriteFailure> {
+    render_full_rows(output, stream, aligned_paths, std::iter::empty(), rows)
+}
+
+/// Mixed reports align paths and other labels (e.g. push destinations)
+/// together. Only the current row needs its details formatted.
+pub(super) fn render_full_rows<'a>(
+    output: &mut Output<'_>,
+    stream: Stream,
+    aligned_paths: impl Iterator<Item = &'a GatPath>,
+    other_labels: impl Iterator<Item = crate::presentation::UserLine>,
+    rows: impl Iterator<Item = rows::ListRow>,
+) -> Result<(), WriteFailure> {
+    for line in ui::full_lines(aligned_paths, other_labels, rows) {
+        output.line(stream, format_args!("{line}"))?;
+    }
+    Ok(())
+}
+
 /// Write detail-free path rows from a prefix of `total` paths, such as
 /// [`super::ReportPaths::retained`]. The prefix must cover the visible rows.
 pub(super) fn render_paths(
     output: &mut Output<'_>,
-    paths: &[gat_core::lexical_path::GatPath],
+    paths: &[GatPath],
     total: usize,
     stream: Stream,
     status: rows::ListStatus,
@@ -89,10 +116,7 @@ pub(super) fn render_paths(
         .iter()
         .map(|path| rows::ListRow::new(status, path.into()));
     if layout.detail_mode() == DetailMode::Full {
-        for line in ui::full_path_lines(std::iter::empty(), rows) {
-            output.line(stream, format_args!("{line}"))?;
-        }
-        return Ok(());
+        return render_full_paths(output, stream, std::iter::empty(), rows);
     }
     render_selected_rows(output, rows, stream, selection)
 }

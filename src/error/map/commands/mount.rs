@@ -168,16 +168,17 @@ mod tests {
     fn named_mount_rejections_identify_their_subject_on_one_line() {
         use gat_core::name::{MountName, RemoteName, RouteName};
         let mount = || MountName::from_string("models\nSENTINEL".into());
+        let escaped = r#""models\nSENTINEL""#;
         for (error, subject) in [
-            (MountError::NotFound { name: mount() }, "models"),
-            (MountError::AlreadyExists { name: mount() }, "models"),
+            (MountError::NotFound { name: mount() }, escaped),
+            (MountError::AlreadyExists { name: mount() }, escaped),
             (
                 MountError::WrongScope {
                     name: mount(),
                     requested_scope: gat_core::config::ConfigScope::Project,
                     actual_scope: gat_core::config::ConfigScope::Local,
                 },
-                "models",
+                escaped,
             ),
             (
                 MountError::ExplicitRemoteNotFound {
@@ -198,7 +199,7 @@ mod tests {
         ] {
             let failure = Failure::from(error);
             let rendered = failure.diagnostic().subject().unwrap();
-            assert!(rendered.starts_with(subject), "{rendered}");
+            assert_eq!(rendered, subject);
             assert!(!rendered.contains('\n'));
         }
     }

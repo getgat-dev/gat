@@ -45,13 +45,16 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
                 super::super::repository::unknown_selection_diagnostic(name.as_str())
             }
             SnapshotFailureKind::UnknownDefaultRemote(name) => {
-                super::super::remote_catalog::unknown_default_remote_diagnostic(name)
+                super::super::remote_catalog::unknown_default_remote_diagnostic(name.as_str())
             }
             SnapshotFailureKind::UnknownRouteRemote { route, remote } => {
-                super::super::path_policy::unknown_route_remote_diagnostic(route, remote)
+                super::super::path_policy::unknown_route_remote_diagnostic(
+                    route.as_str(),
+                    remote.as_str(),
+                )
             }
             SnapshotFailureKind::ConflictingRoutes { first, second } => {
-                super::super::repository::route_conflict_diagnostic(first, second)
+                super::super::repository::route_conflict_diagnostic(first.as_str(), second.as_str())
             }
             SnapshotFailureKind::RemoteConfiguration => Diagnostic::new(
                 ErrorCode::InvalidConfig,

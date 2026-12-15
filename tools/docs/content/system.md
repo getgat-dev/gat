@@ -7,9 +7,10 @@ Inspect and maintain <Tooltip tip="Clone-specific bookkeeping, cache data, and G
 | `clean` | Remove disposable state. Explicit purge flags can delete cached objects or temporary files. |
 
 A completed inspection exits with status 0 even when it reports problems.
-Repair exits with status 1 if recovery is unresolved or a newer database
+Repair exits with status 1 if recovery is unresolved or an incompatible database
 schema prevents the repair. An unresolved lock stops `repair all` before
-state, cache and Git repairs. A successful state rebuild may still require
+state, cache and Git repairs. An incompatible database is preserved and
+the other repairs continue. A successful state rebuild may still require
 validation. Run `gat sync --path .` from the repository root to cover all files.
 
 <Warning>
@@ -23,12 +24,14 @@ To remove unneeded stored content using history-based protection, see {{command:
 
 <Accordion title="An interrupted lock update needs recovery">
   Gat reports unresolved lock state and any validated recovery commands.
+  Choose one recovery option. Restoring the backup returns to the previous
+  lock. Promoting the staged lock adopts the new layout.
   `repair all` repairs other domains only after blocking lock problems are resolved.
 
   | Report | Next step |
   | --- | --- |
   | One recovery completed, but other problems remain | Review the remaining findings before continuing. |
-  | Several transactions support the requested recovery | Use `--transaction` with an ID from a suggested command. |
+  | Several transactions support the requested recovery | Use `-o` for full IDs. Replace `TXN_ID` in the suggested command with a matching ID, quoted for your shell. |
   | No transaction supports the requested recovery | Review the findings; a transaction ID alone cannot make the recovery valid. |
 
   A <Tooltip tip="A recorded attempt to change the lock's layout. After an interruption, Gat inspects its saved state before offering recovery.">lock transaction</Tooltip>

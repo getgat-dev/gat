@@ -1,7 +1,7 @@
 //! Clap owns help, suggestions and argument validation. Display them on the
 //! same color-aware streams as reports, after escaping rejected arguments.
 
-use super::{Output, Stream, WriteFailure, terminal};
+use super::{Output, Stream, WriteFailure, flow, terminal};
 use crate::presentation::UserLine;
 use unicode_width::UnicodeWidthStr;
 
@@ -12,7 +12,7 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
         Stream::Stdout
     };
     let width = output.prose_width(stream);
-    let rendered = usage_error(error).render();
+    let rendered = usage_error(error, width).render();
     for line in rendered.ansi().to_string().lines() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
@@ -35,7 +35,7 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
 
 /// Keep Clap's help, suggestions, formatting and routing. Escape the rejected
 /// argument wherever Clap repeats it, including in styled trailing-argument tips.
-fn usage_error(mut error: clap::Error) -> clap::Error {
+fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     for kind in [
         ContextKind::InvalidArg,
@@ -69,18 +69,13 @@ fn usage_error(mut error: clap::Error) -> clap::Error {
                 let values = values
                     .iter()
                     .map(|value| {
-                        if error.kind() == ErrorKind::MissingRequiredArgument
-                            && value.starts_with("<--path ")
+                        if kind == ContextKind::InvalidArg
+                            && error.kind() == ErrorKind::MissingRequiredArgument
+                            && let Some(group) = required_options(value, width)
                         {
-                            if value.contains("--clear-include") {
-                                "at least one change (a path, a filter or a clear option)"
-                                    .to_owned()
-                            } else {
-                                "at least one of --path, --include or --exclude".to_owned()
-                            }
-                        } else {
-                            crate::presentation::sanitize_line(value).into_owned()
+                            return group;
                         }
+                        crate::presentation::sanitize_line(value).into_owned()
                     })
                     .collect();
                 error.insert(kind, ContextValue::Strings(values));
@@ -91,11 +86,60 @@ fn usage_error(mut error: clap::Error) -> clap::Error {
     error
 }
 
+/// Clap supplies a required group as one `<--flag <VALUE>|--other>`
+/// placeholder. Derive the alternatives from that context so new options
+/// cannot drift out of the error message. Leave other placeholders alone.
+fn required_options(value: &str, width: usize) -> Option<String> {
+    let group = value.strip_prefix('<')?.strip_suffix('>')?;
+    if !group.contains('|') {
+        return None;
+    }
+    let options = group
+        .split('|')
+        .map(|arg| arg.split_whitespace().next().unwrap_or_default());
+    if !options.clone().all(|arg| arg.starts_with("--")) {
+        return None;
+    }
+    let requirement = UserLine::compose([
+        UserLine::authored("at least one of "),
+        UserLine::join(options.map(UserLine::identifier), ", "),
+    ]);
+    // Clap indents each missing argument by two columns.
+    Some(
+        flow::lines("", "  ", &requirement, width.saturating_sub(2))
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n  "),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::Cli;
     use clap::Parser;
+
+    #[test]
+    fn missing_options_list_actual_alternatives_and_leave_other_arguments_visible() {
+        for action in ["add", "update"] {
+            let error = Cli::try_parse_from(["gat", "selection", action])
+                .err()
+                .unwrap();
+            let text = usage_error(error, 39).to_string();
+            assert!(text.contains("at least one of"), "{text}");
+            assert!(text.contains("  <NAME>"), "{text}");
+            assert!(!text.contains("<--"), "{text}");
+            for flag in ["--path", "--include", "--exclude"] {
+                assert!(text.contains(flag), "{text}");
+            }
+            for flag in ["--clear-include", "--clear-exclude"] {
+                assert_eq!(text.contains(flag), action == "update", "{text}");
+            }
+            for line in text.lines().skip(1).take_while(|line| !line.is_empty()) {
+                assert!(line.width() <= 39, "{text}");
+            }
+        }
+    }
 
     #[test]
     fn narrow_usage_wraps_between_arguments_on_its_own_stream() {

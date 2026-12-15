@@ -28,19 +28,19 @@ mod transfer_routes;
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
 pub use config::{
     ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue, ConfigSource,
-    config,
+    ResourceAction, config,
 };
 pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
 pub use fetch::{FetchError, FetchOutcome, fetch};
 // Configuration-resource workflows and the Git merge driver are owned by
 // the engine.
 pub use gat_engine::{
-    DefaultRemoteRoute, MatchedRoute, MergeDriverError, MountAddRequest, MountDetails, MountError,
-    MountOutcome, MountRecord, MountRequest, MountRouteBootstrap, MountUpdateRequest,
-    RemoteDefault, RemoteError, RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind,
-    ResourceScopeError, RouteDetails, RouteError, RouteOutcome, RouteRecord, RouteRequest,
-    SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
-    merge_driver, mount, named_selection, remote, route, saved_selection,
+    MergeDriverError, MountAddRequest, MountDetails, MountError, MountOutcome, MountRecord,
+    MountRequest, MountRouteBootstrap, MountUpdateRequest, RemoteDefault, RemoteError,
+    RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind, ResourceScopeError, RouteError,
+    RouteOutcome, RouteRecord, RouteRequest, SavedSelectionError, SelectionDefault,
+    SelectionOutcome, SelectionRecord, SelectionRequest, UndefinedDefault, merge_driver, mount,
+    named_selection, remote, route, saved_selection,
 };
 pub use gc::{
     GcEngineError, GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind,

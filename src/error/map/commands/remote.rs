@@ -18,7 +18,10 @@ impl From<RemoteError> for Failure {
                     "Removal would leave the default remote undefined",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(super::default_removal_hint("gat remote default", chosen_in)),
+                .with_hint(super::default_removal_hint(
+                    "gat remote default --unset",
+                    chosen_in,
+                )),
             ),
             RemoteError::Scope(source) => source.into(),
             RemoteError::ReservedName { name } => Self::expected(

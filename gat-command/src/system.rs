@@ -94,6 +94,30 @@ pub enum GitFact {
     Clean(GitClean),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Complete,
+    IncompatibleSchema,
+    UnresolvedLock,
+}
+
+impl DomainFact {
+    // Both unresolved repairs affect the exit status. Only a blocking lock
+    // makes it unsafe to continue with the other domains.
+    fn completion(&self) -> Completion {
+        match self {
+            Self::Lock(LockFact::Repair(repair)) if !repair.is_complete() => {
+                Completion::UnresolvedLock
+            }
+            Self::State(StateFact::Repair(StateRepair::NewerVersion { .. }))
+            | Self::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion { .. })) => {
+                Completion::IncompatibleSchema
+            }
+            _ => Completion::Complete,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SystemOutcome {
     pub verb: SystemVerb,
@@ -106,21 +130,18 @@ impl SystemOutcome {
     /// requested work, even if an incompatible schema was safely preserved.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.facts.iter().all(|fact| match fact {
-            DomainFact::Lock(LockFact::Repair(repair)) => repair.is_complete(),
-            DomainFact::State(StateFact::Repair(StateRepair::NewerVersion { .. }))
-            | DomainFact::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion { .. })) => false,
-            _ => true,
-        })
+        self.facts
+            .iter()
+            .all(|fact| fact.completion() == Completion::Complete)
     }
 
     #[must_use]
     pub fn skipped_after_lock(&self) -> bool {
-        self.scope == SystemScope::All
-            && matches!(
-                self.facts.as_slice(),
-                [DomainFact::Lock(LockFact::Repair(repair))] if !repair.is_complete()
-            )
+        self.facts.len() < resolve_domains(self.scope).len()
+            && self
+                .facts
+                .last()
+                .is_some_and(|fact| fact.completion() == Completion::UnresolvedLock)
     }
 }
 
@@ -191,29 +212,18 @@ fn repair(
     let maintenance = repo.maintenance();
     let mut facts = Vec::with_capacity(domains.len());
     for &domain in domains {
-        let (fact, complete) = match domain {
+        let fact = match domain {
             Domain::Lock => {
-                let lock = maintenance.repair_lock(&lock_request)?;
-                let complete = lock.is_complete();
-                (DomainFact::Lock(LockFact::Repair(lock)), complete)
+                DomainFact::Lock(LockFact::Repair(maintenance.repair_lock(&lock_request)?))
             }
-            Domain::State => (
-                DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
-                true,
-            ),
-            Domain::Cache => (
-                DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
-                true,
-            ),
-            Domain::Git => (
-                DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
-                true,
-            ),
+            Domain::State => DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
+            Domain::Cache => DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
+            Domain::Git => DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
         };
         task.inc(1);
+        let completion = fact.completion();
         facts.push(fact);
-        // Unresolved lock state blocks repair of every later domain.
-        if !complete {
+        if completion == Completion::UnresolvedLock {
             break;
         }
     }

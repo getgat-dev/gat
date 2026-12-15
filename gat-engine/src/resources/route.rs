@@ -30,28 +30,9 @@ pub enum RouteRequest {
     },
 }
 
+/// The winning route definition and the availability of its destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteRecord {
-    pub name: RouteName,
-    pub path: GatPath,
-    pub remote: RemoteName,
-    pub remote_defined: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DefaultRemoteRoute {
-    Undefined {
-        remote: RemoteName,
-        chosen_in: ConfigScope,
-    },
-    Configured {
-        remote: RemoteName,
-    },
-    Missing,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouteDetails {
     pub name: RouteName,
     pub path: GatPath,
     pub remote: RemoteName,
@@ -59,11 +40,33 @@ pub struct RouteDetails {
     pub scope: ConfigScope,
 }
 
+impl RouteRecord {
+    fn new(
+        layers: &crate::ConfigLayers,
+        name: &RouteName,
+        route: &RouteConfig,
+        scope: ConfigScope,
+    ) -> Self {
+        Self {
+            name: name.clone(),
+            path: route.path.clone(),
+            remote: route.remote.clone(),
+            remote_defined: remote_defined(layers, &route.remote),
+            scope,
+        }
+    }
+
+    pub(super) fn find(layers: &crate::ConfigLayers, name: &RouteName) -> Option<Self> {
+        let (route, scope) = super::resource::definition(layers, |c| c.routes.by_name.get(name))?;
+        Some(Self::new(layers, name, route, scope))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteOutcome {
     List {
         routes: Vec<RouteRecord>,
-        default_remote: DefaultRemoteRoute,
+        default_remote: Option<super::RemoteDefault>,
     },
     Added {
         name: RouteName,
@@ -80,7 +83,7 @@ pub enum RouteOutcome {
         name: RouteName,
         revealed: Option<ConfigScope>,
     },
-    Show(RouteDetails),
+    Show(RouteRecord),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,29 +120,11 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             let layers = repo.load_config_layers()?;
             let routes = super::resource::definitions(&layers, |c| &c.routes.by_name)
                 .into_iter()
-                .map(|(name, (route, _))| RouteRecord {
-                    name: name.clone(),
-                    path: route.path.clone(),
-                    remote: route.remote.clone(),
-                    remote_defined: remote_defined(&layers, &route.remote),
-                })
+                .map(|(name, (route, scope))| RouteRecord::new(&layers, name, route, scope))
                 .collect();
-            let default_remote =
-                match super::resource::definition(&layers, |c| c.remotes.default.as_ref()) {
-                    Some((remote, chosen_in)) if !remote_defined(&layers, remote) => {
-                        DefaultRemoteRoute::Undefined {
-                            remote: remote.clone(),
-                            chosen_in,
-                        }
-                    }
-                    Some((remote, _)) => DefaultRemoteRoute::Configured {
-                        remote: remote.clone(),
-                    },
-                    None => DefaultRemoteRoute::Missing,
-                };
             Ok(RouteOutcome::List {
                 routes,
-                default_remote,
+                default_remote: super::RemoteDefault::effective(&layers),
             })
         }
         RouteRequest::Add {
@@ -244,16 +229,9 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
         }
         RouteRequest::Show { name } => {
             let layers = repo.load_config_layers()?;
-            let (route, scope) =
-                super::resource::definition(&layers, |c| c.routes.by_name.get(&name))
-                    .ok_or_else(|| RouteError::NotFound { name: name.clone() })?;
-            Ok(RouteOutcome::Show(RouteDetails {
-                name,
-                path: route.path.clone(),
-                remote: route.remote.clone(),
-                remote_defined: remote_defined(&layers, &route.remote),
-                scope,
-            }))
+            RouteRecord::find(&layers, &name)
+                .map(RouteOutcome::Show)
+                .ok_or(RouteError::NotFound { name })
         }
     }
 }

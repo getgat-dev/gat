@@ -18,7 +18,7 @@ use gat_core::progress::{
     ProgressSpec, ProgressTask,
 };
 use gat_engine::test_support::repository;
-use gat_engine::{GcError, GcOptions, GcRepositoryFailureKind, Repository};
+use gat_engine::{GcDecision, GcError, GcOptions, GcRepositoryFailureKind, Repository};
 use gat_io::{CacheRoot, LockStore, RemoteClient, RepositoryLayout, object_key_oid};
 
 fn cache_root(repo: &Repository) -> CacheRoot {
@@ -106,7 +106,7 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                     &NoopProgress,
                 )
                 .unwrap();
-            assert_eq!(report.deleted, if full_history { 1 } else { 2 });
+            assert_eq!(report.deleted(), if full_history { 1 } else { 2 });
             for (oid, expected) in [
                 (current_oid, true),
                 (old, full_history),
@@ -161,8 +161,9 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
             history: None,
         };
         let report = repo.garbage_collect(&options, &NoopProgress).unwrap();
-        assert_eq!(report.deleted, 0);
-        assert_eq!(report.uncertain, 1);
+        assert_eq!(report.deleted(), 0);
+        assert_eq!(report.candidates, 1);
+        assert_eq!(report.decision(), GcDecision::ProtectUncertain);
         assert_eq!(
             report.incomplete_repositories,
             [GcRepositoryFailureKind::CloneFailed]
@@ -182,8 +183,8 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         }
         options.unsafe_override = true;
         let report = repo.garbage_collect(&options, &NoopProgress).unwrap();
-        assert_eq!(report.deleted, 1);
-        assert!(report.forced_incomplete_keep_set);
+        assert_eq!(report.deleted(), 1);
+        assert_eq!(report.decision(), GcDecision::DeleteUncertain);
         assert_eq!(
             report.incomplete_repositories,
             [GcRepositoryFailureKind::CloneFailed]
@@ -585,12 +586,14 @@ fn previews_preserve_shallow_history_and_peer_failures_for_each_target() {
                         .unwrap();
                     assert_eq!(report.shallow, shallow);
                     assert_eq!(report.incomplete_repositories.len(), repositories.len());
-                    assert_eq!(
-                        report.forced_incomplete_keep_set,
-                        unsafe_override && (shallow || !repositories.is_empty())
-                    );
-                    assert_eq!(report.deleted, usize::from(shallow && unsafe_override));
-                    assert_eq!(report.uncertain, usize::from(shallow && !unsafe_override));
+                    let decision = match (shallow || !repositories.is_empty(), unsafe_override) {
+                        (false, _) => GcDecision::Delete,
+                        (true, false) => GcDecision::ProtectUncertain,
+                        (true, true) => GcDecision::DeleteUncertain,
+                    };
+                    assert_eq!(report.decision(), decision);
+                    assert_eq!(report.deleted(), usize::from(shallow && unsafe_override));
+                    assert_eq!(report.candidates, usize::from(shallow));
                     assert!(cache_root(&repo).presence().contains(&old));
                     assert!(remote.exists(&object_key_oid(&old)).unwrap());
                 }
@@ -744,7 +747,7 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
         )
         .unwrap();
 
-    assert_eq!(report.deleted, 1);
+    assert_eq!(report.deleted(), 1);
     assert!(remote.exists(&object_key_oid(&first_oid)).unwrap());
     assert!(remote.exists(&object_key_oid(&second_oid)).unwrap());
     assert!(!remote.exists(&object_key_oid(&orphan)).unwrap());

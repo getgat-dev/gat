@@ -264,23 +264,113 @@ fn recovery_result_text(choice: RecoveryChoice) -> UserLine {
     }
 }
 
-fn explicit_recovery_command(txn_id: &str, choice: RecoveryChoice) -> UserLine {
-    let flag = match choice {
-        RecoveryChoice::RestoreBackup => "--restore-backup",
-        RecoveryChoice::PromoteStaged => "--promote-staged",
+fn explicit_recovery_command(transaction: UserLine, choice: RecoveryChoice) -> UserLine {
+    let (purpose, flag) = match choice {
+        RecoveryChoice::RestoreBackup => ("To restore the previous lock, run ", "--restore-backup"),
+        RecoveryChoice::PromoteStaged => ("To adopt the staged lock, run ", "--promote-staged"),
     };
     UserLine::compose([
-        UserLine::authored("Run "),
+        UserLine::authored(purpose),
         UserLine::compose([
             UserLine::authored("`gat system repair lock "),
             UserLine::authored(flag),
-            UserLine::authored(" --transaction "),
-            UserLine::identifier(txn_id),
+            UserLine::authored(" --transaction"),
+            transaction,
             UserLine::authored("`"),
         ])
         .unbroken(),
-        UserLine::authored(" to recover it."),
+        UserLine::authored("."),
     ])
+}
+
+/// Directory names are untrusted, even when they match a validated record.
+/// Offer a concrete command only for a single shell-safe transaction ID.
+#[derive(Default)]
+enum RecoveryTarget {
+    #[default]
+    None,
+    Single(String),
+    Prompt,
+}
+
+impl RecoveryTarget {
+    fn record(&mut self, id: &str) {
+        *self = if matches!(self, Self::None)
+            && !id.is_empty()
+            && !id.starts_with('-')
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            Self::Single(id.to_owned())
+        } else {
+            Self::Prompt
+        };
+    }
+
+    fn command(self, choice: RecoveryChoice) -> Option<UserLine> {
+        let transaction = match self {
+            Self::None => return None,
+            Self::Single(id) => UserLine::with_identifier(" ", &id, ""),
+            Self::Prompt => UserLine::authored("=TXN_ID"),
+        };
+        Some(explicit_recovery_command(transaction, choice))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LockView {
+    Inspect,
+    Repair,
+}
+
+/// Keep one command per supported action, even for long lists of transactions.
+/// A validated choice takes priority over restoring a committed lock.
+#[derive(Default)]
+struct LockGuidance {
+    backup: RecoveryTarget,
+    staged: RecoveryTarget,
+    corrupt: bool,
+    malformed: bool,
+}
+
+impl LockGuidance {
+    fn lines(self, view: LockView, invalid: bool) -> Vec<UserLine> {
+        let mut lines = Vec::new();
+        let backup = !matches!(self.backup, RecoveryTarget::None);
+        let staged = !matches!(self.staged, RecoveryTarget::None);
+        if backup || staged {
+            match view {
+                LockView::Inspect => lines.push(lock_recovery_guidance()),
+                LockView::Repair => {
+                    if backup && staged {
+                        lines.push(UserLine::authored("Choose only one recovery option."));
+                    }
+                    if matches!(self.backup, RecoveryTarget::Prompt)
+                        || matches!(self.staged, RecoveryTarget::Prompt)
+                    {
+                        lines.push(UserLine::authored(
+                            "Replace TXN_ID with a matching transaction ID, quoted for your shell. Use `-o` to see all IDs.",
+                        ));
+                    }
+                    lines.extend(self.backup.command(RecoveryChoice::RestoreBackup));
+                    lines.extend(self.staged.command(RecoveryChoice::PromoteStaged));
+                }
+            }
+        } else if self.corrupt {
+            lines.push(unrecoverable_lock_guidance());
+        } else if invalid {
+            lines.push(UserLine::authored(
+                "Restore gat.lock from a trusted version-control revision before retrying.",
+            ));
+        }
+        if self.malformed {
+            lines.push(UserLine::authored(
+                "Keep malformed transaction directories intact for manual review.",
+            ));
+        }
+        lines
+    }
 }
 
 fn lock_recovery_guidance() -> UserLine {
@@ -292,10 +382,7 @@ fn lock_recovery_guidance() -> UserLine {
 /// transaction into disposable scratch.
 fn unrecoverable_lock_guidance() -> UserLine {
     UserLine::compose([
-        UserLine::authored(
-            "Neither recovery candidate is usable: restore gat.lock from a trusted \
-             version-control revision, then run ",
-        ),
+        UserLine::authored("Restore gat.lock from a trusted version-control revision, then run "),
         UserLine::command("gat system clean lock"),
         UserLine::authored("."),
     ])
@@ -322,7 +409,7 @@ fn unrecoverable_candidates_line(backup: CandidateOutcome, staged: CandidateOutc
 
 fn render_lock(fact: LockFact) -> (SystemGroup, Vec<UserLine>) {
     match fact {
-        LockFact::Inspect(state) => render_lock_inspect(state),
+        LockFact::Inspect(state) => render_lock_state(state, LockView::Inspect),
         LockFact::Repair(repair) => render_lock_repair(repair),
         LockFact::Clean(clean) => render_lock_clean(&clean),
     }
@@ -375,76 +462,95 @@ fn live_lock_row(live: LiveLockState) -> Option<SystemRow> {
     }
 }
 
-fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
-    let LockState { live, transactions } = state;
-    let mut rows = Vec::new();
-    let mut footer = Vec::new();
-
-    let invalid = matches!(live, LiveLockState::Invalid { .. });
-    if let Some(row) = live_lock_row(live) {
-        rows.push(row);
-    }
-    for txn in transactions {
-        let TransactionState { id, kind, .. } = txn;
-        match kind {
-            TransactionKind::ScratchOnly => {
-                rows.push(SystemRow::new(
-                    SystemStatus::Warning,
-                    UserLine::with_identifier("txn ", &id, ""),
-                    "scratch",
-                    RowDetail::authored("incomplete transaction scratch remains"),
-                ));
-            }
-            TransactionKind::Malformed { reason } => {
-                let problem = problem::transaction_malformed_problem(reason);
-                rows.push(SystemRow::new(
-                    SystemStatus::Error,
-                    UserLine::with_identifier("txn ", &id, ""),
-                    "malformed",
-                    RowDetail::from(problem),
-                ));
-            }
-            TransactionKind::Prepared(prepared) => match prepared.status {
-                PreparedTxnStatus::CleanablePrepared | PreparedTxnStatus::CompletedNotCleaned => {
-                    rows.push(SystemRow::new(
-                        SystemStatus::Warning,
-                        UserLine::with_identifier("txn ", &id, ""),
-                        "completed",
-                        RowDetail::authored("completed, scratch not yet cleaned"),
-                    ));
-                }
-                PreparedTxnStatus::CorruptRecoveryState => {
-                    rows.push(SystemRow::new(
-                        SystemStatus::Error,
-                        UserLine::with_identifier("txn ", &id, ""),
-                        "unrecoverable",
-                        RowDetail::message(unrecoverable_candidates_line(
-                            prepared.backup.outcome,
-                            prepared.staged.outcome,
-                        )),
-                    ));
-                    footer.push(unrecoverable_lock_guidance());
-                }
-                PreparedTxnStatus::RecoveryRequired | PreparedTxnStatus::AmbiguousRecovery => {
-                    rows.push(SystemRow::new(
-                        SystemStatus::Warning,
-                        UserLine::with_identifier("txn ", &id, ""),
-                        "interrupted",
-                        RowDetail::authored("interrupted reshape requires recovery"),
-                    ));
-                    footer.push(lock_recovery_guidance());
-                }
-            },
+fn transaction_row(txn: TransactionState, guidance: &mut LockGuidance) -> SystemRow {
+    let TransactionState { id, kind } = txn;
+    let label = UserLine::with_identifier("txn ", &id, "");
+    let (status, annotation, detail) = match kind {
+        TransactionKind::ScratchOnly => (
+            SystemStatus::Warning,
+            "scratch",
+            RowDetail::authored("incomplete transaction scratch remains"),
+        ),
+        TransactionKind::Malformed { reason } => {
+            guidance.malformed = true;
+            (
+                SystemStatus::Error,
+                "malformed",
+                RowDetail::from(problem::transaction_malformed_problem(reason)),
+            )
         }
-    }
-    if footer.contains(&lock_recovery_guidance()) {
-        // Resolve validated choices before suggesting a generic restoration.
-        footer.retain(|hint| hint == &lock_recovery_guidance());
-    } else if invalid && footer.is_empty() {
-        footer.push(UserLine::authored(
-            "Restore gat.lock from a trusted version-control revision before retrying.",
-        ));
-    }
+        TransactionKind::Prepared(prepared) => match prepared.status {
+            PreparedTxnStatus::CleanablePrepared => (
+                SystemStatus::Warning,
+                "scratch",
+                RowDetail::authored("disposable transaction scratch remains"),
+            ),
+            PreparedTxnStatus::CompletedNotCleaned => (
+                SystemStatus::Warning,
+                "completed",
+                RowDetail::authored("completed, scratch not yet cleaned"),
+            ),
+            PreparedTxnStatus::RecoveryRequired
+            | PreparedTxnStatus::AmbiguousRecovery
+            | PreparedTxnStatus::CorruptRecoveryState => {
+                let backup = prepared.backup.is_valid();
+                let staged = prepared.staged.is_valid();
+                if backup {
+                    guidance.backup.record(&id);
+                }
+                if staged {
+                    guidance.staged.record(&id);
+                }
+                match (backup, staged) {
+                    (true, true) => (
+                        SystemStatus::Warning,
+                        "both valid",
+                        RowDetail::authored(
+                            "interrupted reshape has a valid backup and staged lock",
+                        ),
+                    ),
+                    (true, false) => (
+                        SystemStatus::Warning,
+                        "backup valid",
+                        RowDetail::authored("only the backup can recover this interrupted reshape"),
+                    ),
+                    (false, true) => (
+                        SystemStatus::Warning,
+                        "staged valid",
+                        RowDetail::authored(
+                            "only the staged lock can recover this interrupted reshape",
+                        ),
+                    ),
+                    (false, false) => {
+                        guidance.corrupt = true;
+                        (
+                            SystemStatus::Error,
+                            "unrecoverable",
+                            RowDetail::message(unrecoverable_candidates_line(
+                                prepared.backup.outcome,
+                                prepared.staged.outcome,
+                            )),
+                        )
+                    }
+                }
+            }
+        },
+    };
+    SystemRow::new(status, label, annotation, detail)
+}
+
+fn render_lock_state(state: LockState, view: LockView) -> (SystemGroup, Vec<UserLine>) {
+    let LockState { live, transactions } = state;
+    let invalid = matches!(live, LiveLockState::Invalid { .. });
+    let mut guidance = LockGuidance::default();
+    let mut rows: Vec<_> = live_lock_row(live)
+        .into_iter()
+        .chain(
+            transactions
+                .into_iter()
+                .map(|txn| transaction_row(txn, &mut guidance)),
+        )
+        .collect();
     if rows.is_empty() {
         rows.push(SystemRow::new(
             SystemStatus::Success,
@@ -453,7 +559,10 @@ fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
             RowDetail::authored("no lock present"),
         ));
     }
-    (SystemGroup::new("Lock", rows), footer)
+    (
+        SystemGroup::new("Lock", rows),
+        guidance.lines(view, invalid),
+    )
 }
 
 fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
@@ -496,34 +605,36 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
             },
             Vec::new(),
         ),
-        LockRepair::Recovered { choice, state, .. } => {
-            let mut group = SystemGroup {
-                hints: vec![UserLine::run_hint(
+        LockRepair::Recovered {
+            txn_id,
+            choice,
+            state,
+        } => {
+            let mut group = SystemGroup::new(
+                "Lock",
+                vec![SystemRow::new(
+                    SystemStatus::Success,
+                    UserLine::with_identifier("txn ", &txn_id, ""),
+                    recovery_result_text(choice),
+                    RowDetail::message(recovery_result_text(choice)),
+                )],
+            );
+            let footer = if complete {
+                group.hints.push(UserLine::run_hint(
                     "gat system clean lock",
                     " to remove the now-completed transaction scratch.",
-                )],
-                ..SystemGroup::new(
-                    "Lock",
-                    vec![SystemRow::new(
-                        SystemStatus::Success,
-                        UserLine::authored("recovery"),
-                        "recovered",
-                        RowDetail::message(recovery_result_text(choice)),
-                    )],
-                )
-            };
-            let footer = if complete {
+                ));
                 Vec::new()
             } else {
-                let (remaining, choices) = render_lock_recovery(state);
+                let (remaining, choices) = render_lock_state(state, LockView::Repair);
                 group.rows.extend(remaining.rows);
                 choices
             };
             (group, footer)
         }
-        LockRepair::Unresolved { state } => render_lock_recovery(state),
+        LockRepair::Unresolved { state } => render_lock_state(state, LockView::Repair),
         LockRepair::RecoveryNotSelected { state, reason } => {
-            let (mut group, choices) = render_lock_recovery(state);
+            let (mut group, choices) = render_lock_state(state, LockView::Repair);
             let (annotation, detail) = match reason {
                 gat_command::RecoverySelectionFailure::NoMatch => (
                     "unavailable",
@@ -533,7 +644,7 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
                     "ambiguous",
                     RowDetail::message(UserLine::compose([
                         UserLine::authored(
-                            "multiple transactions support the requested recovery choice; select one with ",
+                            "multiple transactions support this recovery. Select one with ",
                         ),
                         UserLine::command("--transaction"),
                     ])),
@@ -548,49 +659,6 @@ fn render_lock_repair(repair: LockRepair) -> (SystemGroup, Vec<UserLine>) {
             (group, choices)
         }
     }
-}
-
-/// Keep the complete inspection alongside recovery options: malformed or
-/// unrelated transactions must not disappear when another has a valid candidate.
-/// The inspection's own footer is replaced, not kept: it points back at
-/// `gat system repair lock`, which is the command being reported on.
-fn render_lock_recovery(state: LockState) -> (SystemGroup, Vec<UserLine>) {
-    let mut choices = Vec::new();
-    for txn in &state.transactions {
-        let TransactionKind::Prepared(prepared) = &txn.kind else {
-            continue;
-        };
-        match prepared.status {
-            PreparedTxnStatus::CleanablePrepared | PreparedTxnStatus::CompletedNotCleaned => {
-                continue;
-            }
-            PreparedTxnStatus::CorruptRecoveryState => {
-                continue;
-            }
-            PreparedTxnStatus::RecoveryRequired | PreparedTxnStatus::AmbiguousRecovery => {}
-        }
-        if matches!(prepared.backup.outcome, CandidateOutcome::Valid { .. }) {
-            choices.push(explicit_recovery_command(
-                &txn.id,
-                RecoveryChoice::RestoreBackup,
-            ));
-        }
-        if matches!(prepared.staged.outcome, CandidateOutcome::Valid { .. }) {
-            choices.push(explicit_recovery_command(
-                &txn.id,
-                RecoveryChoice::PromoteStaged,
-            ));
-        }
-    }
-    let (group, guidance) = render_lock_inspect(state);
-    if choices.is_empty() {
-        choices.extend(
-            guidance
-                .into_iter()
-                .filter(|hint| hint != &lock_recovery_guidance()),
-        );
-    }
-    (group, choices)
 }
 
 fn render_lock_clean(clean: &LockClean) -> (SystemGroup, Vec<UserLine>) {
@@ -1084,7 +1152,11 @@ fn render_git_inspect(inspect: &GitInspect) -> (SystemGroup, Vec<UserLine>) {
     let (status, annotation, detail) = match inspect {
         GitInspect::Unmanaged => UNMANAGED,
         GitInspect::Current => (SystemStatus::Success, "current", "current"),
-        GitInspect::Stale => (SystemStatus::Warning, "stale", "stale, will be reconciled"),
+        GitInspect::Stale => (
+            SystemStatus::Warning,
+            "stale",
+            "managed block is out of date",
+        ),
         GitInspect::PresentButUnvalidated => (
             SystemStatus::Warning,
             "unvalidated",
@@ -1096,7 +1168,14 @@ fn render_git_inspect(inspect: &GitInspect) -> (SystemGroup, Vec<UserLine>) {
             "could not determine the expected managed block",
         ),
     };
-    git_group(status, annotation, detail)
+    let (group, mut footer) = git_group(status, annotation, detail);
+    if matches!(inspect, GitInspect::Stale) {
+        footer.push(UserLine::run_hint(
+            "gat system repair git",
+            " to update the managed .gitignore block.",
+        ));
+    }
+    (group, footer)
 }
 
 fn render_git_repair(repair: &GitRepair) -> (SystemGroup, Vec<UserLine>) {
@@ -1220,7 +1299,7 @@ mod tests {
             ),
             (
                 gat_command::RecoverySelectionFailure::Ambiguous,
-                "recovery: multiple transactions support the requested recovery choice; select one with `--transaction`",
+                "recovery: multiple transactions support this recovery. Select one with `--transaction`",
             ),
         ] {
             let (group, _) = render_lock_repair(LockRepair::RecoveryNotSelected {
@@ -1237,12 +1316,13 @@ mod tests {
 
     #[test]
     fn explicit_recovery_commands_are_atomic_across_dynamic_fragments() {
-        let line = explicit_recovery_command("txn-123", RecoveryChoice::RestoreBackup);
-        let command = "`gat system repair lock --restore-backup --transaction txn-123`";
+        let mut target = RecoveryTarget::None;
+        target.record("txn-123");
+        let line = target.command(RecoveryChoice::RestoreBackup).unwrap();
+        let command = "`gat system repair lock --restore-backup --transaction txn-123`.";
         assert!(line.wrapping_words().any(|word| word == command));
         let rendered = super::super::flow::wrap("", "", &line, 40);
         assert!(rendered.lines().any(|line| line == command));
-        assert!(rendered.ends_with("to recover it."));
     }
 
     #[test]
@@ -1335,13 +1415,119 @@ mod tests {
         }
     }
 
+    fn prepared_transaction(id: &str, status: PreparedTxnStatus) -> TransactionState {
+        let valid = || CandidateOutcome::Valid {
+            shard_levels: gat_core::lock::LockShardLevels::FLAT,
+            entries: 1,
+        };
+        let mut txn = corrupt_transaction();
+        txn.id = id.to_owned();
+        let TransactionKind::Prepared(prepared) = &mut txn.kind else {
+            unreachable!()
+        };
+        prepared.status = status;
+        if status != PreparedTxnStatus::CleanablePrepared {
+            prepared.backup.outcome = valid();
+        }
+        prepared.staged.outcome = valid();
+        txn
+    }
+
+    #[test]
+    fn disposable_prepared_scratch_is_not_reported_as_a_completed_reshape() {
+        let mut guidance = LockGuidance::default();
+        let row = transaction_row(
+            prepared_transaction("txn", PreparedTxnStatus::CleanablePrepared),
+            &mut guidance,
+        );
+        assert_eq!(row.metadata(DetailMode::Compact).as_str(), "scratch");
+        assert!(!row.detail.line().as_str().contains("completed"));
+        assert!(guidance.lines(LockView::Inspect, false).is_empty());
+    }
+
+    #[test]
+    fn validated_choices_take_precedence_over_generic_restoration_in_either_order() {
+        for reverse in [false, true] {
+            for view in [LockView::Inspect, LockView::Repair] {
+                let mut state = corrupt_lock_state();
+                state.transactions.push(prepared_transaction(
+                    "123-456",
+                    PreparedTxnStatus::AmbiguousRecovery,
+                ));
+                if reverse {
+                    state.transactions.reverse();
+                }
+                let (group, lines) = render_lock_state(state, view);
+                assert_eq!(group.status(), SystemStatus::Error);
+                assert!(
+                    group
+                        .explanations()
+                        .any(|line| line.as_str().contains("no usable recovery candidate"))
+                );
+                let text = lines
+                    .iter()
+                    .map(UserLine::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(!text.contains("trusted version-control revision"), "{text}");
+                match view {
+                    LockView::Inspect => assert_eq!(lines, [lock_recovery_guidance()]),
+                    LockView::Repair => {
+                        assert!(text.contains("Choose only one recovery option."), "{text}");
+                        assert!(
+                            text.contains("--restore-backup --transaction 123-456"),
+                            "{text}"
+                        );
+                        assert!(
+                            text.contains("--promote-staged --transaction 123-456"),
+                            "{text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_guidance_is_bounded_and_never_uses_untrusted_ids_as_shell_syntax() {
+        for ids in [
+            vec!["x$(command)".to_owned()],
+            vec!["--help".to_owned()],
+            vec!["with spaces".to_owned()],
+            (0..100).map(|id| format!("txn-{id}")).collect(),
+        ] {
+            let transactions = ids
+                .iter()
+                .map(|id| prepared_transaction(id, PreparedTxnStatus::AmbiguousRecovery))
+                .collect();
+            let (group, lines) = render_lock_state(
+                LockState {
+                    live: LiveLockState::Missing,
+                    transactions,
+                },
+                LockView::Repair,
+            );
+            assert_eq!(group.rows.len(), ids.len());
+            assert_eq!(group.rows[0].label.as_str(), format!("txn {}", ids[0]));
+            let text = lines
+                .iter()
+                .map(UserLine::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("quoted for your shell"), "{text}");
+            assert_eq!(text.matches("--transaction=TXN_ID").count(), 2);
+            assert_eq!(text.matches("gat system repair lock").count(), 2);
+            assert!(!text.contains(&ids[0]), "{text}");
+        }
+    }
+
     /// An interrupted reshape whose backup and staged candidates are both
     /// unusable cannot be recovered by `gat system repair lock`; inspect and
     /// repair both name why and give the step that does work.
     #[test]
     fn unrecoverable_reshape_names_its_candidates_and_an_actionable_next_step() {
         let guidance = unrecoverable_lock_guidance();
-        let (group, footer) = render_lock_inspect(corrupt_lock_state());
+        let (group, footer) = render_lock_state(corrupt_lock_state(), LockView::Inspect);
         assert_eq!(group.status(), SystemStatus::Error);
         assert!(group.explanations().any(|line| line.as_str()
             == "txn txn-corrupt: interrupted reshape has no usable recovery candidate \

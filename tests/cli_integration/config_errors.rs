@@ -129,6 +129,65 @@ fn missing_default_references_are_named_across_commands() {
 }
 
 #[test]
+fn dangling_defaults_stay_inspectable_and_identify_the_scope_to_fix() {
+    for kind in ["remote", "selection"] {
+        let repo = init_repo();
+        let definition = if kind == "remote" {
+            "{url: '${UNEXPANDED_URL}'}"
+        } else {
+            "{}"
+        };
+        repo.write("gat.yaml", format!("{kind}s:\n  existing: {definition}\n"));
+        repo.write(".gat/gat.yaml", format!("{kind}s:\n  default: absent\n"));
+        for action in ["list", "default"] {
+            let result = gat(repo.path(), &[kind, action]);
+            assert!(result.status.success(), "{}", stderr(&result));
+            let text = stdout(&result);
+            assert!(text.starts_with('!'), "{text}");
+            assert!(text.contains("\"absent\""), "{text}");
+            assert!(
+                text.contains(&format!("gat {kind} default --unset --local")),
+                "{text}"
+            );
+            if action == "list" {
+                assert!(text.contains("\"existing\""), "{text}");
+                assert!(!text.contains("[default]"), "{text}");
+            }
+        }
+        let result = gat(repo.path(), &[kind, "default", "--unset", "--local"]);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(stdout(&result).contains("none"));
+    }
+}
+
+#[test]
+fn mount_show_reports_the_undefined_destination_and_its_repair_scope() {
+    let repo = init_repo();
+    repo.write(
+        "gat.yaml",
+        "mounts:\n  models:\n    url: 'source'\n    target: data\n",
+    );
+    for (config, command) in [
+        (
+            "remotes:\n  default: absent\n",
+            "gat remote default --unset --local",
+        ),
+        (
+            "routes:\n  local-rule:\n    path: data\n    remote: absent\n",
+            "gat route update <name> --remote <remote> --local",
+        ),
+    ] {
+        repo.write(".gat/gat.yaml", config);
+        let result = gat(repo.path(), &["mount", "show", "models"]);
+        assert!(result.status.success(), "{}", stderr(&result));
+        let text = stdout(&result);
+        assert!(text.starts_with("! Mount: \"models\""), "{text}");
+        assert!(text.contains("\"absent\""), "{text}");
+        assert!(text.contains(command), "{text}");
+    }
+}
+
+#[test]
 fn config_lists_distinguish_zero_values_empty_strings_and_literal_markers() {
     let repo = init_repo();
     for (argument, expected) in [

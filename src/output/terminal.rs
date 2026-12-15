@@ -258,10 +258,21 @@ pub fn status_heading(
     summary: &UserLine,
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
-    let prefix = format!("{} {}: ", status.symbol(), label.as_str());
+    // Neutral headings have no status marker. Only list rows reserve a
+    // blank column so their labels align with marked neighbors.
+    let marker = if status == Status::Neutral {
+        String::new()
+    } else {
+        format!("{} ", status.symbol())
+    };
+    let prefix = format!("{marker}{}: ", label.as_str());
     if prefix.width() >= width {
         let title = UserLine::compose([label.clone(), UserLine::authored(":")]);
-        status_group(output, stream, status, &title)?;
+        if status == Status::Neutral {
+            group_title(output, stream, &title)?;
+        } else {
+            status_group(output, stream, status, &title)?;
+        }
         if summary.wrapping_words().next().is_some() {
             paragraph(output, stream, summary, 2, Emphasis::Normal)?;
         }
@@ -272,8 +283,8 @@ pub fn status_heading(
             output.line(
                 stream,
                 format_args!(
-                    "{} {BOLD}{}{BOLD:#}:{}{}",
-                    status.styled(),
+                    "{0}{marker}{0:#}{BOLD}{1}{BOLD:#}:{2}{3}",
+                    status.style(),
                     label.as_str(),
                     body_gap(&line),
                     line.body
@@ -402,10 +413,21 @@ impl RowColumns {
     ) -> Self {
         let mut label = 0;
         let mut detail = 0;
+        let mut longest = 0;
         for item in items.clone() {
+            let name = item.path.as_str().width();
+            longest = longest.max(name);
             if let Some(text) = item.metadata.filter(|text| !text.as_str().is_empty()) {
-                label = label.max(item.path.as_str().width());
-                detail = detail.max(text.as_str().width());
+                let size = text.as_str().width();
+                // Stacked details must not push the other columns apart.
+                if total.is_some_and(|width| {
+                    STATUS_PREFIX_COLUMNS + name <= width
+                        && STATUS_PREFIX_COLUMNS + name + COLUMN_GAP + size > width
+                }) {
+                    continue;
+                }
+                label = label.max(name);
+                detail = detail.max(size);
             }
         }
         let mut layout = Self {
@@ -422,40 +444,45 @@ impl RowColumns {
                         .min(available / 3)
                         .min(super::layout::RESERVED_METADATA_COLUMNS),
             );
+            // Only a label too wide even on its own can be shortened.
+            if longest <= width.saturating_sub(STATUS_PREFIX_COLUMNS) {
+                return layout;
+            }
             let mut seen = std::collections::BTreeMap::new();
             for item in items {
                 let name = item.path.as_str();
-                let shown = layout.label_for(&item);
-                if let Some(previous) = seen.insert(shown.clone(), name)
-                    && previous != name
+                let (shown, _) = layout.place(&item);
+                let entry = seen.entry(shown);
+                if let std::collections::btree_map::Entry::Occupied(previous) = &entry
+                    && *previous.get() != name
                 {
-                    layout.collisions.insert(shown.into_owned());
+                    layout.collisions.insert(previous.key().to_string());
                 }
+                entry.or_insert(name);
             }
         }
         layout
     }
 
-    fn inline(&self, detail: &UserLine) -> bool {
-        self.total.is_none_or(|width| {
-            STATUS_PREFIX_COLUMNS + self.label + COLUMN_GAP + detail.as_str().width() <= width
-        })
-    }
-
-    fn label_for<'a>(&self, item: &ListItem<'a>) -> Cow<'a, str> {
+    /// Return the visible label and whether the detail fits beside it.
+    fn place<'a>(&self, item: &ListItem<'a>) -> (Cow<'a, str>, bool) {
         let name = item.path.as_str();
         let Some(width) = self.total else {
-            return Cow::Borrowed(name);
+            return (Cow::Borrowed(name), true);
         };
-        let limit = if item
-            .metadata
-            .is_some_and(|detail| !detail.as_str().is_empty() && self.inline(detail))
-        {
-            self.label
+        let available = width.saturating_sub(STATUS_PREFIX_COLUMNS);
+        let size = name.width();
+        let inline = (size <= self.label || size > available)
+            && item.metadata.is_some_and(|text| {
+                !text.as_str().is_empty()
+                    && self.label + COLUMN_GAP + text.as_str().width() <= available
+            });
+        let shown = if size <= available {
+            Cow::Borrowed(name)
         } else {
-            width.saturating_sub(STATUS_PREFIX_COLUMNS)
+            middle_elide(name, if inline { self.label } else { available })
         };
-        middle_elide(name, limit)
+        (shown, inline)
     }
 
     fn render(&self, item: &ListItem<'_>) -> String {
@@ -465,24 +492,24 @@ impl RowColumns {
             return ".".repeat(width);
         }
         let status = item.status.styled();
-        let label = self.label_for(item);
+        let (label, inline) = self.place(item);
         let mut line = format!("{status}  ");
         let expand = self.collisions.contains(label.as_ref());
         if let Some(width) = self.total
             && expand
         {
-            append_wrapped(&mut line, item.path.as_str(), width, STATUS_PREFIX_COLUMNS);
+            append_wrapped(&mut line, item.path, width, STATUS_PREFIX_COLUMNS);
         } else {
             line.push_str(&label);
         }
         if let Some(detail) = item.metadata.filter(|text| !text.as_str().is_empty()) {
             if let Some(width) = self.total
-                && (expand || !self.inline(detail))
+                && (expand || !inline)
             {
                 let indent = (STATUS_PREFIX_COLUMNS + COLUMN_GAP).min(width - 2);
                 line.push('\n');
                 line.push_str(&" ".repeat(indent));
-                append_wrapped(&mut line, detail.as_str(), width, indent);
+                append_wrapped(&mut line, detail, width, indent);
             } else {
                 line.push_str(&" ".repeat(self.label.saturating_sub(label.width()) + COLUMN_GAP));
                 line.push_str(detail.as_str());
@@ -492,33 +519,26 @@ impl RowColumns {
     }
 }
 
-/// Wrap long details on spaces where possible, splitting a single long token
-/// only between graphemes. Keep continuation lines inside the same row.
-fn append_wrapped(line: &mut String, mut text: &str, width: usize, indent: usize) {
+/// Reuse prose placement so an identity keeps its internal whitespace and
+/// a word that exactly fills a line leaves no stray separator. Only split
+/// oversized words, and only between graphemes.
+fn append_wrapped(line: &mut String, text: &UserLine, width: usize, indent: usize) {
     let available = width - indent;
-    while !text.is_empty() {
+    let continuation = format!("\n{}", " ".repeat(indent));
+    for (index, placed) in flow::lines("", "", text, available).enumerate() {
+        if index != 0 {
+            line.push_str(&continuation);
+        }
         let mut used = 0;
-        let mut end = 0;
-        let mut space = None;
-        for grapheme in text.graphemes(true) {
-            used += grapheme.width();
-            if used > available && end > 0 {
-                break;
+        for grapheme in placed.body.graphemes(true) {
+            let size = grapheme.width();
+            if used > 0 && used + size > available {
+                line.push_str(&continuation);
+                used = 0;
             }
-            end += grapheme.len();
-            if grapheme == " " {
-                space = Some(end);
-            }
+            line.push_str(grapheme);
+            used += size;
         }
-        if end == text.len() {
-            line.push_str(text);
-            break;
-        }
-        let split = space.unwrap_or(end);
-        line.push_str(text[..split].strip_suffix(' ').unwrap_or(&text[..split]));
-        line.push('\n');
-        line.push_str(&" ".repeat(indent));
-        text = &text[split..];
     }
 }
 
@@ -562,14 +582,16 @@ pub fn list_items<'a>(
 
 /// Full reports have no width cap. Only labels with details participate
 /// in alignment, so measure their escaped widths without retaining rows.
-pub(super) fn full_path_lines<'a>(
+pub(super) fn full_lines<'a>(
     aligned_paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
+    other_labels: impl Iterator<Item = UserLine>,
     rows: impl Iterator<Item = super::rows::ListRow>,
 ) -> impl Iterator<Item = String> {
     let layout = RowColumns {
         total: None,
         label: aligned_paths
             .map(|path| crate::presentation::display_identity(path.as_str()).width())
+            .chain(other_labels.map(|label| label.as_str().width()))
             .max()
             .unwrap_or(0),
         collisions: Default::default(),
@@ -677,6 +699,23 @@ mod tests {
         output.set_full_output(full);
         render(&mut output);
         plain(&String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn neutral_headings_start_at_the_margin_even_when_stacked() {
+        for width in [10, 40] {
+            let text = capture(width, false, |output| {
+                status_heading(
+                    output,
+                    Stream::Stdout,
+                    Status::Neutral,
+                    &UserLine::authored("Results"),
+                    &UserLine::authored("none selected"),
+                )
+                .unwrap();
+            });
+            assert!(text.starts_with("Results:"), "{text}");
+        }
     }
 
     #[test]
@@ -925,6 +964,32 @@ mod tests {
     }
 
     #[test]
+    fn stack_before_shortening_a_label_that_fits_on_its_own() {
+        let path = UserLine::identifier("training/run-012/model.bin");
+        let label = UserLine::identifier("b.bin");
+        let detail = UserLine::authored("uncached");
+        let items = [
+            ListItem::with_metadata(Status::Warning, &path, &detail),
+            ListItem::with_metadata(Status::Warning, &label, &detail),
+        ];
+        let lines: Vec<_> = super::list_items(items.into_iter(), Some(32))
+            .map(|line| plain(&line))
+            .collect();
+        assert_eq!(lines[0], "!  training/run-012/model.bin\n     uncached");
+        assert_eq!(lines[1], "!  b.bin  uncached");
+    }
+
+    #[test]
+    fn stacked_details_keep_exact_fits_and_significant_spaces() {
+        let mut text = String::new();
+        append_wrapped(&mut text, &UserLine::authored("12345678 next word"), 10, 2);
+        assert_eq!(text, "12345678\n  next\n  word");
+        text.clear();
+        append_wrapped(&mut text, &UserLine::identifier("abc  de  fg"), 10, 2);
+        assert_eq!(text.replace("\n  ", ""), "abc  de  fg");
+    }
+
+    #[test]
     fn rows_without_details_do_not_take_space_from_other_rows_metadata() {
         let short = UserLine::authored("origin");
         let long = UserLine::identifier(&"label".repeat(30));
@@ -998,7 +1063,7 @@ mod tests {
             projected.set(projected.get() + 1);
             crate::output::rows::ListRow::new(Status::Success, UserLine::gat_path(&path))
         });
-        let mut lines = super::full_path_lines(std::iter::empty(), rows);
+        let mut lines = super::full_lines(std::iter::empty(), std::iter::empty(), rows);
         assert_eq!(projected.get(), 0);
         assert!(lines.next().is_some());
         assert_eq!(projected.get(), 1);

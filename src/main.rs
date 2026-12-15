@@ -117,13 +117,20 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
     if let Some(code) = interrupts.exit_code() {
         // Command work has returned, including all owned cleanup. Preserve real
         // errors but never report a successful outcome after interruption.
-        if let Err(ProcessFailure::Command(failure)) = result
-            && failure.diagnostic().code() != gat::error::ErrorCode::Interrupted
-        {
-            let _ = error_output::render(output, failure.diagnostic());
-        }
+        let details: &[_] = match &result {
+            Err(ProcessFailure::Command(failure)) => {
+                let diagnostic = failure.diagnostic();
+                if diagnostic.code() == gat::error::ErrorCode::Interrupted {
+                    diagnostic.detail_lines()
+                } else {
+                    let _ = error_output::render(output, diagnostic);
+                    &[]
+                }
+            }
+            _ => &[],
+        };
         if !git_entrypoint {
-            let _ = output::render::interrupted(output);
+            let _ = output::render::interrupted(output, details);
         }
         return Ok(code);
     }

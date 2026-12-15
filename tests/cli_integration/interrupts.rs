@@ -10,11 +10,11 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
     repo.write("asset.bin", "payload");
     assert_ok(&gat(repo.path(), &["add", "asset.bin"]), "add asset");
     commit_all(repo.path(), "asset");
-    // Pushes stop at HEAD without changing local content. Run the hook last,
-    // since its fixture deliberately removes the local object and worktree file.
+    // Push stops at HEAD. Sync and the hook need a missing local object.
     for (args, signal, code, hook) in [
         (vec!["push"], "-INT", 130, false),
         (vec!["push"], "-TERM", 143, false),
+        (vec!["sync", "--fetch"], "-INT", 130, false),
         (
             vec!["hook", "post-checkout", "", "", "1"],
             "-INT",
@@ -32,10 +32,15 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             .append_pair("region", "fixture")
             .append_pair("skip_signature", "true");
         repo.write("gat.yaml", format!("remotes:\n  default: origin\n  origin:\n    url: '{url}'\nsync:\n  auto_fetch: true\n"));
-        if hook {
-            // Force the hook's fetch to need bytes, not just cached metadata.
+        let sync = args[0] == "sync";
+        if sync {
+            // The first pass restores local.bin before fetching asset.bin.
+            // Leave asset.bin missing for the hook as well.
             std::fs::remove_dir_all(repo.path().join(".gat/objects")).unwrap();
             std::fs::remove_file(repo.path().join("asset.bin")).unwrap();
+            repo.write("local.bin", "cached");
+            assert_ok(&gat(repo.path(), &["add", "local.bin"]), "add cached file");
+            std::fs::remove_file(repo.path().join("local.bin")).unwrap();
         }
         let (ready, request) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -81,7 +86,7 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         let mut child = test_support::ChildGuard::spawn(command);
         let headers = request.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
-            headers.starts_with(if hook { "GET " } else { "HEAD " }),
+            headers.starts_with(if hook || sync { "GET " } else { "HEAD " }),
             "{headers}"
         );
         assert!(
@@ -93,7 +98,10 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         );
         server.join().unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(code));
-        if !hook {
+        if sync || hook {
+            assert!(!repo.path().join("asset.bin").exists());
+            assert_eq!(repo.read("local.bin"), "cached");
+        } else {
             assert_eq!(repo.read("asset.bin"), "payload");
         }
         let mut stdout = String::new();
@@ -112,7 +120,9 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         if hook {
             assert!(stderr.is_empty(), "{stderr}");
         } else {
-            assert!(stderr.contains("Interrupted"), "{stderr}");
+            assert_eq!(stderr.matches("Interrupted").count(), 1, "{stderr}");
+            assert_eq!(stderr.contains("restored 1 file"), sync, "{stderr}");
+            assert!(!stderr.contains("hint:"), "{stderr}");
         }
         assert!(!stderr.contains("complete"), "{stderr}");
     }

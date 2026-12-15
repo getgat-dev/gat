@@ -100,37 +100,37 @@ fn resource_hints_distinguish_reads_from_writes_and_keep_commands_copyable() {
         (
             "remotes.default",
             "gat remote default",
-            "gat remote default NAME",
+            "gat remote default <name>",
         ),
         (
             "selections.default",
             "gat selection default",
-            "gat selection default NAME",
+            "gat selection default <name>",
         ),
         (
             "remotes.origin.url",
-            "gat remote show NAME",
-            "gat remote update NAME --url URL",
+            "gat remote show <name>",
+            "gat remote update <name> --url <url>",
         ),
         (
             "routes.models.path",
-            "gat route show NAME",
-            "gat route update NAME --path PATH --remote REMOTE",
+            "gat route show <name>",
+            "gat route update <name> --path <path> --remote <remote>",
         ),
         (
             "mounts.models.rev_lock",
-            "gat mount show NAME",
-            "gat mount update NAME",
+            "gat mount show <name>",
+            "gat mount update <name>",
         ),
         (
             "mounts.models.rev",
-            "gat mount show NAME",
-            "gat mount update NAME",
+            "gat mount show <name>",
+            "gat mount update <name>",
         ),
         (
             "selections.runtime.path",
-            "gat selection show NAME",
-            "gat selection update NAME",
+            "gat selection show <name>",
+            "gat selection update <name>",
         ),
     ] {
         for (action, expected) in [
@@ -149,14 +149,45 @@ fn resource_hints_distinguish_reads_from_writes_and_keep_commands_copyable() {
                     "unexpected revision hint: {text}"
                 );
                 if key.ends_with(".default") {
-                    assert!(!text.contains("show NAME"));
-                    assert!(!text.contains("update NAME"));
+                    assert!(!text.contains("show <name>"));
+                    assert!(!text.contains("update <name>"));
                 }
                 if expected == inspect {
                     assert!(!text.contains(update), "read suggests mutation: {text}");
                 }
             }
         }
+    }
+}
+
+#[test]
+fn rejected_resource_writes_preserve_the_requested_action_and_scope() {
+    use gat_command::{ConfigAction, ConfigRequest};
+    for (key, action, scope, command) in [
+        (
+            "remotes.default",
+            ConfigAction::Unset,
+            ConfigScope::Local,
+            "gat remote default --unset --local",
+        ),
+        (
+            "selections.default",
+            ConfigAction::Set(vec!["unexpected".into()]),
+            ConfigScope::Global,
+            "gat selection default <name> --global",
+        ),
+        (
+            "remotes.accounts.url",
+            ConfigAction::Set(vec!["SENTINEL_PASSWORD".into()]),
+            ConfigScope::Local,
+            "gat remote update <name> --url <url> --local",
+        ),
+    ] {
+        let error = ConfigRequest::from_raw(key.into(), action, scope).unwrap_err();
+        let text = render(&Failure::from(error), 20, false);
+        assert!(text.contains(command), "{text}");
+        assert!(!text.contains("SENTINEL_PASSWORD"));
+        assert!(!text.contains("--project"));
     }
 }
 

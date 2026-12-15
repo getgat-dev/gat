@@ -2,7 +2,7 @@
 
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
-use gat_command::ConfigError;
+use gat_command::{ConfigError, ResourceAction};
 use gat_core::config_keys::ConfigResource;
 
 impl From<ConfigError> for Failure {
@@ -11,8 +11,8 @@ impl From<ConfigError> for Failure {
             ConfigError::ManagedResource {
                 key,
                 resource,
-                read_only,
-            } => Self::expected(resource_diagnostic(&key, resource, read_only)),
+                action,
+            } => Self::expected(resource_diagnostic(&key, resource, action)),
             ConfigError::UnknownKey { key } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown config key")
                     .with_subject(UserLine::config_key(&key))
@@ -77,67 +77,82 @@ impl From<ConfigError> for Failure {
     }
 }
 
-fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> Diagnostic {
-    let default_pointer = matches!(
-        (resource, key),
-        (ConfigResource::Remote, "remotes.default")
-            | (ConfigResource::Selection, "selections.default")
-    );
-    let (inspect, update, help) = match resource {
-        ConfigResource::Remote if default_pointer => (
+fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceAction) -> Diagnostic {
+    let (inspect, update, unset, help) = match (resource, key) {
+        (ConfigResource::Remote, "remotes.default") => (
             "gat remote default",
-            "gat remote default NAME",
+            "gat remote default <name>",
+            Some("gat remote default --unset"),
             "gat remote default --help",
         ),
-        ConfigResource::Selection if default_pointer => (
+        (ConfigResource::Selection, "selections.default") => (
             "gat selection default",
-            "gat selection default NAME",
+            "gat selection default <name>",
+            Some("gat selection default --unset"),
             "gat selection default --help",
         ),
-        ConfigResource::Remote => (
-            "gat remote show NAME",
-            "gat remote update NAME --url URL",
+        (ConfigResource::Remote, _) => (
+            "gat remote show <name>",
+            "gat remote update <name> --url <url>",
+            None,
             "gat remote --help",
         ),
-        ConfigResource::Route => (
-            "gat route show NAME",
-            "gat route update NAME --path PATH --remote REMOTE",
+        (ConfigResource::Route, _) => (
+            "gat route show <name>",
+            "gat route update <name> --path <path> --remote <remote>",
+            None,
             "gat route --help",
         ),
-        ConfigResource::Mount => (
-            "gat mount show NAME",
-            "gat mount update NAME",
+        (ConfigResource::Mount, _) => (
+            "gat mount show <name>",
+            "gat mount update <name>",
+            None,
             "gat mount --help",
         ),
-        ConfigResource::Selection => (
-            "gat selection show NAME",
-            "gat selection update NAME --path PATH",
+        (ConfigResource::Selection, _) => (
+            "gat selection show <name>",
+            "gat selection update <name> --path <path>",
+            None,
             "gat selection --help",
         ),
+    };
+    let primary = match action {
+        ResourceAction::Inspect => UserLine::use_hint(
+            inspect,
+            if unset.is_some() {
+                " to inspect the default."
+            } else {
+                " to inspect a named definition."
+            },
+        ),
+        ResourceAction::Edit(scope) | ResourceAction::Unset(scope) => {
+            let (command, suffix) = match (action, unset) {
+                (ResourceAction::Unset(_), Some(command)) => (command, " to restore inheritance."),
+                (_, Some(_)) => (update, " to choose the default."),
+                (_, None) => (
+                    update,
+                    " with the fields to change. Omit fields you want to keep.",
+                ),
+            };
+            UserLine::compose([
+                UserLine::authored("Use "),
+                UserLine::scoped_command(command, scope),
+                UserLine::authored(suffix),
+            ])
+        }
     };
     let mut diagnostic = Diagnostic::new(
         ErrorCode::InvalidArgumentValue,
         "Managed resources use their own commands",
     )
     .with_subject(UserLine::config_key(key))
-    .with_hint(UserLine::use_hint(
-        if read_only { inspect } else { update },
-        if default_pointer && read_only {
-            " to inspect the default."
-        } else if default_pointer {
-            " to choose the default. Use `--unset` to restore inheritance."
-        } else if read_only {
-            " to inspect a named definition."
-        } else {
-            " with the fields to change. Omit fields you want to keep."
-        },
-    ))
+    .with_hint(primary)
     .with_hint(UserLine::use_hint(
         help,
         " for available operations and options.",
     ));
     if resource == ConfigResource::Mount
-        && !read_only
+        && action != ResourceAction::Inspect
         && key.strip_prefix("mounts.").is_some_and(|field| {
             field
                 .split_once('.')
@@ -145,7 +160,7 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         })
     {
         diagnostic = diagnostic.with_detail(
-            "`rev_lock` is generated by mount add/update. Use `--rev REV` to select a revision.",
+            "`rev_lock` is generated by mount add/update. Use `--rev <rev>` to select a revision.",
         );
     }
     diagnostic
@@ -158,21 +173,24 @@ mod tests {
     #[test]
     fn resource_rejections_offer_the_owning_update_command_and_escape_keys() {
         for (resource, command) in [
-            (ConfigResource::Remote, "gat remote update NAME --url URL"),
+            (
+                ConfigResource::Remote,
+                "gat remote update <name> --url <url>",
+            ),
             (
                 ConfigResource::Route,
-                "gat route update NAME --path PATH --remote REMOTE",
+                "gat route update <name> --path <path> --remote <remote>",
             ),
-            (ConfigResource::Mount, "gat mount update NAME"),
+            (ConfigResource::Mount, "gat mount update <name>"),
             (
                 ConfigResource::Selection,
-                "gat selection update NAME --path PATH",
+                "gat selection update <name> --path <path>",
             ),
         ] {
             let failure: Failure = ConfigError::ManagedResource {
                 key: "name\nSENTINEL\x1b[31m.field".to_string(),
                 resource,
-                read_only: false,
+                action: ResourceAction::Edit(gat_core::config::ConfigScope::Project),
             }
             .into();
             let diagnostic = failure.diagnostic();

@@ -40,6 +40,16 @@ fn repository_detail_line(issue: &GcRepositoryIssue) -> UserLine {
     ])
 }
 
+fn confirmed_deletions(count: usize) -> UserLine {
+    UserLine::compose([
+        UserLine::counted(count, "remote object deletion", "remote object deletions"),
+        UserLine::authored(" confirmed."),
+    ])
+}
+
+// Parallel cache traversal cannot report exact counts after an interruption.
+const LOCAL_SWEEP_WARNING: &str = "Some cached objects may already have been deleted.";
+
 impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
         let GcError::Engine(engine) = err;
@@ -51,6 +61,14 @@ impl From<GcError> for Failure {
             GcEngineError::Cancelled => {
                 Self::expected(super::super::cancelled("Garbage collection cancelled"))
             }
+            GcEngineError::LocalSweepCancelled => Self::expected(
+                super::super::cancelled("Local garbage collection cancelled")
+                    .with_detail(LOCAL_SWEEP_WARNING),
+            ),
+            GcEngineError::RemoteSweepCancelled { confirmed } => Self::expected(
+                super::super::cancelled("Remote garbage collection cancelled")
+                    .with_detail(confirmed_deletions(confirmed)),
+            ),
             GcEngineError::RemoteOpen(ref source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
@@ -65,38 +83,35 @@ impl From<GcError> for Failure {
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(
-                    "Use `--dry-run` to inspect candidates. Supply `--repository` for every other \
+                    "Preview the same remote and history with `--dry-run`. Supply `--repository` for every other \
                      repository that shares this storage.",
                 ),
             ),
             GcEngineError::Failure(ref failure) => {
-                let (code, summary) = match failure.kind() {
-                    GcFailureKind::Cache => (
+                let diagnostic = match failure.kind() {
+                    GcFailureKind::CachePreview => Diagnostic::new(
+                        ErrorCode::CacheUnavailable,
+                        "Could not inspect the local object cache during garbage collection",
+                    ),
+                    GcFailureKind::CacheSweep => Diagnostic::new(
                         ErrorCode::CacheUnavailable,
                         "Could not update the local object cache during garbage collection",
-                    ),
-                    GcFailureKind::Remote => (
+                    ).with_detail(LOCAL_SWEEP_WARNING),
+                    GcFailureKind::RemoteListing => Diagnostic::new(
                         ErrorCode::RemoteUnavailable,
-                        "Could not reach the configured remote during garbage collection",
+                        "Could not list remote objects during garbage collection",
                     ),
+                    GcFailureKind::RemoteSweep { confirmed, unconfirmed_batch } => Diagnostic::new(
+                        ErrorCode::RemoteUnavailable,
+                        "Could not finish deleting remote objects",
+                    )
+                    .with_detail(confirmed_deletions(confirmed))
+                    .with_detail(if unconfirmed_batch {
+                        "Additional deletions may have completed in an unconfirmed batch."
+                    } else {
+                        "Gat stopped at the first failed deletion. Later objects were left untouched."
+                    }),
                 };
-                let mut diagnostic = Diagnostic::new(code, summary);
-                if let Some(count) = failure.confirmed_deletions() {
-                    diagnostic = diagnostic
-                        .with_detail(UserLine::compose([
-                            UserLine::counted(
-                                count,
-                                "remote object deletion",
-                                "remote object deletions",
-                            ),
-                            UserLine::authored(" confirmed before the failure."),
-                        ]))
-                        .with_detail(if failure.kind() == GcFailureKind::Remote {
-                            "Additional deletions may have completed in an unconfirmed batch."
-                        } else {
-                            "Pending deletion candidates were not submitted."
-                        });
-                }
                 Self::with_source(diagnostic, GcError::Engine(engine))
             }
             GcEngineError::IncompleteKeepSet { scope, ref issues } => {
@@ -191,16 +206,57 @@ mod tests {
 
     #[test]
     fn partial_sweep_reports_confirmed_count_without_leaking_the_source() {
-        let error =
-            gat_engine::test_support::gc_sweep_failure(17, io::Error::other("SENTINEL_SECRET"));
-        let failure: Failure = GcError::Engine(error).into();
+        for unconfirmed_batch in [false, true] {
+            let error = gat_engine::test_support::gc_sweep_failure(
+                17,
+                unconfirmed_batch,
+                io::Error::other("SENTINEL_SECRET"),
+            );
+            let failure: Failure = GcError::Engine(error).into();
+            let diagnostic = failure.diagnostic();
+            let detail = diagnostic.detail().unwrap();
+            assert!(detail.contains("17 remote object deletions confirmed"));
+            assert_eq!(
+                detail.contains("Additional deletions may have completed"),
+                unconfirmed_batch
+            );
+            assert_eq!(
+                detail.contains("Later objects were left untouched"),
+                !unconfirmed_batch
+            );
+            assert!(!detail.contains("SENTINEL_SECRET"));
+            assert!(!diagnostic.summary().contains("SENTINEL_SECRET"));
+            assert!(failure.technical_source().is_some());
+        }
+    }
+
+    #[test]
+    fn only_a_destructive_local_sweep_warns_about_possible_deletions() {
+        for (error, warning) in [
+            (GcEngineError::Cancelled, None),
+            (
+                GcEngineError::LocalSweepCancelled,
+                Some(LOCAL_SWEEP_WARNING),
+            ),
+        ] {
+            let failure = Failure::from(GcError::Engine(error));
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
+            assert_eq!(diagnostic.detail().as_deref(), warning);
+        }
+    }
+
+    #[test]
+    fn cancelled_remote_sweep_keeps_confirmed_deletions_and_interruption_status() {
+        let failure = Failure::from(GcError::Engine(GcEngineError::RemoteSweepCancelled {
+            confirmed: 1,
+        }));
         let diagnostic = failure.diagnostic();
-        let detail = diagnostic.detail().unwrap();
-        assert!(detail.contains("17 remote object deletions confirmed"));
-        assert!(detail.contains("Additional deletions may have completed"));
-        assert!(!detail.contains("SENTINEL_SECRET"));
-        assert!(!diagnostic.summary().contains("SENTINEL_SECRET"));
-        assert!(failure.technical_source().is_some());
+        assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
+        assert_eq!(
+            diagnostic.detail().unwrap(),
+            "1 remote object deletion confirmed."
+        );
     }
 
     /// A synthetic `IncompleteKeepSet` containing a source-bearing

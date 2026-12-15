@@ -32,9 +32,14 @@ pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), Wr
         }
     }
 
-    if !diagnostic.detail_lines().is_empty() {
+    details(output, diagnostic.detail_lines())?;
+    terminal::hints(output, Stream::Stderr, diagnostic.hint_lines())
+}
+
+pub(super) fn details(output: &mut Output<'_>, details: &[UserLine]) -> Result<(), WriteFailure> {
+    if !details.is_empty() {
         output.section(Stream::Stderr);
-        for detail in diagnostic.detail_lines() {
+        for detail in details {
             terminal::paragraph(
                 output,
                 Stream::Stderr,
@@ -44,8 +49,6 @@ pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), Wr
             )?;
         }
     }
-
-    terminal::hints(output, Stream::Stderr, diagnostic.hint_lines())?;
 
     Ok(())
 }

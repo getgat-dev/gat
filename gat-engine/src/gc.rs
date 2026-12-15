@@ -30,15 +30,21 @@ type Result<T> = std::result::Result<T, GcError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcFailureKind {
-    Cache,
-    Remote,
+    CachePreview,
+    CacheSweep,
+    RemoteListing,
+    /// File deletion stops at the first failed unlink. A failed native
+    /// storage batch can have performed additional, unconfirmed deletions.
+    RemoteSweep {
+        confirmed: usize,
+        unconfirmed_batch: bool,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("garbage collection failed while accessing {kind:?}")]
 pub struct GcFailure {
     kind: GcFailureKind,
-    confirmed_deletions: Option<usize>,
     #[source]
     source: BoxedSource,
 }
@@ -47,7 +53,6 @@ impl GcFailure {
     fn new(kind: GcFailureKind, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             kind,
-            confirmed_deletions: None,
             source: Box::new(source),
         }
     }
@@ -55,13 +60,6 @@ impl GcFailure {
     #[must_use]
     pub const fn kind(&self) -> GcFailureKind {
         self.kind
-    }
-
-    /// Completed remote deletions before a sweep failure. Additional objects
-    /// may have been deleted by an unconfirmed, partially failed native batch.
-    #[must_use]
-    pub const fn confirmed_deletions(&self) -> Option<usize> {
-        self.confirmed_deletions
     }
 }
 
@@ -114,6 +112,10 @@ impl GcRepositoryIssue {
 pub enum GcError {
     #[error("garbage collection cancelled")]
     Cancelled,
+    #[error("local garbage collection cancelled during deletion")]
+    LocalSweepCancelled,
+    #[error("remote garbage collection cancelled after {confirmed} confirmed deletions")]
+    RemoteSweepCancelled { confirmed: usize },
     #[error(transparent)]
     Repository(#[from] crate::RepoError),
     #[error(transparent)]
@@ -147,25 +149,49 @@ pub struct GcOptions<'a> {
     pub history: Option<&'a HistorySelection>,
 }
 
+/// All objects outside a collection's keep set share one decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcDecision {
+    /// The selected history was inspected in full.
+    Delete,
+    /// Incomplete history protects every candidate during a safe preview.
+    ProtectUncertain,
+    /// An explicit override permits deletion despite incomplete history.
+    DeleteUncertain,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcReport {
-    pub deleted: usize,
-    pub uncertain: usize,
+    /// Number of objects outside the keep set, including any protected objects.
+    pub candidates: usize,
     /// Whether this repository's selected history was shallow.
     pub shallow: bool,
     /// One reason per additional repository whose history could not be protected.
     pub incomplete_repositories: Vec<GcRepositoryFailureKind>,
-    pub forced_incomplete_keep_set: bool,
+    /// Whether the caller permitted deletion despite incomplete history.
+    pub unsafe_override: bool,
 }
 
 impl GcReport {
+    /// The same decision controls the sweep and the meaning of its counts.
     #[must_use]
-    pub const fn incomplete(&self) -> bool {
-        self.shallow || !self.incomplete_repositories.is_empty()
+    pub const fn decision(&self) -> GcDecision {
+        if !self.shallow && self.incomplete_repositories.is_empty() {
+            GcDecision::Delete
+        } else if self.unsafe_override {
+            GcDecision::DeleteUncertain
+        } else {
+            GcDecision::ProtectUncertain
+        }
     }
 
-    const fn protect_uncertain(&self) -> bool {
-        self.incomplete() && !self.forced_incomplete_keep_set
+    /// Number of confirmed deletions, or planned deletions for a dry run.
+    #[must_use]
+    pub const fn deleted(&self) -> usize {
+        match self.decision() {
+            GcDecision::ProtectUncertain => 0,
+            GcDecision::Delete | GcDecision::DeleteUncertain => self.candidates,
+        }
     }
 }
 
@@ -185,7 +211,7 @@ fn local_remote_failure(source: crate::remote_executor::LocalTransferError) -> G
     match source {
         crate::remote_executor::LocalTransferError::Cancelled => GcError::Cancelled,
         source @ crate::remote_executor::LocalTransferError::Task(_) => {
-            failure(GcFailureKind::Remote, source)
+            failure(GcFailureKind::RemoteListing, source)
         }
     }
 }
@@ -363,10 +389,9 @@ fn compute_keep_set(
         return Err(GcError::IncompleteKeepSet { scope, issues });
     }
     let report = GcReport {
-        deleted: 0,
-        uncertain: 0,
+        candidates: 0,
         shallow,
-        forced_incomplete_keep_set: options.unsafe_override && (shallow || !issues.is_empty()),
+        unsafe_override: options.unsafe_override,
         incomplete_repositories: issues.iter().map(GcRepositoryIssue::kind).collect(),
     };
     Ok((keep, report))
@@ -390,23 +415,32 @@ fn gc_local(
         ProgressUnit::Objects,
         None,
     ));
+    let decision = report.decision();
+    let failure_kind = if options.dry_run {
+        GcFailureKind::CachePreview
+    } else {
+        GcFailureKind::CacheSweep
+    };
     let stats = cache
         .sweep(options.dry_run, |oid| -> Result<CacheSweepDecision> {
             if repo.cancellation.is_cancelled() {
-                return Err(GcError::Cancelled);
+                return Err(if options.dry_run {
+                    GcError::Cancelled
+                } else {
+                    GcError::LocalSweepCancelled
+                });
             }
             task.inc(1);
             if keep.contains(&oid) {
                 return Ok(CacheSweepDecision::Keep);
             }
-            if report.protect_uncertain() {
+            if decision == GcDecision::ProtectUncertain {
                 return Ok(CacheSweepDecision::Uncertain);
             }
             Ok(CacheSweepDecision::Delete)
         })
-        .map_err(|source| failure(GcFailureKind::Cache, source))??;
-    report.deleted = stats.deleted;
-    report.uncertain = stats.uncertain;
+        .map_err(|source| failure(failure_kind, source))??;
+    report.candidates = stats.deleted + stats.uncertain;
     Ok(report)
 }
 
@@ -456,7 +490,8 @@ fn visit_remote_oids(
                     .await
                     .map_err(local_remote_failure)?;
                 scan = returned;
-                let Some(batch) = batch.map_err(|source| failure(GcFailureKind::Remote, source))?
+                let Some(batch) =
+                    batch.map_err(|source| failure(GcFailureKind::RemoteListing, source))?
                 else {
                     break;
                 };
@@ -470,7 +505,7 @@ fn visit_remote_oids(
                 .cancellable(remote.enumerate_objects())
                 .await
                 .map_err(|()| GcError::Cancelled)?
-                .map_err(|source| failure(GcFailureKind::Remote, source))?;
+                .map_err(|source| failure(GcFailureKind::RemoteListing, source))?;
             while let Some(entry) = executor
                 .cancellable(lister.next())
                 .await
@@ -478,7 +513,7 @@ fn visit_remote_oids(
             {
                 record(
                     entry
-                        .map_err(|source| failure(GcFailureKind::Remote, source))?
+                        .map_err(|source| failure(GcFailureKind::RemoteListing, source))?
                         .oid(),
                 );
                 progress.inc(1);
@@ -533,11 +568,7 @@ fn gc_remote(
         ProgressUnit::Objects,
         Some(candidates.listed as u64),
     ));
-    report.deleted = if report.protect_uncertain() {
-        report.uncertain = candidates.oids.len();
-        task.inc(candidates.listed as u64);
-        0
-    } else if options.dry_run {
+    report.candidates = if options.dry_run || report.decision() == GcDecision::ProtectUncertain {
         task.inc(candidates.listed as u64);
         candidates.oids.len()
     } else {
@@ -560,13 +591,17 @@ fn delete_remote_candidates(
     }
     progress.set_activity(ProgressActivity::DeletingRemoteObjects);
     let file_gc = remote.file_gc();
-    let mut deleted = 0;
-    let result = tokio::runtime::Handle::current().block_on(async {
+    tokio::runtime::Handle::current().block_on(async {
+        let mut confirmed = 0;
         while candidates.len() != 0 {
             // Finish any started batch, then stop before admitting another.
             if executor.is_cancelled() {
-                return Err(GcError::Cancelled);
+                return Err(GcError::RemoteSweepCancelled { confirmed });
             }
+            let uncertain = GcFailureKind::RemoteSweep {
+                confirmed,
+                unconfirmed_batch: true,
+            };
             if let Some(file_gc) = &file_gc {
                 let prepared = file_gc
                     .prepare_delete_batch(&mut candidates)
@@ -574,30 +609,36 @@ fn delete_remote_candidates(
                 let outcome = executor
                     .local_transfer(move || prepared.delete())
                     .await
-                    .map_err(local_remote_failure)?;
-                deleted += outcome.confirmed;
+                    .map_err(|error| match error {
+                        crate::remote_executor::LocalTransferError::Cancelled => {
+                            GcError::RemoteSweepCancelled { confirmed }
+                        }
+                        source @ crate::remote_executor::LocalTransferError::Task(_) => {
+                            failure(uncertain, source)
+                        }
+                    })?;
+                confirmed += outcome.confirmed;
                 progress.inc(outcome.confirmed as u64);
                 if let Some(source) = outcome.error {
-                    return Err(failure(GcFailureKind::Remote, source));
+                    return Err(failure(
+                        GcFailureKind::RemoteSweep {
+                            confirmed,
+                            unconfirmed_batch: false,
+                        },
+                        source,
+                    ));
                 }
             } else {
-                let confirmed = remote
+                let count = remote
                     .delete_batch(&mut candidates)
                     .await
-                    .map_err(|source| failure(GcFailureKind::Remote, source))?;
-                deleted += confirmed;
-                progress.inc(confirmed as u64);
+                    .map_err(|source| failure(uncertain, source))?;
+                confirmed += count;
+                progress.inc(count as u64);
             }
         }
-        Ok(())
-    });
-    result.map_err(|mut error| {
-        if let GcError::Failure(failure) = &mut error {
-            failure.confirmed_deletions = Some(deleted);
-        }
-        error
-    })?;
-    Ok(deleted)
+        Ok(confirmed)
+    })
 }
 
 impl Repository {
@@ -626,11 +667,17 @@ pub mod test_support {
 
     pub fn gc_sweep_failure(
         confirmed: usize,
+        unconfirmed_batch: bool,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> GcError {
-        let mut failure = GcFailure::new(GcFailureKind::Remote, source);
-        failure.confirmed_deletions = Some(confirmed);
-        failure.into()
+        GcFailure::new(
+            GcFailureKind::RemoteSweep {
+                confirmed,
+                unconfirmed_batch,
+            },
+            source,
+        )
+        .into()
     }
 
     pub fn repository_issue(
@@ -692,15 +739,14 @@ mod tests {
                 record(oid(value));
             }
             Err(failure(
-                GcFailureKind::Remote,
+                GcFailureKind::RemoteListing,
                 std::io::Error::other("listing failed"),
             ))
         });
         let Err(GcError::Failure(error)) = result else {
             panic!("an incomplete inventory must not yield deletion candidates");
         };
-        assert_eq!(error.kind(), GcFailureKind::Remote);
-        assert_eq!(error.confirmed_deletions(), None);
+        assert_eq!(error.kind(), GcFailureKind::RemoteListing);
     }
 
     #[test]
@@ -768,7 +814,10 @@ mod tests {
         )));
         let result =
             delete_remote_candidates(handles[0].client(), &executor, [candidate], &task.handle());
-        assert!(matches!(result, Err(GcError::Cancelled)));
+        assert!(matches!(
+            result,
+            Err(GcError::RemoteSweepCancelled { confirmed: 0 })
+        ));
         assert_eq!(executor.local_submissions(), 0);
         assert_eq!(std::fs::read(path).unwrap(), b"preserve");
     }
@@ -818,7 +867,10 @@ mod tests {
             });
         let result =
             delete_remote_candidates(handles[0].client(), &executor, candidates, &task.handle());
-        assert!(matches!(result, Err(GcError::Cancelled)));
+        assert!(matches!(
+            result,
+            Err(GcError::RemoteSweepCancelled { confirmed: 128 })
+        ));
         assert_eq!(executor.local_submissions(), 1);
         assert_eq!(backend.confirmed.load(Ordering::Relaxed), 128);
         assert_eq!(backend.candidates_read.load(Ordering::Relaxed), 128);
@@ -938,8 +990,13 @@ mod tests {
         let GcError::Failure(error) = error else {
             panic!("expected remote failure")
         };
-        assert_eq!(error.kind(), GcFailureKind::Remote);
-        assert_eq!(error.confirmed_deletions(), Some(1));
+        assert_eq!(
+            error.kind(),
+            GcFailureKind::RemoteSweep {
+                confirmed: 1,
+                unconfirmed_batch: false
+            }
+        );
         assert_eq!(progress.0.load(Ordering::Relaxed), 1);
         assert!(!remote.exists(&gat_io::object_key_oid(&oid(1))).unwrap());
         assert!(remote.exists(&child).unwrap());
@@ -1012,6 +1069,47 @@ mod tests {
         );
         assert!(peak.load(Ordering::Acquire) <= concurrency.get());
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn local_cancellation_distinguishes_previews_from_destructive_sweeps() {
+        struct CancelOnSweep(crate::TransferCancellation);
+
+        impl ProgressReporter for CancelOnSweep {
+            fn begin(&self, spec: ProgressSpec) -> gat_core::progress::ProgressTask {
+                if spec.operation() == ProgressOperation::GarbageCollecting {
+                    self.0.cancel();
+                }
+                NoopProgress.begin(spec)
+            }
+        }
+
+        for dry_run in [true, false] {
+            let test = crate::test_harness::test_repo();
+            let repo = crate::test_harness::repository(test.path());
+            let cache = crate::test_support::cache_root(&repo);
+            let oid = cache
+                .writer()
+                .ingest(std::io::Cursor::new(b"unused"))
+                .unwrap()
+                .0
+                .oid;
+            let result = repo.garbage_collect(
+                &GcOptions {
+                    repositories: &[],
+                    dry_run,
+                    unsafe_override: false,
+                    remote: None,
+                    history: None,
+                },
+                &CancelOnSweep(repo.cancellation.clone()),
+            );
+            assert!(matches!(
+                (dry_run, result),
+                (true, Err(GcError::Cancelled)) | (false, Err(GcError::LocalSweepCancelled))
+            ));
+            assert!(cache.presence().contains(&oid));
+        }
     }
 
     #[test]

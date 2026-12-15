@@ -12,7 +12,9 @@ gat sync --dry-run
 
 The preview and execution reports go to stderr. To save a preview, run
 `gat sync --dry-run 2>sync-preview.txt`. A preview describes what would
-change and leaves working files untouched. Both modes return exit status 1
+change and leaves working files untouched. If a preview reports missing or
+corrupt cache content, use `gat fetch` with the same selection to download
+verified objects, then repeat the preview. Both modes return exit status 1
 if selected paths remain unresolved.
 
 Sync preserves conflicting local edits unless you pass `--force`. Reuse the

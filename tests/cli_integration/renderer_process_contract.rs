@@ -270,7 +270,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     assert!(
         saved
             .stderr
-            .ends_with("✓ Saved selection: runtime\n".as_bytes())
+            .ends_with("✓ Saved selection: \"runtime\"\n".as_bytes())
     );
     let list = run(&["selection", "list"]);
     assert_eq!(
@@ -278,14 +278,14 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
         "✓ Selections: 1 configured\n\n   \"runtime\"  data files · 1 include filter\n".as_bytes()
     );
     let show = run(&["selection", "show", "runtime"]);
-    assert_eq!(show.stdout, "✓ Selection: runtime\n  Defined in: project\n\n  Default: no\n  Path:    data files\n  Include: **/*, final.bin\n".as_bytes());
+    assert_eq!(show.stdout, "✓ Selection: \"runtime\"\n  Defined in: project\n\n  Default: no\n  Path:    data files\n  Include: \"**/*, final.bin\"\n".as_bytes());
     assert!(stderr(&show).starts_with("! Experimental:"));
     let removed = run(&["selection", "remove", "runtime"]);
     assert!(removed.stdout.is_empty());
     assert!(
         removed
             .stderr
-            .ends_with("✓ Removed selection: runtime\n".as_bytes())
+            .ends_with("✓ Removed selection: \"runtime\"\n".as_bytes())
     );
     for args in [["remote", "default"], ["selection", "default"]] {
         let out = run(&args);

@@ -30,6 +30,9 @@ for the import, pull, and commit sequence.
 `--remote` and `--no-setup` cannot be combined. Setup never changes the
 destination's default remote.
 
+`gat mount show NAME` shows the matching route or the fallback remote.
+If the selected remote is undefined, the report identifies the scope to fix.
+
 <Accordion title="How automatic setup chooses a remote">
   Gat reuses a destination remote with the same URL template as the source
   default remote. Otherwise, it imports that remote under an available name.
@@ -59,7 +62,7 @@ Commands:
   add     Add a mount that imports `gat.lock` rows from another Git repository
   remove  Remove a mount and the `gat.lock` rows it owns
   update  Update an existing mount in place, preserving its stable `NAME`
-  show    Show everything about one configured mount
+  show    Show a mount's source, target, filters and storage route
   help    Print this message or the help of the given subcommand(s)
 
 Options:

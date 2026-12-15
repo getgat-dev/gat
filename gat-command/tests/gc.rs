@@ -38,10 +38,8 @@ fn gc_maps_engine_report_into_command_outcome() {
 
     assert!(outcome.dry_run);
     assert!(outcome.remote.is_none());
-    assert_eq!(outcome.report.deleted, 0);
-    assert_eq!(outcome.report.uncertain, 0);
-    assert!(!outcome.report.incomplete());
-    assert!(!outcome.report.forced_incomplete_keep_set);
+    assert_eq!(outcome.report.candidates, 0);
+    assert_eq!(outcome.report.decision(), gat_engine::GcDecision::Delete);
 }
 
 #[test]

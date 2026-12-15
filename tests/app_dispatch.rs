@@ -686,7 +686,7 @@ fn gc_no_history_overrides_conservative_default() {
         let app::Outcome::GarbageCollected(gc) = outcome else {
             panic!("expected GC outcome");
         };
-        assert_eq!(gc.report.deleted, expected);
+        assert_eq!(gc.report.deleted(), expected);
     }
 }
 

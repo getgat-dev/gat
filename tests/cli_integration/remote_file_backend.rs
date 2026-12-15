@@ -52,6 +52,84 @@ fn fetch_fails_clearly_when_remote_object_is_missing() {
 }
 
 #[test]
+fn a_late_routing_error_preserves_the_download_count_and_cached_object() {
+    let repo = init_repo();
+    let dir = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    let url = test_support::file_remote_url(remote.path());
+    assert_ok(&gat(dir, &["remote", "add", "origin", &url]), "add remote");
+    assert_ok(
+        &gat(dir, &["route", "add", "first", "origin", "a.bin"]),
+        "route only a.bin",
+    );
+    repo.write("a.bin", "routed");
+    repo.write("z.bin", "no destination");
+    assert_ok(&gat(dir, &["add", "a.bin", "z.bin"]), "add");
+    assert_ok(&gat(dir, &["push", "--path", "a.bin"]), "publish a.bin");
+    std::fs::remove_file(dir.join("a.bin")).unwrap();
+    std::fs::remove_file(dir.join("z.bin")).unwrap();
+
+    for command in ["fetch", "pull"] {
+        std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+        let out = gat(dir, &[command]);
+        assert_eq!(out.status.code(), Some(1));
+        let text = stderr(&out);
+        assert!(text.contains("No remote selected for `z.bin`"), "{text}");
+        assert_eq!(text.matches("Fetched 1 object").count(), 1, "{text}");
+        assert!(!dir.join("a.bin").exists());
+        assert!(!dir.join("z.bin").exists());
+        let repeat = gat(dir, &["fetch", "--path", "a.bin"]);
+        assert_ok(&repeat, "fetch cached object");
+        assert!(stderr(&repeat).contains("0 objects fetched"));
+    }
+}
+
+#[test]
+fn failed_transfers_report_completed_downloads_once_and_only_sync_updates_files() {
+    let repo = init_repo();
+    let dir = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    add_default_file_remote(dir, remote.path());
+    repo.write("a.bin", "a");
+    repo.write("b.bin", "a");
+    assert_ok(&gat(dir, &["add", "a.bin", "b.bin"]), "add shared object");
+    assert_ok(&gat(dir, &["push"]), "push shared object");
+    repo.write("z.bin", "unpublished");
+    assert_ok(&gat(dir, &["add", "z.bin"]), "add unpublished object");
+    for path in ["a.bin", "b.bin", "z.bin"] {
+        std::fs::remove_file(dir.join(path)).unwrap();
+    }
+
+    for args in [&["fetch"][..], &["pull"], &["sync", "--fetch"]] {
+        std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+        let out = gat(dir, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let err = stderr(&out);
+        let words = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            words.to_lowercase().matches("fetched 1 object").count(),
+            1,
+            "{err}"
+        );
+        assert!(
+            words.contains("Object missing from remote `origin` for `z.bin`"),
+            "{err}"
+        );
+        let synced = args[0] == "sync";
+        assert_eq!(words.contains("restored 2 files"), synced, "{err}");
+        for path in ["a.bin", "b.bin"] {
+            assert_eq!(dir.join(path).exists(), synced);
+            if synced {
+                assert_eq!(repo.read(path), "a");
+            }
+        }
+        assert!(!dir.join("z.bin").exists());
+        assert_no_low_level_error_leak(&out, &[]);
+    }
+}
+
+#[test]
 fn sync_fetch_reports_applied_changes_once_when_a_remote_object_is_missing() {
     let tmp = init_repo();
     let dir = tmp.path();

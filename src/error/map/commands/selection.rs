@@ -18,10 +18,10 @@ impl From<ResourceScopeError> for Failure {
                 UserLine::authored("; requested: "),
                 UserLine::authored(error.requested.as_str()),
             ]))
-            .with_hint(
-                "Update the defining scope, or add a complete definition in a higher-priority \
-                 scope.",
-            ),
+            .with_hint(UserLine::use_hint(
+                super::config_scope_flag(error.actual),
+                " to edit the effective definition.",
+            )),
         )
     }
 }
@@ -36,7 +36,7 @@ impl From<SavedSelectionError> for Failure {
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(super::default_removal_hint(
-                    "gat selection default",
+                    "gat selection default --unset",
                     chosen_in,
                 )),
             ),
@@ -54,7 +54,8 @@ impl From<SavedSelectionError> for Failure {
             ),
             SavedSelectionError::NotFound { name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidConfig, "No selection with that name")
-                    .with_subject(UserLine::identifier(name.as_str())),
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(UserLine::run_hint("gat selection list", " to check names.")),
             ),
             SavedSelectionError::Scope(source) => source.into(),
             SavedSelectionError::Repository(source) => source.into(),
@@ -89,7 +90,7 @@ mod tests {
                 diagnostic.detail().as_deref(),
                 Some("Defined in: local; requested: project")
             );
-            assert_eq!(diagnostic.hints().len(), 1);
+            assert!(diagnostic.hints()[0].contains("`--local`"));
         }
     }
 

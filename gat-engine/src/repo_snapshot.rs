@@ -10,6 +10,7 @@
 //! the engine-owned recovery workflow runs directly inside this barrier.
 
 use crate::repository::{Repository as Repo, RepositoryError};
+use gat_core::name::{RemoteName, RouteName, SelectionName};
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
@@ -39,10 +40,16 @@ pub enum MountRecoveryFailureKind {
 /// Keep the technical source private, including endpoints and route paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotFailureKind {
-    UnknownSelection(gat_core::name::SelectionName),
-    UnknownDefaultRemote(String),
-    UnknownRouteRemote { route: String, remote: String },
-    ConflictingRoutes { first: String, second: String },
+    UnknownSelection(SelectionName),
+    UnknownDefaultRemote(RemoteName),
+    UnknownRouteRemote {
+        route: RouteName,
+        remote: RemoteName,
+    },
+    ConflictingRoutes {
+        first: RouteName,
+        second: RouteName,
+    },
     RemoteConfiguration,
     PathPolicy,
 }
@@ -172,8 +179,8 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
             second_name,
             ..
         }) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
-            first: first_name.clone(),
-            second: second_name.clone(),
+            first: first_name.as_str().into(),
+            second: second_name.as_str().into(),
         }),
         RepositoryError::ConfigPathUnavailable
         | RepositoryError::UndefinedResourceRemote { .. }
@@ -309,15 +316,15 @@ impl From<crate::snapshot::SnapshotError> for RepoSnapshotError {
         let kind = match &source {
             SnapshotError::RemoteCatalog(crate::RemoteCatalogError::UnknownDefault { name })
             | SnapshotError::PathPolicy(crate::PathPolicyError::UnknownDefault { name }) => {
-                SnapshotFailureKind::UnknownDefaultRemote(name.clone())
+                SnapshotFailureKind::UnknownDefaultRemote(name.as_str().into())
             }
             SnapshotError::PathPolicy(crate::PathPolicyError::UnknownRouteRemote {
                 route_name,
                 remote,
                 ..
             }) => SnapshotFailureKind::UnknownRouteRemote {
-                route: route_name.clone(),
-                remote: remote.clone(),
+                route: route_name.as_str().into(),
+                remote: remote.as_str().into(),
             },
             SnapshotError::RemoteCatalog(_) => SnapshotFailureKind::RemoteConfiguration,
             SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,

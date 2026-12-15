@@ -17,6 +17,10 @@ stderr and shows the effective choice on stdout. A higher-priority choice
 can still apply. Before removing the default remote, choose another or use
 `gat remote default --unset` in the scope that selected it.
 
+Gat checks that the requested remote exists even when a higher-priority
+default is active. If a hand-edited default names a missing remote,
+`gat remote list` and `gat remote default` identify the scope to fix.
+
 Updates and removals must target the defining scope. To override a project
 remote on one machine, add the same name with `--local`.
 

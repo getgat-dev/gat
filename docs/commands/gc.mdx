@@ -59,6 +59,10 @@ gat gc --remote origin --dry-run --unsafe --repository ../other-project
 gat gc --remote origin --unsafe --repository ../other-project
 ```
 
+If remote deletion stops early, confirmed deletions remain in effect.
+A failed storage batch may also have deleted objects before reporting an
+error. Preview the same remote and history again before retrying.
+
 <Danger>
 An inspection failure or shallow history blocks deletion by default.
 `--unsafe` permits deletion of uncertain objects that other histories may

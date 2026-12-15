@@ -56,6 +56,65 @@ fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
 }
 
 #[test]
+fn incompatible_schemas_fail_repair_but_allow_other_domains_to_finish() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("asset.bin"), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
+    let gitignore = dir.join(".gitignore");
+    std::fs::write(&gitignore, "# preserve me\n").unwrap();
+    let databases = [
+        dir.join(".gat/state/state.sqlite3"),
+        dir.join(".gat/objects/cache.sqlite3"),
+    ];
+    for db in &databases {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .pragma_update(None, "user_version", 999_i64)
+            .unwrap();
+    }
+
+    for (action, expected_status) in [("inspect", 0), ("repair", 1)] {
+        let out = gat(dir, &["system", action, "all"]);
+        let report = stdout(&out);
+        assert_eq!(out.status.code(), Some(expected_status), "{report}");
+        assert!(report.contains("newer schema"), "{report}");
+        assert!(
+            report.contains("cache metadata") && report.contains("unsupported"),
+            "{report}"
+        );
+        assert_eq!(
+            report.matches("metadata format version 999").count(),
+            2,
+            "{report}"
+        );
+        assert!(!report.contains("Skipped"), "{report}");
+        if action == "repair" {
+            assert!(report.contains("System repair: incomplete"), "{report}");
+            assert!(report.contains("rebuilt"), "{report}");
+            assert!(
+                std::fs::read_to_string(&gitignore)
+                    .unwrap()
+                    .contains("asset.bin")
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&gitignore).unwrap(),
+                "# preserve me\n"
+            );
+        }
+    }
+    for db in &databases {
+        let version: i64 = rusqlite::Connection::open(db)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 999);
+    }
+}
+
+#[test]
 fn system_repair_state_rebuilds_a_corrupt_database() {
     let tmp = init_repo();
     let dir = tmp.path();

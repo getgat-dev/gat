@@ -55,12 +55,17 @@ pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Delimit identities that could be mistaken for padding or a quoted value.
+/// Quote escaped controls too, so a newline differs from a literal \n.
 /// Measurement and rendering must agree about the escaped width.
 pub(crate) fn display_identity(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.is_empty() || text.starts_with('"') || text.trim() != text {
+    if text.is_empty()
+        || text.starts_with('"')
+        || text.trim() != text
+        || text.chars().any(alters_terminal_layout)
+    {
         quoted(text).into()
     } else {
-        sanitize_line(text)
+        text.into()
     }
 }
 
@@ -158,6 +163,21 @@ impl UserLine {
         Self::compose([
             Self::authored("`"),
             Self::authored(command),
+            Self::authored("`"),
+        ])
+        .unbroken()
+    }
+
+    /// Keep a command template and its explicit configuration scope together.
+    pub(crate) fn scoped_command(
+        command: &'static str,
+        scope: gat_core::config::ConfigScope,
+    ) -> Self {
+        Self::compose([
+            Self::authored("`"),
+            Self::authored(command),
+            Self::authored(" --"),
+            Self::authored(scope.as_str()),
             Self::authored("`"),
         ])
         .unbroken()
@@ -462,6 +482,15 @@ mod tests {
         assert_eq!(UserLine::authored("   ").wrapping_words().next(), None);
     }
 
+    #[test]
+    fn escaped_controls_differ_from_literal_escape_sequences_and_quotes() {
+        let newline = UserLine::identifier("dir/a\nb");
+        assert_eq!(newline.as_str(), r#""dir/a\nb""#);
+        assert_ne!(newline, UserLine::identifier(r"dir/a\nb"));
+        assert_ne!(newline, UserLine::identifier(newline.as_str()));
+        assert_eq!(UserLine::identifier(r"C:\new").as_str(), r"C:\new");
+    }
+
     /// Every constructor shape sanitizes once: no control character, including
     /// a line break, survives, and each is replaced by its printable escape.
     #[test]
@@ -472,20 +501,20 @@ mod tests {
                     UserLine::authored("repository "),
                     UserLine::identifier("evil\x1b[31m\ninjected"),
                 ]),
-                "repository evil\\u{1b}[31m\\ninjected",
+                r#"repository "evil\u{1b}[31m\ninjected""#,
             ),
             (
                 UserLine::identifier("first\nsecond\nthird"),
-                "first\\nsecond\\nthird",
+                r#""first\nsecond\nthird""#,
             ),
             (
                 UserLine::identifier("esc\x1bcr\rtab\tbel\x07del\x7f"),
-                "esc\\u{1b}cr\\rtab\\tbel\\u{7}del\\u{7f}",
+                r#""esc\u{1b}cr\rtab\tbel\u{7}del\u{7f}""#,
             ),
             (UserLine::authored("a\nb"), "a\\nb"),
             (
                 UserLine::identifier("txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}"),
-                "txt.\\u{202e}exe\\u{2028}next\\u{200f}\\u{2066}",
+                r#""txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}""#,
             ),
             (UserLine::identifier("café ✓ \\ ' \""), "café ✓ \\ ' \""),
         ];

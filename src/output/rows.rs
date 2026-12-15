@@ -270,7 +270,7 @@ mod tests {
         assert!(!detail.line().as_str().contains(SENTINEL));
         assert_eq!(
             detail.line().as_str(),
-            "repair of object abc123 failed: \\u{1b}[31minjected\\u{1b}[0m: object corrupt"
+            r#"repair of object "abc123 failed: \u{1b}[31minjected\u{1b}[0m": object corrupt"#
         );
     }
 }

@@ -125,6 +125,14 @@ impl From<gat_command::FetchError> for Failure {
             gat_command::FetchError::UnknownOverride(source) => source.into(),
             gat_command::FetchError::MissingRemoteConfig(source) => source.into(),
             gat_command::FetchError::Download(source) => source.into(),
+            gat_command::FetchError::Partial { downloaded, source } => Self::from(*source)
+                .map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored("Fetched "),
+                        UserLine::counted(downloaded.get(), "object", "objects"),
+                        UserLine::authored(" before the operation stopped."),
+                    ]))
+                }),
         }
     }
 }
@@ -187,7 +195,7 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                 "The downloaded object's content did not match its expected hash",
             )
             .with_subject(UserLine::gat_path(path))
-            .with_hint("This may indicate a corrupted or tampered remote; try fetching again"),
+            .with_hint("Verify the source and retry with a remote that holds a clean copy."),
         ),
         ReceiveError::TaskFailed { path, .. } => object_failure(
             ErrorCode::Internal,

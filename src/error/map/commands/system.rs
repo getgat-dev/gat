@@ -39,11 +39,11 @@ impl From<SystemError> for Failure {
                         "Gat's local cache uses an unsupported format version",
                     )
                     .with_detail(UserLine::compose([
-                        UserLine::authored("found format version "),
+                        UserLine::authored("Found format version "),
                         UserLine::number(version),
-                        UserLine::authored("; refusing to purge objects or rewrite it"),
+                        UserLine::authored(". Gat left cached objects and metadata unchanged."),
                     ]))
-                    .with_hint("Use a compatible `gat` version to repair the cache first."),
+                    .with_hint("Use a compatible version of Gat to repair the cache first."),
                     MaintenanceErrorKind::Repository => Diagnostic::new(
                         ErrorCode::InvalidConfig,
                         "Could not load repository maintenance configuration",
