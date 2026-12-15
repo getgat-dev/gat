@@ -2,8 +2,12 @@
 //! steps, the starter config, and next-step guidance, all on stderr.
 
 use crate::output::terminal as ui;
-use crate::output::{Output, WriteFailure};
+use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+
+fn detail(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
+    ui::paragraph(output, Stream::Stderr, line, 2, ui::Emphasis::Normal)
+}
 
 pub(super) fn render(
     output: &mut Output<'_>,
@@ -12,7 +16,7 @@ pub(super) fn render(
     ui::success(
         output,
         &UserLine::compose([
-            UserLine::authored("gat initialized (cache at "),
+            UserLine::authored("Gat initialized (cache at "),
             UserLine::path(outcome.cache_location.display_path()),
             UserLine::authored(")."),
         ]),
@@ -25,7 +29,7 @@ pub(super) fn render(
                     .map(|hook| UserLine::identifier(hook.as_str())),
                 ", ",
             );
-            ui::success(
+            detail(
                 output,
                 &UserLine::compose([
                     UserLine::authored("Installed Git hooks: "),
@@ -39,7 +43,7 @@ pub(super) fn render(
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyInstalled => {
-            ui::success(output, &UserLine::authored("Git hooks already installed."))?;
+            detail(output, &UserLine::authored("Git hooks already installed."))?;
         }
         gat_command::InitHooksOutcome::Removed(removed) => {
             let removed = UserLine::join(
@@ -48,7 +52,7 @@ pub(super) fn render(
                     .map(|hook| UserLine::identifier(hook.as_str())),
                 ", ",
             );
-            ui::success(
+            detail(
                 output,
                 &UserLine::compose([
                     UserLine::authored("Removed Git hooks: "),
@@ -58,7 +62,7 @@ pub(super) fn render(
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyAbsent => {
-            ui::success(output, &UserLine::authored("Git hooks already absent."))?;
+            detail(output, &UserLine::authored("Git hooks already absent."))?;
         }
     }
     render_git_integration_step(
@@ -69,18 +73,18 @@ pub(super) fn render(
     render_git_integration_step(output, "Git merge attributes", outcome.attributes)?;
     match &outcome.config {
         Some(gat_command::InitConfigOutcome::Created) => {
-            ui::success(
+            detail(
                 output,
                 &UserLine::authored("Created gat.yaml (all keys commented out; edit as needed)."),
             )?;
         }
         Some(gat_command::InitConfigOutcome::AlreadyPresent) => {
-            ui::success(output, &UserLine::authored("gat.yaml already present."))?;
+            detail(output, &UserLine::authored("gat.yaml already present."))?;
         }
         None => {}
     }
     if outcome.gatignore_created {
-        ui::success(
+        detail(
             output,
             &UserLine::compose([
                 UserLine::authored("Created "),
@@ -111,7 +115,7 @@ fn render_git_integration_step(
         gat_command::InitGitIntegrationOutcome::Removed => ("Removed ", "."),
         gat_command::InitGitIntegrationOutcome::AlreadyAbsent => ("", " already absent."),
     };
-    ui::success(
+    detail(
         output,
         &UserLine::compose([
             UserLine::authored(prefix),
@@ -124,16 +128,24 @@ fn render_git_integration_step(
 fn initialization_guidance(tracks_content: bool) -> UserLine {
     if tracks_content {
         return UserLine::compose([
-            UserLine::authored("Next: "),
+            UserLine::authored("Next: Run "),
+            UserLine::command("gat remote list"),
+            UserLine::authored(
+                " to check storage. Once a default remote or matching routes are configured, run ",
+            ),
             UserLine::command("gat pull"),
-            UserLine::authored(" to download and restore tracked files."),
+            UserLine::authored(" to restore tracked files."),
         ]);
     }
     UserLine::compose([
-        UserLine::authored("Next: "),
+        UserLine::authored("Next: Track files with "),
         UserLine::command("gat add <path>"),
-        UserLine::authored(" then "),
-        UserLine::command("gat remote add origin s3://bucket/prefix"),
+        UserLine::authored(". Check "),
+        UserLine::command("gat remote list"),
+        UserLine::authored(", add storage if needed with "),
+        UserLine::command("gat remote add <name> <url>"),
+        UserLine::authored(", then select a default with "),
+        UserLine::command("gat remote default <name>"),
         UserLine::authored("."),
     ])
 }
@@ -157,7 +169,8 @@ mod tests {
             assert!(stdout.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
             assert!(plain.contains("`gat add <path>`"));
-            assert!(plain.contains("`gat remote add origin s3://bucket/prefix`"));
+            assert!(plain.contains("`gat remote add <name> <url>`"));
+            assert!(plain.contains("`gat remote default <name>`"));
         }
     }
 
@@ -171,7 +184,8 @@ mod tests {
         )
         .unwrap();
         let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.contains("Next: `gat pull` to download and restore tracked files."));
+        assert!(plain.contains("Next: Run `gat remote list`"));
+        assert!(plain.contains("`gat pull` to restore tracked files."));
         assert!(!plain.contains("gat add"), "{plain}");
     }
 
@@ -194,7 +208,7 @@ mod tests {
         assert!(text.lines().all(|line| line.width() <= 20), "{text}");
         assert_eq!(
             text.split_whitespace().collect::<Vec<_>>().join(" "),
-            "✓ Installed gat.lock semantic merge driver."
+            "Installed gat.lock semantic merge driver."
         );
     }
 }

@@ -3,6 +3,10 @@ Use `gat rm --cached PATH` to stop tracking while keeping the files on disk.
 Paths and glob patterns match entries in `gat.lock`, so you can also remove
 entries whose working files are missing.
 
+The report counts paths removed from `gat.lock` and says whether Gat left
+working files untouched or removed any copies present. A missing working
+file still counts as one untracked path.
+
 Commit the changed `gat.lock` to share the removal; see the
 [publishing workflow](/guides/branching-and-merging#typical-workflows). Earlier
 Git snapshots still reference the old content. To reclaim stored bytes, review

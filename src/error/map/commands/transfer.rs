@@ -153,17 +153,25 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
             path,
             ..
         } => {
-            let code = match kind {
-                ReceiveRemoteFailureKind::PermissionDenied => ErrorCode::RemotePermissionDenied,
-                ReceiveRemoteFailureKind::NotFound => ErrorCode::ObjectMissing,
-                ReceiveRemoteFailureKind::Unavailable => ErrorCode::RemoteUnavailable,
-                ReceiveRemoteFailureKind::OperationFailed => ErrorCode::RemoteOperationFailed,
+            let (code, message) = match kind {
+                ReceiveRemoteFailureKind::PermissionDenied => {
+                    (ErrorCode::RemotePermissionDenied, "Read access denied by ")
+                }
+                ReceiveRemoteFailureKind::NotFound => {
+                    (ErrorCode::ObjectMissing, "Object missing from ")
+                }
+                ReceiveRemoteFailureKind::Unavailable => {
+                    (ErrorCode::RemoteUnavailable, "Could not reach ")
+                }
+                ReceiveRemoteFailureKind::OperationFailed => (
+                    ErrorCode::RemoteOperationFailed,
+                    "Could not read the object from ",
+                ),
             };
-            let summary = remote_action(
-                "Could not read the object from ",
-                remote_name,
-                route.as_ref(),
-            );
+            let summary = UserLine::compose([
+                remote_action(message, remote_name, route.as_ref()),
+                UserLine::authored(" for"),
+            ]);
             object_failure(code, summary, path)
         }
         ReceiveError::Cache { kind, path, .. } => {
@@ -431,7 +439,7 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectMissing);
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not read the object from remote `origin` via route `assets` (`data files`)"
+            "Object missing from remote `origin` via route `assets` (`data files`) for"
         );
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
         crate::error::map::assert_sentinel_hidden(&failure, "FILE-READ-SECRET");
@@ -544,14 +552,26 @@ mod tests {
     #[test]
     fn download_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-DOWNLOAD-SENTINEL";
-        for (kind, code) in [
+        for (kind, code, wording) in [
+            (
+                gat_engine::ReceiveRemoteFailureKind::NotFound,
+                ErrorCode::ObjectMissing,
+                "Object missing from",
+            ),
+            (
+                gat_engine::ReceiveRemoteFailureKind::Unavailable,
+                ErrorCode::RemoteUnavailable,
+                "Could not reach",
+            ),
             (
                 gat_engine::ReceiveRemoteFailureKind::OperationFailed,
                 ErrorCode::RemoteOperationFailed,
+                "Could not read the object from",
             ),
             (
                 gat_engine::ReceiveRemoteFailureKind::PermissionDenied,
                 ErrorCode::RemotePermissionDenied,
+                "Read access denied by",
             ),
         ] {
             let err = gat_engine::ReceiveError::RemoteRead {
@@ -569,6 +589,7 @@ mod tests {
 
             let failure: Failure = err.into();
             let diagnostic = failure.diagnostic();
+            assert!(diagnostic.summary().starts_with(wording));
             assert_eq!(diagnostic.code(), code);
             assert!(diagnostic.summary().contains("origin"));
             assert!(diagnostic.summary().contains("assets"));

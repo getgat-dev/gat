@@ -8,7 +8,17 @@ that set with objects from selected committed snapshots. Path filters apply
 before content is <Tooltip tip="Selected paths with identical content IDs need only one object within the applicable storage destination. Different filenames or revisions can reference the same bytes." cta="Content identity" href="/concepts/how-gat-works#content-identity-is-independent-of-path">deduplicated</Tooltip>.
 
 A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and summarizes
-each skipped mount. Cache problems are reported per path.
+each excluded mount. These exclusions alone leave the exit status at 0.
+Gat reports uploads and objects already present separately for each remote.
+Identical bytes routed to two remotes require a copy at each one.
+
+If a required object cannot be published because the local cache entry is
+missing or corrupt, push reports the affected object once using a representative
+path and exits with status 1. Other objects may already have been uploaded.
+If the working file still has the original content, use `gat add <path>`.
+For historical content, use `gat fetch --remote <name>` with the same path
+and history options from a source that holds those bytes. Retry the original
+push before sharing the Git commits. The report goes to stderr.
 
 <Accordion title="Upload imported content explicitly">
   A selection rooted at or inside a mount can upload its objects.
@@ -53,163 +63,96 @@ Usage: gat push [OPTIONS]
 Usage: gat push [OPTIONS]
 
 Options:
-  -o, --full-output
-          Show all rows and complete details
-
-      --selection <NAME>
-          Use this saved selection without changing the default
-
-          Applies to this operation only.
-
-      --path <PATH>
-          Select this file or subtree
-
-          When selecting from this repository, the path is relative to the
-          current directory, like Git, and is stored and displayed relative to
-          the repository root: `--path .` selects the current directory (the
-          whole repository when run from its root). Any explicit `--path`,
-          `--include`, or `--exclude` replaces the complete configured
-          selection.
-
-      --include <INCLUDE>
-          Include paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Component-aware: `*.bin` matches only
-          immediate children, while `**/*.bin` matches recursively. Empty means
-          everything under `--path`.
-
-      --exclude <EXCLUDE>
-          Exclude paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Excludes from the `--include` matches
-          (or from everything under `--path`, if `--include` is empty).
-          Component-aware like `--include`; exclude always wins over include.
-
       --remote <REMOTE>
           Remote to push to, overriding path routing
 
           When omitted, routes choose storage by path, with the configured
           default remote as fallback.
 
-      --rev <REV>
-          Select this revision (a commit, tag, or branch); repeatable
+  -o, --full-output
+          Show all rows and complete details
 
-          Accepts any rev-spec. Each one is resolved strictly and becomes its
-          own root. Alone (with no other history flag), selects only that
-          revision itself -- add `--ancestors`/`--depth`/`--since`/`--until` to
-          also walk its ancestry. Combinable with `--branches`/`--tags`;
-          mutually exclusive with `--all-history`.
-
-      --branches
-          Select every local and remote-tracking branch tip
-
-          Covers local (`refs/heads/**`) and remote-tracking (`refs/remotes/**`)
-          branches, deduplicated by commit id. There is no separate
-          remote-tracking-only flag -- select a specific remote-tracking ref
-          with `--rev origin/main`. Alone, selects only those tip commits
-          themselves, not their ancestry -- combine with `--ancestors` (or
-          `--depth`) to also walk backwards from each tip.
-
-          A branch that *validly* resolves to a non-commit object is silently
-          skipped rather than erroring; but a branch ref that *fails* to resolve
-          at all (dangling, corrupt, unreadable) makes resolution fail closed
-          with an error instead. Combinable with `--rev`/`--tags`; mutually
-          exclusive with `--all-history`.
-
-      --tags
-          Select every tag, peeled to the commit it points at
-
-          Alone, selects only those tagged commits themselves, not their
-          ancestry -- combine with `--ancestors` (or `--depth`) to also walk
-          backwards from each tag.
-
-          A tag that *validly* resolves to a non-commit object (e.g. a tag
-          pointing at a blob or tree) is silently skipped rather than erroring
-          -- use an explicit `--rev` if you need that case to fail loudly; but a
-          tag ref that *fails* to resolve at all makes resolution fail closed
-          with an error instead. Combinable with `--rev`/`--branches`; mutually
-          exclusive with `--all-history`.
-
-      --all-history
-          Select every commit-bearing ref and walk its full ancestry
-
-          Uses every ref of any kind (branches, tags, and anything else, e.g.
-          notes/CI refs) as roots and walks each one's full, unbounded ancestry
-          -- the only scope option that implicitly enables ancestry; every other
-          scope option stays `Tips` unless a traversal flag is also given.
-          Combine with `--depth` to cap the walked depth per root instead of
-          walking unbounded ancestry.
-
-          A ref that *validly* resolves to a non-commit object (e.g. one
-          pointing at a blob or tree) is silently skipped rather than erroring;
-          but a ref that *fails* to resolve at all (dangling, corrupt,
-          unreadable) makes resolution fail closed with an error instead.
-          Mutually exclusive with `--rev`/`--branches`/`--tags`: it is a
-          distinct, broader root set, not a shorthand for combining them.
-
-      --ancestors
-          Walk each selected root's full ancestry, not just the root itself
-
-          The walk is unbounded and visits closest ancestors first, not in
-          commit-timestamp order. With no scope selector given
-          (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults to
-          `HEAD` alone. Mutually exclusive with `--depth` (which already implies
-          walking ancestry, bounded).
-
-      --depth <DEPTH>
-          Visit at most this many commits per selected root
-
-          Counts *visited* commits (closest ancestors first, not
-          commit-timestamp order), then unions/deduplicates across roots. This
-          bounds how far the walk goes, not how many commits end up in the
-          result: combined with `--since`/`--until`, a commit outside the time
-          window still consumes one unit of the depth budget, so `--depth 5
-          --since DATE` can return fewer than 5 commits per root (even zero)
-          without walking further than 5 ancestors -- it never means "keep
-          walking until 5 commits match".
-
-          With no scope selector given
-          (`--rev`/`--branches`/`--tags`/`--all-history`), the root defaults to
-          `HEAD` alone -- `--depth 5` alone visits `HEAD` and its 4 closest
-          ancestors, not 5 commits from every branch/tag. `--branches --depth 5`
-          means up to 5 commits visited from *each* branch tip, not 5 total.
-          `--all-history --depth 5` keeps `--all-history`'s root set (every
-          commit-bearing ref) and only bounds that per-root walk to 5 commits
-          each. Mutually exclusive with `--ancestors`.
-
-      --since <SINCE>
-          Only include commits committed at or after this date
-
-          Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
-          Implies walking ancestry from the selected roots to find commits in
-          the time window, even without `--ancestors`/`--depth`; with no scope
-          selector given, the root defaults to `HEAD` alone.
-
-      --until <UNTIL>
-          Only include commits committed at or before this date
-
-          Accepts Git-style/ISO dates (e.g. `2024-01-01`, `2 weeks ago`).
-          Implies walking ancestry from the selected roots to find commits in
-          the time window, even without `--ancestors`/`--depth`; with no scope
-          selector given, the root defaults to `HEAD` alone.
-
-      --first-parent
-          Follow only the first parent of each commit
-
-          Excludes commits only reachable via a merged-in branch. Only
-          meaningful while walking ancestry -- implies walking it, even without
-          `--ancestors`/`--depth`/`--since`/`--until`; with no scope selector
-          given, the root defaults to `HEAD` alone (not every ref).
-
-      --exclude-rev <EXCLUDE_REV>
-          Exclude this revision and its ancestors; repeatable
-
-          Only meaningful while walking ancestry -- implies walking it, even
-          without `--ancestors`/`--depth`/`--since`/`--until`; with no scope
-          selector given, the root defaults to `HEAD` alone (not every ref).
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Path selection:
+      --selection <NAME>
+          Use this saved selection without changing the default
+
+          Applies to this operation only.
+
+      --path <PATH>
+          Select a file or subtree
+
+          For repository operations, paths are relative to the current
+          directory. Any inline selector replaces the configured selection. Use
+          `--path .` at the repository root for all paths.
+
+      --include <INCLUDE>
+          Include matching paths under `--path` (repeatable)
+
+          Use `*.bin` for immediate children or `**/*.bin` for recursive
+          matches. The default includes everything.
+
+      --exclude <EXCLUDE>
+          Exclude matching paths under `--path` (repeatable)
+
+          Exclusions take precedence over includes.
+
+History:
+      --rev <REV>
+          Select a commit, tag or branch tip (repeatable)
+
+          For example, `--rev v1.2 --depth 5` visits that commit and up to four
+          ancestors. Combine tips with `--branches` or `--tags`.
+
+      --branches
+          Select all local and remote-tracking branch tips
+
+          Use `--rev origin/main` for one branch. Add `--ancestors` to include
+          history.
+
+      --tags
+          Select all tags that point to commits
+
+          Add `--ancestors` to include history. Broken refs stop selection.
+
+      --all-history
+          Walk every commit-bearing ref and its ancestors
+
+          Includes refs beyond branches and tags. Use `--depth` to limit the
+          walk. Conflicts with other tip selectors.
+
+      --ancestors
+          Walk all ancestors of each selected tip (default tip is HEAD)
+
+      --depth <DEPTH>
+          Visit up to this many commits per tip, including the tip
+
+          Defaults to HEAD. Visits closest ancestors first. Commits outside a
+          date filter still count toward the limit.
+
+      --since <SINCE>
+          Include commits on or after this date
+
+          Walks from the selected tips or HEAD. Accepts Git dates such as
+          `2024-01-01` or `2 weeks ago`.
+
+      --until <UNTIL>
+          Include commits on or before this date
+
+          Walks history from the selected tips or HEAD.
+
+      --first-parent
+          Walk only first parents from the selected tips or HEAD
+
+      --exclude-rev <EXCLUDE_REV>
+          Walk history excluding this revision and its ancestors (repeatable)
+
+          Starts at HEAD when no tip is specified.
 ```
 
 </Accordion>

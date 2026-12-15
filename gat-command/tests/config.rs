@@ -570,7 +570,11 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
         },
     )
     .unwrap();
-    let SelectionOutcome::Default(Some(default)) = outcome else {
+    let SelectionOutcome::Default {
+        effective: Some(default),
+        ..
+    } = outcome
+    else {
         panic!("expected the persisted default");
     };
     assert!(default.record.definition.is_unrestricted());
@@ -630,7 +634,11 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
         ] {
             let before = gat_engine::test_support::config_loads();
             let (actual, chosen_in, defined_in) = if selection {
-                let SelectionOutcome::Default(default) = gat_command::saved_selection(
+                let SelectionOutcome::Default {
+                    effective: default,
+                    action,
+                    scope: saved_in,
+                } = gat_command::saved_selection(
                     &repo,
                     SelectionRequest::Default {
                         action: name.map_or(gat_engine::DefaultAction::Unset, |name| {
@@ -639,7 +647,8 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         scope,
                     },
                 )
-                .unwrap() else {
+                .unwrap()
+                else {
                     panic!("expected selection default");
                 };
                 assert!(
@@ -647,6 +656,12 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         .as_ref()
                         .is_none_or(|default| default.record.is_default)
                 );
+                assert_eq!(saved_in, scope);
+                match action {
+                    gat_engine::DefaultAction::Set(saved) => assert_eq!(Some(saved.as_str()), name),
+                    gat_engine::DefaultAction::Unset => assert!(name.is_none()),
+                    gat_engine::DefaultAction::Get => panic!("missing default change"),
+                }
                 let chosen_in = default.as_ref().map(|default| default.chosen_in);
                 let defined_in = default.as_ref().map(|default| default.record.scope);
                 (
@@ -655,7 +670,11 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                     defined_in,
                 )
             } else {
-                let RemoteOutcome::Default(default) = gat_command::remote(
+                let RemoteOutcome::Default {
+                    effective: default,
+                    action,
+                    scope: saved_in,
+                } = gat_command::remote(
                     &repo,
                     RemoteRequest::Default {
                         action: name.map_or(gat_engine::DefaultAction::Unset, |name| {
@@ -664,9 +683,16 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         scope,
                     },
                 )
-                .unwrap() else {
+                .unwrap()
+                else {
                     panic!("expected remote default");
                 };
+                assert_eq!(saved_in, scope);
+                match action {
+                    gat_engine::DefaultAction::Set(saved) => assert_eq!(Some(saved.as_str()), name),
+                    gat_engine::DefaultAction::Unset => assert!(name.is_none()),
+                    gat_engine::DefaultAction::Get => panic!("missing default change"),
+                }
                 let chosen_in = default.as_ref().map(|default| default.chosen_in);
                 let defined_in = default.as_ref().and_then(|default| default.defined_in);
                 (

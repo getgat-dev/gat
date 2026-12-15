@@ -55,7 +55,11 @@ pub struct RemoteDefault {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteOutcome {
-    Default(Option<RemoteDefault>),
+    Default {
+        effective: Option<RemoteDefault>,
+        action: DefaultAction<RemoteName>,
+        scope: ConfigScope,
+    },
     Show {
         record: RemoteRecord,
         scope: ConfigScope,
@@ -72,13 +76,17 @@ pub enum RemoteOutcome {
     Updated {
         name: RemoteName,
         url: RemoteUrlTemplate,
+        changed: bool,
     },
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
     #[error("removing remote `{name}` would leave the default dangling")]
-    DefaultWouldDangle { name: RemoteName },
+    DefaultWouldDangle {
+        name: RemoteName,
+        chosen_in: ConfigScope,
+    },
     #[error(transparent)]
     Scope(#[from] super::resource::ResourceScopeError),
     #[error("remote name is reserved")]
@@ -111,6 +119,8 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
             if matches!(action, DefaultAction::Get) {
                 let layers = repo.load_config_layers()?;
                 return Ok(default_outcome(
+                    action,
+                    scope,
                     &layers,
                     super::resource::definition(&layers, |c| c.remotes.default.as_ref()),
                 ));
@@ -118,7 +128,7 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
             let edit = repo.begin_configuration_edit()?;
             let layers = repo.load_config_layers()?;
             let mut cfg = layers.scoped(scope).clone();
-            cfg.remotes.default = action.into_name();
+            cfg.remotes.default = action.clone().into_name();
             let effective = layers.candidate_effective(scope, &cfg)?;
             if let Some(name) = &effective.remotes.default
                 && !effective.remotes.by_name.contains_key(name)
@@ -126,6 +136,8 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
                 return Err(RemoteError::UnknownRemote { name: name.clone() });
             }
             let outcome = default_outcome(
+                action,
+                scope,
                 &layers,
                 super::resource::candidate_definition(&layers, scope, &cfg, |c| {
                     c.remotes.default.as_ref()
@@ -186,19 +198,18 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
             if cfg.remotes.by_name.remove(&name).is_none() {
                 return Err(RemoteError::UnknownRemote { name });
             }
-            let candidate = layers.candidate_effective(scope, &cfg)?;
-            if let Some(default) = candidate.remotes.default
-                && !candidate.remotes.by_name.contains_key(&default)
+            let revealed = super::resource::revealed_scope(&layers, scope, |c| {
+                c.remotes.by_name.contains_key(&name)
+            });
+            if revealed.is_none()
+                && let Some((default, chosen_in)) =
+                    super::resource::definition(&layers, |c| c.remotes.default.as_ref())
+                && default == &name
             {
-                return Err(RemoteError::DefaultWouldDangle { name: default });
+                return Err(RemoteError::DefaultWouldDangle { name, chosen_in });
             }
             edit.commit(&layers, &cfg, scope)?;
-            Ok(RemoteOutcome::Removed {
-                revealed: super::resource::revealed_scope(&layers, scope, |c| {
-                    c.remotes.by_name.contains_key(&name)
-                }),
-                name,
-            })
+            Ok(RemoteOutcome::Removed { revealed, name })
         }
         RemoteRequest::Show { name } => {
             let layers = repo.load_config_layers()?;
@@ -235,27 +246,38 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
                 .by_name
                 .get_mut(&name)
                 .ok_or_else(|| RemoteError::UnknownRemote { name: name.clone() })?;
+            let changed = url.as_ref().is_some_and(|url| &remote.url != url);
             if let Some(url) = url {
                 remote.url = url;
             }
             let url = remote.url.clone();
-            edit.commit(&layers, &cfg, scope)?;
-            Ok(RemoteOutcome::Updated { name, url })
+            if changed {
+                edit.commit(&layers, &cfg, scope)?;
+            } else {
+                repo.validate_config_candidate(&layers, &cfg, scope)?;
+            }
+            Ok(RemoteOutcome::Updated { name, url, changed })
         }
     }
 }
 
 fn default_outcome(
+    action: DefaultAction<RemoteName>,
+    scope: ConfigScope,
     layers: &crate::ConfigLayers,
     choice: Option<(&RemoteName, ConfigScope)>,
 ) -> RemoteOutcome {
-    RemoteOutcome::Default(choice.map(|(name, chosen_in)| RemoteDefault {
-        name: name.clone(),
-        chosen_in,
-        defined_in: super::resource::defining_scope(layers, |c| {
-            c.remotes.by_name.contains_key(name)
+    RemoteOutcome::Default {
+        action,
+        scope,
+        effective: choice.map(|(name, chosen_in)| RemoteDefault {
+            name: name.clone(),
+            chosen_in,
+            defined_in: super::resource::defining_scope(layers, |c| {
+                c.remotes.by_name.contains_key(name)
+            }),
         }),
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -292,13 +314,20 @@ mod tests {
         };
         assert!(matches!(
             remote(&repo, request()).unwrap(),
-            RemoteOutcome::Default(None)
+            RemoteOutcome::Default {
+                effective: None,
+                ..
+            }
         ));
         let mut config = gat_core::config::Config::default();
         config.remotes.default = Some("missing".into());
         repo.save_config_scoped(&config, ConfigScope::Project)
             .unwrap();
-        let RemoteOutcome::Default(Some(default)) = remote(&repo, request()).unwrap() else {
+        let RemoteOutcome::Default {
+            effective: Some(default),
+            ..
+        } = remote(&repo, request()).unwrap()
+        else {
             panic!("expected a chosen remote");
         };
         assert_eq!(default.name.as_str(), "missing");
@@ -389,7 +418,11 @@ mod tests {
         add(&repo, "origin", url(temp.path())).unwrap();
         let replacement = url(&temp.path().join("replacement"));
 
-        let RemoteOutcome::Updated { name, url } = remote(
+        let RemoteOutcome::Updated {
+            name,
+            url,
+            changed: true,
+        } = remote(
             &repo,
             RemoteRequest::Update {
                 name: RemoteName::from_string("origin".to_string()),
@@ -397,7 +430,8 @@ mod tests {
                 scope: ConfigScope::Project,
             },
         )
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!("expected updated outcome");
         };
         assert_eq!(name.as_str(), "origin");

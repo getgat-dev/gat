@@ -140,6 +140,7 @@ pub fn config(
     observe: &dyn Fn(Surface<'_>),
 ) -> Result<ConfigOutcome> {
     use gat_core::settings::SettingChange;
+    observe(Surface::SettingKey(request.key.as_str()));
     validate_action(request.key, &request.action)?;
     let key = request.key;
     let (value, source) = match &request.action {

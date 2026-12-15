@@ -13,7 +13,7 @@ impl From<CompareError> for Failure {
             CompareErrorKind::GitIndex => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
-                    "Could not read the git index",
+                    "Could not read the Git index",
                 ),
                 err,
             ),
@@ -24,7 +24,7 @@ impl From<CompareError> for Failure {
             CompareErrorKind::GitObject => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
-                    "Could not read a persisted gat.lock from git",
+                    "Could not read a committed gat.lock from Git",
                 ),
                 err,
             ),
@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not read the git index"
+            "Could not read the Git index"
         );
         crate::error::map::assert_sentinel_hidden_but_retained(&failure, TECHNICAL);
     }
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not read a persisted gat.lock from git"
+            "Could not read a committed gat.lock from Git"
         );
         crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }

@@ -58,6 +58,27 @@ transfer, or run `gat remote default origin`. See
 [remote setup](https://getgat.dev/set-up-a-remote) for sharing storage configuration and
 [How Gat works](https://getgat.dev/concepts/how-gat-works) for the lock, cache, and working files.
 
+## Terminal output
+
+Use `-o` or `--full-output` to see all rows and full details. Use
+`--no-progress` to disable spinners and progress bars. Set `NO_COLOR=1`
+to disable color independently.
+
+| Stream | Output |
+| --- | --- |
+| Standard output | Reports from `status`, `diff`, `ls-files`, `add`, `rm` and `system`, configuration and resource queries, effective defaults, explicit help and version |
+| Standard error | Errors, hints outside reports, lifecycle notices, progress, routine confirmations and results from `init`, `mv`, `push`, `fetch`, `pull`, `sync` and `gc` |
+
+For example, `gat sync --dry-run 2>preview.txt` captures the preview and
+any warnings. For scripts, `gat ls-files --format jsonl` or `--format raw`
+writes every selected record to standard output. Scope notices stay on
+standard error.
+
+A successful command exits with 0. A completed inspection can report findings
+and still succeed. Command failures, unresolved sync or pull results, incomplete
+publication and unresolved repairs exit with 1. Invalid usage exits with 2.
+Git hooks tolerate unresolved paths and report them without failing Git.
+
 ## Docs
 
 Open the documentation at **[getgat.dev](https://getgat.dev/)**.

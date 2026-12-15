@@ -198,15 +198,14 @@ struct TerminalTask {
 
 impl TerminalTask {
     fn begin(spec: ProgressSpec) -> Self {
-        let bar = ProgressBar::new_spinner();
         let class = classify(spec.unit(), spec.total());
-        bar.set_style(style_for(class));
+        // The builder methods prepare state without drawing intermediate frames.
+        let mut bar =
+            ProgressBar::with_draw_target(spec.total(), indicatif::ProgressDrawTarget::stderr())
+                .with_style(style_for(class))
+                .with_message(compose_message(spec.operation(), None).into_text());
         if let Some(unit) = spec.unit() {
-            bar.set_prefix(unit_line(unit).into_text());
-        }
-        bar.set_message(compose_message(spec.operation(), None).into_text());
-        if let Some(total) = spec.total() {
-            bar.set_length(total);
+            bar = bar.with_prefix(unit_line(unit).into_text());
         }
         // Determinate bars redraw as they advance; spinners need a ticker.
         if class != RenderClass::DeterminateItems {
@@ -286,6 +285,8 @@ pub struct ProgressOptions {
     /// Running as an internal Git command (hook or merge driver): must stay
     /// silent so transient output does not interfere with Git.
     pub hook_mode: bool,
+    /// Explicit motion opt-out independent of the color policy.
+    pub disabled: bool,
 }
 
 /// Build the reporter to use for this invocation: a real terminal
@@ -307,7 +308,7 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
 /// real stderr tty: hook mode or a non-tty stderr each independently
 /// force full suppression.
 const fn should_suppress(options: ProgressOptions, stderr_is_tty: bool) -> bool {
-    options.hook_mode || !stderr_is_tty
+    options.disabled || options.hook_mode || !stderr_is_tty
 }
 
 fn stderr_is_tty() -> bool {
@@ -590,6 +591,13 @@ mod tests {
 
     #[test]
     fn progress_is_drawn_only_on_a_tty_outside_hook_mode() {
+        assert!(should_suppress(
+            ProgressOptions {
+                hook_mode: false,
+                disabled: true
+            },
+            true
+        ));
         for (hook_mode, tty, suppressed) in [
             (true, true, true),
             (true, false, true),
@@ -597,7 +605,13 @@ mod tests {
             (false, true, false),
         ] {
             assert_eq!(
-                should_suppress(ProgressOptions { hook_mode }, tty),
+                should_suppress(
+                    ProgressOptions {
+                        hook_mode,
+                        disabled: false
+                    },
+                    tty
+                ),
                 suppressed
             );
         }

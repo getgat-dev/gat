@@ -268,7 +268,12 @@ fn remote_template_display_does_not_depend_on_environment() {
         let displayed = String::from_utf8_lossy(&unset.stdout);
         if args == ["remote", "list"] {
             assert!(displayed.contains("azblob://"));
-            assert!(displayed.contains("..."));
+            assert!(
+                displayed
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains(template)
+            );
         } else {
             assert!(displayed.contains(template));
         }

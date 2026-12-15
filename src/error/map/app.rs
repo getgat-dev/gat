@@ -12,11 +12,10 @@ impl From<AppError> for Failure {
                 "History flags require `--remote`",
             )
             .with_detail(UserLine::compose([
-                UserLine::authored("local "),
+                UserLine::authored("Local "),
                 UserLine::command("gat status"),
                 UserLine::authored(
-                    " has no history concept; history selection only makes \
-                 sense when comparing against a remote's history.",
+                    " compares the working lock with the Git index. Use remote status to check objects referenced by Git history.",
                 ),
             ]))
             .with_hint(UserLine::compose([
@@ -28,12 +27,12 @@ impl From<AppError> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 "`--dry-run` cannot be combined with `--fetch`",
             )
-            .with_hint("`--dry-run` never fetches; remove one of the two flags."),
+            .with_hint("`--dry-run` never fetches. Remove one of the two flags."),
             AppError::DryRunConflictsWithRepair => Diagnostic::new(
                 ErrorCode::InvalidArgumentValue,
                 "`--dry-run` cannot be combined with `--repair`",
             )
-            .with_hint("`--dry-run` never repairs; remove one of the two flags."),
+            .with_hint("`--dry-run` never repairs. Remove one of the two flags."),
         };
         Self::expected(diagnostic)
     }

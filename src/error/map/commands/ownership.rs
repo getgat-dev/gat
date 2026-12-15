@@ -20,11 +20,11 @@ impl From<OwnershipError> for Failure {
             )
             .with_subject(UserLine::gat_path(&err.path))
             .with_hint(UserLine::compose([
-                UserLine::authored("use "),
+                UserLine::authored("Use "),
                 UserLine::command("gat mount"),
                 UserLine::authored(" commands to change paths under `"),
                 UserLine::gat_path(&err.target),
-                UserLine::authored("`"),
+                UserLine::authored("`."),
             ])),
         )
     }

@@ -10,6 +10,13 @@ pub enum Stream {
     Stderr,
 }
 
+#[derive(Clone, Copy)]
+enum Block {
+    Empty,
+    Content,
+    SeparatorPending,
+}
+
 /// A stream-aware failure; technical source text is never rendered.
 #[derive(Debug, thiserror::Error)]
 #[error("output write failed")]
@@ -35,6 +42,7 @@ pub struct Output<'a> {
     layouts: [super::OutputLayout; 2],
     /// Stdout holds written but unflushed presentation lines.
     stdout_pending: bool,
+    blocks: [Block; 2],
 }
 
 impl<'a> Output<'a> {
@@ -45,6 +53,7 @@ impl<'a> Output<'a> {
             records: None,
             layouts: [super::OutputLayout::default(); 2],
             stdout_pending: false,
+            blocks: [Block::Empty; 2],
         }
     }
 
@@ -64,10 +73,7 @@ impl<'a> Output<'a> {
     }
 
     pub(crate) const fn layout(&self, stream: Stream) -> super::OutputLayout {
-        self.layouts[match stream {
-            Stream::Stdout => 0,
-            Stream::Stderr => 1,
-        }]
+        self.layouts[stream as usize]
     }
 
     pub(crate) fn prose_width(&self, stream: Stream) -> usize {
@@ -120,12 +126,26 @@ impl<'a> Output<'a> {
         })
     }
 
+    /// Commit a separator only when a second block arrives on this stream.
+    pub(crate) const fn section(&mut self, stream: Stream) {
+        let block = &mut self.blocks[stream as usize];
+        if matches!(block, Block::Content) {
+            *block = Block::SeparatorPending;
+        }
+    }
+
     pub(crate) fn line(
         &mut self,
         stream: Stream,
         args: fmt::Arguments<'_>,
     ) -> Result<(), WriteFailure> {
-        self.write(stream, format_args!("{args}\n"))
+        let separator = if matches!(self.blocks[stream as usize], Block::SeparatorPending) {
+            "\n"
+        } else {
+            ""
+        };
+        self.blocks[stream as usize] = Block::Content;
+        self.write(stream, format_args!("{separator}{args}\n"))
     }
 
     /// Write machine-readable records to standard output through one buffered

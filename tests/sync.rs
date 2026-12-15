@@ -608,7 +608,7 @@ fn sync_fetch_fetches_only_needed_objects_and_fails_when_fetching_fails() {
     drop(remote);
     assert!(matches!(
         gat_command::sync(&repo, fetching, &NoopProgress),
-        Err(SyncError::Fetch(_))
+        Err(SyncError::FetchDuringSync { .. })
     ));
     assert_eq!(
         std::fs::read(tmp.path().join("old-copy.bin")).unwrap(),
@@ -637,7 +637,12 @@ fn sync_fetch_writes_objects_fetched_before_a_failure() {
         &NoopProgress,
     );
 
-    assert!(matches!(result, Err(SyncError::Fetch(_))), "{result:?}");
+    let Err(SyncError::FetchDuringSync { outcome, .. }) = &result else {
+        panic!("expected a partial sync, got {result:?}");
+    };
+    assert_eq!(outcome.outcome.replaced, 1);
+    assert_eq!(outcome.fetched, 1);
+    assert_eq!(outcome.outcome.missing.len(), 1);
     assert!(root.object_path_for_test(&old).exists());
     assert_eq!(
         std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
@@ -672,7 +677,7 @@ fn hook_auto_fetch_propagates_local_cache_failures() {
     let result = gat_command::hook(&repo, &NoopProgress);
     set_mode(0o755);
 
-    let Err(SyncError::Fetch(error)) = result else {
+    let Err(SyncError::FetchDuringSync { source: error, .. }) = result else {
         panic!("expected a local fetch failure, got {result:?}");
     };
     assert!(!error.is_remote_failure(), "{error:?}");
@@ -729,7 +734,7 @@ fn hook_auto_fetch_propagates_a_local_failure_beside_a_remote_failure() {
         let result = gat_command::hook(&repo, &NoopProgress);
         set_mode(0o755);
 
-        let Err(SyncError::Fetch(error)) = result else {
+        let Err(SyncError::FetchDuringSync { source: error, .. }) = result else {
             panic!("{unpushed_path}: expected a local fetch failure, got {result:?}");
         };
         assert!(

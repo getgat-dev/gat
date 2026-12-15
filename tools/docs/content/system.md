@@ -6,6 +6,12 @@ Inspect and maintain <Tooltip tip="Clone-specific bookkeeping, cache data, and G
 | `repair` | Restore repository consistency. |
 | `clean` | Remove disposable state. Explicit purge flags can delete cached objects or temporary files. |
 
+A completed inspection exits with status 0 even when it reports problems.
+Repair exits with status 1 if recovery is unresolved or a newer database
+schema prevents the repair. An unresolved lock stops `repair all` before
+state, cache and Git repairs. A successful state rebuild may still require
+validation. Run `gat sync --path .` from the repository root to cover all files.
+
 <Warning>
 Purging cached objects can remove your only copy of unpublished content.
 Upload or back up needed objects before using `--purge-objects`.

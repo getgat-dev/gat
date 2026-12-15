@@ -16,7 +16,7 @@ pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic 
             "Could not read the pending mount transaction journal",
         )
         .with_hint(
-            "Check access to the pending transaction files and use a compatible gat version. \
+            "Check access to the pending transaction files and use a compatible Gat version. \
              Preserve the journal and staged data for recovery.",
         ),
         MountRecoveryFailureKind::Persistence => Diagnostic::new(

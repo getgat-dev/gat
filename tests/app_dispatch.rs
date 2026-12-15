@@ -683,10 +683,10 @@ fn gc_no_history_overrides_conservative_default() {
         (vec!["gc", "--no-history", "--dry-run"], 1),
     ] {
         let outcome = app::run(parse(&args), &context, &NoopProgress).unwrap();
-        let app::Outcome::GarbageCollected(report) = outcome else {
+        let app::Outcome::GarbageCollected(gc) = outcome else {
             panic!("expected GC outcome");
         };
-        assert_eq!(report.deleted, expected);
+        assert_eq!(gc.report.deleted, expected);
     }
 }
 

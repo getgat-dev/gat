@@ -1,6 +1,6 @@
 ---
 title: "gat sync"
-description: "Reconcile the working tree and materialize files."
+description: "Reconcile working files with `gat.lock` using the cache by default."
 ---
 
 Sync updates working files to match the current `gat.lock`, using the local
@@ -10,17 +10,31 @@ cache. Preview updates, removals, conflicts, and missing objects before applying
 gat sync --dry-run
 ```
 
-Sync preserves conflicting local edits unless you pass `--force`. It never
-removes unmanaged data that obstructs a desired path, even with `--force`.
+The preview and execution reports go to stderr. To save a preview, run
+`gat sync --dry-run 2>sync-preview.txt`. A preview describes what would
+change and leaves working files untouched. Both modes return exit status 1
+if selected paths remain unresolved.
+
+Sync preserves conflicting local edits unless you pass `--force`. Reuse the
+same selection options from the same directory when reviewing and resolving
+conflicts. Dropping those options can change which local edits are overwritten
+or removed. A pre-existing file at a tracked path can be replaced even on
+the first sync. Move blocking directories or ancestor files aside first.
+`--force` cannot clear these obstructions.
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving conflicts](/concepts/automatic-sync#local-changes-and-conflicts).
 
 | Option | Effect |
 | --- | --- |
-| `--fetch` | Fetch missing objects before reconciliation. Also enabled by `sync.auto_fetch`. |
+| `--fetch` | Fetch missing objects needed during reconciliation. Also enabled by `sync.auto_fetch`. |
 | `--repair` | Fetch clean replacements for corrupted cache objects. Also enabled by `sync.auto_repair`. |
 | `--trust-state` | Skip file checks where desired content and recorded materialized state agree. Also enabled by `sync.trust_state`. |
 | `--rematerialize` | Recreate clean files using the current materialization strategy, always validating them. Preview with `--dry-run`. |
+
+If a fetch fails, Gat can still apply changes using cached content and completed
+downloads. The diagnostic includes applied changes. After resolving the cause,
+retry the sync using the same selection. One downloaded object can restore
+several files with identical bytes.
 
 Without fetching or repair enabled, sync uses only the local cache.
 [Materialization strategies](/guides/improving-performance#avoid-unnecessary-copying-during-materialization)
@@ -58,40 +72,8 @@ Usage: gat sync [OPTIONS]
 Usage: gat sync [OPTIONS]
 
 Options:
-  -o, --full-output
-          Show all rows and complete details
-
-      --selection <NAME>
-          Use this saved selection without changing the default
-
-          Applies to this operation only.
-
-      --path <PATH>
-          Select this file or subtree
-
-          When selecting from this repository, the path is relative to the
-          current directory, like Git, and is stored and displayed relative to
-          the repository root: `--path .` selects the current directory (the
-          whole repository when run from its root). Any explicit `--path`,
-          `--include`, or `--exclude` replaces the complete configured
-          selection.
-
-      --include <INCLUDE>
-          Include paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Component-aware: `*.bin` matches only
-          immediate children, while `**/*.bin` matches recursively. Empty means
-          everything under `--path`.
-
-      --exclude <EXCLUDE>
-          Exclude paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Excludes from the `--include` matches
-          (or from everything under `--path`, if `--include` is empty).
-          Component-aware like `--include`; exclude always wins over include.
-
       --force
-          Overwrite or remove locally modified gat-managed files
+          Overwrite or remove conflicting files at tracked paths
 
           Without this flag, locally modified files are left untouched and
           reported as conflicts.
@@ -103,11 +85,9 @@ Options:
           conflict/missing object.
 
       --trust-state
-          Trust recorded state instead of validating the working tree
+          Trust recorded state and skip working file validation
 
-          Trusts `gat.lock` plus recorded materialized state without touching
-          the working tree. This opts into the fast path; by default `gat sync`
-          validates with Git-style lazy stat-then-hash fallback.
+          By default Gat checks file metadata and hashes content when needed.
 
       --fetch
           Download missing objects this sync needs, then write their files
@@ -118,37 +98,55 @@ Options:
           sync.auto_fetch true`, for one run.
 
       --repair
-          Re-fetch corrupted cache objects instead of only reporting them
-
-          Applies to any cache object found corrupted during this sync (a
-          conflict where the cache object gat would have used is itself bad, not
-          just the working file); the object is re-fetched and re-materialized
-          from a remote.
+          Download replacements for corrupt cache objects found during sync
 
       --remote <REMOTE>
           Remote for `--fetch`/`--repair`, overriding path routing
 
           Fetches missing and repairs corrupted cache objects from this remote.
           When omitted, routes choose storage by path, with the configured
-          default remote as fallback. Only meaningful with `--fetch`/`--repair`
-          (or `sync.auto_fetch`/`sync.auto_repair`).
+          default remote as fallback. Only meaningful with `--fetch`,
+          `--repair`, `sync.auto_fetch` or `sync.auto_repair`.
 
       --rematerialize
           Recreate up-to-date files with the current materialization strategy
 
-          Uses the current `cache.materialization_strategy`, even though the
-          files' content is already up to date. Unlike a plain `gat sync` (which
-          leaves an already-correct file untouched no matter how
-          `cache.materialization_strategy` changed), this may rewrite a large
-          amount of working-tree data: every selected clean file is recreated.
-          Forces full working-tree validation for this run (bypassing
-          `sync.trust_state`'s fast path) so a locally modified file is reported
-          as a conflict instead of silently overwritten; combine with `--force`
-          to overwrite it anyway. Combinable with `--dry-run` to preview what
-          would be recreated.
+          Rewrites every selected clean file, potentially moving large amounts
+          of data. Forces validation even with `sync.trust_state`. Preview with
+          `--dry-run`. Adding `--force` can overwrite local edits.
+
+  -o, --full-output
+          Show all rows and complete details
+
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Path selection:
+      --selection <NAME>
+          Use this saved selection without changing the default
+
+          Applies to this operation only.
+
+      --path <PATH>
+          Select a file or subtree
+
+          For repository operations, paths are relative to the current
+          directory. Any inline selector replaces the configured selection. Use
+          `--path .` at the repository root for all paths.
+
+      --include <INCLUDE>
+          Include matching paths under `--path` (repeatable)
+
+          Use `*.bin` for immediate children or `**/*.bin` for recursive
+          matches. The default includes everything.
+
+      --exclude <EXCLUDE>
+          Exclude matching paths under `--path` (repeatable)
+
+          Exclusions take precedence over includes.
 ```
 
 </Accordion>

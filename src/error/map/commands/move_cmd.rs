@@ -14,16 +14,16 @@ impl From<MoveError> for Failure {
             MoveError::PathPolicy(source) => source.into(),
             MoveError::RepositoryMutation(source) => (*source).into(),
             MoveError::SourceNotTracked { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is not tracked by gat")
+                Diagnostic::new(ErrorCode::Conflict, "This path is not tracked by Gat")
                     .with_subject(UserLine::gat_path(path)),
             ),
             MoveError::DestinationTracked { ref dst, .. } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::Conflict,
-                    "The destination is already tracked by gat",
+                    "The destination is already tracked by Gat",
                 )
                 .with_subject(UserLine::gat_path(dst))
-                .with_hint("Pass --force to replace the tracked destination."),
+                .with_hint("Pass `--force` to replace the tracked destination."),
             ),
             MoveError::DestinationIsDirectory { ref path } => Self::expected(
                 Diagnostic::new(
@@ -38,7 +38,7 @@ impl From<MoveError> for Failure {
             MoveError::DestinationExists { ref dst, .. } => Self::expected(
                 Diagnostic::new(ErrorCode::Conflict, "The destination already exists")
                     .with_subject(UserLine::gat_path(dst))
-                    .with_hint("Pass --force to replace the destination."),
+                    .with_hint("Pass `--force` to replace the destination."),
             ),
             MoveError::CheckDestination { source, .. } => source.into(),
             MoveError::Worktree(source) => worktree_move_failure(*source),

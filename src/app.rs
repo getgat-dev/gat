@@ -887,6 +887,8 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
 #[must_use]
 pub fn exit_code(outcome: &Outcome) -> u8 {
     match outcome {
+        Outcome::Pushed(outcome) => u8::from(!outcome.is_complete()),
+        Outcome::System(outcome) => u8::from(!outcome.is_complete()),
         Outcome::Pulled(outcome) | Outcome::Synced(outcome) => u8::from(!outcome.is_clean()),
         _ => 0,
     }
@@ -1490,9 +1492,12 @@ mod tests {
             output.set_full_output(full);
             crate::output::render::render(&mut output, outcome).unwrap();
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
-            assert_eq!(text.contains("(... 6 more rows)"), omitted);
+            assert_eq!(
+                text.contains("(... 6 more rows, use -o to show all)"),
+                omitted
+            );
             assert_eq!(text.contains("data-24.bin"), full);
-            assert!(text.contains("25 files"));
+            assert!(text.starts_with("✓ Tracked files: 25\n"));
             assert!(stderr.is_empty());
         }
     }

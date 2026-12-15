@@ -1435,6 +1435,28 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
     let outcome = push(&repo, None, None, &progress).unwrap();
 
     assert_eq!(outcome.total, 1, "one unique object");
+    assert!(outcome.is_complete());
+    assert_eq!(outcome.destinations.len(), 2);
+    for name in ["origin", "backup"] {
+        assert_eq!(
+            outcome.destinations[name],
+            gat_command::PushCounts {
+                uploaded: 1,
+                ..Default::default()
+            }
+        );
+    }
+    let repeat = push(&repo, None, None, &NoopProgress).unwrap();
+    assert_eq!(repeat.destinations.len(), 2);
+    for counts in repeat.destinations.values() {
+        assert_eq!(
+            *counts,
+            gat_command::PushCounts {
+                already_present: 1,
+                ..Default::default()
+            }
+        );
+    }
     let task = progress.only(ProgressOperation::Pushing);
     assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
     assert_eq!(task.position, 2, "one step per remote obligation");
@@ -2751,6 +2773,11 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
         let desired = DesiredOperation::acquire_with_limits(&repo, &progress, limits).unwrap();
         let outcome = push_selected(desired, None, &progress).unwrap();
         assert_eq!(outcome.total, 1);
+        assert!(!outcome.is_complete());
+        assert_eq!(outcome.destinations.len(), 2);
+        for counts in outcome.destinations.values() {
+            assert_eq!(counts.unpublished, 1);
+        }
         assert_eq!(
             outcome.skipped,
             [gat_command::PushSkip {

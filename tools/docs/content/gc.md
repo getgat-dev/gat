@@ -32,15 +32,26 @@ repositories are protected; their uncommitted changes are not included.
   resolve in each one; per-repository selectors are not supported.
 </Accordion>
 
-Start with `--dry-run`. Remote deletion requires `--unsafe`:
+Start with `--dry-run`. Gat identifies the local cache or named remote and
+reports planned deletions on standard error. To save a preview, redirect
+that stream with `gat gc --dry-run 2>gc-preview.txt`.
+
+If Git history is shallow or an additional repository cannot be inspected,
+the preview counts uncertain objects separately and explains the cause.
+Restore access to the missing history and repeat the preview. In a shallow
+clone, `git fetch --unshallow` can retrieve the full history.
+
+Remote deletion requires `--unsafe`. Preview the **same options**, including
+the override, before deleting anything.
 
 ```sh
+gat gc --remote origin --dry-run --unsafe --repository ../other-project
 gat gc --remote origin --unsafe --repository ../other-project
 ```
 
 <Danger>
-An inspection failure or shallow history blocks deletion unless `--unsafe` is
-supplied; dry runs report uncertain objects. `--unsafe` can delete objects still
-in use. It does not protect against concurrent uploads or unlisted repositories
-sharing storage.
+An inspection failure or shallow history blocks deletion by default.
+`--unsafe` permits deletion of uncertain objects that other histories may
+still reference. Concurrent uploads and unlisted repositories sharing
+storage also put content at risk.
 </Danger>

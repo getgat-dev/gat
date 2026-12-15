@@ -70,11 +70,20 @@ pub enum SelectionOutcome {
         name: SelectionName,
         revealed: Option<ConfigScope>,
     },
-    Default(Option<SelectionDefault>),
+    Default {
+        effective: Option<SelectionDefault>,
+        action: DefaultAction<SelectionName>,
+        scope: ConfigScope,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SavedSelectionError {
+    #[error("removing selection `{name}` would leave the default dangling")]
+    DefaultWouldDangle {
+        name: SelectionName,
+        chosen_in: ConfigScope,
+    },
     #[error("selection name is reserved")]
     ReservedName,
     #[error("selection `{name}` already exists")]
@@ -132,9 +141,11 @@ pub fn saved_selection(
                 let edit = repo.begin_configuration_edit()?;
                 let layers = repo.load_config_layers()?;
                 let mut cfg = layers.scoped(scope).clone();
-                cfg.selections.default = action.into_name();
+                cfg.selections.default = action.clone().into_name();
                 layers.candidate_effective(scope, &cfg)?;
                 let result = default_outcome(
+                    action,
+                    scope,
                     &layers,
                     super::resource::candidate_definition(&layers, scope, &cfg, |c| {
                         c.selections.default.as_ref()
@@ -145,6 +156,8 @@ pub fn saved_selection(
             }
             let layers = repo.load_config_layers()?;
             default_outcome(
+                action,
+                scope,
                 &layers,
                 super::resource::definition(&layers, |c| c.selections.default.as_ref()),
             )
@@ -226,6 +239,13 @@ pub fn saved_selection(
             }
             let revealed =
                 revealed_scope(&layers, scope, |c| c.selections.by_name.contains_key(&name));
+            if revealed.is_none()
+                && let Some((default, chosen_in)) =
+                    super::resource::definition(&layers, |c| c.selections.default.as_ref())
+                && default == &name
+            {
+                return Err(SavedSelectionError::DefaultWouldDangle { name, chosen_in });
+            }
             edit.commit(&layers, &cfg, scope)?;
             Ok(SelectionOutcome::Removed { name, revealed })
         }
@@ -249,11 +269,15 @@ fn selection_record(
 }
 
 fn default_outcome(
+    action: DefaultAction<SelectionName>,
+    scope: ConfigScope,
     layers: &crate::ConfigLayers,
     choice: Option<(&SelectionName, ConfigScope)>,
 ) -> Result<SelectionOutcome, SavedSelectionError> {
-    Ok(SelectionOutcome::Default(
-        choice
+    Ok(SelectionOutcome::Default {
+        action,
+        scope,
+        effective: choice
             .map(|(name, chosen_in)| {
                 Ok::<_, SavedSelectionError>(SelectionDefault {
                     record: selection_record(layers, name.clone(), true)?,
@@ -261,5 +285,5 @@ fn default_outcome(
                 })
             })
             .transpose()?,
-    ))
+    })
 }

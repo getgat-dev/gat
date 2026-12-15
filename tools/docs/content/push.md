@@ -3,7 +3,17 @@ that set with objects from selected committed snapshots. Path filters apply
 before content is <Tooltip tip="Selected paths with identical content IDs need only one object within the applicable storage destination. Different filenames or revisions can reference the same bytes." cta="Content identity" href="/concepts/how-gat-works#content-identity-is-independent-of-path">deduplicated</Tooltip>.
 
 A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and summarizes
-each skipped mount. Cache problems are reported per path.
+each excluded mount. These exclusions alone leave the exit status at 0.
+Gat reports uploads and objects already present separately for each remote.
+Identical bytes routed to two remotes require a copy at each one.
+
+If a required object cannot be published because the local cache entry is
+missing or corrupt, push reports the affected object once using a representative
+path and exits with status 1. Other objects may already have been uploaded.
+If the working file still has the original content, use `gat add <path>`.
+For historical content, use `gat fetch --remote <name>` with the same path
+and history options from a source that holds those bytes. Retry the original
+push before sharing the Git commits. The report goes to stderr.
 
 <Accordion title="Upload imported content explicitly">
   A selection rooted at or inside a mount can upload its objects.

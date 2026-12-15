@@ -62,8 +62,9 @@ fn mapped_commands_remain_copyable_in_summaries_details_and_hints() {
         (
             Failure::from(RemoteError::DefaultWouldDangle {
                 name: RemoteName::from_string("origin".into()),
+                chosen_in: ConfigScope::Local,
             }),
-            "`gat remote default`",
+            "`gat remote default --unset --local`",
         ),
         (
             Failure::from(SystemError::RecoveryChoiceOnlyForLock),
@@ -81,7 +82,7 @@ fn mapped_commands_remain_copyable_in_summaries_details_and_hints() {
             Failure::from(AddError::AlreadyGitTracked {
                 path: GatPath::parse_canonical("a file.bin").unwrap(),
             }),
-            "`git rm --cached a file.bin`",
+            "`git --literal-pathspecs rm --cached -- <path>`",
         ),
     ] {
         for width in [20, 39, 40, 60, 100, 120] {
@@ -155,6 +156,40 @@ fn resource_hints_distinguish_reads_from_writes_and_keep_commands_copyable() {
                     assert!(!text.contains(update), "read suggests mutation: {text}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn command_templates_keep_dynamic_paths_and_resource_names_out_of_shell_input() {
+    for name in [
+        "dir/two words.bin",
+        "-leading",
+        "a'b",
+        "files/*.bin",
+        "back`tick",
+        "dollar$sign",
+    ] {
+        let failures = [
+            Failure::from(gat_command::AddError::AlreadyGitTracked {
+                path: gat_core::lexical_path::GatPath::parse_canonical(name).unwrap(),
+            }),
+            Failure::from(gat_command::RemoteError::DuplicateRemote { name: name.into() }),
+            Failure::from(gat_command::RouteError::AlreadyExists { name: name.into() }),
+            Failure::from(gat_command::MountError::AlreadyExists { name: name.into() }),
+            Failure::from(gat_command::SavedSelectionError::AlreadyExists { name: name.into() }),
+        ];
+        for (failure, template) in failures.iter().zip([
+            "git --literal-pathspecs rm --cached -- <path>",
+            "gat remote update <name> --url <url>",
+            "gat route update <name> --path <path>",
+            "gat mount update --help",
+            "gat selection update --help",
+        ]) {
+            let hints = failure.diagnostic().hints().join(" ");
+            assert!(hints.contains(template), "{hints}");
+            assert!(!hints.contains(name), "{hints}");
+            assert!(failure.diagnostic().subject().unwrap().contains(name));
         }
     }
 }

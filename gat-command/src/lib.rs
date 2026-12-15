@@ -52,7 +52,7 @@ pub use init::{
 };
 pub use move_cmd::{MoveError, MoveOutcome, MoveRequest, move_path};
 pub use ownership::OwnershipError;
-pub use push::{PushError, PushOutcome, PushSkip, PushSkipReason, push};
+pub use push::{PushCounts, PushError, PushOutcome, PushSkip, PushSkipReason, push};
 pub use remote_status::{
     MissingRemoteObject, RemoteStatusError, RemoteStatusOutcome, remote_status,
 };

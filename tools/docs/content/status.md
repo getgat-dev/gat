@@ -11,11 +11,19 @@ to check working files against `gat.lock`, and {{command:add}} to record
 edits. Cache presence does not verify cached bytes.
 </Note>
 
+The compact report lists changed paths first, followed by unchanged paths
+missing cached content. Use `gat status -o` for every row in lock path order.
+For paths marked `uncached`, run {{command:fetch}} from the same directory
+with the same selection options. Keep an explicit `--path .` if you used it
+to override the configured default.
+
 With `--remote`, check whether required objects exist. A bare
-{{arg:status:remote}} follows path routing; a named value forces one remote.
+{{arg:status:remote}} follows path routing. A named value forces one remote.
+Each required copy represents one distinct object at one destination. Two
+paths with identical content require one copy if they use the same remote
+and two copies if they use different remotes. Each missing row shows a
+representative path, the destination, the route when applicable and a short
+object ID. Use `gat status --remote -o` to see full IDs. A successful check
+exits with status 0 even when it reports missing copies.
 See [remote routing](/guides/using-multiple-remotes#remote-selection-at-a-glance)
 for storage precedence. [History flags](/concepts/history-selection) apply only to remote checks. Mount-owned entries show their mount name.
-
-Missing cache objects use the short `uncached` annotation, with recovery guidance
-below the rows. Rows and long metadata are limited by default; use `gat status --full-output`
-(or `gat status -o`) to inspect every row and complete metadata.

@@ -193,6 +193,22 @@ variant and build safe wording from its fields. Use the appropriate
 URLs. Add an adversarial sentinel test whenever a new low-level error source
 must be mapped.
 
+### Terminal conventions
+
+- Lead with the operation, outcome and units. State any limited selection
+  before the rows. Use conditional wording for previews.
+- Use ✓ for completion, → for a preview or change, ! for attention and ✗
+  for failure. Reserve A, M and D for tracked changes. Leave inventory
+  unmarked and name exceptions in words. Keep recovery guidance at normal
+  contrast and show it once.
+- Prioritize affected rows in compact reports. Preserve essential details
+  at narrow widths and keep full reports complete. Check both sides of
+  layout thresholds and the row limit, with color disabled as well.
+- Use templates for user-supplied arguments. Preserve the relevant working
+  directory and selection in advice. Test the scope, final state and exit
+  status together. See [Terminal output](README.md#terminal-output) for
+  stream and exit conventions.
+
 ## Tests
 
 - Put focused tests for private logic beside the code in an inline

@@ -1,7 +1,6 @@
 //! `Failure` mapping for `gat_command::RemoteStatusError`.
 
 use super::super::super::Failure;
-use crate::presentation::UserLine;
 use gat_command::RemoteStatusError;
 
 impl From<RemoteStatusError> for Failure {
@@ -25,8 +24,7 @@ impl From<RemoteStatusError> for Failure {
 impl From<gat_command::MissingRemoteConfigError> for Failure {
     fn from(err: gat_command::MissingRemoteConfigError) -> Self {
         Self::expected(
-            super::super::remote_catalog::no_remote_configured_diagnostic()
-                .with_subject(UserLine::gat_path(&err.path)),
+            super::super::remote_catalog::no_remote_configured_diagnostic(Some(&err.path)),
         )
     }
 }

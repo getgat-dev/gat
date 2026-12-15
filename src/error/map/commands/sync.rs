@@ -1,6 +1,7 @@
 //! `Failure` mapping for sync command errors.
 
 use super::super::super::Failure;
+use crate::presentation::UserLine;
 
 impl From<gat_command::SyncError> for Failure {
     fn from(err: gat_command::SyncError) -> Self {
@@ -11,6 +12,20 @@ impl From<gat_command::SyncError> for Failure {
             gat_command::SyncError::DesiredRevision(source) => source.into(),
             gat_command::SyncError::Reconciliation(source) => source.into(),
             gat_command::SyncError::Fetch(source) => (*source).into(),
+            gat_command::SyncError::FetchDuringSync { source, outcome } => {
+                Self::from(*source).map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored(match outcome.scope {
+                            gat_command::SelectionScope::Unrestricted => "Sync result: ",
+                            gat_command::SelectionScope::Explicit => "Sync result for the selected paths: ",
+                            gat_command::SelectionScope::Configured => "Sync result for the configured selection: ",
+                        }),
+                        crate::output::render::change_summary(&outcome),
+                        UserLine::authored("."),
+                    ]))
+                    .with_hint("After resolving the fetch problem, retry the sync from the same directory with the same selection options.")
+                })
+            }
         }
     }
 }

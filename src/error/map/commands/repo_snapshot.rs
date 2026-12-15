@@ -40,17 +40,28 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
         RepoSnapshotErrorKind::Lock(kind) => {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
-        RepoSnapshotErrorKind::Snapshot(kind) => {
-            let summary = match kind {
-                SnapshotFailureKind::RemoteConfiguration => {
-                    "The effective remote configuration is invalid"
-                }
-                SnapshotFailureKind::PathPolicy => {
-                    "The effective path policy configuration is invalid"
-                }
-            };
-            Diagnostic::new(ErrorCode::InvalidConfig, summary)
-        }
+        RepoSnapshotErrorKind::Snapshot(kind) => match kind {
+            SnapshotFailureKind::UnknownSelection(name) => {
+                super::super::repository::unknown_selection_diagnostic(name.as_str())
+            }
+            SnapshotFailureKind::UnknownDefaultRemote(name) => {
+                super::super::remote_catalog::unknown_default_remote_diagnostic(name)
+            }
+            SnapshotFailureKind::UnknownRouteRemote { route, remote } => {
+                super::super::path_policy::unknown_route_remote_diagnostic(route, remote)
+            }
+            SnapshotFailureKind::ConflictingRoutes { first, second } => {
+                super::super::repository::route_conflict_diagnostic(first, second)
+            }
+            SnapshotFailureKind::RemoteConfiguration => Diagnostic::new(
+                ErrorCode::InvalidConfig,
+                "The effective remote configuration is invalid",
+            ),
+            SnapshotFailureKind::PathPolicy => Diagnostic::new(
+                ErrorCode::InvalidConfig,
+                "The effective path policy configuration is invalid",
+            ),
+        },
         RepoSnapshotErrorKind::Filesystem(kind) => Diagnostic::new(
             super::super::filesystem_code(*kind),
             "Could not access repository state files",

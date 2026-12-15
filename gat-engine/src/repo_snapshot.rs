@@ -35,9 +35,14 @@ pub enum MountRecoveryFailureKind {
     Persistence,
 }
 
-/// Semantic snapshot-compilation stage at which acquisition failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Safe context for configuration failures during snapshot acquisition.
+/// Keep the technical source private, including endpoints and route paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotFailureKind {
+    UnknownSelection(gat_core::name::SelectionName),
+    UnknownDefaultRemote(String),
+    UnknownRouteRemote { route: String, remote: String },
+    ConflictingRoutes { first: String, second: String },
     RemoteConfiguration,
     PathPolicy,
 }
@@ -159,6 +164,17 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
         | RepositoryError::ConfigWrite { scope, .. } => {
             RepoSnapshotErrorKind::Configuration(Some(*scope), source.config_failure_kind())
         }
+        RepositoryError::InvalidEffectiveSelections(
+            gat_core::config::ConfigError::UnknownSelection { name },
+        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownSelection(name.clone())),
+        RepositoryError::InvalidEffectiveRoutes(gat_core::config::ConfigError::RouteConflict {
+            first_name,
+            second_name,
+            ..
+        }) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
+            first: first_name.clone(),
+            second: second_name.clone(),
+        }),
         RepositoryError::ConfigPathUnavailable
         | RepositoryError::UndefinedResourceRemote { .. }
         | RepositoryError::InvalidEffectiveMounts(_)
@@ -289,11 +305,22 @@ impl From<StateStoreError> for RepoSnapshotError {
 
 impl From<crate::snapshot::SnapshotError> for RepoSnapshotError {
     fn from(source: crate::snapshot::SnapshotError) -> Self {
-        let kind = match source {
-            crate::snapshot::SnapshotError::RemoteCatalog(_) => {
-                SnapshotFailureKind::RemoteConfiguration
+        use crate::snapshot::SnapshotError;
+        let kind = match &source {
+            SnapshotError::RemoteCatalog(crate::RemoteCatalogError::UnknownDefault { name })
+            | SnapshotError::PathPolicy(crate::PathPolicyError::UnknownDefault { name }) => {
+                SnapshotFailureKind::UnknownDefaultRemote(name.clone())
             }
-            crate::snapshot::SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
+            SnapshotError::PathPolicy(crate::PathPolicyError::UnknownRouteRemote {
+                route_name,
+                remote,
+                ..
+            }) => SnapshotFailureKind::UnknownRouteRemote {
+                route: route_name.clone(),
+                remote: remote.clone(),
+            },
+            SnapshotError::RemoteCatalog(_) => SnapshotFailureKind::RemoteConfiguration,
+            SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
         };
         Self::new(RepoSnapshotErrorKind::Snapshot(kind), source)
     }
@@ -632,7 +659,9 @@ mod tests {
 
         assert_eq!(
             *err.kind(),
-            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::RemoteConfiguration)
+            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownDefaultRemote(
+                "missing".into()
+            ))
         );
         assert!(
             err.source()

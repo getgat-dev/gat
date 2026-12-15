@@ -8,6 +8,8 @@ use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use gat_core::config::ConfigScope;
+use gat_engine::DefaultAction;
 
 pub(super) fn resource_heading(
     output: &mut Output<'_>,
@@ -26,6 +28,15 @@ fn resource_details(
     defined_in: Option<gat_core::config::ConfigScope>,
 ) -> Result<(), WriteFailure> {
     resource_heading(output, label, value)?;
+    detail_fields(output, fields, chosen_in, defined_in)
+}
+
+fn detail_fields(
+    output: &mut Output<'_>,
+    fields: &[(UserLine, UserLine)],
+    chosen_in: Option<ConfigScope>,
+    defined_in: Option<ConfigScope>,
+) -> Result<(), WriteFailure> {
     let mut scopes = Vec::new();
     for (label, scope) in [("Chosen in: ", chosen_in), ("Defined in: ", defined_in)] {
         if let Some(scope) = scope {
@@ -45,7 +56,7 @@ fn resource_details(
         )?;
     }
     if !fields.is_empty() {
-        ui::section(output, Stream::Stdout)?;
+        output.section(Stream::Stdout);
         ui::fields(output, Stream::Stdout, fields)?;
     }
     Ok(())
@@ -70,34 +81,83 @@ fn resource_list(
         },
     )?;
     if total > 0 {
-        ui::section(output, Stream::Stdout)?;
+        output.section(Stream::Stdout);
         let selection = output.layout(Stream::Stdout).budget(total).take(total);
-        render_selected_rows(output, rows.chain(fallback), Stream::Stdout, selection)?;
+        // The default route is independent of the named routes. Keep it
+        // visible even when the named list exceeds the row budget.
+        render_selected_rows(
+            output,
+            fallback.into_iter().chain(rows),
+            Stream::Stdout,
+            selection,
+        )?;
     }
     if configured == 0 {
-        ui::section(output, Stream::Stdout)?;
+        output.section(Stream::Stdout);
         ui::list_hint(
             output,
             Stream::Stdout,
-            &UserLine::run_hint(empty_command, ""),
+            &UserLine::run_hint(empty_command, "."),
         )?;
     }
     Ok(())
 }
 
-fn resource_label(name: &str, is_default: bool) -> UserLine {
-    UserLine::compose([
-        UserLine::identifier(name),
-        UserLine::authored(if is_default { " (default)" } else { "" }),
-    ])
+// Keep the marker in the detail column so it survives even when the name
+// must be shortened. A literal name containing the marker stays distinct.
+fn resource_row(name: &str, is_default: bool, detail: UserLine) -> rows::ListRow {
+    let detail = if is_default {
+        UserLine::compose([UserLine::authored("[default] · "), detail])
+    } else {
+        detail
+    };
+    rows::ListRow::with_metadata(
+        rows::ListStatus::Neutral,
+        UserLine::quoted(name),
+        RowDetail::message(detail),
+    )
 }
 
-pub(super) fn scope_line(scope: gat_core::config::ConfigScope) -> UserLine {
-    UserLine::authored(match scope {
-        gat_core::config::ConfigScope::Global => "global",
-        gat_core::config::ConfigScope::Project => "project",
-        gat_core::config::ConfigScope::Local => "local",
-    })
+/// A change is confirmed on stderr. The report on stdout describes the
+/// effective choice, including inheritance after an unset.
+fn confirm_default<Name: AsRef<str>>(
+    output: &mut Output<'_>,
+    kind: &'static str,
+    action: &DefaultAction<Name>,
+    scope: ConfigScope,
+    chosen_in: Option<ConfigScope>,
+) -> Result<(), WriteFailure> {
+    let (verb, name) = match action {
+        DefaultAction::Get => return Ok(()),
+        DefaultAction::Set(name) => ("Saved ", Some(name.as_ref())),
+        DefaultAction::Unset => ("Unset ", None),
+    };
+    let label = UserLine::compose([
+        UserLine::authored(verb),
+        scope_line(scope),
+        UserLine::authored(" default "),
+        UserLine::authored(kind),
+    ]);
+    if let Some(name) = name {
+        ui::success_heading(output, Stream::Stderr, &label, &UserLine::quoted(name))?;
+    } else {
+        ui::success(output, &label)?;
+    }
+    if let Some(chosen) = chosen_in.filter(|chosen| chosen.precedence() > scope.precedence()) {
+        ui::caution(
+            output,
+            &UserLine::compose([
+                UserLine::authored("The "),
+                scope_line(chosen),
+                UserLine::authored(" default takes precedence."),
+            ]),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn scope_line(scope: ConfigScope) -> UserLine {
+    UserLine::authored(scope.as_str())
 }
 
 fn resource_confirmation(
@@ -132,17 +192,21 @@ fn render_removal(
     Ok(())
 }
 
-fn selection_fields(record: &gat_command::SelectionRecord) -> Vec<(UserLine, UserLine)> {
-    let mut fields = vec![
-        (
+fn selection_fields(
+    record: &gat_command::SelectionRecord,
+    show_default: bool,
+) -> Vec<(UserLine, UserLine)> {
+    let mut fields = Vec::new();
+    if show_default {
+        fields.push((
             UserLine::authored("Default"),
             UserLine::authored(if record.is_default { "yes" } else { "no" }),
-        ),
-        (
-            UserLine::authored("Path"),
-            UserLine::gat_subpath(&record.definition.path),
-        ),
-    ];
+        ));
+    }
+    fields.push((
+        UserLine::authored("Path"),
+        UserLine::gat_subpath(&record.definition.path),
+    ));
     if record.definition.is_unrestricted() {
         fields.push((
             UserLine::authored("Matches"),
@@ -163,6 +227,45 @@ fn selection_fields(record: &gat_command::SelectionRecord) -> Vec<(UserLine, Use
     fields
 }
 
+fn selection_summary(record: &gat_command::SelectionRecord, full: bool) -> UserLine {
+    let definition = &record.definition;
+    if definition.is_unrestricted() {
+        return UserLine::authored("All tracked paths");
+    }
+    let mut parts = vec![UserLine::gat_subpath(&definition.path)];
+    for (patterns, label, singular, plural) in [
+        (
+            &definition.include,
+            "include ",
+            "include filter",
+            "include filters",
+        ),
+        (
+            &definition.exclude,
+            "exclude ",
+            "exclude filter",
+            "exclude filters",
+        ),
+    ] {
+        if patterns.is_empty() {
+            continue;
+        }
+        parts.push(UserLine::authored(" · "));
+        if full {
+            parts.push(UserLine::authored(label));
+            parts.push(UserLine::join(
+                patterns
+                    .iter()
+                    .map(|pattern| UserLine::quoted(pattern.as_str())),
+                ", ",
+            ));
+        } else {
+            parts.push(UserLine::counted(patterns.len(), singular, plural));
+        }
+    }
+    UserLine::compose(parts)
+}
+
 pub(super) fn render_selection(
     output: &mut Output<'_>,
     outcome: &gat_command::SelectionOutcome,
@@ -170,15 +273,12 @@ pub(super) fn render_selection(
     use gat_command::SelectionOutcome as O;
     match outcome {
         O::List(records) => {
+            let full = output.layout(Stream::Stdout).columns().is_none();
             let rows = records.iter().map(|record| {
-                rows::ListRow::with_metadata(
-                    rows::ListStatus::Success,
-                    resource_label(record.name.as_str(), record.is_default),
-                    RowDetail::message(if record.definition.is_unrestricted() {
-                        UserLine::authored("All tracked paths")
-                    } else {
-                        UserLine::gat_subpath(&record.definition.path)
-                    }),
+                resource_row(
+                    record.name.as_str(),
+                    record.is_default,
+                    selection_summary(record, full),
                 )
             });
             resource_list(
@@ -193,7 +293,7 @@ pub(super) fn render_selection(
             output,
             "Selection",
             UserLine::identifier(record.name.as_str()),
-            &selection_fields(record),
+            &selection_fields(record, true),
             None,
             Some(record.scope),
         )?,
@@ -212,16 +312,33 @@ pub(super) fn render_selection(
         O::Removed { name, revealed } => {
             render_removal(output, "Removed selection: ", name.as_str(), *revealed)?;
         }
-        O::Default(default) => {
+        O::Default {
+            effective: default,
+            action,
+            scope,
+        } => {
+            confirm_default(
+                output,
+                "selection",
+                action,
+                *scope,
+                default.as_ref().map(|choice| choice.chosen_in),
+            )?;
             let record = default.as_ref().map(|default| &default.record);
             resource_details(
                 output,
-                "Default selection",
+                if matches!(action, DefaultAction::Get) {
+                    "Default selection"
+                } else {
+                    "Effective default selection"
+                },
                 record.as_ref().map_or_else(
                     || UserLine::authored("none (whole repository)"),
                     |record| UserLine::identifier(record.name.as_str()),
                 ),
-                &record.map(selection_fields).unwrap_or_default(),
+                &record
+                    .map(|record| selection_fields(record, false))
+                    .unwrap_or_default(),
                 default.as_ref().map(|default| default.chosen_in),
                 record.map(|record| record.scope),
             )?;
@@ -235,10 +352,54 @@ pub(super) fn render_remote(
     outcome: &gat_command::RemoteOutcome,
 ) -> Result<(), WriteFailure> {
     match outcome {
-        gat_command::RemoteOutcome::Default(default) => {
+        gat_command::RemoteOutcome::Default {
+            effective: default,
+            action,
+            scope,
+        } => {
+            confirm_default(
+                output,
+                "remote",
+                action,
+                *scope,
+                default.as_ref().map(|choice| choice.chosen_in),
+            )?;
+            if let Some(choice) = default
+                .as_ref()
+                .filter(|choice| choice.defined_in.is_none())
+            {
+                ui::caution_heading(
+                    output,
+                    Stream::Stdout,
+                    &UserLine::authored("Undefined default remote"),
+                    &UserLine::quoted(choice.name.as_str()),
+                )?;
+                ui::paragraph(
+                    output,
+                    Stream::Stdout,
+                    &UserLine::compose([
+                        UserLine::authored("Chosen in: "),
+                        scope_line(choice.chosen_in),
+                    ]),
+                    2,
+                    ui::Emphasis::Normal,
+                )?;
+                return ui::hints(
+                    output,
+                    Stream::Stdout,
+                    &[UserLine::run_hint(
+                        "gat remote list",
+                        " and choose an existing remote in that scope.",
+                    )],
+                );
+            }
             resource_details(
                 output,
-                "Default remote",
+                if matches!(action, DefaultAction::Get) {
+                    "Default remote"
+                } else {
+                    "Effective default remote"
+                },
                 default.as_ref().map_or_else(
                     || UserLine::authored("none"),
                     |default| UserLine::identifier(default.name.as_str()),
@@ -269,32 +430,43 @@ pub(super) fn render_remote(
         gat_command::RemoteOutcome::List(records) => {
             let rows = records.iter().map(|record| {
                 let display_url = crate::redaction::render_remote_template(&record.url);
-                rows::ListRow::with_metadata(
-                    rows::ListStatus::Success,
-                    resource_label(record.name.as_str(), record.is_default),
-                    RowDetail::message(UserLine::redacted_url(&display_url)),
+                resource_row(
+                    record.name.as_str(),
+                    record.is_default,
+                    UserLine::redacted_url(&display_url),
                 )
             });
             resource_list(output, "Remotes", "gat remote add <name> <url>", rows, None)?;
         }
         gat_command::RemoteOutcome::Added { name, url }
-        | gat_command::RemoteOutcome::Updated { name, url } => {
+        | gat_command::RemoteOutcome::Updated { name, url, .. } => {
             let display_url = crate::redaction::render_remote_template(url);
             ui::success(
                 output,
                 &UserLine::compose([
                     UserLine::authored("Remote `"),
                     UserLine::identifier(name.as_str()),
-                    UserLine::authored(
-                        if matches!(outcome, gat_command::RemoteOutcome::Added { .. }) {
-                            "` added: "
-                        } else {
-                            "` updated: "
-                        },
-                    ),
+                    UserLine::authored(match outcome {
+                        gat_command::RemoteOutcome::Added { .. } => "` added: ",
+                        gat_command::RemoteOutcome::Updated { changed: false, .. } => {
+                            "` unchanged: "
+                        }
+                        _ => "` updated: ",
+                    }),
                     UserLine::redacted_url(&display_url),
                 ]),
             )?;
+            if matches!(outcome, gat_command::RemoteOutcome::Added { .. }) {
+                ui::hints(
+                    output,
+                    Stream::Stderr,
+                    &[UserLine::compose([
+                        UserLine::use_hint("gat push --remote <name>", " for one push or "),
+                        UserLine::command("gat remote default <name>"),
+                        UserLine::authored(" to set a default."),
+                    ])],
+                )?;
+            }
         }
         gat_command::RemoteOutcome::Removed { name, revealed } => {
             render_removal(output, "Removed remote: ", name.as_str(), *revealed)?;
@@ -322,7 +494,7 @@ pub(super) fn render_mount(
                     parts.push(UserLine::identifier(rev.as_str()));
                 }
                 rows::ListRow::with_metadata(
-                    rows::ListStatus::Success,
+                    rows::ListStatus::Neutral,
                     UserLine::identifier(record.name.as_str()),
                     RowDetail::message(UserLine::compose(parts)),
                 )
@@ -420,13 +592,9 @@ pub(super) fn render_mount(
                         UserLine::identifier(name.as_str()),
                         UserLine::authored("` still configured at `"),
                         UserLine::gat_path(target),
-                        UserLine::authored("`; run `"),
-                        UserLine::compose([
-                            UserLine::authored("gat route remove "),
-                            UserLine::identifier(name.as_str()),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` to remove it separately."),
+                        UserLine::authored("`. Use "),
+                        UserLine::command("gat route remove <name>"),
+                        UserLine::authored(" to remove it separately."),
                     ]),
                 )?;
             }
@@ -446,8 +614,9 @@ fn render_mount_route_bootstrap(
         Some(_) => "` updated: `",
         None => "` added: `",
     };
-    ui::success(
+    ui::paragraph(
         output,
+        Stream::Stderr,
         &route_change_line(
             verb,
             &route.name,
@@ -455,6 +624,8 @@ fn render_mount_route_bootstrap(
             &route.remote,
             route.previous.as_ref(),
         ),
+        2,
+        ui::Emphasis::Normal,
     )
 }
 
@@ -512,7 +683,7 @@ fn render_mount_details(
                 UserLine::identifier(remote.as_str()),
                 UserLine::authored(")"),
             ]),
-            None => UserLine::authored("(no remote configured)"),
+            None => UserLine::authored("(no remote selected)"),
         },
     };
     let mut fields: Vec<(UserLine, UserLine)> = vec![
@@ -562,6 +733,17 @@ fn render_mount_details(
     )
 }
 
+fn route_destination(name: &gat_core::name::RemoteName, defined: bool) -> UserLine {
+    if defined {
+        UserLine::quoted(name.as_str())
+    } else {
+        UserLine::compose([
+            UserLine::quoted(name.as_str()),
+            UserLine::authored(" (undefined remote)"),
+        ])
+    }
+}
+
 pub(super) fn render_route(
     output: &mut Output<'_>,
     outcome: &gat_command::RouteOutcome,
@@ -571,50 +753,107 @@ pub(super) fn render_route(
             routes,
             default_remote,
         } => {
-            let rows = routes.iter().map(|route| {
-                rows::ListRow::with_metadata(
-                    rows::ListStatus::Success,
-                    UserLine::identifier(route.name.as_str()),
-                    RowDetail::message(UserLine::compose([
-                        UserLine::gat_path(&route.path),
-                        UserLine::authored(" → "),
-                        UserLine::identifier(route.remote.as_str()),
-                    ])),
-                )
-            });
+            let broken = routes.iter().filter(|route| !route.remote_defined).count();
             let default_label = match default_remote {
                 gat_command::DefaultRemoteRoute::Configured { remote } => UserLine::compose([
-                    UserLine::identifier(remote.as_str()),
-                    UserLine::authored(" (default)"),
+                    UserLine::authored("[default] · "),
+                    UserLine::quoted(remote.as_str()),
                 ]),
-                gat_command::DefaultRemoteRoute::Missing => {
-                    UserLine::authored("(no default remote configured)")
+                gat_command::DefaultRemoteRoute::Missing => UserLine::authored("No default remote"),
+                gat_command::DefaultRemoteRoute::Undefined { remote, chosen_in } => {
+                    UserLine::compose([
+                        UserLine::authored("Undefined default remote "),
+                        UserLine::quoted(remote.as_str()),
+                        UserLine::authored(" in "),
+                        scope_line(*chosen_in),
+                    ])
                 }
             };
+            let bad_default = matches!(
+                default_remote,
+                gat_command::DefaultRemoteRoute::Undefined { .. }
+            );
             let fallback = rows::ListRow::with_metadata(
-                if matches!(default_remote, gat_command::DefaultRemoteRoute::Missing) {
-                    rows::ListStatus::Skipped
+                if bad_default {
+                    rows::ListStatus::Warning
                 } else {
-                    rows::ListStatus::Success
+                    rows::ListStatus::Neutral
                 },
                 UserLine::authored("*"),
                 RowDetail::message(default_label),
             );
-            resource_list(
+            if broken == 0 && !bad_default {
+                return resource_list(
+                    output,
+                    "Routes",
+                    "gat route add <name> <remote> <path>",
+                    routes.iter().map(route_row),
+                    Some(fallback),
+                );
+            }
+            ui::caution_heading(
                 output,
-                "Routes",
-                "gat route add <name> <remote> <path>",
-                rows,
-                Some(fallback),
+                Stream::Stdout,
+                &UserLine::authored("Routes"),
+                &UserLine::compose([
+                    count_line(routes.len(), " configured, "),
+                    UserLine::counted(
+                        broken + usize::from(bad_default),
+                        "undefined destination",
+                        "undefined destinations",
+                    ),
+                ]),
             )?;
+            output.section(Stream::Stdout);
+            let total = routes.len() + 1;
+            let selection = output.layout(Stream::Stdout).budget(total).take(total);
+            // Preserve full order. Bring broken routes forward only if some would be hidden.
+            let abbreviated = selection.omitted > 0;
+            let priority = |route: &&gat_command::RouteRecord| abbreviated && !route.remote_defined;
+            let named = routes
+                .iter()
+                .filter(priority)
+                .chain(routes.iter().filter(|route| !priority(route)));
+            render_selected_rows(
+                output,
+                std::iter::once(fallback).chain(named.map(route_row)),
+                Stream::Stdout,
+                selection,
+            )?;
+            let mut hints = Vec::new();
+            if bad_default {
+                hints.push(UserLine::run_hint(
+                    "gat remote default",
+                    " to check which scope sets the default.",
+                ));
+            }
+            if broken > 0 {
+                hints.push(route_recovery());
+            }
+            ui::hints(output, Stream::Stdout, &hints)?;
         }
         gat_command::RouteOutcome::Added { name, path, remote } => ui::success(
             output,
             &route_change_line("` added: `", name, path, remote, None),
         )?,
-        gat_command::RouteOutcome::Updated { name, path, remote } => ui::success(
+        gat_command::RouteOutcome::Updated {
+            name,
+            path,
+            remote,
+            changed,
+        } => ui::success(
             output,
-            &route_change_line("` updated: `", name, path, remote, None),
+            &route_change_line(
+                if *changed {
+                    "` updated: `"
+                } else {
+                    "` unchanged: `"
+                },
+                name,
+                path,
+                remote,
+                None,
+            ),
         )?,
         gat_command::RouteOutcome::Removed { name, revealed } => {
             render_removal(output, "Removed route: ", name.as_str(), *revealed)?;
@@ -624,9 +863,30 @@ pub(super) fn render_route(
     Ok(())
 }
 
-/// Renders `gat route show <NAME>`: the route's path/remote/scope facts
-/// as a labeled key/value block under a success heading (same shape as
-/// `render_mount_details`).
+fn route_row(route: &gat_command::RouteRecord) -> rows::ListRow {
+    rows::ListRow::with_metadata(
+        if route.remote_defined {
+            rows::ListStatus::Neutral
+        } else {
+            rows::ListStatus::Warning
+        },
+        UserLine::quoted(route.name.as_str()),
+        RowDetail::message(UserLine::compose([
+            UserLine::gat_path(&route.path),
+            UserLine::authored(" → "),
+            route_destination(&route.remote, route.remote_defined),
+        ])),
+    )
+}
+
+fn route_recovery() -> UserLine {
+    UserLine::compose([
+        UserLine::run_hint("gat remote list", " to check destinations, then use "),
+        UserLine::command("gat route update <name> --remote <remote>"),
+        UserLine::authored(" in the scope that defines the route."),
+    ])
+}
+
 fn render_route_details(
     output: &mut Output<'_>,
     details: &gat_command::RouteDetails,
@@ -635,17 +895,25 @@ fn render_route_details(
         ("Path".into(), UserLine::gat_path(&details.path)),
         (
             "Remote".into(),
-            UserLine::identifier(details.remote.as_str()),
+            route_destination(&details.remote, details.remote_defined),
         ),
     ];
-    resource_details(
+    ui::status_heading(
         output,
-        "Route",
-        UserLine::identifier(details.name.as_str()),
-        &fields,
-        None,
-        Some(details.scope),
-    )
+        Stream::Stdout,
+        if details.remote_defined {
+            ui::Status::Success
+        } else {
+            ui::Status::Warning
+        },
+        &UserLine::authored("Route"),
+        &UserLine::identifier(details.name.as_str()),
+    )?;
+    detail_fields(output, &fields, None, Some(details.scope))?;
+    if !details.remote_defined {
+        ui::hints(output, Stream::Stdout, &[route_recovery()])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -687,18 +955,12 @@ mod tests {
                 let styled = String::from_utf8(stdout).unwrap();
                 let text = crate::output::strip_ansi(&styled);
                 assert!(!text.contains("NEVER_DISPLAY"));
-                let row = text
-                    .lines()
-                    .find(|line| line.starts_with("✓  origin"))
-                    .unwrap();
-                assert!(row.starts_with("✓  origin (default)"));
-                if full || width == 200 {
-                    assert!(row.contains(&"segment/".repeat(16)));
-                } else if width < 40 {
-                    assert_eq!(row, "✓  origin (default)");
-                } else {
-                    assert_eq!(row.width(), width);
-                    assert!(row.ends_with("..."));
+                assert!(text.contains("\"origin\""), "{text}");
+                assert!(text.contains("[default]"), "{text}");
+                let compact: String = text.split_whitespace().collect();
+                assert!(compact.contains(&"segment/".repeat(16)));
+                if !full {
+                    assert!(text.lines().all(|line| line.width() <= width), "{text}");
                 }
                 assert!(stderr.is_empty());
             }
@@ -706,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_default_marker_is_visible_when_details_are_hidden() {
+    fn selection_default_and_details_stay_visible_at_all_widths() {
         for width in [20, 39, 40, 100] {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -729,12 +991,15 @@ mod tests {
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();
             let text = crate::output::strip_ansi(&styled);
-            let row = text
-                .lines()
-                .find(|line| line.starts_with("✓  all"))
-                .unwrap();
-            assert!(row.starts_with("✓  all (default)"));
-            assert_eq!(row.contains("All tracked paths"), width >= 40);
+            assert!(
+                text.contains("[default]") && text.contains("\"all\""),
+                "{text}"
+            );
+            assert!(
+                text.split_whitespace()
+                    .collect::<String>()
+                    .contains("Alltrackedpaths")
+            );
             assert!(stderr.is_empty());
         }
     }
@@ -797,7 +1062,7 @@ mod tests {
     #[test]
     fn empty_resource_hint_follows_fallback_rows_and_configured_lists_omit_it() {
         let rows = [rows::ListRow::with_metadata(
-            rows::ListStatus::Skipped,
+            rows::ListStatus::Neutral,
             UserLine::authored("*"),
             RowDetail::authored("no default remote"),
         )];
@@ -813,10 +1078,10 @@ mod tests {
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();
             if configured == 0 {
-                assert!(styled.contains("\x1b[2mhint: Run"));
+                assert!(!styled.contains("\x1b[2mhint: Run"));
                 assert_eq!(
                     crate::output::strip_ansi(&styled),
-                    "✓ Routes: none configured\n\n.  *  no default remote\n\nhint: Run `gat route add <name> <remote> <path>`\n"
+                    "✓ Routes: none configured\n\n   *  no default remote\n\nhint: Run `gat route add <name> <remote> <path>`.\n"
                 );
             } else {
                 assert!(!styled.contains("hint:"));
@@ -826,16 +1091,16 @@ mod tests {
 
     #[test]
     fn resource_lists_project_only_visible_rows() {
-        for (full, expected) in [(false, 19), (true, 25)] {
+        for (full, expected) in [(false, 18), (true, 25)] {
             let mut projected = 0;
             let rows = (0..25).map(|index| {
                 projected += 1;
                 rows::ListRow::new(
-                    rows::ListStatus::Success,
+                    rows::ListStatus::Neutral,
                     UserLine::number(i64::from(index)),
                 )
             });
-            let fallback = rows::ListRow::new(rows::ListStatus::Skipped, UserLine::authored("*"));
+            let fallback = rows::ListRow::new(rows::ListStatus::Neutral, UserLine::authored("*"));
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
@@ -844,8 +1109,42 @@ mod tests {
             assert_eq!(projected, expected);
             let rendered = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
             assert!(rendered.contains("25 configured"));
-            assert_eq!(rendered.contains("(... 7 more rows)"), !full);
-            assert_eq!(rendered.contains(".  *"), full);
+            assert_eq!(rendered.contains("7 more rows"), !full);
+            assert!(rendered.contains("   *"));
+        }
+    }
+
+    #[test]
+    fn undefined_destinations_are_visible_in_a_long_list_without_changing_full_order() {
+        let routes = (0..24)
+            .map(|id| gat_command::RouteRecord {
+                name: gat_core::name::RouteName::from_string(format!("route-{id:02}")),
+                path: GatPath::parse_canonical(&format!("data/{id:02}")).unwrap(),
+                remote: if id == 23 {
+                    "missing".into()
+                } else {
+                    "origin".into()
+                },
+                remote_defined: id != 23,
+            })
+            .collect();
+        let outcome = gat_command::RouteOutcome::List {
+            routes,
+            default_remote: gat_command::DefaultRemoteRoute::Missing,
+        };
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            render_route(&mut output, &outcome).unwrap();
+            let plain = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            assert!(plain.starts_with("! Routes: 24 configured, 1 undefined destination"));
+            assert_eq!(
+                plain.find("route-23").unwrap() > plain.find("route-00").unwrap(),
+                full
+            );
+            assert!(plain.contains("undefined remote"));
         }
     }
 
@@ -872,6 +1171,7 @@ mod tests {
             name: "assets".into(),
             path: mount.target.clone(),
             remote: "origin".into(),
+            remote_defined: true,
             scope: ConfigScope::Project,
         };
         let mut stdout = Vec::new();

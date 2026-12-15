@@ -21,10 +21,9 @@ pub struct GcRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcOutcome {
     pub dry_run: bool,
-    pub deleted: usize,
-    pub uncertain: usize,
-    pub incomplete_repositories: usize,
-    pub forced_incomplete_keep_set: bool,
+    /// None selects the local object cache.
+    pub remote: Option<RemoteName>,
+    pub report: gat_engine::GcReport,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,9 +54,7 @@ pub fn gc(
     )?;
     Ok(GcOutcome {
         dry_run: request.dry_run,
-        deleted: report.deleted,
-        uncertain: report.uncertain,
-        incomplete_repositories: report.incomplete_repositories,
-        forced_incomplete_keep_set: report.forced_incomplete_keep_set,
+        remote: request.remote,
+        report,
     })
 }

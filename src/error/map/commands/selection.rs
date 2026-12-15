@@ -29,6 +29,17 @@ impl From<ResourceScopeError> for Failure {
 impl From<SavedSelectionError> for Failure {
     fn from(error: SavedSelectionError) -> Self {
         match error {
+            SavedSelectionError::DefaultWouldDangle { name, chosen_in } => Self::expected(
+                Diagnostic::new(
+                    ErrorCode::InvalidConfig,
+                    "Removal would leave the default selection undefined",
+                )
+                .with_subject(UserLine::identifier(name.as_str()))
+                .with_hint(super::default_removal_hint(
+                    "gat selection default",
+                    chosen_in,
+                )),
+            ),
             SavedSelectionError::ReservedName => Self::expected(Diagnostic::new(
                 ErrorCode::InvalidConfig,
                 "Selection name default is reserved",
@@ -36,9 +47,9 @@ impl From<SavedSelectionError> for Failure {
             SavedSelectionError::AlreadyExists { name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidConfig, "Selection already exists")
                     .with_subject(UserLine::identifier(name.as_str()))
-                    .with_hint(UserLine::use_hint(
-                        "gat selection update",
-                        " to edit the existing definition.",
+                    .with_hint(UserLine::run_hint(
+                        "gat selection update --help",
+                        " to see how to change the existing selection.",
                     )),
             ),
             SavedSelectionError::NotFound { name } => Self::expected(

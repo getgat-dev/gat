@@ -183,7 +183,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert!(matches!(
         updated,
-        RouteOutcome::Updated { name, path: updated_path, remote }
+        RouteOutcome::Updated { name, path: updated_path, remote, changed: true }
             if name == route_name("models")
                 && updated_path == path("vendor/models")
                 && remote == remote_name("secure")
@@ -201,7 +201,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert!(matches!(
         updated,
-        RouteOutcome::Updated { name, path: updated_path, remote }
+        RouteOutcome::Updated { name, path: updated_path, remote, changed: true }
             if name == route_name("models")
                 && updated_path == path("vendor/models/v2")
                 && remote == remote_name("secure")
@@ -239,6 +239,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
         RouteOutcome::Show(RouteDetails {
             name: route_name("models"),
             path: path("vendor/models/local"),
+            remote_defined: true,
             remote: remote_name("origin"),
             scope: ConfigScope::Local,
         })

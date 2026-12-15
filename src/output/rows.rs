@@ -1,4 +1,4 @@
-//! Presentation row/message models: `Message`/`MessageKind`/`ListRow`/`ListStatus` are
+//! Presentation row models: `ListRow`/`ListStatus` are
 //! how `output::render` composes a command's typed outcome into
 //! terminal-shaped rows. A command outcome must never carry rendered text
 //! or presentation-shaped rows
@@ -9,49 +9,13 @@ use super::layout::DetailMode;
 use crate::error::UserProblem;
 use crate::presentation::UserLine;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageKind {
-    Action,
-    Success,
-    Caution,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Message {
-    kind: MessageKind,
-    text: UserLine,
-}
-
-impl Message {
-    /// The general dynamic-composition constructor: `text` must already be
-    /// an approved [`UserLine`] (static authored prose, or explicit
-    /// fragment composition) -- never a bare `String`/`impl Display`, so
-    /// `Message::new(kind, err.to_string())` is a compile error.
-    pub(crate) const fn new(kind: MessageKind, text: UserLine) -> Self {
-        Self { kind, text }
-    }
-
-    /// Ergonomic static-text shortcut for the overwhelmingly common case
-    /// of a `&'static str` literal, equivalent to
-    /// `Message::new(kind, UserLine::authored(text))`.
-    pub(crate) fn authored(kind: MessageKind, text: &'static str) -> Self {
-        Self::new(kind, UserLine::authored(text))
-    }
-
-    pub(crate) const fn kind(&self) -> MessageKind {
-        self.kind
-    }
-
-    pub(crate) const fn line(&self) -> &UserLine {
-        &self.text
-    }
-}
-
 /// Semantic status for one row in a rendered list: each state
 /// maps to one short symbol and one semantic color, so meaning survives
 /// with color stripped -- the symbols alone must remain unambiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListStatus {
+    /// Unmarked inventory or policy exclusion with an explicit label.
+    Neutral,
     /// → cyan: about to happen / in progress.
     Pending,
     /// ✓ green: a healthy/complete state.
@@ -68,8 +32,6 @@ pub enum ListStatus {
     Deleted,
     /// ! red: needs attention before proceeding.
     Conflict,
-    /// . dim: intentionally not processed.
-    Skipped,
 }
 
 /// Approved row detail with an optional compact annotation. Problem summaries
@@ -206,17 +168,8 @@ impl ListRow {
 mod tests {
     use super::*;
 
-    /// Pins the narrowed shape of `Message`/`ListRow`'s presentation
-    /// constructors: `Message::authored` accepts a
-    /// bare `&'static str` literal, `Message::new` requires an already
-    /// composed `UserLine`, and `ListRow::new`/`with_metadata` require
-    /// the exact `UserLine`/`RowDetail` identifier types (reachable only
-    /// through an explicit constructor call, never implicitly through a
-    /// generic `impl Into<..>` bound on the constructor itself).
     #[test]
-    fn message_and_list_row_constructors_require_approved_presentation_types() {
-        let _ = Message::authored(MessageKind::Action, "static text");
-        let _ = Message::new(MessageKind::Action, UserLine::authored("static text"));
+    fn list_row_constructors_require_approved_presentation_types() {
         let _ = ListRow::new(ListStatus::Success, UserLine::identifier("path"));
         let _ = ListRow::with_metadata(
             ListStatus::Success,
@@ -309,7 +262,8 @@ mod tests {
         );
         let prefix = UserLine::compose([
             UserLine::authored("repair of object "),
-            UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m: "),
+            UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m"),
+            UserLine::authored(": "),
         ]);
         let detail = RowDetail::composed(prefix, problem, "");
         assert!(!detail.line().as_str().contains('\x1b'));

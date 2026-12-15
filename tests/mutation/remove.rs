@@ -730,6 +730,7 @@ fn rm_removes_lock_entry_even_when_file_already_missing_on_disk() {
         add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
         std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
         let outcome = rm(&repo, &[PathBuf::from("big.bin")], cached).unwrap();
+        assert_eq!(outcome.cached, cached);
         assert_eq!(outcome.paths.len(), 1, "cached={cached}");
         assert!(
             gat_io::LockStore::load_repository(&layout(tmp.path()))

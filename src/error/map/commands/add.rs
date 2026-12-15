@@ -9,23 +9,22 @@ impl From<AddError> for Failure {
         match err {
             AddError::Snapshot(source) => (*source).into(),
             AddError::AlreadyGitTracked { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is already tracked by git")
+                Diagnostic::new(ErrorCode::Conflict, "This path is already tracked by Git")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::compose([
-                        UserLine::authored("run `"),
-                        UserLine::compose([
-                            UserLine::authored("git rm --cached "),
-                            UserLine::gat_path(path),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` first if you want gat to manage it"),
+                        UserLine::authored("To stop tracking it in Git, run "),
+                        UserLine::command("git --literal-pathspecs rm --cached -- <path>"),
+                        UserLine::authored(
+                            " from the repository root. Replace `<path>` with the repository-relative \
+                             path as one shell-quoted argument.",
+                        ),
                     ])),
             ),
             AddError::IgnoredByGatignore { ref path } => Self::expected(
                 Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(
-                        "edit .gatignore first if you want gat to track it (or pass --force)",
+                        "Edit `.gatignore` or pass `--force` to track this path.",
                     ),
             ),
             AddError::MountOwned(source) => source.into(),
@@ -37,7 +36,7 @@ impl From<AddError> for Failure {
                     "This file type is not supported",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint("gat only tracks regular files and directories of them"),
+                .with_hint("Gat tracks regular files and directories containing regular files."),
             ),
             AddError::NoMatch { ref pattern } => Self::expected(
                 Diagnostic::new(

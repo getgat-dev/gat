@@ -23,6 +23,8 @@ pub struct RemoveRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoveOutcome {
     pub paths: Vec<GatPath>,
+    /// True if working files were left untouched by request.
+    pub cached: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -138,7 +140,10 @@ pub fn remove(
         )?;
 
         if plan.paths.is_empty() {
-            return Ok(RemoveOutcome { paths: Vec::new() });
+            return Ok(RemoveOutcome {
+                paths: Vec::new(),
+                cached: request.cached,
+            });
         }
         let removed = &plan.paths;
         with_progress(
@@ -165,7 +170,10 @@ pub fn remove(
                 Ok(())
             },
         )?;
-        Ok(RemoveOutcome { paths: plan.paths })
+        Ok(RemoveOutcome {
+            paths: plan.paths,
+            cached: request.cached,
+        })
     })
 }
 

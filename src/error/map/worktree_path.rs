@@ -10,7 +10,7 @@ pub(super) const STAY_INSIDE_REPOSITORY_HINT: &str =
 pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
     Diagnostic::new(
         ErrorCode::InvalidPath,
-        "This path is gat/git infrastructure and can never be tracked",
+        "This path is reserved by Gat or Git",
     )
     .with_hint("Gat reserves `.git` at any depth and `.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore` at the root.")
 }
@@ -18,9 +18,9 @@ pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
 pub(super) fn symlink_diagnostic() -> Diagnostic {
     Diagnostic::new(
         ErrorCode::UnsupportedFileType,
-        "This path is a symlink; gat does not track symlinks",
+        "Gat does not track symlinks",
     )
-    .with_hint("Pass the symlink's real target instead, if you want gat to track it.")
+    .with_hint("Pass the symlink's real target to track it.")
 }
 
 /// The diagnostic for a worktree path failure, and with it the failure's one
@@ -45,7 +45,7 @@ fn worktree_path_diagnostic(err: &WorktreePathError) -> Option<Diagnostic> {
             "This path is inside a nested Git repository",
         )
         .with_subject(UserLine::path_text(path))
-        .with_hint("Run gat from inside that repository to track its files."),
+        .with_hint("Run Gat from inside that repository to track its files."),
         WorktreePathError::ForbiddenInfrastructurePath { path } => {
             infrastructure_path_diagnostic().with_subject(UserLine::path_text(path))
         }

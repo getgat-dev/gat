@@ -3,6 +3,12 @@ paths and <Tooltip tip="A BLAKE3 hash of the file bytes. Identical content share
 See [the file lifecycle](/concepts/how-gat-works#follow-one-file-through-a-change)
 for how this becomes a shared Git version.
 
+The report counts each processed file once, including updates and unchanged
+files whose cached content Gat reuses. Skipped counts describe matches.
+Overlapping arguments such as `data` and `'data/*.bin'` can match the same
+ignored file twice. A skipped directory counts as one directory match
+per encounter. Gat does not scan its contents.
+
 Only `.gatignore` filters what `gat add` selects. Git's own ignore rules play no
 part, because what Git ignores is often exactly what Gat should track: a broad
 `gat add .` picks up `.env` files, dependency directories, and build output

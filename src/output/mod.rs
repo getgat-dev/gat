@@ -17,6 +17,7 @@ pub mod render;
 mod rows;
 mod system;
 mod terminal;
+pub mod usage;
 mod writer;
 
 pub use layout::{OutputLayout, ReportPaths};

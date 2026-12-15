@@ -9,6 +9,10 @@ With fewer than two revisions, the right side is the working lock: the current
 `gat.lock` on disk, shown as `working lock`. Diff never reads working files; run
 [gat add](/commands/add) first to include unrecorded edits, or `gat sync --dry-run` to find them. Mount-owned entries show their mount name.
 
+The heading counts all changed paths in the selection. Rows use `A` for
+added paths, `M` for modified content and `D` for removed paths. Use
+`gat diff -o` to see every changed path.
+
 | Revisions supplied | Comparison |
 | --- | --- |
 | None | `HEAD` against the current lock. |
@@ -58,37 +62,35 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+      --no-progress
+          Disable progress bars and spinners
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Path selection:
       --selection <NAME>
           Use this saved selection without changing the default
 
           Applies to this operation only.
 
       --path <PATH>
-          Select this file or subtree
+          Select a file or subtree
 
-          When selecting from this repository, the path is relative to the
-          current directory, like Git, and is stored and displayed relative to
-          the repository root: `--path .` selects the current directory (the
-          whole repository when run from its root). Any explicit `--path`,
-          `--include`, or `--exclude` replaces the complete configured
-          selection.
+          For repository operations, paths are relative to the current
+          directory. Any inline selector replaces the configured selection. Use
+          `--path .` at the repository root for all paths.
 
       --include <INCLUDE>
-          Include paths matching this glob under `--path`; repeatable
+          Include matching paths under `--path` (repeatable)
 
-          Matched relative to `--path`. Component-aware: `*.bin` matches only
-          immediate children, while `**/*.bin` matches recursively. Empty means
-          everything under `--path`.
+          Use `*.bin` for immediate children or `**/*.bin` for recursive
+          matches. The default includes everything.
 
       --exclude <EXCLUDE>
-          Exclude paths matching this glob under `--path`; repeatable
+          Exclude matching paths under `--path` (repeatable)
 
-          Matched relative to `--path`. Excludes from the `--include` matches
-          (or from everything under `--path`, if `--include` is empty).
-          Component-aware like `--include`; exclude always wins over include.
-
-  -h, --help
-          Print help (see a summary with '-h')
+          Exclusions take precedence over includes.
 ```
 
 </Accordion>

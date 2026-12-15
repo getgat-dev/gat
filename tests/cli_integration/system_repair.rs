@@ -34,13 +34,20 @@ fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
                 args.push("-o");
             }
             let out = gat(dir, &args);
-            assert_ok(&out, "gat system repair reports unresolved state");
+            assert_eq!(out.status.code(), Some(1));
             let report = stdout(&out);
             assert!(report.contains("System repair: incomplete"), "{report}");
-            assert!(report.contains("✗ Lock"), "{report}");
+            assert!(report.contains("✗  gat.lock"), "{report}");
             assert!(report.contains("gat.lock:"), "{report}");
             assert!(!report.contains("no repair needed"), "{report}");
-            assert!(!report.contains("✓ State"), "{report}");
+            assert!(
+                report.contains("Restore gat.lock from a trusted"),
+                "{report}"
+            );
+            assert_eq!(
+                report.contains("Skipped State, Cache and Git"),
+                scope == "all"
+            );
             assert!(!report.contains("not a gat lock"), "{report}");
             assert_eq!(std::fs::read(dir.join("gat.lock")).unwrap(), invalid);
             assert_no_low_level_error_leak(&out, &["not a gat lock"]);
@@ -67,7 +74,7 @@ fn system_repair_state_rebuilds_a_corrupt_database() {
     assert_ok(&reinspect, "gat system inspect state (after repair)");
     for report in [stdout(&repair), stdout(&reinspect)] {
         assert!(
-            report.contains("Run `gat sync` without path restrictions"),
+            report.contains("From the repository root, run `gat sync --path .`"),
             "{report}"
         );
     }
@@ -120,7 +127,7 @@ fn system_repair_cache_leaves_healthy_metadata_untouched() {
         assert!(
             stdout(&repair)
                 .lines()
-                .any(|line| line.starts_with("✓  cache metadata") && line.ends_with(state))
+                .any(|line| line.starts_with("   cache metadata") && line.ends_with(state))
         );
         assert_eq!(
             std::fs::read(&cache_db).unwrap(),

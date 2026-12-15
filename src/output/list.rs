@@ -2,20 +2,8 @@
 //! write terminal rows and their omission marker. Command wording and report
 //! hints belong to `render`; width measurement and styling belong to `terminal`.
 
-use super::layout::{DetailMode, MIN_TWO_COLUMN_WIDTH, RowSelection};
+use super::layout::{DetailMode, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
-
-/// A heading and its present rows are separate blocks in every grouped report.
-pub(super) fn begin_row_section(
-    output: &mut Output<'_>,
-    stream: Stream,
-    selection: &RowSelection,
-) -> Result<(), WriteFailure> {
-    if selection.visible > 0 || selection.omitted > 0 {
-        ui::section(output, stream)?;
-    }
-    Ok(())
-}
 
 fn row_items(
     rows: &[rows::ListRow],
@@ -51,17 +39,8 @@ pub(super) fn render_selected_rows(
     selection: RowSelection,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
-    let columns = layout.columns();
-    let rows = rows.take(selection.visible);
-    if columns.is_some_and(|width| width < MIN_TWO_COLUMN_WIDTH) {
-        for row in rows {
-            let line = ui::list_label(row.path(), row.status(), columns);
-            output.line(stream, format_args!("{line}"))?;
-        }
-        return render_omission(output, stream, columns, selection.omitted);
-    }
-
-    let visible: Vec<_> = rows.collect();
+    // Alignment and collision detection require the visible group only.
+    let visible: Vec<_> = rows.take(selection.visible).collect();
     render_selected_items(
         output,
         row_items(&visible, layout.detail_mode()),
@@ -87,7 +66,7 @@ pub(super) fn render_selected_items<'a>(
     for line in ui::list_items(items.take(visible), columns) {
         output.line(stream, format_args!("{line}"))?;
     }
-    render_omission(output, stream, columns, omitted)
+    render_omission(output, stream, omitted)
 }
 
 /// Write detail-free path rows from a prefix of `total` paths, such as
@@ -106,25 +85,31 @@ pub(super) fn render_paths(
         "visible paths must be retained for the renderer"
     );
     let visible = selection.visible.min(paths.len());
-    let columns = layout.columns();
-    for path in &paths[..visible] {
-        let label = crate::presentation::UserLine::gat_path(path);
-        let line = ui::list_label(&label, status, columns);
-        output.line(stream, format_args!("{line}"))?;
+    let rows = paths[..visible]
+        .iter()
+        .map(|path| rows::ListRow::new(status, path.into()));
+    if layout.detail_mode() == DetailMode::Full {
+        for line in ui::full_path_lines(std::iter::empty(), rows) {
+            output.line(stream, format_args!("{line}"))?;
+        }
+        return Ok(());
     }
-    render_omission(output, stream, columns, total - visible)
+    render_selected_rows(output, rows, stream, selection)
 }
 
 fn render_omission(
     output: &mut Output<'_>,
     stream: Stream,
-    columns: Option<usize>,
     omitted: usize,
 ) -> Result<(), WriteFailure> {
+    use crate::presentation::UserLine;
     if omitted > 0 {
-        let marker = format!("(... {omitted} more rows)");
-        let marker = ui::dim(&ui::truncate(&marker, columns.unwrap_or(usize::MAX)));
-        output.line(stream, format_args!("{marker}"))?;
+        let marker = UserLine::compose([
+            UserLine::authored("(... "),
+            UserLine::counted(omitted, "more row", "more rows"),
+            UserLine::authored(", use -o to show all)"),
+        ]);
+        ui::paragraph(output, stream, &marker, 0, ui::Emphasis::Normal)?;
     }
     Ok(())
 }
@@ -165,7 +150,7 @@ mod tests {
             assert_eq!(failure.stream, stream);
             assert_eq!(failure.source.kind(), std::io::ErrorKind::BrokenPipe);
             assert_eq!(writer.0, 1);
-            assert_eq!(projected, 1);
+            assert_eq!(projected, layout.budget(1000).take(1000).visible);
             assert!(unused.is_empty());
         }
     }
@@ -191,7 +176,10 @@ mod tests {
             .unwrap();
             assert_eq!(projected, expected);
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
-            assert_eq!(text.contains("(... 981 more rows)"), !full);
+            assert_eq!(
+                text.contains("(... 981 more rows, use -o to show all)"),
+                !full
+            );
         }
     }
 
@@ -220,7 +208,10 @@ mod tests {
                 );
                 let text = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
                 assert_eq!(text.is_empty(), total == 0);
-                assert_eq!(text.contains("(... 6 more rows)"), total == 25 && !full);
+                assert_eq!(
+                    text.contains("(... 6 more rows, use -o to show all)"),
+                    total == 25 && !full
+                );
                 assert!(stderr.is_empty());
             }
         }

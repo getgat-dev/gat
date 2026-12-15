@@ -23,7 +23,7 @@ use crate::presentation::UserLine;
 pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteFailure> {
     for notice in lifecycle.take_notices() {
         ui::caution(output, &notice_line(&notice))?;
-        ui::section(output, Stream::Stderr)?;
+        output.section(Stream::Stderr);
     }
     Ok(())
 }
@@ -144,7 +144,7 @@ mod tests {
         integration_hint(&mut Output::new(&mut stdout, &mut stderr)).unwrap();
         assert!(stdout.is_empty());
         let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.starts_with("\nhint: "), "{plain}");
+        assert!(plain.starts_with("hint: "), "{plain}");
         assert_eq!(plain.matches("hint:").count(), 1, "{plain}");
         assert_eq!(
             plain.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -164,6 +164,7 @@ mod tests {
         emit(&mut Output::new(&mut stdout, &mut stderr), &lifecycle).unwrap();
         assert!(stdout.is_empty());
         let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(!plain.ends_with("\n\n"));
         assert!(plain.contains("Experimental: `gat route`"), "{plain}");
         assert!(
             lifecycle.take_notices().is_empty(),

@@ -30,10 +30,8 @@ type Result<T> = std::result::Result<T, GcError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcFailureKind {
-    Repository,
     Cache,
     Remote,
-    KeepSet,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -116,10 +114,18 @@ impl GcRepositoryIssue {
 pub enum GcError {
     #[error("garbage collection cancelled")]
     Cancelled,
+    #[error(transparent)]
+    Repository(#[from] crate::RepoError),
+    #[error(transparent)]
+    RemoteCatalog(#[from] crate::RemoteCatalogError),
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error(transparent)]
+    Lock(#[from] gat_core::lock::LockError),
     #[error("could not initialize remote for garbage collection")]
     RemoteOpen(#[source] crate::remote_session::RemoteSessionError),
     #[error("remote deletion requires explicit unsafe acknowledgement")]
-    RemoteDeletionRequiresUnsafe,
+    RemoteDeletionRequiresUnsafe { name: RemoteName },
     #[error(transparent)]
     Failure(#[from] GcFailure),
     #[error("refusing destructive {scope} gc because the keep set is incomplete")]
@@ -145,22 +151,30 @@ pub struct GcOptions<'a> {
 pub struct GcReport {
     pub deleted: usize,
     pub uncertain: usize,
-    pub incomplete_repositories: usize,
+    /// Whether this repository's selected history was shallow.
+    pub shallow: bool,
+    /// One reason per additional repository whose history could not be protected.
+    pub incomplete_repositories: Vec<GcRepositoryFailureKind>,
     pub forced_incomplete_keep_set: bool,
 }
 
+impl GcReport {
+    #[must_use]
+    pub const fn incomplete(&self) -> bool {
+        self.shallow || !self.incomplete_repositories.is_empty()
+    }
+
+    const fn protect_uncertain(&self) -> bool {
+        self.incomplete() && !self.forced_incomplete_keep_set
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-enum MarkError {
-    #[error(transparent)]
-    History(#[from] HistoryError),
+enum PeerMarkError {
     #[error(transparent)]
     IoHistory(#[from] gat_io::GitHistoryError),
     #[error(transparent)]
-    GitOpen(#[from] gat_io::GitOpenError),
-    #[error(transparent)]
     Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    LockStore(#[from] gat_io::LockError),
 }
 
 fn failure(kind: GcFailureKind, source: impl std::error::Error + Send + Sync + 'static) -> GcError {
@@ -189,10 +203,10 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
-) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
+) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+        repo.visit_history_lock_entries::<GcError>(selection, |_, oid| {
             keep.insert(oid);
             Ok(())
         })?
@@ -202,13 +216,14 @@ fn mark_repository(
     };
     gat_io::LockStore::visit_repository_oids(repo.layout(), |oid| {
         keep.insert(oid);
-    })?;
+    })
+    .map_err(crate::RepoError::from)?;
     Ok((keep, shallow))
 }
 
 fn complete_repository_inspection(
     location: GitLocationSpec,
-    result: std::result::Result<(HashSet<Oid>, bool), MarkError>,
+    result: std::result::Result<(HashSet<Oid>, bool), PeerMarkError>,
 ) -> std::result::Result<HashSet<Oid>, GcRepositoryIssue> {
     let (keep, shallow) = result.map_err(|error| {
         GcRepositoryIssue::new(location.clone(), GcRepositoryFailureKind::Inspection, error)
@@ -284,9 +299,9 @@ fn inspect_concurrently<T, R>(
 fn mark_bare_repository(
     repo: &gat_io::PreparedBareGitRepository,
     selection: &HistorySelection,
-) -> std::result::Result<(HashSet<Oid>, bool), MarkError> {
+) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
-    let stats = repo.visit_history_lock_entries::<MarkError>(selection, |_, oid| {
+    let stats = repo.visit_history_lock_entries::<PeerMarkError>(selection, |_, oid| {
         keep.insert(oid);
         Ok(())
     })?;
@@ -331,12 +346,11 @@ fn compute_keep_set(
     repo: &Repository,
     options: &GcOptions<'_>,
     scope: &'static str,
-) -> Result<(HashSet<Oid>, bool, usize)> {
+) -> Result<(HashSet<Oid>, GcReport)> {
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
     }
-    let (mut keep, shallow) = mark_repository(repo, options.history)
-        .map_err(|source| failure(GcFailureKind::KeepSet, source))?;
+    let (mut keep, shallow) = mark_repository(repo, options.history)?;
     if shallow && !options.dry_run && !options.unsafe_override {
         return Err(GcError::ShallowHistory { scope });
     }
@@ -345,11 +359,17 @@ fn compute_keep_set(
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
     }
-    let incomplete = issues.len();
-    if incomplete != 0 && !options.dry_run && !options.unsafe_override {
+    if !issues.is_empty() && !options.dry_run && !options.unsafe_override {
         return Err(GcError::IncompleteKeepSet { scope, issues });
     }
-    Ok((keep, shallow, incomplete))
+    let report = GcReport {
+        deleted: 0,
+        uncertain: 0,
+        shallow,
+        forced_incomplete_keep_set: options.unsafe_override && (shallow || !issues.is_empty()),
+        incomplete_repositories: issues.iter().map(GcRepositoryIssue::kind).collect(),
+    };
+    Ok((keep, report))
 }
 
 fn gc_local(
@@ -360,12 +380,11 @@ fn gc_local(
 ) -> Result<GcReport> {
     let cache_root = repo.resolved_cache_root_from(config);
     let cache = cache_root.maintenance();
-    let (keep, shallow, incomplete) = with_progress(
+    let (keep, mut report) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, "local cache"),
     )?;
-    let uncertain_keep_set = shallow || incomplete != 0;
     let task = progress.begin(ProgressSpec::items(
         ProgressOperation::GarbageCollecting,
         ProgressUnit::Objects,
@@ -380,18 +399,15 @@ fn gc_local(
             if keep.contains(&oid) {
                 return Ok(CacheSweepDecision::Keep);
             }
-            if uncertain_keep_set && !options.unsafe_override {
+            if report.protect_uncertain() {
                 return Ok(CacheSweepDecision::Uncertain);
             }
             Ok(CacheSweepDecision::Delete)
         })
         .map_err(|source| failure(GcFailureKind::Cache, source))??;
-    Ok(GcReport {
-        deleted: stats.deleted,
-        uncertain: stats.uncertain,
-        incomplete_repositories: incomplete,
-        forced_incomplete_keep_set: options.unsafe_override && incomplete != 0,
-    })
+    report.deleted = stats.deleted;
+    report.uncertain = stats.uncertain;
+    Ok(report)
 }
 
 /// Only unreachable OIDs need buffering. The set also deduplicates backend
@@ -476,18 +492,18 @@ fn gc_remote(
     repo: &Repository,
     config: &gat_core::config::Config,
     network: NetworkOptions,
+    name: &RemoteName,
     options: &GcOptions<'_>,
     progress: &dyn ProgressReporter,
 ) -> Result<GcReport> {
+    // Identify a typo without asking the user to override deletion safety.
+    // Catalog resolution is local. No remote or peer is opened before the gate.
+    let catalog = RemoteCatalog::from_config(&config.remotes)?;
+    let remote_id = catalog.resolve(Some(name))?;
     if !options.dry_run && !options.unsafe_override {
-        return Err(GcError::RemoteDeletionRequiresUnsafe);
+        return Err(GcError::RemoteDeletionRequiresUnsafe { name: name.clone() });
     }
-    let catalog = RemoteCatalog::from_config(&config.remotes)
-        .map_err(|source| failure(GcFailureKind::Repository, source))?;
-    let remote_id = catalog
-        .resolve(options.remote)
-        .map_err(|source| failure(GcFailureKind::Repository, source))?;
-    let (keep, shallow, incomplete) = with_progress(
+    let (keep, mut report) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
         |_| compute_keep_set(repo, options, "remote"),
@@ -517,10 +533,8 @@ fn gc_remote(
         ProgressUnit::Objects,
         Some(candidates.listed as u64),
     ));
-    let uncertain_keep_set = shallow || incomplete != 0;
-    let mut uncertain = 0;
-    let deleted = if uncertain_keep_set && !options.unsafe_override {
-        uncertain = candidates.oids.len();
+    report.deleted = if report.protect_uncertain() {
+        report.uncertain = candidates.oids.len();
         task.inc(candidates.listed as u64);
         0
     } else if options.dry_run {
@@ -530,12 +544,7 @@ fn gc_remote(
         task.inc((candidates.listed - candidates.oids.len()) as u64);
         delete_remote_candidates(&remote, executor, candidates.oids, &task.handle())?
     };
-    Ok(GcReport {
-        deleted,
-        uncertain,
-        incomplete_repositories: incomplete,
-        forced_incomplete_keep_set: options.unsafe_override && incomplete != 0,
-    })
+    Ok(report)
 }
 
 /// Delete candidates from a completed inventory one backend batch at a time.
@@ -597,12 +606,10 @@ impl Repository {
         options: &GcOptions<'_>,
         progress: &dyn ProgressReporter,
     ) -> Result<GcReport> {
-        let config = self
-            .load_config()
-            .map_err(|source| failure(GcFailureKind::Repository, source))?;
+        let config = self.load_config().map_err(crate::RepoError::from)?;
         let network = config.network.resolve();
-        if options.remote.is_some() {
-            gc_remote(self, &config, network, options, progress)
+        if let Some(name) = options.remote {
+            gc_remote(self, &config, network, name, options, progress)
         } else {
             gc_local(self, &config, options, progress)
         }

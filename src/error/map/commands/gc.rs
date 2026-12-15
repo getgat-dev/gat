@@ -42,45 +42,42 @@ fn repository_detail_line(issue: &GcRepositoryIssue) -> UserLine {
 
 impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
-        let GcError::Engine(engine) = &err;
+        let GcError::Engine(engine) = err;
         match engine {
+            GcEngineError::Repository(source) => source.into(),
+            GcEngineError::RemoteCatalog(source) => source.into(),
+            GcEngineError::History(source) => source.into(),
+            GcEngineError::Lock(source) => source.into(),
             GcEngineError::Cancelled => {
                 Self::expected(super::super::cancelled("Garbage collection cancelled"))
             }
-            GcEngineError::RemoteOpen(source) => match source {
+            GcEngineError::RemoteOpen(ref source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
                     let diagnostic = remote_open_diagnostic(source.kind(), source.template());
-                    Self::with_source(diagnostic, err)
+                    Self::with_source(diagnostic, GcError::Engine(engine))
                 }
             },
-            GcEngineError::RemoteDeletionRequiresUnsafe => Self::expected(
+            GcEngineError::RemoteDeletionRequiresUnsafe { name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "Remote garbage collection requires --unsafe to delete objects",
+                    "Deleting objects requires `--unsafe` for remote",
                 )
+                .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(
-                    "Use --dry-run to inspect candidates. Supply --repository for every other \
-                     repository to protect; unlisted repositories are not protected.",
+                    "Use `--dry-run` to inspect candidates. Supply `--repository` for every other \
+                     repository that shares this storage.",
                 ),
             ),
-            GcEngineError::Failure(failure) => {
+            GcEngineError::Failure(ref failure) => {
                 let (code, summary) = match failure.kind() {
-                    GcFailureKind::Repository => (
-                        ErrorCode::RepositoryUnavailable,
-                        "Could not read this repository's configuration during gc",
-                    ),
                     GcFailureKind::Cache => (
                         ErrorCode::CacheUnavailable,
-                        "Could not update the local object cache during gc",
+                        "Could not update the local object cache during garbage collection",
                     ),
                     GcFailureKind::Remote => (
                         ErrorCode::RemoteUnavailable,
-                        "Could not reach the configured remote during gc",
-                    ),
-                    GcFailureKind::KeepSet => (
-                        ErrorCode::CacheUnavailable,
-                        "Could not compute or read a gc keep-set",
+                        "Could not reach the configured remote during garbage collection",
                     ),
                 };
                 let mut diagnostic = Diagnostic::new(code, summary);
@@ -100,15 +97,15 @@ impl From<GcError> for Failure {
                             "Pending deletion candidates were not submitted."
                         });
                 }
-                Self::with_source(diagnostic, err)
+                Self::with_source(diagnostic, GcError::Engine(engine))
             }
-            GcEngineError::IncompleteKeepSet { scope, issues } => {
+            GcEngineError::IncompleteKeepSet { scope, ref issues } => {
                 let diagnostic = Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
-                        UserLine::authored("Refusing destructive "),
+                        UserLine::authored("Cannot delete objects from the "),
                         UserLine::authored(scope),
-                        UserLine::authored(" gc: "),
+                        UserLine::authored(": "),
                         UserLine::counted(
                             issues.len(),
                             "additional repository",
@@ -118,35 +115,31 @@ impl From<GcError> for Failure {
                     ]),
                 )
                 .with_hint(
-                    "Re-run with --dry-run to report uncertain objects, correct the supplied \
-                     repository locations, or pass --unsafe to override this safety check.",
+                    "Check each repository location and its history. Repeat with `--dry-run` to \
+                     review uncertain objects before deleting anything.",
                 );
                 let diagnostic = issues
                     .iter()
                     .map(repository_detail_line)
                     .fold(diagnostic, Diagnostic::with_detail);
-                Self::with_source(diagnostic, err)
+                Self::with_source(diagnostic, GcError::Engine(engine))
             }
             GcEngineError::ShallowHistory { scope } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
-                        UserLine::authored("Refusing destructive "),
+                        UserLine::authored("Cannot delete objects from the "),
                         UserLine::authored(scope),
-                        UserLine::authored(" gc: this repository is a shallow clone"),
+                        UserLine::authored(": this repository is a shallow clone"),
                     ]),
                 )
                 .with_detail(
-                    "History beyond the shallow boundary is unavailable, so the keep set may \
-                     be missing objects still referenced by a historical `gat.lock` there.",
+                    "Earlier commits are unavailable. They may still reference these objects.",
                 )
                 .with_hint(UserLine::compose([
-                    UserLine::authored(
-                        "Re-run with --dry-run to report uncertain objects, unshallow the \
-                         repository (",
-                    ),
+                    UserLine::authored("Fetch the full history with "),
                     UserLine::command("git fetch --unshallow"),
-                    UserLine::authored("), or pass --unsafe to override this safety check."),
+                    UserLine::authored(" and repeat with `--dry-run` to review the result."),
                 ])),
             ),
         }
@@ -157,6 +150,44 @@ impl From<GcError> for Failure {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn gc_identifies_unresolved_remote_and_revision_in_dry_runs() {
+        use gat_core::history::{HistoryRequest, HistoryRoot, HistorySelection};
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let repo = ::test_support::repository(tmp.path());
+        for (remote, history, code, name) in [
+            (
+                Some("absent-remote".into()),
+                HistoryRequest::CommandDefault,
+                ErrorCode::RemoteNotFound,
+                "absent-remote",
+            ),
+            (
+                None,
+                HistoryRequest::Selected(HistorySelection {
+                    roots: vec![HistoryRoot::Revision("absent-revision".into())],
+                    ..Default::default()
+                }),
+                ErrorCode::InvalidArgumentValue,
+                "absent-revision",
+            ),
+        ] {
+            let request = gat_command::GcRequest {
+                dry_run: true,
+                unsafe_override: false,
+                remote,
+                repositories: Vec::new(),
+                history,
+            };
+            let error =
+                gat_command::gc(&repo, request, &gat_core::progress::NoopProgress).unwrap_err();
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), code);
+            assert_eq!(failure.diagnostic().subject(), Some(name));
+            assert!(!failure.diagnostic().hints().is_empty());
+        }
+    }
 
     #[test]
     fn partial_sweep_reports_confirmed_count_without_leaking_the_source() {

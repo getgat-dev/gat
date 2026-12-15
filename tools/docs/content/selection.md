@@ -19,6 +19,10 @@ A filter that currently matches no tracked paths is still valid. Preview it with
   default, supported commands select the whole repository.
 </Note>
 
+`gat selection list` shows each saved path and counts its include and exclude
+filters separately. Use `gat selection list -o` for the individual patterns.
+The `[default]` marker appears outside the quoted selection name.
+
 Paths start at the current directory and are saved relative to the repository
 root; patterns start at the selected path.
 Exclusions win. Named and inline selectors cannot be combined.
@@ -37,6 +41,10 @@ Exclusions win. Named and inline selectors cannot be combined.
   Updates require at least one path, pattern, or clear option. Updates and
   removals must target the defining scope. Removing an override can
   reveal an inherited definition, but cannot leave the default dangling.
+
+  Setting or unsetting a default confirms the edited scope on stderr and
+  shows the effective selection on stdout. If a local choice takes precedence,
+  changing the project choice leaves the local one active.
 
   `gat selection default --local --unset` restores inheritance. To persist an
   unrestricted choice, save a selection with `--path .` and no filters, then

@@ -11,7 +11,7 @@ impl From<gat_core::history::ReversedTimeWindow> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 "The history start date must not be later than the end date",
             )
-            .with_hint("Use --since with a date at or before --until."),
+            .with_hint("Use `--since` with a date at or before `--until`."),
             err,
         )
     }
@@ -20,7 +20,7 @@ impl From<gat_core::history::ReversedTimeWindow> for Failure {
 pub(super) fn open_repository_diagnostic() -> Diagnostic {
     Diagnostic::new(
         ErrorCode::RepositoryUnavailable,
-        "Could not open the git repository",
+        "Could not open the Git repository",
     )
 }
 
@@ -119,7 +119,7 @@ mod tests {
         );
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not open the git repository"
+            "Could not open the Git repository"
         );
         assert_eq!(
             failure.diagnostic().subject(),

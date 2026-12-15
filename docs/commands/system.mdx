@@ -16,6 +16,12 @@ Inspect and maintain <Tooltip tip="Clone-specific bookkeeping, cache data, and G
 | `repair` | Restore repository consistency. |
 | `clean` | Remove disposable state. Explicit purge flags can delete cached objects or temporary files. |
 
+A completed inspection exits with status 0 even when it reports problems.
+Repair exits with status 1 if recovery is unresolved or a newer database
+schema prevents the repair. An unresolved lock stops `repair all` before
+state, cache and Git repairs. A successful state rebuild may still require
+validation. Run `gat sync --path .` from the repository root to cover all files.
+
 <Warning>
 Purging cached objects can remove your only copy of unpublished content.
 Upload or back up needed objects before using `--purge-objects`.
@@ -51,14 +57,17 @@ Usage: gat system [OPTIONS] <COMMAND>
 Usage: gat system [OPTIONS] <COMMAND>
 
 Commands:
-  inspect  Inspect Gat-managed maintenance state without changing anything
+  inspect  Report system health and findings without changing anything
   repair   Restore lock invariants and rebuild derived state
-  clean    Remove only state proven disposable
+  clean    Remove disposable state. Explicit purge flags can delete needed files
   help     Print this message or the help of the given subcommand(s)
 
 Options:
   -o, --full-output
           Show all rows and complete details
+
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
@@ -96,27 +105,24 @@ Arguments:
           [possible values: lock, state, cache, git, all]
 
 Options:
+      --purge-temporary
+          Remove temporary cache files, including files still being written
+
+          Stop other writers using this cache first. Purging can interrupt an
+          add or fetch.
+
+      --purge-objects
+          Delete all cached objects, possibly the only copy of unpublished
+          content
+
+          Upload or back up needed content before purging. Shared caches affect
+          every repository using them.
+
   -o, --full-output
           Show all rows and complete details
 
-      --purge-temporary
-          Also remove unverified `tmp-*` cache ingest scratch files
-
-          Runs in addition to the ordinary proven-safe cleanup `gat system
-          clean` does by default. Gat cannot tell an abandoned temp file apart
-          from one an in-progress `add`/`fetch` on this or another process
-          sharing the cache is still writing, so this is an explicit,
-          destructive opt-in: it can disrupt another process's in-progress
-          ingest. Never implied by `all`.
-
-      --purge-objects
-          Also remove every locally cached content object
-
-          Empties Gat's content-object fan-out namespace under the local cache,
-          in addition to the ordinary disposable temporary cache state `gat
-          system clean` removes by default. All locally cached objects are
-          removed and may need to be fetched/rebuilt again. Never implied by
-          `all`; must be opted into explicitly.
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
@@ -181,6 +187,9 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+      --no-progress
+          Disable progress bars and spinners
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -232,28 +241,27 @@ Arguments:
           [possible values: lock, state, cache, git, all]
 
 Options:
-  -o, --full-output
-          Show all rows and complete details
-
       --restore-backup
           Restore the backup left by an interrupted `gat.lock` reshape
 
-          Explicitly restores the validated backup representation
-          (`.gat/lock-reshape/<txn>/backup`) instead of promoting the staged
-          target. Only meaningful with `gat system repair lock`.
+          Use with `gat system repair lock` to restore the validated backup.
 
       --promote-staged
           Promote the staged target left by an interrupted `gat.lock` reshape
 
-          Explicitly promotes the validated staged `gat.lock` target
-          (`.gat/lock-reshape/<txn>/new`) instead of restoring the backup. Only
-          meaningful with `gat system repair lock`.
+          Use with `gat system repair lock` to adopt the validated staged lock.
 
       --transaction <TRANSACTION>
           Interrupted `gat.lock` reshape transaction id to recover
 
           Required when more than one exists under `.gat/lock-reshape/`. Only
           meaningful with `gat system repair lock`.
+
+  -o, --full-output
+          Show all rows and complete details
+
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')

@@ -26,16 +26,10 @@ fn report(output: &mut output::Output<'_>) -> ExitCode {
     match run(output) {
         Ok(code) => ExitCode::from(code),
         Err(ProcessFailure::Usage(error)) => {
-            let (stream, code) = if error.use_stderr() {
-                (output::Stream::Stderr, 2)
-            } else {
-                (output::Stream::Stdout, 0)
-            };
-            match error.print() {
+            let code = if error.use_stderr() { 2 } else { 0 };
+            match output::usage::render(output, error) {
                 Ok(()) => ExitCode::from(code),
-                Err(source) => {
-                    report_output_failure(output, output::WriteFailure { stream, source }, code)
-                }
+                Err(failure) => report_output_failure(output, failure, code),
             }
         }
         Err(ProcessFailure::Command(failure)) => report_failure(output, &failure),
@@ -152,6 +146,7 @@ fn run_command(
     // that supply their own reporter.
     let progress = output::progress::for_environment(output::progress::ProgressOptions {
         hook_mode: cli.command.is_git_entrypoint(),
+        disabled: cli.no_progress,
     });
 
     let offers_integration_hint = app::offers_integration_hint(&cli.command);
@@ -176,7 +171,7 @@ fn run_command(
     let code = app::exit_code(&outcome);
     output_result(output::render::render(output, outcome))?;
     // Probed only after success: the command itself may have created the lock.
-    if offers_integration_hint && context.repo.git_integration_missing() {
+    if code == 0 && offers_integration_hint && context.repo.git_integration_missing() {
         output_result(output::notices::integration_hint(output))?;
     }
     Ok(code)

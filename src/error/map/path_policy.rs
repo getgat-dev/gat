@@ -1,22 +1,25 @@
 //! `Failure` mapping for `gat-engine` path-policy errors.
 
 use super::super::{Diagnostic, ErrorCode, Failure};
-use super::remote_catalog::{remote_add_command, unknown_default_remote};
+use super::remote_catalog::{unknown_default_remote_diagnostic, unknown_remote_diagnostic};
 use crate::presentation::UserLine;
 use gat_engine::{PathPolicyError, UnknownRemoteOverrideError};
 
 impl From<UnknownRemoteOverrideError> for Failure {
     fn from(err: UnknownRemoteOverrideError) -> Self {
-        Self::expected(
-            Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown remote")
-                .with_subject(UserLine::identifier(&err.name))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("add it with `"),
-                    remote_add_command(&err.name),
-                    UserLine::authored("` or choose a configured remote"),
-                ])),
-        )
+        Self::expected(unknown_remote_diagnostic(&err.name))
     }
+}
+
+pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::RemoteNotFound, "Route names an unknown remote")
+        .with_subject(UserLine::identifier(route))
+        .with_detail(UserLine::with_identifier("Unknown remote `", remote, "`."))
+        .with_hint(UserLine::compose([
+            UserLine::use_hint("gat remote add <name> <url>", " to add the remote or "),
+            UserLine::command("gat route update <name> --remote <remote>"),
+            UserLine::authored(" to change the route."),
+        ]))
 }
 
 impl From<PathPolicyError> for Failure {
@@ -26,18 +29,10 @@ impl From<PathPolicyError> for Failure {
             PathPolicyError::Identity(source) => source.into(),
             PathPolicyError::UnknownRouteRemote {
                 route_name, remote, ..
-            } => Self::expected(
-                Diagnostic::new(ErrorCode::RemoteNotFound, "Route names an unknown remote")
-                    .with_subject(UserLine::identifier(&route_name))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("add `"),
-                        UserLine::identifier(&remote),
-                        UserLine::authored("` with `"),
-                        remote_add_command(&remote),
-                        UserLine::authored("` or fix the route"),
-                    ])),
-            ),
-            PathPolicyError::UnknownDefault { name } => unknown_default_remote(&name),
+            } => Self::expected(unknown_route_remote_diagnostic(&route_name, &remote)),
+            PathPolicyError::UnknownDefault { name } => {
+                Self::expected(unknown_default_remote_diagnostic(&name))
+            }
         }
     }
 }
@@ -60,7 +55,7 @@ mod tests {
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::RemoteNotFound);
         assert_eq!(diagnostic.subject(), Some("assets"));
-        assert!(diagnostic.hints()[0].contains("backup"));
+        assert!(diagnostic.detail().unwrap().contains("backup"));
         assert_sentinel_hidden(&failure, SENTINEL);
     }
 }

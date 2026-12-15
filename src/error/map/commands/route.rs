@@ -14,11 +14,7 @@ impl From<RouteError> for Failure {
             RouteError::ReservedName => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
-                    UserLine::compose([
-                        UserLine::authored("Route name `*` is reserved for "),
-                        UserLine::command("gat route list"),
-                        UserLine::authored("'s synthetic default-remote row"),
-                    ]),
+                    "Route name `*` is reserved for the default remote",
                 )
                 .with_hint("Choose a different name."),
             ),
@@ -26,10 +22,12 @@ impl From<RouteError> for Failure {
                 Diagnostic::new(ErrorCode::InvalidConfig, "That route already exists")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::compose([
-                        UserLine::authored("Run `"),
-                        UserLine::with_identifier("gat route update ", name.as_str(), "")
-                            .unbroken(),
-                        UserLine::authored("` instead."),
+                        UserLine::use_hint(
+                            "gat route update <name> --path <path>",
+                            " to change the path or supply ",
+                        ),
+                        UserLine::command("--remote <remote>"),
+                        UserLine::authored(" to change the destination."),
                     ])),
             ),
             RouteError::NotFound { name } => Self::expected(

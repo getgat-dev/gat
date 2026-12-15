@@ -7,7 +7,7 @@
 //! `UserProblem`.
 
 use super::layout::DetailMode;
-use super::list::{begin_row_section, render_selected_items};
+use super::list::render_selected_items;
 use super::rows::RowDetail;
 use super::terminal as ui;
 use super::{Output, Stream, WriteFailure};
@@ -37,27 +37,26 @@ pub(super) fn render(
     )?;
     let layout = output.layout(Stream::Stdout);
     let mut budget = layout.budget(report.groups.iter().map(|group| group.rows.len()).sum());
-    for group in &report.groups {
-        ui::section(output, Stream::Stdout)?;
-        ui::status_group(
-            output,
-            Stream::Stdout,
-            group.status().list_status(),
-            &group.title,
-        )?;
+    for (index, group) in report.groups.iter().enumerate() {
+        output.section(Stream::Stdout);
+        ui::group_title(output, Stream::Stdout, &group.title)?;
         let items = group.rows.iter().map(|row| {
             ui::ListItem::with_metadata(
-                row.status.list_status(),
+                if row.status == SystemStatus::Success {
+                    ui::Status::Neutral
+                } else {
+                    row.status.list_status()
+                },
                 &row.label,
                 row.metadata(layout.detail_mode()),
             )
         });
-        let selection = budget.take(group.rows.len());
-        begin_row_section(output, Stream::Stdout, &selection)?;
+        // Preserve at least one decision in each subsequent domain.
+        let selection = budget.take_reserving(group.rows.len(), report.groups.len() - index - 1);
         render_selected_items(output, items, Stream::Stdout, selection)?;
         let mut explanations = group.explanations().peekable();
         if explanations.peek().is_some() {
-            ui::section(output, Stream::Stdout)?;
+            output.section(Stream::Stdout);
         }
         for explanation in explanations {
             ui::paragraph(
@@ -71,7 +70,7 @@ pub(super) fn render(
         ui::hints(output, Stream::Stdout, &group.hints)?;
     }
     if !report.footer.is_empty() {
-        ui::section(output, Stream::Stdout)?;
+        output.section(Stream::Stdout);
         for line in &report.footer {
             ui::paragraph(output, Stream::Stdout, line, 0, ui::Emphasis::Normal)?;
         }
@@ -205,12 +204,25 @@ struct Report {
 fn report(outcome: gat_command::SystemOutcome) -> Report {
     let (title, success_summary, warning_summary) = match outcome.verb {
         gat_command::SystemVerb::Inspect => ("System state", "healthy", "attention required"),
-        gat_command::SystemVerb::Repair => ("System repair", "complete", "incomplete"),
+        gat_command::SystemVerb::Repair => (
+            "System repair",
+            "complete",
+            if outcome.is_complete() {
+                "complete, validation required"
+            } else {
+                "incomplete"
+            },
+        ),
         gat_command::SystemVerb::Clean => ("System cleanup", "complete", "attention required"),
     };
 
     let mut groups = Vec::with_capacity(outcome.facts.len());
     let mut footer: Vec<UserLine> = Vec::new();
+    if outcome.skipped_after_lock() {
+        footer.push(UserLine::authored(
+            "Skipped State, Cache and Git because lock recovery is unresolved.",
+        ));
+    }
     let mut status = SystemStatus::Success;
     for fact in outcome.facts {
         let (group, lines) = render_domain(fact);
@@ -368,6 +380,7 @@ fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
     let mut rows = Vec::new();
     let mut footer = Vec::new();
 
+    let invalid = matches!(live, LiveLockState::Invalid { .. });
     if let Some(row) = live_lock_row(live) {
         rows.push(row);
     }
@@ -423,6 +436,14 @@ fn render_lock_inspect(state: LockState) -> (SystemGroup, Vec<UserLine>) {
                 }
             },
         }
+    }
+    if footer.contains(&lock_recovery_guidance()) {
+        // Resolve validated choices before suggesting a generic restoration.
+        footer.retain(|hint| hint == &lock_recovery_guidance());
+    } else if invalid && footer.is_empty() {
+        footer.push(UserLine::authored(
+            "Restore gat.lock from a trusted version-control revision before retrying.",
+        ));
     }
     if rows.is_empty() {
         rows.push(SystemRow::new(
@@ -544,7 +565,6 @@ fn render_lock_recovery(state: LockState) -> (SystemGroup, Vec<UserLine>) {
                 continue;
             }
             PreparedTxnStatus::CorruptRecoveryState => {
-                choices.push(unrecoverable_lock_guidance());
                 continue;
             }
             PreparedTxnStatus::RecoveryRequired | PreparedTxnStatus::AmbiguousRecovery => {}
@@ -562,7 +582,14 @@ fn render_lock_recovery(state: LockState) -> (SystemGroup, Vec<UserLine>) {
             ));
         }
     }
-    let (group, _) = render_lock_inspect(state);
+    let (group, guidance) = render_lock_inspect(state);
+    if choices.is_empty() {
+        choices.extend(
+            guidance
+                .into_iter()
+                .filter(|hint| hint != &lock_recovery_guidance()),
+        );
+    }
     (group, choices)
 }
 
@@ -703,9 +730,9 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
 
 fn validation_required_footer() -> UserLine {
     UserLine::compose([
-        UserLine::authored("Run "),
-        UserLine::command("gat sync"),
-        UserLine::authored(" without path restrictions to validate the materialized worktree."),
+        UserLine::authored("From the repository root, run "),
+        UserLine::command("gat sync --path ."),
+        UserLine::authored(" to validate all working files."),
     ])
 }
 
@@ -830,13 +857,12 @@ fn metadata_version_line(version: i64, relation: MetadataVersion) -> UserLine {
 }
 
 fn newer_state_schema_guidance() -> UserLine {
-    UserLine::authored("Newer-schema state metadata left untouched; upgrade `gat` to repair it.")
+    UserLine::authored("Gat left the newer state database unchanged. Upgrade Gat to repair it.")
 }
 
 fn compatible_cache_version_guidance() -> UserLine {
     UserLine::authored(
-        "Unsupported-schema cache metadata left untouched; use a compatible `gat` \
-         version to repair it.",
+        "Gat left the cache database unchanged. Use a compatible version of Gat to repair it.",
     )
 }
 
@@ -1142,6 +1168,7 @@ mod tests {
                     facts.reverse();
                 }
                 let report = report(gat_command::SystemOutcome {
+                    scope: gat_command::SystemScope::All,
                     verb: gat_command::SystemVerb::Inspect,
                     facts,
                 });
@@ -1154,6 +1181,7 @@ mod tests {
     #[test]
     fn repair_heading_preserves_an_invalid_live_lock_error() {
         let report = report(gat_command::SystemOutcome {
+            scope: gat_command::SystemScope::All,
             verb: gat_command::SystemVerb::Repair,
             facts: vec![DomainFact::Lock(LockFact::Repair(
                 LockRepair::RecoveryNotSelected {
@@ -1362,6 +1390,7 @@ mod tests {
     #[test]
     fn recovered_action_does_not_hide_remaining_transaction_errors() {
         let report = report(gat_command::SystemOutcome {
+            scope: gat_command::SystemScope::All,
             verb: gat_command::SystemVerb::Repair,
             facts: vec![DomainFact::Lock(LockFact::Repair(LockRepair::Recovered {
                 txn_id: "recovered".into(),
@@ -1456,7 +1485,15 @@ mod tests {
                         crate::output::OutputLayout::bounded(width).with_full_output(full),
                         crate::output::OutputLayout::default(),
                     );
-                    render(&mut output, SystemOutcome { verb, facts }).unwrap();
+                    render(
+                        &mut output,
+                        SystemOutcome {
+                            scope: gat_command::SystemScope::All,
+                            verb,
+                            facts,
+                        },
+                    )
+                    .unwrap();
                     assert!(stderr.is_empty());
                     let styled = String::from_utf8(stdout).unwrap();
                     let plain = crate::output::strip_ansi(&styled);
@@ -1496,14 +1533,13 @@ mod tests {
                 crate::output::OutputLayout::bounded(30),
                 crate::output::OutputLayout::default(),
             );
-            render(
-                &mut output,
-                SystemOutcome {
-                    verb: SystemVerb::Repair,
-                    facts: vec![fact],
-                },
-            )
-            .unwrap();
+            let outcome = SystemOutcome {
+                scope: gat_command::SystemScope::All,
+                verb: SystemVerb::Repair,
+                facts: vec![fact],
+            };
+            assert!(!outcome.is_complete());
+            render(&mut output, outcome).unwrap();
             assert!(stderr.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
             assert!(
@@ -1517,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn system_cleanup_advice_is_dim_but_required_recovery_remains_plain() {
+    fn system_advice_and_recovery_keep_normal_contrast() {
         use gat_command::{SystemOutcome, SystemVerb};
         for (fact, optional) in [
             (
@@ -1551,6 +1587,7 @@ mod tests {
             render(
                 &mut Output::new(&mut stdout, &mut stderr),
                 SystemOutcome {
+                    scope: gat_command::SystemScope::All,
                     verb: if optional {
                         SystemVerb::Repair
                     } else {
@@ -1566,10 +1603,8 @@ mod tests {
                 .lines()
                 .find(|line| line.contains("Run `gat system"))
                 .unwrap();
-            assert_eq!(advice.starts_with("\x1b[2mhint: "), optional);
-            if !optional {
-                assert!(!advice.contains("\x1b[2m"));
-            }
+            assert_eq!(advice.starts_with("hint: "), optional);
+            assert!(!advice.contains("\x1b[2m"));
         }
     }
 
@@ -1589,6 +1624,7 @@ mod tests {
                 render(
                     &mut output,
                     SystemOutcome {
+                        scope: gat_command::SystemScope::All,
                         verb: SystemVerb::Inspect,
                         facts: vec![
                             DomainFact::Lock(LockFact::Inspect(LockState {
@@ -1630,7 +1666,7 @@ mod tests {
                     1
                 );
                 assert_eq!(text.contains("more rows"), !full);
-                assert!(text.lines().any(|line| line == "✗ Lock"), "{text}");
+                assert!(text.lines().any(|line| line == "Lock"), "{text}");
                 assert!(!text.contains("\n\n\n"));
                 assert!(
                     text.lines().all(|line| {

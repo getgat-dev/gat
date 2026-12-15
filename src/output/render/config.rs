@@ -36,15 +36,13 @@ pub(super) fn render(
                 gat_command::ConfigSource::Scope(scope) => scope_line(*scope),
                 gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
             };
-            ui::paragraph(
+            ui::caution(
                 output,
-                Stream::Stderr,
                 &UserLine::compose([
                     UserLine::authored("Saved configuration is currently overridden by "),
                     source,
+                    UserLine::authored("."),
                 ]),
-                0,
-                ui::Emphasis::Normal,
             )?;
         }
 
@@ -64,7 +62,7 @@ pub(super) fn render(
             render_config_values(
                 output,
                 *key,
-                values.iter().map(|value| UserLine::identifier(value)),
+                values.iter().map(|value| UserLine::quoted(value)),
                 *source,
             )?;
         }
@@ -83,14 +81,14 @@ pub(super) fn render(
                 output,
                 Stream::Stderr,
                 &UserLine::authored("Config updated"),
-                &UserLine::authored(key.as_str()),
+                &list_heading(*key, values.len()),
             )?;
-            ui::section(output, Stream::Stderr)?;
+            output.section(Stream::Stderr);
             for value in values {
                 ui::paragraph(
                     output,
                     Stream::Stderr,
-                    &UserLine::identifier(value),
+                    &UserLine::quoted(value),
                     2,
                     ui::Emphasis::Normal,
                 )?;
@@ -114,26 +112,30 @@ pub(super) fn render(
     Ok(())
 }
 
+fn list_heading(key: gat_core::config_keys::SettingKey, count: usize) -> UserLine {
+    UserLine::compose([
+        UserLine::authored(key.as_str()),
+        UserLine::authored(" ("),
+        UserLine::counted(count, "value", "values"),
+        UserLine::authored(")"),
+    ])
+}
+
 fn render_config_values(
     output: &mut Output<'_>,
     key: gat_core::config_keys::SettingKey,
     values: impl ExactSizeIterator<Item = UserLine>,
     source: gat_command::ConfigSource,
 ) -> Result<(), WriteFailure> {
-    resource_heading(output, "Config", UserLine::authored(key.as_str()))?;
-    ui::section(output, Stream::Stdout)?;
-    if values.len() == 0 {
-        ui::paragraph(
-            output,
-            Stream::Stdout,
-            &UserLine::authored("(empty)"),
-            2,
-            ui::Emphasis::Normal,
-        )?;
+    let heading = if key.cardinality() == gat_core::config_keys::ValueCardinality::List {
+        list_heading(key, values.len())
     } else {
-        for value in values {
-            ui::paragraph(output, Stream::Stdout, &value, 2, ui::Emphasis::Normal)?;
-        }
+        UserLine::authored(key.as_str())
+    };
+    resource_heading(output, "Config", heading)?;
+    output.section(Stream::Stdout);
+    for value in values {
+        ui::paragraph(output, Stream::Stdout, &value, 2, ui::Emphasis::Normal)?;
     }
     let source = match source {
         gat_command::ConfigSource::Default => UserLine::authored("built-in default"),
@@ -158,18 +160,14 @@ mod tests {
         render_config_values(
             &mut Output::new(&mut stdout, &mut Vec::new()),
             gat_core::config_keys::SettingKey::GitIgnorePatterns,
-            [
-                UserLine::identifier("a,b"),
-                UserLine::identifier("data\nfiles"),
-            ]
-            .into_iter(),
+            [UserLine::quoted("a,b"), UserLine::quoted("data\nfiles")].into_iter(),
             gat_command::ConfigSource::Scope(gat_core::config::ConfigScope::Global),
         )
         .unwrap();
         let styled = String::from_utf8(stdout).unwrap();
         let lines: Vec<_> = styled.lines().collect();
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[2], "  a,b");
+        assert_eq!(lines[2], "  \"a,b\"");
         assert!(!lines[3].contains("\x1b[2m"));
         assert_eq!(lines[4], ui::dim("  Source: global"));
     }
@@ -189,7 +187,7 @@ mod tests {
         assert!(stdout.is_empty());
         assert_eq!(
             crate::output::strip_ansi(&String::from_utf8(stderr).unwrap()),
-            "✓ Config updated: git.ignore_patterns\n\n  a,b\n  data files\n"
+            "✓ Config updated: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n"
         );
     }
 }

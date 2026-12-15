@@ -40,7 +40,7 @@ pub(super) fn lexical_path_diagnostic(err: &LexicalPathError) -> Diagnostic {
             "Relative paths need a current directory in the working tree",
         )
         .with_subject(UserLine::path_text(directory))
-        .with_hint("Run Gat from the working tree, not from gat/git infrastructure, or pass an absolute path."),
+        .with_hint("Run Gat from the working tree, not from Gat or Git directories, or pass an absolute path."),
     }
 }
 

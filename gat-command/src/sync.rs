@@ -69,6 +69,13 @@ pub enum SyncError {
     Reconciliation(#[from] EngineSyncError),
     #[error(transparent)]
     Fetch(#[from] Box<super::FetchError>),
+    /// Fetch failed, but reconciliation ran and may have applied changes.
+    #[error("fetch failed during reconciliation")]
+    FetchDuringSync {
+        #[source]
+        source: Box<super::FetchError>,
+        outcome: Box<SyncOutcome>,
+    },
 }
 
 impl From<gat_engine::RepoSnapshotError> for SyncError {
@@ -403,18 +410,17 @@ fn sync_with_operation_impl(
         )?;
     }
     let repair = repair.unwrap_or_default();
-    let fetched = match fetch_attempt {
-        Some((_, Some(failure))) => return Err(failure.into()),
-        Some((mut requested, None)) => {
+    let (fetched, failure) = match fetch_attempt {
+        Some((mut requested, failure)) => {
             for (_, oid) in &outcome.missing {
                 requested.remove(oid);
             }
-            requested.len()
+            (requested.len(), failure)
         }
-        None => 0,
+        None => (0, None),
     };
 
-    Ok(SyncOutcome {
+    let outcome = SyncOutcome {
         scope: request.scope,
         outcome,
         fetched: request.fetched + fetched,
@@ -422,7 +428,14 @@ fn sync_with_operation_impl(
         repair_failures: repair.failures,
         reshaped,
         shallow: request.shallow,
-    })
+    };
+    if let Some(source) = failure {
+        return Err(SyncError::FetchDuringSync {
+            source: Box::new(source),
+            outcome: Box::new(outcome),
+        });
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -29,6 +29,10 @@ A filter that currently matches no tracked paths is still valid. Preview it with
   default, supported commands select the whole repository.
 </Note>
 
+`gat selection list` shows each saved path and counts its include and exclude
+filters separately. Use `gat selection list -o` for the individual patterns.
+The `[default]` marker appears outside the quoted selection name.
+
 Paths start at the current directory and are saved relative to the repository
 root; patterns start at the selected path.
 Exclusions win. Named and inline selectors cannot be combined.
@@ -47,6 +51,10 @@ Exclusions win. Named and inline selectors cannot be combined.
   Updates require at least one path, pattern, or clear option. Updates and
   removals must target the defining scope. Removing an override can
   reveal an inherited definition, but cannot leave the default dangling.
+
+  Setting or unsetting a default confirms the edited scope on stderr and
+  shows the effective selection on stdout. If a local choice takes precedence,
+  changing the project choice leaves the local one active.
 
   `gat selection default --local --unset` restores inheritance. To persist an
   unrestricted choice, save a selection with `--path .` and no filters, then
@@ -71,8 +79,7 @@ Commands:
   list     List effective selections and mark the default
   show     Show a selection, its filters, and defining scope
   add      Save a complete selection without changing the default
-  update   Update a definition in its existing scope; omitted fields are
-           preserved
+  update   Update a saved selection. Omitted fields are preserved
   remove   Remove this scope's definition; a lower definition may become
            effective
   default  Show or set the default; unset restores inheritance from lower layers
@@ -81,6 +88,9 @@ Commands:
 Options:
   -o, --full-output
           Show all rows and complete details
+
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
@@ -106,13 +116,13 @@ Save a complete definition with at least one of `--path`, `--include`, or `--exc
 ### Usage
 
 ```text
-Usage: gat selection add [OPTIONS] <--path <PATH>|--include <INCLUDE>|--exclude <EXCLUDE>> <NAME>
+Usage: gat selection add <NAME> [OPTIONS]
 ```
 
 <Accordion title="All options" id="gat-selection-add-options">
 
 ```text
-Usage: gat selection add [OPTIONS] <--path <PATH>|--include <INCLUDE>|--exclude <EXCLUDE>> <NAME>
+Usage: gat selection add <NAME> [OPTIONS]
 
 Arguments:
   <NAME>
@@ -122,50 +132,42 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
-      --path <PATH>
-          Select this file or subtree
-
-          When selecting from this repository, the path is relative to the
-          current directory, like Git, and is stored and displayed relative to
-          the repository root: `--path .` selects the current directory (the
-          whole repository when run from its root). Any explicit `--path`,
-          `--include`, or `--exclude` replaces the complete configured
-          selection.
-
-      --include <INCLUDE>
-          Include paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Component-aware: `*.bin` matches only
-          immediate children, while `**/*.bin` matches recursively. Empty means
-          everything under `--path`.
-
-      --exclude <EXCLUDE>
-          Exclude paths matching this glob under `--path`; repeatable
-
-          Matched relative to `--path`. Excludes from the `--include` matches
-          (or from everything under `--path`, if `--include` is empty).
-          Component-aware like `--include`; exclude always wins over include.
-
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
-
-          Applies to every repository for this user.
-
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
 
-Use `--path .` from the repository root to save an unrestricted selection (all
-tracked paths).
+Path selection:
+      --path <PATH>
+          Select a file or subtree
+
+          For repository operations, paths are relative to the current
+          directory. Any inline selector replaces the configured selection. Use
+          `--path .` at the repository root for all paths.
+
+      --include <INCLUDE>
+          Include matching paths under `--path` (repeatable)
+
+          Use `*.bin` for immediate children or `**/*.bin` for recursive
+          matches. The default includes everything.
+
+      --exclude <EXCLUDE>
+          Exclude matching paths under `--path` (repeatable)
+
+          Exclusions take precedence over includes.
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
+
+Supply at least one of `--path`, `--include` or `--exclude`.
 ```
 
 </Accordion>
@@ -213,29 +215,27 @@ Arguments:
           Existing selection to choose; omit to show the current choice
 
 Options:
-  -o, --full-output
-          Show all rows and complete details
-
       --unset
           Remove this scope's default pointer and restore inheritance
 
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
+  -o, --full-output
+          Show all rows and complete details
 
-          Applies to every repository for this user.
-
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>
@@ -282,6 +282,9 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+      --no-progress
+          Disable progress bars and spinners
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -316,26 +319,24 @@ Arguments:
           Saved selection name
 
 Options:
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
-
-          Applies to every repository for this user.
-
   -o, --full-output
           Show all rows and complete details
 
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+      --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>
@@ -371,6 +372,9 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+      --no-progress
+          Disable progress bars and spinners
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -392,13 +396,13 @@ Update a definition in its existing scope. At least one path, pattern, or clear 
 ### Usage
 
 ```text
-Usage: gat selection update [OPTIONS] <--path <PATH>|--include <INCLUDE>|--exclude <EXCLUDE>|--clear-include|--clear-exclude> <NAME>
+Usage: gat selection update <NAME> [OPTIONS]
 ```
 
 <Accordion title="All options" id="gat-selection-update-options">
 
 ```text
-Usage: gat selection update [OPTIONS] <--path <PATH>|--include <INCLUDE>|--exclude <EXCLUDE>|--clear-include|--clear-exclude> <NAME>
+Usage: gat selection update <NAME> [OPTIONS]
 
 Arguments:
   <NAME>
@@ -408,6 +412,13 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+      --no-progress
+          Disable progress bars and spinners
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Path selection:
       --path <PATH>
           New path, relative to the current directory
 
@@ -426,23 +437,17 @@ Options:
       --clear-exclude
           Remove all saved exclusions
 
+Configuration scope:
       --global
-          Write to the global config (`~/.gat/gat.yaml`)
-
-          Applies to every repository for this user.
+          Write user-wide settings in `~/.gat/gat.yaml`
 
       --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
+          Write shared settings in `gat.yaml` (default)
 
       --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
+          Write clone-specific settings in `.gat/gat.yaml`
 
-          Repository-local and never committed (`.gat/` is not tracked).
-
-  -h, --help
-          Print help (see a summary with '-h')
+Supply at least one change using a path, a filter or a clear option.
 ```
 
 </Accordion>

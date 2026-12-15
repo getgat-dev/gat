@@ -54,6 +54,30 @@ pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Delimit identities that could be mistaken for padding or a quoted value.
+/// Measurement and rendering must agree about the escaped width.
+pub(crate) fn display_identity(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_empty() || text.starts_with('"') || text.trim() != text {
+        quoted(text).into()
+    } else {
+        sanitize_line(text)
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let mut result = String::with_capacity(text.len() + 2);
+    result.push('"');
+    for c in text.chars() {
+        if alters_terminal_layout(c) || matches!(c, '\\' | '"') {
+            result.extend(c.escape_default());
+        } else {
+            result.push(c);
+        }
+    }
+    result.push('"');
+    result
+}
+
 /// Approved user-visible text with its wrapping metadata. There is no
 /// `From<String>`, `From<dyn Error>`, or generic `Display` conversion, so
 /// arbitrary text cannot become a `UserLine` by accident. Build one from:
@@ -179,24 +203,24 @@ impl UserLine {
     /// A filesystem path (repo-relative or absolute) that a diagnostic or
     /// output row is about.
     pub(crate) fn path(path: &Path) -> Self {
-        Self::raw(path.to_string_lossy())
+        Self::identifier(&path.to_string_lossy())
     }
 
     /// A path held as text (e.g. a `gat.lock` row path or an object storage
     /// key), kept distinct from a short domain identifier.
     pub(crate) fn path_text(path: &str) -> Self {
-        Self::raw(path)
+        Self::identifier(path)
     }
 
     /// A canonical, root-relative Gat tracked path.
     pub(crate) fn gat_path(path: &gat_core::lexical_path::GatPath) -> Self {
-        Self::raw(path.as_str())
+        Self::identifier(path.as_str())
     }
 
     /// A canonical Gat subpath; the root renders as `.`.
     pub(crate) fn gat_subpath(path: &gat_core::lexical_path::GatSubpath) -> Self {
         match path.as_path() {
-            Some(path) => Self::raw(path.as_str()),
+            Some(path) => Self::identifier(path.as_str()),
             None => Self(LineStorage::Identity(".".into())),
         }
     }
@@ -204,7 +228,14 @@ impl UserLine {
     /// A remote/mount/route name, revision, or other short non-path domain
     /// identifier.
     pub(crate) fn identifier(value: &str) -> Self {
-        Self::raw(value)
+        Self(LineStorage::Identity(
+            display_identity(value).into_owned().into(),
+        ))
+    }
+
+    /// Show each list value explicitly, including empty strings and delimiters.
+    pub(crate) fn quoted(value: &str) -> Self {
+        Self(LineStorage::Identity(quoted(value).into()))
     }
 
     /// A config key that a diagnostic is about.

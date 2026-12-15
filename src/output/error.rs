@@ -33,7 +33,7 @@ pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), Wr
     }
 
     if !diagnostic.detail_lines().is_empty() {
-        terminal::section(output, Stream::Stderr)?;
+        output.section(Stream::Stderr);
         for detail in diagnostic.detail_lines() {
             terminal::paragraph(
                 output,

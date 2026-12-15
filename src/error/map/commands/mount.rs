@@ -16,9 +16,7 @@ impl From<MountError> for Failure {
                     "That target already holds root-owned assets",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint(
-                    "a mount cannot claim a target that already holds root-owned gat.lock rows",
-                ),
+                .with_hint("Choose a target without existing root-owned paths in `gat.lock`."),
             ),
             MountError::NotFound { ref name } => Self::expected(
                 Diagnostic::new(
@@ -30,12 +28,10 @@ impl From<MountError> for Failure {
             MountError::AlreadyExists { ref name } => Self::expected(
                 Diagnostic::new(ErrorCode::Conflict, "That mount already exists")
                     .with_subject(UserLine::identifier(name.as_str()))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("run `"),
-                        UserLine::with_identifier("gat mount remove ", name.as_str(), "")
-                            .unbroken(),
-                        UserLine::authored("` first to change it"),
-                    ])),
+                    .with_hint(UserLine::run_hint(
+                        "gat mount update --help",
+                        " to see how to change the mount in place.",
+                    )),
             ),
             MountError::ShadowedOnAdd { ref name, .. }
             | MountError::WouldShadowExisting { ref name, .. }
@@ -58,9 +54,9 @@ impl From<MountError> for Failure {
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(UserLine::compose([
-                    UserLine::authored("pass `"),
-                    UserLine::authored(config_scope_flag(actual_scope)),
-                    UserLine::authored("` to target it there"),
+                    UserLine::authored("Pass `"),
+                    UserLine::authored(super::config_scope_flag(actual_scope)),
+                    UserLine::authored("` to target it there."),
                 ])),
             ),
             MountError::ExplicitRemoteNotFound { ref name } => Self::expected(
@@ -81,9 +77,9 @@ impl From<MountError> for Failure {
                 )
                 .with_subject(UserLine::identifier(route.as_str()))
                 .with_hint(UserLine::compose([
-                    UserLine::authored("update the route with `"),
-                    UserLine::authored(config_scope_flag(defining_scope)),
-                    UserLine::authored("` instead"),
+                    UserLine::authored("Update the route with `"),
+                    UserLine::authored(super::config_scope_flag(defining_scope)),
+                    UserLine::authored("` instead."),
                 ])),
             ),
             MountError::Source {
@@ -160,14 +156,6 @@ impl From<MountError> for Failure {
                 ),
             },
         }
-    }
-}
-
-const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str {
-    match scope {
-        gat_core::config::ConfigScope::Global => "--global",
-        gat_core::config::ConfigScope::Project => "--project",
-        gat_core::config::ConfigScope::Local => "--local",
     }
 }
 

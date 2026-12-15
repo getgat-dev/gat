@@ -65,3 +65,80 @@ fn unknown_config_keys_are_named_with_their_full_key_path() {
         "{err}"
     );
 }
+
+#[test]
+fn missing_default_references_are_named_across_commands() {
+    let repo = init_repo();
+    repo.write("gat.yaml", "remotes:\n  default: absent\n");
+    for args in [
+        &["push"][..],
+        &["status", "--remote"],
+        &["gc", "--dry-run", "--remote", "absent"],
+    ] {
+        let out = gat(repo.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&out).contains("Default remote does not exist `absent`"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    for args in [["remote", "default"], ["route", "list"]] {
+        let out = gat(repo.path(), &args);
+        assert!(out.status.success());
+        assert!(
+            stdout(&out).starts_with('!') && stdout(&out).contains("Undefined default remote"),
+            "{}",
+            stdout(&out)
+        );
+        assert!(
+            stdout(&out)
+                .lines()
+                .any(|line| line.starts_with('!') && line.contains("absent"))
+        );
+    }
+    repo.write(
+        "gat.yaml",
+        "routes:\n  models:\n    remote: absent\n    path: data\n",
+    );
+    for args in [&["route", "list"][..], &["route", "show", "models"]] {
+        let out = gat(repo.path(), args);
+        assert!(out.status.success());
+        assert!(
+            stdout(&out).starts_with('!')
+                && stdout(&out).contains("\"absent\" (undefined remote)")
+                && stdout(&out).contains("gat route update <name> --remote <remote>"),
+            "{}",
+            stdout(&out)
+        );
+    }
+    let err = stderr(&gat(repo.path(), &["push"]));
+    assert!(
+        err.contains("Route names an unknown remote `models`"),
+        "{err}"
+    );
+    assert!(err.contains("Unknown remote `absent`"), "{err}");
+
+    // Even an unchanged route must validate its destination.
+    let unchanged = gat(
+        repo.path(),
+        &["route", "update", "models", "--path", "data"],
+    );
+    assert_eq!(unchanged.status.code(), Some(1));
+    assert!(stderr(&unchanged).contains("undefined remote `absent`"));
+}
+
+#[test]
+fn config_lists_distinguish_zero_values_empty_strings_and_literal_markers() {
+    let repo = init_repo();
+    for (argument, expected) in [
+        ("--clear", "(0 values)\n\n  Source: project"),
+        ("", "(1 value)\n\n  \"\"\n  Source: project"),
+        ("(empty)", "(1 value)\n\n  \"(empty)\"\n  Source: project"),
+    ] {
+        let out = gat(repo.path(), &["config", "git.ignore_patterns", argument]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let out = gat(repo.path(), &["config", "git.ignore_patterns"]);
+        assert!(stdout(&out).contains(expected), "{}", stdout(&out));
+    }
+}

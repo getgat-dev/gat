@@ -3,5 +3,10 @@ Pull fetches missing content, then updates working files to match the current lo
 restore an older revision. Check out that revision with Git first.
 Use {{command:fetch}} to download without changing working files.
 
+The report on stderr counts fetched objects separately from updated files.
+If selected paths remain unresolved, pull exits with status 1. To review
+conflicts, run `gat sync --dry-run` from the same directory with the same
+selection options. Omitting the options can change which paths are affected.
+
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving local conflicts](/concepts/automatic-sync#local-changes-and-conflicts).

@@ -1,7 +1,12 @@
 Prepare the local cache and configure Gat's Git hooks and <Tooltip tip="A Git integration that merges lock entries by path and content ID. Independent changes can merge automatically; conflicting versions of the same path need a decision." cta="Resolve lock conflicts" href="/guides/branching-and-merging">semantic lock merge driver</Tooltip>. Run this in every clone; Git does not copy repository-local integration.
-Until it runs, `gat status`, `sync`, `pull`, `fetch`, and `add` print a hint in a
-clone that tracks files. See
+Until it runs, successful `gat status`, `sync`, `pull`, `fetch`, and `add` commands
+print a hint in a clone that tracks files. See
 [Automatic sync](/concepts/automatic-sync) for hook triggers and fetching behavior.
+
+Check `gat remote list` before transferring files. If necessary, add a remote and
+select it with `gat remote default NAME`, or pass `--remote NAME` for a single
+transfer. Once storage is selected or covered by matching routes, use
+{{command:pull}} to restore files in a clone.
 
 <Note>
 Re-running init updates the integration to match the supplied flags.

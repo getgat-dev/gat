@@ -45,8 +45,135 @@ fn fetch_fails_clearly_when_remote_object_is_missing() {
     );
     let err = stderr(&out);
     assert!(
-        err.contains("Could not read the object from remote `origin`") && err.contains("big.bin"),
+        err.contains("Object missing from remote `origin` for") && err.contains("big.bin"),
         "expected the missing object named on stderr: {err}"
     );
     assert_no_low_level_error_leak(&out, &[]);
+}
+
+#[test]
+fn sync_fetch_reports_applied_changes_once_when_a_remote_object_is_missing() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let remote = tempfile::tempdir().unwrap();
+    add_default_file_remote(dir, remote.path());
+    std::fs::write(dir.join("a.bin"), b"a").unwrap();
+    assert_ok(&gat(dir, &["add", "a.bin"]), "add a");
+    std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+    std::fs::remove_file(dir.join("a.bin")).unwrap();
+    std::fs::write(dir.join("b.bin"), b"b").unwrap();
+    assert_ok(&gat(dir, &["add", "b.bin"]), "add b");
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+
+    for restored in [true, false] {
+        let out = gat(dir, &["sync", "--fetch"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = stderr(&out);
+        assert_eq!(err.matches("✗ error:").count(), 1, "{err}");
+        assert!(
+            err.contains("Object missing from remote `origin` for `a.bin`"),
+            "{err}"
+        );
+        assert_eq!(
+            err.matches("restored 1 file").count(),
+            usize::from(restored),
+            "{err}"
+        );
+        assert!(err.contains("1 path missing cached content"));
+        assert!(!dir.join("a.bin").exists());
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"b");
+        assert_no_low_level_error_leak(&out, &[]);
+    }
+}
+
+#[test]
+fn sync_preview_and_execution_report_the_same_scope_and_different_effects() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    for path in ["a.bin", "b.bin", "c.bin"] {
+        std::fs::write(dir.join(path), path).unwrap();
+    }
+    assert_ok(&gat(dir, &["add", "a.bin", "b.bin", "c.bin"]), "add");
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(dir.join(path), b"local edit").unwrap();
+    }
+    std::fs::remove_file(dir.join("c.bin")).unwrap();
+
+    for scope in [
+        &["--path", "a.bin"][..],
+        &["--include", "a*"][..],
+        &["--exclude", "b.bin", "--exclude", "c.bin"][..],
+    ] {
+        let mut args = vec!["sync", "-o"];
+        args.extend_from_slice(scope);
+        let out = gat(dir, &args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(err.contains("1 conflict"), "{err}");
+        let joined = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("from the same directory with the same selection options"));
+        assert!(!err.contains("gat sync --force"));
+        assert!(!err.contains("b.bin"));
+        assert!(!dir.join("c.bin").exists());
+    }
+    let preview = gat(dir, &["sync", "--dry-run"]);
+    assert_eq!(preview.status.code(), Some(1));
+    assert!(stderr(&preview).contains("! Sync preview: 2 conflicts, would restore 1 file"));
+    assert!(!dir.join("c.bin").exists());
+    let run = gat(dir, &["sync"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(stderr(&run).contains("! Sync incomplete: 2 conflicts, restored 1 file"));
+    assert_eq!(std::fs::read(dir.join("c.bin")).unwrap(), b"c.bin");
+
+    let preview = gat(dir, &["sync", "--path", "a.bin", "--dry-run", "--force"]);
+    assert_ok(&preview, "preview scoped replacement");
+    assert!(stderr(&preview).contains("→ Sync preview: would replace 1 file"));
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
+    let run = gat(dir, &["sync", "--path", "a.bin", "--force"]);
+    assert_ok(&run, "scoped replacement");
+    assert!(stderr(&run).contains("✓ Sync complete: replaced 1 file"));
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"a.bin");
+    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"local edit");
+}
+
+#[test]
+fn sync_recovery_preserves_explicit_root_and_subdirectory_selection_context() {
+    let repo = init_repo();
+    let dir = repo.path();
+    repo.write("data/a.bin", "a");
+    repo.write("b.bin", "b");
+    assert_ok(&gat(dir, &["add", "data", "b.bin"]), "add");
+    assert_ok(
+        &gat(dir, &["selection", "add", "single", "--path", "b.bin"]),
+        "selection add",
+    );
+    assert_ok(
+        &gat(dir, &["selection", "default", "single"]),
+        "selection default",
+    );
+    repo.write("data/a.bin", "local");
+    repo.write("b.bin", "local");
+    let child = dir.join("data");
+    for (cwd, args, data, other) in [
+        (dir, &["sync"][..], false, true),
+        (dir, &["sync", "--path", "."][..], true, true),
+        (child.as_path(), &["sync", "--path", "."][..], true, false),
+        (
+            child.as_path(),
+            &["sync", "--selection", "single"][..],
+            false,
+            true,
+        ),
+    ] {
+        let out = gat(cwd, args);
+        assert_eq!(out.status.code(), Some(1));
+        let text = stderr(&out);
+        assert_eq!(text.contains("data/a.bin"), data, "{text}");
+        assert_eq!(text.contains("b.bin"), other, "{text}");
+        assert!(text.contains("from the same directory with the same selection options"));
+        assert!(!text.contains("gat sync --force"));
+    }
+    assert_eq!(repo.read("data/a.bin"), "local");
+    assert_eq!(repo.read("b.bin"), "local");
 }

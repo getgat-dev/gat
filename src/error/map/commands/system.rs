@@ -48,10 +48,9 @@ impl From<SystemError> for Failure {
                         ErrorCode::InvalidConfig,
                         "Could not load repository maintenance configuration",
                     ),
-                    MaintenanceErrorKind::Lock => Diagnostic::new(
-                        ErrorCode::StateUnavailable,
-                        "Could not maintain Gat lock state",
-                    ),
+                    MaintenanceErrorKind::Lock => {
+                        Diagnostic::new(ErrorCode::StateUnavailable, "Could not maintain gat.lock")
+                    }
                     MaintenanceErrorKind::State => Diagnostic::new(
                         ErrorCode::StateUnavailable,
                         "Could not maintain repository state metadata",

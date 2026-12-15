@@ -4,7 +4,7 @@ use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
-use gat_core::name::MountName;
+use gat_core::name::{MountName, RemoteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
@@ -15,7 +15,7 @@ use gat_engine::{
     SelectedObject, UnknownRemoteOverrideError, UploadError, visit_current_state_objects,
     visit_history_objects,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Why an object selected for push was not uploaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,13 +34,32 @@ pub struct PushSkip {
     pub reason: PushSkipReason,
 }
 
+/// One result per distinct object required at a single destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PushCounts {
+    pub uploaded: usize,
+    pub already_present: usize,
+    pub unpublished: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushOutcome {
     pub scope: super::SelectionScope,
     /// Unique non-mount-owned objects selected for publication.
     pub total: usize,
+    pub destinations: BTreeMap<RemoteName, PushCounts>,
     pub skipped: Vec<PushSkip>,
     pub shallow: bool,
+}
+
+impl PushOutcome {
+    /// Mount exclusions are intentional. Every selected publication must succeed.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.skipped
+            .iter()
+            .all(|skip| matches!(skip.reason, PushSkipReason::MountOwned { .. }))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +155,7 @@ pub fn push_with_desired_operation(
             retired: Retired {
                 skipped: Vec::new(),
                 cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
+                destinations: BTreeMap::new(),
             },
             next_index: 0,
         };
@@ -178,11 +198,18 @@ pub fn push_with_desired_operation(
         operation.validate_remote(id)?;
     }
 
+    let catalog = transfers.operation().remotes_catalog();
+    let mut destinations = BTreeMap::new();
+    for (id, counts) in retired.destinations {
+        let name = catalog.remote_name(id).map_err(RemoteCatalogError::from)?;
+        destinations.insert(name, counts);
+    }
     let mut skipped = retired.skipped;
     skipped.sort_unstable_by_key(|(index, _)| *index);
     Ok(PushOutcome {
         scope,
         total,
+        destinations,
         shallow,
         skipped: skipped.into_iter().map(|(_, skip)| skip).collect(),
     })
@@ -254,6 +281,7 @@ impl PushWalk<'_, '_> {
 struct Retired {
     skipped: Vec<(usize, PushSkip)>,
     cache_skips: Option<HashSet<Oid>>,
+    destinations: BTreeMap<RemoteId, PushCounts>,
 }
 
 impl Retired {
@@ -262,11 +290,20 @@ impl Retired {
             object,
             selected_index,
         } = obligation;
+        let counts = self.destinations.entry(object.remote.id()).or_default();
         let reason = match status {
-            PublishStatus::AlreadyPresent | PublishStatus::Uploaded => return,
+            PublishStatus::AlreadyPresent => {
+                counts.already_present += 1;
+                return;
+            }
+            PublishStatus::Uploaded => {
+                counts.uploaded += 1;
+                return;
+            }
             PublishStatus::CacheMissing => PushSkipReason::CacheMissing,
             PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt,
         };
+        counts.unpublished += 1;
         // Obligations retire in selection order, so the first skip of an OID
         // is the same regardless of the in-flight limit.
         if self

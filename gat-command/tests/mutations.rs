@@ -507,6 +507,40 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
 }
 
 #[test]
+fn overlapping_add_selectors_process_each_file_once_but_count_exclusion_matches() {
+    let (tmp, repo) = repository();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored.bin\n").unwrap();
+    std::fs::write(tmp.path().join("data/ignored.bin"), b"ignored").unwrap();
+    let paths = vec![spec("data"), spec("data/*.bin")];
+    for bytes in ["first", "first", "changed"] {
+        std::fs::write(tmp.path().join("data/good.bin"), bytes).unwrap();
+        let result = add(
+            &repo,
+            AddRequest {
+                paths: paths.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.added_count, 1);
+        assert_eq!(result.exclusions.len(), 1);
+        assert_eq!(result.exclusions[0].files, 2);
+    }
+    let mut unmatched = paths;
+    unmatched.push(spec("data/*.csv"));
+    let error = add(
+        &repo,
+        AddRequest {
+            paths: unmatched,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AddError::NoMatch { pattern } if pattern == "data/*.csv"));
+}
+
+#[test]
 fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();

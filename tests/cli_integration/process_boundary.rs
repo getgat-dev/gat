@@ -144,3 +144,64 @@ fn mutation_without_paths_is_rejected_by_clap_before_the_app_runs() {
         );
     }
 }
+
+#[test]
+fn usage_errors_escape_dynamic_values_including_repeated_suggestions() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["ls", "--format", "two\nwords"],
+        vec!["add", "--two\nwords"],
+        vec!["two\nwords"],
+        vec!["push", "--depth", "two\nwords"],
+    ] {
+        let out = gat(dir.path(), &args);
+        assert_failure_code(dir.path(), &args, &out, 2);
+        let text = stderr(&out);
+        assert!(text.contains("two\\nwords"), "{text}");
+        assert!(!text.contains("two\nwords"), "{text}");
+        if args[0] == "add" {
+            assert!(
+                text.contains("tip:") && text.contains("-- --two\\nwords"),
+                "{text}"
+            );
+        }
+        assert!(out.stdout.is_empty());
+    }
+    let out = gat(dir.path(), &["ls", "--format", "a\x1b[31m\u{202e}b"]);
+    assert!(stderr(&out).contains("a\\u{1b}[31m\\u{202e}b"));
+}
+
+#[test]
+fn help_groups_related_flags_and_preserves_selection_requirements() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["-h", "--help"] {
+        let help = |args: &[&str]| {
+            let out = gat(dir.path(), args);
+            assert_ok(&out, "help");
+            assert!(out.stderr.is_empty());
+            stdout(&out)
+        };
+        let status = help(&["status", flag]);
+        assert!(status.contains("gat sync --dry-run"));
+        assert!(status.contains("Remote history:"));
+        assert!(status.find("--remote [").unwrap() < status.find("Path selection:").unwrap());
+        for command in ["push", "pull", "fetch", "gc"] {
+            assert!(help(&[command, flag]).contains("History:"));
+        }
+        let sync = help(&["sync", flag]);
+        assert!(sync.contains("--no-progress"));
+        assert!(sync.find("--force").unwrap() < sync.find("Path selection:").unwrap());
+        assert!(!sync.contains("Local-cache only"));
+        assert!(help(&["system", "clean", flag]).contains("unpublished"));
+        for action in ["add", "update"] {
+            let text = help(&["selection", action, flag]);
+            assert!(text.contains("Supply at least one"));
+            assert!(text.contains("Configuration scope:"));
+            assert!(text.contains(&format!("Usage: gat selection {action} <NAME> [OPTIONS]")));
+            let bad = gat(dir.path(), &["selection", action, "example"]);
+            assert_eq!(bad.status.code(), Some(2));
+            assert!(stderr(&bad).contains("at least one"));
+            assert!(!stderr(&bad).contains("<--path"));
+        }
+    }
+}

@@ -111,7 +111,7 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         ),
         ConfigResource::Selection => (
             "gat selection show NAME",
-            "gat selection update NAME",
+            "gat selection update NAME --path PATH",
             "gat selection --help",
         ),
     };
@@ -125,11 +125,11 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, read_only: bool) -> 
         if default_pointer && read_only {
             " to inspect the default."
         } else if default_pointer {
-            " to choose the default; use `--unset` to restore inheritance."
+            " to choose the default. Use `--unset` to restore inheritance."
         } else if read_only {
             " to inspect a named definition."
         } else {
-            " with the fields to change; omit fields you want to keep."
+            " with the fields to change. Omit fields you want to keep."
         },
     ))
     .with_hint(UserLine::use_hint(
@@ -164,7 +164,10 @@ mod tests {
                 "gat route update NAME --path PATH --remote REMOTE",
             ),
             (ConfigResource::Mount, "gat mount update NAME"),
-            (ConfigResource::Selection, "gat selection update NAME"),
+            (
+                ConfigResource::Selection,
+                "gat selection update NAME --path PATH",
+            ),
         ] {
             let failure: Failure = ConfigError::ManagedResource {
                 key: "name\nSENTINEL\x1b[31m.field".to_string(),

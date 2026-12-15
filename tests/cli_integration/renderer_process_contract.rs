@@ -109,7 +109,7 @@ fn successful_status_has_exact_output_bytes() {
     let repo = init_repo();
     let out = output_command(repo.path(), &["status"]).output().unwrap();
     assert_ok(&out, "status");
-    assert_eq!(out.stdout, "✓ Gat lock: no gat-tracked files\n".as_bytes());
+    assert_eq!(out.stdout, "✓ gat.lock: no tracked files\n".as_bytes());
     assert!(out.stderr.is_empty());
 }
 
@@ -131,7 +131,7 @@ fn stdout_failure_after_add_keeps_the_completed_mutation() {
     assert_ok(&listed, "ls-files after failed output");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file\n".as_bytes()
+        "✓ Tracked files: 1\n\n   payload.bin\n".as_bytes()
     );
 }
 
@@ -222,7 +222,7 @@ fn output_failure_does_not_retry_a_completed_move() {
     assert_ok(&listed, "ls-files after move");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file\n".as_bytes()
+        "✓ Tracked files: 1\n\n   after.bin\n".as_bytes()
     );
 }
 
@@ -254,7 +254,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     let empty = run(&["selection", "list"]);
     assert_eq!(
         empty.stdout,
-        "✓ Selections: none configured\n\nhint: Run `gat selection add <name> --path <path>`\n"
+        "✓ Selections: none configured\n\nhint: Run `gat selection add <name> --path <path>`.\n"
             .as_bytes()
     );
     let saved = run(&[
@@ -275,7 +275,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     let list = run(&["selection", "list"]);
     assert_eq!(
         list.stdout,
-        "✓ Selections: 1 configured\n\n✓  runtime  data files\n".as_bytes()
+        "✓ Selections: 1 configured\n\n   \"runtime\"  data files · 1 include filter\n".as_bytes()
     );
     let show = run(&["selection", "show", "runtime"]);
     assert_eq!(show.stdout, "✓ Selection: runtime\n  Defined in: project\n\n  Default: no\n  Path:    data files\n  Include: **/*, final.bin\n".as_bytes());
@@ -322,7 +322,7 @@ fn config_reads_show_values_and_their_effective_source() {
     );
     assert_eq!(
         read("git.ignore_patterns"),
-        "✓ Config: git.ignore_patterns\n\n  a,b\n  data files\n  Source: project\n"
+        "✓ Config: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n  Source: project\n"
     );
     let out = output_command(
         repo.path(),
@@ -333,7 +333,7 @@ fn config_reads_show_values_and_their_effective_source() {
     assert_ok(&out, "config clear");
     assert_eq!(
         read("git.ignore_patterns"),
-        "✓ Config: git.ignore_patterns\n\n  (empty)\n  Source: local\n"
+        "✓ Config: git.ignore_patterns (0 values)\n\n  Source: local\n"
     );
     let cache = repo.path().join("override-cache");
     let out = output_command(repo.path(), &["config", "cache.location"])
@@ -438,13 +438,16 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
     let bounded = gat(dir, &["ls-files"]);
     assert_ok(&bounded, "bounded list");
     let text = String::from_utf8(bounded.stdout).unwrap();
-    assert!(text.contains("(... 6 more rows)"), "{text}");
+    assert!(
+        text.contains("(... 6 more rows, use -o to show all)"),
+        "{text}"
+    );
     assert_eq!(
-        text.lines().filter(|line| line.starts_with("✓  ")).count(),
+        text.lines().filter(|line| line.starts_with("   ")).count(),
         19
     );
     assert!(text.lines().all(|line| line.width() <= 100));
-    assert!(text.ends_with("25 files\n"));
+    assert!(text.starts_with("✓ Tracked files: 25\n"));
     for args in [
         ["--full-output", "ls-files"],
         ["ls-files", "--full-output"],
@@ -456,7 +459,7 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
         let text = String::from_utf8(full.stdout).unwrap();
         assert!(!text.contains("more rows"));
         assert_eq!(
-            text.lines().filter(|line| line.starts_with("✓  ")).count(),
+            text.lines().filter(|line| line.starts_with("   ")).count(),
             25
         );
         assert!(text.lines().any(|line| line.width() > 100));
@@ -474,8 +477,12 @@ fn incomplete_sync_has_one_completion_report_and_a_nonzero_exit() {
         let result = gat(dir, &args);
         assert_failure_code(dir, &args, &result, 1);
         let text = stderr(&result);
-        assert_eq!(text.matches("Sync incomplete").count(), 1, "{text}");
-        assert!(text.contains("Conflicts: 1"));
+        assert_eq!(
+            text.matches("Sync preview: 1 conflict").count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("Sync incomplete"));
         assert!(!text.contains("✗ error:"), "{text}");
         assert!(result.stdout.is_empty());
     }
@@ -483,6 +490,58 @@ fn incomplete_sync_has_one_completion_report_and_a_nonzero_exit() {
     assert_ok(&result, "hook tolerates unresolved paths");
     let text = stderr(&result);
     assert_eq!(text.matches("Sync incomplete").count(), 1, "{text}");
-    assert!(text.contains("Conflicts: 1"), "{text}");
+    assert!(text.contains("Sync incomplete: 1 conflict"), "{text}");
     assert!(!text.contains("Sync complete"), "{text}");
+}
+
+#[test]
+fn scope_starts_on_the_first_stderr_line_and_incomplete_work_suppresses_setup() {
+    let repo = ::test_support::TestRepo::empty_git_repo();
+    repo.write("data.bin", "first version");
+    let added = gat(repo.path(), &["add", "data.bin"]);
+    assert_ok(&added, "add in a clone without integration");
+    assert!(stderr(&added).starts_with("hint: Git integration"));
+    for format in ["raw", "jsonl"] {
+        let out = gat(repo.path(), &["ls", "--format", format, "--path", "absent"]);
+        assert_ok(&out, "empty restricted listing");
+        assert!(out.stdout.is_empty());
+        assert!(stderr(&out).starts_with("hint: Results cover selected paths"));
+        assert!(!stderr(&out).ends_with("\n\n"));
+    }
+    repo.write("data.bin", "local edit");
+    let out = gat(repo.path(), &["sync", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("Sync preview: 1 conflict"));
+    assert!(!stderr(&out).contains("gat init"));
+}
+
+#[cfg(unix)]
+#[test]
+fn adjacent_spaces_in_paths_survive_full_alignment_and_record_output() {
+    let repo = init_repo();
+    for name in ["file", "file ", "file  "] {
+        repo.write(name, "same content");
+    }
+    assert_ok(&gat(repo.path(), &["add", "."]), "add spaced names");
+    for flag in [vec!["status"], vec!["status", "-o"]] {
+        let out = gat(repo.path(), &flag);
+        let text = String::from_utf8(out.stdout).unwrap();
+        for path in ["file", "\"file \"", "\"file  \""] {
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(&format!("A  {path}  "))),
+                "{text}"
+            );
+        }
+    }
+    let out = gat(repo.path(), &["ls", "--format", "jsonl"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let paths = text
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["path"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["file", "file ", "file  "]);
 }

@@ -1,6 +1,6 @@
 //! Per-stream durable output policy and report row budgets.
 
-/// Below this width, omit the secondary column to preserve readable labels.
+/// Stack field labels and values below this width.
 pub(crate) const MIN_TWO_COLUMN_WIDTH: usize = 40;
 /// Reserve some detail space when labels are long; short labels can yield more.
 pub(crate) const RESERVED_METADATA_COLUMNS: usize = 24;
@@ -21,7 +21,7 @@ impl Default for OutputLayout {
 }
 
 impl OutputLayout {
-    /// Set physical width; prose caps at 100 and narrow lists omit metadata.
+    /// Set physical width; prose caps at 100 and narrow lists stack details.
     #[must_use]
     pub const fn bounded(columns: usize) -> Self {
         Self {
@@ -155,7 +155,12 @@ impl RowBudget {
     /// Consume a complete group's count exactly once, before row projection.
     /// Group counts must partition the total supplied to `OutputLayout::budget`.
     pub(crate) fn take(&mut self, count: usize) -> RowSelection {
-        let visible = count.min(self.remaining);
+        self.take_reserving(count, 0)
+    }
+
+    /// Keep a row for each subsequent domain, including after a large first group.
+    pub(crate) fn take_reserving(&mut self, count: usize, reserve: usize) -> RowSelection {
+        let visible = count.min(self.remaining.saturating_sub(reserve));
         self.remaining -= visible;
         let omitted = if count > visible {
             std::mem::take(&mut self.omitted)

@@ -5,6 +5,13 @@ Manage named storage locations for large-file objects. Reads show the <Tooltip t
   use `--remote NAME` for one transfer. Gat remotes are separate from Git remotes.
 </Note>
 
+Check `gat remote list` for configured names. For a remote called `origin`,
+use `gat push --remote origin` for one push or `gat remote default origin`
+to select it by default. A default change confirms the edited scope on
+stderr and shows the effective choice on stdout. A higher-priority choice
+can still apply. Before removing the default remote, choose another or use
+`gat remote default --unset` in the scope that selected it.
+
 Updates and removals must target the defining scope. To override a project
 remote on one machine, add the same name with `--local`.
 

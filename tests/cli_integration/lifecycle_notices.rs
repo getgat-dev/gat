@@ -68,3 +68,20 @@ fn config_notices_go_to_stderr_on_write_and_on_read_back() {
         );
     }
 }
+
+#[test]
+fn experimental_setting_notices_cover_write_read_and_unset() {
+    let repo = init_repo();
+    for args in [
+        vec!["config", "lock.shard_levels", "1"],
+        vec!["config", "lock.shard_levels"],
+        vec!["config", "lock.shard_levels", "--unset"],
+    ] {
+        let out = gat(repo.path(), &args);
+        assert_ok(&out, "config lock.shard_levels");
+        let text = stderr(&out);
+        assert_eq!(text.matches("Experimental: `lock.shard_levels`").count(), 1);
+        assert!(!text.starts_with('\n') && !text.ends_with("\n\n"));
+        assert!(!stdout(&out).contains("Experimental"));
+    }
+}

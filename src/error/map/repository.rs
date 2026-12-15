@@ -5,6 +5,36 @@ use super::{filesystem_code, scoped_summary};
 use crate::presentation::UserLine;
 use gat_engine::{LockFailureKind, RepoError, RepositoryAccessFailureKind, RepositoryError};
 
+pub(super) fn unknown_selection_diagnostic(name: &str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::InvalidConfig, "Default selection does not exist")
+        .with_subject(UserLine::identifier(name))
+        .with_hint(UserLine::compose([
+            UserLine::run_hint(
+                "gat selection list",
+                " to check names. In the scope that set the default, run ",
+            ),
+            UserLine::command("gat selection default <name>"),
+            UserLine::authored(" or "),
+            UserLine::command("gat selection default --unset"),
+            UserLine::authored("."),
+        ]))
+}
+
+pub(super) fn route_conflict_diagnostic(first: &str, second: &str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::InvalidConfig, "Two routes use the same path")
+        .with_detail(UserLine::compose([
+            UserLine::authored("Routes: "),
+            UserLine::quoted(first),
+            UserLine::authored(" and "),
+            UserLine::quoted(second),
+            UserLine::authored("."),
+        ]))
+        .with_hint(UserLine::run_hint(
+            "gat route list",
+            " and choose a different path for one route.",
+        ))
+}
+
 impl From<RepositoryError> for Failure {
     fn from(err: RepositoryError) -> Self {
         match &err {
@@ -38,12 +68,12 @@ impl From<RepositoryError> for Failure {
                 err,
             ),
             RepositoryError::NotRepository => Self::expected(
-                Diagnostic::new(ErrorCode::NotRepository, "Not a gat/git repository")
+                Diagnostic::new(ErrorCode::NotRepository, "Not a Git repository")
                     .with_detail(
                         "No `.git` was found in the current directory or any parent directory.",
                     )
                     .with_hint(UserLine::compose([
-                        UserLine::authored("Run this from inside a git checkout, or "),
+                        UserLine::authored("Run this from inside a Git checkout, or "),
                         UserLine::command("git init"),
                         UserLine::authored(" first."),
                     ])),
@@ -51,7 +81,7 @@ impl From<RepositoryError> for Failure {
             RepositoryError::ConfigPathUnavailable => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
-                    "Cannot resolve the global gat config path",
+                    "Cannot resolve the global Gat config path",
                 )
                 .with_detail(
                     "$HOME (or %USERPROFILE% on Windows) is not set, so `~/.gat/gat.yaml` has \
@@ -83,21 +113,27 @@ impl From<RepositoryError> for Failure {
                 .with_hint(super::config::inspect_mounts_hint()),
                 err,
             ),
-            RepositoryError::InvalidEffectiveSelections(source) => {
-                let mut diagnostic =
-                    Diagnostic::new(ErrorCode::InvalidConfig, "Default selection does not exist");
-                if let gat_core::config::ConfigError::UnknownSelection { name } = source {
-                    diagnostic = diagnostic.with_subject(UserLine::identifier(name.as_str()));
-                }
-                Self::with_source(
-                    diagnostic.with_hint(UserLine::compose([
-                        UserLine::authored("Choose an existing selection with "),
-                        UserLine::command("gat selection default"),
-                        UserLine::authored(", or unset the dangling default."),
-                    ])),
-                    err,
+            RepositoryError::InvalidEffectiveSelections(
+                gat_core::config::ConfigError::UnknownSelection { name },
+            ) => Self::with_source(unknown_selection_diagnostic(name.as_str()), err),
+            RepositoryError::InvalidEffectiveSelections(_) => Self::with_source(
+                Diagnostic::new(
+                    ErrorCode::InvalidConfig,
+                    "The effective selection configuration is invalid",
                 )
-            }
+                .with_hint(UserLine::run_hint(
+                    "gat selection list",
+                    " to inspect configured selections.",
+                )),
+                err,
+            ),
+            RepositoryError::InvalidEffectiveRoutes(
+                gat_core::config::ConfigError::RouteConflict {
+                    first_name,
+                    second_name,
+                    ..
+                },
+            ) => Self::with_source(route_conflict_diagnostic(first_name, second_name), err),
             RepositoryError::InvalidEffectiveRoutes(_) => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
@@ -175,13 +211,13 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
     let diagnostic = |summary: &'static str| Diagnostic::new(super::lock_code(kind), summary);
     match kind {
         LockFailureKind::RepositoryLocked => {
-            diagnostic("Another gat process is modifying this repository")
+            diagnostic("Another Gat process is modifying this repository")
                 .with_detail("It will release the lock automatically when it finishes or exits.")
         }
         LockFailureKind::Corrupt => diagnostic("gat.lock is corrupted")
             .with_hint("Restore gat.lock from a trusted version-control revision before retrying."),
         LockFailureKind::Incompatible => diagnostic("Unsupported gat.lock format")
-            .with_hint("Upgrade gat or restore gat.lock from a compatible version."),
+            .with_hint("Upgrade Gat or restore gat.lock from a compatible version."),
         LockFailureKind::InvalidPath => diagnostic("gat.lock contains an invalid path")
             .with_hint(super::lock::RESTORE_LOCK_ROW_HINT),
         LockFailureKind::UnsupportedFileType => {
@@ -213,14 +249,14 @@ mod tests {
         let failure = Failure::from(RepositoryError::NotRepository);
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::NotRepository);
-        assert_eq!(diagnostic.summary(), "Not a gat/git repository");
+        assert_eq!(diagnostic.summary(), "Not a Git repository");
         assert_eq!(
             diagnostic.detail().as_deref(),
             Some("No `.git` was found in the current directory or any parent directory.")
         );
         assert_eq!(
             diagnostic.hints(),
-            ["Run this from inside a git checkout, or `git init` first."]
+            ["Run this from inside a Git checkout, or `git init` first."]
         );
         assert!(failure.technical_source().is_none());
     }
@@ -334,7 +370,7 @@ mod tests {
             (
                 "version: 7\n",
                 ErrorCode::UnsupportedConfigVersion,
-                "Found configuration version 7; this gat supports version 1.",
+                "Found configuration version 7; this version of Gat supports version 1.",
             ),
         ] {
             let root = tempfile::tempdir().unwrap();

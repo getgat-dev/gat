@@ -1,0 +1,142 @@
+//! Clap owns help, suggestions and argument validation. Display them on the
+//! same color-aware streams as reports, after escaping rejected arguments.
+
+use super::{Output, Stream, WriteFailure, terminal};
+use crate::presentation::UserLine;
+use unicode_width::UnicodeWidthStr;
+
+pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFailure> {
+    let stream = if error.use_stderr() {
+        Stream::Stderr
+    } else {
+        Stream::Stdout
+    };
+    let width = output.prose_width(stream);
+    let rendered = usage_error(error).render();
+    for line in rendered.ansi().to_string().lines() {
+        // Clap wraps descriptions but keeps the entire synopsis on one line.
+        // Its usage tokens come from the command definition. Break only at
+        // their boundaries, before applying the common help palette.
+        if line.contains("Usage:") {
+            let plain: String = anstream::adapter::strip_str(line).collect();
+            if let Some(synopsis) = plain.strip_prefix("Usage: ")
+                && plain.width() > width
+            {
+                let arguments =
+                    UserLine::join(synopsis.split_whitespace().map(UserLine::identifier), " ");
+                terminal::usage(output, stream, &arguments)?;
+                continue;
+            }
+        }
+        output.line(stream, format_args!("{}", line.trim_end()))?;
+    }
+    output.flush_stdout()
+}
+
+/// Keep Clap's help, suggestions, formatting and routing. Escape the rejected
+/// argument wherever Clap repeats it, including in styled trailing-argument tips.
+fn usage_error(mut error: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    for kind in [
+        ContextKind::InvalidArg,
+        ContextKind::InvalidSubcommand,
+        ContextKind::InvalidValue,
+        ContextKind::PriorArg,
+    ] {
+        match error.get(kind) {
+            Some(ContextValue::String(raw)) => {
+                let std::borrow::Cow::Owned(safe) = crate::presentation::sanitize_line(raw) else {
+                    continue;
+                };
+                let suggestions = match error.get(ContextKind::Suggested) {
+                    Some(ContextValue::StyledStrs(tips)) => Some(
+                        tips.iter()
+                            .map(|tip| {
+                                clap::builder::StyledStr::from(
+                                    tip.ansi().to_string().replace(raw, &safe),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                error.insert(kind, ContextValue::String(safe));
+                if let Some(tips) = suggestions {
+                    error.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
+                }
+            }
+            Some(ContextValue::Strings(values)) => {
+                let values = values
+                    .iter()
+                    .map(|value| {
+                        if error.kind() == ErrorKind::MissingRequiredArgument
+                            && value.starts_with("<--path ")
+                        {
+                            if value.contains("--clear-include") {
+                                "at least one change (a path, a filter or a clear option)"
+                                    .to_owned()
+                            } else {
+                                "at least one of --path, --include or --exclude".to_owned()
+                            }
+                        } else {
+                            crate::presentation::sanitize_line(value).into_owned()
+                        }
+                    })
+                    .collect();
+                error.insert(kind, ContextValue::Strings(values));
+            }
+            _ => {}
+        }
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn narrow_usage_wraps_between_arguments_on_its_own_stream() {
+        for help in [false, true] {
+            let mut args = vec!["gat", "route", "add"];
+            if help {
+                args.push("--help");
+            }
+            let error = Cli::try_parse_from(args).err().unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            let narrow = super::super::OutputLayout::bounded(39);
+            let wide = super::super::OutputLayout::bounded(100);
+            if help {
+                output.set_layouts(narrow, wide);
+            } else {
+                output.set_layouts(wide, narrow);
+            }
+            render(&mut output, error).unwrap();
+            let (destination, other) = if help {
+                (stdout, stderr)
+            } else {
+                (stderr, stdout)
+            };
+            assert!(other.is_empty());
+            let text = super::super::strip_ansi(&String::from_utf8(destination).unwrap());
+            let usage = text
+                .split("\n\n")
+                .find(|block| block.starts_with("Usage:"))
+                .unwrap();
+            assert!(usage.lines().count() > 1, "{text}");
+            assert!(usage.lines().all(|line| line.width() <= 39));
+            assert_eq!(
+                usage.split_whitespace().collect::<Vec<_>>().join(" "),
+                if help {
+                    "Usage: gat route add [OPTIONS] <NAME> <REMOTE> <PATH>"
+                } else {
+                    "Usage: gat route add <NAME> <REMOTE> <PATH>"
+                }
+            );
+        }
+    }
+}

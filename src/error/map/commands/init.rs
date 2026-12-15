@@ -15,7 +15,7 @@ impl From<InitError> for Failure {
             InitializationErrorKind::OpenRepository { path } => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::RepositoryUnavailable),
-                    "Could not open the git repository",
+                    "Could not open the Git repository",
                 )
                 .with_subject(UserLine::path(path)),
                 err,
@@ -23,11 +23,11 @@ impl From<InitError> for Failure {
             InitializationErrorKind::NonUtf8Hook { path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::GitOperationFailed,
-                    "An existing git hook is not valid UTF-8",
+                    "An existing Git hook is not valid UTF-8",
                 )
                 .with_subject(UserLine::path(path))
                 .with_hint(
-                    "gat only supports text-based managed-block editing; convert or remove it \
+                    "Gat only supports text-based managed-block editing; convert or remove it \
                      manually.",
                 ),
             ),
@@ -45,7 +45,7 @@ impl From<InitError> for Failure {
             InitializationErrorKind::GitConfig => Self::with_source(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::GitOperationFailed),
-                    "Could not access the git repository's configuration",
+                    "Could not access the Git repository's configuration",
                 ),
                 err,
             ),

@@ -6,14 +6,16 @@
 //! write-failure exit codes.
 
 mod config;
+mod gc;
 mod init;
 mod resource;
 mod sync;
 mod tracked;
 mod transfer;
 
+pub(crate) use sync::change_summary;
+
 use crate::app::Outcome;
-use crate::output::rows;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
@@ -59,9 +61,11 @@ fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), Write
         // noise during a Git merge (Git only re-invokes gat as a plain
         // CLI here through the merge-driver protocol, not interactively).
         Outcome::MergeDriverApplied => Ok(()),
-        Outcome::GarbageCollected(outcome) => render_gc(output, &outcome),
-        Outcome::Moved(outcome) => ui::success(
+        Outcome::GarbageCollected(outcome) => gc::render(output, &outcome),
+        Outcome::Moved(outcome) => ui::success_heading(
             output,
+            Stream::Stderr,
+            &UserLine::authored("Moved"),
             &UserLine::compose([
                 UserLine::gat_path(&outcome.src),
                 UserLine::authored(" → "),
@@ -74,92 +78,10 @@ fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), Write
     }
 }
 
-fn render_gc(
-    output: &mut Output<'_>,
-    outcome: &gat_command::GcOutcome,
-) -> Result<(), WriteFailure> {
-    let message = if outcome.incomplete_repositories != 0 {
-        if outcome.forced_incomplete_keep_set {
-            let verb = if outcome.dry_run {
-                "Would delete"
-            } else {
-                "Deleted"
-            };
-            rows::Message::new(
-                rows::MessageKind::Caution,
-                UserLine::compose([
-                    UserLine::authored(verb),
-                    UserLine::authored(" "),
-                    UserLine::counted(outcome.deleted, "object", "objects"),
-                    UserLine::authored(" despite an incomplete keep set; "),
-                    UserLine::counted(
-                        outcome.incomplete_repositories,
-                        "additional repository",
-                        "additional repositories",
-                    ),
-                    UserLine::authored(" could not be inspected."),
-                ]),
-            )
-        } else {
-            rows::Message::new(
-                rows::MessageKind::Caution,
-                UserLine::compose([
-                    UserLine::authored(
-                        "Keep set incomplete: no objects are provably collectible, leaving ",
-                    ),
-                    UserLine::counted(outcome.uncertain, "uncertain object", "uncertain objects"),
-                    UserLine::authored(" because "),
-                    UserLine::counted(
-                        outcome.incomplete_repositories,
-                        "additional repository",
-                        "additional repositories",
-                    ),
-                    UserLine::authored(" could not be inspected."),
-                ]),
-            )
-        }
-    } else if outcome.dry_run {
-        rows::Message::new(
-            rows::MessageKind::Action,
-            UserLine::compose([
-                UserLine::authored("Would delete "),
-                UserLine::counted(
-                    outcome.deleted,
-                    "unreferenced object",
-                    "unreferenced objects",
-                ),
-                UserLine::authored("."),
-            ]),
-        )
-    } else {
-        rows::Message::new(
-            rows::MessageKind::Success,
-            UserLine::compose([
-                UserLine::authored("Deleted "),
-                UserLine::counted(
-                    outcome.deleted,
-                    "unreferenced object",
-                    "unreferenced objects",
-                ),
-                UserLine::authored("."),
-            ]),
-        )
-    };
-    render_message(output, &message)
-}
-
 /// Composes `<count><suffix>` for a suffix that does not inflect with the
 /// count (e.g. `24 fetched`); nouns go through [`UserLine::counted`].
 fn count_line(count: usize, suffix: &'static str) -> UserLine {
     UserLine::compose([UserLine::count(count), UserLine::authored(suffix)])
-}
-
-fn render_message(output: &mut Output<'_>, message: &rows::Message) -> Result<(), WriteFailure> {
-    match message.kind() {
-        rows::MessageKind::Action => ui::action(output, message.line()),
-        rows::MessageKind::Success => ui::success(output, message.line()),
-        rows::MessageKind::Caution => ui::caution(output, message.line()),
-    }
 }
 
 /// Prints the shared caution for a history-aware command (`status
@@ -171,8 +93,7 @@ fn render_shallow_caution(output: &mut Output<'_>, shallow: bool) -> Result<(), 
         ui::caution(
             output,
             &UserLine::authored(
-                "this repository is a shallow clone: history beyond the shallow boundary is \
-                 unavailable, so the selected history may be incomplete",
+                "This repository is a shallow clone. Earlier history is unavailable, so the selection may be incomplete.",
             ),
         )?;
     }
@@ -217,7 +138,7 @@ mod tests {
     use gat_core::lexical_path::GatPath;
 
     #[test]
-    fn scope_hints_are_separated_from_results_and_precede_count_footers() {
+    fn scope_hints_follow_the_outcome_on_its_own_stream() {
         use gat_command::SelectionScope;
         for scope in [
             SelectionScope::Unrestricted,
@@ -295,6 +216,14 @@ mod tests {
                 ),
                 (
                     Outcome::Pushed(gat_command::PushOutcome {
+                        destinations: [(
+                            "origin".into(),
+                            gat_command::PushCounts {
+                                uploaded: 1,
+                                ..Default::default()
+                            },
+                        )]
+                        .into(),
                         scope,
                         total: 1,
                         skipped: Vec::new(),
@@ -311,12 +240,6 @@ mod tests {
                     Stream::Stderr,
                 ),
             ] {
-                let has_footer = matches!(
-                    &outcome,
-                    Outcome::Status(gat_command::StatusOutcome::WorkingTree { .. })
-                        | Outcome::ListedFiles { .. }
-                        | Outcome::Diff(DiffOutcome::Changes { .. })
-                ) || matches!(&outcome, Outcome::RemoteStatus(status) if !status.missing.is_empty());
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 render(&mut Output::new(&mut stdout, &mut stderr), outcome).unwrap();
@@ -337,15 +260,8 @@ mod tests {
                     let hint_lines: Vec<_> = hint.lines().collect();
                     let end = index + hint_lines.len();
                     assert_eq!(&lines[index..end], hint_lines.as_slice());
-                    if has_footer {
-                        assert_eq!(lines[index - 1], "");
-                        assert_eq!(lines[end], "");
-                        assert_eq!(end + 2, lines.len());
-                    } else {
-                        assert_eq!(index, 2);
-                        assert_eq!(lines[1], "");
-                        assert_eq!(lines.len(), end);
-                    }
+                    assert_eq!(index, 2, "{styled}");
+                    assert_eq!(lines[1], "");
                 } else {
                     assert!(!styled.contains("hint:"));
                 }

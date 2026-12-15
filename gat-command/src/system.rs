@@ -97,7 +97,31 @@ pub enum GitFact {
 #[derive(Debug)]
 pub struct SystemOutcome {
     pub verb: SystemVerb,
+    pub scope: SystemScope,
     pub facts: Vec<DomainFact>,
+}
+
+impl SystemOutcome {
+    /// Inspection reports findings successfully. Repair must resolve the
+    /// requested work, even if an incompatible schema was safely preserved.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.facts.iter().all(|fact| match fact {
+            DomainFact::Lock(LockFact::Repair(repair)) => repair.is_complete(),
+            DomainFact::State(StateFact::Repair(StateRepair::NewerVersion { .. }))
+            | DomainFact::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion { .. })) => false,
+            _ => true,
+        })
+    }
+
+    #[must_use]
+    pub fn skipped_after_lock(&self) -> bool {
+        self.scope == SystemScope::All
+            && matches!(
+                self.facts.as_slice(),
+                [DomainFact::Lock(LockFact::Repair(repair))] if !repair.is_complete()
+            )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +167,7 @@ fn inspect(
         Ok(fact)
     })?;
     Ok(SystemOutcome {
+        scope,
         verb: SystemVerb::Inspect,
         facts,
     })
@@ -193,6 +218,7 @@ fn repair(
         }
     }
     Ok(SystemOutcome {
+        scope,
         verb: SystemVerb::Repair,
         facts,
     })
@@ -228,6 +254,7 @@ fn clean(
         Ok(fact)
     })?;
     Ok(SystemOutcome {
+        scope,
         verb: SystemVerb::Clean,
         facts,
     })

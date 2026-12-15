@@ -129,11 +129,11 @@ fn document_problem_diagnostic(
                 .with_detail(UserLine::compose([
                     UserLine::authored("Found configuration version "),
                     UserLine::number(i64::from(*found)),
-                    UserLine::authored("; this gat supports version "),
+                    UserLine::authored("; this version of Gat supports version "),
                     UserLine::number(i64::from(*expected)),
                     UserLine::authored("."),
                 ]))
-                .with_hint("Use a gat version compatible with this configuration.")
+                .with_hint("Use a Gat version compatible with this configuration.")
         }
     }
 }

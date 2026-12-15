@@ -18,7 +18,7 @@ use gat_core::progress::{
     ProgressSpec, ProgressTask,
 };
 use gat_engine::test_support::repository;
-use gat_engine::{GcError, GcFailureKind, GcOptions, Repository};
+use gat_engine::{GcError, GcOptions, GcRepositoryFailureKind, Repository};
 use gat_io::{CacheRoot, LockStore, RemoteClient, RepositoryLayout, object_key_oid};
 
 fn cache_root(repo: &Repository) -> CacheRoot {
@@ -163,11 +163,16 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         let report = repo.garbage_collect(&options, &NoopProgress).unwrap();
         assert_eq!(report.deleted, 0);
         assert_eq!(report.uncertain, 1);
-        assert_eq!(report.incomplete_repositories, 1);
+        assert_eq!(
+            report.incomplete_repositories,
+            [GcRepositoryFailureKind::CloneFailed]
+        );
         options.dry_run = false;
         let error = repo.garbage_collect(&options, &NoopProgress).unwrap_err();
         if remote_target {
-            assert!(matches!(error, GcError::RemoteDeletionRequiresUnsafe));
+            assert!(
+                matches!(&error, GcError::RemoteDeletionRequiresUnsafe { name } if Some(name) == remote_name.as_ref())
+            );
         } else {
             assert!(matches!(error, GcError::IncompleteKeepSet { .. }));
         }
@@ -179,7 +184,10 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         let report = repo.garbage_collect(&options, &NoopProgress).unwrap();
         assert_eq!(report.deleted, 1);
         assert!(report.forced_incomplete_keep_set);
-        assert_eq!(report.incomplete_repositories, 1);
+        assert_eq!(
+            report.incomplete_repositories,
+            [GcRepositoryFailureKind::CloneFailed]
+        );
     }
 }
 
@@ -471,8 +479,7 @@ fn dangling_ref_aborts_before_any_object_is_deleted() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, GcError::Failure(failure) if failure.kind() == GcFailureKind::KeepSet
-            && failure.confirmed_deletions().is_none()),
+        matches!(&error, GcError::History(failure) if failure.kind() == gat_engine::HistoryErrorKind::Traversal),
         "an unresolvable ref must fail keep-set marking, not a later phase: {error:?}"
     );
     assert!(cache_root(&repo).presence().contains(&kept));
@@ -513,6 +520,82 @@ fn current_lock_is_always_kept_across_flat_and_sharded_history() {
 
     for oid in [flat, sharded, workspace] {
         assert!(cache_root(&repo).presence().contains(&oid));
+    }
+}
+
+#[test]
+fn previews_preserve_shallow_history_and_peer_failures_for_each_target() {
+    gat_engine::initialize_backends();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let source = test_repo();
+    let source_repo = repository(source.path());
+    let old = track(&source_repo, source.path(), "old.bin", b"old");
+    commit_all(source.path(), "old");
+    untrack(&source_repo, source.path(), "old.bin");
+    commit_all(source.path(), "untrack old");
+
+    let target = tempfile::tempdir().unwrap();
+    let clone = target.path().join("clone");
+    git(
+        source.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            &gat_io::remote_file_url_for_test(source.path()),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let repo = repository(&clone);
+    let storage = tempfile::tempdir().unwrap();
+    let name = use_remote(&repo, storage.path());
+    let remote = remote_for(&repo);
+    remote
+        .write(&object_key_oid(&old), b"old".to_vec())
+        .unwrap();
+    cache_root(&repo)
+        .writer()
+        .ingest(std::io::Cursor::new(b"old"))
+        .unwrap();
+
+    let missing = [GitLocationSpec::from_string(
+        clone.join("missing").display().to_string(),
+    )];
+    let history = HistorySelection::conservative_default();
+    for shallow in [true, false] {
+        if !shallow {
+            git(&clone, &["fetch", "--unshallow"]);
+        }
+        for destination in [None, Some(&name)] {
+            for repositories in [&[][..], &missing[..]] {
+                for unsafe_override in [false, true] {
+                    let report = repo
+                        .garbage_collect(
+                            &GcOptions {
+                                repositories,
+                                dry_run: true,
+                                unsafe_override,
+                                remote: destination,
+                                history: Some(&history),
+                            },
+                            &NoopProgress,
+                        )
+                        .unwrap();
+                    assert_eq!(report.shallow, shallow);
+                    assert_eq!(report.incomplete_repositories.len(), repositories.len());
+                    assert_eq!(
+                        report.forced_incomplete_keep_set,
+                        unsafe_override && (shallow || !repositories.is_empty())
+                    );
+                    assert_eq!(report.deleted, usize::from(shallow && unsafe_override));
+                    assert_eq!(report.uncertain, usize::from(shallow && !unsafe_override));
+                    assert!(cache_root(&repo).presence().contains(&old));
+                    assert!(remote.exists(&object_key_oid(&old)).unwrap());
+                }
+            }
+        }
     }
 }
 
@@ -711,8 +794,10 @@ fn no_history_gc_rejects_malformed_current_lock() {
             )
             .unwrap_err();
         assert!(
-            matches!(&error, GcError::Failure(failure) if failure.kind() == GcFailureKind::KeepSet
-                && failure.confirmed_deletions().is_none()),
+            matches!(
+                &error,
+                GcError::Repository(gat_engine::RepoError::Access(_))
+            ),
             "dry_run={dry_run}: a malformed current lock must fail keep-set marking: {error:?}"
         );
         assert!(cache_root(&repo).presence().contains(&orphan));
