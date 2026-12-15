@@ -280,11 +280,11 @@ pub fn status_heading(
     }
     for (index, line) in flow::lines(&prefix, "  ", summary, width).enumerate() {
         if index == 0 {
+            let style = status.style();
             output.line(
                 stream,
                 format_args!(
-                    "{0}{marker}{0:#}{BOLD}{1}{BOLD:#}:{2}{3}",
-                    status.style(),
+                    "{style}{marker}{style:#}{BOLD}{}{BOLD:#}:{}{}",
                     label.as_str(),
                     body_gap(&line),
                     line.body
@@ -406,6 +406,25 @@ struct RowColumns {
 const STATUS_PREFIX_COLUMNS: usize = 3;
 const COLUMN_GAP: usize = 2;
 
+fn detail_reserve(available: usize) -> usize {
+    (available / 3).min(super::layout::RESERVED_METADATA_COLUMNS)
+}
+
+/// Stack a detail before shortening a name. When the name must already be
+/// shortened, only let short details compete with it for the same line.
+fn inline_candidate(available: usize, name: usize, detail: usize) -> bool {
+    if name > available {
+        detail <= detail_reserve(available.saturating_sub(COLUMN_GAP))
+    } else {
+        name + COLUMN_GAP + detail <= available
+    }
+}
+
+pub(super) struct RenderedRow {
+    pub text: String,
+    pub shortened: bool,
+}
+
 impl RowColumns {
     fn measure<'a>(
         items: impl Iterator<Item = ListItem<'a>> + Clone,
@@ -421,8 +440,7 @@ impl RowColumns {
                 let size = text.as_str().width();
                 // Stacked details must not push the other columns apart.
                 if total.is_some_and(|width| {
-                    STATUS_PREFIX_COLUMNS + name <= width
-                        && STATUS_PREFIX_COLUMNS + name + COLUMN_GAP + size > width
+                    !inline_candidate(width.saturating_sub(STATUS_PREFIX_COLUMNS), name, size)
                 }) {
                     continue;
                 }
@@ -438,12 +456,7 @@ impl RowColumns {
         if let Some(width) = total {
             let available = width.saturating_sub(STATUS_PREFIX_COLUMNS + COLUMN_GAP);
             // Retain space for short decisions. Longer details get their own line.
-            layout.label = label.min(
-                available
-                    - detail
-                        .min(available / 3)
-                        .min(super::layout::RESERVED_METADATA_COLUMNS),
-            );
+            layout.label = label.min(available - detail.min(detail_reserve(available)));
             // Only a label too wide even on its own can be shortened.
             if longest <= width.saturating_sub(STATUS_PREFIX_COLUMNS) {
                 return layout;
@@ -472,11 +485,13 @@ impl RowColumns {
         };
         let available = width.saturating_sub(STATUS_PREFIX_COLUMNS);
         let size = name.width();
-        let inline = (size <= self.label || size > available)
-            && item.metadata.is_some_and(|text| {
-                !text.as_str().is_empty()
-                    && self.label + COLUMN_GAP + text.as_str().width() <= available
-            });
+        let inline = item.metadata.is_some_and(|text| {
+            let detail = text.as_str().width();
+            !text.as_str().is_empty()
+                && self.label + COLUMN_GAP + detail <= available
+                && (size <= self.label
+                    || (size > available && inline_candidate(available, size, detail)))
+        });
         let shown = if size <= available {
             Cow::Borrowed(name)
         } else {
@@ -485,23 +500,29 @@ impl RowColumns {
         (shown, inline)
     }
 
-    fn render(&self, item: &ListItem<'_>) -> String {
+    fn render(&self, item: &ListItem<'_>) -> RenderedRow {
         if let Some(width) = self.total
             && width <= STATUS_PREFIX_COLUMNS
         {
-            return ".".repeat(width);
+            return RenderedRow {
+                text: ".".repeat(width),
+                shortened: true,
+            };
         }
         let status = item.status.styled();
         let (label, inline) = self.place(item);
-        let mut line = format!("{status}  ");
         let expand = self.collisions.contains(label.as_ref());
-        if let Some(width) = self.total
+        let mut line = if let Some(width) = self.total
             && expand
         {
-            append_wrapped(&mut line, item.path, width, STATUS_PREFIX_COLUMNS);
+            // Reserve room for a double-width grapheme even at four columns.
+            let indent = STATUS_PREFIX_COLUMNS.min(width - 2);
+            let mut line = format!("{status}{}", " ".repeat(indent - 1));
+            append_wrapped(&mut line, item.path, width, indent);
+            line
         } else {
-            line.push_str(&label);
-        }
+            format!("{status}  {label}")
+        };
         if let Some(detail) = item.metadata.filter(|text| !text.as_str().is_empty()) {
             if let Some(width) = self.total
                 && (expand || !inline)
@@ -515,7 +536,10 @@ impl RowColumns {
                 line.push_str(detail.as_str());
             }
         }
-        line
+        RenderedRow {
+            text: line,
+            shortened: !expand && matches!(label, Cow::Owned(_)),
+        }
     }
 }
 
@@ -572,10 +596,10 @@ fn middle_elide(text: &str, columns: usize) -> Cow<'_, str> {
 }
 
 /// Measure only visible items. Formatting stays lazy so write failures stop work.
-pub fn list_items<'a>(
+pub(super) fn list_items<'a>(
     items: impl Iterator<Item = ListItem<'a>> + Clone,
     columns: Option<usize>,
-) -> impl Iterator<Item = String> {
+) -> impl Iterator<Item = RenderedRow> {
     let layout = RowColumns::measure(items.clone(), columns);
     items.map(move |item| layout.render(&item))
 }
@@ -597,11 +621,13 @@ pub(super) fn full_lines<'a>(
         collisions: Default::default(),
     };
     rows.map(move |row| {
-        layout.render(&ListItem {
-            status: row.status(),
-            path: row.path(),
-            metadata: row.metadata(super::layout::DetailMode::Full),
-        })
+        layout
+            .render(&ListItem {
+                status: row.status(),
+                path: row.path(),
+                metadata: row.metadata(super::layout::DetailMode::Full),
+            })
+            .text
     })
 }
 
@@ -877,8 +903,15 @@ mod tests {
             .collect()
     }
 
+    fn row_text<'a>(
+        items: impl Iterator<Item = ListItem<'a>> + Clone,
+        columns: Option<usize>,
+    ) -> impl Iterator<Item = String> {
+        super::list_items(items, columns).map(|row| row.text)
+    }
+
     fn list_items(items: &[ListItem<'_>]) -> Vec<String> {
-        super::list_items(items.iter().cloned(), None).collect()
+        row_text(items.iter().cloned(), None).collect()
     }
 
     #[test]
@@ -889,7 +922,7 @@ mod tests {
             "shared/very-long-prefix-two/common-suffix.bin",
         ]
         .map(UserLine::identifier);
-        let lines = super::list_items(
+        let lines = row_text(
             labels
                 .iter()
                 .map(|label| ListItem::new(Status::Neutral, label)),
@@ -903,6 +936,22 @@ mod tests {
                     .collect::<String>(),
                 label.as_str()
             );
+        }
+    }
+
+    #[test]
+    fn colliding_wide_names_wrap_even_next_to_the_status_marker() {
+        let names = ["日本語", "日本画"].map(UserLine::identifier);
+        for width in 4..=9 {
+            let items = names.iter().map(|name| ListItem::new(Status::Added, name));
+            for (row, name) in row_text(items, Some(width)).zip(&names) {
+                let text = plain(&row);
+                assert!(text.lines().all(|line| line.width() <= width), "{text}");
+                assert_eq!(
+                    text[1..].split_whitespace().collect::<String>(),
+                    name.as_str()
+                );
+            }
         }
     }
 
@@ -928,7 +977,7 @@ mod tests {
         let path = UserLine::identifier("日本語/e\u{301}/👩‍💻/long-file-name.bin\n\t\u{1b}[31m");
         let meta = UserLine::authored("new, cached (mount extremely-long-name)");
         for width in 0..=150 {
-            let row = super::list_items(
+            let row = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Added, &path, &meta)),
                 Some(width),
             )
@@ -950,7 +999,7 @@ mod tests {
         let label = UserLine::authored("origin");
         let detail = UserLine::identifier(&"x".repeat(180));
         for width in 40..=200 {
-            let line = super::list_items(
+            let line = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Success, &label, &detail)),
                 Some(width),
             )
@@ -964,6 +1013,25 @@ mod tests {
     }
 
     #[test]
+    fn oversized_rows_with_stacked_details_do_not_pad_short_neighbors() {
+        let label = UserLine::identifier(&"path".repeat(12));
+        let detail = UserLine::authored("a long explanation that cannot fit next to its label");
+        let short = UserLine::authored("b.bin");
+        let ready = UserLine::authored("ready");
+        let items = [
+            ListItem::with_metadata(Status::Success, &short, &ready),
+            ListItem::with_metadata(Status::Warning, &label, &detail),
+        ];
+        let mut lines = row_text(items.into_iter(), Some(39));
+        assert_eq!(plain(&lines.next().unwrap()), "✓  b.bin  ready");
+        let long = plain(&lines.next().unwrap());
+        assert!(
+            long.contains("...") && long.contains("\n     a long"),
+            "{long}"
+        );
+    }
+
+    #[test]
     fn stack_before_shortening_a_label_that_fits_on_its_own() {
         let path = UserLine::identifier("training/run-012/model.bin");
         let label = UserLine::identifier("b.bin");
@@ -972,7 +1040,7 @@ mod tests {
             ListItem::with_metadata(Status::Warning, &path, &detail),
             ListItem::with_metadata(Status::Warning, &label, &detail),
         ];
-        let lines: Vec<_> = super::list_items(items.into_iter(), Some(32))
+        let lines: Vec<_> = row_text(items.into_iter(), Some(32))
             .map(|line| plain(&line))
             .collect();
         assert_eq!(lines[0], "!  training/run-012/model.bin\n     uncached");
@@ -1005,10 +1073,9 @@ mod tests {
                 },
             ];
             for width in [40, 80, 200] {
-                let together: Vec<_> =
-                    super::list_items(items.iter().cloned(), Some(width)).collect();
+                let together: Vec<_> = row_text(items.iter().cloned(), Some(width)).collect();
                 for (item, line) in items.iter().zip(together) {
-                    let alone = super::list_items(std::iter::once(item.clone()), Some(width))
+                    let alone = row_text(std::iter::once(item.clone()), Some(width))
                         .next()
                         .unwrap();
                     assert_eq!(line, alone);
@@ -1022,7 +1089,7 @@ mod tests {
         let path = UserLine::authored("data.bin");
         let detail = UserLine::authored("cached");
         for (width, expected) in [(39, "✓  data.bin  cached"), (40, "✓  data.bin  cached")] {
-            let line = super::list_items(
+            let line = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Success, &path, &detail)),
                 Some(width),
             )
@@ -1042,14 +1109,14 @@ mod tests {
             ListItem::with_metadata(Status::Added, &short, &new),
             ListItem::with_metadata(Status::Success, &long, &cached),
         ];
-        let lines: Vec<_> = super::list_items(items.iter().cloned(), Some(40))
+        let lines: Vec<_> = row_text(items.iter().cloned(), Some(40))
             .map(|line| plain(&line))
             .collect();
         assert_eq!(
             lines[0][..lines[0].find("new").unwrap()].width(),
             lines[1][..lines[1].find("cached").unwrap()].width()
         );
-        let only = super::list_items(items.iter().take(1).cloned(), Some(40))
+        let only = row_text(items.iter().take(1).cloned(), Some(40))
             .next()
             .unwrap();
         assert_eq!(plain(&only), "A  short  new");
@@ -1077,7 +1144,7 @@ mod tests {
             visits.set(visits.get() + 1);
             ListItem::new(Status::Success, &path)
         });
-        let mut lines = super::list_items(items, None);
+        let mut lines = row_text(items, None);
         assert_eq!(visits.get(), 10); // Width pass only.
         assert!(lines.next().is_some());
         drop(lines); // A failed writer does not request another row.

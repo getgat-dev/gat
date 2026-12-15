@@ -7,7 +7,7 @@
 //! `UserProblem`.
 
 use super::layout::DetailMode;
-use super::list::render_selected_items;
+use super::list::ListSummary;
 use super::rows::RowDetail;
 use super::terminal as ui;
 use super::{Output, Stream, WriteFailure};
@@ -37,6 +37,7 @@ pub(super) fn render(
     )?;
     let layout = output.layout(Stream::Stdout);
     let mut budget = layout.budget(report.groups.iter().map(|group| group.rows.len()).sum());
+    let mut list = ListSummary::default();
     for (index, group) in report.groups.iter().enumerate() {
         output.section(Stream::Stdout);
         ui::group_title(output, Stream::Stdout, &group.title)?;
@@ -53,7 +54,7 @@ pub(super) fn render(
         });
         // Preserve at least one decision in each subsequent domain.
         let selection = budget.take_reserving(group.rows.len(), report.groups.len() - index - 1);
-        render_selected_items(output, items, Stream::Stdout, selection)?;
+        list.render_group(output, items, Stream::Stdout, selection)?;
         let mut explanations = group.explanations().peekable();
         if explanations.peek().is_some() {
             output.section(Stream::Stdout);
@@ -69,6 +70,7 @@ pub(super) fn render(
         }
         ui::hints(output, Stream::Stdout, &group.hints)?;
     }
+    list.finish(output, Stream::Stdout)?;
     if !report.footer.is_empty() {
         output.section(Stream::Stdout);
         for line in &report.footer {
@@ -350,7 +352,7 @@ impl LockGuidance {
                         || matches!(self.staged, RecoveryTarget::Prompt)
                     {
                         lines.push(UserLine::authored(
-                            "Replace TXN_ID with a matching transaction ID, quoted for your shell. Use `-o` to see all IDs.",
+                            "Replace TXN_ID with a matching transaction ID, quoted for your shell.",
                         ));
                     }
                     lines.extend(self.backup.command(RecoveryChoice::RestoreBackup));

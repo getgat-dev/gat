@@ -3,6 +3,8 @@
 
 use super::{Output, Stream, WriteFailure, flow, terminal};
 use crate::presentation::UserLine;
+use anstream::adapter::strip_str;
+use clap::error::ErrorKind;
 use unicode_width::UnicodeWidthStr;
 
 pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFailure> {
@@ -12,13 +14,19 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
         Stream::Stdout
     };
     let width = output.prose_width(stream);
+    let diagnostic = !matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            | ErrorKind::DisplayVersion
+    );
     let rendered = usage_error(error, width).render();
     for line in rendered.ansi().to_string().lines() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
         // their boundaries, before applying the common help palette.
         if line.contains("Usage:") {
-            let plain: String = anstream::adapter::strip_str(line).collect();
+            let plain: String = strip_str(line).collect();
             if let Some(synopsis) = plain.strip_prefix("Usage: ")
                 && plain.width() > width
             {
@@ -28,15 +36,57 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
                 continue;
             }
         }
-        output.line(stream, format_args!("{}", line.trim_end()))?;
+        let line = line.trim_end();
+        if diagnostic && visible_width(line) > width {
+            let body = line.trim_start();
+            let indent = &line[..line.len() - body.len()];
+            let continuation = if indent.is_empty() { "  " } else { "    " };
+            for placed in flow::measured_lines(indent, continuation, diagnostic_words(body), width)
+            {
+                output.line(stream, format_args!("{placed}"))?;
+            }
+        } else {
+            output.line(stream, format_args!("{line}"))?;
+        }
     }
     output.flush_stdout()
+}
+
+fn visible_width(text: &str) -> usize {
+    strip_str(text).map(UnicodeWidthStr::width).sum()
+}
+
+/// Clap styles each rejected value and suggested replacement as one span.
+/// Keep spaces inside those spans, even in a quoted argument that itself
+/// contains quotes. Only Clap can produce escapes after `usage_error`.
+fn diagnostic_words(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let reset = anstyle::Reset.to_string();
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let mut rest = text;
+        while let Some(index) = rest.find([' ', '\x1b']) {
+            rest = &rest[index..];
+            if rest.starts_with(' ') {
+                let word = &text[..text.len() - rest.len()];
+                text = rest.trim_start_matches(' ');
+                return Some((word, visible_width(word)));
+            }
+            let Some((_, after)) = rest.split_once(&reset) else {
+                break;
+            };
+            rest = after;
+        }
+        let word = std::mem::take(&mut text);
+        Some((word, visible_width(word)))
+    })
 }
 
 /// Keep Clap's help, suggestions, formatting and routing. Escape the rejected
 /// argument wherever Clap repeats it, including in styled trailing-argument tips.
 fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use clap::error::{ContextKind, ContextValue};
     for kind in [
         ContextKind::InvalidArg,
         ContextKind::InvalidSubcommand,
@@ -118,6 +168,49 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use clap::Parser;
+
+    #[test]
+    fn narrow_errors_preserve_styled_arguments_suggestions_and_control_escapes() {
+        for args in [
+            &["status", "--deph"][..],
+            &["add", "--two  '日本語\nwords"],
+            &["ls", "--format", "json"],
+            &["status", "--selection", "dev", "--path", "other"],
+            &["status", "--remote", "--depth", "0"],
+            &["selection", "add"],
+        ] {
+            let render_at = |width| {
+                let error = Cli::try_parse_from(std::iter::once("gat").chain(args.iter().copied()))
+                    .err()
+                    .unwrap();
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut output = Output::new(&mut stdout, &mut stderr);
+                output.set_layouts(
+                    Default::default(),
+                    super::super::OutputLayout::bounded(width),
+                );
+                render(&mut output, error).unwrap();
+                assert!(stdout.is_empty());
+                super::super::strip_ansi(&String::from_utf8(stderr).unwrap())
+            };
+            let wide = render_at(100);
+            for width in [39, 40, 60, 80] {
+                let text = render_at(width);
+                assert!(
+                    text.lines().all(|line| line.width() <= width),
+                    "{width}: {text}"
+                );
+                assert!(
+                    text.split_whitespace().eq(wide.split_whitespace()),
+                    "{text}"
+                );
+                if args[0] == "add" {
+                    assert!(text.contains("-- --two  '日本語\\nwords"), "{text}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn missing_options_list_actual_alternatives_and_leave_other_arguments_visible() {

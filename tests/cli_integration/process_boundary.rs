@@ -146,6 +146,20 @@ fn mutation_without_paths_is_rejected_by_clap_before_the_app_runs() {
 }
 
 #[test]
+fn rejected_depth_gives_a_valid_example_without_exposing_rust_types() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in ["0", "two", "18446744073709551616"] {
+        let args = ["push", "--depth", value];
+        let out = gat(dir.path(), &args);
+        assert_failure_code(dir.path(), &args, &out, 2);
+        let text = stderr(&out);
+        assert!(text.contains("use a positive integer, such as 5"), "{text}");
+        assert!(!text.contains("non-zero type"), "{text}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
 fn usage_errors_escape_dynamic_values_including_repeated_suggestions() {
     let dir = tempfile::tempdir().unwrap();
     for args in [

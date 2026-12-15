@@ -26,11 +26,20 @@ pub(super) fn lines<'a>(
     text: &'a UserLine,
     width: usize,
 ) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
+    let words = text.wrapping_words().map(|word| (word, word.width()));
+    measured_lines(first, continuation, words, width)
+}
+
+/// Clap provides already styled, escaped text. Let its adapter supply visible
+/// widths so the same placement rules apply without counting escape sequences.
+pub(super) fn measured_lines<'a>(
+    first: &'a str,
+    continuation: &'a str,
+    words: impl Iterator<Item = (&'a str, usize)> + 'a,
+    width: usize,
+) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
     let width = width.max(1);
-    let mut words = text
-        .wrapping_words()
-        .map(|word| (word, word.width()))
-        .peekable();
+    let mut words = words.peekable();
     let continuation = if continuation.width() >= width {
         ""
     } else {

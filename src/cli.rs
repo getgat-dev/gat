@@ -123,8 +123,8 @@ pub struct HistoryArgs {
     pub(crate) ancestors: bool,
     /// Visit up to this many commits per tip, including the tip
     ///
-    /// Defaults to HEAD. Visits closest ancestors first. Commits outside a date filter still count toward the limit.
-    #[arg(long)]
+    /// Use a positive integer. Starts at HEAD if no tip is specified and visits closest ancestors first. Commits outside a date filter still count toward the limit.
+    #[arg(long, value_parser = parse_depth)]
     pub(crate) depth: Option<std::num::NonZeroUsize>,
     /// Include commits on or after this date
     ///
@@ -144,6 +144,12 @@ pub struct HistoryArgs {
     /// Starts at HEAD when no tip is specified.
     #[arg(long = "exclude-rev")]
     pub(crate) exclude_rev: Vec<String>,
+}
+
+fn parse_depth(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "use a positive integer, such as 5")
 }
 
 /// The one shared path-selection CLI definition: `--path`, `--include`,
@@ -1306,9 +1312,10 @@ mod tests {
     fn help_groups_related_flags_and_preserves_selection_requirements() {
         for flag in ["-h", "--help"] {
             let help = |args: &[&str]| {
-                let error = Cli::try_parse_from(std::iter::once("gat").chain(args.iter().copied()))
-                    .err()
-                    .expect("display help");
+                let error = Cli::command()
+                    .term_width(100)
+                    .try_get_matches_from(std::iter::once("gat").chain(args.iter().copied()))
+                    .expect_err("display help");
                 assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
                 error.to_string()
             };

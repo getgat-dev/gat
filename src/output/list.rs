@@ -4,6 +4,7 @@
 
 use super::layout::{DetailMode, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
+use crate::presentation::UserLine;
 use gat_core::lexical_path::GatPath;
 
 fn row_items(
@@ -42,32 +43,60 @@ pub(super) fn render_selected_rows(
     let layout = output.layout(stream);
     // Alignment and collision detection require the visible group only.
     let visible: Vec<_> = rows.take(selection.visible).collect();
-    render_selected_items(
+    let mut list = ListSummary::default();
+    list.render_group(
         output,
         row_items(&visible, layout.detail_mode()),
         stream,
         selection,
-    )
+    )?;
+    list.finish(output, stream)
 }
 
-/// Write the selected prefix and its marker without accessing the report budget.
-/// `items` must contain at least the selected number of visible rows.
-pub(super) fn render_selected_items<'a>(
-    output: &mut Output<'_>,
-    items: impl ExactSizeIterator<Item = ui::ListItem<'a>> + Clone,
-    stream: Stream,
-    selection: RowSelection,
-) -> Result<(), WriteFailure> {
-    let columns = output.layout(stream).columns();
-    let RowSelection { visible, omitted } = selection;
-    debug_assert!(
-        items.len() >= visible,
-        "selected rows must be supplied to the renderer"
-    );
-    for line in ui::list_items(items.take(visible), columns) {
-        output.line(stream, format_args!("{line}"))?;
+/// One full-output hint per report, even across several groups. A row
+/// omission marker already explains how to see the complete report.
+#[derive(Default)]
+pub(super) struct ListSummary {
+    shortened: bool,
+    omitted: bool,
+}
+
+impl ListSummary {
+    pub(super) fn render_group<'a>(
+        &mut self,
+        output: &mut Output<'_>,
+        items: impl ExactSizeIterator<Item = ui::ListItem<'a>> + Clone,
+        stream: Stream,
+        selection: RowSelection,
+    ) -> Result<(), WriteFailure> {
+        let columns = output.layout(stream).columns();
+        let RowSelection { visible, omitted } = selection;
+        debug_assert!(
+            items.len() >= visible,
+            "selected rows must be supplied to the renderer"
+        );
+        for row in ui::list_items(items.take(visible), columns) {
+            output.line(stream, format_args!("{}", row.text))?;
+            self.shortened |= row.shortened;
+        }
+        self.omitted |= omitted > 0;
+        render_omission(output, stream, omitted)
     }
-    render_omission(output, stream, omitted)
+
+    pub(super) fn finish(
+        self,
+        output: &mut Output<'_>,
+        stream: Stream,
+    ) -> Result<(), WriteFailure> {
+        if self.shortened && !self.omitted {
+            ui::hints(
+                output,
+                stream,
+                &[UserLine::use_hint("-o", " to show full names.")],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Stream a full report without collecting projected rows. Only the paths
@@ -126,7 +155,6 @@ fn render_omission(
     stream: Stream,
     omitted: usize,
 ) -> Result<(), WriteFailure> {
-    use crate::presentation::UserLine;
     if omitted > 0 {
         let marker = UserLine::compose([
             UserLine::authored("(... "),
@@ -142,7 +170,35 @@ fn render_omission(
 mod tests {
     use super::*;
     use crate::output::rows::RowDetail;
-    use crate::presentation::UserLine;
+
+    #[test]
+    fn full_output_guidance_requires_actual_shortening_and_appears_once() {
+        let long = "models/very-long-name-that-needs-shortening.bin";
+        let similar = "models/very-long-text-that-needs-shortening.bin";
+        for (paths, full, expected) in [
+            (vec![long], false, 1),
+            (vec![long], true, 0),
+            (vec!["literal...name"], false, 0),
+            (vec![long, similar], false, 0), // Colliding previews expand.
+            (vec![long; 21], false, 1),      // Omission marker has its own hint.
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_layouts(
+                Default::default(),
+                crate::output::OutputLayout::bounded(32).with_full_output(full),
+            );
+            render_projected_rows(&mut output, paths.into_iter(), Stream::Stderr, |name| {
+                rows::ListRow::new(rows::ListStatus::Neutral, UserLine::identifier(name))
+            })
+            .unwrap();
+            assert!(stdout.is_empty());
+            let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+            assert_eq!(text.matches("-o").count(), expected, "{text}");
+            assert_eq!(text.contains(long), full, "{text}");
+        }
+    }
 
     #[test]
     fn a_failed_row_write_never_attempts_the_omission_marker() {

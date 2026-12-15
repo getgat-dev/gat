@@ -60,7 +60,7 @@ transfer, or run `gat remote default origin`. See
 
 ## Terminal output
 
-Use `-o` or `--full-output` to see all rows and full details. Use
+Use `-o` or `--full-output` to see every row, full name and detail. Use
 `--no-progress` to disable spinners and progress bars. Set `NO_COLOR=1`
 to disable color independently.
 
