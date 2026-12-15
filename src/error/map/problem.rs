@@ -90,41 +90,62 @@ pub fn candidate_invalid_problem(reason: CandidateInvalidReason) -> UserProblem 
     }
 }
 
-/// Authors a short, safe [`UserProblem`] for a
-/// [`gat_command::RepairError`], for
-/// `output::render` -- structured per variant, never
-/// the typed error's own `Display` (which may echo third-party
-/// opendal/rusqlite/io text through unfiltered). Only the identifying
-/// oid/path/remote-name fields already carried on the corresponding
-/// `RepairFailure` are appended by the caller; this returns just the
-/// "what went wrong" clause, with the complete typed `RepairError`
-/// retained as the problem's private technical source. Lives in the
-/// mapping layer rather than on `RepairError` itself to preserve
-/// dependency direction.
+/// Suggest another source once per report, only for a remote-side failure.
+pub(crate) fn repair_source_hint(failures: &[gat_command::RepairFailure]) -> Option<UserLine> {
+    use gat_command::RepairError;
+    let remote = failures.iter().any(|failure| match failure.error.as_ref() {
+        RepairError::DataPlane(error) => error.is_remote(),
+        RepairError::MissingRemoteConfig(_) | RepairError::UnknownRemoteOverride(_) => true,
+    });
+    remote.then(|| {
+        UserLine::compose([
+            UserLine::run_hint("gat remote list", " to check sources. Use "),
+            UserLine::command("gat fetch --remote <name>"),
+            UserLine::authored(" with a source that has a clean copy before retrying."),
+        ])
+    })
+}
+
+/// Describe a repair failure using the configured remote name when available.
+/// Keep backend error text and endpoints in the private technical source.
 #[must_use]
 pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
     use gat_command::RepairError;
-    let summary = match err.as_ref() {
+    use gat_engine::{ReceiveError, ReceiveRemoteFailureKind};
+    let summary: UserLine = match err.as_ref() {
         RepairError::UnknownRemoteOverride(_) => {
-            "the `--remote` override does not name a configured remote"
+            "the `--remote` override does not name a configured remote".into()
         }
-        RepairError::MissingRemoteConfig(_) => "no remote is configured for this path",
+        RepairError::MissingRemoteConfig(_) => "no remote selected for this path".into(),
         RepairError::DataPlane(source) => match source {
-            gat_engine::ReceiveError::Identity(_) => "remote or route belongs to another operation",
-            gat_engine::ReceiveError::Cancelled => "repair cancelled",
-            gat_engine::ReceiveError::RemoteOpen { source, .. } => {
-                super::remote::remote_open_clause(source.kind())
+            ReceiveError::Identity(_) => "remote or route belongs to another operation".into(),
+            ReceiveError::Cancelled => "repair cancelled".into(),
+            ReceiveError::RemoteOpen {
+                remote_name,
+                source,
+                ..
+            } => UserLine::compose([
+                UserLine::with_identifier("remote `", remote_name, "`: "),
+                UserLine::authored(super::remote::remote_open_clause(source.kind())),
+            ]),
+            ReceiveError::RemoteRead {
+                remote_name, kind, ..
+            } => {
+                let reason = match kind {
+                    ReceiveRemoteFailureKind::PermissionDenied => "read access denied by remote `",
+                    ReceiveRemoteFailureKind::NotFound => "object missing from remote `",
+                    ReceiveRemoteFailureKind::Unavailable => "could not reach remote `",
+                    ReceiveRemoteFailureKind::OperationFailed => {
+                        "could not read the object from remote `"
+                    }
+                };
+                UserLine::with_identifier(reason, remote_name, "`")
             }
-            gat_engine::ReceiveError::RemoteRead { .. } => {
-                "the object could not be read from the remote"
+            ReceiveError::Cache { .. } => "the re-fetched object could not be cached".into(),
+            ReceiveError::HashMismatch { .. } => {
+                "the re-fetched object's content did not match its expected hash".into()
             }
-            gat_engine::ReceiveError::Cache { .. } => "the re-fetched object could not be cached",
-            gat_engine::ReceiveError::HashMismatch { .. } => {
-                "the re-fetched object's content did not match its expected hash"
-            }
-            gat_engine::ReceiveError::TaskFailed { .. } => {
-                "the repair task did not complete normally"
-            }
+            ReceiveError::TaskFailed { .. } => "the repair task did not complete normally".into(),
         },
     };
     UserProblem::with_source(summary, err)
@@ -145,6 +166,16 @@ pub(crate) fn with_source_for_test(
 mod tests {
     use super::*;
     use gat_command::RepairError;
+
+    #[test]
+    fn cancelled_repair_does_not_suggest_changing_remotes() {
+        let cancelled = gat_command::RepairFailure {
+            path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([1; 32]),
+            error: Arc::new(RepairError::DataPlane(gat_engine::ReceiveError::Cancelled)),
+        };
+        assert!(repair_source_hint(&[cancelled]).is_none());
+    }
 
     #[test]
     fn integrity_problem_keeps_database_text_out_of_the_summary() {
@@ -175,11 +206,7 @@ mod tests {
         })
     }
 
-    /// `repair_problem` returns a fixed `&'static str` per variant
-    /// regardless of the wrapped source's content -- this is what makes
-    /// it leak-proof by construction. This test embeds a sentinel into
-    /// the `JoinError`-bearing variant's underlying task and proves the
-    /// sentinel never appears in the summary.
+    /// The wrapped task error never contributes to the visible summary.
     #[test]
     fn task_failed_summary_never_renders_the_underlying_join_error_text() {
         let err = Arc::new(RepairError::DataPlane(
@@ -195,8 +222,8 @@ mod tests {
         assert_eq!(summary, "the repair task did not complete normally");
     }
 
-    /// A remote read failure's summary is fixed authored text: the backend
-    /// message planted in its source never renders, but stays retained.
+    /// The remote name and safe failure class are visible. The backend
+    /// message planted in the source stays private.
     #[test]
     fn remote_read_summary_hides_the_backend_text_but_retains_it() {
         const SENTINEL: &str = "SENTINEL-repair-backend-text";
@@ -209,10 +236,7 @@ mod tests {
                 source: Box::new(std::io::Error::other(SENTINEL)),
             },
         )));
-        assert_eq!(
-            problem.summary(),
-            "the object could not be read from the remote"
-        );
+        assert_eq!(problem.summary(), "could not reach remote `origin`");
         let technical: &(dyn std::error::Error + 'static) = problem
             .technical_source()
             .expect("repair problems retain their source");

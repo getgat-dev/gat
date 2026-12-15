@@ -733,7 +733,7 @@ fn unvalidated_materialized_row() -> SystemRow {
         SystemStatus::Warning,
         UserLine::authored("materialized"),
         "unvalidated",
-        RowDetail::authored("provenance reset; validation required"),
+        RowDetail::authored("working files need validation"),
     )
 }
 
@@ -800,9 +800,13 @@ fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>,
 
 fn validation_required_footer() -> UserLine {
     UserLine::compose([
-        UserLine::authored("From the repository root, run "),
+        UserLine::authored("From the repository root, preview changes with "),
+        UserLine::command("gat sync --path . --dry-run"),
+        UserLine::authored(
+            ". This covers all tracked files, overriding any default selection. Review the changes before running ",
+        ),
         UserLine::command("gat sync --path ."),
-        UserLine::authored(" to validate all working files."),
+        UserLine::authored(" to apply them and validate the working tree."),
     ])
 }
 
@@ -937,10 +941,11 @@ fn compatible_cache_version_guidance() -> UserLine {
 }
 
 fn purge_temporary_guidance() -> UserLine {
-    UserLine::run_hint(
-        "gat system clean cache --purge-temporary",
-        " to remove unverified temporary objects.",
-    )
+    UserLine::compose([
+        UserLine::authored("Wait for all operations using this cache to finish. Then run "),
+        UserLine::command("gat system clean cache --purge-temporary"),
+        UserLine::authored(" to remove remaining temporary objects."),
+    ])
 }
 
 fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
@@ -1686,6 +1691,11 @@ mod tests {
                     let styled = String::from_utf8(stdout).unwrap();
                     let plain = crate::output::strip_ansi(&styled);
                     assert_eq!(plain.matches(command).count(), 1);
+                    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(
+                        words.contains("Wait for all operations using this cache to finish."),
+                        "{words}"
+                    );
                     assert_eq!(plain.contains("more rows"), inspect && !full);
                     assert!(
                         !styled

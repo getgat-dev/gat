@@ -16,6 +16,7 @@ use gat_engine::{
     visit_history_objects,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroUsize;
 
 /// Why an entry selected for push was not uploaded. Different revisions
 /// of the same path can refer to distinct missing or corrupt objects.
@@ -52,7 +53,7 @@ pub struct PushCounts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushOutcome {
     pub scope: super::SelectionScope,
-    /// Unique non-mount-owned objects selected for publication.
+    /// Distinct objects selected for publication after mount exclusions.
     pub total: usize,
     /// One result per required (remote, object) pair, summed by destination.
     pub destinations: BTreeMap<RemoteName, PushCounts>,
@@ -96,6 +97,14 @@ pub enum PushError {
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
     Upload(#[from] UploadError),
+    /// A later selection or routing failure stopped the walk after the
+    /// publisher completed these uploads. Each destination counts separately.
+    #[error("{source}")]
+    Partial {
+        uploaded: NonZeroUsize,
+        #[source]
+        source: Box<Self>,
+    },
 }
 
 impl From<gat_engine::RepoSnapshotError> for PushError {
@@ -196,8 +205,25 @@ pub fn push_with_desired_operation(
         })
         .transpose();
     pushing.finish();
-    finished?;
-    let shallow = walked?;
+    // A publisher failure can leave completed uploads behind an earlier
+    // failed obligation. Only a successful drain gives an exact count.
+    let shallow = match (finished?, walked) {
+        (Some(()), Err(source)) => {
+            let uploaded = retired
+                .destinations
+                .values()
+                .map(|counts| counts.uploaded)
+                .sum();
+            return Err(match NonZeroUsize::new(uploaded) {
+                Some(uploaded) => PushError::Partial {
+                    uploaded,
+                    source: Box::new(source),
+                },
+                None => source,
+            });
+        }
+        (_, result) => result?,
+    };
     let total = routed_oids.map_or(seen.len(), |oids| oids.len());
 
     if total == 0

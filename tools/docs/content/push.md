@@ -6,6 +6,8 @@ A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and summari
 each excluded mount. These exclusions alone leave the exit status at 0.
 Gat reports uploads and objects already present separately for each remote.
 Identical bytes routed to two remotes require a copy at each one.
+If a later path has no destination, Gat finishes the uploads it already
+started. When they succeed, the error reports how many copies were uploaded.
 
 If a required object cannot be published because the local cache entry is
 missing or corrupt, push reports the affected object once using a representative

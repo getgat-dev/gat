@@ -108,6 +108,14 @@ impl From<gat_command::PushError> for Failure {
             gat_command::PushError::MissingRemoteConfig(source) => source.into(),
             gat_command::PushError::Presence(source) => source.into(),
             gat_command::PushError::Upload(source) => source.into(),
+            gat_command::PushError::Partial { uploaded, source } => Self::from(*source)
+                .map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored("Uploaded "),
+                        UserLine::counted(uploaded.get(), "object copy", "object copies"),
+                        UserLine::authored(" before the operation stopped."),
+                    ]))
+                }),
         }
     }
 }

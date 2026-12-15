@@ -50,6 +50,14 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
     }
     if !report.incomplete_repositories.is_empty() {
         peer_problems(output, &report.incomplete_repositories)?;
+        if decision == GcDecision::DeleteUncertain {
+            explanation(
+                output,
+                UserLine::authored(
+                    "Gat could not use any locks from those repositories, even at their latest commit.",
+                ),
+            )?;
+        }
     }
     match decision {
         GcDecision::Delete => {}
@@ -156,6 +164,7 @@ mod tests {
         assert!(text.contains("2 additional repositories could not be inspected."));
         assert!(text.contains("repeat the same preview"));
         assert!(!text.contains("--unsafe"));
+        assert!(!text.contains("could not use any locks"));
     }
 
     #[test]
@@ -202,6 +211,7 @@ mod tests {
             }));
             assert!(text.contains("shallow clone"));
             assert!(text.contains("2 additional repositories could not be cloned."));
+            assert!(text.contains("could not use any locks from those repositories"));
             assert!(text.contains("`--unsafe`"));
             assert!(!text.contains("unreferenced"));
         }

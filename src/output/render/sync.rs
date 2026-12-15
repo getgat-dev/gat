@@ -65,11 +65,12 @@ pub(super) fn render(
         ]));
     }
     if sync.dry_run && (!sync.missing.is_empty() || !sync.corrupted.is_empty()) {
-        hints.push(UserLine::compose([
-            UserLine::use_hint("gat fetch", " with a trusted source to fill the cache without changing working files. Then repeat "),
-            UserLine::command("gat sync --dry-run"),
-            UserLine::authored("."),
-        ]));
+        hints.push(UserLine::use_hint(
+            "gat fetch",
+            " with a trusted source to fill the cache without changing working files. Then repeat the original preview with the same options.",
+        ));
+    } else if let Some(hint) = problem::repair_source_hint(&outcome.repair_failures) {
+        hints.push(hint);
     } else if !sync.missing.is_empty() {
         hints.push(UserLine::use_hint(
             "gat sync --fetch",
@@ -83,11 +84,7 @@ pub(super) fn render(
             UserLine::authored(" does not clear these obstructions."),
         ]));
     }
-    if !outcome.repair_failures.is_empty() {
-        hints.push(UserLine::authored(
-            "Check the remote and restore a verified copy of the object before retrying.",
-        ));
-    } else if !sync.dry_run && !sync.corrupted.is_empty() {
+    if !sync.dry_run && !sync.corrupted.is_empty() && outcome.repair_failures.is_empty() {
         hints.push(UserLine::use_hint(
             "gat sync --repair",
             " with a remote that has a clean copy.",
@@ -498,7 +495,7 @@ mod tests {
         assert!(words.contains("same selection options"));
         assert_eq!(words.matches("`gat fetch`").count(), 1);
         assert!(words.contains("without changing working files"));
-        assert!(words.contains("`gat sync --dry-run`"));
+        assert!(words.contains("repeat the original preview with the same options"));
         assert!(!words.contains("gat sync --fetch"));
         assert!(!words.contains("gat sync --repair"));
     }

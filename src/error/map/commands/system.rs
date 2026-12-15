@@ -32,7 +32,7 @@ impl From<SystemError> for Failure {
                     UserLine::command("gat system clean all"),
                 ]),
             )),
-            SystemError::Maintenance(source) => {
+            SystemError::Maintenance { source, completed } => {
                 let diagnostic = match source.kind() {
                     MaintenanceErrorKind::UnsupportedCacheSchema { version } => Diagnostic::new(
                         ErrorCode::StateIncompatible,
@@ -64,9 +64,62 @@ impl From<SystemError> for Failure {
                         "Could not maintain Git integration",
                     ),
                 };
+                let diagnostic = completed.iter().fold(diagnostic, completed_changes);
                 Self::with_source(diagnostic, err)
             }
         }
+    }
+}
+
+/// Only earlier domains have confirmed results. An inspection, a no-op, or
+/// an incompatible database left in place is never reported as a change.
+fn completed_changes(mut diagnostic: Diagnostic, fact: &gat_command::DomainFact) -> Diagnostic {
+    use gat_command::{
+        CacheFact, CacheRepair, DomainFact, LockFact, StateFact, StateRepair, TemporaryCleanOutcome,
+    };
+    let removed = |count, singular, plural| {
+        UserLine::compose([
+            UserLine::authored("Already removed "),
+            UserLine::counted(count, singular, plural),
+            UserLine::authored("."),
+        ])
+    };
+    match fact {
+        DomainFact::Lock(LockFact::Clean(clean)) if clean.removed > 0 => {
+            diagnostic.with_detail(removed(
+                clean.removed,
+                "disposable transaction directory",
+                "disposable transaction directories",
+            ))
+        }
+        DomainFact::State(StateFact::Clean(clean)) if clean.removed > 0 => {
+            diagnostic.with_detail(removed(
+                clean.removed,
+                "obsolete state sidecar",
+                "obsolete state sidecars",
+            ))
+        }
+        DomainFact::Cache(CacheFact::Clean(clean)) => {
+            if let TemporaryCleanOutcome::Purged { count } = clean.temporary {
+                diagnostic =
+                    diagnostic.with_detail(removed(count, "temporary object", "temporary objects"));
+            }
+            if let Some(count) = clean.objects_purged.filter(|&count| count > 0) {
+                diagnostic =
+                    diagnostic.with_detail(removed(count, "cached object", "cached objects"));
+            }
+            diagnostic
+        }
+        DomainFact::State(StateFact::Repair(StateRepair::Rebuilt)) => diagnostic
+            .with_detail("State metadata was rebuilt. Working files still need validation.")
+            .with_hint(UserLine::run_hint(
+                "gat system inspect state",
+                " to review validation steps.",
+            )),
+        DomainFact::Cache(CacheFact::Repair(CacheRepair::Rebuilt)) => {
+            diagnostic.with_detail("Cache metadata was rebuilt.")
+        }
+        _ => diagnostic,
     }
 }
 
@@ -89,7 +142,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), MaintenanceErrorKind::Git);
 
-        let failure = Failure::from(SystemError::Maintenance(error));
+        let failure = Failure::from(SystemError::Maintenance {
+            source: error,
+            completed: Vec::new(),
+        });
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
@@ -113,7 +169,10 @@ mod tests {
             error.kind(),
             MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
         );
-        let failure = Failure::from(SystemError::Maintenance(error));
+        let failure = Failure::from(SystemError::Maintenance {
+            source: error,
+            completed: Vec::new(),
+        });
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::StateIncompatible);
         assert_eq!(

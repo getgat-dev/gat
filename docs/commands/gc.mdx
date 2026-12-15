@@ -66,8 +66,9 @@ error. Preview the same remote and history again before retrying.
 <Danger>
 An inspection failure or shallow history blocks deletion by default.
 `--unsafe` permits deletion of uncertain objects that other histories may
-still reference. Concurrent uploads and unlisted repositories sharing
-storage also put content at risk.
+still reference. A failed or shallow additional repository contributes no
+locks to the protected set, even from its latest commit. Concurrent uploads
+and unlisted repositories sharing storage also put content at risk.
 </Danger>
 
 ## Usage

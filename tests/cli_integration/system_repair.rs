@@ -2,7 +2,10 @@
 //! corrupt state database, cache metadata database, or a stale managed
 //! `.gitignore` block.
 
-use crate::common::{assert_no_low_level_error_leak, assert_ok, gat, init_repo, stdout};
+use crate::common::{
+    assert_no_low_level_error_leak, assert_ok, gat, init_repo, only_cached_object_path, stderr,
+    stdout,
+};
 
 #[test]
 fn system_inspect_reports_a_healthy_repo() {
@@ -132,13 +135,86 @@ fn system_repair_state_rebuilds_a_corrupt_database() {
     let reinspect = gat(dir, &["system", "inspect", "state"]);
     assert_ok(&reinspect, "gat system inspect state (after repair)");
     for report in [stdout(&repair), stdout(&reinspect)] {
+        let report = report.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (preview, apply) = report.split_once("`gat sync --path . --dry-run`").unwrap();
+        assert!(preview.contains("From the repository root"), "{report}");
         assert!(
-            report.contains("From the repository root, run `gat sync --path .`"),
+            apply.contains("overriding any default selection"),
             "{report}"
         );
+        assert!(apply.contains("`gat sync --path .`"), "{report}");
     }
     assert!(stdout(&reinspect).contains("desired"));
     assert!(stdout(&reinspect).contains("current"));
+    std::fs::remove_file(dir.join("asset.bin")).unwrap();
+    let preview = gat(dir, &["sync", "--path", ".", "--dry-run"]);
+    assert_ok(&preview, "preview working tree validation");
+    assert!(stderr(&preview).contains("would restore 1 file"));
+    assert!(!dir.join("asset.bin").exists());
+    assert_ok(&gat(dir, &["sync", "--path", "."]), "validate working tree");
+    assert_eq!(tmp.read("asset.bin"), "payload");
+}
+
+#[test]
+fn maintenance_reports_earlier_changes_when_git_fails() {
+    let repo = init_repo();
+    let dir = repo.path();
+    repo.write("asset.bin", "payload");
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "add");
+    let object = only_cached_object_path(dir);
+    std::fs::remove_file(dir.join(".gitignore")).unwrap();
+    std::fs::create_dir(dir.join(".gitignore")).unwrap();
+    let temporary = dir.join(".gat/objects/tmp-unfinished");
+    std::fs::write(&temporary, b"temporary").unwrap();
+    let clean = gat(
+        dir,
+        &[
+            "system",
+            "clean",
+            "all",
+            "--purge-temporary",
+            "--purge-objects",
+        ],
+    );
+    assert_eq!(clean.status.code(), Some(1));
+    assert!(clean.stdout.is_empty());
+    let text = stderr(&clean);
+    assert!(
+        text.contains("Could not maintain Git integration"),
+        "{text}"
+    );
+    for kind in ["temporary", "cached"] {
+        assert_eq!(
+            text.matches(&format!("Already removed 1 {kind} object."))
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+    assert!(!temporary.exists());
+    assert!(!object.exists());
+
+    let db = dir.join(".gat/state/state.sqlite3");
+    std::fs::write(&db, b"broken-state-db").unwrap();
+    for action in ["inspect", "repair"] {
+        let out = gat(dir, &["system", action, "all"]);
+        let text = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("Could not maintain Git integration"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("State metadata was rebuilt"),
+            action == "repair",
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap() == b"broken-state-db",
+            action == "inspect"
+        );
+        assert_no_low_level_error_leak(&out, &["broken-state-db"]);
+    }
 }
 
 #[test]

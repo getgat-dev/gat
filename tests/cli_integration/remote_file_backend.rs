@@ -52,7 +52,7 @@ fn fetch_fails_clearly_when_remote_object_is_missing() {
 }
 
 #[test]
-fn a_late_routing_error_preserves_the_download_count_and_cached_object() {
+fn a_late_routing_error_reports_only_new_uploads_and_downloads() {
     let repo = init_repo();
     let dir = repo.path();
     let remote = tempfile::tempdir().unwrap();
@@ -65,7 +65,20 @@ fn a_late_routing_error_preserves_the_download_count_and_cached_object() {
     repo.write("a.bin", "routed");
     repo.write("z.bin", "no destination");
     assert_ok(&gat(dir, &["add", "a.bin", "z.bin"]), "add");
-    assert_ok(&gat(dir, &["push", "--path", "a.bin"]), "publish a.bin");
+    // The first push drains the routed upload despite the later failure.
+    // A repeat sees an existing copy, which must not count as a new upload.
+    for uploaded in [true, false] {
+        let out = gat(dir, &["push"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let text = stderr(&out);
+        assert!(text.contains("No remote selected for `z.bin`"), "{text}");
+        assert_eq!(
+            text.matches("Uploaded 1 object copy").count(),
+            usize::from(uploaded),
+            "{text}"
+        );
+    }
     std::fs::remove_file(dir.join("a.bin")).unwrap();
     std::fs::remove_file(dir.join("z.bin")).unwrap();
 
@@ -163,6 +176,38 @@ fn sync_fetch_reports_applied_changes_once_when_a_remote_object_is_missing() {
         assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"b");
         assert_no_low_level_error_leak(&out, &[]);
     }
+}
+
+#[test]
+fn retrying_a_preview_after_fetch_keeps_the_original_plan_options() {
+    let repo = init_repo();
+    let dir = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    add_default_file_remote(dir, remote.path());
+    repo.write("data.bin", "original");
+    assert_ok(&gat(dir, &["add", "data.bin"]), "add");
+    assert_ok(&gat(dir, &["push"]), "push");
+    std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+    repo.write("data.bin", "local edit");
+    let preview = ["sync", "--dry-run", "--force"];
+    let before = gat(dir, &preview);
+    assert_eq!(before.status.code(), Some(1));
+    let text = stderr(&before)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("repeat the original preview with the same options"),
+        "{text}"
+    );
+    assert_ok(&gat(dir, &["fetch"]), "fetch");
+    // A bare preview now reports a conflict. The original options instead
+    // preview the replacement and leave the working copy untouched.
+    assert!(stderr(&gat(dir, &["sync", "--dry-run"])).contains("1 conflict"));
+    let after = gat(dir, &preview);
+    assert_ok(&after, "repeat original preview");
+    assert!(stderr(&after).contains("would replace 1 file"));
+    assert_eq!(repo.read("data.bin"), "local edit");
 }
 
 #[test]
