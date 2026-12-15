@@ -1,4 +1,6 @@
+use gat_core::oid::Oid;
 use rusqlite::types::ValueRef;
+use std::collections::HashMap;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
@@ -11,6 +13,12 @@ use super::{
 const MATERIALIZED_SCOPE_SQL: &str = ordered_scope_sql!(
     "SELECT path, materialized_oid, materialized_proof FROM state WHERE materialized_oid IS NOT NULL"
 );
+
+/// A desired content ID and any proof that still applies to it.
+pub(super) struct ReuseCandidate {
+    pub oid: Oid,
+    pub proof: Option<StatProof>,
+}
 
 /// Insert or update the *materialized* half of `rows` inside `tx`
 /// using chunked, multi-row `INSERT ... ON CONFLICT DO UPDATE` statements
@@ -224,40 +232,85 @@ impl StateStore {
         load_materialized_rows(&self.conn, MATERIALIZED_SCOPE_SQL, (scope, &lower, &upper))
     }
 
-    /// Batched, exact-path counterpart to [`Self::with_rows_in_scope`]: rows
-    /// for exactly the paths in `paths` (no prefix/descendant expansion),
-    /// in `IN (...)` chunks of `sql_chunk_size` rather than one query
-    /// per path -- callers like `gat add`'s stat-first identity check
-    /// look up a batch of explicitly selected files at once,
-    /// so this scales with the number of `IN (...)` round trips, never
-    /// with total rows in `state`.
-    /// Returns unique rows in path order, even across chunk boundaries.
+    /// Fetch only the named materialized paths in bounded batches.
+    /// Returns unique rows in path order, even across batch boundaries.
     pub fn materialized_rows_for<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a GatPath>,
     ) -> Result<Vec<MaterializedRow>> {
-        let paths = super::sorted_unique_paths(paths);
         let mut entries = Vec::new();
+        self.visit_exact_rows(
+            paths,
+            "SELECT path, materialized_oid, materialized_proof FROM state WHERE materialized_oid IS NOT NULL",
+            |row| {
+                entries.push(super::decode_materialized_row(row)?);
+                Ok(())
+            },
+        )?;
+        Ok(entries)
+    }
+
+    /// The desired ID and prior proof share one row. An exact lookup avoids
+    /// scanning unrelated rows between sparse matches or revisiting a file
+    /// that multiple selectors chose. A missing materialization can still be
+    /// verified by hashing. A conflicting one always requires ingestion.
+    pub(super) fn reuse_candidates(
+        &self,
+        paths: &[GatPath],
+    ) -> Result<HashMap<GatPath, ReuseCandidate>> {
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::record_desired_rows_call();
+        let mut candidates = HashMap::new();
+        self.visit_exact_rows(
+            paths,
+            "SELECT path, desired_oid, materialized_oid, materialized_proof FROM state WHERE desired_oid IS NOT NULL",
+            |row| {
+                #[cfg(any(test, feature = "test-support"))]
+                super::test_support::record_candidate_row_visited();
+                let desired = super::decode_desired_row(row)?;
+                let materialized = super::optional_blob_column(row, 2)
+                    .state_context("reading materialized content ID")?;
+                let proof = if let Some(bytes) = materialized {
+                    if super::decode_oid(bytes, &desired.path, "materialized-state row")? != desired.oid {
+                        return Ok(());
+                    }
+                    super::optional_blob_column(row, 3)
+                        .state_context("reading materialized proof")?
+                        .and_then(super::decode_stat_proof)
+                } else {
+                    None
+                };
+                candidates.insert(desired.path, ReuseCandidate { oid: desired.oid, proof });
+                Ok(())
+            },
+        )?;
+        Ok(candidates)
+    }
+
+    fn visit_exact_rows<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a GatPath>,
+        select: &'static str,
+        mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let paths = super::sorted_unique_paths(paths);
         for chunk in paths.chunks(sql_chunk_size(1)) {
             let placeholders = sql_placeholders("?", chunk.len());
-            let sql = format!(
-                "SELECT path, materialized_oid, materialized_proof
-                 FROM state WHERE materialized_oid IS NOT NULL AND path IN ({placeholders})
-                 ORDER BY path"
-            );
+            let sql = format!("{select} AND path IN ({placeholders}) ORDER BY path");
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::record_sql_statement_prepared();
             let mut statement = self
                 .conn
                 .prepare_cached(&sql)
-                .state_context("preparing materialized-state load query")?;
-            let rows = statement
+                .state_context("preparing exact state lookup")?;
+            let mut rows = statement
                 .query(params_from_iter(chunk))
-                .state_context("loading materialized state")?;
-            let mut cursor = MaterializedRows { rows };
-            while let Some(row) = cursor.next()? {
-                entries.push(row);
+                .state_context("querying exact state rows")?;
+            while let Some(row) = rows.next().state_context("reading exact state row")? {
+                visit(row)?;
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     /// Run `f` against a `path`-ordered cursor over either every

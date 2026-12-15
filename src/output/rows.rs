@@ -1,9 +1,4 @@
-//! Presentation row models: `ListRow`/`ListStatus` are
-//! how `output::render` composes a command's typed outcome into
-//! terminal-shaped rows. A command outcome must never carry rendered text
-//! or presentation-shaped rows
-//! itself -- only `output` constructs these, from already-typed domain
-//! facts.
+//! Presentation rows built by `output` from typed command outcomes.
 
 use super::layout::DetailMode;
 use crate::error::UserProblem;
@@ -64,13 +59,9 @@ impl RowDetail {
         &self.rendered
     }
 
-    /// Approved static row metadata: a `&'static str` literal compiled
-    /// into the binary, never a runtime `String`/`Display` result.
+    /// Static row metadata.
     pub(crate) fn authored(text: &'static str) -> Self {
-        Self {
-            annotation: None,
-            rendered: UserLine::authored(text),
-        }
+        Self::message(UserLine::authored(text))
     }
 
     /// Approved dynamic row metadata composed through
@@ -82,28 +73,18 @@ impl RowDetail {
         }
     }
 
-    /// Composes a `prefix`/`suffix` around `problem`'s summary (e.g.
-    /// `RowDetail::composed("disabled (", problem, ")")` renders as
-    /// `"disabled (<problem summary>)"`). `prefix` takes
-    /// `impl Into<UserLine>`, so a static authored literal and an
-    /// already-composed dynamic [`UserLine`] both work naturally.
-    /// `suffix` stays a `&'static str` literal since every call site's
-    /// suffix is static authored punctuation, not a value that ever
-    /// needs its own dynamic composition.
+    /// Wrap a problem's approved summary in context, preserving identity
+    /// boundaries for narrow displays.
     pub(crate) fn composed(
         prefix: impl Into<UserLine>,
         problem: UserProblem,
         suffix: &'static str,
     ) -> Self {
-        let prefix: UserLine = prefix.into();
-        Self {
-            annotation: None,
-            rendered: UserLine::compose([
-                prefix,
-                problem.into_summary_line(),
-                UserLine::authored(suffix),
-            ]),
-        }
+        Self::message(UserLine::compose([
+            prefix.into(),
+            problem.into_summary_line(),
+            UserLine::authored(suffix),
+        ]))
     }
 }
 

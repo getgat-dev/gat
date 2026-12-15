@@ -292,7 +292,7 @@ mod tests {
         let complete = styled(&result, "Pull", 100, false);
         assert!(
             complete.ends_with(&format!(
-                "removed 1 file, updated .gitignore {}, {}\n",
+                "removed 1 managed path, updated .gitignore {}, {}\n",
                 ui::dim("(2 rules)"),
                 ui::dim("fetched 1 object")
             )),
@@ -303,8 +303,8 @@ mod tests {
             .conflicts
             .push(GatPath::parse_canonical("a.bin").unwrap());
         let incomplete = styled(&result, "Pull", 100, false);
-        assert!(incomplete.contains(
-            "1 conflict, removed 1 file, updated .gitignore (2 rules), fetched 1 object"
+        assert!(incomplete.split_whitespace().collect::<Vec<_>>().join(" ").contains(
+            "1 conflict, removed 1 managed path, updated .gitignore (2 rules), fetched 1 object"
         ));
         assert!(!incomplete.contains("\x1b[2m"));
 
@@ -312,7 +312,7 @@ mod tests {
         result.fetched = 0;
         result.outcome.dry_run = true;
         let preview = styled(&result, "Sync", 100, false);
-        assert!(preview.contains("would remove 1 file, would update .gitignore (2 rules)"));
+        assert!(preview.contains("would remove 1 managed path, would update .gitignore (2 rules)"));
         assert!(!preview.contains("\x1b[2m"));
     }
 
@@ -460,7 +460,7 @@ mod tests {
         result.outcome.dry_run = true;
         assert_eq!(
             text(&result, "Sync", 100, false),
-            "→ Sync preview: would recreate 3 files, would remove 1 file\n"
+            "→ Sync preview: would recreate 3 files, would remove 1 managed path\n"
         );
     }
 

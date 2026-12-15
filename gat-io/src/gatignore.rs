@@ -24,7 +24,8 @@ impl GatIgnoreError {
     }
 }
 
-/// A parsed root `.gatignore`, or an empty matcher when the file is absent.
+/// A parsed root `.gatignore`. The default skips nothing.
+#[derive(Default)]
 pub struct GatIgnore(Option<GitIgnoreMatcher>);
 
 impl GatIgnore {
@@ -37,23 +38,25 @@ impl GatIgnore {
         crate::atomic::write_atomic_if_absent(&layout.gatignore_path(), contents)
     }
 
+    /// Read the root ignore file, treating an absent file as empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read as UTF-8.
     pub fn load(layout: &RepositoryLayout) -> Result<Self, GatIgnoreError> {
         let path = layout.gatignore_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self(None));
+                return Ok(Self::default());
             }
             Err(source) => return Err(GatIgnoreError { path, source }),
         };
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect();
-        Ok(Self(
-            (!lines.is_empty()).then(|| GitIgnoreMatcher::new(lines)),
-        ))
+        // Parse the whole file so only a leading byte order mark is special.
+        Ok(Self(Some(GitIgnoreMatcher::from_buffer(
+            &text,
+            ".gatignore",
+        ))))
     }
 
     /// Whether the file `path` is ignored, by a rule matching it or a

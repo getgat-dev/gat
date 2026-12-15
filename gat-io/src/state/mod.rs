@@ -152,9 +152,9 @@ use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
 pub use self::repository::{
-    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
-    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, GitIgnoreProof,
-    GitIgnoreState, MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
+    DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
+    MaterializationPreparationError, MountMutationSession, MountReplayResult,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]

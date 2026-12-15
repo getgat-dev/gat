@@ -14,7 +14,7 @@ use gat_engine::{
     RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::num::NonZeroUsize;
 
 /// A broad push excludes every lock entry owned by a mount, including
@@ -155,8 +155,7 @@ pub fn push_with_desired_operation(
     let repo = operation.repo();
     let remote = request.remote.as_ref();
     let policy = operation.policy();
-    // A single destination makes the (remote, OID) count the exact object
-    // count. Only routed pushes can need a second membership set.
+    // A cache skip can repeat only if the object needs multiple copies.
     let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
     let pushing = progress.begin(ProgressSpec::items(
@@ -180,8 +179,8 @@ pub fn push_with_desired_operation(
             publisher: Some(publisher),
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
-            seen: HashSet::new(),
-            routed_oids: can_route_to_multiple_remotes.then(HashSet::new),
+            first_destinations: HashMap::new(),
+            extra_copies: HashSet::new(),
             retired: Retired {
                 skipped: Vec::new(),
                 cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
@@ -197,14 +196,10 @@ pub fn push_with_desired_operation(
                 visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
             }
         };
-        let total = walk
-            .routed_oids
-            .as_ref()
-            .map_or(walk.seen.len(), HashSet::len);
         (
             walked,
             walk.publisher,
-            total,
+            walk.first_destinations.len(),
             walk.excluded_mounts,
             walk.retired,
         )
@@ -259,8 +254,10 @@ struct PushWalk<'op, 'a> {
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
-    seen: HashSet<(RemoteId, Oid)>,
-    routed_oids: Option<HashSet<Oid>>,
+    // One entry per object also gives the unique total. Only objects that
+    // actually need another destination occupy a second table.
+    first_destinations: HashMap<Oid, RemoteId>,
+    extra_copies: HashSet<(RemoteId, Oid)>,
     retired: Retired,
 }
 
@@ -289,11 +286,15 @@ impl PushWalk<'_, '_> {
             self.routing.remotes_catalog,
             &path,
         )?;
-        if !self.seen.insert((remote.id(), oid)) {
-            return Ok(());
-        }
-        if let Some(oids) = &mut self.routed_oids {
-            oids.insert(oid);
+        match self.first_destinations.entry(oid) {
+            Entry::Vacant(first) => {
+                first.insert(remote.id());
+            }
+            Entry::Occupied(first) => {
+                if *first.get() == remote.id() || !self.extra_copies.insert((remote.id(), oid)) {
+                    return Ok(());
+                }
+            }
         }
         let obligation = PublishObject::new(oid, path, remote);
         let retired = &mut self.retired;

@@ -16,6 +16,7 @@ use gat_engine::{
     RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, UnknownRemoteOverrideError,
     visit_current_state_objects, visit_history_objects,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -183,13 +184,14 @@ pub(crate) fn fetch_selected(
     let (result, saw_any) = {
         let mut downloads = Downloads::new(transfers.downloader(task), remote);
         let mut walk = || -> Result<bool, FetchError> {
+            let mut record = |object: SelectedObject| {
+                downloads.record(object.oid, Cow::Owned(object.representative_path))
+            };
             if current {
-                visit_current_state_objects(desired_view, selection, |object| {
-                    downloads.record(object)
-                })?;
+                visit_current_state_objects(desired_view, selection, &mut record)?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |object| downloads.record(object))
+                visit_history_objects(repo, history, selection, record)
             })
         };
         let walked = walk();
@@ -236,12 +238,9 @@ pub(crate) fn fetch_objects(
         None,
     ));
     let mut downloads = Downloads::new(operation.downloader(fetching.handle()), remote);
-    let walked = objects.iter().try_for_each(|(path, oid)| {
-        downloads.record(SelectedObject {
-            oid: *oid,
-            representative_path: path.clone(),
-        })
-    });
+    let walked = objects
+        .iter()
+        .try_for_each(|(path, oid)| downloads.record(*oid, Cow::Borrowed(path)));
     let result = downloads.finish(walked);
     fetching.finish();
     result.map(|(count, ())| count)
@@ -270,6 +269,7 @@ impl<'op, 'a> Downloads<'op, 'a> {
     /// download failure takes precedence. If admission consumed the downloader,
     /// its error already carries the completed count.
     fn finish<T>(self, walked: Result<T, FetchError>) -> Result<(usize, T), FetchError> {
+        drop(self.seen);
         let count = self
             .downloader
             .map(Downloader::finish)
@@ -279,24 +279,21 @@ impl<'op, 'a> Downloads<'op, 'a> {
         Ok((count, value))
     }
 
-    fn record(&mut self, object: SelectedObject) -> Result<(), FetchError> {
-        if !self.seen.insert(object.oid) {
+    fn record(&mut self, oid: Oid, path: Cow<'_, GatPath>) -> Result<(), FetchError> {
+        if !self.seen.insert(oid) {
             return Ok(());
         }
         let remote = self.routes.resolve::<FetchError>(
             self.routing.policy,
             self.routing.remotes_catalog,
-            &object.representative_path,
+            &path,
         )?;
         let downloader = self
             .downloader
             .take()
             .expect("a failed download ends the walk");
-        self.downloader = Some(downloader.download(ReceiveObject::new(
-            object.oid,
-            object.representative_path,
-            remote,
-        ))?);
+        self.downloader =
+            Some(downloader.download(ReceiveObject::new(oid, path.into_owned(), remote))?);
         Ok(())
     }
 }

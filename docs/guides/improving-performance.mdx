@@ -103,8 +103,8 @@ gat config git.manage_gitignore false
   </Accordion>
   <Accordion title="Filenames containing newlines">
     Git's ignore format cannot spell a line feed, so Gat writes `?` in its
-    place. The rule also hides a file whose name differs only in that one
-    character.
+    place. Gat uses the same fallback for a NUL in a lock path. The rule
+    also hides a file whose name differs only in that one character.
   </Accordion>
 </AccordionGroup>
 

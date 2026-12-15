@@ -23,10 +23,8 @@ pub(super) fn render_added(
         .peekable();
     // A single dot looks like an empty or truncated row. Say what it
     // represents in the summary when the root was the only operand.
-    let root_only = eligible
-        .peek()
-        .is_some_and(|row| row.path.as_path().is_none())
-        && eligible.clone().nth(1).is_none();
+    let root_only =
+        eligible.peek().is_some_and(|row| row.path.is_root()) && eligible.clone().nth(1).is_none();
     ui::success_heading(
         output,
         Stream::Stdout,
@@ -60,8 +58,11 @@ pub(super) fn render_added(
             None => rows::ListRow::new(rows::ListStatus::Neutral, path),
         }
     };
-    let aligned =
-        |row: &gat_command::AddedRow| detail(row).map(|_| ui::label_width(&add_label(row)));
+    // Only directories have counts. Include the trailing slash without
+    // constructing a second copy of every directory label.
+    let aligned = |row: &gat_command::AddedRow| {
+        detail(row).map(|_| row.path.as_path().map_or(1, ui::path_width) + 1)
+    };
     render_projected_rows(output, eligible, Stream::Stdout, aligned, project)?;
     ui::hints(output, Stream::Stdout, &add_hints(outcome))
 }
@@ -608,6 +609,31 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(lines, ["No eligible files found."]);
+    }
+
+    #[test]
+    fn full_and_compact_add_align_counts_after_quoted_directory_names() {
+        let outcome = gat_command::AddOutcome {
+            rows: ["a", "日 "]
+                .map(|name| gat_command::AddedRow {
+                    path: gat_core::lexical_path::GatSubpath::parse_canonical(name).unwrap(),
+                    file_count: Some(1),
+                })
+                .into(),
+            added_count: 2,
+            exclusions: Vec::new(),
+        };
+        for full in [false, true] {
+            let layout = crate::output::OutputLayout::default().with_full_output(full);
+            let text = crate::output::rendered(Stream::Stdout, layout, |output| {
+                render_added(output, &outcome)
+            });
+            let plain = crate::output::strip_ansi(&text);
+            assert!(
+                plain.ends_with("   a/      1 file\n   \"日 \"/  1 file\n"),
+                "{plain}"
+            );
+        }
     }
 
     #[test]

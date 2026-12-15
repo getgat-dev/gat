@@ -83,7 +83,6 @@ fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, mode: Change
         (effects.materialized, "would restore ", "restored "),
         (effects.replaced, "would replace ", "replaced "),
         (effects.rematerialized, "would recreate ", "recreated "),
-        (effects.removed, "would remove ", "removed "),
     ] {
         if count > 0 {
             parts.push(UserLine::compose([
@@ -91,6 +90,13 @@ fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, mode: Change
                 UserLine::counted(count, "file", "files"),
             ]));
         }
+    }
+    // Sync also relinquishes ownership when a file is already absent.
+    if effects.removed > 0 {
+        parts.push(UserLine::compose([
+            UserLine::authored(if dry_run { "would remove " } else { "removed " }),
+            UserLine::counted(effects.removed, "managed path", "managed paths"),
+        ]));
     }
     if let Some(count) = effects.gitignore_rules {
         parts.push(UserLine::compose([

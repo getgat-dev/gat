@@ -2,10 +2,10 @@
 //! text. `error` and `output` both build their wording from it; this module
 //! alone decides what counts as safe text.
 //!
-//! Safety invariant: every constructor escapes each character that
-//! [`alters_terminal_layout`] (including `\n`, `ESC`, and bidirectional
-//! controls), so a `UserLine` can never inject a line break, forge a
-//! `hint:`/`error:` line, or emit a terminal control sequence. Only the
+//! Every constructor escapes characters that alter terminal layout,
+//! including `\n`, `ESC`, and bidirectional controls. This prevents a
+//! `UserLine` from injecting a line break, forging a
+//! `hint:`/`error:` line, or emitting a terminal control sequence. Only the
 //! renderer introduces physical line breaks. Constructors that approve
 //! dynamic values are crate-visible so code outside the root crate cannot
 //! turn arbitrary text into a `UserLine`; within the crate, only `error::map`
@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
+use unicode_width::UnicodeWidthChar;
 
 /// Whether `c` could change how a terminal lays out the text around it:
 /// a control character, a line or paragraph separator, or a bidirectional
@@ -68,7 +69,7 @@ pub(crate) fn display_identity(text: &str) -> Cow<'_, str> {
     let needs_escaping = if text.is_ascii() {
         text.as_bytes().iter().any(u8::is_ascii_control)
     } else {
-        text.chars().any(needs_escape)
+        text.chars().any(needs_escape) || invisible_identity(text)
     };
     if text.is_empty() || text.starts_with('"') || text.trim().len() != text.len() || needs_escaping
     {
@@ -78,11 +79,18 @@ pub(crate) fn display_identity(text: &str) -> Cow<'_, str> {
     }
 }
 
+// A name made entirely of joiners or combining marks would render as a
+// blank row. Leave them intact when they shape a visible name.
+fn invisible_identity(text: &str) -> bool {
+    text.chars().all(|ch| ch.width() == Some(0))
+}
+
 fn quoted(text: &str) -> String {
+    let invisible = invisible_identity(text);
     let mut result = String::with_capacity(text.len() + 2);
     result.push('"');
     for c in text.chars() {
-        if needs_escape(c) || matches!(c, '\\' | '"') {
+        if invisible || needs_escape(c) || matches!(c, '\\' | '"') {
             result.extend(c.escape_default());
         } else {
             result.push(c);
@@ -328,13 +336,13 @@ impl UserLine {
     }
 
     /// An object id or object-id-shaped prefix.
-    pub(crate) fn oid(value: &str) -> Self {
+    pub(crate) fn oid(value: String) -> Self {
         Self::raw(value)
     }
 
     /// A native object id, rendered as hex.
     pub(crate) fn oid_value(oid: &gat_core::oid::Oid) -> Self {
-        Self::raw(oid.to_hex())
+        Self::oid(oid.to_hex())
     }
 
     /// A bounded numeric value rendered in decimal.
@@ -590,6 +598,11 @@ mod tests {
         );
         let composed = "cafe\u{301} 👩\u{200d}💻";
         assert_eq!(UserLine::identifier(composed).as_str(), composed);
+        for value in ["\u{200d}", "\u{301}", "\u{fe0f}\u{200c}"] {
+            let expected = format!("\"{}\"", value.escape_default());
+            assert_eq!(UserLine::identifier(value).as_str(), expected);
+            assert_eq!(UserLine::quoted(value).as_str(), expected);
+        }
     }
 
     /// Every constructor shape sanitizes once: no control character, including

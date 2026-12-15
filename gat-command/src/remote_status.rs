@@ -3,15 +3,14 @@
 use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
-use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, RemoteCatalogError, RemoteId, RemotePresenceError,
-    RemotePresenceObligation, RemoteSessionError, Repository, ResolvedRemote, SelectedObject,
+    DesiredOperation, HistoryError, PublishObject, RemoteCatalogError, RemoteId,
+    RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::{HashMap, hash_map::Entry};
@@ -115,8 +114,8 @@ pub fn remote_status_with_desired_operation(
     let mut push_scope = selection::PushScope::new(&selection, routing.policy);
     let mut mount_only = HashMap::<(RemoteId, Oid), bool>::new();
     // Obligations retire in selection order, so `missing` is ordered.
-    let mut absent = Vec::<StatusObligation>::new();
-    let mut retired = |obligation: StatusObligation, present: bool| {
+    let mut absent = Vec::new();
+    let mut retired = |obligation: PublishObject, present: bool| {
         if !present {
             absent.push(obligation);
         }
@@ -146,7 +145,8 @@ pub fn remote_status_with_desired_operation(
             }
         }
         let admitting = check.take().expect("a failed check ends the walk");
-        check = Some(admitting.check(StatusObligation { object, remote }, &mut retired)?);
+        let copy = PublishObject::new(object.oid, object.representative_path, remote);
+        check = Some(admitting.check(copy, &mut retired)?);
         Ok(())
     };
 
@@ -169,12 +169,15 @@ pub fn remote_status_with_desired_operation(
     let policy = operation.policy();
     let missing = absent
         .into_iter()
-        .map(|StatusObligation { object, remote }| {
+        .map(|copy| {
             Ok(MissingRemoteObject {
-                requires_mount_scope: mount_only[&(remote.id(), object.oid)],
-                object,
-                remote_name: catalog.remote_name(remote.id())?,
-                route: policy.route_name(&remote)?.cloned(),
+                requires_mount_scope: mount_only[&(copy.remote.id(), copy.oid)],
+                object: SelectedObject {
+                    oid: copy.oid,
+                    representative_path: copy.representative_path,
+                },
+                remote_name: catalog.remote_name(copy.remote.id())?,
+                route: policy.route_name(&copy.remote)?.cloned(),
             })
         })
         .collect::<Result<_, RemoteStatusError>>()?;
@@ -185,26 +188,6 @@ pub fn remote_status_with_desired_operation(
         missing,
         shallow,
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StatusObligation {
-    object: SelectedObject,
-    remote: ResolvedRemote,
-}
-
-impl RemotePresenceObligation for StatusObligation {
-    fn oid(&self) -> Oid {
-        self.object.oid
-    }
-
-    fn resolved_remote(&self) -> &ResolvedRemote {
-        &self.remote
-    }
-
-    fn representative_path(&self) -> &GatPath {
-        &self.object.representative_path
-    }
 }
 
 impl From<gat_engine::RepositoryError> for RemoteStatusError {

@@ -116,14 +116,17 @@ pub fn remove(existing: &str) -> Option<String> {
 /// terminator immediately after the opening marker.
 #[must_use]
 pub fn extract_body(existing: &str) -> Option<&str> {
-    Marked::find(existing).map(|marked| marked.body)
+    split(existing).1
 }
 
-/// The text ahead of the block [`extract_body`] reads; all of it where there
-/// is no complete block.
+/// Locate the user text preceding the block and the body [`extract_body`]
+/// reads in one scan. When no complete block exists, return the whole file
+/// and `None`.
 #[must_use]
-pub fn preceding(existing: &str) -> &str {
-    Marked::find(existing).map_or(existing, |marked| marked.before)
+pub fn split(existing: &str) -> (&str, Option<&str>) {
+    Marked::find(existing).map_or((existing, None), |marked| {
+        (marked.before, Some(marked.body))
+    })
 }
 
 /// What to do with a file so that it holds a wanted block.
@@ -230,6 +233,14 @@ mod tests {
         }
         assert_eq!(extract_body(&format!("{BEGIN}\n{END}")), Some(""));
         assert_eq!(extract_body(&format!("{END} {BEGIN}")), None);
+    }
+
+    #[test]
+    fn split_preserves_unmatched_markers_before_the_complete_block() {
+        let prefix = format!("{BEGIN}\r\nuser text\r\n");
+        assert_eq!(split(&prefix), (prefix.as_str(), None));
+        let existing = format!("{prefix}{BEGIN}\r\nrule\r\n{END}\r\nafter");
+        assert_eq!(split(&existing), (prefix.as_str(), Some("rule\r\n")));
     }
 
     #[test]

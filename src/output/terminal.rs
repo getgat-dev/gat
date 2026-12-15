@@ -450,7 +450,7 @@ const COLUMN_GAP: usize = COLUMN_SEPARATOR.len();
 
 /// Whether the label can stand on its own without any shortening.
 pub(super) fn label_fits(columns: Option<usize>, label: &UserLine) -> bool {
-    columns.is_none_or(|width| STATUS_PREFIX_COLUMNS + label.as_str().width() <= width)
+    columns.is_none_or(|width| STATUS_PREFIX_COLUMNS + label_width(label) <= width)
 }
 
 /// Filesystems can supply composed or decomposed names. Compare their visible
@@ -467,16 +467,18 @@ fn detail_reserve(available: usize) -> usize {
     (available / 3).min(super::layout::RESERVED_METADATA_COLUMNS)
 }
 
-// Some consoles (including ConPTY) advance by one cell per UTF-16 code
-// unit for a joined emoji or a flag. Keep normal Unicode alignment, but
-// allow for the extra cells when deciding whether a line fits.
-fn extra_cells(text: &str) -> usize {
+// Some consoles advance by one cell per UTF-16 unit even for a joined
+// emoji or a ligature. Keep normal Unicode alignment, but measure fit and
+// wrapping in the same units, including ligatures spanning graphemes.
+fn row_width(text: &str) -> usize {
     if text.is_ascii() {
-        return 0;
+        return text.len();
     }
-    text.graphemes(true)
-        .map(|g| g.encode_utf16().count().saturating_sub(g.width()))
-        .sum()
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    grapheme.width().max(grapheme.encode_utf16().count())
 }
 
 /// Stack a detail before shortening a name. When the name must already be
@@ -503,10 +505,10 @@ impl RowColumns {
         let mut detail = 0;
         let mut longest = 0;
         for item in items.clone() {
-            let name = item.path.as_str().width();
+            let name = label_width(item.path);
             longest = longest.max(name);
             if let Some(text) = item.metadata.filter(|text| !text.as_str().is_empty()) {
-                let size = text.as_str().width();
+                let size = label_width(text);
                 // Stacked details must not push the other columns apart.
                 if total.is_some_and(|width| {
                     !inline_candidate(width.saturating_sub(STATUS_PREFIX_COLUMNS), name, size)
@@ -546,6 +548,10 @@ impl RowColumns {
         layout
     }
 
+    fn gap(&self, label: &str) -> usize {
+        self.label.saturating_sub(text_width(label)) + COLUMN_GAP
+    }
+
     /// Return the visible label and whether the detail fits beside it.
     fn place<'a>(&self, item: &ListItem<'a>) -> (Cow<'a, str>, bool) {
         let name = item.path.as_str();
@@ -553,20 +559,20 @@ impl RowColumns {
             return (Cow::Borrowed(name), true);
         };
         let available = width.saturating_sub(STATUS_PREFIX_COLUMNS);
-        let size = name.width();
         if let Some(detail) = item
             .metadata
             .map(UserLine::as_str)
             .filter(|s| !s.is_empty())
         {
-            let detail_width = detail.width();
+            let size = text_width(name);
+            let detail_width = text_width(detail);
             let used = self.label + COLUMN_GAP + detail_width;
             if used <= available
                 && (size <= self.label
                     || (size > available && inline_candidate(available, size, detail_width)))
             {
                 let shown = middle_elide(name, self.label);
-                if used + extra_cells(&shown) + extra_cells(detail) <= available {
+                if row_width(&shown) + self.gap(&shown) + row_width(detail) <= available {
                     return (shown, true);
                 }
             }
@@ -592,9 +598,9 @@ impl RowColumns {
         // Even a shortened, standalone label can overflow a narrow console.
         // Wrap its original spelling just as we do for ambiguous previews.
         let expand = collides
-            || self.total.is_some_and(|width| {
-                !inline && STATUS_PREFIX_COLUMNS + label.width() + extra_cells(&label) > width
-            });
+            || self
+                .total
+                .is_some_and(|width| !inline && STATUS_PREFIX_COLUMNS + row_width(&label) > width);
         let mut line = if let Some(width) = self.total
             && expand
         {
@@ -615,8 +621,7 @@ impl RowColumns {
                 line.extend(std::iter::repeat_n(' ', indent));
                 append_wrapped(&mut line, detail, width, indent);
             } else {
-                let gap = self.label.saturating_sub(label.width()) + COLUMN_GAP;
-                line.extend(std::iter::repeat_n(' ', gap));
+                line.extend(std::iter::repeat_n(' ', self.gap(&label)));
                 write!(
                     line,
                     "{}",
@@ -638,14 +643,18 @@ impl RowColumns {
 fn append_wrapped(line: &mut String, text: &UserLine, width: usize, indent: usize) {
     let available = width - indent;
     let continuation = format!("\n{}", " ".repeat(indent));
-    for (index, placed) in flow::lines("", "", text, available).enumerate() {
+    for (index, placed) in flow::lines_with("", "", text, available, row_width).enumerate() {
         if index != 0 {
             line.push_str(&continuation);
+        }
+        if placed.body_width <= available {
+            write!(line, "{}", styled_body(&placed)).expect("writing to a String cannot fail");
+            continue;
         }
         let mut used = 0;
         let mut start = 0;
         for (offset, grapheme) in placed.body.grapheme_indices(true) {
-            let size = grapheme.width().max(grapheme.encode_utf16().count());
+            let size = grapheme_width(grapheme);
             if used > 0 && used + size > available {
                 append_fragment(line, &placed, start..offset);
                 line.push_str(&continuation);
@@ -671,28 +680,35 @@ fn append_fragment(out: &mut String, line: &flow::PhysicalLine<'_>, part: Range<
 /// Keep both the start of the path and the filename ending. Walk the two
 /// ends independently so neither combining marks nor joined emoji are split.
 fn middle_elide(text: &str, columns: usize) -> Cow<'_, str> {
-    if text.width() <= columns {
+    if text_width(text) <= columns {
         return Cow::Borrowed(text);
     }
     if columns <= 3 {
         return Cow::Owned(".".repeat(columns));
     }
     let mut available = columns - 3;
+    let prefix = available / 2;
+    if text.is_ascii() {
+        let suffix = text.len() - (available - prefix);
+        return Cow::Owned(format!("{}...{}", &text[..prefix], &text[suffix..]));
+    }
     let mut start = text.len();
     let mut end = 0;
     for g in text.graphemes(true).rev() {
-        if g.width() > available - (columns - 3) / 2 {
+        let width = g.width();
+        if width > available - prefix {
             break;
         }
         start -= g.len();
-        available -= g.width();
+        available -= width;
     }
     for g in text.graphemes(true) {
-        if g.width() > available {
+        let width = g.width();
+        if width > available {
             break;
         }
         end += g.len();
-        available -= g.width();
+        available -= width;
     }
     Cow::Owned(format!("{}...{}", &text[..end], &text[start..]))
 }
@@ -715,7 +731,7 @@ pub(super) struct FullColumns {
 
 // Approved labels have no controls. Both passes can count printable ASCII by
 // byte, reserving Unicode measurement for non-ASCII labels.
-fn full_width(label: &str) -> usize {
+fn text_width(label: &str) -> usize {
     if label.is_ascii() {
         label.len()
     } else {
@@ -725,12 +741,12 @@ fn full_width(label: &str) -> usize {
 
 /// The width [`FullColumns`] gives a path label, without building the label.
 pub(super) fn path_width(path: &gat_core::lexical_path::GatPath) -> usize {
-    full_width(&crate::presentation::display_identity(path.as_str()))
+    text_width(&crate::presentation::display_identity(path.as_str()))
 }
 
-/// The width [`FullColumns`] gives any other label.
+/// The alignment width for any approved label.
 pub(super) fn label_width(label: &UserLine) -> usize {
-    full_width(label.as_str())
+    text_width(label.as_str())
 }
 
 impl FullColumns {
@@ -778,7 +794,7 @@ impl FullColumns {
     ) -> Result<(), WriteFailure> {
         let marker = status.styled();
         if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
-            let padding = self.padding.get(full_width(label)..).unwrap_or_default();
+            let padding = self.padding.get(text_width(label)..).unwrap_or_default();
             let detail = styled(detail.as_str(), detail.secondary_ranges());
             output.line(
                 stream,
@@ -800,13 +816,13 @@ pub fn fields(
     fields: &[(UserLine, UserLine)],
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
-    let label_width = fields
+    let widest = fields
         .iter()
-        .map(|(label, _)| label.as_str().width())
+        .map(|(label, _)| label_width(label))
         .max()
         .unwrap_or(0);
-    let stacked = width < super::layout::MIN_TWO_COLUMN_WIDTH || label_width + 4 > width / 2;
-    let indent = indentation(2, width);
+    let stacked = width < super::layout::MIN_TWO_COLUMN_WIDTH || widest + 4 > width / 2;
+    let indent = indentation(if stacked { 2 } else { widest + 4 }, width);
     for (label, value) in fields {
         if stacked {
             let label = UserLine::compose([label.clone(), UserLine::authored(":")]);
@@ -815,19 +831,11 @@ pub fn fields(
             }
             paragraph(output, stream, value, 4)?;
         } else {
-            let prefix = format!(
-                "  {}: {}",
-                label.as_str(),
-                " ".repeat(label_width - label.as_str().width())
-            );
-            let continuation = " ".repeat(prefix.width());
-            for (index, line) in flow::lines(&prefix, &continuation, value, width).enumerate() {
+            let padding = widest - label_width(label);
+            let prefix = format!("  {label}: {:padding$}", "");
+            for (index, line) in flow::lines(&prefix, &indent, value, width).enumerate() {
                 if index == 0 {
-                    let gap = if line.body.is_empty() {
-                        0
-                    } else {
-                        label_width - label.as_str().width() + 1
-                    };
+                    let gap = if line.body.is_empty() { 0 } else { padding + 1 };
                     output.line(
                         stream,
                         format_args!(
@@ -1189,6 +1197,8 @@ mod tests {
         }
         assert_eq!(middle_elide("e\u{301}abcdef", 5), "e\u{301}...f");
         assert_eq!(middle_elide("👩‍💻abcdef", 7), "👩‍💻...ef");
+        assert_eq!(middle_elide("abcdefgh", 6), "a...gh");
+        assert_eq!(middle_elide("abcdefgh", 7), "ab...gh");
     }
 
     #[test]
@@ -1216,6 +1226,31 @@ mod tests {
             );
             let wide = row_text(items.into_iter(), Some(80)).next().unwrap();
             assert!(!wide.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn ligatures_spanning_graphemes_fit_on_consoles_without_shaping() {
+        let name = UserLine::identifier(&"لا".repeat(10));
+        let detail = UserLine::authored("ready");
+        for metadata in [None, Some(&detail)] {
+            let item = ListItem {
+                status: Status::Added,
+                path: &name,
+                metadata,
+            };
+            let rendered = row_text(std::iter::once(item), Some(20)).next().unwrap();
+            let text = plain(&rendered);
+            assert!(
+                text.lines().all(|line| line.encode_utf16().count() <= 20),
+                "{text}"
+            );
+            assert!(
+                text.split_whitespace()
+                    .collect::<String>()
+                    .contains(name.as_str()),
+                "{text}"
+            );
         }
     }
 
@@ -1280,6 +1315,9 @@ mod tests {
         text.clear();
         append_wrapped(&mut text, &UserLine::identifier("abc  de  fg"), 10, 2);
         assert_eq!(text.replace("\n  ", ""), "abc  de  fg");
+        text.clear();
+        append_wrapped(&mut text, &UserLine::authored("one 👩‍💻"), 8, 2);
+        assert_eq!(text, "one\n  👩‍💻");
     }
 
     #[test]

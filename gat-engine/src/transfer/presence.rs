@@ -3,7 +3,7 @@
 use super::diagnostic_remote;
 use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::RemoteSessionError;
+use crate::remote_session::{OpenError, RemoteSessionError};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use std::error::Error;
@@ -64,8 +64,11 @@ impl RemotePresenceError {
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
         obligation: &T,
-        source: RemoteSessionError,
+        error: OpenError,
     ) -> Self {
+        let OpenError::Failed(source) = error else {
+            return Self::Cancelled;
+        };
         let (remote_name, route) = diagnostic_remote(catalog, policy, obligation.resolved_remote());
         Self::RemoteOpen {
             remote_name,

@@ -227,8 +227,8 @@ pub use repository_access::{
     StateFailureKind,
 };
 pub use repository_mutation::{
-    AddCandidate, DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry,
-    PreparedMove, Publication, RepositoryMutationError, RepositoryStateError,
+    DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry, PreparedMove,
+    Publication, RepositoryMutationError, RepositoryStateError,
 };
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
@@ -428,8 +428,9 @@ pub mod test_support {
             .id_of(&name)
             .expect("the test remote is present in the catalog");
         crate::remote_session::RemoteSession::new()
-            .open(&catalog, id, None)
+            .open(&catalog, id, &gat_core::progress::ProgressHandle::default())
             .expect_err("the test remote must fail to open")
+            .expect_failure()
     }
 
     #[must_use]

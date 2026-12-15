@@ -575,8 +575,11 @@ fn gc_remote(
     );
     let (remotes, executor, _, _) = session.split_mut();
     let remote = remotes
-        .open(&catalog, remote_id, Some(&listing.handle()))
-        .map_err(GcError::RemoteOpen)?;
+        .open(&catalog, remote_id, &listing.handle())
+        .map_err(|error| match error {
+            crate::remote_session::OpenError::Cancelled => GcError::Cancelled,
+            crate::remote_session::OpenError::Failed(source) => GcError::RemoteOpen(source),
+        })?;
     let candidates = collect_remote_candidates(&keep, |record| {
         visit_remote_oids(&remote, executor, &listing.handle(), record)
     })?;

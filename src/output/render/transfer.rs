@@ -291,11 +291,12 @@ fn published_counts(counts: PushCounts, include_unpublished: bool) -> UserLine {
 /// Historical transfers can report several revisions under the same path.
 /// The object ID identifies which copy needs attention in either layout.
 fn object_id(oid: &Oid, mode: DetailMode) -> UserLine {
-    let hex = oid.to_hex();
-    UserLine::oid(match mode {
-        DetailMode::Compact => &hex[..12],
-        DetailMode::Full => &hex,
-    })
+    if mode == DetailMode::Full {
+        return UserLine::oid_value(oid);
+    }
+    let mut prefix = oid.to_hex();
+    prefix.truncate(12);
+    UserLine::oid(prefix)
 }
 
 fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> ListRow {
@@ -375,7 +376,7 @@ pub(super) fn render_remote_status(
         output.section(Stream::Stdout);
         let mode = output.layout(Stream::Stdout).detail_mode();
         let project = |obj: &gat_command::MissingRemoteObject| {
-            let mut metadata = vec![
+            let destination = [
                 UserLine::authored(if obj.requires_mount_scope {
                     "mounted · missing on "
                 } else {
@@ -383,12 +384,16 @@ pub(super) fn render_remote_status(
                 }),
                 UserLine::identifier(obj.remote_name.as_str()).inline(),
             ];
-            if let Some(route) = &obj.route {
-                metadata.push(UserLine::authored(" via route "));
-                metadata.push(UserLine::identifier(route.as_str()).inline());
-            }
-            metadata.push(UserLine::authored(" · "));
-            metadata.push(object_id(&obj.object.oid, mode));
+            let route = obj.route.as_ref().map(|route| {
+                [
+                    UserLine::authored(" via route "),
+                    UserLine::identifier(route.as_str()).inline(),
+                ]
+            });
+            let metadata = destination
+                .into_iter()
+                .chain(route.into_iter().flatten())
+                .chain([UserLine::authored(" · "), object_id(&obj.object.oid, mode)]);
             ListRow::with_metadata(
                 ListStatus::Warning,
                 UserLine::gat_path(&obj.object.representative_path),

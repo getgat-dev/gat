@@ -4,7 +4,7 @@
 //! the block, which keep Gat's own files in Git, are the writer's.
 //!
 //! A [`GitIgnorePattern`] is user-authored Git syntax, carried through
-//! verbatim and only restricted to one non-negated line; matching it is left
+//! verbatim as one non-negated line without NUL bytes; matching it is left
 //! to `gix::ignore::Search` behind `gat-io`.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -26,6 +26,9 @@ pub enum GitIgnorePatternError {
     /// Line breaks could introduce additional rules, including negation.
     #[error("git.ignore_patterns entry `{pattern}` contains a line break")]
     Multiline { pattern: String },
+    /// Git reads patterns as NUL-terminated strings.
+    #[error("git.ignore_patterns entry `{pattern}` contains a NUL byte")]
+    Nul { pattern: String },
 }
 
 /// A single `git.ignore_patterns` entry: one line that does not negate.
@@ -36,12 +39,18 @@ pub enum GitIgnorePatternError {
 pub struct GitIgnorePattern(String);
 
 impl GitIgnorePattern {
-    /// Validate and wrap one pattern, rejecting line breaks and a leading
-    /// `!`.
+    /// Validate one pattern without changing its spelling.
+    ///
+    /// # Errors
+    ///
+    /// Rejects line breaks, NUL bytes and a leading `!`.
     pub fn parse(pattern: impl Into<String>) -> Result<Self, GitIgnorePatternError> {
         let pattern = pattern.into();
         if pattern.contains(['\r', '\n']) {
             return Err(GitIgnorePatternError::Multiline { pattern });
+        }
+        if pattern.contains('\0') {
+            return Err(GitIgnorePatternError::Nul { pattern });
         }
         if pattern.starts_with('!') {
             return Err(GitIgnorePatternError::Negated { pattern });
@@ -120,13 +129,28 @@ mod tests {
             ));
             assert!(matches!(
                 crate::config::validate_ignore_patterns(vec![raw.to_owned()]),
-                Err(crate::config::ConfigError::MultilineGitIgnorePattern { .. })
+                Err(crate::config::ConfigError::GitIgnorePattern(
+                    GitIgnorePatternError::Multiline { .. }
+                ))
             ));
             let yaml = yaml_serde::to_string(raw).unwrap();
             assert!(yaml_serde::from_str::<GitIgnorePattern>(&yaml).is_err());
             let yaml = format!("version: 1\ngit:\n  ignore_patterns:\n    - {yaml}");
             assert!(yaml_serde::from_str::<crate::config::Config>(&yaml).is_err());
         }
+    }
+
+    #[test]
+    fn nul_cannot_truncate_a_configured_rule() {
+        let pattern = "/*\0.bin";
+        assert!(matches!(
+            crate::config::validate_ignore_patterns(vec![pattern.to_owned()]),
+            Err(crate::config::ConfigError::GitIgnorePattern(
+                GitIgnorePatternError::Nul { .. }
+            ))
+        ));
+        let yaml = yaml_serde::to_string(pattern).unwrap();
+        assert!(yaml_serde::from_str::<GitIgnorePattern>(&yaml).is_err());
     }
 
     #[test]

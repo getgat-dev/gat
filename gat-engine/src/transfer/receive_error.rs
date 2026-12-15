@@ -8,7 +8,7 @@ use super::{
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::RemoteSessionError;
+use crate::remote_session::{OpenError, RemoteSessionError};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::CacheError;
@@ -69,8 +69,11 @@ impl ReceiveError {
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
         object: &ReceiveObject,
-        source: RemoteSessionError,
+        error: OpenError,
     ) -> Self {
+        let OpenError::Failed(source) = error else {
+            return Self::Cancelled;
+        };
         let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
         Self::RemoteOpen {
             remote_name,

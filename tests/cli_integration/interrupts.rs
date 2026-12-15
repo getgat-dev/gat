@@ -10,8 +10,10 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
     repo.write("asset.bin", "payload");
     assert_ok(&gat(repo.path(), &["add", "asset.bin"]), "add asset");
     commit_all(repo.path(), "asset");
-    // Push stops at HEAD. Sync and the hook need a missing local object.
-    for (args, signal, code, hook) in [
+    // Interrupt push both during initial readiness and during the HEAD probe.
+    // Sync and the hook need a missing local object.
+    for (args, signal, code, interrupt_readiness) in [
+        (vec!["push"], "-INT", 130, true),
         (vec!["push"], "-INT", 130, false),
         (vec!["push"], "-TERM", 143, false),
         (vec!["sync", "--fetch"], "-INT", 130, false),
@@ -19,7 +21,7 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             vec!["hook", "post-checkout", "", "", "1"],
             "-INT",
             130,
-            true,
+            false,
         ),
     ] {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -33,6 +35,7 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             .append_pair("skip_signature", "true");
         repo.write("gat.yaml", format!("remotes:\n  default: origin\n  origin:\n    url: '{url}'\nsync:\n  auto_fetch: true\n"));
         let sync = args[0] == "sync";
+        let hook = args[0] == "hook";
         if sync {
             // The first pass restores local.bin before fetching asset.bin.
             // Leave asset.bin missing for the hook as well.
@@ -56,9 +59,7 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
                     headers.push(byte[0]);
                 }
                 let headers = String::from_utf8(headers).unwrap();
-                if headers.lines().next().unwrap().contains("list-type=2") {
-                    // Let the operation's readiness check succeed; the signal must
-                    // interrupt a transfer request, not merely remote setup.
+                if !interrupt_readiness && headers.lines().next().unwrap().contains("list-type=2") {
                     let body = "<ListBucketResult><Name>fixture</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
                     write!(
                         stream,
@@ -85,12 +86,18 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         isolated_child_env(&mut command);
+        command.env("NO_PROXY", "127.0.0.1");
         let mut child = test_support::ChildGuard::spawn(command);
         let headers = request.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
-            headers.starts_with(if hook || sync { "GET " } else { "HEAD " }),
+            headers.starts_with(if hook || sync || interrupt_readiness {
+                "GET "
+            } else {
+                "HEAD "
+            }),
             "{headers}"
         );
+        assert_eq!(headers.contains("list-type=2"), interrupt_readiness);
         assert!(
             Command::new("kill")
                 .args([signal, &child.id().to_string()])

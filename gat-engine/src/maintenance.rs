@@ -466,7 +466,19 @@ impl MaintenanceService<'_> {
         gitignore::inspect(self.repo).map_err(MaintenanceError::gitignore)
     }
 
+    /// Reconcile the managed block against the repository's current lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository cannot be locked or its
+    /// configuration, lock or ignore file cannot be read or updated.
     pub fn repair_git(&self) -> Result<GitRepair, MaintenanceError> {
+        // Keep the lock generation stable through publication. A retry of
+        // an ignore-file edit alone cannot detect a concurrent add or rm.
+        let _guard = self
+            .repo
+            .acquire_configuration_lock()
+            .map_err(MaintenanceError::git)?;
         Ok(
             match gitignore::reconcile(self.repo).map_err(MaintenanceError::gitignore)? {
                 None => GitRepair::Unmanaged,
@@ -483,7 +495,13 @@ impl MaintenanceService<'_> {
     ///
     /// Returns an error when inspection or either file update fails.
     pub fn clean_git(&self) -> Result<GitClean, MaintenanceError> {
-        let gitignore = gitignore::clean(self.repo).map_err(MaintenanceError::gitignore)?;
+        let gitignore = {
+            let _guard = self
+                .repo
+                .acquire_configuration_lock()
+                .map_err(MaintenanceError::git)?;
+            gitignore::clean(self.repo).map_err(MaintenanceError::gitignore)?
+        };
         let removed_legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
             .map_err(MaintenanceError::git)?
             .remove_legacy_excludes()

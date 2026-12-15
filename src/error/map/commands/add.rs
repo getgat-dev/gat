@@ -47,7 +47,6 @@ impl From<AddError> for Failure {
                 .with_hint("Check the path shown from the repository root. Quote glob patterns to let Gat expand them."),
             ),
             AddError::Glob(source) => source.into(),
-            AddError::Config(source) => (*source).into(),
             AddError::PathPolicy(source) => source.into(),
             AddError::RepositoryState(source) => (*source).into(),
             AddError::RepositoryMutation(source) => {

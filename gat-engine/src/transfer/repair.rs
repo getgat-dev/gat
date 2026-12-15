@@ -65,7 +65,7 @@ pub fn repair(
     let executor = services.remote_executor;
     let mut queue = TransferQueue::default();
     // Every object resolves to a queued download or an immediate error.
-    let mut results: Vec<Result<(), ReceiveError>> = Vec::with_capacity(objects.len());
+    let mut results = Vec::with_capacity(objects.len());
     for (index, repair) in objects.iter().enumerate() {
         let object = &repair.object;
         let opened = services
@@ -83,16 +83,14 @@ pub fn repair(
                         )
                     })
             });
-        match opened {
-            Ok(client) => {
-                queue.push(object.remote.id(), index, client);
-                results.push(Ok(()));
-            }
-            Err(error) => {
-                progress.inc(repair.entries);
-                results.push(Err(error));
-            }
+        let result = opened.map(|client| queue.push(object.remote.id(), index, client));
+        if result.is_err() {
+            progress.inc(repair.entries);
         }
+        results.push(RepairResult {
+            oid: object.oid,
+            result,
+        });
     }
 
     progress.set_activity(gat_core::progress::ProgressActivity::Working);
@@ -106,7 +104,7 @@ pub fn repair(
         match result {
             Ok(publication) => publications.push(publication),
             Err(source) => {
-                results[index] = Err(ReceiveError::from_worker(
+                results[index].result = Err(ReceiveError::from_worker(
                     services.remotes_catalog,
                     services.policy,
                     &objects[index].object,
@@ -141,14 +139,7 @@ pub fn repair(
     assert!(queue.is_empty(), "an idle repair queues nothing");
     drop(publications);
 
-    objects
-        .iter()
-        .zip(results)
-        .map(|(repair, result)| RepairResult {
-            oid: repair.object.oid,
-            result,
-        })
-        .collect()
+    results
 }
 
 /// Collected proofs, persisted in bounded batches and whatever remains when
@@ -282,6 +273,7 @@ mod tests {
             .collect();
         let counter = Arc::new(Counter::default());
         let task = ProgressTask::from_backend(counter.clone());
+        let opens = crate::remote_session::test_support::remote_opens();
         operation.transfer_cancellation().cancel();
 
         let results = repair(&mut operation, &objects, &task.handle());
@@ -296,6 +288,7 @@ mod tests {
                 .all(|result| matches!(result.result, Err(ReceiveError::Cancelled)))
         );
         assert_eq!(counter.0.load(Ordering::SeqCst), 1 + 2 + 3);
+        assert_eq!(crate::remote_session::test_support::remote_opens(), opens);
         let presence = repo.resolved_cache_root().unwrap().presence();
         assert!(oids.iter().all(|oid| !presence.contains(oid)));
     }

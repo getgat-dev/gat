@@ -451,8 +451,14 @@ impl Repo {
     /// Capture add's config and pinned desired state under the coherent recovery
     /// barrier, then release repository synchronization before local preparation.
     /// The callback keeps the captured config alive through mutation publication.
+    /// With `force`, discovery skips loading and applying `.gatignore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot, state preparation, or callback errors.
     pub fn with_add_state<T, E>(
         &self,
+        force: bool,
         progress: &dyn ProgressReporter,
         run: impl FnOnce(
             &gat_core::config::Config,
@@ -465,7 +471,7 @@ impl Repo {
         let (guard, config) = lock_and_load_config(self, progress)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
-        let desired = self.desired_state(&config)?;
+        let desired = crate::DesiredState::open(self, &config, force)?;
         drop(guard);
         loading.finish();
         run(&config, desired)

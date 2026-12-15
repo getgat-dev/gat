@@ -10,6 +10,8 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct PhysicalLine<'a> {
     pub prefix: &'a str,
     pub body: String,
+    /// Only an indivisible word can exceed the available columns.
+    pub body_width: usize,
     pub secondary: Vec<Range<usize>>,
 }
 
@@ -28,10 +30,21 @@ pub(super) fn lines<'a>(
     text: &'a UserLine,
     width: usize,
 ) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
-    let words = text.word_ranges().map(|range| {
+    lines_with(first, continuation, text, width, str::width)
+}
+
+/// Use the same word measurement as the caller's hard wrapping pass.
+pub(super) fn lines_with<'a>(
+    first: &'a str,
+    continuation: &'a str,
+    text: &'a UserLine,
+    width: usize,
+    measure: impl Fn(&str) -> usize + 'a,
+) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
+    let words = text.word_ranges().map(move |range| {
         let start = range.start;
         let word = &text.as_str()[range];
-        (word, word.width(), start)
+        (word, measure(word), start)
     });
     place(first, continuation, words, text.secondary_ranges(), width)
 }
@@ -87,7 +100,8 @@ fn place<'a>(
         }
         let mut body = String::new();
         let mut spans: Vec<Range<usize>> = Vec::new();
-        let mut columns = prefix.width();
+        let prefix_width = prefix.width();
+        let mut columns = prefix_width;
         let mut has_word = false;
         while let Some(&(word, word_width, source)) = words.peek() {
             let needed = usize::from(has_word) + word_width;
@@ -111,6 +125,7 @@ fn place<'a>(
         Some(PhysicalLine {
             prefix: if has_word { prefix } else { prefix.trim_end() },
             body,
+            body_width: columns - prefix_width,
             secondary: spans,
         })
     })

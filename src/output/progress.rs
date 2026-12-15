@@ -662,6 +662,22 @@ mod tests {
         }
     }
 
+    /// Stop the background ticker before capturing a frame. Otherwise the
+    /// test can read the screen between a clear and the next redraw.
+    fn draw_frame(
+        spec: ProgressSpec,
+        counter: anstyle::Style,
+        position: u64,
+    ) -> (TerminalTask, FakeTerminal) {
+        let term = FakeTerminal::new(60);
+        let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
+        let task = TerminalTask::begin(spec, target, counter);
+        task.bar.disable_steady_tick();
+        task.inc(position);
+        task.bar.force_draw();
+        (task, term)
+    }
+
     #[test]
     fn progress_dims_only_the_count_on_ansi_terminals() {
         for (counter, dimmed) in [
@@ -669,13 +685,9 @@ mod tests {
             (anstyle::Style::new(), false),
         ] {
             for total in [None, Some(3)] {
-                let term = FakeTerminal::new(60);
-                let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
                 let spec =
                     ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, total);
-                let task = TerminalTask::begin(spec, target, counter);
-                task.inc(2);
-                task.bar.force_draw();
+                let (_task, term) = draw_frame(spec, counter, 2);
                 let line = &term.lines()[0];
                 let start = line.find('2').unwrap();
                 let end = line.find(" · hashing").unwrap();
@@ -700,12 +712,8 @@ mod tests {
             (ProgressUnit::Entries, None, 2, "2 entries ·"),
             (ProgressUnit::Domains, None, 0, "0 domains ·"),
         ] {
-            let term = FakeTerminal::new(60);
-            let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
             let spec = ProgressSpec::items(ProgressOperation::Hashing, unit, total);
-            let task = TerminalTask::begin(spec, target, anstyle::Style::new());
-            task.inc(position);
-            task.bar.force_draw();
+            let (_task, term) = draw_frame(spec, anstyle::Style::new(), position);
             assert!(term.lines()[0].contains(expected), "{:?}", term.lines());
         }
     }
@@ -760,7 +768,9 @@ mod tests {
         // A task still in scope at the end of dispatch must be cleared too.
         let _task = begin();
         for active in progress.active.lock().unwrap().iter() {
-            active.upgrade().unwrap().bar.force_draw();
+            let task = active.upgrade().unwrap();
+            task.bar.disable_steady_tick();
+            task.bar.force_draw();
         }
         assert!(!term.lines().is_empty());
         progress.finish_all();

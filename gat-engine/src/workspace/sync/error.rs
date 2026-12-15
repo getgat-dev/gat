@@ -12,7 +12,7 @@ use gat_io::{PruneError, WorktreeMutationError, WorktreePathError};
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
-use crate::gitignore::GitIgnoreFailureKind;
+use crate::gitignore::{GitIgnoreError, GitIgnoreFailureKind};
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 use crate::repository_access::{classify_atomic_filesystem, classify_io, classify_state};
 
@@ -381,8 +381,8 @@ impl From<WorktreeMutationError> for SyncError {
     }
 }
 
-impl From<Box<crate::gitignore::GitIgnoreError>> for SyncError {
-    fn from(source: Box<crate::gitignore::GitIgnoreError>) -> Self {
+impl From<GitIgnoreError> for SyncError {
+    fn from(source: GitIgnoreError) -> Self {
         let kind = SyncErrorKind::GitIgnore(source.failure_kind());
         Self::new(kind, source)
     }
@@ -458,6 +458,19 @@ mod tests {
                 .downcast_ref::<StateStoreError>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn gitignore_failure_retains_the_direct_typed_source() {
+        let error = SyncError::from(GitIgnoreError::StateStore(StateStoreError::InvalidRow {
+            detail: "private-state-detail-marker".into(),
+        }));
+
+        assert_eq!(
+            error.kind(),
+            &SyncErrorKind::GitIgnore(GitIgnoreFailureKind::State(StateFailureKind::Corrupt))
+        );
+        assert!(error.source().unwrap().is::<GitIgnoreError>());
     }
 
     #[test]

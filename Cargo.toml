@@ -79,9 +79,6 @@ terminal_size = "0.4"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
 unicode-segmentation = "1.12"
-# Serializes typed config-list outcomes at the root machine-output boundary;
-# physical gat.yaml persistence remains owned separately by gat-io.
-yaml_serde.workspace = true
 # Parses scp-like Git locations for root-owned fail-closed presentation
 # redaction without importing the physical gat-io Git implementation. It
 # shares no types with gix, but it does share gix-path, gix-utils, and

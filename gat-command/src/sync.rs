@@ -55,6 +55,7 @@ pub struct SyncChanges {
     pub materialized: usize,
     pub replaced: usize,
     pub rematerialized: usize,
+    /// Managed paths removed, including stale records for files already gone.
     pub removed: usize,
     /// Rule count after a change to the managed block, including its removal.
     pub gitignore_rules: Option<usize>,

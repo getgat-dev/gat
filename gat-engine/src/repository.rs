@@ -473,19 +473,6 @@ impl Repository {
         }
     }
 
-    /// Open one unlocked, refreshed repository-state service for add
-    /// discovery and hashing. The returned session is bound to this
-    /// repository and consumes the already-resolved config snapshot.
-    pub fn desired_state<'repo, 'config>(
-        &'repo self,
-        config: &'config Config,
-    ) -> std::result::Result<
-        crate::repository_mutation::DesiredState<'repo, 'config>,
-        crate::repository_mutation::RepositoryStateError,
-    > {
-        crate::repository_mutation::DesiredState::open(self, config)
-    }
-
     /// Acquire one lock-stable repository mutation service for remove/move
     /// workflows. Physical lock shape and state persistence remain below the
     /// returned semantic session.

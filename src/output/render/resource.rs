@@ -861,7 +861,7 @@ fn render_mount_details(
         (
             "Locked revision".into(),
             match &details.revision_lock {
-                Some(rev_lock) => UserLine::oid(&rev_lock.to_string()),
+                Some(rev_lock) => UserLine::oid(rev_lock.to_string()),
                 None => UserLine::authored("(unset)"),
             },
         ),

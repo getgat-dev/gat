@@ -1531,14 +1531,12 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
-    std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
-    add(
-        &repo,
-        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
-        &NoopProgress,
-    )
-    .unwrap();
+    // Both destinations recur after the same OID has reached the other one.
+    let paths = ["a.bin", "b.bin", "c.bin", "d.bin"].map(PathBuf::from);
+    for path in &paths {
+        std::fs::write(tmp.path().join(path), b"shared-bytes").unwrap();
+    }
+    add(&repo, &paths, &NoopProgress).unwrap();
 
     let origin_dir = tempfile::tempdir().unwrap();
     let backup_dir = tempfile::tempdir().unwrap();
@@ -1555,13 +1553,15 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
     )
     .unwrap();
     let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
+    for path in ["b.bin", "d.bin"] {
+        cfg.routes.by_name.insert(
+            path.into(),
+            RouteConfig {
+                path: gp(path),
+                remote: "backup".into(),
+            },
+        );
+    }
     repo.write_config_fixture(&cfg).unwrap();
 
     let progress = RecordingProgress::new();

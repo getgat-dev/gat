@@ -711,7 +711,6 @@ struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
     state: PipelineState<T, M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
     progress: ProgressHandle,
-    started: bool,
 }
 
 impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
@@ -722,7 +721,6 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             state: PipelineState::default(),
             spawned: Spawned::default(),
             progress,
-            started: false,
         }
     }
 
@@ -731,11 +729,10 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         obligation: T,
         retired: &mut impl FnMut(T, M::Status),
     ) -> Result<(), M::Error> {
-        if !self.started {
-            self.started = true;
+        let index = self.state.in_flight.admit(obligation);
+        if index == 0 {
             self.progress.set_activity(M::ACTIVITY);
         }
-        let index = self.state.in_flight.admit(obligation);
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_admission(self.state.in_flight.len());
         match self.open_remote(index) {

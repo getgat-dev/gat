@@ -65,8 +65,8 @@ impl<'op> TransferServices<'op> {
         &mut self,
         id: super::remote_catalog::RemoteId,
         progress: &gat_core::progress::ProgressHandle,
-    ) -> Result<gat_io::RemoteClient, super::remote_session::RemoteSessionError> {
-        self.remotes.open(self.remotes_catalog, id, Some(progress))
+    ) -> Result<gat_io::RemoteClient, super::remote_session::OpenError> {
+        self.remotes.open(self.remotes_catalog, id, progress)
     }
 }
 

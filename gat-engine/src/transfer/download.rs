@@ -484,47 +484,32 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_remote_is_opened_once_for_every_object_it_serves() {
+    fn a_failed_open_is_reused_by_later_downloads_in_the_same_operation() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        // The endpoint refuses every request outright, so the readiness
-        // check fails without a retry delay.
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                use std::io::{Read as _, Write as _};
-                let _request = stream.read(&mut [0; 4096]);
-                let _sent = stream.write_all(
-                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                );
-            }
-        });
-        let (_tmp, repo) = repository(&[(
-            "unreachable",
-            format!(
-                "s3://bucket?endpoint=http://127.0.0.1:{port}&region=fixture&skip_signature=true"
-            ),
-        )]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (_tmp, repo) = repository(&[("broken", gat_io::remote_file_url_for_test(file.path()))]);
         let mut operation =
             crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
-        let objects: Vec<_> = (0..3u8)
-            .map(|tag| object(&operation, "unreachable", Oid::from_bytes([tag; 32])))
-            .collect();
-        let before = crate::remote_session::test_support::remote_open_count_for("unreachable");
-        let result = download_all(operation.downloader(ProgressHandle::default()), objects);
-        assert!(
-            matches!(
-                result,
-                Err(DownloadFailure {
-                    source: ReceiveError::RemoteOpen { .. },
-                    downloaded: 0
-                })
-            ),
-            "{result:?}"
-        );
+        let before = crate::remote_session::test_support::remote_opens();
+        // A pipeline stops opening remotes after its first error. Start a
+        // fresh pipeline each time so every object attempts the same open.
+        for tag in 0..3 {
+            let object = object(&operation, "broken", Oid::from_bytes([tag; 32]));
+            let result = download_all(operation.downloader(ProgressHandle::default()), [object]);
+            assert!(
+                matches!(
+                    result,
+                    Err(DownloadFailure {
+                        source: ReceiveError::RemoteOpen { .. },
+                        downloaded: 0
+                    })
+                ),
+                "{result:?}"
+            );
+        }
         assert_eq!(
-            crate::remote_session::test_support::remote_open_count_for("unreachable") - before,
+            crate::remote_session::test_support::remote_opens() - before,
             1
         );
     }

@@ -100,7 +100,7 @@ mod tests {
             ErrorCode::FilesystemUnavailable
         );
         assert!(failure.diagnostic().detail().unwrap().ends_with(
-            "Before failure: removed 1 file, updated .gitignore (0 rules), fetched 2 objects, repaired cache content for 1 path."
+            "Before failure: removed 1 managed path, updated .gitignore (0 rules), fetched 2 objects, repaired cache content for 1 path."
         ));
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }

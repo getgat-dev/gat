@@ -13,7 +13,7 @@
 //! | `[^a]`                 | `[\^a]`              | Only `!` negates in Gat; Git also has `^`. |
 //! | `[[:alpha:]]`          | `[\[:alpha:]]`       | Git would read a POSIX class.              |
 //! | trailing space         | `\ `                 | Git strips unescaped trailing spaces.      |
-//! | line feed              | `?`                  | A line cannot hold one.                    |
+//! | line feed or NUL       | `?`                  | Git cannot read one in a rule.             |
 //! | `*`, `?`, `**`, `[!a]` | unchanged            | Same meaning in both.                      |
 //! | `data/**`, `**`        | `/data`, `/*`        | The directory's own rule; see below.       |
 //!
@@ -113,11 +113,30 @@ impl GitIgnoreRule<'static> {
 }
 
 impl<'a> GitIgnoreRule<'a> {
-    /// Reads one line of the managed block back. `None` for anything that
-    /// is not a rule Gat writes: a comment, a blank or an unanchored line.
+    /// Reads one line of the managed block back. Only anchored rules with
+    /// no terminator and no unescaped trailing spaces can be Gat's.
     #[must_use]
     pub fn parse(line: &'a str) -> Option<Self> {
-        (line.len() > 1 && line.starts_with('/')).then_some(Self(Cow::Borrowed(line)))
+        if line.len() <= 1
+            || !line.starts_with('/')
+            || line.contains(['\n', '\0'])
+            || line.ends_with('\r')
+        {
+            return None;
+        }
+        // Git strips unescaped trailing spaces. Treating such a line as an
+        // exact path could leave a tracked file ending in a space visible.
+        if let Some(prefix) = line.strip_suffix(' ')
+            && prefix
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count()
+                .is_multiple_of(2)
+        {
+            return None;
+        }
+        Some(Self(Cow::Borrowed(line)))
     }
 
     /// This rule without a copy of its text.
@@ -183,9 +202,8 @@ impl std::fmt::Display for GitIgnoreRule<'_> {
 /// Appends `c` so that Git matches it literally.
 fn push_literal(rule: &mut String, c: char) {
     match c {
-        // No line can hold a line feed; `?` is the narrowest rule that
-        // covers one.
-        '\n' => rule.push('?'),
+        // A line feed starts another rule and a NUL truncates the line.
+        '\n' | '\0' => rule.push('?'),
         // Git would strip a carriage return that ends a line.
         '\r' => rule.push_str("[\r]"),
         '\\' | '*' | '?' | '[' | ']' => rule.extend(['\\', c]),
@@ -206,7 +224,7 @@ fn push_class<'a>(rule: &mut String, rest: &'a str) -> &'a str {
     let first = rest.chars().next().map_or(0, char::len_utf8);
     let close = first + rest[first..].find(']').unwrap_or(rest.len() - first);
     let members = &rest[..close];
-    if members.contains('\n') {
+    if members.contains(['\n', '\0']) {
         rule.push('?');
     } else {
         rule.push('[');
@@ -267,7 +285,9 @@ mod tests {
             ("*.x ", "/*.x\\ "),
             ("*  ", "/*\\ \\ "),
             ("a\nb*", "/a?b*"),
+            ("a\0b*", "/a?b*"),
             ("[a\nb]", "/?"),
+            ("[a\0b]", "/?"),
             ("a\r*", "/a[\r]*"),
             ("#*", "/#*"),
             ("!*", "/!*"),
@@ -290,6 +310,7 @@ mod tests {
             ("x ", "/x\\ "),
             ("x  ", "/x\\ \\ "),
             ("a\nb", "/a?b"),
+            ("a\0b", "/a?b"),
             ("a\r", "/a[\r]"),
         ] {
             assert_eq!(GitIgnoreRule::path(&path(raw)).as_str(), rule, "{raw:?}");
@@ -353,10 +374,24 @@ mod tests {
     }
 
     #[test]
-    fn only_anchored_lines_parse_as_rules() {
-        for line in ["", "/", "# comment", "*.bin", "!/keep", " /x"] {
+    fn only_single_anchored_lines_with_escaped_trailing_spaces_parse_as_rules() {
+        for line in [
+            "",
+            "/",
+            "# comment",
+            "*.bin",
+            "!/keep",
+            " /x",
+            "/x\n!/y",
+            "/x\0y",
+            "/x\r",
+            "/x ",
+            "/x\\\\ ",
+        ] {
             assert_eq!(GitIgnoreRule::parse(line), None, "{line:?}");
         }
-        assert_eq!(GitIgnoreRule::parse("/x").unwrap().as_str(), "/x");
+        for line in ["/x", "/x[\r]", "/x\\ ", "/x\\ \\ "] {
+            assert_eq!(GitIgnoreRule::parse(line).unwrap().as_str(), line);
+        }
     }
 }

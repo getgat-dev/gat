@@ -380,7 +380,7 @@ pub enum EntryKind {
 
 fn inspect_literal_read_path(root: &Path, path: &GatPath) -> PathResult<EntryKind> {
     let full = resolve_worktree_path(root, path)?;
-    if check_ancestors(root, &full, Access::Select)? == Ancestry::Missing {
+    if check_ancestors(root, &full, Access::Select)? != Ancestry::Directories {
         return Ok(EntryKind::Missing);
     }
     entry_kind(&full)
@@ -1173,6 +1173,41 @@ mod tests {
 
     fn path(value: &str) -> GatPath {
         GatPath::parse_canonical(value).unwrap()
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn mutation_validation_reports_the_first_invalid_path_in_input_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = WorktreeClient::new(temp.path());
+        #[cfg(windows)]
+        let invalid = ["Z:/child/leaf", "A:/child/leaf"];
+        #[cfg(unix)]
+        let invalid = {
+            for link in ["a", "z"] {
+                std::os::unix::fs::symlink("missing", temp.path().join(link)).unwrap();
+            }
+            ["z/child/leaf", "a/child/leaf"]
+        };
+
+        worktree.validate_mutations(&[]).unwrap();
+        for count in [16, 8192] {
+            let mut paths: Vec<_> = (0..count).map(|i| path(&format!("file-{i}"))).collect();
+            worktree.validate_mutations(&paths).unwrap();
+            for [first, second] in [invalid, [invalid[1], invalid[0]]] {
+                paths[count / 2 + 1] = path(first);
+                paths[count - 1] = path(second);
+                let error = worktree.validate_mutations(&paths).unwrap_err();
+                #[cfg(windows)]
+                assert!(
+                    matches!(error, WorktreePathError::NotMaterializable { path } if path == first)
+                );
+                #[cfg(unix)]
+                assert!(
+                    matches!(error, WorktreePathError::SymlinkAncestor { path, .. } if path == first)
+                );
+            }
+        }
     }
 
     fn cached_object(objects_dir: &Path, bytes: &[u8]) -> Oid {

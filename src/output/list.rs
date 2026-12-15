@@ -125,8 +125,8 @@ pub(super) fn render_full_rows(
     Ok(())
 }
 
-/// Write detail-free path rows from a prefix of `total` paths, such as
-/// [`super::ReportPaths::retained`]. The prefix must cover the visible rows.
+/// Write detail-free rows from a prefix of `total` paths. Callers may select
+/// full output after [`super::ReportPaths`] has already bounded the collection.
 pub(super) fn render_paths(
     output: &mut Output<'_>,
     paths: &[GatPath],
@@ -135,18 +135,14 @@ pub(super) fn render_paths(
     status: rows::ListStatus,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
-    let selection = layout.budget(total).take(total);
-    debug_assert!(
-        paths.len() >= selection.visible,
-        "visible paths must be retained for the renderer"
-    );
     if layout.detail_mode() == DetailMode::Full {
         let columns = ui::FullColumns::default();
         for path in paths {
             columns.path(output, stream, status, path, None)?;
         }
-        return Ok(());
+        return render_omission(output, stream, total - paths.len());
     }
+    let selection = layout.budget(total).take(total);
     let rows = paths
         .iter()
         .map(|path| rows::ListRow::new(status, path.into()));
@@ -173,6 +169,29 @@ pub(super) fn render_omission(
 mod tests {
     use super::*;
     use crate::output::rows::RowDetail;
+
+    #[test]
+    fn full_output_reports_paths_omitted_during_compact_collection() {
+        let mut paths = crate::output::ReportPaths::new(false);
+        for index in 0..25 {
+            paths.push(GatPath::parse_canonical(&format!("{index}.bin")).unwrap());
+        }
+        let text = crate::output::rendered(
+            Stream::Stdout,
+            crate::output::OutputLayout::full(),
+            |output| {
+                render_paths(
+                    output,
+                    paths.retained(),
+                    paths.total(),
+                    Stream::Stdout,
+                    rows::ListStatus::Neutral,
+                )
+            },
+        );
+        assert_eq!(text.matches(".bin").count(), paths.retained().len());
+        assert!(text.contains("5 more rows"), "{text}");
+    }
 
     #[test]
     fn full_output_guidance_requires_actual_shortening_and_appears_once() {

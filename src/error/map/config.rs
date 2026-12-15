@@ -402,20 +402,27 @@ impl From<gat_core::config::ConfigError> for Failure {
                     ]),
                 ))
             }
-            DomainError::MultilineGitIgnorePattern { pattern } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "git.ignore_patterns entries must not contain line breaks",
+            DomainError::GitIgnorePattern(source) => {
+                use gat_core::git_ignore::GitIgnorePatternError;
+                let (message, pattern) = match source {
+                    GitIgnorePatternError::Multiline { pattern } => (
+                        "git.ignore_patterns entries must not contain line breaks",
+                        pattern,
+                    ),
+                    GitIgnorePatternError::Nul { pattern } => (
+                        "git.ignore_patterns entries must not contain NUL bytes",
+                        pattern,
+                    ),
+                    GitIgnorePatternError::Negated { pattern } => (
+                        "git.ignore_patterns does not support negated (`!`) entries",
+                        pattern,
+                    ),
+                };
+                Self::expected(
+                    Diagnostic::new(ErrorCode::InvalidArgumentValue, message)
+                        .with_subject(UserLine::identifier(pattern)),
                 )
-                .with_subject(UserLine::identifier(pattern)),
-            ),
-            DomainError::InvalidGitIgnorePattern { pattern } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "git.ignore_patterns does not support negated (`!`) entries",
-                )
-                .with_subject(UserLine::identifier(pattern)),
-            ),
+            }
             DomainError::InvalidMountGlobPattern {
                 name,
                 field,
@@ -540,13 +547,15 @@ mod tests {
     }
 
     #[test]
-    fn multiline_ignore_pattern_is_reported_without_injecting_output_lines() {
-        let failure = Failure::from(gat_core::config::ConfigError::MultilineGitIgnorePattern {
-            pattern: "*.bin\n!AUDIT-SENTINEL\r".to_owned(),
-        });
-        let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
-        assert!(!diagnostic.subject().unwrap().contains(['\n', '\r']));
+    fn invalid_ignore_patterns_cannot_inject_control_characters() {
+        for pattern in ["*.bin\n!AUDIT-SENTINEL\r", "/*\0.bin"] {
+            let error =
+                gat_core::config::validate_ignore_patterns(vec![pattern.to_owned()]).unwrap_err();
+            let failure = Failure::from(error);
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
+            assert!(!diagnostic.subject().unwrap().contains(['\n', '\r', '\0']));
+        }
     }
 
     #[test]

@@ -1015,7 +1015,6 @@ dependencies = [
  "unicode-width",
  "url",
  "vt100",
- "yaml_serde",
 ]
 
 [[package]]

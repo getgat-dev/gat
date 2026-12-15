@@ -58,6 +58,8 @@ const BATCH_SIZE: usize = 10000;
 struct PendingBatch {
     ops: Vec<StateMutation>,
     removals: Vec<RemovalReceipt>,
+    /// State-only removals have no effect until the ledger commits.
+    forgotten: usize,
 }
 
 impl PendingBatch {
@@ -80,9 +82,17 @@ impl PendingBatch {
 
     /// Records the logical state removal and, when a file was unlinked, the
     /// opaque receipt needed for later ancestor pruning.
-    fn push_remove(&mut self, path: GatPath, resolved: Option<RemovalReceipt>) {
-        if let Some(resolved) = resolved {
-            self.removals.push(resolved);
+    fn push_remove(
+        &mut self,
+        path: GatPath,
+        receipt: Option<RemovalReceipt>,
+        outcome: &mut SyncOutcome,
+    ) {
+        if let Some(receipt) = receipt {
+            outcome.removed += 1;
+            self.removals.push(receipt);
+        } else {
+            self.forgotten += 1;
         }
         self.ops.push(StateMutation::remove_exact(path));
     }
@@ -93,11 +103,17 @@ impl PendingBatch {
     /// empty. Pruning runs *after* the state commit: a pruning failure
     /// can only ever leave a harmless empty directory behind, never make
     /// materialized state claim a removed file is still present.
-    fn flush(&mut self, store: &mut StateStore, worktree: WorktreeClient<'_>) -> Result<()> {
+    fn flush(
+        &mut self,
+        store: &mut StateStore,
+        worktree: WorktreeClient<'_>,
+        outcome: &mut SyncOutcome,
+    ) -> Result<()> {
         if self.ops.is_empty() {
             return Ok(());
         }
         store.apply_batch(&self.ops)?;
+        outcome.removed += std::mem::take(&mut self.forgotten);
         self.ops.clear();
         if !self.removals.is_empty() {
             let removed = std::mem::take(&mut self.removals);
@@ -398,12 +414,9 @@ impl<'a> ExecutePlanSink<'a> {
         let result = result.and_then(|()| self.release_held(None));
         sort_unresolved(self.outcome);
         match result {
-            Ok(()) => self.pending.flush(self.store, self.worktree),
+            Ok(()) => self.flush_pending(),
             Err(primary) if self.flush_failed => Err(primary),
-            Err(primary) => Err(flush_after_failure(
-                primary,
-                self.pending.flush(self.store, self.worktree),
-            )),
+            Err(primary) => Err(flush_after_failure(primary, self.flush_pending())),
         }
     }
 }
@@ -427,13 +440,9 @@ impl ExecutePlanSink<'_> {
                 // A file already gone, or replaced by a directory, yields no
                 // pruning receipt and is left in place.
                 let receipt = self.worktree.remove(&path)?;
-                self.pending.push_remove(path, receipt);
-                self.outcome.removed += 1;
+                self.pending.push_remove(path, receipt, self.outcome);
             }
-            SyncAction::Forget(path) => {
-                self.pending.push_remove(path, None);
-                self.outcome.removed += 1;
-            }
+            SyncAction::Forget(path) => self.pending.push_remove(path, None, self.outcome),
             SyncAction::Unresolved(unresolved) => record_unresolved(self.outcome, unresolved),
         }
         Ok(())
@@ -494,7 +503,7 @@ impl ExecutePlanSink<'_> {
     }
 
     fn flush_pending(&mut self) -> Result<()> {
-        let result = self.pending.flush(self.store, self.worktree);
+        let result = self.pending.flush(self.store, self.worktree, self.outcome);
         self.flush_failed = result.is_err();
         result
     }
@@ -1289,21 +1298,23 @@ mod tests {
     fn confine_rejects_traversal_for_remove() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
+        let victim = tempfile::NamedTempFile::new_in(tmp.path().parent().unwrap())
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(&victim, b"preserve").unwrap();
+        let name = victim.file_name().unwrap().to_str().unwrap();
 
         // Bypass the `GatPath` boundary by writing the row directly; opening
         // the store first creates the schema.
         drop(gat_io::StateStore::open(repo.layout()).unwrap());
         gat_io::state_test_support::insert_raw_materialized_row(
             &tmp.path().join(".gat/state/state.sqlite3"),
-            "../evil",
+            &format!("../{name}"),
             &[0xaau8; 32],
         );
 
         // An empty desired lock makes the planted row a removal candidate.
         repo.publish_lock_fixture(&Lock::default()).unwrap();
-
-        let victim = tmp.path().parent().unwrap().join("evil");
-        std::fs::write(&victim, b"XXXXX").unwrap();
 
         let result = sync(
             &repo,
@@ -1322,11 +1333,7 @@ mod tests {
             &SyncErrorKind::State(StateFailureKind::Corrupt),
             "invalid persisted traversal must fail closed as corrupt state"
         );
-        // The file outside the worktree must be untouched.
-        assert!(
-            victim.exists(),
-            "file outside the worktree must not be removed"
-        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
     }
 
     #[test]
@@ -1361,6 +1368,38 @@ mod tests {
             !outside.path().join("out.bin").exists(),
             "sync must not write outside the repository via symlinked parent"
         );
+    }
+
+    #[test]
+    fn a_failed_flush_counts_only_removals_that_changed_the_worktree() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let present = track(&repo, "a.bin", b"present");
+        let missing = track(&repo, "b.bin", b"missing");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
+
+        // A read-only connection makes the batch fail after the unlink.
+        let mut store = StateStore::open_if_exists(repo.layout()).unwrap().unwrap();
+        let cache = repo.resolved_cache_root().unwrap().open_client();
+        let mut outcome = SyncOutcome::default();
+        let error = ExecutePlanSink::new(
+            &repo,
+            &cache,
+            &Default::default(),
+            &mut store,
+            false,
+            &mut outcome,
+        )
+        .run(|sink| {
+            sink.action(SyncAction::Remove(present.path))?;
+            sink.action(SyncAction::Forget(missing.path))
+        })
+        .unwrap_err();
+        assert!(matches!(error.kind(), SyncErrorKind::State(_)));
+        assert!(!tmp.path().join("a.bin").exists());
+        assert_eq!(materialized_paths(&repo), ["a.bin", "b.bin"]);
+        assert_eq!(outcome.removed, 1);
     }
 
     #[test]

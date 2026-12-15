@@ -46,7 +46,7 @@ pub enum RemoveError {
     #[error(transparent)]
     PathPolicy(#[from] PathPolicyError),
     #[error(transparent)]
-    RepositoryMutation(#[from] Box<RepositoryMutationError>),
+    RepositoryMutation(Box<RepositoryMutationError>),
     #[error("working-tree cleanup failed after publishing removals")]
     Cleanup(#[source] Box<WorktreeRemoveError>),
     #[error("materialized ownership cleanup failed after publishing removals")]
@@ -93,9 +93,7 @@ pub fn remove(
                         GatSubpath::Path(path) => path,
                     };
                     // A tracked literal wins over the pattern it also spells.
-                    let glob = if spec.has_wildcard()
-                        && !desired.desired_any_subtree(path).map_err(Box::new)?
-                    {
+                    let glob = if spec.has_wildcard() && !desired.desired_any_subtree(path)? {
                         spec.wildcard()?
                     } else {
                         None
@@ -114,24 +112,22 @@ pub fn remove(
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
                 let mut first_owned_match: Option<(usize, OwnershipError)> = None;
                 let scopes = selectors.iter().map(RemoveSelector::desired_scope);
-                desired
-                    .resolve_removals(scopes, |path| {
-                        // Rows arrive in path order, but errors use selector
-                        // order first. Only earlier selectors can replace it.
-                        let end = first_owned_match
-                            .as_ref()
-                            .map_or(selectors.len(), |(first, _)| *first);
-                        let Some(index) = matcher.first_match(path, end) else {
-                            return false;
-                        };
-                        if let Err(error) = assert_root_owned(&policy, path) {
-                            first_owned_match = Some((index, error));
-                            return false;
-                        }
-                        removed_by_arg[index].push(path.clone());
-                        true
-                    })
-                    .map_err(Box::new)?;
+                desired.resolve_removals(scopes, |path| {
+                    // Rows arrive in path order, but errors use selector
+                    // order first. Only earlier selectors can replace it.
+                    let end = first_owned_match
+                        .as_ref()
+                        .map_or(selectors.len(), |(first, _)| *first);
+                    let Some(index) = matcher.first_match(path, end) else {
+                        return false;
+                    };
+                    if let Err(error) = assert_root_owned(&policy, path) {
+                        first_owned_match = Some((index, error));
+                        return false;
+                    }
+                    removed_by_arg[index].push(path.clone());
+                    true
+                })?;
                 if let Some((_, error)) = first_owned_match {
                     return Err(error.into());
                 }
@@ -140,9 +136,7 @@ pub fn remove(
                     // an argument without paths may still have matched some.
                     let matched = !removed_by_arg[index].is_empty()
                         || match selector {
-                            RemoveSelector::Prefix(path) => {
-                                desired.desired_any_subtree(path).map_err(Box::new)?
-                            }
+                            RemoveSelector::Prefix(path) => desired.desired_any_subtree(path)?,
                             RemoveSelector::Root | RemoveSelector::Glob(_) => removed_by_arg
                                 .iter()
                                 .flatten()
@@ -156,7 +150,7 @@ pub fn remove(
                 }
                 let plan = RemovalPlan::new(selectors, removed_by_arg);
                 if !request.cached {
-                    validate_deletion_paths(repo, &plan.paths)?;
+                    validate_mutation_paths(repo, &plan.paths)?;
                 }
                 Ok(plan)
             },
@@ -168,7 +162,7 @@ pub fn remove(
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| {
                 let (exact, prefixes) = plan.publication();
-                desired.publish_removals(exact, prefixes).map_err(Box::new)
+                desired.publish_removals(exact, prefixes)
             },
         )?;
         if !request.cached {
@@ -193,9 +187,7 @@ pub fn remove(
                         source: Box::new(source),
                     }
                 })?;
-                desired
-                    .reconcile_gitignore(published, &[])
-                    .map_err(Box::new)?;
+                desired.reconcile_gitignore(published, &[])?;
                 Ok(())
             },
         )?;
@@ -204,10 +196,6 @@ pub fn remove(
             cached: request.cached,
         })
     })
-}
-
-fn validate_deletion_paths(repo: &Repository, entries: &[GatPath]) -> Result<()> {
-    validate_mutation_paths(repo, entries).map_err(Into::into)
 }
 
 struct RemovalPlan {
@@ -401,50 +389,6 @@ mod tests {
                 }
             }
             selectors.rotate_left(1);
-        }
-    }
-
-    #[test]
-    fn deletion_validation_preserves_input_order() {
-        let temp = tempfile::tempdir().unwrap();
-        // Native drive prefixes fail before filesystem I/O; elsewhere a
-        // symlinked ancestor is the portable way to make a path invalid.
-        #[cfg(windows)]
-        let invalid = ["Z:/child/leaf", "A:/child/leaf"];
-        #[cfg(not(windows))]
-        let invalid = {
-            let outside = tempfile::tempdir().unwrap();
-            for link in ["a", "z"] {
-                std::os::unix::fs::symlink(outside.path(), temp.path().join(link)).unwrap();
-            }
-            ["z/child/leaf", "a/child/leaf"]
-        };
-        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .repository_at(temp.path().to_path_buf());
-        assert!(validate_deletion_paths(&repo, &[]).is_ok());
-        for count in [16, 8192] {
-            let mut paths = (0..count)
-                .map(|i| GatPath::normalize(format!("file-{i}")).unwrap())
-                .collect::<Vec<_>>();
-            assert!(validate_deletion_paths(&repo, &paths).is_ok());
-            for [first, second] in [invalid, [invalid[1], invalid[0]]] {
-                paths[count / 2 + 1] = GatPath::parse_canonical(first).unwrap();
-                paths[count - 1] = GatPath::parse_canonical(second).unwrap();
-                let error = validate_deletion_paths(&repo, &paths).unwrap_err();
-                #[cfg(windows)]
-                assert!(matches!(
-                    error,
-                    RemoveError::Path(WorktreePathError::NotMaterializable { path })
-                        if path == first
-                ));
-                #[cfg(not(windows))]
-                assert!(matches!(
-                    error,
-                    RemoveError::Path(WorktreePathError::SymlinkAncestor { path, .. })
-                        if path == first
-                ));
-            }
         }
     }
 }

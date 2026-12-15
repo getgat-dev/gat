@@ -120,17 +120,9 @@ pub enum ConfigError {
     #[error("lock.shard_levels `{levels}` exceeds the maximum of {max}")]
     ShardLevelsExceedsMaximum { levels: u8, max: u8 },
 
-    /// A `git.ignore_patterns` entry is negated (`!`-prefixed), which
-    /// the managed `.gitignore` block does not take.
-    #[error(
-        "git.ignore_patterns entry `{pattern}` is negated (`!`); negated patterns are not \
-         supported"
-    )]
-    InvalidGitIgnorePattern { pattern: String },
-
-    /// Each ignore-pattern value must represent exactly one line.
-    #[error("git.ignore_patterns entry `{pattern}` contains a line break")]
-    MultilineGitIgnorePattern { pattern: String },
+    /// One configured Git ignore pattern is invalid.
+    #[error(transparent)]
+    GitIgnorePattern(#[from] crate::git_ignore::GitIgnorePatternError),
 
     /// A named mount's `include`/`exclude` (loaded from a `gat.yaml`) has
     /// an invalid glob pattern.
@@ -146,24 +138,6 @@ pub enum ConfigError {
     /// The requested remote name is not defined in `remotes:`.
     #[error("no remote named `{name}`")]
     UnknownRemote { name: String },
-}
-
-/// Bridges [`crate::git_ignore::GitIgnorePatternError`] into this
-/// module's own [`ConfigError`], so `?` at call sites that already
-/// return `Result<_, ConfigError>` (e.g. [`validate_ignore_patterns`])
-/// converts automatically without every caller needing its own explicit
-/// match.
-impl From<crate::git_ignore::GitIgnorePatternError> for ConfigError {
-    fn from(err: crate::git_ignore::GitIgnorePatternError) -> Self {
-        match err {
-            crate::git_ignore::GitIgnorePatternError::Negated { pattern } => {
-                Self::InvalidGitIgnorePattern { pattern }
-            }
-            crate::git_ignore::GitIgnorePatternError::Multiline { pattern } => {
-                Self::MultilineGitIgnorePattern { pattern }
-            }
-        }
-    }
 }
 
 /// One step in a [`ConfigKeyPath`]: a mapping key or a list index.
@@ -1084,8 +1058,8 @@ pub struct GitConfig {
     /// Ordered list of Git-ignore patterns Gat always writes, verbatim,
     /// at the top of its managed `.gitignore` block, e.g. `*.safetensors`
     /// or `/artifacts/**/*.bin`. Interpreted with `.gitignore` semantics,
-    /// not Gat-glob semantics. Line breaks and negated (`!`-prefixed)
-    /// patterns are rejected. A tracked path one of them covers needs no
+    /// not Gat-glob semantics. NULs, line breaks and negated
+    /// (`!`-prefixed) patterns are rejected. A tracked path one of them covers needs no
     /// rule of its own. `None` means unset in this layer (inherit from a
     /// lower-priority layer); `Some(vec![])` is an explicit empty override
     /// -- see [`crate::settings::SettingsLayer`].
@@ -1099,18 +1073,19 @@ impl GitConfig {
     }
 }
 
-/// Validates the values given to `gat config git.ignore_patterns <pattern>
-/// [<pattern>...]`: rejects line breaks and negated (`!`-prefixed) patterns,
-/// since Gat's managed `.gitignore` block only subtracts paths from
-/// `git status`, never adds them back. Returns the typed patterns, so the caller stores them
-/// without re-parsing.
+/// Parse the ordered values of `git.ignore_patterns`.
+///
+/// # Errors
+///
+/// Returns the first pattern containing a line break, a NUL or a leading `!`.
 pub fn validate_ignore_patterns(
     patterns: Vec<String>,
 ) -> std::result::Result<Vec<crate::git_ignore::GitIgnorePattern>, ConfigError> {
-    Ok(patterns
+    patterns
         .into_iter()
         .map(crate::git_ignore::GitIgnorePattern::parse)
-        .collect::<std::result::Result<Vec<_>, _>>()?)
+        .collect::<Result<_, _>>()
+        .map_err(Into::into)
 }
 
 /// Named mounts (`mounts:` in `gat.yaml`), keyed by a stable mount
@@ -1735,7 +1710,7 @@ mod tests {
         let err = validate_ignore_patterns(vec!["!keep.txt".to_string()]).unwrap_err();
         assert!(matches!(
             err,
-            ConfigError::InvalidGitIgnorePattern { pattern } if pattern == "!keep.txt"
+            ConfigError::GitIgnorePattern(crate::git_ignore::GitIgnorePatternError::Negated { pattern }) if pattern == "!keep.txt"
         ));
         assert!(validate_ignore_patterns(vec!["/data/".to_string()]).is_ok());
     }

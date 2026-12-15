@@ -51,33 +51,22 @@ pub fn repair_with_operation(
         return RepairOutcome::default();
     }
 
-    // Work is per OID, attempted for its first path. Progress counts every
-    // original path entry, so entry counts exist only when it is shown.
-    let entries = progress.is_enabled().then(|| {
-        let mut entries = HashMap::<Oid, u64>::new();
-        for (_, oid) in request.corrupted {
-            *entries.entry(*oid).or_insert(0) += 1;
-        }
-        entries
-    });
-    let mut seen = HashSet::new();
     let mut errors = HashMap::new();
     let mut routes = TransferRoutes::new(request.remote);
     let mut objects = Vec::new();
-    for (path, oid) in request.corrupted {
-        if !seen.insert(*oid) {
-            continue;
-        }
-        let count = entries.as_ref().map_or(1, |entries| entries[oid]);
+    for (path, oid, count) in distinct_objects(request.corrupted, progress.is_enabled()) {
         match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
-            Ok(remote) => objects.push(RepairObject::new(*oid, path.clone(), remote, count)),
+            Ok(remote) => objects.push(RepairObject::new(oid, path.clone(), remote, count)),
             Err(error) => {
                 progress.inc(count);
-                errors.insert(*oid, Arc::new(error));
+                errors.insert(oid, Arc::new(error));
             }
         }
     }
-    for gat_engine::RepairResult { oid, result } in repair(operation, &objects, progress) {
+    let results = repair(operation, &objects, progress);
+    // Release representative paths before expanding failures to all paths.
+    drop(objects);
+    for gat_engine::RepairResult { oid, result } in results {
         if let Err(error) = result {
             errors.insert(oid, Arc::new(error.into()));
         }
@@ -106,4 +95,28 @@ pub fn repair_with_operation(
         repaired: request.corrupted.len() - failures.len(),
         failures,
     }
+}
+
+/// Yield the first path for each object in input order. With progress enabled
+/// the per-object counts double as the deduplication set. Both modes release
+/// their table before the transfers start.
+fn distinct_objects(
+    corrupted: &[(GatPath, Oid)],
+    count_entries: bool,
+) -> impl Iterator<Item = (&GatPath, Oid, u64)> {
+    let mut remaining = count_entries.then(|| {
+        let mut counts = HashMap::new();
+        for (_, oid) in corrupted {
+            *counts.entry(oid).or_insert(0) += 1;
+        }
+        counts
+    });
+    let mut seen = HashSet::new();
+    corrupted.iter().filter_map(move |(path, oid)| {
+        let count = match &mut remaining {
+            Some(counts) => counts.remove(oid),
+            None => seen.insert(oid).then_some(1),
+        }?;
+        Some((path, *oid, count))
+    })
 }

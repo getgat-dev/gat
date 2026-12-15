@@ -34,7 +34,7 @@ pub enum MoveError {
     #[error(transparent)]
     PathPolicy(#[from] PathPolicyError),
     #[error(transparent)]
-    RepositoryMutation(#[from] Box<RepositoryMutationError>),
+    RepositoryMutation(Box<RepositoryMutationError>),
     #[error("`{path}` is not tracked by gat")]
     SourceNotTracked { path: GatPath },
     #[error("`{dst}` is already tracked by gat; use `gat mv --force {src} {dst}` to replace it")]
@@ -109,8 +109,7 @@ pub fn move_path(
             |task| -> Result<_> {
                 task.set_activity(ProgressActivity::MatchingSourcePath);
                 let prepared = desired
-                    .prepare_move(&src, &dst)
-                    .map_err(Box::new)?
+                    .prepare_move(&src, &dst)?
                     .ok_or_else(|| MoveError::SourceNotTracked { path: src.clone() })?;
                 prepared
                     .source_paths()

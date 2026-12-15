@@ -48,8 +48,6 @@ pub(crate) enum DesiredSpan<'a> {
     /// Exactly `scope` plus everything nested under it (`scope/...`),
     /// resolved as an exact point plus a descendant range (see [`descendant_range`]).
     Scope(&'a GatPath),
-    /// An inclusive interval in path order.
-    Between(GatPath, GatPath),
     /// Exactly the named paths (chunked `IN (...)` lookups, never a scan).
     Exact(Vec<&'a str>),
     /// One coalesced union of disjoint lexical ranges and exact points.
@@ -95,11 +93,21 @@ struct LexicalRange {
 pub enum DesiredWalk {
     /// With the next path.
     Next,
-    /// With the next path that is not below this directory.
+    /// Skip the rest of an ancestor directory. A path that is not a
+    /// strict ancestor of the current entry has no effect.
     SkipBelow(GatPath),
 }
 
 impl DesiredWalk {
+    // Both cursors must move strictly forward. Seeking to an unrelated
+    // prefix could either revisit the current row or lose unrelated rows.
+    fn skipped_ancestor(self, path: &GatPath) -> Option<GatPath> {
+        match self {
+            Self::SkipBelow(dir) if path != &dir && path.is_or_under(&dir) => Some(dir),
+            _ => None,
+        }
+    }
+
     /// Walk the paths of a loaded `lock` in their order, passing over what
     /// `visit` skips. [`StateStore::walk_desired_paths`] is the same walk
     /// over the store, which never reads what is skipped.
@@ -109,7 +117,7 @@ impl DesiredWalk {
     ) -> std::result::Result<(), E> {
         let mut entries = lock.entries.iter().peekable();
         while let Some(entry) = entries.next() {
-            if let Self::SkipBelow(directory) = visit(&entry.path)? {
+            if let Some(directory) = visit(&entry.path)?.skipped_ancestor(&entry.path) {
                 while entries
                     .next_if(|entry| entry.path.is_or_under(&directory))
                     .is_some()
@@ -155,15 +163,6 @@ impl<'a> DesiredQuery<'a> {
         match scope {
             Some(scope) => Self::scope(scope),
             None => Self::all(),
-        }
-    }
-
-    /// Own the two bounds so discovery can move the sorted paths into its
-    /// output while the cursor is open.
-    pub(super) fn between(first: &GatPath, last: &GatPath) -> Self {
-        Self {
-            span: DesiredSpan::Between(first.clone(), last.clone()),
-            residual: None,
         }
     }
 
@@ -422,7 +421,7 @@ pub struct DesiredRows<'a> {
 
 enum RowSource<'a> {
     Empty,
-    /// A single prepared statement's live result set (`All`/`Scope`/`Between`).
+    /// A single prepared statement's live result set (`All`/`Scope`).
     Range(rusqlite::Rows<'a>),
     /// A chunked exact lookup: `SQLite`'s bind-variable limit forces more
     /// than one statement past [`sql_chunk_size`] paths, and a `rusqlite::Rows`
@@ -709,13 +708,6 @@ where
             statement = prepare(DESIRED_SCOPE_SQL)?;
             RowSource::range(&mut statement, (scope.as_str(), lower, upper))?
         }
-        DesiredSpan::Between(first, last) => {
-            statement = prepare(
-                "SELECT path, desired_oid FROM state
-                WHERE desired_oid IS NOT NULL AND path BETWEEN ?1 AND ?2 ORDER BY path",
-            )?;
-            RowSource::range(&mut statement, (first.as_str(), last.as_str()))?
-        }
     };
     f(DesiredRows {
         source,
@@ -826,7 +818,7 @@ impl StateStore {
                     .map_err(E::from)?;
                 let mut paths = super::DesiredPaths { rows };
                 while let Some(path) = paths.next().map_err(E::from)? {
-                    if let DesiredWalk::SkipBelow(directory) = visit(&path)? {
+                    if let Some(directory) = visit(&path)?.skipped_ancestor(&path) {
                         lower = descendant_range(directory.as_str()).1;
                         continue 'seek;
                     }
@@ -1303,6 +1295,33 @@ mod tests {
             })
             .unwrap();
         visited
+    }
+
+    #[test]
+    fn both_cursors_ignore_skips_outside_the_current_subtree() {
+        let paths = ["a", "a.txt", "a/b", "b", "c"];
+        let (_tmp, store) = store_with(&paths);
+        let lock = gat_core::lock::Lock {
+            entries: paths.iter().map(|name| entry(name, 1)).collect(),
+        };
+        for from_store in [false, true] {
+            let mut visited = Vec::new();
+            let mut visit = |path: &GatPath| -> Result<DesiredWalk> {
+                assert!(visited.len() < paths.len(), "cursor went backwards");
+                visited.push(path.to_string());
+                Ok(DesiredWalk::SkipBelow(gp(match path.as_str() {
+                    "a" => "a",
+                    "a.txt" => "c",
+                    _ => "0",
+                })))
+            };
+            if from_store {
+                store.walk_desired_paths(&mut visit).unwrap();
+            } else {
+                DesiredWalk::over_lock(&lock, &mut visit).unwrap();
+            }
+            assert_eq!(visited, paths);
+        }
     }
 
     #[test]

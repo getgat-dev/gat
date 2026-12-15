@@ -157,7 +157,7 @@ pub struct SyncOptions {
     /// Overwrite/remove locally modified gat-managed files instead of
     /// leaving them as conflicts.
     pub force: bool,
-    /// Plan only; never touch disk, `.gitignore`, or the materialized state.
+    /// Preview changes without applying them to the worktree or ledger.
     pub dry_run: bool,
     /// Validation and rematerialization policy, resolved before execution.
     /// A rebuilt materialized ledger can still require runtime validation.
@@ -408,6 +408,8 @@ impl Obstruction {
 pub struct SyncOutcome {
     pub materialized: usize,
     pub replaced: usize,
+    /// Managed paths removed by unlinking a file or committing the removal
+    /// of its stale materialized-state row when the file was already gone.
     pub removed: usize,
     /// How many already-correct managed files were (or, under
     /// `--dry-run`, would be) recreated by `--rematerialize`. Distinct
@@ -428,9 +430,8 @@ pub struct SyncOutcome {
     pub dry_run: bool,
     /// How reconciling the managed `.gitignore` block with `gat.lock` went
     /// (or, under `--dry-run`, would go); `None` where
-    /// `git.manage_gitignore` is off. It follows from `gat.lock` alone,
-    /// independent of the unresolved paths above: the block describes what
-    /// Gat manages, not whether every file was materialized.
+    /// `git.manage_gitignore` is off. The block covers the entire lock under
+    /// the current configuration, independent of selection or unresolved paths.
     pub gitignore: Option<gitignore::GitIgnoreStatus>,
 }
 
@@ -586,7 +587,7 @@ fn plan_dry_run(
         })?;
     set_phase(progress, ProgressActivity::PlanningChanges);
     let mut outcome = sink.finish()?;
-    outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock).map_err(Box::new)?;
+    outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock)?;
     Ok(outcome)
 }
 
@@ -691,8 +692,7 @@ fn execute_mutating_sync(
     // The managed `.gitignore` block depends on the whole desired set and
     // `git.ignore_patterns`, never on this run's selection.
     outcome.gitignore =
-        gitignore::reconcile_proven(repo, &mut store.gitignore_state(), snapshot.config(), &[])
-            .map_err(Box::new)?;
+        gitignore::reconcile_proven(repo, &mut store.gitignore_state(), snapshot.config(), &[])?;
     trust_proven_ledger(opts, outcome, &mut store)
 }
 

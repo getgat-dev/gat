@@ -18,7 +18,6 @@ use crate::worktree::{self, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
-use gat_core::oid::Oid;
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -85,15 +84,6 @@ pub enum MaterializationPreparationError {
     Worktree(#[from] WorktreeMutationError),
     #[error("object cache preparation failed")]
     Cache(#[from] CacheError),
-}
-
-/// Failure while discovering add candidates from Git and desired state.
-#[derive(Debug, thiserror::Error)]
-pub enum AddCandidateDiscoveryError {
-    #[error("Git path discovery failed")]
-    Git(#[from] GitDiscoveryError),
-    #[error("desired-state candidate lookup failed")]
-    State(#[from] StateStoreError),
 }
 
 /// An entry paired with the private filesystem proof established for exactly
@@ -181,55 +171,34 @@ impl<'repo> DesiredStateSession<'repo> {
         Ok(self.git()?.is_tracked(path))
     }
 
-    /// Desired entries for exactly `paths`, in path order; a path without a
-    /// desired entry is omitted.
-    pub fn desired_entries_exact<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a GatPath>,
-    ) -> Result<Vec<Entry>, StateStoreError> {
-        self.store.desired_rows(DesiredQuery::exact(paths))
-    }
-
-    /// Split candidates, each paired with its desired OID (`None` when it has
-    /// no desired entry), into entries whose worktree identity is unchanged
-    /// and paths that must be hashed, both in input order. A candidate
-    /// without a desired entry is never looked up.
+    /// Check the desired ID and materialized proof together for just the
+    /// selected paths. Preserve input order for both outputs and failures.
     pub fn partition_reusable(
         &self,
-        candidates: Vec<(GatPath, Option<Oid>)>,
+        candidates: Vec<GatPath>,
         presence: Option<&crate::CachePresence>,
     ) -> Result<(Vec<PreparedMaterialization>, Vec<GatPath>), MaterializationPreparationError> {
-        let desired_paths = candidates
-            .iter()
-            .filter(|(_, desired_oid)| desired_oid.is_some())
-            .map(|(path, _)| path);
-        let materialized = self.store.materialized_rows_for(desired_paths)?;
-        let materialized_by_path = materialized
-            .iter()
-            .map(|row| (&row.path, row))
-            .collect::<HashMap<_, _>>();
+        let reusable = self.store.reuse_candidates(&candidates)?;
+        if reusable.is_empty() {
+            return Ok((Vec::new(), candidates));
+        }
         let results = candidates
             .par_iter()
-            .map(|(path, desired_oid)| {
-                let Some(desired_oid) = desired_oid else {
+            .map(|path| {
+                let Some(candidate) = reusable.get(path) else {
                     return Ok(None);
                 };
-                let row = materialized_by_path.get(path).copied();
-                if row.is_some_and(|row| row.oid != *desired_oid) {
-                    return Ok(None);
-                }
-                let prior_proof = row.and_then(|row| row.proof.as_ref());
                 let Some(identity) = worktree::check_regular_file(
                     self.layout.root_path(),
                     path,
-                    desired_oid,
-                    prior_proof,
+                    &candidate.oid,
+                    candidate.proof.as_ref(),
                 )?
                 else {
                     return Ok(None);
                 };
                 let proof = match identity {
-                    crate::file_state::IdentityCheck::Proven => row.and_then(|row| row.proof),
+                    crate::file_state::IdentityCheck::Proven => candidate.proof,
                     crate::file_state::IdentityCheck::Hashed {
                         matches: true,
                         proof,
@@ -240,11 +209,13 @@ impl<'repo> DesiredStateSession<'repo> {
                         return Ok(None);
                     }
                 };
-                Ok(Some((*desired_oid, proof)))
+                Ok(Some((candidate.oid, proof)))
             })
             .collect::<Vec<Result<_, MaterializationPreparationError>>>();
 
-        let mut cached = if let Some(presence) = presence {
+        // Check shared objects once. Keep only exceptions, then report any
+        // error at the first affected path in the original input order.
+        let mut unavailable = if let Some(presence) = presence {
             let oids: HashSet<_> = results
                 .iter()
                 .filter_map(|result| {
@@ -256,22 +227,25 @@ impl<'repo> DesiredStateSession<'repo> {
                 })
                 .collect();
             oids.into_par_iter()
-                .map(|oid| (oid, presence.inspect_regular(&oid)))
+                .filter_map(|oid| match presence.inspect_regular(&oid) {
+                    Ok(true) => None,
+                    Ok(false) => Some((oid, None)),
+                    Err(error) => Some((oid, Some(error))),
+                })
                 .collect::<HashMap<_, _>>()
         } else {
             HashMap::new()
         };
         let mut reused = Vec::new();
         let mut to_hash = Vec::new();
-        for ((path, _), result) in candidates.into_iter().zip(results) {
+        for (path, result) in candidates.into_iter().zip(results) {
             if let Some((oid, proof)) = result? {
-                if let Some(inspected) = cached.remove(&oid) {
-                    let exists = inspected?;
-                    cached.insert(oid, Ok(exists));
-                    if !exists {
-                        to_hash.push(path);
-                        continue;
+                if let Some(failure) = unavailable.get_mut(&oid) {
+                    if let Some(error) = failure.take() {
+                        return Err(error.into());
                     }
+                    to_hash.push(path);
+                    continue;
                 }
                 let mut entry = PreparedMaterialization::new(Entry { path, oid }, proof);
                 entry.unchanged_desired = true;
@@ -370,40 +344,18 @@ impl<'repo> DesiredStateSession<'repo> {
         }
     }
 
-    /// Only the filesystem walk selects candidates. Match its sorted paths
-    /// against one ordered cursor to reuse existing content IDs without
-    /// inspecting excluded files or directories again.
+    /// Discover eligible files without reading state. The bounded preparation
+    /// batch looks up only paths that survived selection and deduplication.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
-        gatignore: Option<&GatIgnore>,
+        gatignore: &GatIgnore,
         exclusions: &mut Vec<AddExclusion>,
         progress: &gat_core::progress::ProgressHandle,
-    ) -> Result<Vec<(GatPath, Option<Oid>)>, AddCandidateDiscoveryError> {
-        let discovered = self
-            .git()?
-            .discover_files(dir, residual, gatignore, exclusions, progress)?;
-        let (Some(first), Some(last)) = (discovered.first(), discovered.last()) else {
-            return Ok(Vec::new());
-        };
-
-        let query = DesiredQuery::between(first, last);
-        self.store.with_desired_rows(query, move |mut rows| {
-            let mut candidates = Vec::with_capacity(discovered.len());
-            let mut desired = rows.next()?;
-            for path in discovered {
-                while desired.as_ref().is_some_and(|row| row.path < path) {
-                    desired = rows.next()?;
-                }
-                let oid = desired
-                    .as_ref()
-                    .filter(|row| row.path == path)
-                    .map(|row| row.oid);
-                candidates.push((path, oid));
-            }
-            Ok(candidates)
-        })
+    ) -> Result<Vec<GatPath>, GitDiscoveryError> {
+        self.git()?
+            .discover_files(dir, residual, gatignore, exclusions, progress)
     }
 
     pub fn into_mutation(
@@ -742,7 +694,7 @@ impl GitIgnoreState<'_> {
         })
     }
 
-    /// See [`StateStore::record_gitignore_output`].
+    /// Save the input fingerprint, rule count and proof of the published block.
     pub fn record_gitignore_output(
         &mut self,
         fingerprint: [u8; 32],
@@ -983,6 +935,7 @@ mod tests {
     use super::*;
     use crate::lock::{self, LockShardId};
     use crate::state::test_support;
+    use gat_core::oid::Oid;
     use std::collections::BTreeSet;
 
     #[test]
@@ -1285,24 +1238,9 @@ mod tests {
         }
         std::fs::write(temp.path().join("changed"), b"local edits").unwrap();
         let session = DesiredStateSession::open(&layout).unwrap();
-        let looked_up = session
-            .desired_entries_exact(&[gp("looked-up"), gp("new")])
-            .unwrap();
-        assert_eq!(
-            looked_up,
-            [Entry {
-                path: gp("looked-up"),
-                oid
-            }]
-        );
         let (reused, to_hash) = session
             .partition_reusable(
-                vec![
-                    (gp("looked-up"), Some(oid)),
-                    (gp("new"), None),
-                    (gp("known"), Some(oid)),
-                    (gp("changed"), Some(oid)),
-                ],
+                vec![gp("looked-up"), gp("new"), gp("known"), gp("changed")],
                 None,
             )
             .unwrap();
@@ -1365,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reads_only_the_span_of_selected_paths() {
+    fn reuse_reads_only_selected_paths_even_when_their_span_covers_the_whole_lock() {
         let temp = test_support_git::empty_git_repo();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
         let entries = ["a", "m1", "m3", "z"]
@@ -1380,17 +1318,11 @@ mod tests {
             std::fs::write(temp.path().join(name), b"x").unwrap();
         }
         let session = DesiredStateSession::open(&layout).unwrap();
-        for (pattern, expected) in [
-            (
-                "m*",
-                vec![
-                    (gp("m1"), Some(oid('a'))),
-                    (gp("m2"), None),
-                    (gp("m3"), Some(oid('a'))),
-                ],
-            ),
-            ("*3", vec![(gp("m3"), Some(oid('a')))]),
-            ("*2", vec![(gp("m2"), None)]),
+        for (pattern, expected, stored) in [
+            ("m*", vec![gp("m1"), gp("m2"), gp("m3")], 2),
+            ("*3", vec![gp("m3")], 1),
+            ("*2", vec![gp("m2")], 0),
+            ("[az]", vec![gp("a"), gp("z")], 2),
         ] {
             let glob = GatGlobPattern::parse(pattern).unwrap();
             let before = test_support::snapshot();
@@ -1398,18 +1330,17 @@ mod tests {
                 .discover_add_candidates(
                     None,
                     Some(&glob),
-                    None,
+                    &GatIgnore::default(),
                     &mut Vec::new(),
                     &gat_core::progress::ProgressHandle::default(),
                 )
                 .unwrap();
-            let after = test_support::snapshot();
             assert_eq!(candidates, expected);
-            assert_eq!(
-                after.3 - before.3,
-                expected.iter().filter(|(_, oid)| oid.is_some()).count(),
-                "{pattern}"
-            );
+            assert_eq!(test_support::snapshot(), before);
+            session.partition_reusable(candidates, None).unwrap();
+            let after = test_support::snapshot();
+            assert_eq!(after.0 - before.0, 1, "{pattern}");
+            assert_eq!(after.3 - before.3, stored, "{pattern}");
         }
     }
 
@@ -1446,7 +1377,7 @@ mod tests {
             .discover_add_candidates(
                 None,
                 Some(&glob),
-                Some(&ignore),
+                &ignore,
                 &mut exclusions,
                 &gat_core::progress::ProgressHandle::default(),
             )
@@ -1480,13 +1411,13 @@ mod tests {
             .discover_add_candidates(
                 None,
                 None,
-                None,
+                &GatIgnore::default(),
                 &mut exclusions,
                 &gat_core::progress::ProgressHandle::default(),
             )
             .unwrap();
 
-        let paths: Vec<_> = candidates.iter().map(|(path, _)| path.as_str()).collect();
+        let paths: Vec<_> = candidates.iter().map(GatPath::as_str).collect();
         assert_eq!(paths, ["c.bin", "data/a.bin", "more/b.txt"]);
         // `.gitignore` itself is never a candidate, and no news.
         assert!(exclusions.is_empty());
@@ -2074,6 +2005,7 @@ mod tests {
 #[cfg(test)]
 mod add_snapshot_tests {
     use super::*;
+    use gat_core::oid::Oid;
 
     #[test]
     fn multiple_add_windows_publish_one_large_shard_once() {

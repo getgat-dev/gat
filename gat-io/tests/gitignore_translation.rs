@@ -83,8 +83,8 @@ fn every_path_is_ignored_by_its_own_rule_and_no_sibling_is() {
     for path in &paths {
         let rule = GitIgnoreRule::path(path);
         assert!(ignores(&rule, path.as_str()), "{path:?} by {rule:?}");
-        // A line feed is the one character a rule can only approximate.
-        if path.as_str().contains('\n') {
+        // Git cannot spell a line feed or a NUL in a literal rule.
+        if path.as_str().contains(['\n', '\0']) {
             continue;
         }
         for other in &paths {
@@ -99,6 +99,16 @@ fn every_path_is_ignored_by_its_own_rule_and_no_sibling_is() {
             );
         }
     }
+}
+
+#[test]
+fn a_lock_path_with_nul_does_not_truncate_its_git_rule() {
+    let path = GatPath::parse_canonical("data/a\0b.bin").unwrap();
+    let rule = GitIgnoreRule::path(&path);
+    assert_eq!(rule.as_str(), "/data/a?b.bin");
+    assert!(ignores(&rule, path.as_str()));
+    assert!(ignores(&rule, "data/axb.bin"));
+    assert!(!ignores(&rule, "data/a"));
 }
 
 /// NUL termination preserves newlines. An explicit relative path keeps
