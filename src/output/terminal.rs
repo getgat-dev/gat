@@ -428,7 +428,7 @@ fn detail_reserve(available: usize) -> usize {
 
 // Some consoles (including ConPTY) advance by one cell per UTF-16 code
 // unit for a joined emoji or a flag. Keep normal Unicode alignment, but
-// allow for the extra cells before putting a detail against the edge.
+// allow for the extra cells when deciding whether a line fits.
 fn extra_cells(text: &str) -> usize {
     if text.is_ascii() {
         return 0;
@@ -544,10 +544,16 @@ impl RowColumns {
         }
         let status = item.status.styled();
         let (label, inline) = self.place(item);
-        let expand = !self.collisions.is_empty()
+        let collides = !self.collisions.is_empty()
             && self
                 .collisions
                 .contains(collision_key(Cow::Borrowed(&label)).as_ref());
+        // Even a shortened, standalone label can overflow a narrow console.
+        // Wrap its original spelling just as we do for ambiguous previews.
+        let expand = collides
+            || self.total.is_some_and(|width| {
+                !inline && STATUS_PREFIX_COLUMNS + label.width() + extra_cells(&label) > width
+            });
         let mut line = if let Some(width) = self.total
             && expand
         {
@@ -591,7 +597,7 @@ fn append_wrapped(line: &mut String, text: &UserLine, width: usize, indent: usiz
         }
         let mut used = 0;
         for grapheme in placed.body.graphemes(true) {
-            let size = grapheme.width();
+            let size = grapheme.width().max(grapheme.encode_utf16().count());
             if used > 0 && used + size > available {
                 line.push_str(&continuation);
                 used = 0;
@@ -1047,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn joined_emoji_and_flags_do_not_push_details_over_the_right_edge() {
+    fn joined_emoji_and_flags_fit_both_stacked_and_inline_rows() {
         let detail = UserLine::authored("new, cached");
         let long = UserLine::identifier("a-long-path-that-needs-shortening-at-this-width.bin");
         for emoji in ["👩‍👩‍👧‍👦", "👩‍💻", "🇨🇦"] {
@@ -1056,6 +1062,14 @@ mod tests {
                 ListItem::with_metadata(Status::Added, &name, &detail),
                 ListItem::with_metadata(Status::Added, &long, &detail),
             ];
+            for width in 20..=40 {
+                let row = row_text(items.iter().cloned(), Some(width)).next().unwrap();
+                for line in plain(&row).lines() {
+                    // This fixture contains two double-width BMP characters.
+                    let cells = line.encode_utf16().count() + line.matches(['東', '京']).count();
+                    assert!(cells <= width, "{width}: {line:?}");
+                }
+            }
             let narrow = row_text(items.iter().cloned(), Some(39)).next().unwrap();
             assert_eq!(
                 plain(&narrow),
