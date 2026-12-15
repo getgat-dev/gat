@@ -94,6 +94,10 @@ pub(crate) const RESERVED_ROOT_NAMES: [&str; 6] =
     [".git", ".gat", LOCK, CONFIG, GITIGNORE, GATIGNORE];
 
 impl RepositoryLayout {
+    /// The lock's name at the repository root: a file, or a directory of
+    /// shards.
+    pub const LOCK_NAME: &str = LOCK;
+
     /// The names at the repository root that Gat writes for Git to keep:
     /// its lock, the project config and the two ignore files. The managed
     /// `.gitignore` block closes with a line re-including each.

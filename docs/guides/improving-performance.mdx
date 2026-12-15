@@ -39,6 +39,9 @@ Git already tracks stay tracked, and anything new you want in Git needs
 shards (`!/gat.lock/**`), `gat.yaml`, `.gitignore`, and `.gatignore`. These keep
 Gat's files visible to Git even when an earlier rule matches them.
 
+Gat rewrites the block, so edits inside it are lost; a comment at its top says
+so. To ignore patterns of your own there, set `git.ignore_patterns`.
+
 Gat v0.1.0 moves managed rules from `.git/info/exclude` to `.gitignore`.
 When upgrading from v0.0.15 or earlier, follow these steps.
 

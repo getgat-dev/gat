@@ -30,7 +30,12 @@ use gat_core::progress::{
 /// one line each. Spelled out in full to pin what Gat writes.
 pub fn managed_gitignore(rules: &str) -> String {
     format!(
-        "# >>> gat >>>\n{rules}!/gat.lock\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n!/gat.lock/**\n# <<< gat <<<\n"
+        "# >>> gat >>>\n\
+         # Managed by Gat: edits are overwritten. Configure git.ignore_patterns to add patterns.\n\
+         {rules}\
+         # Keep Gat's own files in Git.\n\
+         !/gat.lock\n!/gat.lock/**\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n\
+         # <<< gat <<<\n"
     )
 }
 

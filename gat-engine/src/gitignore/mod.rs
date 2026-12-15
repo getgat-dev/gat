@@ -1,15 +1,15 @@
 //! Gat's managed block in the repository's root `.gitignore`: the rules
 //! that keep every Gat-tracked path out of Git.
 //!
-//! The block opens with the configured `git.ignore_patterns`, verbatim, and
-//! continues with the rules [`Reconciliation`] settles on: every tracked path
+//! The block opens with a comment telling a reader that Gat owns it, then
+//! the configured `git.ignore_patterns`, verbatim, and continues with the rules [`Reconciliation`] settles on: every tracked path
 //! those patterns leave uncovered is covered by a rule, and no rule covers
 //! nothing. Sync and every mutation run that same reconciliation; a
 //! mutation only adds the rules it proposes for what it just tracked.
 //! Everything outside the block's marker lines belongs to the user.
 //!
-//! The block closes by re-including what Gat itself commits, so that no
-//! line before them hides those files from Git: not a broad rule of the
+//! The block closes by re-including what Gat itself commits, under a
+//! comment saying so, so that no line before them hides those files from Git: not a broad rule of the
 //! block, such as the root's `/*` that `gat add .` proposes, nor a line of
 //! the user's above it.
 //!
@@ -29,6 +29,12 @@ mod reconciliation;
 pub use error::GitIgnoreError;
 use error::Result;
 use reconciliation::Reconciliation;
+
+/// Opens every block: whose it is, and where a reader's own patterns go.
+const HEADER: &str =
+    "# Managed by Gat: edits are overwritten. Configure git.ignore_patterns to add patterns.\n";
+/// Introduces the lines closing every block.
+const KEEP_HEADER: &str = "# Keep Gat's own files in Git.\n";
 
 /// Whether a reconciliation changed `.gitignore`, and how many rules Gat
 /// now manages there, for a `uv sync`-style status line after a command.
@@ -65,7 +71,7 @@ impl<'cfg> BlockConfig<'cfg> {
     /// (see [`gat_io::StateStore::desired_fingerprint`]).
     fn fingerprint(&self, desired_fingerprint: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gat-gitignore-v3\0");
+        hasher.update(b"gat-gitignore-v1\0");
         hasher.update(desired_fingerprint);
         // Either text can contain NUL, so lengths frame both lists.
         hasher.update(&(self.pinned.len() as u64).to_le_bytes());
@@ -81,15 +87,15 @@ impl<'cfg> BlockConfig<'cfg> {
         *hasher.finalize().as_bytes()
     }
 
-    /// The block's body: the pinned patterns, verbatim and in their order,
-    /// then `rules`, then the lines keeping Gat's own committed files in
+    /// The block's body: [`HEADER`], the pinned patterns, verbatim and in
+    /// their order, then `rules`, then the lines keeping Gat's own committed files in
     /// Git's sight whatever was written above them, in the block or before
     /// it. With nothing to ignore there is no body, and so no block.
     fn render(&self, rules: &[GitIgnoreRule<'_>]) -> String {
         if self.pinned.is_empty() && rules.is_empty() {
             return String::new();
         }
-        let mut body = String::new();
+        let mut body = String::from(HEADER);
         for pattern in self.pinned {
             // A configured comment must not become a block delimiter.
             if matches!(pattern.as_str(), BEGIN | END) {
@@ -102,13 +108,19 @@ impl<'cfg> BlockConfig<'cfg> {
             body.push_str(rule.as_str());
             body.push('\n');
         }
+        body.push_str(KEEP_HEADER);
         for name in RepositoryLayout::COMMITTED_ROOT_NAMES {
             body.push_str("!/");
             body.push_str(name);
             body.push('\n');
+            if name == RepositoryLayout::LOCK_NAME {
+                // Reopening the directory alone leaves shards subject to
+                // globs like /**/*.tsv.
+                body.push_str("!/");
+                body.push_str(name);
+                body.push_str("/**\n");
+            }
         }
-        // Reopening the directory alone leaves shards subject to globs like /**/*.tsv.
-        body.push_str("!/gat.lock/**\n");
         body
     }
 
@@ -364,14 +376,19 @@ mod tests {
         gat_io::RepositoryLayout::at(root.to_path_buf()).gitignore_path()
     }
 
-    /// The lines closing every block, which keep Gat's own files in Git.
-    const KEPT: &str = "!/gat.lock\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n!/gat.lock/**\n";
+    /// The comment opening every block, spelled out to pin what Gat writes.
+    const HEADER: &str =
+        "# Managed by Gat: edits are overwritten. Configure git.ignore_patterns to add patterns.\n";
 
-    /// What the managed block ignores: its body up to the closing [`KEPT`]
-    /// lines. `None` when `.gitignore` holds no block.
+    /// The lines closing every block, which keep Gat's own files in Git.
+    const KEPT: &str = "# Keep Gat's own files in Git.\n!/gat.lock\n!/gat.lock/**\n!/gat.yaml\n!/.gitignore\n!/.gatignore\n";
+
+    /// What the managed block ignores: its body between the opening
+    /// [`HEADER`] and the closing [`KEPT`] lines. `None` when `.gitignore` holds no block.
     fn block(root: &Path) -> Option<String> {
         let text = std::fs::read_to_string(gitignore(root)).ok()?;
         let body = managed_block::extract_body(&text)?;
+        let body = body.strip_prefix(HEADER).expect("header");
         Some(body.strip_suffix(KEPT).expect("kept lines").to_owned())
     }
 
@@ -415,7 +432,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
-            format!("*.lock\n{BEGIN}\n/a.bin\n{KEPT}{END}\n")
+            format!("*.lock\n{BEGIN}\n{HEADER}/a.bin\n{KEPT}{END}\n")
         );
     }
 
@@ -678,7 +695,8 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "# my own rule\r\n*.log\r\n{BEGIN}\r\n/big.bin\r\n/more.bin\r\n{}{END}\r\n",
+                "# my own rule\r\n*.log\r\n{BEGIN}\r\n{}/big.bin\r\n/more.bin\r\n{}{END}\r\n",
+                HEADER.replace('\n', "\r\n"),
                 KEPT.replace('\n', "\r\n")
             )
         );
@@ -846,7 +864,7 @@ mod tests {
         let text = std::fs::read_to_string(gitignore(tmp.path())).unwrap();
         assert_eq!(
             text,
-            format!("{BEGIN}\n/a.bin\n/b.bin\n{KEPT}{END}\n# concurrent edit\n")
+            format!("{BEGIN}\n{HEADER}/a.bin\n/b.bin\n{KEPT}{END}\n# concurrent edit\n")
         );
     }
 
@@ -858,7 +876,7 @@ mod tests {
         repo.publish_lock_fixture(&lock).unwrap();
         let path = gitignore(tmp.path());
         std::fs::write(&path, format!("{BEGIN}\n/stale.bin\n{END}\n")).unwrap();
-        let repaired = format!("{BEGIN}\n/current.bin\n{KEPT}{END}\n");
+        let repaired = format!("{BEGIN}\n{HEADER}/current.bin\n{KEPT}{END}\n");
         let replacement = repaired.clone();
         hooks::set_before_revalidate(move |path| std::fs::write(path, &replacement).unwrap());
         let result = clean(&repo);
