@@ -174,19 +174,24 @@ fn default_advice<Name: AsRef<str>>(
     }
 }
 
-// Keep the marker in the detail column so it survives even when the name
-// must be shortened. A literal name containing the marker stays distinct.
-fn resource_row(name: &str, is_default: bool, detail: UserLine) -> rows::ListRow {
-    let detail = if is_default {
-        UserLine::compose([UserLine::authored("[default] · "), detail])
-    } else {
-        detail
-    };
-    rows::ListRow::with_metadata(
-        rows::ListStatus::Neutral,
-        UserLine::quoted(name),
-        RowDetail::message(detail),
-    )
+fn resource_row(
+    name: &str,
+    is_default: bool,
+    mut detail: UserLine,
+    columns: Option<usize>,
+) -> rows::ListRow {
+    let mut label = UserLine::quoted(name);
+    if is_default {
+        // A long URL can stack independently of the default it describes.
+        // Move the marker to the detail only if the name would lose space.
+        let marked = UserLine::compose([label.clone(), UserLine::authored(" [default]")]);
+        if ui::label_fits(columns, &marked) {
+            label = marked;
+        } else {
+            detail = UserLine::compose([UserLine::authored("[default] · "), detail]);
+        }
+    }
+    rows::ListRow::with_metadata(rows::ListStatus::Neutral, label, RowDetail::message(detail))
 }
 
 /// A change is confirmed on stderr. The report on stdout describes the
@@ -347,8 +352,7 @@ pub(super) fn render_selection(
             records,
             undefined_default,
         } => {
-            let full = output.layout(Stream::Stdout).detail_mode()
-                == crate::output::layout::DetailMode::Full;
+            let columns = output.layout(Stream::Stdout).columns();
             resource_list(
                 output,
                 "Selections",
@@ -358,7 +362,8 @@ pub(super) fn render_selection(
                     resource_row(
                         record.name.as_str(),
                         record.is_default,
-                        selection_summary(record, full),
+                        selection_summary(record, columns.is_none()),
+                        columns,
                     )
                 },
                 None,
@@ -500,26 +505,30 @@ pub(super) fn render_remote(
         gat_command::RemoteOutcome::List {
             records,
             undefined_default,
-        } => resource_list(
-            output,
-            "Remotes",
-            records,
-            |record| record.is_default,
-            |record| {
-                let display_url = crate::redaction::render_remote_template(&record.url);
-                resource_row(
-                    record.name.as_str(),
-                    record.is_default,
-                    UserLine::redacted_url(&display_url),
-                )
-            },
-            None,
-            default_advice(
-                undefined_default.as_ref(),
-                "gat remote add <name> <url>",
-                "gat remote default --unset",
-            ),
-        )?,
+        } => {
+            let columns = output.layout(Stream::Stdout).columns();
+            resource_list(
+                output,
+                "Remotes",
+                records,
+                |record| record.is_default,
+                |record| {
+                    let display_url = crate::redaction::render_remote_template(&record.url);
+                    resource_row(
+                        record.name.as_str(),
+                        record.is_default,
+                        UserLine::redacted_url(&display_url),
+                        columns,
+                    )
+                },
+                None,
+                default_advice(
+                    undefined_default.as_ref(),
+                    "gat remote add <name> <url>",
+                    "gat remote default --unset",
+                ),
+            )?;
+        }
         gat_command::RemoteOutcome::Added { name, url }
         | gat_command::RemoteOutcome::Updated { name, url, .. } => {
             let display_url = crate::redaction::render_remote_template(url);
@@ -1037,7 +1046,7 @@ mod tests {
             "s3://bucket/{}?secret_access_key=NEVER_DISPLAY",
             "segment/".repeat(16)
         );
-        for width in [20, 39, 40, 80, 120, 200] {
+        for width in [20, 21, 39, 40, 80, 120, 200] {
             for full in [false, true] {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
@@ -1063,6 +1072,11 @@ mod tests {
                 assert!(!text.contains("NEVER_DISPLAY"));
                 assert!(text.contains("\"origin\""), "{text}");
                 assert!(text.contains("[default]"), "{text}");
+                assert_eq!(
+                    text.contains("\"origin\" [default]"),
+                    full || width >= 21,
+                    "{text}"
+                );
                 let compact: String = text.split_whitespace().collect();
                 assert!(compact.contains(&"segment/".repeat(16)));
                 if !full {

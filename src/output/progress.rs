@@ -177,9 +177,11 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 /// indicatif itself computes remaining width and truncates the message
 /// to fit -- this module performs no terminal-width math of its own.
 fn style_for(class: RenderClass) -> ProgressStyle {
+    // Keep motion neutral. Indicatif's color policy can override NO_COLOR
+    // when the shell also forces color, unlike the durable output streams.
     let template = match class {
-        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}",
-        RenderClass::OpenEndedItems => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
+        RenderClass::Indeterminate => "{spinner} {wide_msg}",
+        RenderClass::OpenEndedItems => "{spinner} {pos} {prefix} · {wide_msg}",
         RenderClass::DeterminateItems => "{pos}/{len} {prefix} · {wide_msg}",
     };
     ProgressStyle::with_template(template).expect("static progress templates are valid")

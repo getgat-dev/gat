@@ -1,6 +1,6 @@
 mod process_interrupts;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use gat::cli::Cli;
 use gat::error::Failure;
 use gat::output::error as error_output;
@@ -93,8 +93,31 @@ fn output_result(result: Result<(), output::WriteFailure>) -> Result<(), Process
     }
 }
 
+/// Clap lays out help during parsing. Pin it to the destination so another
+/// terminal or a shell's COLUMNS cannot change redirected output.
+fn parse_cli(output: &output::Output<'_>) -> Result<Cli, clap::Error> {
+    let stdout = output.prose_width(output::Stream::Stdout);
+    let stderr = output.prose_width(output::Stream::Stderr);
+    let parse = |width| {
+        let mut command = Cli::command().term_width(width);
+        let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
+        Cli::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+    };
+    match parse(stdout) {
+        // Only implicit help for a missing command goes to stderr.
+        Err(error)
+            if stdout != stderr
+                && error.kind()
+                    == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand =>
+        {
+            parse(stderr)
+        }
+        result => result,
+    }
+}
+
 fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
-    let cli = Cli::try_parse().map_err(ProcessFailure::Usage)?;
+    let cli = parse_cli(output).map_err(ProcessFailure::Usage)?;
     let invocation = Invocation::capture_process().map_err(Failure::from)?;
     // opendal auto-registers enabled services (S3/Azblob/Fs/...) via a
     // ctor at load time; call this explicitly too so `Operator::from_uri`

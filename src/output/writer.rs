@@ -76,7 +76,9 @@ impl<'a> Output<'a> {
         self.layouts[stream as usize]
     }
 
-    pub(crate) fn prose_width(&self, stream: Stream) -> usize {
+    /// Width for help and paragraphs on this destination, including when redirected.
+    #[must_use]
+    pub fn prose_width(&self, stream: Stream) -> usize {
         self.layout(stream).prose_width()
     }
 

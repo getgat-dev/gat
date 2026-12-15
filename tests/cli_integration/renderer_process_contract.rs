@@ -153,28 +153,136 @@ fn stderr_failure_has_no_recursive_or_stdout_fallback() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn broken_output_pipes_preserve_success_and_failure_exit_codes() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
     let repo = init_repo();
     let outside = tempfile::tempdir().unwrap();
-    for (dir, stderr, code) in [(repo.path(), false, 0), (outside.path(), true, 1)] {
-        let (reader, writer) = UnixStream::pair().unwrap();
+    for (dir, args, code) in [
+        (repo.path(), "status", 0),
+        (outside.path(), "status", 1),
+        (outside.path(), "add", 2),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let mut command = output_command(dir, &["status"]);
-        let destination = std::process::Stdio::from(OwnedFd::from(writer));
-        if stderr {
-            command.stderr(destination);
+        let mut command = output_command(dir, &[args]);
+        if code == 0 {
+            command.stdout(writer);
         } else {
-            command.stdout(destination);
+            command.stderr(writer);
         }
         let out = command.output().unwrap();
         assert_eq!(out.status.code(), Some(code));
         assert!(out.stdout.is_empty());
         assert!(out.stderr.is_empty());
     }
+}
+
+#[test]
+fn redirected_help_uses_the_same_width_regardless_of_shell_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["status", "--help"][..], 0),
+        (&["help", "route"], 0),
+        (&["selection"], 2),
+    ] {
+        let run = |width| {
+            let result = output_command(dir.path(), args)
+                .env("COLUMNS", width)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(code));
+            let (help, other) = if code == 0 {
+                (result.stdout, result.stderr)
+            } else {
+                (result.stderr, result.stdout)
+            };
+            assert!(other.is_empty());
+            assert!(String::from_utf8_lossy(&help).contains("Usage: gat"));
+            help
+        };
+        assert_eq!(run("39"), run("100"), "{args:?}");
+    }
+}
+
+/// Give only stderr a terminal. Clap, the progress reporter and durable
+/// output should each respect the destination they actually write to.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn narrow_terminal_on_stderr_leaves_stdout_alone_and_honors_no_color() {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::{Errno, FdFlags, fcntl_setfd};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+    use std::io::Read;
+    use unicode_width::UnicodeWidthStr;
+
+    let repo = init_repo();
+    let run = |args: &[&str]| {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let terminal = open(
+            ptsname(&master, Vec::new()).unwrap(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        tcsetwinsize(
+            &terminal,
+            Winsize {
+                ws_row: 80,
+                ws_col: 39,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Err(error) = std::fs::File::from(master).read_to_end(&mut bytes) {
+                // Linux signals the last terminal close with EIO.
+                assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
+            }
+            String::from_utf8(bytes).unwrap()
+        });
+        let out = output_command(repo.path(), args)
+            .env("TERM", "xterm-256color")
+            .env("CLICOLOR_FORCE", "1")
+            .stderr(terminal)
+            .output()
+            .unwrap();
+        (out, reader.join().unwrap())
+    };
+
+    let (help, messages) = run(&["status", "--help"]);
+    assert_ok(&help, "explicit help");
+    assert!(messages.is_empty());
+    let redirected = output_command(repo.path(), &["status", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.stdout, redirected.stdout);
+
+    let (missing, usage) = run(&["selection"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stdout.is_empty());
+    assert!(usage.contains("Usage: gat selection"), "{usage}");
+    assert!(usage.lines().all(|line| line.width() <= 39), "{usage}");
+
+    repo.write("data.bin", "data");
+    let (added, progress) = run(&["add", "data.bin"]);
+    assert_ok(&added, "add with progress");
+    // Cursor controls are expected. Color and style escapes are not.
+    assert!(!progress.is_empty(), "expected progress on the terminal");
+    assert!(
+        !progress.split("\x1b[").skip(1).any(|sequence| sequence
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+            .starts_with('m')),
+        "{progress:?}"
+    );
+    let (listed, quiet) = run(&["status", "--no-progress"]);
+    assert_ok(&listed, "status without progress");
+    assert!(quiet.is_empty(), "{quiet:?}");
 }
 
 #[cfg(target_os = "linux")]

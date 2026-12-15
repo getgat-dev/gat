@@ -22,6 +22,7 @@ pub use crate::output::rows::ListStatus as Status;
 use crate::output::{Output, Stream, WriteFailure};
 use anstyle::{AnsiColor, Style};
 use std::borrow::Cow;
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -406,8 +407,35 @@ struct RowColumns {
 const STATUS_PREFIX_COLUMNS: usize = 3;
 const COLUMN_GAP: usize = 2;
 
+/// Whether the label can stand on its own without any shortening.
+pub(super) fn label_fits(columns: Option<usize>, label: &UserLine) -> bool {
+    columns.is_none_or(|width| STATUS_PREFIX_COLUMNS + label.as_str().width() <= width)
+}
+
+/// Filesystems can supply composed or decomposed names. Compare their visible
+/// forms only for collision detection, keeping the original spelling for output.
+fn collision_key(label: Cow<'_, str>) -> Cow<'_, str> {
+    if label.is_ascii() {
+        label
+    } else {
+        Cow::Owned(label.nfc().collect())
+    }
+}
+
 fn detail_reserve(available: usize) -> usize {
     (available / 3).min(super::layout::RESERVED_METADATA_COLUMNS)
+}
+
+// Some consoles (including ConPTY) advance by one cell per UTF-16 code
+// unit for a joined emoji or a flag. Keep normal Unicode alignment, but
+// allow for the extra cells before putting a detail against the edge.
+fn extra_cells(text: &str) -> usize {
+    if text.is_ascii() {
+        return 0;
+    }
+    text.graphemes(true)
+        .map(|g| g.encode_utf16().count().saturating_sub(g.width()))
+        .sum()
 }
 
 /// Stack a detail before shortening a name. When the name must already be
@@ -465,7 +493,7 @@ impl RowColumns {
             for item in items {
                 let name = item.path.as_str();
                 let (shown, _) = layout.place(&item);
-                let entry = seen.entry(shown);
+                let entry = seen.entry(collision_key(shown));
                 if let std::collections::btree_map::Entry::Occupied(previous) = &entry
                     && *previous.get() != name
                 {
@@ -485,19 +513,24 @@ impl RowColumns {
         };
         let available = width.saturating_sub(STATUS_PREFIX_COLUMNS);
         let size = name.width();
-        let inline = item.metadata.is_some_and(|text| {
-            let detail = text.as_str().width();
-            !text.as_str().is_empty()
-                && self.label + COLUMN_GAP + detail <= available
+        if let Some(detail) = item
+            .metadata
+            .map(UserLine::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let detail_width = detail.width();
+            let used = self.label + COLUMN_GAP + detail_width;
+            if used <= available
                 && (size <= self.label
-                    || (size > available && inline_candidate(available, size, detail)))
-        });
-        let shown = if size <= available {
-            Cow::Borrowed(name)
-        } else {
-            middle_elide(name, if inline { self.label } else { available })
-        };
-        (shown, inline)
+                    || (size > available && inline_candidate(available, size, detail_width)))
+            {
+                let shown = middle_elide(name, self.label);
+                if used + extra_cells(&shown) + extra_cells(detail) <= available {
+                    return (shown, true);
+                }
+            }
+        }
+        (middle_elide(name, available), false)
     }
 
     fn render(&self, item: &ListItem<'_>) -> RenderedRow {
@@ -511,7 +544,10 @@ impl RowColumns {
         }
         let status = item.status.styled();
         let (label, inline) = self.place(item);
-        let expand = self.collisions.contains(label.as_ref());
+        let expand = !self.collisions.is_empty()
+            && self
+                .collisions
+                .contains(collision_key(Cow::Borrowed(&label)).as_ref());
         let mut line = if let Some(width) = self.total
             && expand
         {
@@ -940,6 +976,22 @@ mod tests {
     }
 
     #[test]
+    fn canonically_equivalent_previews_expand_in_their_original_spelling() {
+        let names = [
+            "é-long-prefix-A-same.bin",
+            "e\u{301}-long-prefix-B-same.bin",
+        ]
+        .map(UserLine::identifier);
+        let items = names
+            .iter()
+            .map(|name| ListItem::new(Status::Neutral, name));
+        for (row, name) in row_text(items, Some(12)).zip(&names) {
+            let text = plain(&row);
+            assert_eq!(text.split_whitespace().collect::<String>(), name.as_str());
+        }
+    }
+
+    #[test]
     fn colliding_wide_names_wrap_even_next_to_the_status_marker() {
         let names = ["日本語", "日本画"].map(UserLine::identifier);
         for width in 4..=9 {
@@ -992,6 +1044,26 @@ mod tests {
         }
         assert_eq!(middle_elide("e\u{301}abcdef", 5), "e\u{301}...f");
         assert_eq!(middle_elide("👩‍💻abcdef", 7), "👩‍💻...ef");
+    }
+
+    #[test]
+    fn joined_emoji_and_flags_do_not_push_details_over_the_right_edge() {
+        let detail = UserLine::authored("new, cached");
+        let long = UserLine::identifier("a-long-path-that-needs-shortening-at-this-width.bin");
+        for emoji in ["👩‍👩‍👧‍👦", "👩‍💻", "🇨🇦"] {
+            let name = UserLine::identifier(&format!("東京/two words {emoji}.bin"));
+            let items = [
+                ListItem::with_metadata(Status::Added, &name, &detail),
+                ListItem::with_metadata(Status::Added, &long, &detail),
+            ];
+            let narrow = row_text(items.iter().cloned(), Some(39)).next().unwrap();
+            assert_eq!(
+                plain(&narrow),
+                format!("A  {}\n     new, cached", name.as_str())
+            );
+            let wide = row_text(items.into_iter(), Some(80)).next().unwrap();
+            assert!(!wide.contains('\n'));
+        }
     }
 
     #[test]
