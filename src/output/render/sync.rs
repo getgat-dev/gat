@@ -3,7 +3,7 @@
 use super::{render_scope_note, render_shallow_caution};
 use crate::error::map::problem;
 use crate::output::layout::DetailMode;
-use crate::output::list::{render_full_paths, render_selected_rows};
+use crate::output::list::{render_full_rows, render_selected_rows};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
 use crate::output::sync_summary::{change_summary, completed_summary};
 use crate::output::terminal as ui;
@@ -230,7 +230,8 @@ fn render_groups<'a, const N: usize>(
     output.section(Stream::Stderr);
     let layout = output.layout(Stream::Stderr);
     if layout.detail_mode() == DetailMode::Full {
-        return render_full_paths(output, Stream::Stderr, paths, groups.into_iter().flatten());
+        let widths = paths.map(ui::path_width);
+        return render_full_rows(output, Stream::Stderr, widths, groups.into_iter().flatten());
     }
     let selection = layout.budget(total).take(total);
     let mut examples = Vec::new();
@@ -266,16 +267,10 @@ mod tests {
     }
 
     fn styled(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut output = Output::new(&mut stdout, &mut stderr);
-        output.set_layouts(
-            OutputLayout::default(),
-            OutputLayout::bounded(width).with_full_output(full),
-        );
-        render(&mut output, report, command).unwrap();
-        assert!(stdout.is_empty());
-        String::from_utf8(stderr).unwrap()
+        let layout = OutputLayout::bounded(width).with_full_output(full);
+        crate::output::rendered(Stream::Stderr, layout, |output| {
+            render(output, report, command)
+        })
     }
 
     fn text(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {

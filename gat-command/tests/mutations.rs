@@ -316,7 +316,7 @@ fn directory_coverage_respects_component_boundaries_and_root() {
 }
 
 #[test]
-fn add_reports_ignored_entries_with_bounded_sorted_samples() {
+fn add_counts_ignored_entries_without_entering_pruned_directories() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join(".gatignore"), "*.bin\nblocked/\n").unwrap();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
@@ -340,14 +340,6 @@ fn add_reports_ignored_entries_with_bounded_sorted_samples() {
         .unwrap();
     assert_eq!(ignored.files, 20);
     assert_eq!(ignored.directories, 1);
-    assert_eq!(
-        ignored
-            .samples
-            .iter()
-            .map(gat_core::lexical_path::GatPath::as_str)
-            .collect::<Vec<_>>(),
-        ["00.bin", "01.bin", "02.bin"]
-    );
 }
 
 #[test]
@@ -597,7 +589,6 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
             .unwrap();
         assert_eq!(ignored.files, 0);
         assert_eq!(ignored.directories, 1);
-        assert_eq!(ignored.samples, vec![GatPath::normalize("da").unwrap()]);
     }
 }
 
@@ -649,7 +640,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         let removed = remove(
             &repo,
             RemoveRequest {
-                paths: ["single", "branch/a", "branch", "*.log", "single", "absent"]
+                paths: ["single", "branch/a", "branch", "*.log", "single", "match.*"]
                     .iter()
                     .map(spec)
                     .collect(),

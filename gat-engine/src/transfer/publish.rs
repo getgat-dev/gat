@@ -98,14 +98,15 @@ pub enum PublishError {
 ///
 /// [`Self::publish`] consumes the publisher and hands it back while the
 /// pipeline runs. On the first failure the pipeline stops admitting, drains
-/// every started request and returns the failure of the lowest input index,
-/// independent of completion order and of the in-flight limit; the publisher
-/// is gone, so nothing can be admitted or finished afterward. Otherwise call
+/// every started request, retires every completed obligation and returns the
+/// failure of the lowest input index, independent of completion order and of
+/// the in-flight limit; the publisher is gone, so nothing can be admitted or
+/// finished afterward. Otherwise call
 /// [`Self::finish`] once the walk ends, even when the walk itself failed, so
 /// an earlier object's failure takes precedence and nothing is abandoned.
-pub struct Publisher<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Publish>);
+pub struct Publisher<'op>(Pipeline<'op, PublishObject, Publish>);
 
-impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
+impl<'op> Publisher<'op> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
         Self(Pipeline::new(services, progress))
     }
@@ -125,8 +126,8 @@ impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
     /// request drained.
     pub fn publish(
         mut self,
-        obligation: T,
-        retired: &mut impl FnMut(T, PublishStatus),
+        obligation: PublishObject,
+        retired: &mut impl FnMut(PublishObject, PublishStatus),
     ) -> Result<Self, PublishError> {
         self.0.admit(obligation, retired)?;
         Ok(self)
@@ -138,7 +139,7 @@ impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
     /// Returns the lowest-index failure, or cancellation.
     pub fn finish(
         mut self,
-        retired: &mut impl FnMut(T, PublishStatus),
+        retired: &mut impl FnMut(PublishObject, PublishStatus),
     ) -> Result<(), PublishError> {
         self.0.conclude(retired)
     }
@@ -744,7 +745,8 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         }
         self.advance(retired, self.services.limits.transfer.in_flight.get() - 1);
         if self.stopping() {
-            return Err(self.stop(retired));
+            self.drain(retired);
+            return Err(self.stopped(retired));
         }
         Ok(())
     }
@@ -779,9 +781,10 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         self.state.error.is_set() || self.services.remote_executor.is_cancelled()
     }
 
-    /// Drains a stopping pipeline and returns why it stopped.
-    fn stop(&mut self, retired: &mut impl FnMut(T, M::Status)) -> M::Error {
-        self.drain(retired);
+    /// Reports what a drained, stopping pipeline completed, including work
+    /// behind the failed obligation, and returns why it stopped.
+    fn stopped(&mut self, retired: &mut impl FnMut(T, M::Status)) -> M::Error {
+        self.state.in_flight.abandon(retired);
         self.state.error.take_or(M::cancelled)
     }
 
@@ -796,7 +799,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn conclude(&mut self, retired: &mut impl FnMut(T, M::Status)) -> Result<(), M::Error> {
         self.drain(retired);
         if self.stopping() {
-            return Err(self.state.error.take_or(M::cancelled));
+            return Err(self.stopped(retired));
         }
         assert_eq!(
             self.state.in_flight.len(),
@@ -1668,8 +1671,8 @@ mod tests {
     }
 
     /// Every order in which four presence checks can complete, two of them
-    /// failing, reports the lowest failing index and retires exactly the
-    /// obligations before it, whichever failure or success arrives first.
+    /// failing, reports the lowest failing index, retires only what precedes
+    /// it while running, and retires the later completion once it stops.
     #[test]
     fn presence_failures_report_the_lowest_index_in_every_completion_order() {
         let outcomes = [Some(true), None, Some(false), None];
@@ -1700,12 +1703,14 @@ mod tests {
                 }
                 assert_eq!(error_index(pipeline), Some(1), "order {order:?}");
                 assert_eq!(*retired, [(0, true)], "order {order:?}");
-                let mut late =
-                    |_: PublishObject, _: bool| panic!("nothing retires after a failure");
+                let mut record = |object: PublishObject, present| {
+                    retired.push((object.oid.as_bytes()[0], present));
+                };
                 assert!(matches!(
-                    pipeline.conclude(&mut late),
+                    pipeline.conclude(&mut record),
                     Err(RemotePresenceError::PresenceCheck { .. })
                 ));
+                assert_eq!(*retired, [(0, true), (2, false)], "order {order:?}");
             });
         }
     }

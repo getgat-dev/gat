@@ -62,6 +62,22 @@ pub enum ConfigPath {
 }
 
 impl ConfigPath {
+    /// The documented field a dotted `key` addresses, if any. A named entry
+    /// can contain dots, so its name is everything between the section and
+    /// the final field.
+    #[must_use]
+    pub fn parse(key: &str) -> Option<Self> {
+        let (namespace, rest) = key.split_once('.')?;
+        let path = match rest.rsplit_once('.') {
+            Some(("", _)) => return None,
+            Some((name, field)) => {
+                crate::config::ConfigKeyPath::from_keys([namespace, name, field])
+            }
+            None => crate::config::ConfigKeyPath::from_keys([namespace, rest]),
+        };
+        path.field_spec().map(|spec| spec.path)
+    }
+
     #[must_use]
     pub const fn canonical(self) -> &'static str {
         match self {

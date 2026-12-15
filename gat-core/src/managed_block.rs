@@ -119,6 +119,13 @@ pub fn extract_body(existing: &str) -> Option<&str> {
     Marked::find(existing).map(|marked| marked.body)
 }
 
+/// The text ahead of the block [`extract_body`] reads; all of it where there
+/// is no complete block.
+#[must_use]
+pub fn preceding(existing: &str) -> &str {
+    Marked::find(existing).map_or(existing, |marked| marked.before)
+}
+
 /// What to do with a file so that it holds a wanted block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {

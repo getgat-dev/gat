@@ -69,17 +69,23 @@ pub enum RouteOutcome {
         default_remote: Option<super::RemoteDefault>,
     },
     Added {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         path: GatPath,
         remote: RemoteName,
     },
     Updated {
-        changed: bool,
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         path: GatPath,
         remote: RemoteName,
+        changed: bool,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         revealed: Option<ConfigScope>,
     },
@@ -158,7 +164,12 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 },
             );
             edit.commit(&layers, &cfg, scope)?;
-            Ok(RouteOutcome::Added { name, path, remote })
+            Ok(RouteOutcome::Added {
+                scope,
+                name,
+                path,
+                remote,
+            })
         }
         RouteRequest::Update {
             name,
@@ -184,8 +195,6 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 .by_name
                 .get_mut(&name)
                 .ok_or_else(|| RouteError::NotFound { name: name.clone() })?;
-            let changed = path.as_ref().is_some_and(|new| new != &route.path)
-                || remote.as_ref().is_some_and(|new| new != &route.remote);
             if let Some(path) = path {
                 route.path = path;
             }
@@ -193,12 +202,9 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 route.remote = remote;
             }
             let RouteConfig { path, remote } = route.clone();
-            if changed {
-                edit.commit(&layers, &cfg, scope)?;
-            } else {
-                repo.validate_config_candidate(&layers, &cfg, scope)?;
-            }
+            let changed = edit.commit(&layers, &cfg, scope)?;
             Ok(RouteOutcome::Updated {
+                scope,
                 name,
                 path,
                 remote,
@@ -221,6 +227,7 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             }
             edit.commit(&layers, &cfg, scope)?;
             Ok(RouteOutcome::Removed {
+                scope,
                 revealed: super::resource::revealed_scope(&layers, scope, |c| {
                     c.routes.by_name.contains_key(&name)
                 }),

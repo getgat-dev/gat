@@ -51,6 +51,20 @@ pub fn sync_unresolved(
     if paths.is_empty() {
         return Ok(first);
     }
+    match retry(operation, opts, &paths, progress, &mut first) {
+        Ok(()) => Ok(first),
+        Err(error) => Err(error.after(first)),
+    }
+}
+
+/// Decides `paths` again, adding the work to `outcome`.
+fn retry(
+    operation: &mut crate::operation::Operation<'_>,
+    opts: &SyncOptions,
+    paths: &[GatPath],
+    progress: Option<&ProgressHandle>,
+    outcome: &mut SyncOutcome,
+) -> Result<()> {
     let mut guard = operation.mutate()?;
     let mut store = super::open_revalidated_store(&guard, progress)?;
 
@@ -59,34 +73,17 @@ pub fn sync_unresolved(
     let policy = opts.policy.for_ledger(store.validation_required());
 
     set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-    let retried = super::execute_plan(repo, snapshot, session, opts.force, |cache, sink| {
-        plan::plan_paths_into_sink(repo, cache, &store, &paths, policy, merge_window, sink)
-    })?;
-    let outcome = merged(first, retried);
-    super::trust_proven_ledger(opts, &outcome, &mut store)?;
-    Ok(outcome)
-}
-
-/// One outcome for a pass and the retry of its missing and corrupted paths.
-fn merged(first: SyncOutcome, retried: SyncOutcome) -> SyncOutcome {
-    let mut conflicts = first.conflicts;
-    conflicts.extend(retried.conflicts);
-    conflicts.sort_unstable();
-    let mut obstructed = first.obstructed;
-    obstructed.extend(retried.obstructed);
-    obstructed.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    SyncOutcome {
-        materialized: first.materialized + retried.materialized,
-        replaced: first.replaced + retried.replaced,
-        removed: first.removed + retried.removed,
-        rematerialized: first.rematerialized + retried.rematerialized,
-        conflicts,
-        obstructed,
-        missing: retried.missing,
-        corrupted: retried.corrupted,
-        dry_run: false,
-        gitignore: first.gitignore,
-    }
+    super::execute_plan(
+        repo,
+        snapshot,
+        session,
+        opts.force,
+        outcome,
+        |cache, sink| {
+            plan::plan_paths_into_sink(repo, cache, &store, paths, policy, merge_window, sink)
+        },
+    )?;
+    super::trust_proven_ledger(opts, outcome, &mut store)
 }
 
 #[cfg(test)]

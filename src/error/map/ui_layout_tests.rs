@@ -85,7 +85,7 @@ fn unknown_resources_point_to_complete_lists() {
     ] {
         let text = render(&failure, 39, false);
         assert!(
-            text.starts_with(&format!("✗ error: Unknown {kind} `lost`\n")),
+            text.starts_with(&format!("✗ error: Unknown {kind}: `lost`\n")),
             "{text}"
         );
         assert!(text.contains(&format!("`gat {kind} list -o`")), "{text}");
@@ -121,9 +121,9 @@ fn duplicate_and_reserved_names_follow_the_same_resource_grammar() {
             "selection",
         ),
     ] {
-        let text = render(&failure, 40, false);
+        let text = render(&failure, 60, false);
         assert!(
-            text.starts_with(&format!("✗ error: Duplicate {kind} name `test`\n")),
+            text.starts_with(&format!("✗ error: Duplicate {kind} name: `test`\n")),
             "{text}"
         );
     }
@@ -133,7 +133,7 @@ fn duplicate_and_reserved_names_follow_the_same_resource_grammar() {
         Failure::from(gat_core::config::ConfigError::ReservedRouteName),
     ] {
         let text = render(&failure, 40, false);
-        assert!(text.starts_with("✗ error: Reserved route name `*`\n"));
+        assert!(text.starts_with("✗ error: Reserved route name: `*`\n"));
         assert!(text.contains("default remote"));
     }
 }

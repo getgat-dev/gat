@@ -180,10 +180,7 @@ fn maintenance_reports_earlier_changes_when_git_fails() {
     assert_eq!(clean.status.code(), Some(1));
     assert!(clean.stdout.is_empty());
     let text = stderr(&clean);
-    assert!(
-        text.contains("Could not maintain Git integration"),
-        "{text}"
-    );
+    assert!(text.contains(".gitignore is not a regular file"), "{text}");
     for kind in ["temporary", "cached"] {
         assert_eq!(
             text.matches(&format!("Already removed 1 {kind} object."))
@@ -201,10 +198,7 @@ fn maintenance_reports_earlier_changes_when_git_fails() {
         let out = gat(dir, &["system", action, "all"]);
         let text = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains("Could not maintain Git integration"),
-            "{text}"
-        );
+        assert!(text.contains(".gitignore is not a regular file"), "{text}");
         assert_eq!(
             text.contains("State metadata was rebuilt"),
             action == "repair",

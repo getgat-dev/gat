@@ -20,15 +20,16 @@ use gat_command::{
 use std::sync::Arc;
 
 /// Authors the CLI-facing summary for [`DbUnreadableReason`], retaining
-/// the engine's opaque diagnostic as a private technical source.
+/// the engine's opaque diagnostic as a private technical source. State and
+/// cache databases share these reasons, so the caller names the database.
 #[must_use]
 pub fn db_unreadable_problem(reason: DbUnreadableReason) -> UserProblem {
     match reason {
         DbUnreadableReason::NotARegularFile => {
-            UserProblem::new("expected a cache metadata file, found a directory")
+            UserProblem::new("the metadata path is not a regular file")
         }
         DbUnreadableReason::OpenFailed(err) => {
-            UserProblem::with_source("could not open the cache metadata file", err)
+            UserProblem::with_source("could not open the metadata file", err)
         }
         DbUnreadableReason::SchemaVersionUnreadable(err) => {
             UserProblem::with_source("could not read the metadata format version", err)

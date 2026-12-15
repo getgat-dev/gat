@@ -77,9 +77,9 @@ impl GatIgnore {
     /// Whether a rule matches the entry `path` itself. This decides for a
     /// walk that never descends into an ignored directory.
     #[must_use]
-    pub fn matches(&self, path: &GatPath, directory: bool) -> bool {
+    pub(crate) fn matches(&self, path: &str, directory: bool) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|matcher| matcher.matches(path.as_str(), directory))
+            .is_some_and(|matcher| matcher.matches(path, directory))
     }
 }

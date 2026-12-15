@@ -29,6 +29,9 @@ pub struct RemoveOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoveError {
+    /// An argument selects no tracked file. Nothing was removed.
+    #[error("`{path}` matches no tracked files")]
+    NoMatch { path: GatSubpath },
     #[error(transparent)]
     MountOwned(#[from] OwnershipError),
     #[error(transparent)]
@@ -131,6 +134,25 @@ pub fn remove(
                 if let Some((_, error)) = first_owned_match {
                     return Err(error.into());
                 }
+                for (index, selector) in selectors.iter().enumerate() {
+                    // Overlapping arguments credit each path to the first, so
+                    // an argument without paths may still have matched some.
+                    let matched = !removed_by_arg[index].is_empty()
+                        || match selector {
+                            RemoveSelector::Prefix(path) => {
+                                desired.desired_any_subtree(path).map_err(Box::new)?
+                            }
+                            RemoveSelector::Root | RemoveSelector::Glob(_) => removed_by_arg
+                                .iter()
+                                .flatten()
+                                .any(|path| selector.matches(path)),
+                        };
+                    if !matched {
+                        return Err(RemoveError::NoMatch {
+                            path: request.paths[index].path().clone(),
+                        });
+                    }
+                }
                 let plan = RemovalPlan::new(selectors, removed_by_arg);
                 if !request.cached {
                     validate_deletion_paths(repo, &plan.paths)?;
@@ -139,12 +161,6 @@ pub fn remove(
             },
         )?;
 
-        if plan.paths.is_empty() {
-            return Ok(RemoveOutcome {
-                paths: Vec::new(),
-                cached: request.cached,
-            });
-        }
         let removed = &plan.paths;
         with_progress(
             progress,

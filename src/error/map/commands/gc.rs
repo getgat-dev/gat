@@ -79,7 +79,7 @@ impl From<GcError> for Failure {
             GcEngineError::RemoteDeletionRequiresUnsafe { name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "Deleting objects requires `--unsafe` for remote",
+                    "Deleting remote objects requires `--unsafe`",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
                 .with_hint(

@@ -20,13 +20,21 @@ fn row_items(
 /// Count domain rows before projecting the selected prefix. A cloneable
 /// iterator supports both slices and filters without duplicating eligibility
 /// policy. Cloning and counting must not perform presentation work.
+///
+/// A full report streams instead: `aligned` first gives the label width of
+/// each row that has a detail to align, then rows are projected one by one.
 pub(super) fn render_projected_rows<T>(
     output: &mut Output<'_>,
     source: impl Iterator<Item = T> + Clone,
     stream: Stream,
+    aligned: impl FnMut(T) -> Option<usize>,
     project: impl FnMut(T) -> rows::ListRow,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
+    if layout.detail_mode() == DetailMode::Full {
+        let widths = source.clone().filter_map(aligned);
+        return render_full_rows(output, stream, widths, source.map(project));
+    }
     let total = source.clone().count();
     let selection = layout.budget(total).take(total);
     render_selected_rows(output, source.map(project), stream, selection)
@@ -101,27 +109,16 @@ impl ListSummary {
     }
 }
 
-/// Stream a full report without collecting projected rows. Only the paths
-/// with adjacent details participate in alignment.
-pub(super) fn render_full_paths<'a>(
+/// Stream a full report without collecting projected rows. `label_widths`
+/// covers the rows with adjacent details, which alone take part in alignment
+/// (see [`ui::path_width`] and [`ui::label_width`]).
+pub(super) fn render_full_rows(
     output: &mut Output<'_>,
     stream: Stream,
-    aligned_paths: impl Iterator<Item = &'a GatPath>,
+    label_widths: impl Iterator<Item = usize>,
     rows: impl Iterator<Item = rows::ListRow>,
 ) -> Result<(), WriteFailure> {
-    render_full_rows(output, stream, aligned_paths, std::iter::empty(), rows)
-}
-
-/// Mixed reports align paths and other labels (e.g. push destinations)
-/// together. Only the current row needs its details formatted.
-pub(super) fn render_full_rows<'a>(
-    output: &mut Output<'_>,
-    stream: Stream,
-    aligned_paths: impl Iterator<Item = &'a GatPath>,
-    other_labels: impl Iterator<Item = UserLine>,
-    rows: impl Iterator<Item = rows::ListRow>,
-) -> Result<(), WriteFailure> {
-    let columns = ui::FullColumns::measure(aligned_paths, other_labels);
+    let columns = ui::FullColumns::measure(label_widths);
     for row in rows {
         columns.row(output, stream, &row)?;
     }
@@ -195,9 +192,13 @@ mod tests {
                 Default::default(),
                 crate::output::OutputLayout::bounded(32).with_full_output(full),
             );
-            render_projected_rows(&mut output, paths.into_iter(), Stream::Stderr, |name| {
-                rows::ListRow::new(rows::ListStatus::Neutral, UserLine::identifier(name))
-            })
+            render_projected_rows(
+                &mut output,
+                paths.into_iter(),
+                Stream::Stderr,
+                |_| None,
+                |name| rows::ListRow::new(rows::ListStatus::Neutral, UserLine::identifier(name)),
+            )
             .unwrap();
             assert!(stdout.is_empty());
             let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
@@ -228,10 +229,16 @@ mod tests {
             let layout = crate::output::OutputLayout::bounded(30);
             output.set_layouts(layout, layout);
             let mut projected = 0;
-            let failure = render_projected_rows(&mut output, [0; 1000].iter(), stream, |_| {
-                projected += 1;
-                rows::ListRow::new(rows::ListStatus::Success, UserLine::authored("file.bin"))
-            })
+            let failure = render_projected_rows(
+                &mut output,
+                [0; 1000].iter(),
+                stream,
+                |_| None,
+                |_| {
+                    projected += 1;
+                    rows::ListRow::new(rows::ListStatus::Success, UserLine::authored("file.bin"))
+                },
+            )
             .unwrap_err();
             assert_eq!(failure.stream, stream);
             assert_eq!(failure.source.kind(), std::io::ErrorKind::BrokenPipe);
@@ -254,10 +261,10 @@ mod tests {
             )
         });
         let mut destination = &mut [][..];
-        let error = render_full_paths(
+        let error = render_full_rows(
             &mut Output::new(&mut destination, &mut Vec::new()),
             Stream::Stdout,
-            std::iter::once(&path),
+            std::iter::once(ui::path_width(&path)),
             rows,
         )
         .unwrap_err();
@@ -279,10 +286,16 @@ mod tests {
                 );
             }
             let mut projected = 0;
-            render_projected_rows(&mut output, source.iter(), Stream::Stdout, |index| {
-                projected += 1;
-                rows::ListRow::new(rows::ListStatus::Success, UserLine::number(*index))
-            })
+            render_projected_rows(
+                &mut output,
+                source.iter(),
+                Stream::Stdout,
+                |_| None,
+                |index| {
+                    projected += 1;
+                    rows::ListRow::new(rows::ListStatus::Success, UserLine::number(*index))
+                },
+            )
             .unwrap();
             assert_eq!(projected, expected);
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
@@ -306,10 +319,16 @@ mod tests {
                 // first row or changing the count used for omission.
                 assert_eq!(source.peek().is_some(), total > 0);
                 let mut projected = Vec::new();
-                render_projected_rows(&mut output, source, Stream::Stdout, |index| {
-                    projected.push(index);
-                    rows::ListRow::new(rows::ListStatus::Added, UserLine::number(index))
-                })
+                render_projected_rows(
+                    &mut output,
+                    source,
+                    Stream::Stdout,
+                    |_| None,
+                    |index| {
+                        projected.push(index);
+                        rows::ListRow::new(rows::ListStatus::Added, UserLine::number(index))
+                    },
+                )
                 .unwrap();
                 let visible = if !full && total > 20 { 19 } else { total };
                 assert_eq!(
@@ -349,6 +368,7 @@ mod tests {
                 &mut output,
                 std::iter::once(row.clone()),
                 Stream::Stdout,
+                |_| None,
                 |row| row,
             )
             .unwrap();

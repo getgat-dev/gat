@@ -85,10 +85,7 @@ impl<'repo> SelectionOperation<'_, 'repo> {
         self.operation
     }
     /// Starts the operation's streaming publication pipeline.
-    pub fn publisher<T: crate::RemotePresenceObligation>(
-        &mut self,
-        progress: crate::ProgressUpdates,
-    ) -> crate::Publisher<'_, T> {
+    pub fn publisher(&mut self, progress: crate::ProgressUpdates) -> crate::Publisher<'_> {
         self.operation.publisher(progress)
     }
     /// Starts the operation's streaming remote-presence check.

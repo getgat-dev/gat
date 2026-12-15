@@ -156,13 +156,17 @@ fn resource_list<T>(
         let layout = output.layout(Stream::Stdout);
         let project = |record: &T| identify(record).row(detail(record), layout.columns());
         if layout.columns().is_none() {
-            let labels = fallback
+            let widths = fallback
                 .as_ref()
-                .map(|row| row.path().clone())
+                .map(|row| ui::label_width(row.path()))
                 .into_iter()
-                .chain(records.iter().map(|record| identify(record).full()));
+                .chain(
+                    records
+                        .iter()
+                        .map(|record| ui::label_width(&identify(record).full())),
+                );
             let rows = fallback.into_iter().chain(records.iter().map(project));
-            render_full_rows(output, Stream::Stdout, std::iter::empty(), labels, rows)?;
+            render_full_rows(output, Stream::Stdout, widths, rows)?;
         } else {
             let selection = layout.budget(total).take(total);
             // Only truncated lists need a priority pass.
@@ -254,12 +258,7 @@ fn confirm_default<Name: AsRef<str>>(
         DefaultAction::Set(name) => ("Saved ", Some(name.as_ref())),
         DefaultAction::Unset => ("Unset ", None),
     };
-    let label = UserLine::compose([
-        UserLine::authored(verb),
-        scope_line(scope),
-        UserLine::authored(" default "),
-        UserLine::authored(kind),
-    ]);
+    let label = UserLine::compose([scoped(verb, scope, " default "), UserLine::authored(kind)]);
     if let Some(name) = name {
         ui::success_heading(output, Stream::Stderr, &label, &UserLine::quoted(name))?;
     } else {
@@ -282,26 +281,35 @@ pub(super) fn scope_line(scope: ConfigScope) -> UserLine {
     UserLine::authored(scope.as_str())
 }
 
-fn resource_confirmation(
-    output: &mut Output<'_>,
-    label: &'static str,
-    value: UserLine,
-) -> Result<(), WriteFailure> {
-    ui::success(
-        output,
-        &UserLine::compose([UserLine::authored(label), value]),
-    )
+/// Every confirmation names the scope it wrote, as in `Saved project
+/// selection`: `--local` and `--global` edits otherwise look the same.
+fn scoped(verb: &'static str, scope: ConfigScope, kind: &'static str) -> UserLine {
+    UserLine::compose([
+        UserLine::authored(verb),
+        scope_line(scope),
+        UserLine::authored(kind),
+    ])
+}
+
+/// The opening of an update confirmation. An update that changes
+/// nothing is still a success but must not claim a write.
+const fn update_verb(changed: bool) -> &'static str {
+    if changed { "Updated " } else { "No change to " }
 }
 
 /// Confirm a removal; `revealed` names the scope whose definition of the same
 /// name now takes effect.
 fn render_removal(
     output: &mut Output<'_>,
-    label: &'static str,
+    scope: ConfigScope,
+    kind: &'static str,
     name: &str,
-    revealed: Option<gat_core::config::ConfigScope>,
+    revealed: Option<ConfigScope>,
 ) -> Result<(), WriteFailure> {
-    resource_confirmation(output, label, UserLine::quoted(name))?;
+    ui::success(
+        output,
+        &UserLine::compose([scoped("Removed ", scope, kind), UserLine::quoted(name)]),
+    )?;
     if let Some(scope) = revealed {
         ui::action(
             output,
@@ -312,6 +320,21 @@ fn render_removal(
         )?;
     }
     Ok(())
+}
+
+fn push_patterns(
+    fields: &mut Vec<(UserLine, UserLine)>,
+    include: &[gat_core::globs::GatGlobPattern],
+    exclude: &[gat_core::globs::GatGlobPattern],
+) {
+    for (label, patterns) in [("Include", include), ("Exclude", exclude)] {
+        fields.extend(patterns.iter().map(|pattern| {
+            (
+                UserLine::authored(label),
+                UserLine::quoted(pattern.as_str()),
+            )
+        }));
+    }
 }
 
 fn selection_fields(
@@ -335,17 +358,11 @@ fn selection_fields(
             UserLine::authored("All tracked paths"),
         ));
     }
-    for (label, patterns) in [
-        ("Include", &record.definition.include),
-        ("Exclude", &record.definition.exclude),
-    ] {
-        for pattern in patterns {
-            fields.push((
-                UserLine::authored(label),
-                UserLine::quoted(pattern.as_str()),
-            ));
-        }
-    }
+    push_patterns(
+        &mut fields,
+        &record.definition.include,
+        &record.definition.exclude,
+    );
     fields
 }
 
@@ -428,10 +445,14 @@ pub(super) fn render_selection(
             None,
             Some(record.scope),
         )?,
-        O::Saved { name, unrestricted } => resource_confirmation(
+        O::Saved {
+            scope,
+            name,
+            unrestricted,
+        } => ui::success(
             output,
-            "Saved selection: ",
-            UserLine::compose([
+            &UserLine::compose([
+                scoped("Saved ", *scope, " selection: "),
                 UserLine::quoted(name.as_str()),
                 UserLine::authored(if *unrestricted {
                     " (all tracked paths)"
@@ -440,8 +461,12 @@ pub(super) fn render_selection(
                 }),
             ]),
         )?,
-        O::Removed { name, revealed } => {
-            render_removal(output, "Removed selection: ", name.as_str(), *revealed)?;
+        O::Removed {
+            scope,
+            name,
+            revealed,
+        } => {
+            render_removal(output, *scope, " selection: ", name.as_str(), *revealed)?;
         }
         O::Default {
             effective: default,
@@ -476,6 +501,21 @@ pub(super) fn render_selection(
         }
     }
     Ok(())
+}
+
+/// Confirms a saved remote; `verb` opens the sentence.
+fn remote_change_line(
+    verb: &'static str,
+    scope: ConfigScope,
+    name: &gat_core::name::RemoteName,
+    url: &gat_core::endpoint::RemoteUrlTemplate,
+) -> UserLine {
+    UserLine::compose([
+        scoped(verb, scope, " remote "),
+        UserLine::quoted(name.as_str()),
+        UserLine::authored(": "),
+        UserLine::redacted_url(&crate::redaction::render_remote_template(url)),
+    ])
 }
 
 pub(super) fn render_remote(
@@ -562,38 +602,33 @@ pub(super) fn render_remote(
                 ),
             )?;
         }
-        gat_command::RemoteOutcome::Added { name, url }
-        | gat_command::RemoteOutcome::Updated { name, url, .. } => {
-            let display_url = crate::redaction::render_remote_template(url);
-            ui::success(
+        gat_command::RemoteOutcome::Added { scope, name, url } => {
+            ui::success(output, &remote_change_line("Added ", *scope, name, url))?;
+            ui::hints(
                 output,
-                &UserLine::compose([
-                    UserLine::authored("Remote "),
-                    UserLine::quoted(name.as_str()),
-                    UserLine::authored(match outcome {
-                        gat_command::RemoteOutcome::Added { .. } => " added: ",
-                        gat_command::RemoteOutcome::Updated { changed: false, .. } => {
-                            " unchanged: "
-                        }
-                        _ => " updated: ",
-                    }),
-                    UserLine::redacted_url(&display_url),
-                ]),
+                Stream::Stderr,
+                &[UserLine::compose([
+                    UserLine::use_hint("gat push --remote <name>", " for one push or "),
+                    UserLine::command("gat remote default <name>"),
+                    UserLine::authored(" to set a default."),
+                ])],
             )?;
-            if matches!(outcome, gat_command::RemoteOutcome::Added { .. }) {
-                ui::hints(
-                    output,
-                    Stream::Stderr,
-                    &[UserLine::compose([
-                        UserLine::use_hint("gat push --remote <name>", " for one push or "),
-                        UserLine::command("gat remote default <name>"),
-                        UserLine::authored(" to set a default."),
-                    ])],
-                )?;
-            }
         }
-        gat_command::RemoteOutcome::Removed { name, revealed } => {
-            render_removal(output, "Removed remote: ", name.as_str(), *revealed)?;
+        gat_command::RemoteOutcome::Updated {
+            scope,
+            name,
+            url,
+            changed,
+        } => ui::success(
+            output,
+            &remote_change_line(update_verb(*changed), *scope, name, url),
+        )?,
+        gat_command::RemoteOutcome::Removed {
+            scope,
+            name,
+            revealed,
+        } => {
+            render_removal(output, *scope, " remote: ", name.as_str(), *revealed)?;
         }
     }
     Ok(())
@@ -627,6 +662,7 @@ pub(super) fn render_mount(
             ListAdvice::WhenEmpty("gat mount add <name> <url> <target>"),
         )?,
         gat_command::MountOutcome::Added {
+            scope,
             name,
             target,
             entries,
@@ -635,9 +671,9 @@ pub(super) fn render_mount(
             ui::success(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Mount "),
+                    scoped("Added ", *scope, " mount "),
                     UserLine::quoted(name.as_str()),
-                    UserLine::authored(" added at "),
+                    UserLine::authored(" at "),
                     UserLine::quoted(target.as_str()),
                     UserLine::authored(" "),
                     UserLine::compose([
@@ -649,10 +685,11 @@ pub(super) fn render_mount(
                 ]),
             )?;
             if let Some(route) = route {
-                render_mount_route_bootstrap(output, route)?;
+                render_mount_route_bootstrap(output, *scope, route)?;
             }
         }
         gat_command::MountOutcome::Updated {
+            scope,
             name,
             target,
             removed,
@@ -662,9 +699,9 @@ pub(super) fn render_mount(
             ui::success(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Mount "),
+                    scoped("Updated ", *scope, " mount "),
                     UserLine::quoted(name.as_str()),
-                    UserLine::authored(" updated at "),
+                    UserLine::authored(" at "),
                     UserLine::quoted(target.as_str()),
                     UserLine::authored(" ("),
                     UserLine::counted(*removed, "tracked file", "tracked files"),
@@ -674,11 +711,12 @@ pub(super) fn render_mount(
                 ]),
             )?;
             if let Some(route) = route {
-                render_mount_route_bootstrap(output, route)?;
+                render_mount_route_bootstrap(output, *scope, route)?;
             }
         }
         gat_command::MountOutcome::Show(details) => render_mount_details(output, details)?,
         gat_command::MountOutcome::Removed {
+            scope,
             name,
             target,
             owned_rows,
@@ -686,7 +724,7 @@ pub(super) fn render_mount(
             route_remaining,
         } => {
             let message = UserLine::compose([
-                UserLine::authored("Removed mount "),
+                scoped("Removed ", *scope, " mount "),
                 UserLine::quoted(name.as_str()),
                 UserLine::authored(if *detach_only {
                     " and retained "
@@ -727,17 +765,19 @@ pub(super) fn render_mount(
 /// routes to and, if it replaced a different existing route, what changed.
 fn render_mount_route_bootstrap(
     output: &mut Output<'_>,
+    scope: ConfigScope,
     route: &gat_command::MountRouteBootstrap,
 ) -> Result<(), WriteFailure> {
     let verb = match route.previous {
-        Some(_) => " updated: ",
-        None => " added: ",
+        Some(_) => "Updated ",
+        None => "Added ",
     };
     ui::paragraph(
         output,
         Stream::Stderr,
         &route_change_line(
             verb,
+            scope,
             &route.name,
             &route.path,
             &route.remote,
@@ -747,19 +787,20 @@ fn render_mount_route_bootstrap(
     )
 }
 
-/// Confirms a saved route (`verb` is the added/updated phrase), noting the
+/// Confirms a saved route (`verb` opens the sentence), noting the
 /// remote an update replaced when it is known.
 fn route_change_line(
     verb: &'static str,
+    scope: ConfigScope,
     name: &gat_core::name::RouteName,
     path: &gat_core::lexical_path::GatPath,
     remote: &gat_core::name::RemoteName,
     previous: Option<&gat_core::name::RemoteName>,
 ) -> UserLine {
     let mut parts = vec![
-        UserLine::authored("Route "),
+        scoped(verb, scope, " route "),
         UserLine::quoted(name.as_str()),
-        UserLine::authored(verb),
+        UserLine::authored(": "),
         UserLine::quoted(path.as_str()),
         UserLine::authored(" → "),
         UserLine::quoted(remote.as_str()),
@@ -830,14 +871,7 @@ fn render_mount_details(
         ),
         ("Route".into(), route),
     ];
-    for (label, patterns) in [("Include", &details.include), ("Exclude", &details.exclude)] {
-        for pattern in patterns {
-            fields.push((
-                UserLine::authored(label),
-                UserLine::quoted(pattern.as_str()),
-            ));
-        }
-    }
+    push_patterns(&mut fields, &details.include, &details.exclude);
     resource_with_recovery(
         output,
         "Mount",
@@ -984,31 +1018,31 @@ pub(super) fn render_route(
                 advice,
             )?;
         }
-        gat_command::RouteOutcome::Added { name, path, remote } => ui::success(
+        gat_command::RouteOutcome::Added {
+            scope,
+            name,
+            path,
+            remote,
+        } => ui::success(
             output,
-            &route_change_line(" added: ", name, path, remote, None),
+            &route_change_line("Added ", *scope, name, path, remote, None),
         )?,
         gat_command::RouteOutcome::Updated {
+            scope,
             name,
             path,
             remote,
             changed,
         } => ui::success(
             output,
-            &route_change_line(
-                if *changed {
-                    " updated: "
-                } else {
-                    " unchanged: "
-                },
-                name,
-                path,
-                remote,
-                None,
-            ),
+            &route_change_line(update_verb(*changed), *scope, name, path, remote, None),
         )?,
-        gat_command::RouteOutcome::Removed { name, revealed } => {
-            render_removal(output, "Removed route: ", name.as_str(), *revealed)?;
+        gat_command::RouteOutcome::Removed {
+            scope,
+            name,
+            revealed,
+        } => {
+            render_removal(output, *scope, " route: ", name.as_str(), *revealed)?;
         }
         gat_command::RouteOutcome::Show(details) => render_route_details(output, details)?,
     }
@@ -1072,6 +1106,7 @@ mod tests {
         render_remote(
             &mut output,
             &gat_command::RemoteOutcome::Updated {
+                scope: ConfigScope::Global,
                 name: "a`b".into(),
                 url: gat_core::endpoint::RemoteUrlTemplate::from_string("file:///cache".into()),
                 changed: false,
@@ -1081,6 +1116,7 @@ mod tests {
         render_route(
             &mut output,
             &gat_command::RouteOutcome::Added {
+                scope: ConfigScope::Project,
                 name: "train\"set".into(),
                 path: GatPath::parse_canonical("data` files").unwrap(),
                 remote: "a`b".into(),
@@ -1090,6 +1126,7 @@ mod tests {
         render_mount(
             &mut output,
             &gat_command::MountOutcome::Added {
+                scope: ConfigScope::Local,
                 name: "models`v1".into(),
                 target: GatPath::parse_canonical("data` files").unwrap(),
                 entries: 1,
@@ -1107,13 +1144,20 @@ mod tests {
         assert!(styled.contains(&ui::dim("with 1 tracked file.")));
         assert!(styled.contains(&format!("\"origin\" {}", ui::dim("(was \"archive\")"))));
         let text = crate::output::strip_ansi(&styled);
-        assert!(text.contains("Remote \"a`b\" unchanged:"), "{text}");
         assert!(
-            text.contains("Route \"train\\\"set\" added: \"data` files\" → \"a`b\""),
+            text.contains("No change to global remote \"a`b\": "),
             "{text}"
         );
         assert!(
-            text.contains("Mount \"models`v1\" added at \"data` files\""),
+            text.contains("Added project route \"train\\\"set\": \"data` files\" → \"a`b\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Updated local route \"models\": \"data` files\" → \"origin\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Added local mount \"models`v1\" at \"data` files\""),
             "{text}"
         );
     }

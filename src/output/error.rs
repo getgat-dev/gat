@@ -36,12 +36,14 @@ pub(super) fn details(output: &mut Output<'_>, details: &[UserLine]) -> Result<(
     Ok(())
 }
 
-/// Compose before placement: subjects stay atomic but can move to the next line.
+/// A colon introduces the subject, so summaries read as complete statements and
+/// never depend on it grammatically. Compose before placement: subjects stay
+/// atomic but can move to the next line.
 fn summary_with_subject(summary: &UserLine, subject: Option<&UserLine>) -> UserLine {
     match subject {
         Some(subject) => UserLine::compose([
             summary.clone(),
-            UserLine::authored(" "),
+            UserLine::authored(": "),
             subject.clone().inline(),
         ]),
         None => summary.clone(),
@@ -99,7 +101,7 @@ mod tests {
                 .with_subject_for_test(name);
             assert_eq!(
                 rendered_lines(&diagnostic),
-                [format!("error: Unknown remote {expected}")]
+                [format!("error: Unknown remote: {expected}")]
             );
         }
     }
@@ -118,7 +120,7 @@ mod tests {
         render(&mut output, &diagnostic).unwrap();
         assert_eq!(
             crate::output::strip_ansi(&String::from_utf8(bytes).unwrap()),
-            "✗ error: Read failed\n         `data/file.bin`\n"
+            "✗ error: Read failed:\n         `data/file.bin`\n"
         );
     }
 

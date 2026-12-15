@@ -2,9 +2,7 @@
 
 use super::{render_scope_note, render_shallow_caution};
 use crate::output::layout::DetailMode;
-use crate::output::list::{
-    render_full_paths, render_full_rows, render_projected_rows, render_selected_rows,
-};
+use crate::output::list::{render_full_rows, render_projected_rows, render_selected_rows};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
@@ -56,7 +54,10 @@ pub(super) fn render_pushed(
                 .keys()
                 .take(destinations)
                 .map(destination_label);
-            render_full_rows(output, Stream::Stderr, paths, labels, rows)?;
+            let widths = paths
+                .map(ui::path_width)
+                .chain(labels.map(|label| ui::label_width(&label)));
+            render_full_rows(output, Stream::Stderr, widths, rows)?;
         } else {
             render_selected_rows(output, rows, Stream::Stderr, selection)?;
         }
@@ -394,16 +395,13 @@ pub(super) fn render_remote_status(
                 RowDetail::message(UserLine::compose(metadata)),
             )
         };
-        let missing = outcome.missing.iter();
-        match mode {
-            DetailMode::Compact => render_projected_rows(output, missing, Stream::Stdout, project)?,
-            DetailMode::Full => render_full_paths(
-                output,
-                Stream::Stdout,
-                missing.clone().map(|obj| &obj.object.representative_path),
-                missing.map(project),
-            )?,
-        }
+        render_projected_rows(
+            output,
+            outcome.missing.iter(),
+            Stream::Stdout,
+            |obj| Some(ui::path_width(&obj.object.representative_path)),
+            project,
+        )?;
         let mut hints = vec![UserLine::compose([
             UserLine::authored(
                 "Confirm the destinations before pushing. Keep any history options and any explicit ",

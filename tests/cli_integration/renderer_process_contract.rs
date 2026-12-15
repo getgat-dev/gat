@@ -415,7 +415,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     assert!(
         saved
             .stderr
-            .ends_with("✓ Saved selection: \"runtime\"\n".as_bytes())
+            .ends_with("✓ Saved project selection: \"runtime\"\n".as_bytes())
     );
     let list = run(&["selection", "list"]);
     assert_eq!(
@@ -430,7 +430,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     assert!(
         removed
             .stderr
-            .ends_with("✓ Removed selection: \"runtime\"\n".as_bytes())
+            .ends_with("✓ Removed project selection: \"runtime\"\n".as_bytes())
     );
     for args in [["remote", "default"], ["selection", "default"]] {
         let out = run(&args);

@@ -1447,10 +1447,6 @@ mod tests {
             .unwrap();
         assert_eq!(ignored.files, 0, "pruned files must stay unvisited");
         assert_eq!(ignored.directories, 10);
-        assert_eq!(
-            ignored.samples,
-            vec![gp("data/d00"), gp("data/d01"), gp("data/d02")]
-        );
     }
 
     #[test]

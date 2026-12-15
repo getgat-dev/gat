@@ -104,7 +104,7 @@ fn missing_default_references_are_named_across_commands() {
         let out = gat(repo.path(), args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(
-            stderr(&out).contains("Default remote does not exist `absent`"),
+            stderr(&out).contains("Default remote does not exist: `absent`"),
             "{}",
             stderr(&out)
         );
@@ -139,10 +139,7 @@ fn missing_default_references_are_named_across_commands() {
         );
     }
     let err = stderr(&gat(repo.path(), &["push"]));
-    assert!(
-        err.contains("Route names an unknown remote `models`"),
-        "{err}"
-    );
+    assert!(err.contains("Unknown remote in route: `models`"), "{err}");
     assert!(err.contains("Unknown remote `absent`"), "{err}");
 
     // Even an unchanged route must validate its destination.
@@ -151,7 +148,7 @@ fn missing_default_references_are_named_across_commands() {
         &["route", "update", "models", "--path", "data"],
     );
     assert_eq!(unchanged.status.code(), Some(1));
-    assert!(stderr(&unchanged).contains("undefined remote `absent`"));
+    assert!(stderr(&unchanged).contains("undefined remote: `absent`"));
 }
 
 #[test]
@@ -361,7 +358,10 @@ fn unsetting_a_masked_value_reports_the_remaining_source_without_claiming_a_save
     );
     assert!(unset.status.success(), "{}", stderr(&unset));
     let report = stderr(&unset);
-    assert!(report.contains("sync.auto_fetch unset"), "{report}");
+    assert!(
+        report.contains("sync.auto_fetch unset in project settings"),
+        "{report}"
+    );
     assert!(
         report.contains("effective value still comes from local"),
         "{report}"

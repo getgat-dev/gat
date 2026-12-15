@@ -12,6 +12,7 @@ use gat_io::{PruneError, WorktreeMutationError, WorktreePathError};
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
+use crate::gitignore::GitIgnoreFailureKind;
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 use crate::repository_access::{classify_atomic_filesystem, classify_io, classify_state};
 
@@ -41,17 +42,6 @@ pub enum WorktreePathFailureKind {
 /// Semantic coherent-file-observation failure classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStateFailureKind {
-    UnsupportedFileType,
-    Conflict,
-}
-
-/// Semantic failure classes of reconciling the managed `.gitignore` block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitIgnoreFailureKind {
-    Lock(LockFailureKind),
-    Configuration(Option<ConfigScope>, crate::ConfigAccessFailureKind),
-    State(StateFailureKind),
-    Filesystem(FilesystemFailureKind),
     UnsupportedFileType,
     Conflict,
 }
@@ -100,13 +90,29 @@ type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub struct SyncError {
     kind: SyncErrorKind,
     source: BoxedSource,
+    completed: Option<Box<super::SyncOutcome>>,
 }
 
 impl SyncError {
+    /// Records the work applied before this failure.
+    pub(super) fn after(mut self, completed: super::SyncOutcome) -> Self {
+        self.completed = Some(Box::new(completed));
+        self
+    }
+
+    /// The work applied when the pass failed, including the earlier pass it
+    /// continued. `None` for a failure outside the applying pass. Unresolved
+    /// paths are incomplete.
+    #[must_use]
+    pub fn completed(&self) -> Option<&super::SyncOutcome> {
+        self.completed.as_deref()
+    }
+
     fn new(kind: SyncErrorKind, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             kind,
             source: Box::new(source),
+            completed: None,
         }
     }
 
@@ -291,59 +297,13 @@ fn classify_repository(
     match source {
         RepositoryError::Cancelled => MutationAuthorityFailureKind::Cancelled,
         RepositoryError::SettingLock { source } => classify_atomic(source),
-        RepositoryError::ConfigurationChanged { scope }
-        | RepositoryError::ConfigLoad { scope, .. }
-        | RepositoryError::ConfigLoadScoped { scope, .. }
-        | RepositoryError::ConfigDirectoryCreate { scope, .. }
-        | RepositoryError::ConfigSerialize { scope, .. }
-        | RepositoryError::ConfigWrite { scope, .. } => {
-            MutationAuthorityFailureKind::Configuration(Some(*scope), source.config_failure_kind())
-        }
         RepositoryError::CurrentDirectory(source) => {
             MutationAuthorityFailureKind::Filesystem(classify_io(source))
         }
-        RepositoryError::PendingMountRecovery(_)
-        | RepositoryError::NotRepository
-        | RepositoryError::ConfigPathUnavailable
-        | RepositoryError::UndefinedResourceRemote { .. }
-        | RepositoryError::InvalidEffectiveMounts(_)
-        | RepositoryError::InvalidEffectiveSelections(_)
-        | RepositoryError::InvalidEffectiveRoutes(_) => {
-            MutationAuthorityFailureKind::Configuration(
-                None,
-                crate::ConfigAccessFailureKind::Invalid,
-            )
-        }
-    }
-}
-
-fn classify_gitignore(source: &crate::gitignore::GitIgnoreError) -> GitIgnoreFailureKind {
-    use crate::gitignore::GitIgnoreError;
-    use gat_io::GitIgnoreFileError;
-
-    match source {
-        GitIgnoreError::Lock(source) => GitIgnoreFailureKind::Lock(classify_lock(source)),
-        GitIgnoreError::Config(source) => {
-            let scope = match classify_repository(source) {
-                MutationAuthorityFailureKind::Configuration(scope, _) => scope,
-                _ => None,
-            };
-            GitIgnoreFailureKind::Configuration(scope, source.config_failure_kind())
-        }
-        GitIgnoreError::StateStore(source) => GitIgnoreFailureKind::State(classify_state(source)),
-        GitIgnoreError::Io(source) => match source {
-            GitIgnoreFileError::Read { source, .. } | GitIgnoreFileError::Remove { source, .. } => {
-                GitIgnoreFailureKind::Filesystem(classify_io(source))
-            }
-            GitIgnoreFileError::NotRegularFile { .. } => GitIgnoreFailureKind::UnsupportedFileType,
-            GitIgnoreFileError::Write(source) => {
-                GitIgnoreFailureKind::Filesystem(classify_atomic_filesystem(source))
-            }
-            GitIgnoreFileError::ConcurrentModification { .. } => GitIgnoreFailureKind::Conflict,
-            GitIgnoreFileError::FileState(_) => {
-                GitIgnoreFailureKind::Filesystem(FilesystemFailureKind::Unavailable)
-            }
-        },
+        _ => MutationAuthorityFailureKind::Configuration(
+            source.config_scope(),
+            source.config_failure_kind(),
+        ),
     }
 }
 
@@ -423,7 +383,7 @@ impl From<WorktreeMutationError> for SyncError {
 
 impl From<Box<crate::gitignore::GitIgnoreError>> for SyncError {
     fn from(source: Box<crate::gitignore::GitIgnoreError>) -> Self {
-        let kind = SyncErrorKind::GitIgnore(classify_gitignore(&source));
+        let kind = SyncErrorKind::GitIgnore(source.failure_kind());
         Self::new(kind, source)
     }
 }

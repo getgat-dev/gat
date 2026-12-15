@@ -297,9 +297,12 @@ impl From<gat_core::config::ConfigError> for Failure {
         use gat_core::config::ConfigError as DomainError;
         match &err {
             DomainError::InvalidSettingValue { key, reason } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid setting value")
-                    .with_subject(UserLine::config_key(key.as_str()))
-                    .with_detail(setting_reason(*key, *reason)),
+                Diagnostic::new(
+                    ErrorCode::InvalidArgumentValue,
+                    "Invalid value for this setting",
+                )
+                .with_subject(UserLine::config_key(key.as_str()))
+                .with_detail(setting_reason(*key, *reason)),
             ),
             DomainError::InvalidPath { input, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "Not a valid path")

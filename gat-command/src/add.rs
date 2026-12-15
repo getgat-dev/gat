@@ -298,7 +298,8 @@ fn add_selectors<'a>(
                     return Err(AddError::AlreadyGitTracked { path: path.clone() });
                 }
                 context.queue_candidate(AddCandidate::new(path.clone()), true)?;
-                proposed.push(GitIgnoreRule::path(path));
+                // Reconciliation gives an uncovered file its own rule. Proposing
+                // it here would only defeat the proof for an unchanged one.
             }
             EntryKind::Other => {
                 return Err(AddError::UnsupportedFileType { path: path.clone() });

@@ -5,7 +5,7 @@ use super::{filesystem_code, scoped_summary};
 use crate::presentation::UserLine;
 use gat_engine::{LockFailureKind, RepoError, RepositoryAccessFailureKind, RepositoryError};
 
-pub(super) fn unknown_selection_diagnostic(name: &str) -> Diagnostic {
+pub(super) fn unknown_default_selection_diagnostic(name: &str) -> Diagnostic {
     Diagnostic::new(ErrorCode::InvalidConfig, "Default selection does not exist")
         .with_subject(UserLine::identifier(name))
         .with_hint(UserLine::compose([
@@ -127,7 +127,7 @@ impl From<RepositoryError> for Failure {
             ),
             RepositoryError::InvalidEffectiveSelections(
                 gat_core::config::ConfigError::UnknownSelection { name },
-            ) => Self::with_source(unknown_selection_diagnostic(name.as_str()), err),
+            ) => Self::with_source(unknown_default_selection_diagnostic(name.as_str()), err),
             RepositoryError::InvalidEffectiveSelections(_) => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
@@ -226,8 +226,9 @@ pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) ->
             diagnostic("Another Gat process is modifying this repository")
                 .with_detail("It will release the lock automatically when it finishes or exits.")
         }
-        LockFailureKind::Corrupt => diagnostic("gat.lock is corrupted")
-            .with_hint("Restore gat.lock from a trusted version-control revision before retrying."),
+        LockFailureKind::Corrupt => {
+            diagnostic("gat.lock is corrupted").with_hint(crate::presentation::RESTORE_LOCK_HINT)
+        }
         LockFailureKind::Incompatible => diagnostic("Unsupported gat.lock format")
             .with_hint("Upgrade Gat or restore gat.lock from a compatible version."),
         LockFailureKind::InvalidPath => diagnostic("gat.lock contains an invalid path")

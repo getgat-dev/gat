@@ -104,12 +104,16 @@ pub enum MountOutcome {
     List(Vec<MountRecord>),
     Show(Box<MountDetails>),
     Added {
+        /// Scope the change was written to, including any bootstrapped route.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         entries: usize,
         route: Option<MountRouteBootstrap>,
     },
     Updated {
+        /// Scope the change was written to, including any bootstrapped route.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         removed: usize,
@@ -117,6 +121,8 @@ pub enum MountOutcome {
         route: Option<MountRouteBootstrap>,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         owned_rows: u64,
@@ -319,6 +325,7 @@ fn remove_mount(
                     .removed as u64
             };
             Ok(MountOutcome::Removed {
+                scope,
                 name,
                 target: existing.target,
                 owned_rows,
@@ -413,6 +420,7 @@ fn add_mount(
                 prepared.rows(selection),
             ))?;
             Ok(MountOutcome::Added {
+                scope,
                 name,
                 target,
                 entries: applied.imported,
@@ -550,6 +558,7 @@ fn update_mount(
                     prepared_source.rows(selection),
                 ))?;
                 Ok(Attempt::Applied(Box::new(MountOutcome::Updated {
+                    scope: request.scope,
                     name: request.name.clone(),
                     target,
                     removed: applied.removed,

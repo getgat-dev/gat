@@ -183,10 +183,7 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                     "Could not read the object from ",
                 ),
             };
-            let summary = UserLine::compose([
-                remote_action(message, remote_name, route.as_ref()),
-                UserLine::authored(" for"),
-            ]);
+            let summary = remote_action(message, remote_name, route.as_ref());
             object_failure(code, summary, path)
         }
         ReceiveError::Cache { kind, path, .. } => {
@@ -265,11 +262,16 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
                 FileUploadFailure::Cancelled => "File upload cancelled on ",
                 FileUploadFailure::NotPublished => "Could not publish the file upload to ",
             };
-            object_failure(
-                code,
-                remote_action(action, remote_name, route.as_ref()),
-                path,
-            )
+            let diagnostic =
+                Diagnostic::new(code, remote_action(action, remote_name, route.as_ref()))
+                    .with_subject(UserLine::gat_path(path));
+            Presentation::Infrastructure(if code == ErrorCode::RemotePermissionDenied {
+                diagnostic
+                    .with_detail("Permission denied.")
+                    .with_hint(super::super::remote::FILE_REMOTE_PERMISSION_HINT)
+            } else {
+                diagnostic
+            })
         }
         UploadError::CacheVerification { kind, path, .. }
         | UploadError::CacheOpen { kind, path, .. }
@@ -458,7 +460,7 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectMissing);
         assert_eq!(
             failure.diagnostic().summary(),
-            "Object missing from remote `origin` via route `assets` (`data files`) for"
+            "Object missing from remote `origin` via route `assets` (`data files`)"
         );
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
         crate::error::map::assert_sentinel_hidden(&failure, "FILE-READ-SECRET");

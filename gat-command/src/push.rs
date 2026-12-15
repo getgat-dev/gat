@@ -98,14 +98,26 @@ pub enum PushError {
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
     Upload(#[from] UploadError),
-    /// A later selection or routing failure stopped the walk after the
-    /// publisher completed these uploads. Each destination counts separately.
+    /// A failure stopped the push after these uploads completed. Each
+    /// destination counts separately.
     #[error("{source}")]
     Partial {
         uploaded: NonZeroUsize,
         #[source]
         source: Box<Self>,
     },
+}
+
+impl PushError {
+    fn after_uploads(self, count: usize) -> Self {
+        match NonZeroUsize::new(count) {
+            Some(uploaded) => Self::Partial {
+                uploaded,
+                source: Box::new(self),
+            },
+            None => self,
+        }
+    }
 }
 
 impl From<gat_engine::RepoSnapshotError> for PushError {
@@ -208,25 +220,13 @@ pub fn push_with_desired_operation(
         })
         .transpose();
     pushing.finish();
-    // A publisher failure can leave completed uploads behind an earlier
-    // failed obligation. Only a successful drain gives an exact count.
-    let shallow = match (finished?, walked) {
-        (Some(()), Err(source)) => {
-            let uploaded = retired
-                .destinations
-                .values()
-                .map(|counts| counts.uploaded)
-                .sum();
-            return Err(match NonZeroUsize::new(uploaded) {
-                Some(uploaded) => PushError::Partial {
-                    uploaded,
-                    source: Box::new(source),
-                },
-                None => source,
-            });
-        }
-        (_, result) => result?,
-    };
+    let shallow = finished
+        .map_err(PushError::from)
+        .and(walked)
+        .map_err(|error| {
+            let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
+            error.after_uploads(uploaded.sum())
+        })?;
     if total == 0
         && let Some(name) = remote
     {
@@ -255,7 +255,7 @@ pub fn push_with_desired_operation(
 /// and streams them into the publisher.
 struct PushWalk<'op, 'a> {
     /// Taken while admitting; absent once a failed publication ended the walk.
-    publisher: Option<gat_engine::Publisher<'op, PublishObject>>,
+    publisher: Option<gat_engine::Publisher<'op>>,
     routing: gat_engine::Routing<'op>,
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,

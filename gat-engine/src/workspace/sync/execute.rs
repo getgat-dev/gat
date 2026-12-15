@@ -158,11 +158,13 @@ fn record_obstruction(outcome: &mut SyncOutcome, path: &GatPath, obstruction: Ob
 /// Report obstructions in path order. Both sinks decide a directory
 /// obstruction only once the stream leaves its subtree, after obstructions
 /// found at later paths, so discovery order is not meaningful.
-fn finish_outcome(mut outcome: SyncOutcome) -> SyncOutcome {
+///
+/// A retry adds its conflicts and obstructions to those of the pass before it.
+fn sort_unresolved(outcome: &mut SyncOutcome) {
+    outcome.conflicts.sort_unstable();
     outcome
         .obstructed
         .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    outcome
 }
 
 /// Whether a path at or after `prefix` in path order can still be `prefix`
@@ -249,7 +251,8 @@ impl<'a> DryRunPlanSink<'a> {
         for blocked in std::mem::take(&mut self.blocked) {
             self.decide(blocked)?;
         }
-        Ok(finish_outcome(self.outcome))
+        sort_unresolved(&mut self.outcome);
+        Ok(self.outcome)
     }
 
     /// Drop retained paths the stream has left behind, deciding blocked
@@ -358,7 +361,8 @@ pub(crate) struct ExecutePlanSink<'a> {
     /// removals were all applied (see [`Self::release_held`]). Each remains a
     /// prefix of the latest path, so these are bounded by its length.
     held: Vec<Publication>,
-    outcome: SyncOutcome,
+    /// The caller's, so the work applied before a failure stays recorded.
+    outcome: &'a mut SyncOutcome,
 }
 
 impl<'a> ExecutePlanSink<'a> {
@@ -368,6 +372,7 @@ impl<'a> ExecutePlanSink<'a> {
         mode: &'a gat_core::config::MaterializationStrategy,
         store: &'a mut StateStore,
         force: bool,
+        outcome: &'a mut SyncOutcome,
     ) -> Self {
         Self {
             worktree: repo.worktree_client(),
@@ -378,26 +383,22 @@ impl<'a> ExecutePlanSink<'a> {
             pending: PendingBatch::default(),
             flush_failed: false,
             held: Vec::new(),
-            outcome: SyncOutcome::default(),
+            outcome,
         }
     }
 
     /// Own the producer's completion boundary, including planner failures that
     /// occur between actions. An already-failed full-batch flush is never retried.
-    pub(crate) fn run(
-        mut self,
-        produce: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<SyncOutcome> {
+    pub(crate) fn run(mut self, produce: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let result = produce(&mut self);
         self.finish(result)
     }
 
-    fn finish(mut self, result: Result<()>) -> Result<SyncOutcome> {
-        match result.and_then(|()| self.release_held(None)) {
-            Ok(()) => {
-                self.pending.flush(self.store, self.worktree)?;
-                Ok(finish_outcome(self.outcome))
-            }
+    fn finish(mut self, result: Result<()>) -> Result<()> {
+        let result = result.and_then(|()| self.release_held(None));
+        sort_unresolved(self.outcome);
+        match result {
+            Ok(()) => self.pending.flush(self.store, self.worktree),
             Err(primary) if self.flush_failed => Err(primary),
             Err(primary) => Err(flush_after_failure(
                 primary,
@@ -417,7 +418,7 @@ impl ExecutePlanSink<'_> {
                 // An ancestor's removal streams before its descendants, so a
                 // non-directory still in the way is not gat's to remove.
                 Some(obstruction @ WorktreeObstruction::Ancestor) => record_obstruction(
-                    &mut self.outcome,
+                    self.outcome,
                     publication.path(),
                     Obstruction::from_worktree(obstruction),
                 ),
@@ -433,7 +434,7 @@ impl ExecutePlanSink<'_> {
                 self.pending.push_remove(path, None);
                 self.outcome.removed += 1;
             }
-            SyncAction::Unresolved(unresolved) => record_unresolved(&mut self.outcome, unresolved),
+            SyncAction::Unresolved(unresolved) => record_unresolved(self.outcome, unresolved),
         }
         Ok(())
     }
@@ -451,7 +452,7 @@ impl ExecutePlanSink<'_> {
         Ok(match published {
             Materialization::Published(mutation) => {
                 self.pending.push_mutation(mutation);
-                record_publication(&mut self.outcome, publication);
+                record_publication(self.outcome, publication);
                 None
             }
             Materialization::Obstructed(obstruction) => Some(obstruction),
@@ -482,7 +483,7 @@ impl ExecutePlanSink<'_> {
         for publication in released {
             if let Some(obstruction) = self.publish(&publication)? {
                 record_obstruction(
-                    &mut self.outcome,
+                    self.outcome,
                     publication.path(),
                     Obstruction::from_worktree(obstruction),
                 );
@@ -532,12 +533,14 @@ pub(crate) fn apply_actions(
 ) -> Result<SyncOutcome> {
     use super::PlanSink as _;
 
-    ExecutePlanSink::new(repo, cache, mode, store, force).run(|sink| {
+    let mut outcome = SyncOutcome::default();
+    ExecutePlanSink::new(repo, cache, mode, store, force, &mut outcome).run(|sink| {
         for action in actions {
             sink.action(action)?;
         }
         Ok(())
-    })
+    })?;
+    Ok(outcome)
 }
 
 /// Test-only instrumentation: counts actual rematerialization
@@ -816,7 +819,9 @@ mod tests {
             let cache = repo.resolved_cache_root().unwrap().open_client();
             let mode = gat_core::config::MaterializationMode::Copy.into();
             let mut store = StateStore::open(repo.layout()).unwrap();
-            let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false);
+            let mut outcome = SyncOutcome::default();
+            let mut sink =
+                ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false, &mut outcome);
             // No-op state removals fill the batch without extra filesystem work.
             let refresh =
                 StateMutation::remove_exact(GatPath::parse_canonical("absent.bin").unwrap());
@@ -837,7 +842,8 @@ mod tests {
             sink.action(SyncAction::materialize(tail)).unwrap();
             assert_eq!(sink.pending.len(), 1);
             assert!(materialized_row(&repo, "tail.bin").is_none());
-            assert_eq!(sink.finish(Ok(())).unwrap().materialized, 2);
+            sink.finish(Ok(())).unwrap();
+            assert_eq!(outcome.materialized, 2);
             assert!(materialized_row(&repo, "tail.bin").is_some());
         }
     }
@@ -1361,18 +1367,21 @@ mod tests {
         let entry = track(&repo, "first.bin", b"first");
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mut store = StateStore::open(repo.layout()).unwrap();
+        let mut outcome = SyncOutcome::default();
         let error = ExecutePlanSink::new(
             &repo,
             &cache,
             &gat_core::config::MaterializationMode::Copy.into(),
             &mut store,
             false,
+            &mut outcome,
         )
         .run(|sink| {
             sink.action(SyncAction::materialize(entry))?;
             Err(crate::RepositoryError::Cancelled.into())
         })
         .unwrap_err();
+        assert_eq!(outcome.materialized, 1);
         assert_eq!(
             error.kind(),
             &SyncErrorKind::MutationAuthority(
@@ -2250,7 +2259,8 @@ mod tests {
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mode = gat_core::config::MaterializationMode::Copy.into();
         let mut store = StateStore::open(repo.layout()).unwrap();
-        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false);
+        let mut outcome = SyncOutcome::default();
+        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false, &mut outcome);
 
         sink.action(SyncAction::materialize(entry("a"))).unwrap();
         sink.action(SyncAction::Remove(GatPath::parse_canonical("a/b").unwrap()))
@@ -2269,7 +2279,7 @@ mod tests {
             assert_eq!(sink.held.len(), 1);
         }
 
-        let outcome = sink.finish(Ok(())).unwrap();
+        sink.finish(Ok(())).unwrap();
         assert_eq!((outcome.materialized, outcome.removed), (2, 1));
         let expected: Vec<_> = (0..siblings)
             .map(|i| {

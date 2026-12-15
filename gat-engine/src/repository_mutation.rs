@@ -110,6 +110,13 @@ pub enum RepositoryStateError {
         #[source]
         source: BoxedSource,
     },
+    /// A file selected for tracking has a name no Gat path can spell.
+    #[error("could not represent a discovered path")]
+    UnrepresentablePath {
+        path: String,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("could not read the repository .gatignore")]
     GatIgnore {
         #[source]
@@ -158,9 +165,16 @@ impl RepositoryStateError {
         }
     }
 
-    fn discover(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Discover {
-            source: Box::new(source),
+    fn discover(source: gat_io::GitDiscoveryError) -> Self {
+        if let gat_io::GitDiscoveryErrorKind::InvalidPath { path } = source.kind() {
+            Self::UnrepresentablePath {
+                path: path.clone(),
+                source: Box::new(source),
+            }
+        } else {
+            Self::Discover {
+                source: Box::new(source),
+            }
         }
     }
 

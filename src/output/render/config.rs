@@ -6,6 +6,7 @@ use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_command::{ConfigChange, ConfigOutcome, ConfigScalarValue, ConfigSource};
+use gat_core::config::ConfigScope;
 use gat_core::config_keys::SettingKey;
 
 fn config_scalar_line(value: &ConfigScalarValue) -> UserLine {
@@ -32,6 +33,10 @@ fn config_source_line(source: ConfigSource) -> UserLine {
     }
 }
 
+fn settings_line(scope: ConfigScope) -> UserLine {
+    UserLine::compose([scope_line(scope), UserLine::authored(" settings")])
+}
+
 pub(super) fn render(output: &mut Output<'_>, outcome: &ConfigOutcome) -> Result<(), WriteFailure> {
     match outcome {
         ConfigOutcome::Value { key, value, source } => render_config_values(
@@ -50,12 +55,17 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &ConfigOutcome) -> Result
             values.iter().map(|value| UserLine::quoted(value)),
             *source,
         ),
-        ConfigOutcome::Changed { change, masked_by } => render_change(output, change, *masked_by),
+        ConfigOutcome::Changed {
+            scope,
+            change,
+            masked_by,
+        } => render_change(output, *scope, change, *masked_by),
     }
 }
 
 fn render_change(
     output: &mut Output<'_>,
+    scope: ConfigScope,
     change: &ConfigChange,
     masked_by: Option<ConfigSource>,
 ) -> Result<(), WriteFailure> {
@@ -66,23 +76,28 @@ fn render_change(
                 UserLine::config_key(key.as_str()),
                 UserLine::authored(" set to "),
                 config_scalar_line(value),
+                UserLine::authored(" in "),
+                settings_line(scope),
             ]),
         )?,
         ConfigChange::SetList { key, values } => {
-            render_list_change(output, *key, values, masked_by.is_some())?;
+            render_list_change(output, scope, *key, values, masked_by.is_some())?;
         }
         ConfigChange::Cleared { key } => ui::success(
             output,
             &UserLine::compose([
                 UserLine::config_key(key.as_str()),
-                UserLine::authored(" cleared (explicit empty list)"),
+                UserLine::authored(" cleared in "),
+                settings_line(scope),
+                UserLine::authored(" (explicit empty list)"),
             ]),
         )?,
         ConfigChange::Unset { key } => ui::success(
             output,
             &UserLine::compose([
                 UserLine::config_key(key.as_str()),
-                UserLine::authored(" unset"),
+                UserLine::authored(" unset in "),
+                settings_line(scope),
             ]),
         )?,
     }
@@ -95,9 +110,7 @@ fn render_change(
         "The saved setting is overridden by "
     };
     let source = match source {
-        ConfigSource::Scope(scope) => {
-            UserLine::compose([scope_line(scope), UserLine::authored(" settings")])
-        }
+        ConfigSource::Scope(scope) => settings_line(scope),
         _ => UserLine::compose([UserLine::authored("the "), config_source_line(source)]),
     };
     ui::caution(
@@ -138,6 +151,7 @@ fn value_rows(
 
 fn render_list_change(
     output: &mut Output<'_>,
+    scope: ConfigScope,
     key: SettingKey,
     values: &[String],
     masked: bool,
@@ -145,7 +159,7 @@ fn render_list_change(
     ui::success_heading(
         output,
         Stream::Stderr,
-        &UserLine::authored("Config updated"),
+        &UserLine::compose([UserLine::authored("Updated "), settings_line(scope)]),
         &list_heading(key, values.len()),
     )?;
     let omitted = value_rows(
@@ -210,7 +224,7 @@ mod tests {
             &mut Output::new(&mut stdout, &mut Vec::new()),
             SettingKey::GitIgnorePatterns,
             [UserLine::quoted("a,b"), UserLine::quoted("data\nfiles")].into_iter(),
-            ConfigSource::Scope(gat_core::config::ConfigScope::Global),
+            ConfigSource::Scope(ConfigScope::Global),
         )
         .unwrap();
         let styled = String::from_utf8(stdout).unwrap();
@@ -245,6 +259,7 @@ mod tests {
         super::super::render(
             &mut Output::new(&mut stdout, &mut stderr),
             Outcome::Configured(ConfigOutcome::Changed {
+                scope: ConfigScope::Local,
                 change: ConfigChange::SetList {
                     key: SettingKey::GitIgnorePatterns,
                     values: vec!["a,b".into(), "data files".into()],
@@ -256,14 +271,12 @@ mod tests {
         assert!(stdout.is_empty());
         assert_eq!(
             crate::output::strip_ansi(&String::from_utf8(stderr).unwrap()),
-            "✓ Config updated: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n"
+            "✓ Updated local settings: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n"
         );
     }
 
     #[test]
     fn long_config_lists_keep_the_source_and_recommend_only_read_only_follow_up() {
-        use gat_core::config::ConfigScope;
-
         let key = SettingKey::GitIgnorePatterns;
         let source = ConfigSource::Scope(ConfigScope::Local);
         let values = (0..21).map(|i| format!("item {i}")).collect::<Vec<_>>();
@@ -272,10 +285,12 @@ mod tests {
             values: values.clone(),
         };
         let write = ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
             change: change.clone(),
             masked_by: None,
         };
         let masked = ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
             change,
             masked_by: Some(source),
         };

@@ -18,6 +18,17 @@ use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 
+/// An interruption that arrived once the command had done all its work. The
+/// outcome itself would read like the report of an uninterrupted command.
+pub fn interrupted_after_finishing(output: &mut Output<'_>) -> Result<(), WriteFailure> {
+    interrupted(
+        output,
+        &[UserLine::authored(
+            "The command finished before it could stop.",
+        )],
+    )
+}
+
 /// Report a signal once after work drains. Preserve confirmed effects from
 /// the cancellation diagnostic without suggesting a retry after a signal.
 pub fn interrupted(output: &mut Output<'_>, details: &[UserLine]) -> Result<(), WriteFailure> {

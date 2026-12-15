@@ -1,9 +1,8 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind, SyncError,
-    SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
-    SyncGitIgnoreFailureKind as GitIgnoreFailureKind,
+    GitIgnoreFailureKind, RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind,
+    SyncError, SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
@@ -156,7 +155,7 @@ const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
     }
 }
 
-fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
+pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
     match kind {
         GitIgnoreFailureKind::Lock(kind) => {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))

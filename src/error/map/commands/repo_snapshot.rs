@@ -42,7 +42,7 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
         }
         RepoSnapshotErrorKind::Snapshot(kind) => match kind {
             SnapshotFailureKind::UnknownSelection(name) => {
-                super::super::repository::unknown_selection_diagnostic(name.as_str())
+                super::super::repository::unknown_default_selection_diagnostic(name.as_str())
             }
             SnapshotFailureKind::UnknownDefaultRemote(name) => {
                 super::super::remote_catalog::unknown_default_remote_diagnostic(name.as_str())

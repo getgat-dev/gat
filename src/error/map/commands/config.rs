@@ -3,7 +3,6 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::{ConfigError, ResourceAction};
-use gat_core::config::ConfigKeyPath;
 use gat_core::config_keys::{ConfigPath, ConfigResource, ResourceDefault, ResourceField};
 
 impl From<ConfigError> for Failure {
@@ -77,18 +76,6 @@ impl From<ConfigError> for Failure {
     }
 }
 
-/// A named entry can contain dots. Match its outer section and final field
-/// against the same schema used for configuration document diagnostics.
-fn resource_path(key: &str) -> Option<ConfigPath> {
-    let (namespace, rest) = key.split_once('.')?;
-    let path = match rest.rsplit_once('.') {
-        Some(("", _)) => return None,
-        Some((name, field)) => ConfigKeyPath::from_keys([namespace, name, field]),
-        None => ConfigKeyPath::from_keys([namespace, rest]),
-    };
-    path.field_spec().map(|spec| spec.path)
-}
-
 /// Commands are fixed templates. Never copy a name or supplied value into them.
 const fn update_command(field: ResourceField) -> &'static str {
     match field {
@@ -110,7 +97,7 @@ const fn update_command(field: ResourceField) -> &'static str {
 }
 
 fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceAction) -> Diagnostic {
-    let path = resource_path(key);
+    let path = ConfigPath::parse(key);
     let (inspect, help) = match resource {
         ConfigResource::Remote => ("gat remote show <name>", "gat remote --help"),
         ConfigResource::Route => ("gat route show <name>", "gat route --help"),

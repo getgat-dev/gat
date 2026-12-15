@@ -65,11 +65,15 @@ pub enum SelectionOutcome {
     },
     Show(SelectionRecord),
     Saved {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: SelectionName,
         /// Extent of the saved definition, not the number of current matches.
         unrestricted: bool,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: SelectionName,
         revealed: Option<ConfigScope>,
     },
@@ -120,12 +124,7 @@ pub fn saved_selection(
             let layers = repo.load_config_layers()?;
             let default = super::resource::definition(&layers, |c| c.selections.default.as_ref());
             let definitions = super::resource::definitions(&layers, |c| &c.selections.by_name);
-            let undefined_default = default
-                .filter(|(name, _)| !definitions.contains_key(name))
-                .map(|(name, chosen_in)| UndefinedDefault {
-                    name: name.clone(),
-                    chosen_in,
-                });
+            let undefined_default = super::resource::undefined_default(default, &definitions);
             let records = definitions
                 .into_iter()
                 .map(|(name, (definition, scope))| SelectionRecord {
@@ -206,7 +205,11 @@ pub fn saved_selection(
             let unrestricted = definition.is_unrestricted();
             cfg.selections.by_name.insert(name.clone(), definition);
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Saved { name, unrestricted })
+            Ok(SelectionOutcome::Saved {
+                scope,
+                name,
+                unrestricted,
+            })
         }
         SelectionRequest::Update {
             name,
@@ -241,7 +244,11 @@ pub fn saved_selection(
             }
             let unrestricted = definition.is_unrestricted();
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Saved { name, unrestricted })
+            Ok(SelectionOutcome::Saved {
+                scope,
+                name,
+                unrestricted,
+            })
         }
         SelectionRequest::Remove { name, scope } => {
             let edit = repo.begin_configuration_edit()?;
@@ -267,7 +274,11 @@ pub fn saved_selection(
                 return Err(SavedSelectionError::DefaultWouldDangle { name, chosen_in });
             }
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Removed { name, revealed })
+            Ok(SelectionOutcome::Removed {
+                scope,
+                name,
+                revealed,
+            })
         }
     }
 }

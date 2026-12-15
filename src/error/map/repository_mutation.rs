@@ -1,6 +1,7 @@
 //! Root-owned presentation for engine repository-state workflow errors.
 
 use crate::error::{Diagnostic, ErrorCode, Failure};
+use crate::presentation::UserLine;
 use gat_engine::{RepositoryMutationError, RepositoryStateError};
 
 impl From<RepositoryStateError> for Failure {
@@ -23,6 +24,13 @@ impl From<RepositoryStateError> for Failure {
                 ErrorCode::GitOperationFailed,
                 "Gat couldn't discover files in this repository",
             ),
+            RepositoryStateError::UnrepresentablePath { path, .. } => Diagnostic::new(
+                ErrorCode::InvalidPath,
+                "Gat cannot track a file with this name",
+            )
+            .with_subject(UserLine::path(std::path::Path::new(path)))
+            .with_detail("Tracked names must be valid UTF-8 and cannot contain a backslash.")
+            .with_hint("Rename the file, or exclude it in `.gatignore`."),
             RepositoryStateError::GatIgnore { source } => Diagnostic::new(
                 super::io_code(source),
                 "Gat couldn't read this repository's .gatignore",

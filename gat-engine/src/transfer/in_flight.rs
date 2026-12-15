@@ -67,6 +67,17 @@ impl<T, S> InFlight<T, S> {
         }
     }
 
+    /// Retires every completed obligation in input order and drops the
+    /// unfinished ones, once a stopped coordinator will finish no more.
+    pub(crate) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
+        self.first += self.slots.len();
+        for (item, status) in self.slots.drain(..) {
+            if let Some(status) = status {
+                retired(item, status);
+            }
+        }
+    }
+
     fn offset(&self, index: usize) -> usize {
         index
             .checked_sub(self.first)
@@ -110,6 +121,21 @@ mod tests {
         in_flight.admit(());
         in_flight.complete(0, ());
         in_flight.complete(0, ());
+    }
+
+    #[test]
+    fn abandoning_retires_completions_behind_an_unfinished_obligation() {
+        let mut in_flight = InFlight::default();
+        for item in ["a", "b", "c", "d"] {
+            in_flight.admit(item);
+        }
+        in_flight.complete(3, 'd');
+        in_flight.complete(1, 'b');
+        let mut retired = Vec::new();
+        in_flight.abandon(|item, status| retired.push((item, status)));
+        assert_eq!(retired, [("b", 'b'), ("d", 'd')]);
+        assert_eq!(in_flight.len(), 0);
+        assert_eq!(in_flight.admit("e"), 4, "indices keep counting");
     }
 
     #[test]

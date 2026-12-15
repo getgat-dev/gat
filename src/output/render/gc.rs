@@ -147,13 +147,10 @@ mod tests {
     use gat_engine::GcReport;
 
     fn displayed(outcome: &GcOutcome, width: usize) -> String {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut output = Output::new(&mut stdout, &mut stderr);
-        output.set_layouts(OutputLayout::default(), OutputLayout::bounded(width));
-        render(&mut output, outcome).unwrap();
-        assert!(stdout.is_empty());
-        crate::output::strip_ansi(&String::from_utf8(stderr).unwrap())
+        let layout = OutputLayout::bounded(width);
+        let styled =
+            crate::output::rendered(Stream::Stderr, layout, |output| render(output, outcome));
+        crate::output::strip_ansi(&styled)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")

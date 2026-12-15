@@ -92,6 +92,19 @@ fn quoted(text: &str) -> String {
     result
 }
 
+/// Recovery where Gat cannot rebuild an unreadable lock.
+pub(crate) const RESTORE_LOCK_HINT: &str =
+    "Restore gat.lock from a trusted version-control revision before retrying.";
+
+/// The flag that selects `scope` for a configuration write.
+pub(crate) const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str {
+    match scope {
+        gat_core::config::ConfigScope::Global => "--global",
+        gat_core::config::ConfigScope::Project => "--project",
+        gat_core::config::ConfigScope::Local => "--local",
+    }
+}
+
 /// Approved user-visible text with its wrapping metadata. There is no
 /// `From<String>`, `From<dyn Error>`, or generic `Display` conversion, so
 /// arbitrary text cannot become a `UserLine` by accident. Build one from:
@@ -233,7 +246,7 @@ impl UserLine {
         command: &'static str,
         scope: gat_core::config::ConfigScope,
     ) -> Self {
-        Self::raw(format!("`{command} --{}`", scope.as_str()))
+        Self::raw(format!("`{command} {}`", config_scope_flag(scope)))
     }
 
     /// "Run `command`" then `suffix`: a hint naming a command to run.

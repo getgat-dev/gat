@@ -24,8 +24,11 @@ pub(super) fn no_remote_configured_diagnostic(
     path: Option<&gat_core::lexical_path::GatPath>,
 ) -> Diagnostic {
     let diagnostic = match path {
-        Some(path) => Diagnostic::new(ErrorCode::RemoteNotConfigured, "No remote selected for")
-            .with_subject(UserLine::gat_path(path)),
+        Some(path) => Diagnostic::new(
+            ErrorCode::RemoteNotConfigured,
+            "No remote selected for this path",
+        )
+        .with_subject(UserLine::gat_path(path)),
         None => Diagnostic::new(ErrorCode::RemoteNotConfigured, "No remote selected"),
     };
     diagnostic

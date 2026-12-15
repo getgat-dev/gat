@@ -15,7 +15,7 @@ fn mount_scope_diagnostic(
         .with_subject(UserLine::identifier(name.as_str()))
         .with_detail(super::definition_scope(scope, requested))
         .with_hint(UserLine::use_hint(
-            super::config_scope_flag(scope),
+            crate::presentation::config_scope_flag(scope),
             " to target the effective mount.",
         ))
 }

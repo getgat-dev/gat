@@ -75,7 +75,7 @@
 //! ```
 
 mod hex;
-mod newline;
+pub mod newline;
 mod serde_text;
 
 pub mod cache_location;

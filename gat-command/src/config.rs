@@ -90,6 +90,8 @@ pub enum ConfigOutcome {
         source: ConfigSource,
     },
     Changed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         change: ConfigChange,
         masked_by: Option<ConfigSource>,
     },
@@ -215,6 +217,7 @@ pub fn config(
         ConfigSource::Default => false,
     };
     Ok(ConfigOutcome::Changed {
+        scope,
         change,
         masked_by: masked.then_some(source),
     })

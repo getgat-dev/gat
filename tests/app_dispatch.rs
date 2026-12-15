@@ -81,6 +81,7 @@ fn remote_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     .unwrap();
 
     let app::Outcome::Remote(RemoteOutcome::Added {
+        scope: ConfigScope::Project,
         name,
         url: configured,
     }) = outcome
@@ -122,7 +123,7 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
 
     assert!(matches!(
         outcome,
-        app::Outcome::Route(RouteOutcome::Added { name, path, remote })
+        app::Outcome::Route(RouteOutcome::Added { scope: ConfigScope::Local, name, path, remote })
             if name.as_str() == "models"
                 && path.as_str() == "vendor/models"
                 && remote.as_str() == "archive"
@@ -162,6 +163,7 @@ fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     let app::Outcome::Configured(ConfigOutcome::Changed {
         change: ConfigChange::Set { key, value },
         masked_by: None,
+        scope: ConfigScope::Project,
     }) = outcome
     else {
         panic!("expected an effective setting change");

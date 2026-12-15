@@ -22,14 +22,6 @@ mod sync;
 mod system;
 mod transfer;
 
-const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str {
-    match scope {
-        gat_core::config::ConfigScope::Global => "--global",
-        gat_core::config::ConfigScope::Project => "--project",
-        gat_core::config::ConfigScope::Local => "--local",
-    }
-}
-
 fn definition_scope(
     actual: gat_core::config::ConfigScope,
     requested: Option<gat_core::config::ConfigScope>,

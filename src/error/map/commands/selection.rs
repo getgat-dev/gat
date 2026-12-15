@@ -6,6 +6,24 @@ use gat_command::{ResourceKind, ResourceScopeError, SavedSelectionError};
 
 impl From<ResourceScopeError> for Failure {
     fn from(error: ResourceScopeError) -> Self {
+        let flag = crate::presentation::config_scope_flag(error.actual);
+        // Adding the same name overrides the definition only from a scope
+        // that takes precedence.
+        let hint = if error.requested.precedence() > error.actual.precedence() {
+            UserLine::compose([
+                UserLine::use_hint(
+                    flag,
+                    " with `update` or `remove` to change the effective definition. To override it, add the same name with ",
+                ),
+                UserLine::command(crate::presentation::config_scope_flag(error.requested)),
+                UserLine::authored("."),
+            ])
+        } else {
+            UserLine::use_hint(
+                flag,
+                " with `update` or `remove` to change the effective definition. To add a separate definition, choose a different name.",
+            )
+        };
         Self::expected(
             Diagnostic::new(
                 ErrorCode::InvalidConfig,
@@ -17,10 +35,7 @@ impl From<ResourceScopeError> for Failure {
             )
             .with_subject(UserLine::identifier(&error.name))
             .with_detail(super::definition_scope(error.actual, Some(error.requested)))
-            .with_hint(UserLine::use_hint(
-                super::config_scope_flag(error.actual),
-                " with `update` or `remove` to change the effective definition. To add a separate definition, choose a different name.",
-            )),
+            .with_hint(hint),
         )
     }
 }
@@ -90,6 +105,27 @@ mod tests {
             );
             assert!(diagnostic.hints()[0].contains("`--local`"));
             assert!(diagnostic.hints()[0].contains("choose a different name"));
+        }
+    }
+
+    #[test]
+    fn a_higher_precedence_request_is_told_how_to_override() {
+        use gat_core::config::ConfigScope::{Global, Local, Project};
+        for (actual, requested, flag) in [
+            (Project, Local, "`--local`"),
+            (Global, Project, "`--project`"),
+        ] {
+            let failure = Failure::from(ResourceScopeError {
+                kind: ResourceKind::Remote,
+                name: "runtime".into(),
+                actual,
+                requested,
+            });
+            let hint = &failure.diagnostic().hints()[0];
+            assert!(
+                hint.ends_with(&format!("add the same name with {flag}.")),
+                "{hint}"
+            );
         }
     }
 

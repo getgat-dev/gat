@@ -16,7 +16,7 @@ impl From<SystemError> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 UserLine::compose([
                     UserLine::authored(
-                        "`--restore-backup` or `--promote-staged` are only valid with ",
+                        "`--restore-backup` and `--promote-staged` are only valid with ",
                     ),
                     UserLine::command("gat system repair lock"),
                 ]),
@@ -25,7 +25,7 @@ impl From<SystemError> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 UserLine::compose([
                     UserLine::authored(
-                        "`--purge-objects` or `--purge-temporary` are only valid with ",
+                        "`--purge-objects` and `--purge-temporary` are only valid with ",
                     ),
                     UserLine::command("gat system clean cache"),
                     UserLine::authored(" or "),
@@ -40,14 +40,19 @@ impl From<SystemError> for Failure {
                     )
                     .with_detail(UserLine::compose([
                         UserLine::authored("Found format version "),
-                        UserLine::number(version),
+                        UserLine::number(*version),
                         UserLine::authored(". Gat left cached objects and metadata unchanged."),
                     ]))
                     .with_hint("Use a compatible version of Gat to repair the cache first."),
-                    MaintenanceErrorKind::Repository => Diagnostic::new(
-                        ErrorCode::InvalidConfig,
-                        "Could not load repository maintenance configuration",
-                    ),
+                    MaintenanceErrorKind::Configuration(scope, kind) => {
+                        super::super::config::configuration_diagnostic(
+                            kind,
+                            super::super::config_load_summary(*scope),
+                        )
+                    }
+                    MaintenanceErrorKind::GitIgnore(kind) => {
+                        super::super::sync::classify_gitignore(kind)
+                    }
                     MaintenanceErrorKind::Lock => {
                         Diagnostic::new(ErrorCode::StateUnavailable, "Could not maintain gat.lock")
                     }
@@ -140,13 +145,14 @@ mod tests {
             .maintenance()
             .repair_git()
             .unwrap_err();
-        assert_eq!(error.kind(), MaintenanceErrorKind::Git);
+        assert!(matches!(error.kind(), MaintenanceErrorKind::GitIgnore(_)));
 
         let failure = Failure::from(SystemError::Maintenance {
             source: error,
             completed: Vec::new(),
         });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::UnsupportedFileType);
+        assert!(!failure.diagnostic().hints().is_empty());
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
 
@@ -167,7 +173,7 @@ mod tests {
         let error = repo.maintenance().clean_cache(false, true).unwrap_err();
         assert_eq!(
             error.kind(),
-            MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
+            &MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
         );
         let failure = Failure::from(SystemError::Maintenance {
             source: error,

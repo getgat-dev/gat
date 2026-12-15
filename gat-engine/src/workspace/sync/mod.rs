@@ -35,8 +35,8 @@ use gat_io::LockStore;
 pub use desired_index::RefreshResult;
 pub(crate) use error::Result;
 pub use error::{
-    CacheFailureKind, FileStateFailureKind, GitIgnoreFailureKind, MutationAuthorityFailureKind,
-    SyncError, SyncErrorKind, WorktreePathFailureKind,
+    CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncError, SyncErrorKind,
+    WorktreePathFailureKind,
 };
 pub use follow_up::sync_unresolved;
 
@@ -500,7 +500,11 @@ pub fn sync_from_snapshot(
         return plan_dry_run(operation, opts, progress);
     }
     let mut guard = operation.mutate()?;
-    execute_mutating_sync(&mut guard, opts, progress)
+    let mut outcome = SyncOutcome::default();
+    match execute_mutating_sync(&mut guard, opts, progress, &mut outcome) {
+        Ok(()) => Ok(outcome),
+        Err(error) => Err(error.after(outcome)),
+    }
 }
 
 /// `--dry-run`'s read-only path: it never registers cache usage, creates or
@@ -581,7 +585,8 @@ fn execute_mutating_sync(
     guard: &mut crate::mutation::MutationGuard<'_, '_>,
     opts: &SyncOptions,
     progress: Option<&gat_core::progress::ProgressHandle>,
-) -> Result<SyncOutcome> {
+    outcome: &mut SyncOutcome,
+) -> Result<()> {
     // Both planners below stream from the desired mirror.
     let mut store = open_revalidated_store(guard, progress)?;
 
@@ -593,7 +598,7 @@ fn execute_mutating_sync(
     // when the store opened.
     let policy = opts.policy.for_ledger(store.validation_required());
 
-    let mut outcome = if policy.validation() == Validation::TrustState {
+    if policy.validation() == Validation::TrustState {
         // Plan only the dirty rows of the desired mirror. The path scope is a
         // lexical range over the dirty index; selection globs are matched in
         // Rust against just those candidates. Rows stream in
@@ -603,48 +608,62 @@ fn execute_mutating_sync(
         // one execution sink, so a publication obstructed by a directory can
         // wait for removals from a later chunk.
         let scope = opts.selection.scope_path();
-        execute_plan(repo, snapshot, session, opts.force, |cache, sink| {
-            let mut after: Option<gat_core::lexical_path::GatPath> = None;
-            loop {
-                let rows = store.dirty_rows_in_scope_after(scope, after.as_ref(), sync_window)?;
-                if rows.is_empty() {
-                    return Ok(());
+        execute_plan(
+            repo,
+            snapshot,
+            session,
+            opts.force,
+            outcome,
+            |cache, sink| {
+                let mut after: Option<gat_core::lexical_path::GatPath> = None;
+                loop {
+                    let rows =
+                        store.dirty_rows_in_scope_after(scope, after.as_ref(), sync_window)?;
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    test_support::record_dirty_rows(rows.len());
+                    after = Some(rows[rows.len() - 1].path.clone());
+                    set_phase(progress, ProgressActivity::ApplyingChanges);
+                    plan::plan_from_dirty_rows(cache, rows, &opts.selection, sink)?;
                 }
-                #[cfg(any(test, feature = "test-support"))]
-                test_support::record_dirty_rows(rows.len());
-                after = Some(rows[rows.len() - 1].path.clone());
-                set_phase(progress, ProgressActivity::ApplyingChanges);
-                plan::plan_from_dirty_rows(cache, rows, &opts.selection, sink)?;
-            }
-        })?
+            },
+        )?;
     } else {
         // Validation walks every selected path, streaming desired rows from
         // the refreshed mirror rather than reparsing `gat.lock`.
         set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-        execute_plan(repo, snapshot, session, opts.force, |cache, sink| {
-            plan::plan_into_sink(
-                repo,
-                cache,
-                plan::DesiredSource::Store(&store),
-                &opts.selection,
-                policy,
-                merge_window,
-                sink,
-            )
-        })?
-    };
+        execute_plan(
+            repo,
+            snapshot,
+            session,
+            opts.force,
+            outcome,
+            |cache, sink| {
+                plan::plan_into_sink(
+                    repo,
+                    cache,
+                    plan::DesiredSource::Store(&store),
+                    &opts.selection,
+                    policy,
+                    merge_window,
+                    sink,
+                )
+            },
+        )?;
+    }
 
     // The managed `.gitignore` block depends on the whole desired set and
     // `git.ignore_patterns`, never on this run's selection.
     outcome.gitignore =
         gitignore::reconcile_proven(repo, &mut store.gitignore_state(), snapshot.config(), &[])
             .map_err(Box::new)?;
-    trust_proven_ledger(opts, &outcome, &mut store)?;
-    Ok(outcome)
+    trust_proven_ledger(opts, outcome, &mut store)
 }
 
 /// Applies every action `produce` plans, in order, to the working tree and
-/// the materialized state. The sink writes through its own connection
+/// the materialized state, adding what it did to `outcome`. The sink writes through its own connection
 /// because the caller's store stays borrowed by the planner's streaming
 /// reads; WAL lets one writer and readers share the database.
 fn execute_plan(
@@ -652,14 +671,15 @@ fn execute_plan(
     snapshot: &crate::snapshot::Snapshot,
     session: &mut crate::session::Session,
     force: bool,
+    outcome: &mut SyncOutcome,
     produce: impl FnOnce(&gat_io::CacheClient, &mut execute::ExecutePlanSink<'_>) -> Result<()>,
-) -> Result<SyncOutcome> {
+) -> Result<()> {
     let mut write_store = StateStore::open(repo.layout())?;
     let mode = snapshot.materialization_strategy();
     session
         .cache_session_mut()
         .sync_scoped_cache(snapshot.cache_root(), |cache| {
-            execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, force)
+            execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, force, outcome)
                 .run(|sink| produce(cache, sink))
         })
 }

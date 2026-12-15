@@ -177,7 +177,7 @@ pub use gc::{
     GcRepositoryIssue,
 };
 pub use git_location::{GitLocationValidationError, validate_git_location};
-pub use gitignore::{GitIgnoreClean, GitIgnoreStatus, GitInspect};
+pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreStatus, GitInspect};
 pub use history::{
     HistoryError, HistoryErrorKind, HistoryVisitStats, ResolveCommitError, ResolveCommitErrorKind,
     parse_cli_date,
@@ -246,7 +246,6 @@ pub use transfer::{
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
-    GitIgnoreFailureKind as SyncGitIgnoreFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
     SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,

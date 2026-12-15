@@ -154,18 +154,18 @@ pub fn dim(word: &str) -> String {
 /// formatting entry
 /// point left here.
 pub fn action(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Pending, line)
+    message(output, Status::Pending, line)
 }
 
 /// Print a ✓ success line to stderr: a routine confirmation, not the
 /// command's actual stdout result.
 pub fn success(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Success, line)
+    message(output, Status::Success, line)
 }
 
 /// Print a ! warning line to stderr for a problem or partial result needing attention.
 pub fn caution(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Warning, line)
+    message(output, Status::Warning, line)
 }
 
 impl Status {
@@ -267,17 +267,15 @@ const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
     if line.body.is_empty() { "" } else { " " }
 }
 
-fn message(
-    output: &mut Output<'_>,
-    stream: Stream,
-    status: Status,
-    text: &UserLine,
-) -> Result<(), WriteFailure> {
+/// One status line on stderr, continued under its text.
+fn message(output: &mut Output<'_>, status: Status, text: &UserLine) -> Result<(), WriteFailure> {
     let prefix = format!("{} ", status.symbol());
-    for (index, line) in flow::lines(&prefix, "  ", text, output.prose_width(stream)).enumerate() {
+    for (index, line) in
+        flow::lines(&prefix, "  ", text, output.prose_width(Stream::Stderr)).enumerate()
+    {
         if index == 0 {
             output.line(
-                stream,
+                Stream::Stderr,
                 format_args!(
                     "{}{}{}",
                     status.styled(),
@@ -286,7 +284,7 @@ fn message(
                 ),
             )?;
         } else {
-            placed(output, stream, &line)?;
+            placed(output, Stream::Stderr, &line)?;
         }
     }
     Ok(())
@@ -715,28 +713,30 @@ pub(super) struct FullColumns {
     padding: String,
 }
 
-impl FullColumns {
-    // Approved labels have no controls. Both passes can count printable
-    // ASCII by byte, reserving Unicode measurement for non-ASCII labels.
-    fn width(label: &str) -> usize {
-        if label.is_ascii() {
-            label.len()
-        } else {
-            label.width()
-        }
+// Approved labels have no controls. Both passes can count printable ASCII by
+// byte, reserving Unicode measurement for non-ASCII labels.
+fn full_width(label: &str) -> usize {
+    if label.is_ascii() {
+        label.len()
+    } else {
+        label.width()
     }
+}
 
-    pub(super) fn measure<'a>(
-        paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
-        labels: impl Iterator<Item = UserLine>,
-    ) -> Self {
-        let label = paths
-            .map(|path| Self::width(&crate::presentation::display_identity(path.as_str())))
-            .chain(labels.map(|label| Self::width(label.as_str())))
-            .max()
-            .unwrap_or(0);
+/// The width [`FullColumns`] gives a path label, without building the label.
+pub(super) fn path_width(path: &gat_core::lexical_path::GatPath) -> usize {
+    full_width(&crate::presentation::display_identity(path.as_str()))
+}
+
+/// The width [`FullColumns`] gives any other label.
+pub(super) fn label_width(label: &UserLine) -> usize {
+    full_width(label.as_str())
+}
+
+impl FullColumns {
+    pub(super) fn measure(label_widths: impl Iterator<Item = usize>) -> Self {
         Self {
-            padding: " ".repeat(label),
+            padding: " ".repeat(label_widths.max().unwrap_or(0)),
         }
     }
 
@@ -778,7 +778,7 @@ impl FullColumns {
     ) -> Result<(), WriteFailure> {
         let marker = status.styled();
         if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
-            let padding = self.padding.get(Self::width(label)..).unwrap_or_default();
+            let padding = self.padding.get(full_width(label)..).unwrap_or_default();
             let detail = styled(detail.as_str(), detail.secondary_ranges());
             output.line(
                 stream,

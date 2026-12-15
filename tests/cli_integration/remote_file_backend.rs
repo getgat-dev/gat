@@ -45,7 +45,7 @@ fn fetch_fails_clearly_when_remote_object_is_missing() {
     );
     let err = stderr(&out);
     assert!(
-        err.contains("Object missing from remote `origin` for") && err.contains("big.bin"),
+        err.contains("Object missing from remote `origin`: ") && err.contains("big.bin"),
         "expected the missing object named on stderr: {err}"
     );
     assert_no_low_level_error_leak(&out, &[]);
@@ -72,7 +72,10 @@ fn a_late_routing_error_reports_only_new_uploads_and_downloads() {
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
         let text = stderr(&out);
-        assert!(text.contains("No remote selected for `z.bin`"), "{text}");
+        assert!(
+            text.contains("No remote selected for this path: `z.bin`"),
+            "{text}"
+        );
         assert_eq!(
             text.matches("Uploaded 1 object copy").count(),
             usize::from(uploaded),
@@ -87,7 +90,10 @@ fn a_late_routing_error_reports_only_new_uploads_and_downloads() {
         let out = gat(dir, &[command]);
         assert_eq!(out.status.code(), Some(1));
         let text = stderr(&out);
-        assert!(text.contains("No remote selected for `z.bin`"), "{text}");
+        assert!(
+            text.contains("No remote selected for this path: `z.bin`"),
+            "{text}"
+        );
         assert_eq!(text.matches("Fetched 1 object").count(), 1, "{text}");
         assert!(!dir.join("a.bin").exists());
         assert!(!dir.join("z.bin").exists());
@@ -126,7 +132,7 @@ fn failed_transfers_report_completed_downloads_once_and_only_sync_updates_files(
             "{err}"
         );
         assert!(
-            words.contains("Object missing from remote `origin` for `z.bin`"),
+            words.contains("Object missing from remote `origin`: `z.bin`"),
             "{err}"
         );
         let synced = args[0] == "sync";
@@ -163,7 +169,7 @@ fn sync_fetch_reports_applied_changes_once_when_a_remote_object_is_missing() {
         let err = stderr(&out);
         assert_eq!(err.matches("✗ error:").count(), 1, "{err}");
         assert!(
-            err.contains("Object missing from remote `origin` for `a.bin`"),
+            err.contains("Object missing from remote `origin`: `a.bin`"),
             "{err}"
         );
         assert_eq!(

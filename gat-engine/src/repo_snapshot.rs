@@ -170,14 +170,6 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
             RepoSnapshotErrorKind::Filesystem(classify_io(source))
         }
         RepositoryError::NotRepository => RepoSnapshotErrorKind::Repository,
-        RepositoryError::ConfigurationChanged { scope }
-        | RepositoryError::ConfigLoad { scope, .. }
-        | RepositoryError::ConfigLoadScoped { scope, .. }
-        | RepositoryError::ConfigDirectoryCreate { scope, .. }
-        | RepositoryError::ConfigSerialize { scope, .. }
-        | RepositoryError::ConfigWrite { scope, .. } => {
-            RepoSnapshotErrorKind::Configuration(Some(*scope), source.config_failure_kind())
-        }
         RepositoryError::InvalidEffectiveSelections(
             gat_core::config::ConfigError::UnknownSelection { name },
         ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownSelection(name.clone())),
@@ -202,13 +194,10 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
             other_name: other_name.clone(),
             other_target: other_target.clone(),
         }),
-        RepositoryError::ConfigPathUnavailable
-        | RepositoryError::UndefinedResourceRemote { .. }
-        | RepositoryError::InvalidEffectiveMounts(_)
-        | RepositoryError::InvalidEffectiveSelections(_)
-        | RepositoryError::InvalidEffectiveRoutes(_) => {
-            RepoSnapshotErrorKind::Configuration(None, crate::ConfigAccessFailureKind::Invalid)
-        }
+        _ => RepoSnapshotErrorKind::Configuration(
+            source.config_scope(),
+            source.config_failure_kind(),
+        ),
     }
 }
 
@@ -235,9 +224,10 @@ impl MountWorkflowError {
 }
 
 fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
+    use crate::gitignore::GitIgnoreFailureKind;
     use crate::workspace::sync::{
-        CacheFailureKind, FileStateFailureKind, GitIgnoreFailureKind, MutationAuthorityFailureKind,
-        SyncErrorKind, WorktreePathFailureKind,
+        CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncErrorKind,
+        WorktreePathFailureKind,
     };
 
     match source.kind() {

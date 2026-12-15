@@ -51,10 +51,24 @@ fn push(repo: &Repo, progress: &dyn ProgressReporter) {
     .unwrap();
 }
 
-/// Interrupt precisely between steps, after a task has published its work.
 fn cancel_after(repo: &Repo, request: SyncRequest, step: ProgressOperation) -> SyncChanges {
+    cancel_after_nth(repo, request, step, 1)
+}
+
+/// Interrupt precisely between steps, after the `nth` task of a kind has
+/// published its work.
+fn cancel_after_nth(
+    repo: &Repo,
+    request: SyncRequest,
+    step: ProgressOperation,
+    nth: usize,
+) -> SyncChanges {
     #[derive(Clone)]
-    struct CancelAfter(ProgressOperation, gat_engine::TransferCancellation);
+    struct CancelAfter(
+        ProgressOperation,
+        gat_engine::TransferCancellation,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    );
 
     impl ProgressReporter for CancelAfter {
         fn begin(&self, spec: ProgressSpec) -> ProgressTask {
@@ -70,14 +84,20 @@ fn cancel_after(repo: &Repo, request: SyncRequest, step: ProgressOperation) -> S
         fn inc(&self, _: u64) {}
         fn set_activity(&self, _: &ProgressActivity) {}
         fn finish(&self) {
-            self.1.cancel();
+            if self.2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                self.1.cancel();
+            }
         }
     }
 
     let mut operation = gat_engine::DesiredOperation::acquire(repo, &NoopProgress)
         .unwrap()
         .finish_selection();
-    let progress = CancelAfter(step, operation.transfer_cancellation());
+    let progress = CancelAfter(
+        step,
+        operation.transfer_cancellation(),
+        std::sync::Arc::new(nth.into()),
+    );
     let error = gat_command::test_support::sync_with_operation(
         &mut operation,
         request,
@@ -734,6 +754,29 @@ fn cancellation_after_fetch_reports_the_download_without_pending_replacements() 
     assert_eq!(
         std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
         b"new"
+    );
+}
+
+/// The follow-up pass is the last step, so nothing after it would notice.
+#[test]
+fn cancellation_during_the_follow_up_pass_reports_the_files_it_replaced() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+
+    let effects = cancel_after_nth(&repo, request(), ProgressOperation::Synchronizing, 2);
+    assert_eq!(
+        effects,
+        SyncChanges {
+            fetched: 1,
+            replaced: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
     );
 }
 

@@ -101,7 +101,15 @@ fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {
         StateFailureKind::Corrupt => "Gat's local state is corrupted",
         StateFailureKind::Incompatible => "Gat's local state uses an unsupported format version",
     };
-    Diagnostic::new(state_code(kind), summary)
+    let diagnostic = Diagnostic::new(state_code(kind), summary);
+    if kind == StateFailureKind::Incompatible {
+        diagnostic.with_hint(crate::presentation::UserLine::run_hint(
+            "gat system repair state",
+            " to rebuild state from an older Gat. If a newer Gat wrote it, upgrade Gat.",
+        ))
+    } else {
+        diagnostic
+    }
 }
 
 /// The diagnostic for work stopped by a cancellation request.

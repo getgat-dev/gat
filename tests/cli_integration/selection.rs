@@ -215,7 +215,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["ls-files", "--selection", "missing"],
             1,
-            "Unknown selection `missing`",
+            "Unknown selection: `missing`",
         ),
         (
             vec!["ls-files", "--selection", "runtime", "--path", "."],
@@ -246,12 +246,12 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["selection", "add", "default", "--path", "."],
             1,
-            "Reserved selection name `default`",
+            "Reserved selection name: `default`",
         ),
         (
             vec!["selection", "default", "missing"],
             1,
-            "Unknown selection `missing`",
+            "Unknown selection: `missing`",
         ),
         (
             vec!["selection", "add", "bad", "--path", "../escape"],
@@ -277,7 +277,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         let result = gat(repo.path(), &[command]);
         assert_eq!(result.status.code(), Some(1), "{command}");
         assert!(
-            stderr(&result).contains("Default selection does not exist `missing`"),
+            stderr(&result).contains("Default selection does not exist: `missing`"),
             "{command}: {}",
             stderr(&result)
         );
@@ -482,7 +482,7 @@ fn unrestricted_selection_is_explicit_persistent_and_visible() {
         &["selection", "add", "all", "--local", "--path", "."],
     );
     assert!(saved.status.success());
-    assert!(stderr(&saved).contains("Saved selection: \"all\" (all tracked paths)"));
+    assert!(stderr(&saved).contains("Saved local selection: \"all\" (all tracked paths)"));
     assert!(!stdout(&gat(repo.path(), &["ls-files"])).contains("root.bin"));
     for args in [vec!["selection", "show", "all"], vec!["selection", "list"]] {
         assert!(stdout(&gat(repo.path(), &args)).contains("All tracked paths"));
@@ -518,7 +518,7 @@ fn unrestricted_selection_is_explicit_persistent_and_visible() {
         &["selection", "update", "all", "--local", "--clear-include"],
     );
     assert!(cleared.status.success());
-    assert!(stderr(&cleared).contains("Saved selection: \"all\" (all tracked paths)"));
+    assert!(stderr(&cleared).contains("Saved local selection: \"all\" (all tracked paths)"));
 }
 
 #[test]
@@ -627,7 +627,10 @@ fn first_push_guidance_requires_selection_after_adding_a_remote() {
         let out = run(&["push"]);
         assert_eq!(out.status.code(), Some(1));
         let err = stderr(&out);
-        assert!(err.contains("No remote selected for `sample.bin`"), "{err}");
+        assert!(
+            err.contains("No remote selected for this path: `sample.bin`"),
+            "{err}"
+        );
         for template in [
             "gat remote list",
             "gat remote add <name> <url>",
@@ -653,7 +656,7 @@ fn first_push_guidance_requires_selection_after_adding_a_remote() {
     assert!(stderr(&duplicate).contains("gat route update <name> --path <path>"));
     let same = run(&["route", "update", "sample", "--path", "sample.bin"]);
     assert_ok(&same, "same route");
-    assert!(stderr(&same).contains("unchanged"));
+    assert!(stderr(&same).contains("No change to project route \"sample\""));
     let update = run(&["route", "update", "sample", "--path", "other.bin"]);
     assert_ok(&update, "route update");
     let show = run(&["route", "show", "sample"]);

@@ -204,6 +204,8 @@ must be mapped.
 - Use `UserLine::secondary()` for supporting statistics and routine
   metadata. Keep actionable states, primary values, warnings and commands
   at full contrast. Apply terminal styles after measuring and wrapping.
+- Write each error summary as a complete statement. The renderer appends the
+  subject after a colon, as in ``Unknown remote: `origin` ``.
 - Prioritize affected rows in compact reports. Preserve essential details
   at narrow widths and keep full reports complete. Check both sides of
   layout thresholds and the row limit, with color disabled as well.

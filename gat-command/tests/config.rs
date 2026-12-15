@@ -144,6 +144,7 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
     assert_eq!(
         set,
         ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
             change: ConfigChange::SetList {
                 key: SettingKey::CacheMaterializationStrategy,
                 values: vec![
@@ -277,6 +278,7 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
             )
             .unwrap(),
             ConfigOutcome::Changed {
+                scope: ConfigScope::Project,
                 change: ConfigChange::Set {
                     key: SettingKey::CacheIngestStrategy,
                     value: ConfigScalarValue::IngestStrategy(expected),
@@ -313,6 +315,7 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
     assert!(matches!(
         outcome,
         ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
             change: ConfigChange::Set {
                 key: SettingKey::CacheLocation,
                 value: ConfigScalarValue::CacheLocation(ref value),
@@ -357,6 +360,7 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
             )
             .unwrap(),
             ConfigOutcome::Changed {
+                scope: ConfigScope::Project,
                 change: ConfigChange::Set {
                     key,
                     value: ConfigScalarValue::Boolean(true),
@@ -481,7 +485,11 @@ fn list_edits_report_the_written_change_and_any_higher_priority_source() {
     ] {
         assert_eq!(
             config(&repo, scoped_request(key, action, scope)).unwrap(),
-            ConfigOutcome::Changed { change, masked_by }
+            ConfigOutcome::Changed {
+                scope,
+                change,
+                masked_by
+            }
         );
     }
 }
@@ -504,6 +512,7 @@ fn ignore_patterns_preserve_commas() {
     assert_eq!(
         outcome,
         ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
             change: ConfigChange::SetList {
                 key: SettingKey::GitIgnorePatterns,
                 values: values.clone(),

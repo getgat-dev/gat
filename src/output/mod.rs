@@ -27,6 +27,27 @@ pub use writer::{Output, Stream, WriteFailure};
 
 pub(crate) use terminal::help_styles;
 
+/// Renders with one layout for both streams and returns the styled text of
+/// `stream`. The other stream must stay empty.
+#[cfg(test)]
+fn rendered(
+    stream: Stream,
+    layout: OutputLayout,
+    render: impl FnOnce(&mut Output<'_>) -> Result<(), WriteFailure>,
+) -> String {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut output = Output::new(&mut stdout, &mut stderr);
+    output.set_layouts(layout, layout);
+    render(&mut output).unwrap();
+    let (written, unused) = match stream {
+        Stream::Stdout => (stdout, stderr),
+        Stream::Stderr => (stderr, stdout),
+    };
+    assert!(unused.is_empty());
+    String::from_utf8(written).unwrap()
+}
+
 /// Exercise the process adapter's ANSI stripping in renderer tests.
 #[cfg(test)]
 pub(crate) fn strip_ansi(text: &str) -> String {

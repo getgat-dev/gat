@@ -9,6 +9,8 @@ const READINESS_TIMEOUT_HINT: &str = "Credential discovery or the remote endpoin
      unreachable. Check the configured credential provider and network access.";
 const LISTING_PERMISSION_HINT: &str = "Check the credentials resolved by this backend and \
      ensure they permit listing the configured remote root.";
+pub(super) const FILE_REMOTE_PERMISSION_HINT: &str =
+    "Check that you can create, read and write files in the remote's directory.";
 const PROVIDERS_REFERENCE_HINT: &str = "See https://getgat.dev/references/remote-providers for each provider's credential sources \
      and URL options.";
 const REMOTE_NOT_FOUND_HINT: &str = "Check the bucket or container name, the prefix, and the \
@@ -122,6 +124,18 @@ pub(super) fn remote_open_diagnostic(
         )
         .with_hint(credentials_hint(template))
         .with_hint(PROVIDERS_REFERENCE_HINT),
+        RemoteOpenFailureKind::PermissionDenied
+            if matches!(
+                template.scheme(),
+                TemplateScheme::Supported(RemoteScheme::File)
+            ) =>
+        {
+            remote(
+                ErrorCode::RemotePermissionDenied,
+                "Permission denied for the file remote's directory".into(),
+            )
+            .with_hint(FILE_REMOTE_PERMISSION_HINT)
+        }
         RemoteOpenFailureKind::PermissionDenied => remote(
             ErrorCode::RemotePermissionDenied,
             "The remote denied access with the resolved credentials".into(),

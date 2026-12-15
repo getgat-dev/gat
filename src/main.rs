@@ -156,7 +156,11 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
             _ => &[],
         };
         if !git_entrypoint {
-            let _ = output::render::interrupted(output, details);
+            let _ = if result.is_ok() {
+                output::render::interrupted_after_finishing(output)
+            } else {
+                output::render::interrupted(output, details)
+            };
         }
         return Ok(code);
     }

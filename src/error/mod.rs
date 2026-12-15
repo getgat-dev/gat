@@ -309,6 +309,7 @@ impl Diagnostic {
     }
 
     /// Attaches the path/remote-name/config-key this diagnostic is about.
+    /// Renderers introduce it with a colon, so the summary must stand alone.
     /// Renderers must not word-wrap this value. Takes `impl Into<UserLine>`
     /// -- a static subject works through `UserLine`'s
     /// `From<&'static str>`, a dynamic one must go through one of

@@ -45,10 +45,12 @@ so. To ignore patterns of your own there, set `git.ignore_patterns`.
 Gat v0.1.0 moves managed rules from `.git/info/exclude` to `.gitignore`.
 When upgrading from v0.0.15 or earlier, follow these steps.
 
-1. If Gat tracked the root `.gitignore` or `.gatignore`, use
+1. Run `gat system repair state` in each worktree to rebuild the local state in
+   the new format.
+2. If Gat tracked the root `.gitignore` or `.gatignore`, use
    `gat rm --cached` with that path to keep the file and remove its lock entry.
-2. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
-3. Run `gat system clean git` once per clone to remove the old block.
+3. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
+4. Run `gat system clean git` once per clone to remove the old block.
    Linked worktrees share the old file. Gat preserves your other rules.
 
 Prefer directory and glob arguments over long lists of files. Every `add`,

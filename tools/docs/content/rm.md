@@ -2,6 +2,7 @@
 Use `gat rm --cached PATH` to stop tracking while keeping the files on disk.
 Paths and glob patterns match entries in `gat.lock`, so you can also remove
 entries whose working files are missing.
+If any argument matches no tracked file, the command fails and removes nothing.
 
 The report counts paths removed from `gat.lock` and says whether Gat left
 working files untouched or removed any copies present. A missing working

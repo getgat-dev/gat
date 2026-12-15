@@ -87,14 +87,20 @@ pub enum RemoteOutcome {
         undefined_default: Option<UndefinedDefault<RemoteName>>,
     },
     Added {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RemoteName,
         url: RemoteUrlTemplate,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RemoteName,
         revealed: Option<ConfigScope>,
     },
     Updated {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RemoteName,
         url: RemoteUrlTemplate,
         changed: bool,
@@ -171,12 +177,7 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
             let layers = repo.load_config_layers()?;
             let default = super::resource::definition(&layers, |c| c.remotes.default.as_ref());
             let definitions = super::resource::definitions(&layers, |c| &c.remotes.by_name);
-            let undefined_default = default
-                .filter(|(name, _)| !definitions.contains_key(name))
-                .map(|(name, chosen_in)| UndefinedDefault {
-                    name: name.clone(),
-                    chosen_in,
-                });
+            let undefined_default = super::resource::undefined_default(default, &definitions);
             let records = definitions
                 .into_iter()
                 .map(|(name, (remote, _))| RemoteRecord {
@@ -212,7 +213,7 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
                 .by_name
                 .insert(name.clone(), RemoteConfig { url: url.clone() });
             edit.commit(&layers, &cfg, scope)?;
-            Ok(RemoteOutcome::Added { name, url })
+            Ok(RemoteOutcome::Added { scope, name, url })
         }
         RemoteRequest::Remove { name, scope } => {
             let edit = repo.begin_configuration_edit()?;
@@ -239,7 +240,11 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
                 return Err(RemoteError::DefaultWouldDangle { name, chosen_in });
             }
             edit.commit(&layers, &cfg, scope)?;
-            Ok(RemoteOutcome::Removed { revealed, name })
+            Ok(RemoteOutcome::Removed {
+                scope,
+                name,
+                revealed,
+            })
         }
         RemoteRequest::Show { name } => {
             let layers = repo.load_config_layers()?;
@@ -276,17 +281,17 @@ pub fn remote(repo: &Repository, request: RemoteRequest) -> Result<RemoteOutcome
                 .by_name
                 .get_mut(&name)
                 .ok_or_else(|| RemoteError::UnknownRemote { name: name.clone() })?;
-            let changed = url.as_ref().is_some_and(|url| &remote.url != url);
             if let Some(url) = url {
                 remote.url = url;
             }
             let url = remote.url.clone();
-            if changed {
-                edit.commit(&layers, &cfg, scope)?;
-            } else {
-                repo.validate_config_candidate(&layers, &cfg, scope)?;
-            }
-            Ok(RemoteOutcome::Updated { name, url, changed })
+            let changed = edit.commit(&layers, &cfg, scope)?;
+            Ok(RemoteOutcome::Updated {
+                scope,
+                name,
+                url,
+                changed,
+            })
         }
     }
 }
@@ -434,6 +439,7 @@ mod tests {
             name,
             url,
             changed: true,
+            scope: ConfigScope::Project,
         } = remote(
             &repo,
             RemoteRequest::Update {

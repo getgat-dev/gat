@@ -131,10 +131,7 @@ impl<'repo> Operation<'repo> {
     }
 
     /// Starts this operation's streaming publication pipeline.
-    pub fn publisher<T: crate::RemotePresenceObligation>(
-        &mut self,
-        progress: crate::ProgressUpdates,
-    ) -> crate::Publisher<'_, T> {
+    pub fn publisher(&mut self, progress: crate::ProgressUpdates) -> crate::Publisher<'_> {
         crate::Publisher::new(self.transfer_services(), progress)
     }
 

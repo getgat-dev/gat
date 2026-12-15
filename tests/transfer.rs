@@ -3073,6 +3073,30 @@ fn push_and_fetch_report_the_earlier_of_a_walk_and_a_transfer_failure() {
     }
 }
 
+/// A transfer failure reports the uploads that completed before it, exactly
+/// as a walk failure does.
+#[test]
+fn a_failed_push_counts_the_uploads_that_completed() {
+    common::enter_remote_runtime!();
+    for in_flight in [1, 8] {
+        let fixture = common::precedence_repo(&["a-good.bin", "z-bad.bin"]);
+        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let push = || {
+            let desired =
+                DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                    .unwrap();
+            push_selected(desired, None, &NoopProgress).unwrap_err()
+        };
+        let gat_command::PushError::Partial { uploaded, source } = push() else {
+            panic!("expected a partial push, limit {in_flight}");
+        };
+        assert_eq!(uploaded.get(), 1, "limit {in_flight}");
+        assert!(source.to_string().contains("z-bad.bin"), "{source}");
+        // The copy now exists, so a repeat uploads nothing new.
+        assert!(!matches!(push(), gat_command::PushError::Partial { .. }));
+    }
+}
+
 /// A cache read failure that verification reports for a whole batch is
 /// attributed to the lowest affected object, whatever the in-flight limit
 /// and therefore whatever the batch composition, for both push and fetch.

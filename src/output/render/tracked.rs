@@ -3,9 +3,7 @@
 use super::resource::resource_heading;
 use super::{render_scope_note, selection_scope_note};
 use crate::output::layout::DetailMode;
-use crate::output::list::{
-    render_full_rows, render_paths, render_projected_rows, render_selected_rows,
-};
+use crate::output::list::{render_paths, render_projected_rows, render_selected_rows};
 use crate::output::records::render_records;
 use crate::output::rows;
 use crate::output::rows::RowDetail;
@@ -62,21 +60,9 @@ pub(super) fn render_added(
             None => rows::ListRow::new(rows::ListStatus::Neutral, path),
         }
     };
-    if output.layout(Stream::Stdout).columns().is_some() {
-        render_projected_rows(output, eligible, Stream::Stdout, project)?;
-    } else {
-        let labels = eligible
-            .clone()
-            .filter(|row| detail(row).is_some())
-            .map(add_label);
-        render_full_rows(
-            output,
-            Stream::Stdout,
-            std::iter::empty(),
-            labels,
-            eligible.map(project),
-        )?;
-    }
+    let aligned =
+        |row: &gat_command::AddedRow| detail(row).map(|_| ui::label_width(&add_label(row)));
+    render_projected_rows(output, eligible, Stream::Stdout, aligned, project)?;
     ui::hints(output, Stream::Stdout, &add_hints(outcome))
 }
 
@@ -145,13 +131,6 @@ pub(super) fn render_removed(
         &UserLine::authored("Untracked"),
         &UserLine::counted(outcome.paths.len(), "file", "files"),
     )?;
-    if outcome.paths.is_empty() {
-        return ui::hints(
-            output,
-            Stream::Stdout,
-            &[UserLine::authored("No tracked files matched.")],
-        );
-    }
     ui::paragraph(
         output,
         Stream::Stdout,
@@ -378,9 +357,10 @@ fn render_tracked_rows<'a>(
     rows: impl Iterator<Item = TrackedRow<'a>> + Clone,
 ) -> Result<(), WriteFailure> {
     if output.layout(Stream::Stdout).columns().is_some() {
-        return render_projected_rows(output, rows, Stream::Stdout, TrackedRow::project);
+        // Compact rows have no shared column to align.
+        return render_projected_rows(output, rows, Stream::Stdout, |_| None, TrackedRow::project);
     }
-    let columns = ui::FullColumns::measure(rows.clone().map(|row| row.path), std::iter::empty());
+    let columns = ui::FullColumns::measure(rows.clone().map(|row| ui::path_width(row.path)));
     // Adjacent paths often share the same mount and change. Keep one
     // formatted detail, even for reports spanning many different mounts.
     let mut previous = None;
@@ -565,10 +545,6 @@ mod tests {
                 reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 1000,
                 directories: 0,
-                samples: vec![
-                    gat_core::lexical_path::GatPath::parse_canonical("small-files/file-000000.bin")
-                        .unwrap(),
-                ],
             }],
         };
         let mut stdout = Vec::new();
@@ -592,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn hints_summarize_exclusions_without_sample_paths() {
+    fn hints_summarize_exclusions() {
         let outcome = gat_command::AddOutcome {
             rows: Vec::new(),
             added_count: 0,
@@ -600,9 +576,6 @@ mod tests {
                 reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 9,
                 directories: 2,
-                samples: vec![
-                    gat_core::lexical_path::GatPath::parse_canonical("unsafe\x1b[31m.bin").unwrap(),
-                ],
             }],
         };
         let lines: Vec<_> = add_hints(&outcome)
@@ -614,11 +587,6 @@ mod tests {
                 "Skipped 2 directory matches ignored by .gatignore. Contents were not scanned",
             )
         }));
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.contains("samples") && !line.contains("unsafe"))
-        );
         assert!(
             lines
                 .iter()
@@ -703,13 +671,6 @@ mod tests {
                 }),
                 "✓ Add: processed 0 files\n\nhint: No eligible files found.\n",
             ),
-            (
-                Outcome::Removed(gat_command::RemoveOutcome {
-                    paths: Vec::new(),
-                    cached: false,
-                }),
-                "✓ Untracked: 0 files\n\nhint: No tracked files matched.\n",
-            ),
         ] {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -728,21 +689,12 @@ mod tests {
         width: usize,
         full: bool,
     ) -> String {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut output = Output::new(&mut stdout, &mut stderr);
-        output.set_layouts(
-            crate::output::OutputLayout::bounded(width),
-            crate::output::OutputLayout::default(),
-        );
-        output.set_full_output(full);
-        render_status(
-            &mut output,
-            &gat_command::StatusOutcome::WorkingTree { scope, rows },
-        )
-        .unwrap();
-        assert!(stderr.is_empty());
-        crate::output::strip_ansi(&String::from_utf8(stdout).unwrap())
+        let layout = crate::output::OutputLayout::bounded(width).with_full_output(full);
+        let outcome = gat_command::StatusOutcome::WorkingTree { scope, rows };
+        let styled = crate::output::rendered(Stream::Stdout, layout, |output| {
+            render_status(output, &outcome)
+        });
+        crate::output::strip_ansi(&styled)
     }
 
     #[test]
@@ -874,9 +826,13 @@ mod tests {
         render_tracked_rows(&mut out, source.iter().map(status_row)).unwrap();
         let mut out = Output::new(&mut grouped, &mut stderr);
         out.set_full_output(true);
-        render_projected_rows(&mut out, source.iter(), Stream::Stdout, |row| {
-            status_row(row).project()
-        })
+        render_projected_rows(
+            &mut out,
+            source.iter(),
+            Stream::Stdout,
+            |row| Some(ui::path_width(&row.path)),
+            |row| status_row(row).project(),
+        )
         .unwrap();
         assert_eq!(streamed, grouped);
         let text = String::from_utf8(streamed).unwrap();
@@ -1060,6 +1016,7 @@ mod tests {
                 &mut Output::new(&mut stdout, &mut Vec::new()),
                 std::iter::once(row),
                 Stream::Stdout,
+                |_| None,
                 |row| row,
             )
             .unwrap();

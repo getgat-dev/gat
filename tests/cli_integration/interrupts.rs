@@ -72,7 +72,9 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
                 // No response until the client cancels. EOF proves the command
                 // dropped this request; there is no sleep or timed failure trigger.
                 let mut byte = [0];
-                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+                // `read_exact` retries when a signal interrupts the read.
+                let end = stream.read_exact(&mut byte).unwrap_err();
+                assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof);
                 break;
             }
         });
@@ -126,4 +128,28 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         }
         assert!(!stderr.contains("complete"), "{stderr}");
     }
+}
+
+/// A pass that fails midway still says which files it had already restored.
+#[test]
+fn a_failed_sync_reports_the_files_it_restored_first() {
+    let repo = init_repo();
+    for path in ["a/one.bin", "a/two.bin", "z/last.bin"] {
+        repo.write(path, path);
+    }
+    assert_ok(&gat(repo.path(), &["add", "a", "z"]), "add files");
+    for path in ["a/one.bin", "a/two.bin", "z/last.bin"] {
+        std::fs::remove_file(repo.path().join(path)).unwrap();
+    }
+    std::fs::remove_file(repo.path().join(".gitignore")).unwrap();
+    std::fs::create_dir(repo.path().join(".gitignore")).unwrap();
+
+    let output = gat(repo.path(), &["sync"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(".gitignore is not a regular file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("restored 3 files"), "{stderr}");
 }
