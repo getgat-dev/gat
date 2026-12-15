@@ -61,8 +61,9 @@ transfer, or run `gat remote default origin`. See
 ## Terminal output
 
 Use `-o` or `--full-output` to see every row, full name and detail. Use
-`--no-progress` to disable spinners and progress bars. Set `NO_COLOR=1`
-to disable color independently.
+`--no-progress` to disable spinners and progress bars. On terminals that
+support dim text, Gat dims routine metadata and supporting counts. Set
+`NO_COLOR=1` to turn off color and dimming independently of progress.
 
 | Stream | Output |
 | --- | --- |

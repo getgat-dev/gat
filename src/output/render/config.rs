@@ -107,11 +107,16 @@ fn render_change(
 }
 
 fn list_heading(key: SettingKey, count: usize) -> UserLine {
-    UserLine::compose([
-        UserLine::authored(key.as_str()),
-        UserLine::authored(" ("),
+    let total = UserLine::compose([
+        UserLine::authored("("),
         UserLine::counted(count, "value", "values"),
         UserLine::authored(")"),
+    ]);
+    UserLine::compose([
+        UserLine::authored(key.as_str()),
+        UserLine::authored(" "),
+        // An empty list has no value rows. Its zero count is the result.
+        if count == 0 { total } else { total.secondary() },
     ])
 }
 
@@ -126,7 +131,7 @@ fn value_rows(
     let rows = output.layout(stream).budget(count).take(count);
     output.section(stream);
     for value in values.take(rows.visible) {
-        ui::paragraph(output, stream, &value, 2, ui::Emphasis::Normal)?;
+        ui::paragraph(output, stream, &value, 2)?;
     }
     Ok(rows.omitted)
 }
@@ -170,7 +175,7 @@ fn render_list_change(
             location,
             UserLine::authored(")"),
         ]);
-        ui::paragraph(output, Stream::Stderr, &marker, 0, ui::Emphasis::Normal)?;
+        ui::paragraph(output, Stream::Stderr, &marker, 0)?;
     }
     Ok(())
 }
@@ -190,7 +195,7 @@ fn render_config_values(
     let omitted = value_rows(output, Stream::Stdout, values)?;
     render_omission(output, Stream::Stdout, omitted)?;
     let metadata = UserLine::compose([UserLine::authored("Source: "), config_source_line(source)]);
-    ui::paragraph(output, Stream::Stdout, &metadata, 2, ui::Emphasis::Muted)
+    ui::paragraph(output, Stream::Stdout, &metadata.secondary(), 2)
 }
 
 #[cfg(test)]
@@ -211,9 +216,26 @@ mod tests {
         let styled = String::from_utf8(stdout).unwrap();
         let lines: Vec<_> = styled.lines().collect();
         assert_eq!(lines.len(), 5);
+        assert!(lines[0].ends_with(&format!("git.ignore_patterns {}", ui::dim("(2 values)"))));
         assert_eq!(lines[2], "  \"a,b\"");
         assert!(!lines[3].contains("\x1b[2m"));
-        assert_eq!(lines[4], ui::dim("  Source: global"));
+        assert_eq!(lines[4], format!("  {}", ui::dim("Source: global")));
+    }
+
+    #[test]
+    fn an_empty_list_keeps_its_only_result_at_full_contrast() {
+        let mut stdout = Vec::new();
+        render_config_values(
+            &mut Output::new(&mut stdout, &mut Vec::new()),
+            SettingKey::GitIgnorePatterns,
+            std::iter::empty(),
+            ConfigSource::Default,
+        )
+        .unwrap();
+        let styled = String::from_utf8(stdout).unwrap();
+        let heading = styled.lines().next().unwrap();
+        assert!(heading.ends_with("git.ignore_patterns (0 values)"));
+        assert!(!heading.contains("\x1b[2m"));
     }
 
     #[test]
@@ -276,7 +298,9 @@ mod tests {
                     assert!(stdout.is_empty());
                     stderr
                 };
-                let text = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
+                let styled = String::from_utf8(bytes).unwrap();
+                assert!(styled.contains(&ui::dim("(21 values)")));
+                let text = crate::output::strip_ansi(&styled);
                 assert!(
                     text.contains("(21 values)") && text.contains("\"item 18\""),
                     "{text}"
@@ -291,7 +315,11 @@ mod tests {
                     ConfigOutcome::Changed {
                         masked_by: Some(_), ..
                     } => {
-                        assert!(text.contains("overridden by local settings"), "{text}");
+                        assert!(
+                            styled
+                                .ends_with("The saved setting is overridden by local settings.\n"),
+                            "{styled}"
+                        );
                         assert!(!text.contains("gat config"), "{text}");
                         assert_eq!(text.contains("edited configuration file"), !full, "{text}");
                     }

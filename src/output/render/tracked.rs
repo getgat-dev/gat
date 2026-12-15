@@ -12,7 +12,7 @@ use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
 use crate::output::{FileListing, Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
-use gat_command::{DiffOutcome, DiffTarget};
+use gat_command::{CachePresence, DiffOutcome, DiffTarget};
 
 pub(super) fn render_added(
     output: &mut Output<'_>,
@@ -57,7 +57,7 @@ pub(super) fn render_added(
             Some(count) => rows::ListRow::with_metadata(
                 rows::ListStatus::Neutral,
                 path,
-                RowDetail::message(UserLine::counted(count, "file", "files")),
+                RowDetail::message(UserLine::counted(count, "file", "files").secondary()),
             ),
             None => rows::ListRow::new(rows::ListStatus::Neutral, path),
         }
@@ -161,7 +161,6 @@ pub(super) fn render_removed(
             "Removed any working copies that were present."
         }),
         2,
-        ui::Emphasis::Normal,
     )?;
     output.section(Stream::Stdout);
     render_paths(
@@ -218,8 +217,12 @@ pub(super) fn render_status(
         } else {
             UserLine::authored("no changes")
         },
-        UserLine::authored(" across "),
-        UserLine::counted(rows.len(), "file", "files"),
+        UserLine::authored(" "),
+        UserLine::compose([
+            UserLine::authored("across "),
+            UserLine::counted(rows.len(), "file", "files"),
+        ])
+        .secondary(),
     ];
     if missing > 0 {
         summary.extend([
@@ -331,13 +334,36 @@ fn summarize_status(rows: &[gat_command::StatusRow], limit: usize) -> StatusSumm
 struct TrackedRow<'a> {
     path: &'a gat_core::lexical_path::GatPath,
     status: rows::ListStatus,
-    detail: &'static str,
+    detail: TrackedDetail,
     mount: Option<&'a gat_core::name::MountName>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackedDetail {
+    Change(&'static str),
+    Availability(Option<&'static str>, CachePresence),
 }
 
 impl TrackedRow<'_> {
     fn metadata(&self) -> UserLine {
-        with_mount_metadata(UserLine::authored(self.detail), self.mount)
+        let detail = match self.detail {
+            TrackedDetail::Change(label) => UserLine::authored(label),
+            TrackedDetail::Availability(change, presence) => {
+                let cache = match presence {
+                    CachePresence::Present => UserLine::authored("cached").secondary(),
+                    CachePresence::Missing => UserLine::authored("uncached"),
+                };
+                match change {
+                    Some(label) => UserLine::compose([
+                        UserLine::authored(label),
+                        UserLine::authored(", "),
+                        cache,
+                    ]),
+                    None => cache,
+                }
+            }
+        };
+        with_mount_metadata(detail, self.mount)
     }
 
     fn project(self) -> rows::ListRow {
@@ -370,29 +396,23 @@ fn render_tracked_rows<'a>(
 }
 
 const fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
-    use gat_command::{CachePresence, StatusChange};
+    use TrackedDetail::{Availability, Change};
+    use gat_command::StatusChange;
     use rows::ListStatus;
 
     let (status, detail) = match row.change {
-        StatusChange::Added { cache, .. } => (
-            ListStatus::Added,
+        StatusChange::Added { cache, .. } => (ListStatus::Added, Availability(Some("new"), cache)),
+        StatusChange::Modified { cache, .. } => {
+            (ListStatus::Modified, Availability(Some("changed"), cache))
+        }
+        StatusChange::Unchanged { cache, .. } => (
             match cache {
-                CachePresence::Present => "new, cached",
-                CachePresence::Missing => "new, uncached",
+                CachePresence::Present => ListStatus::Neutral,
+                CachePresence::Missing => ListStatus::Warning,
             },
+            Availability(None, cache),
         ),
-        StatusChange::Modified { cache, .. } => (
-            ListStatus::Modified,
-            match cache {
-                CachePresence::Present => "changed, cached",
-                CachePresence::Missing => "changed, uncached",
-            },
-        ),
-        StatusChange::Unchanged { cache, .. } => match cache {
-            CachePresence::Present => (ListStatus::Neutral, "cached"),
-            CachePresence::Missing => (ListStatus::Warning, "uncached"),
-        },
-        StatusChange::Removed => (ListStatus::Deleted, "removed"),
+        StatusChange::Removed => (ListStatus::Deleted, Change("removed")),
     };
     TrackedRow {
         path: &row.path,
@@ -407,9 +427,8 @@ fn with_mount_metadata(metadata: UserLine, mount: Option<&gat_core::name::MountN
         None => metadata,
         Some(name) => UserLine::compose([
             metadata,
-            UserLine::authored(" (mount "),
-            UserLine::identifier(name.as_str()),
-            UserLine::authored(")"),
+            UserLine::authored(" "),
+            UserLine::with_identifier("(mount ", name.as_str(), ")").secondary(),
         ]),
     }
 }
@@ -446,7 +465,7 @@ pub(super) fn render_diff(
         output,
         Stream::Stdout,
         &label,
-        &UserLine::counted(rows.len(), "change", "changes"),
+        &UserLine::counted(rows.len(), "change", "changes").secondary(),
     )?;
     render_scope_note(output, Stream::Stdout, scope)?;
     output.section(Stream::Stdout);
@@ -457,7 +476,7 @@ pub(super) fn render_diff(
             TrackedRow {
                 path: &row.path,
                 status,
-                detail,
+                detail: TrackedDetail::Change(detail),
                 mount: row.mount.as_ref(),
             }
         }),
@@ -497,7 +516,12 @@ pub(super) fn render_listed_files(
         }
     };
     let total = paths.total();
-    resource_heading(output, "Tracked files", UserLine::count(total))?;
+    let count = UserLine::count(total);
+    resource_heading(
+        output,
+        "Tracked files",
+        if total == 0 { count } else { count.secondary() },
+    )?;
     let mut hints = Vec::new();
     if total == 0 && scope != gat_command::SelectionScope::Unrestricted {
         hints.push(UserLine::authored(
@@ -914,6 +938,49 @@ mod tests {
             assert!(text.contains("data.bin"));
             assert!(text.contains(label));
             assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn status_separates_cache_and_mount_context_from_changes_and_missing_content() {
+        use gat_command::{SelectionScope, StatusChange, StatusRow};
+        let oid = gat_core::oid::Oid::from_bytes([0; 32]);
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            let rows = [("a", CachePresence::Present), ("b", CachePresence::Missing)].map(
+                |(path, cache)| StatusRow {
+                    path: GatPath::parse_canonical(path).unwrap(),
+                    change: StatusChange::Modified { oid, cache },
+                    mount: Some("vendor".into()),
+                },
+            );
+            render_status(
+                &mut output,
+                &gat_command::StatusOutcome::WorkingTree {
+                    scope: SelectionScope::Explicit,
+                    rows: rows.into(),
+                },
+            )
+            .unwrap();
+            let text = String::from_utf8(stdout).unwrap();
+            let mount = ui::dim("(mount vendor)");
+            assert!(
+                text.contains(&format!(
+                    "2 changes {}, 1 uncached",
+                    ui::dim("across 2 files")
+                )),
+                "{text:?}"
+            );
+            assert!(text.contains(&format!("a  changed, {} {mount}", ui::dim("cached"))));
+            assert!(text.contains(&format!("b  changed, uncached {mount}")));
+            assert!(
+                text.lines()
+                    .filter(|line| line.starts_with("hint:"))
+                    .all(|line| !line.contains('\u{1b}'))
+            );
         }
     }
 

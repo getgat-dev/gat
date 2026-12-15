@@ -38,6 +38,26 @@ fn no_color_env_var_suppresses_ansi_escapes_on_a_real_spawned_process() {
     assert_ok(&out, "gat add with NO_COLOR=1");
     assert_no_ansi_escape_bytes(&out.stdout);
     assert_no_ansi_escape_bytes(&out.stderr);
+
+    let args = ["status", "--no-progress"];
+    let styled = gat_with_env(dir, &args, &[("CLICOLOR_FORCE", Some("1"))]);
+    let plain = gat_with_env(dir, &args, &no_color);
+    assert_ok(&styled, "forced-color status");
+    assert_ok(&plain, "plain status");
+    let styled = String::from_utf8(styled.stdout).unwrap();
+    let dim = anstyle::Style::new().dimmed();
+    assert!(
+        styled.contains(&format!("new, {dim}cached{dim:#}")),
+        "{styled:?}"
+    );
+    assert_eq!(
+        anstream::adapter::strip_str(&styled)
+            .collect::<String>()
+            .as_bytes(),
+        plain.stdout
+    );
+    assert_no_ansi_escape_bytes(&plain.stdout);
+    assert_no_ansi_escape_bytes(&plain.stderr);
 }
 
 /// Raw byte-level check (not the ANSI-stripped string comparison used

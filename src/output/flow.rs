@@ -2,6 +2,7 @@
 //! atomic, including internal spaces. Oversized words and fixed prefixes may
 //! exceed the soft width. ANSI styling belongs to the caller, after placement.
 use crate::presentation::UserLine;
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 /// Placement retains the boundary between renderer-owned prefixes and approved
@@ -9,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct PhysicalLine<'a> {
     pub prefix: &'a str,
     pub body: String,
+    pub secondary: Vec<Range<usize>>,
 }
 
 impl std::fmt::Display for PhysicalLine<'_> {
@@ -26,8 +28,12 @@ pub(super) fn lines<'a>(
     text: &'a UserLine,
     width: usize,
 ) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
-    let words = text.wrapping_words().map(|word| (word, word.width()));
-    measured_lines(first, continuation, words, width)
+    let words = text.word_ranges().map(|range| {
+        let start = range.start;
+        let word = &text.as_str()[range];
+        (word, word.width(), start)
+    });
+    place(first, continuation, words, text.secondary_ranges(), width)
 }
 
 /// Clap provides already styled, escaped text. Let its adapter supply visible
@@ -38,6 +44,25 @@ pub(super) fn measured_lines<'a>(
     words: impl Iterator<Item = (&'a str, usize)> + 'a,
     width: usize,
 ) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
+    place(
+        first,
+        continuation,
+        words.map(|(word, width)| (word, width, 0)),
+        std::iter::empty(),
+        width,
+    )
+}
+
+/// Source offsets keep emphasis attached to the right occurrence of a word,
+/// even when placement collapses spaces or moves the word to the next line.
+fn place<'a>(
+    first: &'a str,
+    continuation: &'a str,
+    words: impl Iterator<Item = (&'a str, usize, usize)> + 'a,
+    secondary: impl Iterator<Item = Range<usize>> + 'a,
+    width: usize,
+) -> impl Iterator<Item = PhysicalLine<'a>> + 'a {
+    let mut secondary = secondary.peekable();
     let width = width.max(1);
     let mut words = words.peekable();
     let continuation = if continuation.width() >= width {
@@ -55,15 +80,16 @@ pub(super) fn measured_lines<'a>(
         // Sacrifice padding before letting an intact flag, name or path
         // force the terminal to wrap. All indentation is ASCII spaces.
         if prefix.bytes().all(|byte| byte == b' ')
-            && let Some(&(_, word_width)) = words.peek()
+            && let Some(&(_, word_width, _)) = words.peek()
             && word_width <= width
         {
             prefix = &prefix[..prefix.len().min(width - word_width)];
         }
         let mut body = String::new();
+        let mut spans: Vec<Range<usize>> = Vec::new();
         let mut columns = prefix.width();
         let mut has_word = false;
-        while let Some(&(word, word_width)) = words.peek() {
+        while let Some(&(word, word_width, source)) = words.peek() {
             let needed = usize::from(has_word) + word_width;
             if columns + needed > width
                 && (has_word
@@ -76,6 +102,7 @@ pub(super) fn measured_lines<'a>(
             if has_word {
                 body.push(' ');
             }
+            place_emphasis(&mut spans, &mut secondary, source, word.len(), body.len());
             body.push_str(word);
             columns += needed;
             has_word = true;
@@ -84,8 +111,40 @@ pub(super) fn measured_lines<'a>(
         Some(PhysicalLine {
             prefix: if has_word { prefix } else { prefix.trim_end() },
             body,
+            secondary: spans,
         })
     })
+}
+
+/// Clip source spans to the current word and translate them into byte
+/// offsets in its physical line. A span can continue onto the next line.
+fn place_emphasis(
+    spans: &mut Vec<Range<usize>>,
+    secondary: &mut std::iter::Peekable<impl Iterator<Item = Range<usize>>>,
+    source: usize,
+    word_len: usize,
+    offset: usize,
+) {
+    let end = source + word_len;
+    while let Some(range) = secondary.peek().filter(|range| range.start < end) {
+        if range.end > source {
+            let start = offset + range.start.saturating_sub(source);
+            let stop = offset + (range.end.min(end) - source);
+            // Join words across the space inserted inside a single span.
+            if range.start < source
+                && let Some(previous) = spans.last_mut()
+                && previous.end + 1 == start
+            {
+                previous.end = stop;
+            } else {
+                spans.push(start..stop);
+            }
+        }
+        if range.end > end {
+            break;
+        }
+        secondary.next();
+    }
 }
 
 /// Collect physical lines in layout fixtures.

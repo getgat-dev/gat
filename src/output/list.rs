@@ -167,7 +167,7 @@ pub(super) fn render_omission(
             UserLine::counted(omitted, "more row", "more rows"),
             UserLine::authored(", use -o to show all)"),
         ]);
-        ui::paragraph(output, stream, &marker, 0, ui::Emphasis::Normal)?;
+        ui::paragraph(output, stream, &marker, 0)?;
     }
     Ok(())
 }

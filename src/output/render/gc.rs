@@ -100,7 +100,7 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
 }
 
 fn explanation(output: &mut Output<'_>, line: UserLine) -> Result<(), WriteFailure> {
-    ui::paragraph(output, Stream::Stderr, &line, 2, ui::Emphasis::Normal)
+    ui::paragraph(output, Stream::Stderr, &line, 2)
 }
 
 /// Summarize every failure class without exposing repository URLs or allowing

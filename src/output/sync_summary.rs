@@ -3,8 +3,30 @@
 use crate::presentation::UserLine;
 use gat_command::{SyncChanges, SyncOutcome};
 
-/// Used by both normal reports and fetch failures after local work has run.
-/// Every count names its unit: a single cache object can serve many paths.
+/// A failed fetch can still leave a clean worktree. Only an explicit success
+/// report can treat the supporting counts as routine statistics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeMode {
+    Preview,
+    Complete,
+    Partial,
+}
+
+impl ChangeMode {
+    fn statistic(self, count: UserLine) -> UserLine {
+        if self == Self::Complete {
+            count.secondary()
+        } else {
+            count
+        }
+    }
+}
+
+pub(super) fn completed_summary(changes: &SyncChanges) -> UserLine {
+    summary(Vec::new(), changes, ChangeMode::Complete)
+}
+
+/// Previews, incomplete reports and fetch failures retain every finding.
 pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
     let sync = &outcome.outcome;
     let mut parts = Vec::new();
@@ -31,7 +53,16 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
             parts.push(UserLine::counted(count, singular, plural));
         }
     }
-    append_changes(&mut parts, &outcome.changes(), sync.dry_run);
+    let mode = if sync.dry_run {
+        ChangeMode::Preview
+    } else {
+        ChangeMode::Partial
+    };
+    summary(parts, &outcome.changes(), mode)
+}
+
+fn summary(mut parts: Vec<UserLine>, changes: &SyncChanges, mode: ChangeMode) -> UserLine {
+    append_changes(&mut parts, changes, mode);
     if parts.is_empty() {
         UserLine::authored("no changes")
     } else {
@@ -42,11 +73,12 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
 /// A failed follow-up leaves no reliable inventory of unresolved paths.
 pub(crate) fn confirmed_changes(effects: &SyncChanges) -> Option<UserLine> {
     let mut parts = Vec::new();
-    append_changes(&mut parts, effects, false);
+    append_changes(&mut parts, effects, ChangeMode::Partial);
     (!parts.is_empty()).then(|| UserLine::join(parts, ", "))
 }
 
-fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, dry_run: bool) {
+fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, mode: ChangeMode) {
+    let dry_run = mode == ChangeMode::Preview;
     for (count, preview, applied) in [
         (effects.materialized, "would restore ", "restored "),
         (effects.replaced, "would replace ", "replaced "),
@@ -63,19 +95,22 @@ fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, dry_run: boo
     if let Some(count) = effects.gitignore_rules {
         parts.push(UserLine::compose([
             UserLine::authored(if dry_run {
-                "would update .gitignore ("
+                "would update .gitignore "
             } else {
-                "updated .gitignore ("
+                "updated .gitignore "
             }),
-            UserLine::counted(count, "rule", "rules"),
-            UserLine::authored(")"),
+            mode.statistic(UserLine::compose([
+                UserLine::authored("("),
+                UserLine::counted(count, "rule", "rules"),
+                UserLine::authored(")"),
+            ])),
         ]));
     }
     if effects.fetched > 0 {
-        parts.push(UserLine::compose([
+        parts.push(mode.statistic(UserLine::compose([
             UserLine::authored("fetched "),
             UserLine::counted(effects.fetched, "object", "objects"),
-        ]));
+        ])));
     }
     if effects.repaired > 0 {
         parts.push(UserLine::compose([

@@ -29,13 +29,7 @@ pub(super) fn details(output: &mut Output<'_>, details: &[UserLine]) -> Result<(
     if !details.is_empty() {
         output.section(Stream::Stderr);
         for detail in details {
-            terminal::paragraph(
-                output,
-                Stream::Stderr,
-                detail,
-                2,
-                terminal::Emphasis::Normal,
-            )?;
+            terminal::paragraph(output, Stream::Stderr, detail, 2)?;
         }
     }
 

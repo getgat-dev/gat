@@ -148,11 +148,14 @@ impl<'a> PushReport<'a> {
 
         let destinations = &self.outcome.destinations;
         if destinations.len() > 1 {
-            parts.push(UserLine::compose([
-                UserLine::counted(self.outcome.total, "distinct object", "distinct objects"),
-                UserLine::authored(" across "),
-                UserLine::counted(destinations.len(), "remote", "remotes"),
-            ]));
+            parts.push(
+                UserLine::compose([
+                    UserLine::counted(self.outcome.total, "distinct object", "distinct objects"),
+                    UserLine::authored(" across "),
+                    UserLine::counted(destinations.len(), "remote", "remotes"),
+                ])
+                .secondary(),
+            );
             if abbreviated {
                 // A repeat push cannot recover how many copies this run uploaded.
                 parts.push(publication_totals(destinations.values()));
@@ -160,10 +163,7 @@ impl<'a> PushReport<'a> {
         } else if let Some((name, counts)) = destinations.first_key_value() {
             // Cache reasons above account for each unpublished object here.
             if counts.uploaded + counts.already_present > 0 {
-                parts.push(published_counts(PushCounts {
-                    unpublished: 0,
-                    ..*counts
-                }));
+                parts.push(published_counts(*counts, false));
             }
             return UserLine::compose([
                 UserLine::authored("remote "),
@@ -203,7 +203,7 @@ impl<'a> PushReport<'a> {
                         ListStatus::Neutral
                     },
                     destination_label(name),
-                    RowDetail::message(published_counts(*counts)),
+                    RowDetail::message(published_counts(*counts, true)),
                 )
             });
         let issues = self
@@ -241,42 +241,54 @@ fn publication_totals<'a>(destinations: impl Iterator<Item = &'a PushCounts>) ->
         total.already_present += counts.already_present;
         total.unpublished += counts.unpublished;
     }
-    UserLine::join(
-        [
-            UserLine::counted(total.uploaded, "copy uploaded", "copies uploaded"),
-            UserLine::counted(
-                total.already_present,
-                "copy already present",
-                "copies already present",
-            ),
-            UserLine::counted(total.unpublished, "copy unpublished", "copies unpublished"),
-        ],
-        ", ",
-    )
+    let uploaded = UserLine::counted(total.uploaded, "copy uploaded", "copies uploaded");
+    let present = UserLine::counted(
+        total.already_present,
+        "copy already present",
+        "copies already present",
+    );
+    let unpublished =
+        UserLine::counted(total.unpublished, "copy unpublished", "copies unpublished");
+    if total.unpublished == 0 {
+        UserLine::join([uploaded, present, unpublished], ", ").secondary()
+    } else {
+        UserLine::join([uploaded, present.secondary(), unpublished], ", ")
+    }
 }
 
-fn published_counts(counts: PushCounts) -> UserLine {
-    UserLine::join(
-        [
-            (counts.uploaded, "object uploaded", "objects uploaded"),
-            (
+fn published_counts(counts: PushCounts, include_unpublished: bool) -> UserLine {
+    let mut parts = Vec::new();
+    if counts.uploaded > 0 {
+        let uploaded = UserLine::counted(counts.uploaded, "object uploaded", "objects uploaded");
+        // On a partial push keep the confirmed uploads as visible as the failures.
+        parts.push(if counts.unpublished > 0 {
+            uploaded
+        } else {
+            uploaded.secondary()
+        });
+    }
+    if counts.already_present > 0 {
+        parts.push(
+            UserLine::counted(
                 counts.already_present,
                 "object already present",
                 "objects already present",
-            ),
-            (
-                counts.unpublished,
-                "object unpublished",
-                "objects unpublished",
-            ),
-        ]
-        .into_iter()
-        .filter(|(count, _, _)| *count != 0)
-        .map(|(count, singular, plural)| UserLine::counted(count, singular, plural)),
-        ", ",
-    )
+            )
+            .secondary(),
+        );
+    }
+    if include_unpublished && counts.unpublished > 0 {
+        parts.push(UserLine::counted(
+            counts.unpublished,
+            "object unpublished",
+            "objects unpublished",
+        ));
+    }
+    UserLine::join(parts, ", ")
 }
 
+/// Historical transfers can report several revisions under the same path.
+/// The object ID identifies which copy needs attention in either layout.
 fn object_id(oid: &Oid, mode: DetailMode) -> UserLine {
     let hex = oid.to_hex();
     UserLine::oid(match mode {
@@ -310,7 +322,7 @@ pub(super) fn render_fetched(
         output,
         Stream::Stderr,
         &UserLine::authored("Fetch complete"),
-        &UserLine::counted(count, "object fetched", "objects fetched"),
+        &UserLine::counted(count, "object fetched", "objects fetched").secondary(),
     )?;
     render_scope_note(output, Stream::Stderr, scope)?;
     render_shallow_caution(output, shallow)
@@ -514,13 +526,73 @@ mod tests {
         };
         let mut stderr = Vec::new();
         render_pushed(&mut Output::new(&mut Vec::new(), &mut stderr), &outcome).unwrap();
-        let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
+        let styled = String::from_utf8(stderr).unwrap();
+        let plain = strip_ansi(&styled);
         assert!(plain.contains("1 distinct object across 2 remotes"));
+        assert!(styled.contains(&ui::dim("1 distinct object across 2 remotes")));
+        assert!(styled.contains(&format!(
+            "Remote `main`    {}",
+            ui::dim("1 object uploaded")
+        )));
+        assert!(styled.contains(&format!(
+            "Remote `backup`  {}",
+            ui::dim("1 object already present")
+        )));
         assert!(
             plain.contains("Remote `main`    1 object uploaded"),
             "{plain}"
         );
         assert!(plain.contains("Remote `backup`  1 object already present"));
+    }
+
+    #[test]
+    fn incomplete_publication_keeps_confirmed_uploads_and_unpublished_objects_visible() {
+        let counts = PushCounts {
+            uploaded: 1,
+            already_present: 2,
+            unpublished: 3,
+        };
+        for (detail, unit, plural) in [
+            (published_counts(counts, true), "object", "objects"),
+            (publication_totals([&counts].into_iter()), "copy", "copies"),
+        ] {
+            let mut stderr = Vec::new();
+            ui::paragraph(
+                &mut Output::new(&mut Vec::new(), &mut stderr),
+                Stream::Stderr,
+                &detail,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!(
+                    "1 {unit} uploaded, {}, 3 {plural} unpublished\n",
+                    ui::dim(&format!("2 {plural} already present"))
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_statistics_are_secondary_and_coverage_limits_keep_full_contrast() {
+        let mut stderr = Vec::new();
+        render_fetched(
+            &mut Output::new(&mut Vec::new(), &mut stderr),
+            SelectionScope::Explicit,
+            3,
+            true,
+        )
+        .unwrap();
+        let styled = String::from_utf8(stderr).unwrap();
+        let (heading, notices) = styled.split_once('\n').unwrap();
+        assert!(
+            heading.ends_with(&ui::dim("3 objects fetched")),
+            "{heading:?}"
+        );
+        assert!(notices.contains("Results cover selected paths only."));
+        assert!(notices.contains("shallow clone"));
+        assert!(!notices.contains("\x1b[2m"));
     }
 
     #[test]
@@ -622,10 +694,13 @@ mod tests {
                 OutputLayout::bounded(39).with_full_output(full),
             );
             render_pushed(&mut output, &outcome).unwrap();
-            let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
+            let styled = String::from_utf8(stderr).unwrap();
+            let plain = strip_ansi(&styled);
             assert_eq!(plain.matches("model.bin").count(), 2);
             for id in ids {
                 let hex = id.to_hex();
+                let shown = if full { hex.as_str() } else { &hex[..12] };
+                assert!(styled.contains(&format!("uncached · {shown}")));
                 assert!(plain.contains(&hex[..12]));
                 assert_eq!(plain.contains(&hex), full);
             }
@@ -703,7 +778,12 @@ mod tests {
                 );
                 render_remote_status(&mut output, &report).unwrap();
                 assert!(stderr.is_empty());
-                let plain = strip_ansi(&String::from_utf8(stdout).unwrap());
+                let styled = String::from_utf8(stdout).unwrap();
+                let plain = strip_ansi(&styled);
+                let hex = oid.to_hex();
+                let shown = if full { hex.as_str() } else { &hex[..12] };
+                assert_eq!(styled.matches(shown).count(), 2, "{styled:?}");
+                assert!(!styled.contains("\x1b[2m"), "{styled:?}");
                 let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
                 assert!(joined.contains("2 of 2 required copies missing"));
                 assert_eq!(joined.matches("`gat push`").count(), 1);
@@ -716,7 +796,7 @@ mod tests {
                         "{plain}"
                     );
                 }
-                assert_eq!(plain.contains(&oid.to_hex()), full);
+                assert_eq!(plain.contains(&hex), full);
             }
         }
     }

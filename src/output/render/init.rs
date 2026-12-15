@@ -4,9 +4,10 @@
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use gat_command::InitGitIntegrationOutcome;
 
 fn detail(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    ui::paragraph(output, Stream::Stderr, line, 2, ui::Emphasis::Normal)
+    ui::paragraph(output, Stream::Stderr, line, 2)
 }
 
 pub(super) fn render(
@@ -19,7 +20,8 @@ pub(super) fn render(
         &UserLine::compose([
             UserLine::authored("Cache: "),
             UserLine::path(outcome.cache_location.display_path()),
-        ]),
+        ])
+        .secondary(),
     )?;
     match &outcome.hooks {
         gat_command::InitHooksOutcome::Installed(installed) => {
@@ -41,7 +43,10 @@ pub(super) fn render(
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyInstalled => {
-            detail(output, &UserLine::authored("Git hooks already installed."))?;
+            detail(
+                output,
+                &UserLine::authored("Git hooks already installed.").secondary(),
+            )?;
         }
         gat_command::InitHooksOutcome::Removed(removed) => {
             let removed = UserLine::join(
@@ -60,7 +65,10 @@ pub(super) fn render(
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyAbsent => {
-            detail(output, &UserLine::authored("Git hooks already absent."))?;
+            detail(
+                output,
+                &UserLine::authored("Git hooks already absent.").secondary(),
+            )?;
         }
     }
     render_git_integration_step(
@@ -77,7 +85,10 @@ pub(super) fn render(
             )?;
         }
         Some(gat_command::InitConfigOutcome::AlreadyPresent) => {
-            detail(output, &UserLine::authored("gat.yaml already present."))?;
+            detail(
+                output,
+                &UserLine::authored("gat.yaml already present.").secondary(),
+            )?;
         }
         None => {}
     }
@@ -100,30 +111,28 @@ pub(super) fn render(
     )
 }
 
-/// Renders one always-on `gat init` Git-integration step (the merge-driver
-/// config, or its `info/attributes` selector) -- `label` names which one.
-/// Every outcome is quiet/routine: `gat init` is a declarative convergence
-/// command, so "already installed" and "already absent" are both expected
-/// steady states, not something the user needs to act on.
+/// Keep changes prominent beside unchanged Git integration settings.
 fn render_git_integration_step(
     output: &mut Output<'_>,
     label: &'static str,
-    outcome: gat_command::InitGitIntegrationOutcome,
+    outcome: InitGitIntegrationOutcome,
 ) -> Result<(), WriteFailure> {
-    let (prefix, suffix) = match outcome {
-        gat_command::InitGitIntegrationOutcome::Installed => ("Installed ", "."),
-        gat_command::InitGitIntegrationOutcome::AlreadyInstalled => ("", " already installed."),
-        gat_command::InitGitIntegrationOutcome::Removed => ("Removed ", "."),
-        gat_command::InitGitIntegrationOutcome::AlreadyAbsent => ("", " already absent."),
-    };
-    detail(
-        output,
-        &UserLine::compose([
+    let message = |prefix, suffix| {
+        UserLine::compose([
             UserLine::authored(prefix),
             UserLine::authored(label),
             UserLine::authored(suffix),
-        ]),
-    )
+        ])
+    };
+    let line = match outcome {
+        InitGitIntegrationOutcome::Installed => message("Installed ", "."),
+        InitGitIntegrationOutcome::Removed => message("Removed ", "."),
+        InitGitIntegrationOutcome::AlreadyInstalled => {
+            message("", " already installed.").secondary()
+        }
+        InitGitIntegrationOutcome::AlreadyAbsent => message("", " already absent.").secondary(),
+    };
+    detail(output, &line)
 }
 
 fn initialization_guidance(tracks_content: bool) -> [UserLine; 2] {
@@ -155,6 +164,34 @@ fn initialization_guidance(tracks_content: bool) -> [UserLine; 2] {
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn unchanged_integration_is_secondary_beside_changes_and_next_steps() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut stderr);
+        for outcome in [
+            InitGitIntegrationOutcome::AlreadyInstalled,
+            InitGitIntegrationOutcome::Removed,
+            InitGitIntegrationOutcome::AlreadyAbsent,
+            InitGitIntegrationOutcome::Installed,
+        ] {
+            render_git_integration_step(&mut output, "Git merge attributes", outcome).unwrap();
+        }
+        ui::hints(&mut output, Stream::Stderr, &initialization_guidance(true)).unwrap();
+        let styled = String::from_utf8(stderr).unwrap();
+        let mut lines = styled.lines();
+        for state in ["installed", "absent"] {
+            let unchanged = lines.next().unwrap();
+            assert!(
+                unchanged.contains(&ui::dim(&format!("Git merge attributes already {state}."))),
+                "{unchanged:?}"
+            );
+            let changed = lines.next().unwrap();
+            assert!(!changed.contains("\x1b[2m"), "{changed:?}");
+        }
+        assert!(lines.all(|line| !line.contains("\x1b[2m")));
+    }
 
     #[test]
     fn initialization_commands_remain_intact_at_narrow_widths() {
@@ -203,7 +240,7 @@ mod tests {
         render_git_integration_step(
             &mut output,
             "gat.lock semantic merge driver",
-            gat_command::InitGitIntegrationOutcome::Installed,
+            InitGitIntegrationOutcome::Installed,
         )
         .unwrap();
         let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());

@@ -180,21 +180,25 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 /// Every style uses `{wide_msg}` (never combined with `{wide_bar}`) so
 /// indicatif itself computes remaining width and truncates the message
 /// to fit -- this module performs no terminal-width math of its own.
-fn style_for(class: RenderClass) -> ProgressStyle {
-    // Keep motion neutral. Indicatif's color policy can override NO_COLOR
-    // when the shell also forces color, unlike the durable output streams.
+fn style_for(class: RenderClass, counter: anstyle::Style) -> ProgressStyle {
     let (template, unit) = match class {
         RenderClass::Indeterminate => ("{spinner} {wide_msg}", None),
-        RenderClass::OpenEndedItems(unit) => ("{spinner} {pos} {noun} · {wide_msg}", Some(unit)),
-        RenderClass::DeterminateItems(unit) => ("{pos}/{len} {noun} · {wide_msg}", Some(unit)),
+        RenderClass::OpenEndedItems(unit) => ("{spinner} {count} · {wide_msg}", Some(unit)),
+        RenderClass::DeterminateItems(unit) => ("{count} · {wide_msg}", Some(unit)),
     };
     let style =
         ProgressStyle::with_template(template).expect("static progress templates are valid");
     if let Some(unit) = unit {
         style.with_key(
-            "noun",
+            "count",
             move |state: &indicatif::ProgressState, out: &mut dyn std::fmt::Write| {
-                let _ = out.write_str(unit_label(unit, state));
+                let pos = state.pos();
+                let noun = unit_label(unit, state);
+                match state.len() {
+                    Some(len) => write!(out, "{counter}{pos}/{len} {noun}{counter:#}"),
+                    None => write!(out, "{counter}{pos} {noun}{counter:#}"),
+                }
+                .expect("writing to a String cannot fail");
             },
         )
     } else {
@@ -213,11 +217,11 @@ struct TerminalTask {
 }
 
 impl TerminalTask {
-    fn begin(spec: ProgressSpec, target: ProgressDrawTarget) -> Self {
+    fn begin(spec: ProgressSpec, target: ProgressDrawTarget, counter: anstyle::Style) -> Self {
         let class = classify(spec.unit(), spec.total());
         // The builder methods prepare state without drawing intermediate frames.
         let bar = ProgressBar::with_draw_target(spec.total(), target)
-            .with_style(style_for(class))
+            .with_style(style_for(class, counter))
             .with_message(compose_message(spec.operation(), None).into_text());
         // Determinate bars redraw as they advance; spinners need a ticker.
         if !matches!(class, RenderClass::DeterminateItems(_)) {
@@ -256,6 +260,7 @@ impl ActivityBackend for TerminalTask {
 /// without keeping finished bars and their ticker threads alive.
 #[derive(Default)]
 pub struct TerminalProgress {
+    counter: anstyle::Style,
     active: Mutex<Vec<Weak<TerminalTask>>>,
 }
 
@@ -266,7 +271,7 @@ impl TerminalProgress {
         if target.is_hidden() {
             return NoopProgress.begin(spec);
         }
-        let task = Arc::new(TerminalTask::begin(spec, target));
+        let task = Arc::new(TerminalTask::begin(spec, target, self.counter));
         let mut active = self.active.lock().unwrap();
         active.retain(|entry| entry.upgrade().is_some_and(|task| !task.bar.is_finished()));
         active.push(Arc::downgrade(&task));
@@ -312,7 +317,15 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
     if should_suppress(options, stderr_is_tty()) {
         Box::new(NoopProgress)
     } else {
-        Box::<TerminalProgress>::default()
+        // Progress bypasses the durable stderr writer. Match its ANSI policy,
+        // including NO_COLOR and consoles that require native color handling.
+        let mut progress = TerminalProgress::default();
+        if anstream::AutoStream::auto(std::io::stderr()).current_choice()
+            == anstream::ColorChoice::AlwaysAnsi
+        {
+            progress.counter = super::terminal::DIM;
+        }
+        Box::new(progress)
     }
 }
 
@@ -383,6 +396,16 @@ mod test_support {
             let mut parser = self.parser.lock().unwrap();
             let rows = parser.screen().size().0;
             parser.screen_mut().set_size(rows, columns(width));
+        }
+
+        pub(crate) fn dimmed_at(&self, column: u16) -> bool {
+            self.parser
+                .lock()
+                .unwrap()
+                .screen()
+                .cell(0, column)
+                .unwrap()
+                .dim()
         }
 
         /// The full current screen, top to bottom, as trimmed strings --
@@ -634,6 +657,35 @@ mod tests {
     }
 
     #[test]
+    fn progress_dims_only_the_count_on_ansi_terminals() {
+        for (counter, dimmed) in [
+            (super::super::terminal::DIM, true),
+            (anstyle::Style::new(), false),
+        ] {
+            for total in [None, Some(3)] {
+                let term = FakeTerminal::new(60);
+                let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
+                let class = classify(Some(ProgressUnit::Files), total);
+                let bar = ProgressBar::with_draw_target(total, target)
+                    .with_style(style_for(class, counter))
+                    .with_message("hashing");
+                bar.set_position(2);
+                bar.force_draw();
+                let line = &term.lines()[0];
+                let start = line.find('2').unwrap();
+                let end = line.find(" · hashing").unwrap();
+                for (column, (byte, _)) in line.char_indices().enumerate() {
+                    assert_eq!(
+                        term.dimmed_at(u16::try_from(column).unwrap()),
+                        dimmed && (start..end).contains(&byte),
+                        "{line:?} at {column}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn progress_units_agree_with_the_total_or_open_ended_count() {
         for (unit, total, position, expected) in [
             (ProgressUnit::Files, Some(1), 0, "0/1 file ·"),
@@ -645,8 +697,10 @@ mod tests {
         ] {
             let term = FakeTerminal::new(60);
             let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
-            let bar = ProgressBar::with_draw_target(total, target)
-                .with_style(style_for(classify(Some(unit), total)));
+            let bar = ProgressBar::with_draw_target(total, target).with_style(style_for(
+                classify(Some(unit), total),
+                anstyle::Style::new(),
+            ));
             bar.set_position(position);
             bar.force_draw();
             assert!(term.lines()[0].contains(expected), "{:?}", term.lines());
@@ -657,7 +711,7 @@ mod tests {
     #[test]
     fn every_render_class_has_a_valid_template() {
         for class in RENDER_CLASSES {
-            let _ = style_for(class);
+            let _ = style_for(class, super::super::terminal::DIM);
         }
     }
 
@@ -724,9 +778,10 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems(
-            ProgressUnit::Files,
-        )));
+        bar.set_style(style_for(
+            RenderClass::DeterminateItems(ProgressUnit::Files),
+            super::super::terminal::DIM,
+        ));
         bar.set_message(
             compose_message(
                 ProgressOperation::Hashing,
@@ -772,7 +827,7 @@ mod tests {
         let term = FakeTerminal::new(24);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
+        bar.set_style(style_for(RenderClass::Indeterminate, anstyle::Style::new()));
         bar.set_message(
             compose_message(
                 ProgressOperation::Fetching,
@@ -814,7 +869,7 @@ mod tests {
             let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
             let total = matches!(class, RenderClass::DeterminateItems(_)).then_some(200);
             let bar = ProgressBar::with_draw_target(total, draw_target);
-            bar.set_style(style_for(class));
+            bar.set_style(style_for(class, super::super::terminal::DIM));
             bar.set_message(
                 compose_message(
                     ProgressOperation::Fetching,
@@ -850,7 +905,7 @@ mod tests {
             bar: bar.clone(),
             operation: ProgressOperation::Hashing,
         };
-        bar.set_style(style_for(RenderClass::Indeterminate));
+        bar.set_style(style_for(RenderClass::Indeterminate, anstyle::Style::new()));
         task.set_activity(&ProgressActivity::ExpandingPattern {
             pattern: "line one\nline two\r\nline three\ttabbed".to_string(),
         });

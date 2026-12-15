@@ -201,6 +201,9 @@ must be mapped.
   for failure. Reserve A, M and D for tracked changes. Leave inventory
   unmarked and name exceptions in words. Keep recovery guidance at normal
   contrast and show it once.
+- Use `UserLine::secondary()` for supporting statistics and routine
+  metadata. Keep actionable states, primary values, warnings and commands
+  at full contrast. Apply terminal styles after measuring and wrapping.
 - Prioritize affected rows in compact reports. Preserve essential details
   at narrow widths and keep full reports complete. Check both sides of
   layout thresholds and the row limit, with color disabled as well.

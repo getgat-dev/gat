@@ -57,13 +57,12 @@ fn detail_fields(
         ui::paragraph(
             output,
             Stream::Stdout,
-            &UserLine::join(scopes, separator),
+            &UserLine::join(scopes, separator).secondary(),
             2,
-            ui::Emphasis::Muted,
         )?;
     } else {
         for scope in scopes {
-            ui::paragraph(output, Stream::Stdout, &scope, 2, ui::Emphasis::Muted)?;
+            ui::paragraph(output, Stream::Stdout, &scope.secondary(), 2)?;
         }
     }
     if !fields.is_empty() {
@@ -139,7 +138,7 @@ fn resource_list<T>(
     let summary = if configured == 0 {
         UserLine::authored("none configured")
     } else {
-        count_line(configured, " configured")
+        count_line(configured, " configured").secondary()
     };
     match &advice {
         ListAdvice::WhenEmpty(_) => resource_heading(output, label, summary)?,
@@ -383,7 +382,7 @@ fn selection_summary(record: &gat_command::SelectionRecord, full: bool) -> UserL
                 ", ",
             ));
         } else {
-            parts.push(UserLine::counted(patterns.len(), singular, plural));
+            parts.push(UserLine::counted(patterns.len(), singular, plural).secondary());
         }
     }
     UserLine::compose(parts)
@@ -619,8 +618,8 @@ pub(super) fn render_mount(
                     )),
                 ];
                 if let Some(rev) = &record.revision {
-                    parts.push(UserLine::authored(" @ "));
-                    parts.push(UserLine::identifier(rev.as_str()));
+                    parts.push(UserLine::authored(" "));
+                    parts.push(UserLine::with_identifier("@ ", rev.as_str(), "").secondary());
                 }
                 UserLine::compose(parts)
             },
@@ -640,9 +639,13 @@ pub(super) fn render_mount(
                     UserLine::quoted(name.as_str()),
                     UserLine::authored(" added at "),
                     UserLine::quoted(target.as_str()),
-                    UserLine::authored(" with "),
-                    UserLine::counted(*entries, "tracked file", "tracked files"),
-                    UserLine::authored("."),
+                    UserLine::authored(" "),
+                    UserLine::compose([
+                        UserLine::authored("with "),
+                        UserLine::counted(*entries, "tracked file", "tracked files"),
+                        UserLine::authored("."),
+                    ])
+                    .secondary(),
                 ]),
             )?;
             if let Some(route) = route {
@@ -741,7 +744,6 @@ fn render_mount_route_bootstrap(
             route.previous.as_ref(),
         ),
         2,
-        ui::Emphasis::Normal,
     )
 }
 
@@ -764,9 +766,13 @@ fn route_change_line(
     ];
     if let Some(previous) = previous {
         parts.extend([
-            UserLine::authored(" (was "),
-            UserLine::quoted(previous.as_str()),
-            UserLine::authored(")"),
+            UserLine::authored(" "),
+            UserLine::compose([
+                UserLine::authored("(was "),
+                UserLine::quoted(previous.as_str()),
+                UserLine::authored(")"),
+            ])
+            .secondary(),
         ]);
     }
     UserLine::compose(parts)
@@ -820,7 +826,7 @@ fn render_mount_details(
         ),
         (
             "Tracked files".into(),
-            UserLine::count(details.tracked_rows),
+            UserLine::count(details.tracked_rows).secondary(),
         ),
         ("Route".into(), route),
     ];
@@ -1087,12 +1093,20 @@ mod tests {
                 name: "models`v1".into(),
                 target: GatPath::parse_canonical("data` files").unwrap(),
                 entries: 1,
-                route: None,
+                route: Some(gat_command::MountRouteBootstrap {
+                    name: "models".into(),
+                    path: GatPath::parse_canonical("data` files").unwrap(),
+                    remote: "origin".into(),
+                    previous: Some("archive".into()),
+                }),
             },
         )
         .unwrap();
         assert!(stdout.is_empty());
-        let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        let styled = String::from_utf8(stderr).unwrap();
+        assert!(styled.contains(&ui::dim("with 1 tracked file.")));
+        assert!(styled.contains(&format!("\"origin\" {}", ui::dim("(was \"archive\")"))));
+        let text = crate::output::strip_ansi(&styled);
         assert!(text.contains("Remote \"a`b\" unchanged:"), "{text}");
         assert!(
             text.contains("Route \"train\\\"set\" added: \"data` files\" → \"a`b\""),
@@ -1136,6 +1150,8 @@ mod tests {
                 )
                 .unwrap();
                 let styled = String::from_utf8(stdout).unwrap();
+                let (_, rows) = styled.split_once("\n\n").unwrap();
+                assert!(!rows.contains("\x1b[2m"), "{rows}");
                 let text = crate::output::strip_ansi(&styled);
                 assert!(!text.contains("NEVER_DISPLAY"));
                 assert!(text.contains("\"origin\""), "{text}");
@@ -1152,6 +1168,64 @@ mod tests {
                 }
                 assert!(stderr.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn selection_lists_mute_filter_counts_and_keep_patterns_readable() {
+        let list = gat_command::SelectionOutcome::List {
+            records: vec![gat_command::SelectionRecord {
+                name: "models".into(),
+                definition: gat_core::config::SelectionConfig {
+                    path: GatSubpath::normalize("data").unwrap(),
+                    include: vec![gat_core::globs::GatGlobPattern::parse("**/*.bin").unwrap()],
+                    exclude: Vec::new(),
+                },
+                scope: ConfigScope::Project,
+                is_default: true,
+            }],
+            undefined_default: None,
+        };
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            render_selection(&mut output, &list).unwrap();
+            let styled = String::from_utf8(stdout).unwrap();
+            let suffix = if full {
+                "include \"**/*.bin\"".to_owned()
+            } else {
+                ui::dim("1 include filter")
+            };
+            assert!(
+                styled.ends_with(&format!("\"models\" [default]  data · {suffix}\n")),
+                "{styled}"
+            );
+        }
+    }
+
+    #[test]
+    fn mount_revision_is_secondary_to_the_target_and_source_even_when_stacked() {
+        let list = gat_command::MountOutcome::List(vec![gat_command::MountRecord {
+            name: "weights".into(),
+            target: GatPath::parse_canonical("models").unwrap(),
+            location: gat_core::git_location::GitLocationSpec::from_string("source".into()),
+            revision: Some("main".into()),
+        }]);
+        for (width, full) in [(21, false), (21, true), (80, false)] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_layouts(
+                crate::output::OutputLayout::bounded(width).with_full_output(full),
+                crate::output::OutputLayout::default(),
+            );
+            render_mount(&mut output, &list).unwrap();
+            let styled = String::from_utf8(stdout).unwrap();
+            let (_, rows) = styled.split_once("\n\n").unwrap();
+            assert!(rows.contains("models ← source"), "{rows}");
+            assert!(rows.trim_end().ends_with(&ui::dim("@ main")), "{rows}");
         }
     }
 
@@ -1303,7 +1377,7 @@ mod tests {
                 assert_eq!(lines.len(), 1);
             } else {
                 assert_eq!(lines.len(), 2);
-                assert_eq!(lines[1], ui::dim(&format!("  {expected}")));
+                assert_eq!(lines[1], format!("  {}", ui::dim(expected)));
             }
         }
     }
@@ -1328,9 +1402,9 @@ mod tests {
             assert_eq!(
                 String::from_utf8(stdout).unwrap(),
                 format!(
-                    "{}\n{}\n",
-                    ui::dim("  Chosen in: project"),
-                    ui::dim("  Defined in: project")
+                    "  {}\n  {}\n",
+                    ui::dim("Chosen in: project"),
+                    ui::dim("Defined in: project")
                 )
             );
         }
@@ -1459,7 +1533,17 @@ mod tests {
             let mut output = Output::new(&mut stdout, &mut stderr);
             output.set_full_output(full);
             render_route(&mut output, &outcome).unwrap();
-            let plain = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+            let styled = String::from_utf8(stdout).unwrap();
+            assert!(styled.contains(&format!(
+                "{}, 1 undefined destination",
+                ui::dim("24 configured")
+            )));
+            let broken = styled
+                .lines()
+                .find(|line| line.contains("route-23"))
+                .unwrap();
+            assert!(!broken.contains("\x1b[2m"), "{broken}");
+            let plain = crate::output::strip_ansi(&styled);
             assert!(plain.starts_with("! Routes: 24 configured, 1 undefined destination"));
             assert_eq!(
                 plain.find("route-23").unwrap() > plain.find("route-00").unwrap(),
@@ -1504,12 +1588,11 @@ mod tests {
             render_route_details(&mut output, &route).unwrap();
         }
         let styled = String::from_utf8(stdout).unwrap();
-        assert_eq!(
+        assert_eq!(styled.matches(&ui::dim("Defined in: project")).count(), 2);
+        assert!(
             styled
                 .lines()
-                .filter(|line| line.contains("\x1b[2m"))
-                .count(),
-            2
+                .any(|line| line.contains("Tracked files") && line.ends_with(&ui::dim("0")))
         );
         assert!(stderr.is_empty());
         let plain = crate::output::strip_ansi(&styled);

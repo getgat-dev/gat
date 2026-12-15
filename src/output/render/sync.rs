@@ -5,7 +5,7 @@ use crate::error::map::problem;
 use crate::output::layout::DetailMode;
 use crate::output::list::{render_full_paths, render_selected_rows};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
-use crate::output::sync_summary::change_summary;
+use crate::output::sync_summary::{change_summary, completed_summary};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
@@ -31,12 +31,17 @@ pub(super) fn render(
     } else {
         ListStatus::Success
     };
+    let summary = if status == ListStatus::Success {
+        completed_summary(&outcome.changes())
+    } else {
+        change_summary(outcome)
+    };
     ui::status_heading(
         output,
         Stream::Stderr,
         status,
         &UserLine::compose([UserLine::authored(command), UserLine::authored(label)]),
-        &change_summary(outcome),
+        &summary,
     )?;
     render_scope_note(output, Stream::Stderr, outcome.scope)?;
     render_shallow_caution(output, outcome.shallow)?;
@@ -152,7 +157,7 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
             DetailMode::Compact => RowDetail::authored(compact),
             DetailMode::Full => RowDetail::message(UserLine::compose([
                 UserLine::authored(full),
-                UserLine::oid_value(oid),
+                UserLine::oid_value(oid).secondary(),
             ])),
         };
         ListRow::with_metadata(ListStatus::Warning, UserLine::gat_path(path), detail)
@@ -166,7 +171,7 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
             DetailMode::Compact => UserLine::authored("repair failed: "),
             DetailMode::Full => UserLine::compose([
                 UserLine::authored("repair failed for "),
-                UserLine::oid_value(&failure.oid),
+                UserLine::oid_value(&failure.oid).secondary(),
                 UserLine::authored(": "),
             ]),
         };
@@ -260,7 +265,7 @@ mod tests {
         }
     }
 
-    fn text(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
+    fn styled(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut output = Output::new(&mut stdout, &mut stderr);
@@ -270,10 +275,50 @@ mod tests {
         );
         render(&mut output, report, command).unwrap();
         assert!(stdout.is_empty());
-        let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
+        String::from_utf8(stderr).unwrap()
+    }
+
+    fn text(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
+        let plain = strip_ansi(&styled(report, command, width, full));
         assert!(!plain.starts_with('\n'));
         assert!(!plain.contains("\n\n\n"));
         plain
+    }
+
+    #[test]
+    fn only_a_clean_completion_mutes_supporting_statistics() {
+        let mut result = report();
+        result.fetched = 1;
+        result.outcome.removed = 1;
+        result.outcome.gitignore = Some(gat_engine::GitIgnoreStatus {
+            changed: true,
+            count: 2,
+        });
+        let complete = styled(&result, "Pull", 100, false);
+        assert!(
+            complete.ends_with(&format!(
+                "removed 1 file, updated .gitignore {}, {}\n",
+                ui::dim("(2 rules)"),
+                ui::dim("fetched 1 object")
+            )),
+            "{complete:?}"
+        );
+        result
+            .outcome
+            .conflicts
+            .push(GatPath::parse_canonical("a.bin").unwrap());
+        let incomplete = styled(&result, "Pull", 100, false);
+        assert!(incomplete.contains(
+            "1 conflict, removed 1 file, updated .gitignore (2 rules), fetched 1 object"
+        ));
+        assert!(!incomplete.contains("\x1b[2m"));
+
+        result.outcome.conflicts.clear();
+        result.fetched = 0;
+        result.outcome.dry_run = true;
+        let preview = styled(&result, "Sync", 100, false);
+        assert!(preview.contains("would remove 1 file, would update .gitignore (2 rules)"));
+        assert!(!preview.contains("\x1b[2m"));
     }
 
     #[test]
@@ -321,10 +366,17 @@ mod tests {
         });
         for full in [false, true] {
             let _ = take_to_hex_calls();
-            let rendered = text(&result, "Sync", 80, full);
+            let rendered = styled(&result, "Sync", 80, full);
             assert_eq!(take_to_hex_calls(), if full { 3 } else { 0 });
             assert!(rendered.contains("repair failed"));
-            assert_eq!(rendered.contains(&oid.to_hex()), full);
+            assert_eq!(
+                rendered.matches(&ui::dim(&oid.to_hex())).count(),
+                if full { 3 } else { 0 }
+            );
+            assert_eq!(
+                rendered.matches("\x1b[2m").count(),
+                if full { 3 } else { 0 }
+            );
         }
     }
 

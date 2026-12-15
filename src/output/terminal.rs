@@ -22,6 +22,8 @@ pub use crate::output::rows::ListStatus as Status;
 use crate::output::{Output, Stream, WriteFailure};
 use anstyle::{AnsiColor, Style};
 use std::borrow::Cow;
+use std::fmt::{self, Write as _};
+use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -34,9 +36,39 @@ const GREEN: Style = AnsiColor::Green.on_default();
 const YELLOW: Style = AnsiColor::Yellow.on_default();
 const RED: Style = AnsiColor::Red.on_default();
 const BOLD_RED: Style = AnsiColor::Red.on_default().bold();
-const DIM: Style = Style::new().dimmed();
+pub(super) const DIM: Style = Style::new().dimmed();
+
+/// Apply emphasis only after placement. Each physical line closes its own
+/// styles, including when a long identity splits across several rows.
+fn styled<'a>(
+    text: &'a str,
+    secondary: impl Iterator<Item = Range<usize>> + Clone + 'a,
+) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |f| {
+        let mut start = 0;
+        for span in secondary.clone() {
+            f.write_str(&text[start..span.start])?;
+            write!(f, "{DIM}{}{DIM:#}", &text[span.clone()])?;
+            start = span.end;
+        }
+        f.write_str(&text[start..])
+    })
+}
+
+fn styled_body<'a>(line: &'a flow::PhysicalLine<'_>) -> impl fmt::Display + 'a {
+    styled(&line.body, line.secondary.iter().cloned())
+}
+
+fn placed(
+    output: &mut Output<'_>,
+    stream: Stream,
+    line: &flow::PhysicalLine<'_>,
+) -> Result<(), WriteFailure> {
+    output.line(stream, format_args!("{}{}", line.prefix, styled_body(line)))
+}
 
 /// Keep clap-owned help and usage diagnostics in the same semantic palette.
+/// Context includes invocable aliases and choices, so keep it at full contrast.
 #[must_use]
 pub(crate) const fn help_styles() -> clap::builder::Styles {
     clap::builder::Styles::styled()
@@ -209,13 +241,6 @@ pub fn hints(
     Ok(())
 }
 
-/// Required content retains normal contrast; only optional context is muted.
-#[derive(Clone, Copy)]
-pub enum Emphasis {
-    Normal,
-    Muted,
-}
-
 fn indentation(columns: usize, width: usize) -> String {
     " ".repeat(if columns < width { columns } else { 0 })
 }
@@ -227,15 +252,11 @@ pub fn paragraph(
     stream: Stream,
     text: &UserLine,
     indent: usize,
-    emphasis: Emphasis,
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
     let prefix = indentation(indent, width);
     for line in flow::lines(&prefix, &prefix, text, width) {
-        match emphasis {
-            Emphasis::Muted => output.line(stream, format_args!("{DIM}{line}{DIM:#}"))?,
-            Emphasis::Normal => output.line(stream, format_args!("{line}"))?,
-        }
+        placed(output, stream, &line)?;
     }
     Ok(())
 }
@@ -257,10 +278,15 @@ fn message(
         if index == 0 {
             output.line(
                 stream,
-                format_args!("{}{}{}", status.styled(), body_gap(&line), line.body),
+                format_args!(
+                    "{}{}{}",
+                    status.styled(),
+                    body_gap(&line),
+                    styled_body(&line)
+                ),
             )?;
         } else {
-            output.line(stream, format_args!("{line}"))?;
+            placed(output, stream, &line)?;
         }
     }
     Ok(())
@@ -291,7 +317,7 @@ pub fn status_heading(
             status_group(output, stream, status, &title)?;
         }
         if summary.wrapping_words().next().is_some() {
-            paragraph(output, stream, summary, 2, Emphasis::Normal)?;
+            paragraph(output, stream, summary, 2)?;
         }
         return Ok(());
     }
@@ -304,11 +330,11 @@ pub fn status_heading(
                     "{style}{marker}{style:#}{BOLD}{}{BOLD:#}:{}{}",
                     label.as_str(),
                     body_gap(&line),
-                    line.body
+                    styled_body(&line)
                 ),
             )?;
         } else {
-            output.line(stream, format_args!("{line}"))?;
+            placed(output, stream, &line)?;
         }
     }
     Ok(())
@@ -593,7 +619,12 @@ impl RowColumns {
             } else {
                 let gap = self.label.saturating_sub(label.width()) + COLUMN_GAP;
                 line.extend(std::iter::repeat_n(' ', gap));
-                line.push_str(detail.as_str());
+                write!(
+                    line,
+                    "{}",
+                    styled(detail.as_str(), detail.secondary_ranges())
+                )
+                .expect("writing to a String cannot fail");
             }
         }
         RenderedRow {
@@ -614,16 +645,29 @@ fn append_wrapped(line: &mut String, text: &UserLine, width: usize, indent: usiz
             line.push_str(&continuation);
         }
         let mut used = 0;
-        for grapheme in placed.body.graphemes(true) {
+        let mut start = 0;
+        for (offset, grapheme) in placed.body.grapheme_indices(true) {
             let size = grapheme.width().max(grapheme.encode_utf16().count());
             if used > 0 && used + size > available {
+                append_fragment(line, &placed, start..offset);
                 line.push_str(&continuation);
+                start = offset;
                 used = 0;
             }
-            line.push_str(grapheme);
             used += size;
         }
+        append_fragment(line, &placed, start..placed.body.len());
     }
+}
+
+fn append_fragment(out: &mut String, line: &flow::PhysicalLine<'_>, part: Range<usize>) {
+    let spans = line.secondary.iter().filter_map(|span| {
+        let start = span.start.max(part.start);
+        let end = span.end.min(part.end);
+        (start < end).then(|| start - part.start..end - part.start)
+    });
+    write!(out, "{}", styled(&line.body[part.clone()], spans))
+        .expect("writing to a String cannot fail");
 }
 
 /// Keep both the start of the path and the filename ending. Walk the two
@@ -735,6 +779,7 @@ impl FullColumns {
         let marker = status.styled();
         if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
             let padding = self.padding.get(Self::width(label)..).unwrap_or_default();
+            let detail = styled(detail.as_str(), detail.secondary_ranges());
             output.line(
                 stream,
                 format_args!(
@@ -768,7 +813,7 @@ pub fn fields(
             for line in flow::lines(&indent, &indent, &label, width) {
                 output.line(stream, format_args!("{BOLD}{line}{BOLD:#}"))?;
             }
-            paragraph(output, stream, value, 4, Emphasis::Normal)?;
+            paragraph(output, stream, value, 4)?;
         } else {
             let prefix = format!(
                 "  {}: {}",
@@ -789,11 +834,11 @@ pub fn fields(
                             "  {BOLD}{}{BOLD:#}:{:gap$}{}",
                             label.as_str(),
                             "",
-                            line.body
+                            styled_body(&line)
                         ),
                     )?;
                 } else {
-                    output.line(stream, format_args!("{line}"))?;
+                    placed(output, stream, &line)?;
                 }
             }
         }
@@ -844,6 +889,33 @@ mod tests {
     }
 
     #[test]
+    fn secondary_spans_follow_words_across_reflow_and_grapheme_splits() {
+        let text = UserLine::compose([
+            UserLine::authored("same   "),
+            UserLine::authored("same  same").secondary(),
+            UserLine::authored(", retry"),
+        ]);
+        let mut bytes = Vec::new();
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut bytes, &mut stderr);
+        output.set_layouts(super::super::OutputLayout::bounded(10), Default::default());
+        paragraph(&mut output, Stream::Stdout, &text, 0).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!("same {}\n{},\nretry\n", dim("same"), dim("same")),
+        );
+
+        let detail = UserLine::compose([
+            UserLine::identifier("日  本語").secondary(),
+            UserLine::authored("!"),
+        ])
+        .unbroken();
+        let mut row = String::new();
+        append_wrapped(&mut row, &detail, 6, 2);
+        assert_eq!(row, format!("{}\n  {}\n  !", dim("日  "), dim("本語")));
+    }
+
+    #[test]
     fn neutral_headings_start_at_the_margin_even_when_stacked() {
         for width in [10, 40] {
             let text = capture(width, false, |output| {
@@ -885,7 +957,7 @@ mod tests {
                 super::success_heading(output, Stream::Stdout, &UserLine::authored("Sync"), &body)
                     .unwrap();
                 super::list_hint(output, Stream::Stdout, &body).unwrap();
-                super::paragraph(output, Stream::Stdout, &body, 0, Emphasis::Muted).unwrap();
+                super::paragraph(output, Stream::Stdout, &body.clone().secondary(), 0).unwrap();
                 super::fields(
                     output,
                     Stream::Stdout,
@@ -978,14 +1050,7 @@ mod tests {
     fn indentation_collapses_consistently_when_it_consumes_the_width() {
         for width in [1, 2] {
             let rendered = capture(width, false, |output| {
-                paragraph(
-                    output,
-                    Stream::Stdout,
-                    &UserLine::authored("a b"),
-                    2,
-                    Emphasis::Normal,
-                )
-                .unwrap();
+                paragraph(output, Stream::Stdout, &UserLine::authored("a b"), 2).unwrap();
             });
             assert_eq!(rendered, "a\nb\n");
         }
