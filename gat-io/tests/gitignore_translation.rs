@@ -101,25 +101,29 @@ fn every_path_is_ignored_by_its_own_rule_and_no_sibling_is() {
     }
 }
 
-/// Whether Git ignores `path` in `repo`. The path goes in NUL-terminated on
-/// standard input, so any character but a leading `:` (pathspec magic)
-/// can be asked about.
+/// NUL termination preserves newlines. An explicit relative path keeps
+/// Git from reading a leading colon as pathspec magic or `x:` as a drive.
 fn git_ignores(repo: &std::path::Path, path: &str) -> bool {
     use std::io::Write;
     let mut child =
         test_support_git::GitCommand::new(repo, &["check-ignore", "-z", "--stdin", "--no-index"])
             .into_command()
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{path}\0").as_bytes())
+        .write_all(format!("./{path}\0").as_bytes())
         .unwrap();
-    !child.wait_with_output().unwrap().stdout.is_empty()
+    let status = child.wait().unwrap();
+    match status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!("git check-ignore failed for {path:?} ({status})"),
+    }
 }
 
 #[test]
