@@ -1,6 +1,7 @@
 //! `gat config` reads and writes: values with their source, and confirmations.
 
 use super::resource::{resource_heading, scope_line};
+use crate::output::list::render_omission;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
@@ -39,19 +40,25 @@ pub(super) fn render(
 ) -> Result<(), WriteFailure> {
     match outcome {
         gat_command::ConfigOutcome::Masked { change, source } => {
-            render(output, change)?;
+            if let gat_command::ConfigOutcome::SetList { key, values } = change.as_ref() {
+                render_list_change(output, *key, values, true)?;
+            } else {
+                render(output, change)?;
+            }
             let message = if matches!(change.as_ref(), gat_command::ConfigOutcome::Unset { .. }) {
                 "The effective value still comes from "
             } else {
-                "Saved configuration is currently overridden by "
+                "The saved setting is overridden by "
+            };
+            let source = match source {
+                gat_command::ConfigSource::Scope(scope) => {
+                    UserLine::compose([scope_line(*scope), UserLine::authored(" settings")])
+                }
+                _ => UserLine::compose([UserLine::authored("the "), config_source_line(*source)]),
             };
             ui::caution(
                 output,
-                &UserLine::compose([
-                    UserLine::authored(message),
-                    config_source_line(*source),
-                    UserLine::authored("."),
-                ]),
+                &UserLine::compose([UserLine::authored(message), source, UserLine::authored(".")]),
             )?;
         }
 
@@ -86,22 +93,7 @@ pub(super) fn render(
             )?;
         }
         gat_command::ConfigOutcome::SetList { key, values } => {
-            ui::success_heading(
-                output,
-                Stream::Stderr,
-                &UserLine::authored("Config updated"),
-                &list_heading(*key, values.len()),
-            )?;
-            output.section(Stream::Stderr);
-            for value in values {
-                ui::paragraph(
-                    output,
-                    Stream::Stderr,
-                    &UserLine::quoted(value),
-                    2,
-                    ui::Emphasis::Normal,
-                )?;
-            }
+            render_list_change(output, *key, values, false)?;
         }
         gat_command::ConfigOutcome::Cleared { key } => ui::success(
             output,
@@ -130,6 +122,66 @@ fn list_heading(key: gat_core::config_keys::SettingKey, count: usize) -> UserLin
     ])
 }
 
+// Config values are individual, copyable settings. Apply the report budget
+// before quoting them, but never shorten a visible value like a path preview.
+fn value_rows(
+    output: &mut Output<'_>,
+    stream: Stream,
+    values: impl ExactSizeIterator<Item = UserLine>,
+) -> Result<usize, WriteFailure> {
+    let count = values.len();
+    let rows = output.layout(stream).budget(count).take(count);
+    output.section(stream);
+    for value in values.take(rows.visible) {
+        ui::paragraph(output, stream, &value, 2, ui::Emphasis::Normal)?;
+    }
+    Ok(rows.omitted)
+}
+
+fn render_list_change(
+    output: &mut Output<'_>,
+    key: gat_core::config_keys::SettingKey,
+    values: &[String],
+    masked: bool,
+) -> Result<(), WriteFailure> {
+    ui::success_heading(
+        output,
+        Stream::Stderr,
+        &UserLine::authored("Config updated"),
+        &list_heading(key, values.len()),
+    )?;
+    let omitted = value_rows(
+        output,
+        Stream::Stderr,
+        values.iter().map(|value| UserLine::quoted(value)),
+    )?;
+    if omitted > 0 {
+        // Reading a masked list would show a different scope's values.
+        let location = if masked {
+            UserLine::authored(" in the edited configuration file")
+        } else {
+            UserLine::compose([
+                UserLine::authored(", run "),
+                UserLine::compose([
+                    UserLine::authored("gat config "),
+                    UserLine::config_key(key.as_str()),
+                    UserLine::authored(" -o"),
+                ])
+                .inline(),
+                UserLine::authored(" to show all"),
+            ])
+        };
+        let marker = UserLine::compose([
+            UserLine::authored("(... "),
+            UserLine::counted(omitted, "more value", "more values"),
+            location,
+            UserLine::authored(")"),
+        ]);
+        ui::paragraph(output, Stream::Stderr, &marker, 0, ui::Emphasis::Normal)?;
+    }
+    Ok(())
+}
+
 fn render_config_values(
     output: &mut Output<'_>,
     key: gat_core::config_keys::SettingKey,
@@ -142,10 +194,8 @@ fn render_config_values(
         UserLine::authored(key.as_str())
     };
     resource_heading(output, "Config", heading)?;
-    output.section(Stream::Stdout);
-    for value in values {
-        ui::paragraph(output, Stream::Stdout, &value, 2, ui::Emphasis::Normal)?;
-    }
+    let omitted = value_rows(output, Stream::Stdout, values)?;
+    render_omission(output, Stream::Stdout, omitted)?;
     let metadata = UserLine::compose([UserLine::authored("Source: "), config_source_line(source)]);
     ui::paragraph(output, Stream::Stdout, &metadata, 2, ui::Emphasis::Muted)
 }
@@ -190,5 +240,68 @@ mod tests {
             crate::output::strip_ansi(&String::from_utf8(stderr).unwrap()),
             "✓ Config updated: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n"
         );
+    }
+
+    #[test]
+    fn long_config_lists_keep_the_source_and_recommend_only_read_only_follow_up() {
+        use gat_command::{ConfigOutcome, ConfigSource};
+        use gat_core::config::ConfigScope;
+        use gat_core::config_keys::SettingKey;
+
+        let key = SettingKey::GitIgnorePatterns;
+        let source = ConfigSource::Scope(ConfigScope::Local);
+        let values = (0..21).map(|i| format!("item {i}")).collect::<Vec<_>>();
+        let write = ConfigOutcome::SetList {
+            key,
+            values: values.clone(),
+        };
+        let masked = ConfigOutcome::Masked {
+            change: Box::new(write.clone()),
+            source,
+        };
+        let read = ConfigOutcome::Values {
+            key,
+            source,
+            values,
+        };
+        for full in [false, true] {
+            for outcome in [&read, &write, &masked] {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut output = Output::new(&mut stdout, &mut stderr);
+                output.set_full_output(full);
+                render(&mut output, outcome).unwrap();
+                let bytes = if matches!(outcome, ConfigOutcome::Values { .. }) {
+                    assert!(stderr.is_empty());
+                    stdout
+                } else {
+                    assert!(stdout.is_empty());
+                    stderr
+                };
+                let text = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
+                assert!(
+                    text.contains("(21 values)") && text.contains("\"item 18\""),
+                    "{text}"
+                );
+                assert_eq!(text.contains("\"item 20\""), full, "{text}");
+                assert_eq!(text.contains("2 more"), !full, "{text}");
+                match outcome {
+                    ConfigOutcome::Values { .. } => {
+                        assert!(text.ends_with("  Source: local\n"), "{text}");
+                        assert_eq!(text.contains("use -o"), !full, "{text}");
+                    }
+                    ConfigOutcome::Masked { .. } => {
+                        assert!(text.contains("overridden by local settings"), "{text}");
+                        assert!(!text.contains("gat config"), "{text}");
+                        assert_eq!(text.contains("edited configuration file"), !full, "{text}");
+                    }
+                    _ => assert_eq!(
+                        text.contains("`gat config git.ignore_patterns -o`"),
+                        !full,
+                        "{text}"
+                    ),
+                }
+            }
+        }
     }
 }

@@ -142,14 +142,12 @@ pub struct HistoryArgs {
     /// Walk history excluding this revision and its ancestors (repeatable)
     ///
     /// Starts at HEAD when no tip is specified.
-    #[arg(long = "exclude-rev")]
+    #[arg(long = "exclude-rev", value_name = "REV")]
     pub(crate) exclude_rev: Vec<String>,
 }
 
 fn parse_depth(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
-    value
-        .parse()
-        .map_err(|_| "use a positive integer, such as 5")
+    value.parse().map_err(|_| "use a positive integer like 5")
 }
 
 /// The one shared path-selection CLI definition: `--path`, `--include`,
@@ -169,12 +167,12 @@ pub struct SelectionArgs {
     /// Include matching paths under `--path` (repeatable)
     ///
     /// Use `*.bin` for immediate children or `**/*.bin` for recursive matches. The default includes everything.
-    #[arg(help_heading = "Path selection", long)]
+    #[arg(help_heading = "Path selection", long, value_name = "GLOB")]
     include: Vec<String>,
     /// Exclude matching paths under `--path` (repeatable)
     ///
     /// Exclusions take precedence over includes.
-    #[arg(help_heading = "Path selection", long)]
+    #[arg(help_heading = "Path selection", long, value_name = "GLOB")]
     exclude: Vec<String>,
 }
 
@@ -345,9 +343,7 @@ pub enum Command {
         key: String,
         /// New values: one for a scalar key, or one per list element
         ///
-        /// A list-valued key takes one positional argument per element. Omit
-        /// (and omit `--clear`/`--unset`) to print the current (or default)
-        /// value.
+        /// To read the effective value and its source, supply only the key.
         values: Vec<String>,
 
         /// Persist an explicit empty list (list-valued keys only)
@@ -427,7 +423,7 @@ pub enum Command {
     )]
     LsFiles {
         /// Output format
-        #[arg(long, value_enum, default_value_t)]
+        #[arg(long, value_enum, default_value_t, hide_default_value = true)]
         format: ListFormat,
 
         #[command(flatten)]
@@ -538,7 +534,7 @@ pub enum Command {
         ///
         /// Repeat for multiple repositories. Local paths and Git URLs are cloned
         /// into temporary repositories; uncommitted peer changes are not included.
-        #[arg(long = "repository", value_name = "LOCATION")]
+        #[arg(long = "repository", value_name = "REPO")]
         repositories: Vec<String>,
 
         #[command(flatten, next_help_heading = "History")]
@@ -593,7 +589,7 @@ pub enum Command {
         #[arg(long)]
         repair: bool,
 
-        /// Remote for `--fetch`/`--repair`, overriding path routing
+        /// Remote for `--fetch` or `--repair`, overriding path routing
         ///
         /// Fetches missing and repairs corrupted cache objects from this
         /// remote. When omitted, routes choose storage by path, with the
@@ -673,9 +669,8 @@ pub enum Command {
         dst: PathBuf,
         /// Replace an existing destination file instead of failing
         ///
-        /// If the destination is Gat-tracked, its `gat.lock`/materialized-state
-        /// ownership is replaced too. Does not allow moving into an existing
-        /// directory.
+        /// For a tracked destination, also replace its lock entry and local
+        /// state. The destination cannot be an existing directory.
         #[arg(long)]
         force: bool,
     },
@@ -811,7 +806,7 @@ pub enum ListFormat {
     /// Report with a heading, limited rows, hints, and a count
     #[default]
     Default,
-    /// Every file as a `gat.lock` row: `<oid><TAB><escaped path>`
+    /// One `gat.lock` row per file, with a tab between the object ID and escaped path
     Raw,
     /// Every file as a JSON Lines object with `path` and `oid`
     Jsonl,
@@ -865,9 +860,9 @@ pub struct SystemRepairArgs {
     pub promote_staged: bool,
     /// Transaction ID reported by `gat system inspect lock`
     ///
-    /// Required when more than one exists under `.gat/lock-reshape/`. Only
-    /// meaningful with `gat system repair lock`.
-    #[arg(long)]
+    /// Use with `gat system repair lock` when more than one interrupted
+    /// transaction exists.
+    #[arg(long, value_name = "ID")]
     pub transaction: Option<String>,
 }
 
@@ -944,6 +939,7 @@ pub enum SelectionAction {
         #[arg(
             help_heading = "Path selection",
             long,
+            value_name = "GLOB",
             conflicts_with = "clear_include"
         )]
         include: Vec<String>,
@@ -951,6 +947,7 @@ pub enum SelectionAction {
         #[arg(
             help_heading = "Path selection",
             long,
+            value_name = "GLOB",
             conflicts_with = "clear_exclude"
         )]
         exclude: Vec<String>,
@@ -1134,10 +1131,8 @@ pub enum MountAction {
     /// Recomputes the upstream snapshot (re-resolving `rev_lock` and
     /// re-importing rows), preserving omitted source and selection fields.
     /// Storage setup runs on each invocation unless `--no-setup` is supplied.
-    /// Replaces the mount's owned
-    /// `gat.lock` rows with the freshly imported set. Changing `--target`
-    /// moves the mount's placement/ownership but never moves a generic
-    /// `routes:` entry -- routes stay where they are configured.
+    /// Replaces the mount's entries in `gat.lock`. Changing `--target`
+    /// moves the mount. Existing routes keep their configured paths.
     #[command(long_about)]
     Update {
         /// Name of the mount to update (its stable `mounts:` config key).
@@ -1152,7 +1147,7 @@ pub enum MountAction {
         /// Cannot be `.`, and cannot overlap another mount's target.
         #[arg(long)]
         target: Option<PathBuf>,
-        /// New source-repository subtree to import (keeps the current one if omitted)
+        /// New subtree to import from the source repository
         #[arg(help_heading = "Path selection", long)]
         path: Option<PathBuf>,
         /// New Git ref to track (keeps the current `--rev` if omitted).
@@ -1173,6 +1168,7 @@ pub enum MountAction {
         #[arg(
             help_heading = "Path selection",
             long,
+            value_name = "GLOB",
             conflicts_with = "clear_include"
         )]
         include: Vec<String>,
@@ -1182,6 +1178,7 @@ pub enum MountAction {
         #[arg(
             help_heading = "Path selection",
             long,
+            value_name = "GLOB",
             conflicts_with = "clear_exclude"
         )]
         exclude: Vec<String>,
@@ -1197,12 +1194,10 @@ pub enum MountAction {
     },
     /// Show a mount's source, target, filters and storage route.
     ///
-    /// Reports its upstream URL (sanitized), source `--path`, tracked target, `--rev`/`rev_lock`,
-    /// `--include`/`--exclude`, the count of `gat.lock` rows it owns, the
-    /// effective route serving its target -- reported by stable name,
-    /// matched path, and remote (or the repository default remote if no
-    /// route matches) -- and which config layer defines it. Reads the
-    /// effective config merged across every scope.
+    /// Shows the upstream URL, source path, target, requested and locked
+    /// revisions, filters, tracked file count and defining scope. Also
+    /// shows the matching route and remote, or the repository default
+    /// when no route matches.
     #[command(long_about)]
     Show {
         /// Name of the mount to inspect.

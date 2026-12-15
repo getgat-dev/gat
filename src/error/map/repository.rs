@@ -10,7 +10,7 @@ pub(super) fn unknown_selection_diagnostic(name: &str) -> Diagnostic {
         .with_subject(UserLine::identifier(name))
         .with_hint(UserLine::compose([
             UserLine::run_hint(
-                "gat selection list",
+                "gat selection list -o",
                 " to check names. In the scope that set the default, run ",
             ),
             UserLine::command("gat selection default <name>"),
@@ -30,7 +30,7 @@ pub(super) fn route_conflict_diagnostic(first: &str, second: &str) -> Diagnostic
             UserLine::authored("."),
         ]))
         .with_hint(UserLine::run_hint(
-            "gat route list",
+            "gat route list -o",
             " and choose a different path for one route.",
         ))
 }
@@ -43,18 +43,20 @@ impl From<RepositoryError> for Failure {
                 super::mount::recovery_diagnostic(source.recovery_failure_kind()),
                 err,
             ),
-            RepositoryError::ConfigurationChanged { .. } => Self::with_source(
+            RepositoryError::ConfigurationChanged { scope } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::RepositoryUnavailable,
-                    "Configuration changed during the operation; retry the command",
-                ),
+                    scoped_summary("The ", *scope, " configuration changed during the operation"),
+                )
+                .with_hint("Review the changes and retry the command."),
                 err,
             ),
             RepositoryError::SettingLock { .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::RepositoryUnavailable,
-                    "Could not acquire configuration mutation authority",
-                ),
+                    "Could not lock the configuration for editing",
+                )
+                .with_hint("Wait for other Gat commands to finish and check that the configuration directory is writable."),
                 err,
             ),
             RepositoryError::CurrentDirectory(source) => Self::with_source(
@@ -107,12 +109,20 @@ impl From<RepositoryError> for Failure {
                 .with_hint("If several references are broken, correct them together in the configuration files for the listed scopes."),
                 err,
             ),
+            RepositoryError::InvalidEffectiveMounts(
+                gat_core::config::ConfigError::MountTargetOverlap {
+                    name, target, other_name, other_target,
+                },
+            ) => Self::with_source(
+                super::config::overlapping_mounts(name.as_deref(), target, other_name, other_target),
+                err,
+            ),
             RepositoryError::InvalidEffectiveMounts(_) => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "The effective mount configuration is invalid",
                 )
-                .with_hint(super::config::inspect_mounts_hint()),
+                .with_hint("Check the mount definitions in the global, project and local `gat.yaml` files."),
                 err,
             ),
             RepositoryError::InvalidEffectiveSelections(
@@ -124,7 +134,7 @@ impl From<RepositoryError> for Failure {
                     "The effective selection configuration is invalid",
                 )
                 .with_hint(UserLine::run_hint(
-                    "gat selection list",
+                    "gat selection list -o",
                     " to inspect configured selections.",
                 )),
                 err,
@@ -142,8 +152,8 @@ impl From<RepositoryError> for Failure {
                     "The effective route configuration is invalid",
                 )
                 .with_hint(UserLine::run_hint(
-                    "gat route list",
-                    " to inspect every configured route across all scopes.",
+                    "gat route list -o",
+                    " to inspect the effective routes.",
                 )),
                 err,
             ),
@@ -404,7 +414,10 @@ mod tests {
                 .unwrap_err(),
         );
         let detail = failure.diagnostic().detail().unwrap();
-        assert!(detail.starts_with("Unknown key `evil"), "{detail}");
+        assert!(
+            detail.starts_with(r#"Unknown key "evil\u{1b}[31m\nkey""#),
+            "{detail}"
+        );
         assert!(!detail.contains(['\u{1b}', '\n']), "{detail:?}");
     }
 

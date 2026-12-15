@@ -71,17 +71,22 @@ pub(super) fn render_pushed(
         ui::hints(
             output,
             Stream::Stderr,
-            &[UserLine::compose([
-                UserLine::authored("For a current, root-owned file with its original bytes, run "),
-                UserLine::command("gat add <path>"),
-                UserLine::authored(
-                    " from the repository root. To recover from another remote, use ",
-                ),
-                UserLine::command("gat fetch --remote <name>"),
-                UserLine::authored(
-                    " from the original directory with the same path and history options. Choose a source that has the original bytes.",
-                ),
-            ])],
+            &[
+                UserLine::compose([
+                    UserLine::authored(
+                        "If a current file outside a mount still has its original content, run ",
+                    ),
+                    UserLine::command("gat add <path>"),
+                    UserLine::authored(" from the repository root."),
+                ]),
+                UserLine::compose([
+                    UserLine::authored("If another remote has the original content, run "),
+                    UserLine::command("gat fetch --remote <name>"),
+                    UserLine::authored(
+                        " from the original directory with the same selection and history options.",
+                    ),
+                ]),
+            ],
         )?;
     }
     Ok(())
@@ -176,7 +181,9 @@ impl<'a> PushReport<'a> {
                 }));
             }
             return UserLine::compose([
-                UserLine::with_identifier("remote `", name.as_str(), "` · "),
+                UserLine::authored("remote "),
+                UserLine::identifier(name.as_str()).inline(),
+                UserLine::authored(" · "),
                 UserLine::join(parts, ", "),
             ]);
         } else if parts.is_empty() {
@@ -226,7 +233,8 @@ impl<'a> PushReport<'a> {
                 UserLine::gat_path(target),
                 RowDetail::message(UserLine::compose([
                     UserLine::counted(*count, "entry excluded", "entries excluded"),
-                    UserLine::with_identifier(" by mount `", name.as_str(), "`"),
+                    UserLine::authored(" by mount "),
+                    UserLine::identifier(name.as_str()).inline(),
                 ])),
             )
         });
@@ -235,7 +243,10 @@ impl<'a> PushReport<'a> {
 }
 
 fn destination_label(name: &gat_core::name::RemoteName) -> UserLine {
-    UserLine::with_identifier("Remote `", name.as_str(), "`")
+    UserLine::compose([
+        UserLine::authored("Remote "),
+        UserLine::identifier(name.as_str()).inline(),
+    ])
 }
 
 fn publication_totals<'a>(destinations: impl Iterator<Item = &'a PushCounts>) -> UserLine {
@@ -339,6 +350,11 @@ pub(super) fn render_remote_status(
                 "required copies present",
             ),
         )
+    } else if outcome.checked == 1 {
+        (
+            ListStatus::Warning,
+            UserLine::authored("1 required copy missing"),
+        )
     } else {
         (
             ListStatus::Warning,
@@ -362,22 +378,22 @@ pub(super) fn render_remote_status(
         output.section(Stream::Stdout);
         let mode = output.layout(Stream::Stdout).detail_mode();
         let project = |obj: &gat_command::MissingRemoteObject| {
-            let mut metadata = vec![UserLine::with_identifier(
-                "missing on `",
-                obj.remote_name.as_str(),
-                "`",
-            )];
+            let mut metadata = vec![
+                UserLine::authored(if obj.requires_mount_scope {
+                    "mounted · missing on "
+                } else {
+                    "missing on "
+                }),
+                UserLine::identifier(obj.remote_name.as_str()).inline(),
+            ];
             if let Some(route) = &obj.route {
-                metadata.push(UserLine::with_identifier(
-                    " via route `",
-                    route.as_str(),
-                    "`",
-                ));
+                metadata.push(UserLine::authored(" via route "));
+                metadata.push(UserLine::identifier(route.as_str()).inline());
             }
             metadata.push(UserLine::authored(" · "));
             metadata.push(object_id(&obj.object.oid, mode));
             ListRow::with_metadata(
-                ListStatus::Neutral,
+                ListStatus::Warning,
                 UserLine::gat_path(&obj.object.representative_path),
                 RowDetail::message(UserLine::compose(metadata)),
             )
@@ -392,6 +408,27 @@ pub(super) fn render_remote_status(
                 missing.map(project),
             )?,
         }
+        let mut hints = vec![UserLine::compose([
+            UserLine::authored(
+                "Confirm the destinations before pushing. Keep any history options and any explicit ",
+            ),
+            UserLine::command("--remote <name>"),
+            UserLine::authored("."),
+        ])];
+        if outcome.missing.iter().any(|obj| !obj.requires_mount_scope) {
+            hints.push(UserLine::run_hint(
+                "gat push",
+                " from the same directory with the same selection.",
+            ));
+        }
+        if outcome.missing.iter().any(|obj| obj.requires_mount_scope) {
+            hints.push(UserLine::compose([
+                UserLine::authored("For each file marked mounted, run "),
+                UserLine::command("gat push --path <file>"),
+                UserLine::authored(" from the repository root in place of the original selection."),
+            ]));
+        }
+        ui::hints(output, Stream::Stdout, &hints)?;
     }
     render_shallow_caution(output, outcome.shallow)
 }
@@ -462,6 +499,7 @@ mod tests {
             assert!(plain.contains("2 entries excluded by mount `assets`"));
             assert_eq!(plain.contains("data.bin"), failed);
             assert_eq!(plain.contains("`gat add <path>`"), failed);
+            assert_eq!(plain.matches("hint: ").count(), if failed { 2 } else { 0 });
         }
     }
 
@@ -609,6 +647,46 @@ mod tests {
     }
 
     #[test]
+    fn remote_status_flags_missing_copies_and_limits_publication_advice_to_them() {
+        let mut report = RemoteStatusOutcome {
+            scope: SelectionScope::Unrestricted,
+            checked: 1,
+            missing: vec![MissingRemoteObject {
+                requires_mount_scope: true,
+                object: gat_engine::SelectedObject {
+                    oid: Oid::from_bytes([7; 32]),
+                    representative_path: GatPath::parse_canonical("data.bin").unwrap(),
+                },
+                remote_name: "origin`one".into(),
+                route: Some("route`one".into()),
+            }],
+            shallow: false,
+        };
+        for missing in [true, false] {
+            if !missing {
+                report.missing.clear();
+            }
+            let mut stdout = Vec::new();
+            render_remote_status(&mut Output::new(&mut stdout, &mut Vec::new()), &report).unwrap();
+            let text = strip_ansi(&String::from_utf8(stdout).unwrap());
+            if missing {
+                assert!(
+                    text.starts_with("! Remote status: 1 required copy missing\n\n!  data.bin")
+                );
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains("missing on \"origin`one\" via route \"route`one\""));
+                assert!(words.contains("mounted · missing on"));
+                assert!(words.contains("explicit `--remote <name>`"));
+                assert!(words.contains("`gat push --path <file>` from the repository root"));
+                assert!(words.contains("in place of the original selection"));
+                assert!(!words.contains("`gat push`"));
+            } else {
+                assert_eq!(text, "✓ Remote status: 1 required copy present\n");
+            }
+        }
+    }
+
+    #[test]
     fn remote_status_keeps_both_destinations_at_narrow_widths_and_expands_ids() {
         let oid = Oid::from_bytes([0x99; 32]);
         let report = RemoteStatusOutcome {
@@ -617,6 +695,7 @@ mod tests {
             missing: ["origin", "backup"]
                 .into_iter()
                 .map(|name| MissingRemoteObject {
+                    requires_mount_scope: false,
                     object: gat_engine::SelectedObject {
                         oid,
                         representative_path: GatPath::parse_canonical(name).unwrap(),
@@ -641,6 +720,8 @@ mod tests {
                 let plain = strip_ansi(&String::from_utf8(stdout).unwrap());
                 let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
                 assert!(joined.contains("2 of 2 required copies missing"));
+                assert_eq!(joined.matches("`gat push`").count(), 1);
+                assert!(!joined.contains("mounted"));
                 for remote in ["origin", "backup"] {
                     assert!(
                         joined.contains(&format!(
@@ -689,6 +770,7 @@ mod tests {
             missing: missing
                 .iter()
                 .map(|(path, oid)| MissingRemoteObject {
+                    requires_mount_scope: false,
                     object: gat_engine::SelectedObject {
                         representative_path: path.clone(),
                         oid: *oid,

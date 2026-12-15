@@ -12,14 +12,10 @@ impl From<RouteError> for Failure {
                 super::super::remote_catalog::unknown_remote_diagnostic(remote.as_str()),
             ),
             RouteError::ReservedName => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidConfig,
-                    "Route name `*` is reserved for the default remote",
-                )
-                .with_hint("Choose a different name."),
+                super::super::config::reserved_route_name().with_hint("Choose a different name."),
             ),
             RouteError::AlreadyExists { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "That route already exists")
+                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate route name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::compose([
                         UserLine::use_hint(
@@ -31,8 +27,9 @@ impl From<RouteError> for Failure {
                     ])),
             ),
             RouteError::NotFound { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "No route with that name")
-                    .with_subject(UserLine::identifier(name.as_str())),
+                Diagnostic::new(ErrorCode::InvalidConfig, "Unknown route")
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(UserLine::run_hint("gat route list -o", " to check names.")),
             ),
             RouteError::Repository(source) => (*source).into(),
         }

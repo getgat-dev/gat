@@ -152,13 +152,13 @@ Path selection:
           directory. Any inline selector replaces the configured selection. Use
           `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
+      --include <GLOB>
           Include matching paths under `--path` (repeatable)
 
           Use `*.bin` for immediate children or `**/*.bin` for recursive
           matches. The default includes everything.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Exclude matching paths under `--path` (repeatable)
 
           Exclusions take precedence over includes.
@@ -407,15 +407,14 @@ Options:
 
 Path selection:
       --path <PATH>
-          New source-repository subtree to import (keeps the current one if
-          omitted)
+          New subtree to import from the source repository
 
-      --include <INCLUDE>
+      --include <GLOB>
           Replace the mount's `--include` globs; repeatable
 
           Keeps the current globs if omitted.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Replace the mount's `--exclude` globs; repeatable
 
           Keeps the current globs if omitted.

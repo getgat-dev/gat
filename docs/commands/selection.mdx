@@ -148,13 +148,13 @@ Path selection:
           directory. Any inline selector replaces the configured selection. Use
           `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
+      --include <GLOB>
           Include matching paths under `--path` (repeatable)
 
           Use `*.bin` for immediate children or `**/*.bin` for recursive
           matches. The default includes everything.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Exclude matching paths under `--path` (repeatable)
 
           Exclusions take precedence over includes.
@@ -427,10 +427,10 @@ Path selection:
           Saved relative to the repository root. `--path .` selects the current
           directory (the whole repository when run from its root).
 
-      --include <INCLUDE>
+      --include <GLOB>
           Replace include patterns, relative to the saved path
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Replace exclusions, relative to the saved path
 
       --clear-include

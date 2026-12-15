@@ -1200,6 +1200,19 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     );
 
     let selection = scoped_selection(Path::new("vendor/models"));
+    for (scope, requires_mount_scope) in [(None, true), (Some(selection.clone()), false)] {
+        let status = gat_command::remote_status(
+            &repo,
+            gat_command::TransferRequest {
+                selection: scope,
+                ..Default::default()
+            },
+            &NoopProgress,
+        )
+        .unwrap();
+        assert_eq!(status.missing.len(), 1);
+        assert_eq!(status.missing[0].requires_mount_scope, requires_mount_scope);
+    }
     let explicit = push(&repo, Some(&selection), None, &NoopProgress).unwrap();
     assert_eq!(explicit.total, 1);
     assert!(explicit.skipped.is_empty());

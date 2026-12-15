@@ -14,7 +14,11 @@ impl From<UnknownRemoteOverrideError> for Failure {
 pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diagnostic {
     Diagnostic::new(ErrorCode::RemoteNotFound, "Route names an unknown remote")
         .with_subject(UserLine::identifier(route))
-        .with_detail(UserLine::with_identifier("Unknown remote `", remote, "`."))
+        .with_detail(UserLine::compose([
+            UserLine::authored("Unknown remote "),
+            UserLine::identifier(remote).inline(),
+            UserLine::authored("."),
+        ]))
         .with_hint(UserLine::compose([
             UserLine::use_hint("gat remote add <name> <url>", " to add the remote or "),
             UserLine::command("gat route update <name> --remote <remote>"),

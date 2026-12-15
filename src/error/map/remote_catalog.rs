@@ -10,7 +10,10 @@ pub(super) fn unknown_remote_diagnostic(name: &str) -> Diagnostic {
     Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown remote")
         .with_subject(UserLine::identifier(name))
         .with_hint(UserLine::compose([
-            UserLine::run_hint("gat remote list", " to check names or add a remote with "),
+            UserLine::run_hint(
+                "gat remote list -o",
+                " to check names or add a remote with ",
+            ),
             UserLine::command("gat remote add <name> <url>"),
             UserLine::authored("."),
         ]))
@@ -28,7 +31,7 @@ pub(super) fn no_remote_configured_diagnostic(
     diagnostic
         .with_hint(UserLine::compose([
             UserLine::run_hint(
-                "gat remote list",
+                "gat remote list -o",
                 " to check names. Add a remote if needed with ",
             ),
             UserLine::command("gat remote add <name> <url>"),
@@ -47,7 +50,7 @@ pub(super) fn unknown_default_remote_diagnostic(name: &str) -> Diagnostic {
         .with_subject(UserLine::identifier(name))
         .with_hint(UserLine::compose([
             UserLine::run_hint(
-                "gat remote list",
+                "gat remote list -o",
                 " to check names. In the scope that set the default, run ",
             ),
             UserLine::command("gat remote default <name>"),

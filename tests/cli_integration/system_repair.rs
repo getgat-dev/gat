@@ -44,13 +44,14 @@ fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
             assert!(report.contains("gat.lock:"), "{report}");
             assert!(!report.contains("no repair needed"), "{report}");
             assert!(
-                report.contains("Restore gat.lock from a trusted"),
+                report.contains("hint: Restore gat.lock from a trusted"),
                 "{report}"
             );
             assert_eq!(
                 report.contains("Skipped State, Cache and Git"),
                 scope == "all"
             );
+            assert!(!report.contains("hint: Skipped"), "{report}");
             assert!(!report.contains("not a gat lock"), "{report}");
             assert_eq!(std::fs::read(dir.join("gat.lock")).unwrap(), invalid);
             assert_no_low_level_error_leak(&out, &["not a gat lock"]);

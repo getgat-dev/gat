@@ -78,17 +78,16 @@ fn remote_action(
 ) -> UserLine {
     let mut parts = vec![
         UserLine::authored(action),
-        UserLine::authored("remote `"),
-        UserLine::identifier(remote_name),
-        UserLine::authored("`"),
+        UserLine::authored("remote "),
+        UserLine::identifier(remote_name).inline(),
     ];
     if let Some(route) = route {
         parts.extend([
-            UserLine::authored(" via route `"),
-            UserLine::identifier(route.name.as_str()),
-            UserLine::authored("` (`"),
-            UserLine::gat_path(&route.path),
-            UserLine::authored("`)"),
+            UserLine::authored(" via route "),
+            UserLine::identifier(route.name.as_str()).inline(),
+            UserLine::authored(" ("),
+            UserLine::gat_path(&route.path).inline(),
+            UserLine::authored(")"),
         ]);
     }
     UserLine::compose(parts)
@@ -195,7 +194,11 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                 ReceiveCacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
                 ReceiveCacheFailureKind::Unavailable => ErrorCode::CacheUnavailable,
             };
-            object_failure(code, "Could not store the downloaded object", path)
+            Presentation::Infrastructure(
+                Diagnostic::new(code, "Could not store the downloaded object")
+                    .with_subject(UserLine::gat_path(path))
+                    .with_hint(super::super::problem::cache_write_hint(*kind)),
+            )
         }
         ReceiveError::HashMismatch { path, .. } => Presentation::Expected(
             Diagnostic::new(
@@ -894,6 +897,7 @@ mod tests {
             failure.diagnostic().summary(),
             "Could not store the downloaded object"
         );
+        assert!(failure.diagnostic().hints()[0].contains("free space"));
         assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }

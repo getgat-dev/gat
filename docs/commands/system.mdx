@@ -262,11 +262,11 @@ Options:
 
           Use with `gat system repair lock` to adopt the validated staged lock.
 
-      --transaction <TRANSACTION>
+      --transaction <ID>
           Transaction ID reported by `gat system inspect lock`
 
-          Required when more than one exists under `.gat/lock-reshape/`. Only
-          meaningful with `gat system repair lock`.
+          Use with `gat system repair lock` when more than one interrupted
+          transaction exists.
 
   -o, --full-output
           Show all rows and complete details

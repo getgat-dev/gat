@@ -33,12 +33,17 @@ pub(crate) fn alters_terminal_layout(c: char) -> bool {
         )
 }
 
-/// Replaces every character of `text` that [`alters_terminal_layout`] with
-/// its Rust escape sequence (`\n`, `\u{1b}`, ...).
+/// Make invisible separators distinguishable in human output. Preserve
+/// combining marks and joiners that shape ordinary text and emoji.
+fn needs_escape(c: char) -> bool {
+    alters_terminal_layout(c) || matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}' | '\u{feff}')
+}
+
+/// Show controls and invisible separators as printable escape sequences.
 pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
     let mut chars = text
         .char_indices()
-        .filter(|&(_, c)| alters_terminal_layout(c))
+        .filter(|&(_, c)| needs_escape(c))
         .peekable();
     if chars.peek().is_none() {
         return std::borrow::Cow::Borrowed(text);
@@ -61,7 +66,7 @@ pub(crate) fn display_identity(text: &str) -> std::borrow::Cow<'_, str> {
     if text.is_empty()
         || text.starts_with('"')
         || text.trim() != text
-        || text.chars().any(alters_terminal_layout)
+        || text.chars().any(needs_escape)
     {
         quoted(text).into()
     } else {
@@ -73,7 +78,7 @@ fn quoted(text: &str) -> String {
     let mut result = String::with_capacity(text.len() + 2);
     result.push('"');
     for c in text.chars() {
-        if alters_terminal_layout(c) || matches!(c, '\\' | '"') {
+        if needs_escape(c) || matches!(c, '\\' | '"') {
             result.extend(c.escape_default());
         } else {
             result.push(c);
@@ -133,6 +138,19 @@ impl UserLine {
         Self(LineStorage::Identity(self.into_text()))
     }
 
+    /// Delimit an approved subject within prose. A literal backtick would
+    /// close a code span early. Keep already quoted identities as they are.
+    pub(crate) fn inline(self) -> Self {
+        let text = self.as_str();
+        if text.starts_with('"') && text.ends_with('"') {
+            return self.unbroken();
+        }
+        if text.contains('`') {
+            return Self::quoted(text);
+        }
+        Self::compose([Self::authored("`"), self, Self::authored("`")]).unbroken()
+    }
+
     /// Concatenates already-approved values; composition approves nothing new.
     pub(crate) fn compose(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut out = String::new();
@@ -160,12 +178,7 @@ impl UserLine {
     /// Static command-line text (a command or flag) in backticks, kept on one
     /// line by prose wrapping.
     pub(crate) fn command(command: &'static str) -> Self {
-        Self::compose([
-            Self::authored("`"),
-            Self::authored(command),
-            Self::authored("`"),
-        ])
-        .unbroken()
+        Self::authored(command).inline()
     }
 
     /// Keep a command template and its explicit configuration scope together.
@@ -260,7 +273,7 @@ impl UserLine {
 
     /// A config key that a diagnostic is about.
     pub(crate) fn config_key(value: &str) -> Self {
-        Self::raw(value)
+        Self::identifier(value)
     }
 
     /// An object id or object-id-shaped prefix.
@@ -489,6 +502,20 @@ mod tests {
         assert_ne!(newline, UserLine::identifier(r"dir/a\nb"));
         assert_ne!(newline, UserLine::identifier(newline.as_str()));
         assert_eq!(UserLine::identifier(r"C:\new").as_str(), r"C:\new");
+        assert_eq!(
+            UserLine::config_key(r#""a"b""#).inline().as_str(),
+            r#""\"a\"b\"""#
+        );
+    }
+
+    #[test]
+    fn invisible_separators_are_visible_without_breaking_joined_characters() {
+        assert_eq!(
+            UserLine::identifier("a\u{200b}\u{ad}\u{2060}\u{feff}b").as_str(),
+            r#""a\u{200b}\u{ad}\u{2060}\u{feff}b""#
+        );
+        let composed = "cafe\u{301} 👩\u{200d}💻";
+        assert_eq!(UserLine::identifier(composed).as_str(), composed);
     }
 
     /// Every constructor shape sanitizes once: no control character, including

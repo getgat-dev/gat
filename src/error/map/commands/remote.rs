@@ -25,7 +25,7 @@ impl From<RemoteError> for Failure {
             ),
             RemoteError::Scope(source) => source.into(),
             RemoteError::ReservedName { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "That remote name is reserved")
+                Diagnostic::new(ErrorCode::InvalidConfig, "Reserved remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint("Choose a different name."),
             ),
@@ -33,7 +33,7 @@ impl From<RemoteError> for Failure {
                 super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
             RemoteError::DuplicateRemote { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "That remote already exists")
+                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::use_hint(
                         "gat remote update <name> --url <url>",

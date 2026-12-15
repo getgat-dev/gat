@@ -10,6 +10,7 @@ use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_core::config::ConfigScope;
 use gat_engine::DefaultAction;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn resource_heading(
     output: &mut Output<'_>,
@@ -37,23 +38,33 @@ fn detail_fields(
     chosen_in: Option<ConfigScope>,
     defined_in: Option<ConfigScope>,
 ) -> Result<(), WriteFailure> {
-    let mut scopes = Vec::new();
-    for (label, scope) in [("Chosen in: ", chosen_in), ("Defined in: ", defined_in)] {
-        if let Some(scope) = scope {
-            if !scopes.is_empty() {
-                scopes.push(UserLine::authored(" · "));
-            }
-            scopes.extend([UserLine::authored(label), scope_line(scope)]);
-        }
-    }
-    if !scopes.is_empty() {
+    let scopes: Vec<_> = [("Chosen in: ", chosen_in), ("Defined in: ", defined_in)]
+        .into_iter()
+        .filter_map(|(label, scope)| {
+            Some(UserLine::compose([
+                UserLine::authored(label),
+                scope_line(scope?),
+            ]))
+        })
+        .collect();
+    // Keep each scope with its label. A separator only belongs between
+    // two facts on the same line.
+    let separator = " · ";
+    if let [chosen, defined] = scopes.as_slice()
+        && 2 + chosen.as_str().width() + separator.width() + defined.as_str().width()
+            <= output.prose_width(Stream::Stdout)
+    {
         ui::paragraph(
             output,
             Stream::Stdout,
-            &UserLine::compose(scopes),
+            &UserLine::join(scopes, separator),
             2,
             ui::Emphasis::Muted,
         )?;
+    } else {
+        for scope in scopes {
+            ui::paragraph(output, Stream::Stdout, &scope, 2, ui::Emphasis::Muted)?;
+        }
     }
     if !fields.is_empty() {
         output.section(Stream::Stdout);
@@ -535,14 +546,14 @@ pub(super) fn render_remote(
             ui::success(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Remote `"),
-                    UserLine::identifier(name.as_str()),
+                    UserLine::authored("Remote "),
+                    UserLine::quoted(name.as_str()),
                     UserLine::authored(match outcome {
-                        gat_command::RemoteOutcome::Added { .. } => "` added: ",
+                        gat_command::RemoteOutcome::Added { .. } => " added: ",
                         gat_command::RemoteOutcome::Updated { changed: false, .. } => {
-                            "` unchanged: "
+                            " unchanged: "
                         }
-                        _ => "` updated: ",
+                        _ => " updated: ",
                     }),
                     UserLine::redacted_url(&display_url),
                 ]),
@@ -606,11 +617,11 @@ pub(super) fn render_mount(
             ui::success(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Mount `"),
-                    UserLine::identifier(name.as_str()),
-                    UserLine::authored("` added, owning `"),
-                    UserLine::gat_path(target),
-                    UserLine::authored("` with "),
+                    UserLine::authored("Mount "),
+                    UserLine::quoted(name.as_str()),
+                    UserLine::authored(" added at "),
+                    UserLine::quoted(target.as_str()),
+                    UserLine::authored(" with "),
                     UserLine::counted(*entries, "tracked file", "tracked files"),
                     UserLine::authored("."),
                 ]),
@@ -629,11 +640,11 @@ pub(super) fn render_mount(
             ui::success(
                 output,
                 &UserLine::compose([
-                    UserLine::authored("Mount `"),
-                    UserLine::identifier(name.as_str()),
-                    UserLine::authored("` updated, owning `"),
-                    UserLine::gat_path(target),
-                    UserLine::authored("` ("),
+                    UserLine::authored("Mount "),
+                    UserLine::quoted(name.as_str()),
+                    UserLine::authored(" updated at "),
+                    UserLine::quoted(target.as_str()),
+                    UserLine::authored(" ("),
                     UserLine::counted(*removed, "tracked file", "tracked files"),
                     UserLine::authored(" removed, "),
                     UserLine::counted(*added, "tracked file", "tracked files"),
@@ -652,37 +663,33 @@ pub(super) fn render_mount(
             detach_only,
             route_remaining,
         } => {
-            let message = if *detach_only {
-                UserLine::compose([
-                    UserLine::authored("Removed mount `"),
-                    UserLine::identifier(name.as_str()),
-                    UserLine::authored("` and retained "),
-                    UserLine::counted(*owned_rows, "owned tracked path", "owned tracked paths"),
-                    UserLine::authored(" under `"),
-                    UserLine::gat_path(target),
-                    UserLine::authored("` as root-owned where not claimed by another mount."),
-                ])
-            } else {
-                UserLine::compose([
-                    UserLine::authored("Removed mount `"),
-                    UserLine::identifier(name.as_str()),
-                    UserLine::authored("` and "),
-                    UserLine::counted(*owned_rows, "owned tracked path", "owned tracked paths"),
-                    UserLine::authored(" under `"),
-                    UserLine::gat_path(target),
-                    UserLine::authored("`."),
-                ])
-            };
+            let message = UserLine::compose([
+                UserLine::authored("Removed mount "),
+                UserLine::quoted(name.as_str()),
+                UserLine::authored(if *detach_only {
+                    " and retained "
+                } else {
+                    " and "
+                }),
+                UserLine::counted(*owned_rows, "tracked path", "tracked paths"),
+                UserLine::authored(" under "),
+                UserLine::quoted(target.as_str()),
+                UserLine::authored(if *detach_only && *owned_rows > 0 {
+                    ". The repository now owns paths outside other mounts."
+                } else {
+                    "."
+                }),
+            ]);
             ui::success(output, &message)?;
             if let Some(route) = route_remaining {
                 ui::action(
                     output,
                     &UserLine::compose([
-                        UserLine::authored("Route `"),
-                        UserLine::identifier(route.name.as_str()),
-                        UserLine::authored("` still configured at `"),
-                        UserLine::gat_path(target),
-                        UserLine::authored("`. Use "),
+                        UserLine::authored("Route "),
+                        UserLine::quoted(route.name.as_str()),
+                        UserLine::authored(" is still configured at "),
+                        UserLine::quoted(target.as_str()),
+                        UserLine::authored(". Use "),
                         UserLine::scoped_command("gat route remove <name>", route.scope),
                         UserLine::authored(" to remove it separately."),
                     ]),
@@ -701,8 +708,8 @@ fn render_mount_route_bootstrap(
     route: &gat_command::MountRouteBootstrap,
 ) -> Result<(), WriteFailure> {
     let verb = match route.previous {
-        Some(_) => "` updated: `",
-        None => "` added: `",
+        Some(_) => " updated: ",
+        None => " added: ",
     };
     ui::paragraph(
         output,
@@ -729,21 +736,19 @@ fn route_change_line(
     previous: Option<&gat_core::name::RemoteName>,
 ) -> UserLine {
     let mut parts = vec![
-        UserLine::authored("Route `"),
-        UserLine::identifier(name.as_str()),
+        UserLine::authored("Route "),
+        UserLine::quoted(name.as_str()),
         UserLine::authored(verb),
-        UserLine::gat_path(path),
-        UserLine::authored("` → `"),
-        UserLine::identifier(remote.as_str()),
+        UserLine::quoted(path.as_str()),
+        UserLine::authored(" → "),
+        UserLine::quoted(remote.as_str()),
     ];
     if let Some(previous) = previous {
         parts.extend([
-            UserLine::authored("` (was `"),
-            UserLine::identifier(previous.as_str()),
-            UserLine::authored("`)."),
+            UserLine::authored(" (was "),
+            UserLine::quoted(previous.as_str()),
+            UserLine::authored(")"),
         ]);
-    } else {
-        parts.push(UserLine::authored("`."));
     }
     UserLine::compose(parts)
 }
@@ -877,8 +882,8 @@ fn default_destination(
         ),
         Some(choice) => (
             UserLine::compose([
-                UserLine::authored("[default] · "),
                 UserLine::quoted(choice.name.as_str()),
+                UserLine::authored(" [default]"),
             ]),
             None,
         ),
@@ -950,7 +955,7 @@ pub(super) fn render_route(
         }
         gat_command::RouteOutcome::Added { name, path, remote } => ui::success(
             output,
-            &route_change_line("` added: `", name, path, remote, None),
+            &route_change_line(" added: ", name, path, remote, None),
         )?,
         gat_command::RouteOutcome::Updated {
             name,
@@ -961,9 +966,9 @@ pub(super) fn render_route(
             output,
             &route_change_line(
                 if *changed {
-                    "` updated: `"
+                    " updated: "
                 } else {
-                    "` unchanged: `"
+                    " unchanged: "
                 },
                 name,
                 path,
@@ -1035,6 +1040,52 @@ mod tests {
     use crate::output::render::render;
     use gat_core::config::ConfigScope;
     use gat_core::lexical_path::{GatPath, GatSubpath};
+
+    #[test]
+    fn resource_confirmations_quote_identities_without_confusing_them_with_commands() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut stderr);
+        render_remote(
+            &mut output,
+            &gat_command::RemoteOutcome::Updated {
+                name: "a`b".into(),
+                url: gat_core::endpoint::RemoteUrlTemplate::from_string("file:///cache".into()),
+                changed: false,
+            },
+        )
+        .unwrap();
+        render_route(
+            &mut output,
+            &gat_command::RouteOutcome::Added {
+                name: "train\"set".into(),
+                path: GatPath::parse_canonical("data` files").unwrap(),
+                remote: "a`b".into(),
+            },
+        )
+        .unwrap();
+        render_mount(
+            &mut output,
+            &gat_command::MountOutcome::Added {
+                name: "models`v1".into(),
+                target: GatPath::parse_canonical("data` files").unwrap(),
+                entries: 1,
+                route: None,
+            },
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        assert!(text.contains("Remote \"a`b\" unchanged:"), "{text}");
+        assert!(
+            text.contains("Route \"train\\\"set\" added: \"data` files\" → \"a`b\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Mount \"models`v1\" added at \"data` files\""),
+            "{text}"
+        );
+    }
 
     #[test]
     fn remote_list_uses_stdout_width_and_keeps_redaction_in_full_output() {
@@ -1159,6 +1210,25 @@ mod tests {
     }
 
     #[test]
+    fn route_fallback_marks_the_default_remote_like_the_remote_list() {
+        let mut stdout = Vec::new();
+        render_route(
+            &mut Output::new(&mut stdout, &mut Vec::new()),
+            &gat_command::RouteOutcome::List {
+                routes: Vec::new(),
+                default_remote: Some(gat_command::RemoteDefault {
+                    name: "origin".into(),
+                    chosen_in: ConfigScope::Local,
+                    defined_in: Some(ConfigScope::Project),
+                }),
+            },
+        )
+        .unwrap();
+        let plain = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
+        assert!(plain.contains("*  \"origin\" [default]"), "{plain}");
+    }
+
+    #[test]
     fn empty_resource_guidance_keeps_the_command_together_at_narrow_widths() {
         let mut bytes = Vec::new();
         let mut stderr = Vec::new();
@@ -1212,6 +1282,34 @@ mod tests {
                 assert_eq!(lines.len(), 2);
                 assert_eq!(lines[1], ui::dim(&format!("  {expected}")));
             }
+        }
+    }
+
+    #[test]
+    fn narrow_metadata_stacks_complete_scope_facts_without_a_dangling_separator() {
+        for width in [21, 33, 39, 40] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_layouts(
+                crate::output::OutputLayout::bounded(width),
+                crate::output::OutputLayout::default(),
+            );
+            detail_fields(
+                &mut output,
+                &[],
+                Some(ConfigScope::Project),
+                Some(ConfigScope::Project),
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!(
+                    "{}\n{}\n",
+                    ui::dim("  Chosen in: project"),
+                    ui::dim("  Defined in: project")
+                )
+            );
         }
     }
 

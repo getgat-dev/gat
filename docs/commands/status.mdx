@@ -90,13 +90,13 @@ Path selection:
           directory. Any inline selector replaces the configured selection. Use
           `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
+      --include <GLOB>
           Include matching paths under `--path` (repeatable)
 
           Use `*.bin` for immediate children or `**/*.bin` for recursive
           matches. The default includes everything.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Exclude matching paths under `--path` (repeatable)
 
           Exclusions take precedence over includes.
@@ -149,7 +149,7 @@ Remote history:
       --first-parent
           Walk only first parents from the selected tips or HEAD
 
-      --exclude-rev <EXCLUDE_REV>
+      --exclude-rev <REV>
           Walk history excluding this revision and its ancestors (repeatable)
 
           Starts at HEAD when no tip is specified.

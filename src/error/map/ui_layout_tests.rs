@@ -55,6 +55,113 @@ fn canonical_alternatives_wrap_between_values_without_losing_choices() {
 }
 
 #[test]
+fn unknown_resources_point_to_complete_lists() {
+    use gat_command::{MountError, RemoteError, RouteError, SavedSelectionError};
+    for (failure, kind) in [
+        (
+            Failure::from(RemoteError::UnknownRemote {
+                name: "lost".into(),
+            }),
+            "remote",
+        ),
+        (
+            Failure::from(RouteError::NotFound {
+                name: "lost".into(),
+            }),
+            "route",
+        ),
+        (
+            Failure::from(MountError::NotFound {
+                name: "lost".into(),
+            }),
+            "mount",
+        ),
+        (
+            Failure::from(SavedSelectionError::NotFound {
+                name: "lost".into(),
+            }),
+            "selection",
+        ),
+    ] {
+        let text = render(&failure, 39, false);
+        assert!(
+            text.starts_with(&format!("✗ error: Unknown {kind} `lost`\n")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("`gat {kind} list -o`")), "{text}");
+    }
+}
+
+#[test]
+fn duplicate_and_reserved_names_follow_the_same_resource_grammar() {
+    use gat_command::{MountError, RemoteError, RouteError, SavedSelectionError};
+    for (failure, kind) in [
+        (
+            Failure::from(RemoteError::DuplicateRemote {
+                name: "test".into(),
+            }),
+            "remote",
+        ),
+        (
+            Failure::from(RouteError::AlreadyExists {
+                name: "test".into(),
+            }),
+            "route",
+        ),
+        (
+            Failure::from(MountError::AlreadyExists {
+                name: "test".into(),
+            }),
+            "mount",
+        ),
+        (
+            Failure::from(SavedSelectionError::AlreadyExists {
+                name: "test".into(),
+            }),
+            "selection",
+        ),
+    ] {
+        let text = render(&failure, 40, false);
+        assert!(
+            text.starts_with(&format!("✗ error: Duplicate {kind} name `test`\n")),
+            "{text}"
+        );
+    }
+
+    for failure in [
+        Failure::from(RouteError::ReservedName),
+        Failure::from(gat_core::config::ConfigError::ReservedRouteName),
+    ] {
+        let text = render(&failure, 40, false);
+        assert!(text.starts_with("✗ error: Reserved route name `*`\n"));
+        assert!(text.contains("default remote"));
+    }
+}
+
+#[test]
+fn overlapping_mounts_explain_both_targets_without_recommending_the_failing_list() {
+    let failure = Failure::from(gat_engine::RepositoryError::InvalidEffectiveMounts(
+        gat_core::config::ConfigError::MountTargetOverlap {
+            name: Some("new".into()),
+            target: "data files/models".into(),
+            other_name: "base`one".into(),
+            other_target: "data files".into(),
+        },
+    ));
+    let text = render(&failure, 39, false);
+    for value in [
+        "`new`",
+        "`data files/models`",
+        "\"base`one\"",
+        "`data files`",
+        "separate target",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    assert!(!text.contains("gat mount list"));
+}
+
+#[test]
 fn mapped_commands_remain_copyable_in_summaries_details_and_hints() {
     use gat_command::{AddError, RemoteError, SystemError};
     use gat_core::{lexical_path::GatPath, name::RemoteName};

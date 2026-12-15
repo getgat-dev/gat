@@ -17,6 +17,17 @@ pub(super) fn render_added(
     output: &mut Output<'_>,
     outcome: &gat_command::AddOutcome,
 ) -> Result<(), WriteFailure> {
+    let mut eligible = outcome
+        .rows
+        .iter()
+        .filter(|row| row.file_count != Some(0))
+        .peekable();
+    // A single dot looks like an empty or truncated row. Say what it
+    // represents in the summary when the root was the only operand.
+    let root_only = eligible
+        .peek()
+        .is_some_and(|row| row.path.as_path().is_none())
+        && eligible.clone().nth(1).is_none();
     ui::success_heading(
         output,
         Stream::Stdout,
@@ -24,20 +35,23 @@ pub(super) fn render_added(
         &UserLine::compose([
             UserLine::authored("processed "),
             UserLine::counted(outcome.added_count, "file", "files"),
+            UserLine::authored(if root_only {
+                " from the repository root"
+            } else {
+                ""
+            }),
         ]),
     )?;
-    let mut eligible = outcome
-        .rows
-        .iter()
-        .filter(|row| row.file_count != Some(0))
-        .peekable();
+    if root_only {
+        return ui::hints(output, Stream::Stdout, &add_hints(outcome));
+    }
     if eligible.peek().is_some() {
         output.section(Stream::Stdout);
     }
     let detail =
         |row: &gat_command::AddedRow| row.file_count.filter(|count| *count < outcome.added_count);
     let project = |row: &gat_command::AddedRow| {
-        let path = UserLine::gat_subpath(&row.path);
+        let path = add_label(row);
         match detail(row) {
             Some(count) => rows::ListRow::with_metadata(
                 rows::ListStatus::Neutral,
@@ -53,7 +67,7 @@ pub(super) fn render_added(
         let labels = eligible
             .clone()
             .filter(|row| detail(row).is_some())
-            .map(|row| UserLine::gat_subpath(&row.path));
+            .map(add_label);
         render_full_rows(
             output,
             Stream::Stdout,
@@ -63,6 +77,15 @@ pub(super) fn render_added(
         )?;
     }
     ui::hints(output, Stream::Stdout, &add_hints(outcome))
+}
+
+fn add_label(row: &gat_command::AddedRow) -> UserLine {
+    let path = UserLine::gat_subpath(&row.path);
+    if row.file_count.is_some() {
+        UserLine::compose([path, UserLine::authored("/")])
+    } else {
+        path
+    }
 }
 
 /// An excluded entry can match several selectors, even though each eligible
@@ -289,18 +312,10 @@ struct TrackedRow<'a> {
 }
 
 impl TrackedRow<'_> {
-    const fn has_detail(&self) -> bool {
-        !self.detail.is_empty() || self.mount.is_some()
-    }
-
     fn project(self) -> rows::ListRow {
         let path = UserLine::gat_path(self.path);
-        if self.has_detail() {
-            let metadata = with_mount_metadata(UserLine::authored(self.detail), self.mount);
-            rows::ListRow::with_metadata(self.status, path, RowDetail::message(metadata))
-        } else {
-            rows::ListRow::new(self.status, path)
-        }
+        let metadata = with_mount_metadata(UserLine::authored(self.detail), self.mount);
+        rows::ListRow::with_metadata(self.status, path, RowDetail::message(metadata))
     }
 }
 
@@ -311,26 +326,18 @@ fn render_tracked_rows<'a>(
     if output.layout(Stream::Stdout).columns().is_some() {
         return render_projected_rows(output, rows, Stream::Stdout, TrackedRow::project);
     }
-    let aligned = rows
-        .clone()
-        .filter(TrackedRow::has_detail)
-        .map(|row| row.path);
     render_full_paths(
         output,
         Stream::Stdout,
-        aligned,
+        rows.clone().map(|row| row.path),
         rows.map(TrackedRow::project),
     )
 }
 
-fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
+const fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
     use gat_command::{CachePresence, StatusChange};
     use rows::ListStatus;
 
-    let cache_label = |cache| match cache {
-        CachePresence::Present => "cached",
-        CachePresence::Missing => "uncached",
-    };
     let (status, detail) = match row.change {
         StatusChange::Added { cache, .. } => (
             ListStatus::Added,
@@ -339,15 +346,18 @@ fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
                 CachePresence::Missing => "new, uncached",
             },
         ),
-        StatusChange::Modified { cache, .. } => (ListStatus::Modified, cache_label(cache)),
-        StatusChange::Unchanged { cache, .. } => (
+        StatusChange::Modified { cache, .. } => (
+            ListStatus::Modified,
             match cache {
-                CachePresence::Present => ListStatus::Neutral,
-                CachePresence::Missing => ListStatus::Warning,
+                CachePresence::Present => "changed, cached",
+                CachePresence::Missing => "changed, uncached",
             },
-            cache_label(cache),
         ),
-        StatusChange::Removed => (ListStatus::Deleted, ""),
+        StatusChange::Unchanged { cache, .. } => match cache {
+            CachePresence::Present => (ListStatus::Neutral, "cached"),
+            CachePresence::Missing => (ListStatus::Warning, "uncached"),
+        },
+        StatusChange::Removed => (ListStatus::Deleted, "removed"),
     };
     TrackedRow {
         path: &row.path,
@@ -360,19 +370,12 @@ fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
 fn with_mount_metadata(metadata: UserLine, mount: Option<&gat_core::name::MountName>) -> UserLine {
     match mount {
         None => metadata,
-        Some(name) => {
-            let prefix = if metadata.as_str().is_empty() {
-                "(mount "
-            } else {
-                " (mount "
-            };
-            UserLine::compose([
-                metadata,
-                UserLine::authored(prefix),
-                UserLine::identifier(name.as_str()),
-                UserLine::authored(")"),
-            ])
-        }
+        Some(name) => UserLine::compose([
+            metadata,
+            UserLine::authored(" (mount "),
+            UserLine::identifier(name.as_str()),
+            UserLine::authored(")"),
+        ]),
     }
 }
 
@@ -606,7 +609,18 @@ mod tests {
                     added_count: 24,
                     exclusions: Vec::new(),
                 }),
-                "✓ Add: processed 24 files\n\n   data\n",
+                "✓ Add: processed 24 files\n\n   data/\n",
+            ),
+            (
+                Outcome::Added(gat_command::AddOutcome {
+                    rows: vec![gat_command::AddedRow {
+                        path: gat_core::lexical_path::GatSubpath::Root,
+                        file_count: Some(12),
+                    }],
+                    added_count: 12,
+                    exclusions: Vec::new(),
+                }),
+                "✓ Add: processed 12 files from the repository root\n",
             ),
             (
                 Outcome::Removed(gat_command::RemoveOutcome {
@@ -892,9 +906,9 @@ mod tests {
                     oid,
                     cache: gat_command::CachePresence::Present,
                 },
-                "cached (mount models)",
+                "changed, cached (mount models)",
             ),
-            (gat_command::StatusChange::Removed, "(mount models)"),
+            (gat_command::StatusChange::Removed, "removed (mount models)"),
         ] {
             let row = status_row(&gat_command::StatusRow {
                 path: path.clone(),

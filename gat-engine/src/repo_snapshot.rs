@@ -50,6 +50,13 @@ pub enum SnapshotFailureKind {
         first: RouteName,
         second: RouteName,
     },
+    /// Only mount names and repository-relative targets, never upstream URLs.
+    OverlappingMounts {
+        name: Option<String>,
+        target: String,
+        other_name: String,
+        other_target: String,
+    },
     RemoteConfiguration,
     PathPolicy,
 }
@@ -181,6 +188,19 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
         }) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
             first: first_name.as_str().into(),
             second: second_name.as_str().into(),
+        }),
+        RepositoryError::InvalidEffectiveMounts(
+            gat_core::config::ConfigError::MountTargetOverlap {
+                name,
+                target,
+                other_name,
+                other_target,
+            },
+        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::OverlappingMounts {
+            name: name.clone(),
+            target: target.clone(),
+            other_name: other_name.clone(),
+            other_target: other_target.clone(),
         }),
         RepositoryError::ConfigPathUnavailable
         | RepositoryError::UndefinedResourceRemote { .. }

@@ -59,10 +59,9 @@ Options:
 
           Possible values:
           - default: Report with a heading, limited rows, hints, and a count
-          - raw:     Every file as a `gat.lock` row: `<oid><TAB><escaped path>`
+          - raw:     One `gat.lock` row per file, with a tab between the object
+            ID and escaped path
           - jsonl:   Every file as a JSON Lines object with `path` and `oid`
-
-          [default: default]
 
   -o, --full-output
           Show all rows and complete details
@@ -86,13 +85,13 @@ Path selection:
           directory. Any inline selector replaces the configured selection. Use
           `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
+      --include <GLOB>
           Include matching paths under `--path` (repeatable)
 
           Use `*.bin` for immediate children or `**/*.bin` for recursive
           matches. The default includes everything.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Exclude matching paths under `--path` (repeatable)
 
           Exclusions take precedence over includes.

@@ -56,6 +56,17 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
             SnapshotFailureKind::ConflictingRoutes { first, second } => {
                 super::super::repository::route_conflict_diagnostic(first.as_str(), second.as_str())
             }
+            SnapshotFailureKind::OverlappingMounts {
+                name,
+                target,
+                other_name,
+                other_target,
+            } => super::super::config::overlapping_mounts(
+                name.as_deref(),
+                target,
+                other_name,
+                other_target,
+            ),
             SnapshotFailureKind::RemoteConfiguration => Diagnostic::new(
                 ErrorCode::InvalidConfig,
                 "The effective remote configuration is invalid",

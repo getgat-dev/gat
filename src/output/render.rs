@@ -212,6 +212,7 @@ mod tests {
                         scope,
                         checked: 1,
                         missing: vec![gat_command::MissingRemoteObject {
+                            requires_mount_scope: false,
                             object: gat_engine::SelectedObject {
                                 oid: gat_core::oid::Oid::from_bytes([7; 32]),
                                 representative_path: GatPath::parse_canonical("data.bin").unwrap(),
@@ -259,7 +260,7 @@ mod tests {
                 assert!(other.is_empty());
                 let styled = String::from_utf8(result).unwrap();
                 if let Some(note) = selection_scope_note(scope) {
-                    assert_eq!(styled.matches("hint:").count(), 1);
+                    assert_eq!(styled.matches(note.as_str()).count(), 1);
                     let lines: Vec<_> = styled.lines().collect();
                     let index = lines
                         .iter()
@@ -272,7 +273,7 @@ mod tests {
                     assert_eq!(index, 2, "{styled}");
                     assert_eq!(lines[1], "");
                 } else {
-                    assert!(!styled.contains("hint:"));
+                    assert!(!styled.contains("Results cover"), "{styled}");
                 }
             }
         }

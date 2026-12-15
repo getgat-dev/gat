@@ -9,9 +9,11 @@ fn mount_scope_diagnostic(
     code: ErrorCode,
     name: &gat_core::name::MountName,
     scope: gat_core::config::ConfigScope,
+    requested: Option<gat_core::config::ConfigScope>,
 ) -> Diagnostic {
-    Diagnostic::new(code, "The effective mount is defined in another scope")
+    Diagnostic::new(code, "Conflicting scope for mount")
         .with_subject(UserLine::identifier(name.as_str()))
+        .with_detail(super::definition_scope(scope, requested))
         .with_hint(UserLine::use_hint(
             super::config_scope_flag(scope),
             " to target the effective mount.",
@@ -32,14 +34,12 @@ impl From<MountError> for Failure {
                 .with_hint("Choose a target without existing root-owned paths in `gat.lock`."),
             ),
             MountError::NotFound { ref name } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "No mount is defined with that name",
-                )
-                .with_subject(UserLine::identifier(name.as_str())),
+                Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(UserLine::run_hint("gat mount list -o", " to check names.")),
             ),
             MountError::AlreadyExists { ref name } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "That mount already exists")
+                Diagnostic::new(ErrorCode::Conflict, "Duplicate mount name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint(
                         "gat mount update --help",
@@ -59,10 +59,7 @@ impl From<MountError> for Failure {
                     "Another scope already defines this mount",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
-                .with_detail(UserLine::compose([
-                    UserLine::authored("Defined in: "),
-                    UserLine::authored(existing_scope.as_str()),
-                ]))
+                .with_detail(super::definition_scope(existing_scope, None))
                 .with_hint(UserLine::run_hint(
                     "gat mount show <name>",
                     " to review the existing mount or choose a different name.",
@@ -94,38 +91,42 @@ impl From<MountError> for Failure {
                 ErrorCode::Conflict,
                 name,
                 shadowing_scope,
+                None,
             )),
             MountError::WrongScope {
                 ref name,
                 actual_scope,
-                ..
+                requested_scope,
             } => Self::expected(mount_scope_diagnostic(
                 ErrorCode::InvalidArgumentValue,
                 name,
                 actual_scope,
+                Some(requested_scope),
             )),
             MountError::ExplicitRemoteNotFound { ref name } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "That remote is not configured in either repository",
+                    "Unknown remote for this mount",
                 )
-                .with_subject(UserLine::identifier(name.as_str())),
+                .with_subject(UserLine::identifier(name.as_str()))
+                .with_hint(UserLine::run_hint(
+                    "gat remote list -o",
+                    " in the destination repository. For a source remote, check `gat.yaml` at the selected revision.",
+                )),
             ),
             MountError::RouteScopeConflict {
                 ref route,
                 defining_scope,
+                write_scope,
                 ..
             } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::Conflict,
-                    "That route is defined at a higher-precedence scope",
+                    "Conflicting route from a higher-priority scope",
                 )
                 .with_subject(UserLine::identifier(route.as_str()))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Update the route with `"),
-                    UserLine::authored(super::config_scope_flag(defining_scope)),
-                    UserLine::authored("` instead."),
-                ])),
+                .with_detail(super::definition_scope(defining_scope, Some(write_scope)))
+                .with_hint("To keep the existing route, replace `--remote` with `--no-setup` and retry."),
             ),
             MountError::Source {
                 kind, ref location, ..
@@ -148,12 +149,15 @@ impl From<MountError> for Failure {
                         ErrorCode::InvalidArgumentValue,
                         "Could not infer a mount target name from that location",
                     )
-                    .with_hint("Specify TARGET explicitly."),
+                    .with_hint("Provide the target directory after the source URL."),
                 ),
-                MountSourceErrorKind::LocalSourceMissing => Self::expected(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "That local source does not exist",
-                )),
+                MountSourceErrorKind::LocalSourceMissing => Self::expected(
+                    Diagnostic::new(
+                        ErrorCode::InvalidArgumentValue,
+                        "Local mount source does not exist",
+                    )
+                    .with_hint("Check the path to the source Git repository."),
+                ),
                 MountSourceErrorKind::ResolveRevision => Self::with_source(
                     Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
@@ -238,6 +242,25 @@ mod tests {
             "{detail}"
         );
         assert!(remove.diagnostic().summary().contains("ownership"));
+    }
+
+    #[test]
+    fn storage_hints_account_for_the_selected_revision_and_uncommitted_setup() {
+        let absent = Failure::from(MountError::ExplicitRemoteNotFound {
+            name: "origin".into(),
+        });
+        let hint = &absent.diagnostic().hints()[0];
+        assert!(hint.contains("destination repository"));
+        assert!(hint.contains("`gat.yaml` at the selected revision"));
+
+        let conflict = Failure::from(MountError::RouteScopeConflict {
+            route: "weights".into(),
+            target: gat_core::lexical_path::GatPath::parse_canonical("models").unwrap(),
+            remote: "origin".into(),
+            defining_scope: gat_core::config::ConfigScope::Local,
+            write_scope: gat_core::config::ConfigScope::Project,
+        });
+        assert!(conflict.diagnostic().hints()[0].contains("replace `--remote` with `--no-setup`"));
     }
 
     #[test]

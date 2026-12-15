@@ -125,10 +125,8 @@ fn unknown_subcommand_fails_with_usage_on_stderr() {
     assert!(stdout(&out).is_empty());
 }
 
-/// `gat add`/`gat rm` with no `PATHS` is a CLI syntax error: Clap rejects
-/// it before the app runs, so it exits `2` (Clap's usage exit code, distinct
-/// from every application-level failure's `1`) and prints Clap's own
-/// "Usage:" block, not Gat's `✗ error:` diagnostic.
+/// Syntax errors use the common error marker. The usage block and exit 2
+/// distinguish them from command failures before any mutation can run.
 #[test]
 fn mutation_without_paths_is_rejected_by_clap_before_the_app_runs() {
     let tmp = init_repo();
@@ -138,10 +136,8 @@ fn mutation_without_paths_is_rejected_by_clap_before_the_app_runs() {
         assert_failure_code(tmp.path(), &args, &out, 2);
         let err = stderr(&out);
         assert!(err.contains("Usage:"), "expected Clap usage text: {err}");
-        assert!(
-            !err.contains('✗'),
-            "expected no app-level diagnostic rendering: {err}"
-        );
+        assert!(err.starts_with("✗ error: "), "{err}");
+        assert!(out.stdout.is_empty());
     }
 }
 
@@ -153,7 +149,7 @@ fn rejected_depth_gives_a_valid_example_without_exposing_rust_types() {
         let out = gat(dir.path(), &args);
         assert_failure_code(dir.path(), &args, &out, 2);
         let text = stderr(&out);
-        assert!(text.contains("use a positive integer, such as 5"), "{text}");
+        assert!(text.contains("use a positive integer like 5"), "{text}");
         assert!(!text.contains("non-zero type"), "{text}");
         assert!(out.stdout.is_empty());
     }

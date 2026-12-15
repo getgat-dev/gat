@@ -41,12 +41,18 @@ pub(super) fn render(
     render_shallow_caution(output, outcome.shallow)?;
     render_problems(output, outcome)?;
 
-    if outcome.is_clean() && outcome.repair_failures.is_empty() {
+    // A concurrent cache update can resolve a path after a failed attempt.
+    // Keep that attempt in the report, but base advice on the final check.
+    if outcome.is_clean() {
         return Ok(());
     }
-    let mut hints = vec![UserLine::authored(
-        "Run follow-up commands from the same directory with the same selection options.",
-    )];
+    let recovery = recovery_command(outcome);
+    let mut hints = Vec::new();
+    if recovery.is_some() || (!sync.dry_run && !sync.conflicts.is_empty()) {
+        hints.push(UserLine::authored(
+            "Run follow-up commands from the same directory with the same selection options.",
+        ));
+    }
     if !sync.conflicts.is_empty() {
         let review = if sync.dry_run {
             UserLine::authored("Review local edits before applying changes.")
@@ -64,19 +70,10 @@ pub(super) fn render(
             UserLine::authored(" can overwrite or remove local edits."),
         ]));
     }
-    if sync.dry_run && (!sync.missing.is_empty() || !sync.corrupted.is_empty()) {
-        hints.push(UserLine::use_hint(
-            "gat fetch",
-            " with a trusted source to fill the cache without changing working files. Then repeat the original preview with the same options.",
-        ));
-    } else if let Some(hint) = problem::repair_source_hint(&outcome.repair_failures) {
-        hints.push(hint);
-    } else if !sync.missing.is_empty() {
-        hints.push(UserLine::use_hint(
-            "gat sync --fetch",
-            " with a remote that has the missing objects.",
-        ));
+    if !sync.corrupted.is_empty() {
+        hints.extend(problem::repair_cache_hint(&outcome.repair_failures));
     }
+    hints.extend(recovery);
     if !sync.obstructed.is_empty() {
         hints.push(UserLine::compose([
             UserLine::authored("Move the blocking files or directories aside before syncing. "),
@@ -84,13 +81,42 @@ pub(super) fn render(
             UserLine::authored(" does not clear these obstructions."),
         ]));
     }
-    if !sync.dry_run && !sync.corrupted.is_empty() && outcome.repair_failures.is_empty() {
-        hints.push(UserLine::use_hint(
-            "gat sync --repair",
-            " with a remote that has a clean copy.",
+    ui::hints(output, Stream::Stderr, &hints)
+}
+
+/// Choose a cache recovery command from the final unresolved paths. A
+/// preview must never lead directly to a working tree change.
+fn recovery_command(outcome: &SyncOutcome) -> Option<UserLine> {
+    let sync = &outcome.outcome;
+    let missing = !sync.missing.is_empty();
+    let corrupt = !sync.corrupted.is_empty();
+    if sync.dry_run && (missing || corrupt) {
+        return Some(UserLine::use_hint(
+            "gat fetch",
+            " with a trusted source to fill the cache without changing working files. Then repeat the original preview with the same options.",
         ));
     }
-    ui::hints(output, Stream::Stderr, &hints)
+    if corrupt {
+        if outcome.repair_failures.is_empty() {
+            return Some(UserLine::use_hint(
+                if missing {
+                    "gat sync --fetch --repair"
+                } else {
+                    "gat sync --repair"
+                },
+                " with a remote that has clean copies of the required objects.",
+            ));
+        }
+        if let Some(hint) = problem::repair_source_hint(&outcome.repair_failures) {
+            return Some(hint);
+        }
+    }
+    missing.then(|| {
+        UserLine::use_hint(
+            "gat sync --fetch",
+            " with a remote that has the missing objects.",
+        )
+    })
 }
 
 /// Used by both normal reports and fetch failures after local work has run.
@@ -108,8 +134,8 @@ pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
         ),
         (
             sync.corrupted.len(),
-            "path with corrupted content",
-            "paths with corrupted content",
+            "path with corrupted cache data",
+            "paths with corrupted cache data",
         ),
         (
             outcome.repair_failures.len(),
@@ -274,10 +300,10 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
             ListStatus::Warning,
             UserLine::gat_path(path),
             RowDetail::message(UserLine::compose([
-                UserLine::authored("corrupted cache object "),
+                UserLine::authored("corrupt cache object "),
                 UserLine::oid_value(oid),
             ]))
-            .with_annotation("corrupted cache object"),
+            .with_annotation("corrupt cache object"),
         )
     });
     let paths = sync
@@ -498,6 +524,13 @@ mod tests {
         assert!(words.contains("repeat the original preview with the same options"));
         assert!(!words.contains("gat sync --fetch"));
         assert!(!words.contains("gat sync --repair"));
+
+        result.outcome.dry_run = false;
+        let applied = text(&result, "Sync", 39, false);
+        assert_eq!(applied.matches("`gat sync --fetch --repair`").count(), 1);
+        assert!(!applied.contains("`gat sync --repair`"));
+        assert!(!applied.contains("`gat sync --fetch`"));
+        assert!(applied.contains("corrupt cache object"));
     }
 
     #[test]
@@ -555,5 +588,15 @@ mod tests {
             assert!(!plain.contains("gat sync --repair"));
             assert_eq!(plain.contains(&oid.to_hex()), full);
         }
+        result.repair_failures[0].error = std::sync::Arc::new(gat_command::RepairError::DataPlane(
+            gat_engine::ReceiveError::Cancelled,
+        ));
+        let cancelled = text(&result, "Sync", 100, false);
+        assert!(cancelled.contains("repair cancelled"));
+        assert!(!cancelled.contains("follow-up commands"));
+        result.outcome.corrupted.clear();
+        let resolved = text(&result, "Sync", 100, false);
+        assert!(resolved.contains("repair failed:"));
+        assert!(!resolved.contains("hint:"));
     }
 }

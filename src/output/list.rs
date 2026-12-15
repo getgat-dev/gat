@@ -65,20 +65,22 @@ impl ListSummary {
     pub(super) fn render_group<'a>(
         &mut self,
         output: &mut Output<'_>,
-        items: impl ExactSizeIterator<Item = ui::ListItem<'a>> + Clone,
+        items: impl Iterator<Item = ui::ListItem<'a>> + Clone,
         stream: Stream,
         selection: RowSelection,
     ) -> Result<(), WriteFailure> {
         let columns = output.layout(stream).columns();
         let RowSelection { visible, omitted } = selection;
-        debug_assert!(
-            items.len() >= visible,
-            "selected rows must be supplied to the renderer"
-        );
+        let mut rendered = 0;
         for row in ui::list_items(items.take(visible), columns) {
             output.line(stream, format_args!("{}", row.text))?;
             self.shortened |= row.shortened;
+            rendered += 1;
         }
+        debug_assert_eq!(
+            rendered, visible,
+            "selected rows must be supplied to the renderer"
+        );
         self.omitted |= omitted > 0;
         render_omission(output, stream, omitted)
     }
@@ -150,7 +152,7 @@ pub(super) fn render_paths(
     render_selected_rows(output, rows, stream, selection)
 }
 
-fn render_omission(
+pub(super) fn render_omission(
     output: &mut Output<'_>,
     stream: Stream,
     omitted: usize,

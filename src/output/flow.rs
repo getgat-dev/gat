@@ -45,14 +45,21 @@ pub(super) fn measured_lines<'a>(
     } else {
         continuation
     };
-    let continuation_width = continuation.width();
     let mut prefix = Some(first);
     std::iter::from_fn(move || {
         if prefix.is_none() && words.peek().is_none() {
             return None;
         }
         let first_line = prefix.is_some();
-        let prefix = prefix.take().unwrap_or(continuation);
+        let mut prefix = prefix.take().unwrap_or(continuation);
+        // Sacrifice padding before letting an intact flag, name or path
+        // force the terminal to wrap. All indentation is ASCII spaces.
+        if prefix.bytes().all(|byte| byte == b' ')
+            && let Some(&(_, word_width)) = words.peek()
+            && word_width <= width
+        {
+            prefix = &prefix[..prefix.len().min(width - word_width)];
+        }
         let mut body = String::new();
         let mut columns = prefix.width();
         let mut has_word = false;
@@ -62,7 +69,7 @@ pub(super) fn measured_lines<'a>(
                 && (has_word
                     || (first_line
                         && !prefix.trim().is_empty()
-                        && (columns >= width || continuation_width + word_width <= width)))
+                        && (columns >= width || word_width <= width)))
             {
                 break;
             }
@@ -108,6 +115,15 @@ mod tests {
 
     #[test]
     fn narrow_prefixes_do_not_force_continuation_indentation() {
+        assert_eq!(
+            wrap(
+                "hint: ",
+                "      ",
+                &UserLine::authored("Use --purge-objects"),
+                16
+            ),
+            "hint: Use\n --purge-objects"
+        );
         assert_eq!(
             wrap("hint: ", "      ", &UserLine::authored("a b"), 3),
             "hint:\na b"

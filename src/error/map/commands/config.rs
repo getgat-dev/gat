@@ -31,30 +31,28 @@ impl From<ConfigError> for Failure {
                 Diagnostic::new(ErrorCode::InvalidArgumentValue, "Wrong number of values")
                     .with_subject(UserLine::config_key(key.as_str()))
                     .with_detail(UserLine::compose([
-                        UserLine::authored("`"),
-                        UserLine::identifier(key.as_str()),
-                        UserLine::authored("` takes exactly one value (got "),
+                        UserLine::authored("Expected one value, received "),
                         UserLine::count(got),
-                        UserLine::authored(")"),
+                        UserLine::authored("."),
                     ]))
                     .with_hint(UserLine::compose([
-                        UserLine::authored("Use `"),
+                        UserLine::authored("Use "),
                         UserLine::compose([
                             UserLine::authored("gat config "),
                             UserLine::identifier(key.as_str()),
                             UserLine::authored(" <value>"),
                         ])
-                        .unbroken(),
-                        UserLine::authored("`."),
+                        .inline(),
+                        UserLine::authored("."),
                     ])),
             ),
             ConfigError::ClearNotSupportedForScalar { key } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "`--clear` isn't supported here",
+                    "`--clear` requires a list setting",
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
-                .with_hint("Use `--unset` instead for a scalar key."),
+                .with_hint("Use `--unset` to restore inheritance."),
             ),
             ConfigError::EmptyListNotAllowed { key } => Self::expected(
                 Diagnostic::new(
@@ -62,14 +60,15 @@ impl From<ConfigError> for Failure {
                     "At least one value is required",
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
-                .with_hint("Use `--clear` to persist an explicit empty list."),
+                .with_hint("Supply each list item as a separate argument, or use `--unset` to restore inheritance."),
             ),
             ConfigError::ClearAlwaysInvalid { ref key, .. } => Self::with_source(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "This key cannot be cleared to an empty list",
+                    "This setting requires a nonempty list",
                 )
-                .with_subject(UserLine::config_key(key.as_str())),
+                .with_subject(UserLine::config_key(key.as_str()))
+                .with_hint("Supply at least one value, or use `--unset` to restore inheritance."),
                 err,
             ),
             ConfigError::Config(source) => source.into(),
@@ -230,6 +229,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejected_clear_offers_inheritance_instead_of_another_clear() {
+        use gat_core::config_keys::SettingKey;
+        let key = SettingKey::CacheMaterializationStrategy;
+        let source = key.parse_values(&[]).unwrap_err();
+        let error = Failure::from(ConfigError::ClearAlwaysInvalid { key, source });
+        assert!(error.diagnostic().hints()[0].contains("`--unset`"));
+        assert_eq!(error.diagnostic().subject(), Some(key.as_str()));
     }
 
     #[test]

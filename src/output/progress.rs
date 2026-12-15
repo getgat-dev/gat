@@ -76,15 +76,20 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
     })
 }
 
-/// The only place a [`ProgressUnit`] variant's rendered prefix is
-/// decided, same reasoning as [`operation_line`].
-fn unit_line(unit: ProgressUnit) -> UserLine {
-    UserLine::authored(match unit {
-        ProgressUnit::Files => "files",
-        ProgressUnit::Objects => "objects",
-        ProgressUnit::Entries => "entries",
-        ProgressUnit::Domains => "domains",
-    })
+/// A fraction describes the whole task ("1/2 files"). With no total,
+/// agree with the completed count on the current frame ("1 file").
+fn unit_label(unit: ProgressUnit, state: &indicatif::ProgressState) -> &'static str {
+    let (singular, plural) = match unit {
+        ProgressUnit::Files => ("file", "files"),
+        ProgressUnit::Objects => ("object", "objects"),
+        ProgressUnit::Entries => ("entry", "entries"),
+        ProgressUnit::Domains => ("domain", "domains"),
+    };
+    if state.len().unwrap_or_else(|| state.pos()) == 1 {
+        singular
+    } else {
+        plural
+    }
 }
 
 /// The only place any [`ProgressActivity`] variant's wording is decided
@@ -157,18 +162,18 @@ fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> 
 
 /// Renderer classification derived purely from a task's unit/total --
 /// never from [`ProgressOperation`] identity: indeterminate, open-ended
-/// counted, and determinate counted. The unit itself is the bar's prefix.
+/// counted, and determinate counted. Only counted tasks carry a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderClass {
     Indeterminate,
-    OpenEndedItems,
-    DeterminateItems,
+    OpenEndedItems(ProgressUnit),
+    DeterminateItems(ProgressUnit),
 }
 
 const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass {
     match (unit, total) {
-        (Some(_), Some(_)) => RenderClass::DeterminateItems,
-        (Some(_), None) => RenderClass::OpenEndedItems,
+        (Some(unit), Some(_)) => RenderClass::DeterminateItems(unit),
+        (Some(unit), None) => RenderClass::OpenEndedItems(unit),
         (None, _) => RenderClass::Indeterminate,
     }
 }
@@ -179,12 +184,23 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 fn style_for(class: RenderClass) -> ProgressStyle {
     // Keep motion neutral. Indicatif's color policy can override NO_COLOR
     // when the shell also forces color, unlike the durable output streams.
-    let template = match class {
-        RenderClass::Indeterminate => "{spinner} {wide_msg}",
-        RenderClass::OpenEndedItems => "{spinner} {pos} {prefix} · {wide_msg}",
-        RenderClass::DeterminateItems => "{pos}/{len} {prefix} · {wide_msg}",
+    let (template, unit) = match class {
+        RenderClass::Indeterminate => ("{spinner} {wide_msg}", None),
+        RenderClass::OpenEndedItems(unit) => ("{spinner} {pos} {noun} · {wide_msg}", Some(unit)),
+        RenderClass::DeterminateItems(unit) => ("{pos}/{len} {noun} · {wide_msg}", Some(unit)),
     };
-    ProgressStyle::with_template(template).expect("static progress templates are valid")
+    let style =
+        ProgressStyle::with_template(template).expect("static progress templates are valid");
+    if let Some(unit) = unit {
+        style.with_key(
+            "noun",
+            move |state: &indicatif::ProgressState, out: &mut dyn std::fmt::Write| {
+                let _ = out.write_str(unit_label(unit, state));
+            },
+        )
+    } else {
+        style
+    }
 }
 
 /// Redraw cadence enforced by indicatif's steady tick; updates never redraw.
@@ -202,15 +218,12 @@ impl TerminalTask {
     fn begin(spec: ProgressSpec) -> Self {
         let class = classify(spec.unit(), spec.total());
         // The builder methods prepare state without drawing intermediate frames.
-        let mut bar =
+        let bar =
             ProgressBar::with_draw_target(spec.total(), indicatif::ProgressDrawTarget::stderr())
                 .with_style(style_for(class))
                 .with_message(compose_message(spec.operation(), None).into_text());
-        if let Some(unit) = spec.unit() {
-            bar = bar.with_prefix(unit_line(unit).into_text());
-        }
         // Determinate bars redraw as they advance; spinners need a ticker.
-        if class != RenderClass::DeterminateItems {
+        if !matches!(class, RenderClass::DeterminateItems(_)) {
             bar.enable_steady_tick(STEADY_TICK_INTERVAL);
         }
         Self {
@@ -488,8 +501,8 @@ mod tests {
 
     const RENDER_CLASSES: [RenderClass; 3] = [
         RenderClass::Indeterminate,
-        RenderClass::OpenEndedItems,
-        RenderClass::DeterminateItems,
+        RenderClass::OpenEndedItems(ProgressUnit::Objects),
+        RenderClass::DeterminateItems(ProgressUnit::Objects),
     ];
 
     #[test]
@@ -580,11 +593,15 @@ mod tests {
         for (unit, total, expected) in [
             (None, None, RenderClass::Indeterminate),
             (None, Some(10), RenderClass::Indeterminate),
-            (Some(ProgressUnit::Files), None, RenderClass::OpenEndedItems),
+            (
+                Some(ProgressUnit::Files),
+                None,
+                RenderClass::OpenEndedItems(ProgressUnit::Files),
+            ),
             (
                 Some(ProgressUnit::Objects),
                 Some(10),
-                RenderClass::DeterminateItems,
+                RenderClass::DeterminateItems(ProgressUnit::Objects),
             ),
         ] {
             assert_eq!(classify(unit, total), expected);
@@ -616,6 +633,26 @@ mod tests {
                 ),
                 suppressed
             );
+        }
+    }
+
+    #[test]
+    fn progress_units_agree_with_the_total_or_open_ended_count() {
+        for (unit, total, position, expected) in [
+            (ProgressUnit::Files, Some(1), 0, "0/1 file ·"),
+            (ProgressUnit::Files, Some(2), 1, "1/2 files ·"),
+            (ProgressUnit::Objects, Some(1), 1, "1/1 object ·"),
+            (ProgressUnit::Entries, None, 1, "1 entry ·"),
+            (ProgressUnit::Entries, None, 2, "2 entries ·"),
+            (ProgressUnit::Domains, None, 0, "0 domains ·"),
+        ] {
+            let term = FakeTerminal::new(60);
+            let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
+            let bar = ProgressBar::with_draw_target(total, target)
+                .with_style(style_for(classify(Some(unit), total)));
+            bar.set_position(position);
+            bar.force_draw();
+            assert!(term.lines()[0].contains(expected), "{:?}", term.lines());
         }
     }
 
@@ -679,8 +716,9 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems));
-        bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
+        bar.set_style(style_for(RenderClass::DeterminateItems(
+            ProgressUnit::Files,
+        )));
         bar.set_message(
             compose_message(
                 ProgressOperation::Hashing,
@@ -766,10 +804,9 @@ mod tests {
         for class in RENDER_CLASSES {
             let term = FakeTerminal::new(120);
             let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-            let total = (class == RenderClass::DeterminateItems).then_some(200);
+            let total = matches!(class, RenderClass::DeterminateItems(_)).then_some(200);
             let bar = ProgressBar::with_draw_target(total, draw_target);
             bar.set_style(style_for(class));
-            bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
             bar.set_message(
                 compose_message(
                     ProgressOperation::Fetching,

@@ -90,6 +90,29 @@ pub fn candidate_invalid_problem(reason: CandidateInvalidReason) -> UserProblem 
     }
 }
 
+pub(crate) fn cache_write_hint(kind: gat_engine::ReceiveCacheFailureKind) -> UserLine {
+    UserLine::authored(match kind {
+        gat_engine::ReceiveCacheFailureKind::PermissionDenied => {
+            "Check write permissions on the cache directory before retrying."
+        }
+        gat_engine::ReceiveCacheFailureKind::Unavailable => {
+            "Check the cache directory, write permissions and free space before retrying."
+        }
+    })
+}
+
+/// A local write failure needs attention even when other paths need a new source.
+pub(crate) fn repair_cache_hint(failures: &[gat_command::RepairFailure]) -> Option<UserLine> {
+    failures
+        .iter()
+        .find_map(|failure| match failure.error.as_ref() {
+            gat_command::RepairError::DataPlane(gat_engine::ReceiveError::Cache {
+                kind, ..
+            }) => Some(cache_write_hint(*kind)),
+            _ => None,
+        })
+}
+
 /// Suggest another source once per report, only for a remote-side failure.
 pub(crate) fn repair_source_hint(failures: &[gat_command::RepairFailure]) -> Option<UserLine> {
     use gat_command::RepairError;
@@ -99,7 +122,7 @@ pub(crate) fn repair_source_hint(failures: &[gat_command::RepairFailure]) -> Opt
     });
     remote.then(|| {
         UserLine::compose([
-            UserLine::run_hint("gat remote list", " to check sources. Use "),
+            UserLine::run_hint("gat remote list -o", " to check sources. Use "),
             UserLine::command("gat fetch --remote <name>"),
             UserLine::authored(" with a source that has a clean copy before retrying."),
         ])
@@ -125,21 +148,26 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
                 source,
                 ..
             } => UserLine::compose([
-                UserLine::with_identifier("remote `", remote_name, "`: "),
+                UserLine::authored("remote "),
+                UserLine::identifier(remote_name).inline(),
+                UserLine::authored(": "),
                 UserLine::authored(super::remote::remote_open_clause(source.kind())),
             ]),
             ReceiveError::RemoteRead {
                 remote_name, kind, ..
             } => {
                 let reason = match kind {
-                    ReceiveRemoteFailureKind::PermissionDenied => "read access denied by remote `",
-                    ReceiveRemoteFailureKind::NotFound => "object missing from remote `",
-                    ReceiveRemoteFailureKind::Unavailable => "could not reach remote `",
+                    ReceiveRemoteFailureKind::PermissionDenied => "read access denied by remote ",
+                    ReceiveRemoteFailureKind::NotFound => "object missing from remote ",
+                    ReceiveRemoteFailureKind::Unavailable => "could not reach remote ",
                     ReceiveRemoteFailureKind::OperationFailed => {
-                        "could not read the object from remote `"
+                        "could not read the object from remote "
                     }
                 };
-                UserLine::with_identifier(reason, remote_name, "`")
+                UserLine::compose([
+                    UserLine::authored(reason),
+                    UserLine::identifier(remote_name).inline(),
+                ])
             }
             ReceiveError::Cache { .. } => "the re-fetched object could not be cached".into(),
             ReceiveError::HashMismatch { .. } => {

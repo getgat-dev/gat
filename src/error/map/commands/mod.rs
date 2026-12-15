@@ -30,6 +30,25 @@ const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str
     }
 }
 
+fn definition_scope(
+    actual: gat_core::config::ConfigScope,
+    requested: Option<gat_core::config::ConfigScope>,
+) -> crate::presentation::UserLine {
+    use crate::presentation::UserLine;
+    let defined = UserLine::compose([
+        UserLine::authored("Defined in: "),
+        UserLine::authored(actual.as_str()),
+    ]);
+    match requested {
+        Some(scope) => UserLine::compose([
+            defined,
+            UserLine::authored(" · Requested: "),
+            UserLine::authored(scope.as_str()),
+        ]),
+        None => defined,
+    }
+}
+
 /// The scope here chose the default, which can differ from the scope of the definition.
 fn default_removal_hint(
     command: &'static str,

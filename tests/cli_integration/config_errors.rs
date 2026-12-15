@@ -67,6 +67,32 @@ fn unknown_config_keys_are_named_with_their_full_key_path() {
 }
 
 #[test]
+fn overlapping_mounts_explain_the_same_conflict_during_inspection_and_acquisition() {
+    let repo = init_repo();
+    repo.write(
+        "gat.yaml",
+        "mounts:\n  base: {url: private-source, target: data}\n  models: {url: private-source, target: data/models}\n",
+    );
+    for args in [&["mount", "list"][..], &["status"], &["ls-files"]] {
+        let out = gat(repo.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let error = stderr(&out);
+        for expected in [
+            "Mount targets overlap",
+            "`base`",
+            "`models`",
+            "`data`",
+            "`data/models`",
+            "separate target directories",
+        ] {
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        assert!(!error.contains("private-source") && !error.contains("gat mount list"));
+    }
+}
+
+#[test]
 fn missing_default_references_are_named_across_commands() {
     let repo = init_repo();
     repo.write("gat.yaml", "remotes:\n  default: absent\n");
@@ -264,7 +290,8 @@ fn removing_a_mount_preserves_and_names_the_independent_route_scope() {
     assert!(removed.status.success(), "{}", stderr(&removed));
     let message = stderr(&removed);
     assert!(
-        message.contains("Route `weights`") && message.contains("gat route remove <name> --local"),
+        message.contains("Route \"weights\"")
+            && message.contains("gat route remove <name> --local"),
         "{message}"
     );
     let route = gat(repo.path(), &["route", "show", "weights"]);

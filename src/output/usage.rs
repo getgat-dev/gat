@@ -7,6 +7,17 @@ use anstream::adapter::strip_str;
 use clap::error::ErrorKind;
 use unicode_width::UnicodeWidthStr;
 
+/// On small screens even the option column can exceed the terminal width.
+/// Ask Clap for stacked, unwrapped help so we can use a smaller indentation.
+#[must_use]
+pub fn for_width(command: clap::Command, width: usize) -> clap::Command {
+    if width < super::layout::MIN_TWO_COLUMN_WIDTH {
+        command.next_line_help(true).term_width(0).max_term_width(0)
+    } else {
+        command.term_width(width)
+    }
+}
+
 pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFailure> {
     let stream = if error.use_stderr() {
         Stream::Stderr
@@ -21,15 +32,13 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
             | ErrorKind::DisplayVersion
     );
     let rendered = usage_error(error, width).render();
-    for line in rendered.ansi().to_string().lines() {
+    for (index, line) in rendered.ansi().to_string().lines().enumerate() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
         // their boundaries, before applying the common help palette.
         if line.contains("Usage:") {
             let plain: String = strip_str(line).collect();
-            if let Some(synopsis) = plain.strip_prefix("Usage: ")
-                && plain.width() > width
-            {
+            if let Some(synopsis) = plain.strip_prefix("Usage: ") {
                 let arguments =
                     UserLine::join(synopsis.split_whitespace().map(UserLine::identifier), " ");
                 terminal::usage(output, stream, &arguments)?;
@@ -37,12 +46,19 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
             }
         }
         let line = line.trim_end();
-        if diagnostic && visible_width(line) > width {
+        if diagnostic
+            && index == 0
+            && let Some((label, message)) = line.split_once(' ')
+            && strip_str(label).eq(["error:"])
+        {
+            terminal::error_summary(output, styled_words(message))?;
+        } else if !diagnostic && width < super::layout::MIN_TWO_COLUMN_WIDTH {
+            narrow_help(output, stream, line, width)?;
+        } else if diagnostic && visible_width(line) > width {
             let body = line.trim_start();
             let indent = &line[..line.len() - body.len()];
             let continuation = if indent.is_empty() { "  " } else { "    " };
-            for placed in flow::measured_lines(indent, continuation, diagnostic_words(body), width)
-            {
+            for placed in flow::measured_lines(indent, continuation, styled_words(body), width) {
                 output.line(stream, format_args!("{placed}"))?;
             }
         } else {
@@ -52,6 +68,31 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
     output.flush_stdout()
 }
 
+/// Keep command names, arguments and descriptions visually distinct without
+/// spending half a narrow screen on Clap's default ten-column indentation.
+fn narrow_help(
+    output: &mut Output<'_>,
+    stream: Stream,
+    line: &str,
+    width: usize,
+) -> Result<(), WriteFailure> {
+    let body = line.trim_start();
+    let indent = match line.len() - body.len() {
+        0 => "",
+        1..=6 => "  ",
+        _ => "    ",
+    };
+    let continuation = if body.starts_with("- ") {
+        "      "
+    } else {
+        indent
+    };
+    for placed in flow::measured_lines(indent, continuation, styled_words(body), width) {
+        output.line(stream, format_args!("{placed}"))?;
+    }
+    Ok(())
+}
+
 fn visible_width(text: &str) -> usize {
     strip_str(text).map(UnicodeWidthStr::width).sum()
 }
@@ -59,7 +100,7 @@ fn visible_width(text: &str) -> usize {
 /// Clap styles each rejected value and suggested replacement as one span.
 /// Keep spaces inside those spans, even in a quoted argument that itself
 /// contains quotes. Only Clap can produce escapes after `usage_error`.
-fn diagnostic_words(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
+fn styled_words(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
     let reset = anstyle::Reset.to_string();
     std::iter::from_fn(move || {
         if text.is_empty() {
@@ -167,7 +208,47 @@ fn required_options(value: &str, width: usize) -> Option<String> {
 mod tests {
     use super::*;
     use crate::cli::Cli;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn narrow_help_preserves_all_words_and_fits_the_destination() {
+        for args in [
+            &["-h"][..],
+            &["ls", "--help"],
+            &["status", "-h"],
+            &["gc", "--help"],
+            &["selection", "update", "--help"],
+            &["system", "repair", "-h"],
+        ] {
+            let render_at = |width| {
+                let error = for_width(Cli::command(), width)
+                    .try_get_matches_from(std::iter::once("gat").chain(args.iter().copied()))
+                    .unwrap_err();
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut output = Output::new(&mut stdout, &mut stderr);
+                output.set_layouts(
+                    super::super::OutputLayout::bounded(width),
+                    Default::default(),
+                );
+                render(&mut output, error).unwrap();
+                assert!(stderr.is_empty());
+                super::super::strip_ansi(&String::from_utf8(stdout).unwrap())
+            };
+            let wide = render_at(100);
+            for width in [20, 28, 39, 40] {
+                let text = render_at(width);
+                assert!(
+                    text.lines().all(|line| line.width() <= width),
+                    "{width}: {text}"
+                );
+                assert!(
+                    text.split_whitespace().eq(wide.split_whitespace()),
+                    "{text}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn narrow_errors_preserve_styled_arguments_suggestions_and_control_escapes() {
@@ -195,7 +276,11 @@ mod tests {
                 super::super::strip_ansi(&String::from_utf8(stderr).unwrap())
             };
             let wide = render_at(100);
-            for width in [39, 40, 60, 80] {
+            for width in [20, 28, 39, 40, 60, 80] {
+                if width == 20 && args[0] == "add" {
+                    // This quoted argument alone is wider than 20 columns.
+                    continue;
+                }
                 let text = render_at(width);
                 assert!(
                     text.lines().all(|line| line.width() <= width),

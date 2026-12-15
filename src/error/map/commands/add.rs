@@ -41,9 +41,10 @@ impl From<AddError> for Failure {
             AddError::NoMatch { ref pattern } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
-                    "This pattern matched no files",
+                    "No files matched",
                 )
-                .with_subject(UserLine::identifier(pattern.as_str())),
+                .with_subject(UserLine::identifier(pattern.as_str()))
+                .with_hint("Check the path shown from the repository root. Quote glob patterns to let Gat expand them."),
             ),
             AddError::Glob(source) => source.into(),
             AddError::Config(source) => (*source).into(),

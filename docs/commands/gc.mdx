@@ -20,7 +20,7 @@ for storage used by multiple clones. To stop tracking a file, use [gat rm](/comm
 | Explicit history flags | Selected history from every repository, plus the current working lock. |
 | `--no-history` | The current working lock and each additional repository's HEAD lock. |
 
-Use repeatable `--repository <LOCATION>` to protect other Git repositories.
+Use repeatable `--repository <REPO>` to protect other Git repositories.
 
 ```sh
 gat gc --dry-run --repository ../other-project --repository https://example.com/team/project.git
@@ -97,7 +97,7 @@ Options:
 
           Deleting remote objects requires `--unsafe`.
 
-      --repository <LOCATION>
+      --repository <REPO>
           Additional Git repository whose selected history is protected
 
           Repeat for multiple repositories. Local paths and Git URLs are cloned
@@ -168,7 +168,7 @@ History:
       --first-parent
           Walk only first parents from the selected tips or HEAD
 
-      --exclude-rev <EXCLUDE_REV>
+      --exclude-rev <REV>
           Walk history excluding this revision and its ancestors (repeatable)
 
           Starts at HEAD when no tip is specified.

@@ -10,7 +10,7 @@ for storage used by multiple clones. To stop tracking a file, use {{command:rm}}
 | Explicit history flags | Selected history from every repository, plus the current working lock. |
 | `--no-history` | The current working lock and each additional repository's HEAD lock. |
 
-Use repeatable `--repository <LOCATION>` to protect other Git repositories.
+Use repeatable `--repository <REPO>` to protect other Git repositories.
 
 ```sh
 gat gc --dry-run --repository ../other-project --repository https://example.com/team/project.git

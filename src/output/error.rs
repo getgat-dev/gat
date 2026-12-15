@@ -7,31 +7,20 @@
 //! technical source, so there is no way for third-party/OS/parser error
 //! text to reach this renderer even by mistake.
 
-use super::flow;
 use crate::error::Diagnostic;
-use crate::output::terminal::{self, ERROR};
+use crate::output::terminal;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use unicode_width::UnicodeWidthStr;
 
 /// Renders a diagnostic to borrowed stderr: a wrapped summary, optional detail,
 /// and hints. Stops on the first write failure without rendering another error.
 pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), WriteFailure> {
-    let width = output.prose_width(Stream::Stderr);
     let summary = summary_with_subject(diagnostic.summary_line(), diagnostic.subject_line());
-    for (index, line) in flow::lines("✗ error: ", "         ", &summary, width).enumerate() {
-        if index == 0 {
-            output.stderr(format_args!(
-                "{} {}{}{}",
-                terminal::red(ERROR),
-                terminal::bold_red("error:"),
-                terminal::body_gap(&line),
-                line.body
-            ))?;
-        } else {
-            output.stderr(format_args!("{line}"))?;
-        }
-    }
-
+    terminal::error_summary(
+        output,
+        summary.wrapping_words().map(|word| (word, word.width())),
+    )?;
     details(output, diagnostic.detail_lines())?;
     terminal::hints(output, Stream::Stderr, diagnostic.hint_lines())
 }
@@ -58,9 +47,8 @@ fn summary_with_subject(summary: &UserLine, subject: Option<&UserLine>) -> UserL
     match subject {
         Some(subject) => UserLine::compose([
             summary.clone(),
-            UserLine::authored(" `"),
-            subject.clone(),
-            UserLine::authored("`"),
+            UserLine::authored(" "),
+            subject.clone().inline(),
         ]),
         None => summary.clone(),
     }
@@ -102,6 +90,24 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn subjects_with_delimiters_use_one_unambiguous_pair_of_quotes() {
+        for (name, expected) in [
+            ("a`b", "\"a`b\""),
+            ("a`\"b", "\"a`\\\"b\""),
+            (" a ", "\" a \""),
+            ("a\nb", "\"a\\nb\""),
+            ("a b", "`a b`"),
+        ] {
+            let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Unknown remote")
+                .with_subject_for_test(name);
+            assert_eq!(
+                rendered_lines(&diagnostic),
+                [format!("error: Unknown remote {expected}")]
+            );
+        }
     }
 
     #[test]

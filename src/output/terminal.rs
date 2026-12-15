@@ -49,7 +49,7 @@ pub(crate) const fn help_styles() -> clap::builder::Styles {
         .invalid(YELLOW)
 }
 
-/// Reflow an oversized Clap synopsis without breaking individual placeholders.
+/// Reflow a Clap synopsis without breaking individual placeholders.
 pub(super) fn usage(
     output: &mut Output<'_>,
     stream: Stream,
@@ -74,6 +74,32 @@ pub(super) fn usage(
     Ok(())
 }
 
+/// Shared first paragraph for parser and application errors. The caller
+/// supplies visible widths so styled Clap values wrap like plain ones.
+pub(super) fn error_summary<'a>(
+    output: &mut Output<'_>,
+    words: impl Iterator<Item = (&'a str, usize)> + 'a,
+) -> Result<(), WriteFailure> {
+    let lines = flow::measured_lines(
+        "✗ error: ",
+        "         ",
+        words,
+        output.prose_width(Stream::Stderr),
+    );
+    for (index, line) in lines.enumerate() {
+        if index == 0 {
+            output.stderr(format_args!(
+                "{RED}{ERROR}{RED:#} {BOLD_RED}error:{BOLD_RED:#}{}{}",
+                body_gap(&line),
+                line.body
+            ))?;
+        } else {
+            output.stderr(format_args!("{line}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// → action/changed-item symbol.
 pub const ACTION: &str = "→";
 /// ✓ success symbol.
@@ -83,20 +109,10 @@ pub const WARNING: &str = "!";
 /// ✗ error symbol.
 pub const ERROR: &str = "✗";
 
-/// Wrap `word` in red, e.g. for an error.
-pub fn red(word: &str) -> String {
-    format!("{RED}{word}{RED:#}")
-}
-
 /// Wrap optional context in a dim style.
 #[cfg(test)]
 pub fn dim(word: &str) -> String {
     format!("{DIM}{word}{DIM:#}")
-}
-
-/// Wrap `word` in bold red, e.g. for the `error:` label itself.
-pub fn bold_red(word: &str) -> String {
-    format!("{BOLD_RED}{word}{BOLD_RED:#}")
 }
 
 /// Print a → action line to stderr: something happening or about to
@@ -226,7 +242,7 @@ pub fn paragraph(
 
 /// The flow engine omits padding for prefix-only lines. Body whitespace belongs
 /// to approved text and must survive even when it begins with spaces.
-pub(super) const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
+const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
     if line.body.is_empty() { "" } else { " " }
 }
 
@@ -1250,10 +1266,12 @@ mod tests {
         assert!(wrapped.contains("'my mount'"));
         assert!(wrapped.contains("'data  files/日本語.bin'"));
         assert!(wrapped.lines().count() > 1);
+        assert!(wrapped.lines().all(|line| line.width() <= 28), "{wrapped}");
         assert!(
             wrapped
                 .lines()
                 .skip(1)
+                .filter(|line| !line.contains("日本語"))
                 .all(|line| line.starts_with("      "))
         );
         assert_eq!(

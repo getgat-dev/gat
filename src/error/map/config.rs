@@ -2,13 +2,46 @@
 
 use super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
+use gat_core::config_keys::{ConfigFieldSpec, ConfigPath, ConfigValueSpec, SettingKey};
 
-/// Points at the command that lists mounts from every scope.
-pub(super) fn inspect_mounts_hint() -> UserLine {
-    UserLine::run_hint(
-        "gat mount list",
-        " to inspect every configured mount across all scopes.",
-    )
+pub(super) fn reserved_route_name() -> Diagnostic {
+    Diagnostic::new(ErrorCode::InvalidConfig, "Reserved route name")
+        .with_subject("*")
+        .with_detail("Gat uses `*` for the default remote.")
+}
+
+pub(super) fn unknown_selection(name: &str) -> Diagnostic {
+    Diagnostic::new(ErrorCode::InvalidConfig, "Unknown selection")
+        .with_subject(UserLine::identifier(name))
+        .with_hint(UserLine::run_hint(
+            "gat selection list -o",
+            " to check names.",
+        ))
+}
+
+/// Listing mounts itself requires nonoverlapping targets. Give enough
+/// information to repair the definitions without first listing them.
+pub(super) fn overlapping_mounts(
+    name: Option<&str>,
+    target: &str,
+    other_name: &str,
+    other_target: &str,
+) -> Diagnostic {
+    let diagnostic = Diagnostic::new(ErrorCode::InvalidConfig, "Mount targets overlap")
+        .with_detail(UserLine::compose([
+            UserLine::authored("Target "),
+            UserLine::path_text(target).inline(),
+            UserLine::authored(" conflicts with "),
+            UserLine::path_text(other_target).inline(),
+            UserLine::authored(" from mount "),
+            UserLine::identifier(other_name).inline(),
+            UserLine::authored("."),
+        ]))
+        .with_hint("Choose separate target directories. Neither target can contain the other.");
+    match name {
+        Some(name) => diagnostic.with_subject(UserLine::identifier(name)),
+        None => diagnostic,
+    }
 }
 
 /// Where users look up every supported `gat.yaml` key and value.
@@ -24,7 +57,8 @@ pub(super) fn configuration_diagnostic(
 ) -> Diagnostic {
     use gat_engine::{ConfigAccessFailureKind, ConfigLoadCause};
     match kind {
-        ConfigAccessFailureKind::Invalid => Diagnostic::new(ErrorCode::InvalidConfig, summary),
+        ConfigAccessFailureKind::Invalid => Diagnostic::new(ErrorCode::InvalidConfig, summary)
+            .with_hint("Check the global, project and local `gat.yaml` files for conflicting definitions or missing references."),
         ConfigAccessFailureKind::Filesystem(kind) => {
             Diagnostic::new(super::filesystem_code(*kind), summary)
         }
@@ -109,7 +143,7 @@ fn document_problem_diagnostic(
                             gat_core::config_keys::ConfigValueSpec::List {
                                 element: spec, ..
                             } if element => expected_element(spec),
-                            spec => expected_value(spec),
+                            _ => expected_value(spec),
                         },
                     ])
                 });
@@ -140,11 +174,7 @@ fn document_problem_diagnostic(
 
 /// `` `remotes.origin.url` ``: a user-authored document key.
 fn quoted_key(key: &gat_core::config::ConfigKeyPath) -> UserLine {
-    UserLine::compose([
-        UserLine::authored("`"),
-        UserLine::config_key(&key.dotted()),
-        UserLine::authored("`"),
-    ])
+    UserLine::config_key(&key.dotted()).inline()
 }
 
 /// ` at line L, column C`, or nothing when the parser gave no position.
@@ -163,11 +193,13 @@ fn located(location: Option<gat_core::config::ConfigDocumentLocation>) -> UserLi
 }
 
 /// The value form the configuration model documents for a key.
-fn expected_value(spec: gat_core::config_keys::ConfigValueSpec) -> UserLine {
-    use gat_core::config_keys::ConfigValueSpec;
-    match spec {
+fn expected_value(spec: ConfigFieldSpec) -> UserLine {
+    match spec.value {
         ConfigValueSpec::Boolean => UserLine::authored("true or false"),
         ConfigValueSpec::String => UserLine::authored("a text value"),
+        ConfigValueSpec::Path if spec.path == ConfigPath::Setting(SettingKey::CacheLocation) => {
+            UserLine::authored("an absolute path or a path relative to the repository root")
+        }
         ConfigValueSpec::Path => UserLine::authored("a relative path"),
         ConfigValueSpec::GitLocation => UserLine::authored("a Git repository URL or path"),
         ConfigValueSpec::RemoteUrl => UserLine::authored("a remote URL"),
@@ -189,18 +221,32 @@ fn expected_value(spec: gat_core::config_keys::ConfigValueSpec) -> UserLine {
             (None, None) => UserLine::authored("a whole number"),
         },
         ConfigValueSpec::Enum { values } => one_of(values),
-        ConfigValueSpec::List { element, .. } => {
+        ConfigValueSpec::List {
+            element,
+            empty,
+            unique,
+            ..
+        } => {
+            use gat_core::config_keys::EmptyListPolicy;
             let (_, plural) = element_nouns(element);
             UserLine::compose(
-                [UserLine::authored("a list of "), UserLine::authored(plural)]
-                    .into_iter()
-                    .chain(element.values().map(|values| {
-                        UserLine::compose([
-                            UserLine::authored(" ("),
-                            enumerated(values),
-                            UserLine::authored(")"),
-                        ])
-                    })),
+                [
+                    UserLine::authored(if empty == EmptyListPolicy::Forbidden {
+                        "a nonempty list of "
+                    } else {
+                        "a list of "
+                    }),
+                    UserLine::authored(if unique { "distinct " } else { "" }),
+                    UserLine::authored(plural),
+                ]
+                .into_iter()
+                .chain(element.values().map(|values| {
+                    UserLine::compose([
+                        UserLine::authored(" ("),
+                        enumerated(values),
+                        UserLine::authored(")"),
+                    ])
+                })),
             )
         }
     }
@@ -253,7 +299,7 @@ impl From<gat_core::config::ConfigError> for Failure {
             DomainError::InvalidSettingValue { key, reason } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid setting value")
                     .with_subject(UserLine::config_key(key.as_str()))
-                    .with_detail(setting_reason(*reason)),
+                    .with_detail(setting_reason(*key, *reason)),
             ),
             DomainError::InvalidPath { input, .. } => Self::with_source(
                 Diagnostic::new(ErrorCode::InvalidPath, "Not a valid path")
@@ -271,33 +317,15 @@ impl From<gat_core::config::ConfigError> for Failure {
                 err,
             ),
             DomainError::ReservedRouteName => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidConfig,
-                    UserLine::compose([
-                        UserLine::authored("Route name `*` is reserved for "),
-                        UserLine::command("gat route list"),
-                        UserLine::authored("'s synthetic row"),
-                    ]),
-                )
-                .with_hint("Rename or remove this route from gat.yaml."),
+                reserved_route_name().with_hint("Rename or remove this route from gat.yaml."),
             ),
             DomainError::RouteConflict {
                 first_name,
                 second_name,
                 path,
             } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidConfig,
-                    UserLine::compose([
-                        UserLine::authored("Two routes ("),
-                        UserLine::identifier(first_name),
-                        UserLine::authored(" and "),
-                        UserLine::identifier(second_name),
-                        UserLine::authored(") configure the same path"),
-                    ]),
-                )
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Route paths must be unique; rename or remove one of them."),
+                super::repository::route_conflict_diagnostic(first_name, second_name)
+                    .with_subject(UserLine::path_text(path)),
             ),
             DomainError::MountTargetIsRoot { name } => {
                 let diagnostic = Diagnostic::new(
@@ -314,23 +342,12 @@ impl From<gat_core::config::ConfigError> for Failure {
                 target,
                 other_name,
                 other_target,
-            } => {
-                let subject = name.as_deref().unwrap_or(target);
-                Self::expected(
-                    Diagnostic::new(
-                        ErrorCode::InvalidConfig,
-                        UserLine::compose([
-                            UserLine::authored("This mount target overlaps mount `"),
-                            UserLine::identifier(other_name),
-                            UserLine::authored("`'s target `"),
-                            UserLine::identifier(other_target),
-                            UserLine::authored("`"),
-                        ]),
-                    )
-                    .with_subject(UserLine::identifier(subject))
-                    .with_hint(inspect_mounts_hint()),
-                )
-            }
+            } => Self::expected(overlapping_mounts(
+                name.as_deref(),
+                target,
+                other_name,
+                other_target,
+            )),
             DomainError::InvalidLinkMode { value } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
@@ -416,10 +433,9 @@ impl From<gat_core::config::ConfigError> for Failure {
                     err,
                 )
             }
-            DomainError::UnknownSelection { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "No selection with that name")
-                    .with_subject(UserLine::identifier(name.as_str())),
-            ),
+            DomainError::UnknownSelection { name } => {
+                Self::expected(unknown_selection(name.as_str()))
+            }
             DomainError::UnknownRemote { name } => {
                 Self::expected(super::remote_catalog::unknown_remote_diagnostic(name))
             }
@@ -427,16 +443,29 @@ impl From<gat_core::config::ConfigError> for Failure {
     }
 }
 
-const fn setting_reason(reason: gat_core::settings::SettingValueError) -> &'static str {
+/// Use the same accepted values and numeric bounds for CLI, YAML and
+/// environment diagnostics. The rejected input itself stays private.
+fn setting_requirement(key: SettingKey) -> UserLine {
+    let expected = gat_core::config_keys::config_fields()
+        .find(|field| field.path == ConfigPath::Setting(key))
+        .map_or_else(|| UserLine::authored("a supported value"), expected_value);
+    UserLine::compose([
+        UserLine::authored("Supply "),
+        expected,
+        UserLine::authored("."),
+    ])
+}
+
+fn setting_reason(key: SettingKey, reason: gat_core::settings::SettingValueError) -> UserLine {
     use gat_core::settings::SettingValueError;
     match reason {
-        SettingValueError::ScalarRequired => "Supply exactly one value.",
-        SettingValueError::InvalidValue => "Supply a supported value for this setting.",
-        SettingValueError::OutOfRange => {
-            "Supply a whole number within this setting's documented bounds."
+        SettingValueError::ScalarRequired => "Supply exactly one value.".into(),
+        SettingValueError::InvalidValue
+        | SettingValueError::OutOfRange
+        | SettingValueError::InvalidBoolean => setting_requirement(key),
+        SettingValueError::EmptyPath => {
+            "Supply a nonempty path, or unset the setting to inherit.".into()
         }
-        SettingValueError::InvalidBoolean => "Supply true or false.",
-        SettingValueError::EmptyPath => "Supply a nonempty path, or unset the setting to inherit.",
     }
 }
 
@@ -450,13 +479,15 @@ impl From<gat_engine::InvocationInputError> for Failure {
             )
             .with_subject(UserLine::identifier(&key.environment_name()))
             .with_detail(match reason {
-                InputValueReason::NonUnicode => "This setting requires Unicode text.",
-                InputValueReason::InvalidJsonList => "Supply a JSON array of strings.",
-                InputValueReason::InvalidValue => {
-                    "Supply a valid value for this configuration key, or unset the variable to \
-                     inherit."
+                InputValueReason::NonUnicode => {
+                    UserLine::authored("This setting requires Unicode text.")
                 }
-            }),
+                InputValueReason::InvalidJsonList => {
+                    UserLine::authored("Supply a JSON array of strings.")
+                }
+                InputValueReason::InvalidValue => setting_requirement(key),
+            })
+            .with_hint("Unset the variable to inherit this setting."),
             InvocationInputError::DuplicateName { name } => Diagnostic::new(
                 ErrorCode::InvalidArgumentValue,
                 "Duplicate environment name",
@@ -527,6 +558,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_numbers_show_the_same_bounds_in_config_and_environment_diagnostics() {
+        use gat_core::settings::{ConcurrencyLimit, TimeoutSeconds};
+        for (key, max) in [
+            (SettingKey::NetworkRequestConcurrency, ConcurrencyLimit::MAX),
+            (SettingKey::NetworkIoTimeout, TimeoutSeconds::MAX),
+        ] {
+            let value = "NOT-A-NUMBER";
+            let cli = Failure::from(key.parse_values(&[value.to_owned()]).unwrap_err());
+            let environment = Failure::from(
+                gat_engine::Invocation::from_pairs([(key.environment_name(), value)]).unwrap_err(),
+            );
+            for failure in [cli, environment] {
+                assert_eq!(
+                    failure.diagnostic().detail(),
+                    Some(format!("Supply a whole number from 1 to {max}.")),
+                );
+                crate::error::map::assert_sentinel_hidden(&failure, value);
+            }
+        }
+    }
+
+    #[test]
     fn unknown_remote_has_a_remote_not_found_diagnostic() {
         let failure = Failure::from(gat_core::config::ConfigError::UnknownRemote {
             name: "origin".to_string(),
@@ -547,9 +600,7 @@ mod tests {
                 invalid(vec![("GAT_SYNC_AUTO_FETCH", SENTINEL.into())]),
                 "Invalid environment setting",
                 "GAT_SYNC_AUTO_FETCH",
-                Some(
-                    "Supply a valid value for this configuration key, or unset the variable to inherit.",
-                ),
+                Some("Supply true or false."),
             ),
             (
                 invalid(vec![("GAT_GIT_IGNORE_PATTERNS", SENTINEL.into())]),

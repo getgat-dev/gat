@@ -103,7 +103,7 @@ Options:
           Download replacements for corrupt cache objects found during sync
 
       --remote <REMOTE>
-          Remote for `--fetch`/`--repair`, overriding path routing
+          Remote for `--fetch` or `--repair`, overriding path routing
 
           Fetches missing and repairs corrupted cache objects from this remote.
           When omitted, routes choose storage by path, with the configured
@@ -139,13 +139,13 @@ Path selection:
           directory. Any inline selector replaces the configured selection. Use
           `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
+      --include <GLOB>
           Include matching paths under `--path` (repeatable)
 
           Use `*.bin` for immediate children or `**/*.bin` for recursive
           matches. The default includes everything.
 
-      --exclude <EXCLUDE>
+      --exclude <GLOB>
           Exclude matching paths under `--path` (repeatable)
 
           Exclusions take precedence over includes.

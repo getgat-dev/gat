@@ -21,6 +21,8 @@ pub struct MissingRemoteObject {
     pub object: SelectedObject,
     pub remote_name: RemoteName,
     pub route: Option<RouteName>,
+    /// A push with this selection would skip the representative path.
+    pub requires_mount_scope: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,10 +150,13 @@ pub fn remote_status_with_desired_operation(
     let operation = transfers.operation();
     let catalog = operation.remotes_catalog();
     let policy = operation.policy();
+    let allow_mount_owned = selection::allows_mount_push(&selection, policy);
     let missing = absent
         .into_iter()
         .map(|StatusObligation { object, remote }| {
             Ok(MissingRemoteObject {
+                requires_mount_scope: !allow_mount_owned
+                    && policy.owner_for_path(&object.representative_path).is_some(),
                 object,
                 remote_name: catalog.remote_name(remote.id())?,
                 route: policy.route_name(&remote)?.cloned(),

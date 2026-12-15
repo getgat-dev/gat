@@ -8,6 +8,17 @@ pub(crate) struct ResolvedSelection<'a> {
     pub scope: SelectionScope,
 }
 
+/// A broad push skips mounted files. Status must use the same test when
+/// explaining which missing copies require a more specific selection.
+pub(crate) fn allows_mount_push(
+    selection: &Selection,
+    policy: &gat_engine::EffectivePathPolicy,
+) -> bool {
+    selection
+        .scope_path()
+        .is_some_and(|scope| policy.owner_for_path(scope).is_some())
+}
+
 impl<'a> ResolvedSelection<'a> {
     fn new(selection: Cow<'a, Selection>, origin: SelectionScope) -> Self {
         let scope = if selection.is_unrestricted() {

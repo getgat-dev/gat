@@ -215,7 +215,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["ls-files", "--selection", "missing"],
             1,
-            "No selection with that name `missing`",
+            "Unknown selection `missing`",
         ),
         (
             vec!["ls-files", "--selection", "runtime", "--path", "."],
@@ -225,12 +225,12 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["ls-files", "--selection", "runtime", "--include", "**"],
             2,
-            "'--selection <NAME>' cannot be used with '--include <INCLUDE>'",
+            "'--selection <NAME>' cannot be used with '--include <GLOB>'",
         ),
         (
             vec!["ls-files", "--selection", "runtime", "--exclude", "**"],
             2,
-            "'--selection <NAME>' cannot be used with '--exclude <EXCLUDE>'",
+            "'--selection <NAME>' cannot be used with '--exclude <GLOB>'",
         ),
         (
             vec![
@@ -246,12 +246,12 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["selection", "add", "default", "--path", "."],
             1,
-            "Selection name default is reserved",
+            "Reserved selection name `default`",
         ),
         (
             vec!["selection", "default", "missing"],
             1,
-            "No selection with that name `missing`",
+            "Unknown selection `missing`",
         ),
         (
             vec!["selection", "add", "bad", "--path", "../escape"],

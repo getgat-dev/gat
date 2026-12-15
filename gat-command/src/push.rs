@@ -143,9 +143,7 @@ pub fn push_with_desired_operation(
     let repo = operation.repo();
     let remote = request.remote.as_ref();
     let policy = operation.policy();
-    let allow_mount_owned = selection
-        .scope_path()
-        .is_some_and(|scope| policy.owner_for_path(scope).is_some());
+    let allow_mount_owned = selection::allows_mount_push(&selection, policy);
     // A single destination makes the (remote, OID) count the exact object
     // count. Only routed pushes can need a second membership set.
     let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();

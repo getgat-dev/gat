@@ -13,12 +13,12 @@ pub(super) fn render(
     output: &mut Output<'_>,
     outcome: &gat_command::InitOutcome,
 ) -> Result<(), WriteFailure> {
-    ui::success(
+    ui::success(output, &UserLine::authored("Gat initialized"))?;
+    detail(
         output,
         &UserLine::compose([
-            UserLine::authored("Gat initialized (cache at "),
+            UserLine::authored("Cache: "),
             UserLine::path(outcome.cache_location.display_path()),
-            UserLine::authored(")."),
         ]),
     )?;
     match &outcome.hooks {
@@ -36,9 +36,7 @@ pub(super) fn render(
                     installed,
                     UserLine::authored(". "),
                     UserLine::command("gat sync"),
-                    UserLine::authored(
-                        " now runs automatically after checkout, merge/pull, and rebase/amend.",
-                    ),
+                    UserLine::authored(" now runs after checkout, merge, pull, rebase or amend."),
                 ]),
             )?;
         }
@@ -75,7 +73,7 @@ pub(super) fn render(
         Some(gat_command::InitConfigOutcome::Created) => {
             detail(
                 output,
-                &UserLine::authored("Created gat.yaml (all keys commented out; edit as needed)."),
+                &UserLine::authored("Created gat.yaml with commented examples."),
             )?;
         }
         Some(gat_command::InitConfigOutcome::AlreadyPresent) => {
@@ -89,14 +87,17 @@ pub(super) fn render(
             &UserLine::compose([
                 UserLine::authored("Created "),
                 UserLine::identifier(".gatignore"),
-                UserLine::authored(" (what "),
+                UserLine::authored(" to control which files "),
                 UserLine::command("gat add"),
-                UserLine::authored(" skips; edit as needed)."),
+                UserLine::authored(" skips."),
             ]),
         )?;
     }
-    ui::action(output, &initialization_guidance(outcome.tracks_content))?;
-    Ok(())
+    ui::hints(
+        output,
+        Stream::Stderr,
+        &initialization_guidance(outcome.tracks_content),
+    )
 }
 
 /// Renders one always-on `gat init` Git-integration step (the merge-driver
@@ -125,29 +126,29 @@ fn render_git_integration_step(
     )
 }
 
-fn initialization_guidance(tracks_content: bool) -> UserLine {
+fn initialization_guidance(tracks_content: bool) -> [UserLine; 2] {
     if tracks_content {
-        return UserLine::compose([
-            UserLine::authored("Next: Run "),
-            UserLine::command("gat remote list"),
-            UserLine::authored(
-                " to check storage. Once a default remote or matching routes are configured, run ",
-            ),
-            UserLine::command("gat pull"),
-            UserLine::authored(" to restore tracked files."),
-        ]);
+        return [
+            UserLine::run_hint("gat remote list", " to check storage."),
+            UserLine::compose([
+                UserLine::authored("With a default remote or matching routes, run "),
+                UserLine::command("gat pull"),
+                UserLine::authored(" to restore tracked files."),
+            ]),
+        ];
     }
-    UserLine::compose([
-        UserLine::authored("Next: Track files with "),
-        UserLine::command("gat add <path>"),
-        UserLine::authored(". Check "),
-        UserLine::command("gat remote list"),
-        UserLine::authored(", add storage if needed with "),
-        UserLine::command("gat remote add <name> <url>"),
-        UserLine::authored(", then select a default with "),
-        UserLine::command("gat remote default <name>"),
-        UserLine::authored("."),
-    ])
+    [
+        UserLine::run_hint("gat add <path>", " to track files."),
+        UserLine::compose([
+            UserLine::authored("Check storage with "),
+            UserLine::command("gat remote list"),
+            UserLine::authored(". To set up storage, run "),
+            UserLine::command("gat remote add <name> <url>"),
+            UserLine::authored(" then "),
+            UserLine::command("gat remote default <name>"),
+            UserLine::authored("."),
+        ]),
+    ]
 }
 
 #[cfg(test)]
@@ -165,7 +166,7 @@ mod tests {
                 crate::output::OutputLayout::default(),
                 crate::output::OutputLayout::bounded(width),
             );
-            ui::action(&mut output, &initialization_guidance(false)).unwrap();
+            ui::hints(&mut output, Stream::Stderr, &initialization_guidance(false)).unwrap();
             assert!(stdout.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
             assert!(plain.contains("`gat add <path>`"));
@@ -178,13 +179,14 @@ mod tests {
     fn a_repository_that_already_tracks_content_is_pointed_at_pull() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        ui::action(
+        ui::hints(
             &mut Output::new(&mut stdout, &mut stderr),
+            Stream::Stderr,
             &initialization_guidance(true),
         )
         .unwrap();
         let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.contains("Next: Run `gat remote list`"));
+        assert!(plain.contains("hint: Run `gat remote list`"));
         assert!(plain.contains("`gat pull` to restore tracked files."));
         assert!(!plain.contains("gat add"), "{plain}");
     }

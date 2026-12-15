@@ -99,7 +99,7 @@ fn parse_cli(output: &output::Output<'_>) -> Result<Cli, clap::Error> {
     let stdout = output.prose_width(output::Stream::Stdout);
     let stderr = output.prose_width(output::Stream::Stderr);
     let parse = |width| {
-        let mut command = Cli::command().term_width(width);
+        let mut command = output::usage::for_width(Cli::command(), width);
         let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
         Cli::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
     };

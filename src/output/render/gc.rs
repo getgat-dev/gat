@@ -17,7 +17,12 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
         }),
         outcome.remote.as_ref().map_or_else(
             || UserLine::authored("local cache"),
-            |name| UserLine::with_identifier("remote `", name.as_str(), "`"),
+            |name| {
+                UserLine::compose([
+                    UserLine::authored("remote "),
+                    UserLine::identifier(name.as_str()).inline(),
+                ])
+            },
         ),
     ]);
     let decision = report.decision();
@@ -60,6 +65,23 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
         }
     }
     match decision {
+        GcDecision::Delete
+            if outcome.dry_run && outcome.remote.is_some() && report.candidates > 0 =>
+        {
+            ui::hints(
+                output,
+                Stream::Stderr,
+                &[UserLine::compose([
+                    UserLine::authored(
+                        "Back up shared storage before deleting anything. Include every other repository that uses it with ",
+                    ),
+                    UserLine::command("--repository"),
+                    UserLine::authored(". Remote deletion requires "),
+                    UserLine::command("--unsafe"),
+                    UserLine::authored("."),
+                ])],
+            )?;
+        }
         GcDecision::Delete => {}
         GcDecision::ProtectUncertain => explanation(
             output,
@@ -191,6 +213,13 @@ mod tests {
 
         outcome.dry_run = true;
         outcome.remote = Some("origin".into());
+        let text = displayed(&outcome, 39);
+        assert!(text.contains("hint: Back up shared storage"));
+        assert!(text.contains("`--repository`"));
+        assert!(text.contains("Remote deletion requires `--unsafe`."));
+        outcome.report.candidates = 0;
+        assert!(!displayed(&outcome, 39).contains("--unsafe"));
+        outcome.report.candidates = 1;
         outcome.report.shallow = true;
         let text = displayed(&outcome, 39);
         assert!(
