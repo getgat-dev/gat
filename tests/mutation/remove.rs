@@ -1824,6 +1824,34 @@ fn rm_scoped_never_has_more_than_one_active_progress_task() {
     );
 }
 
+/// Deleting files knows its total up front; `--cached` deletes none.
+#[test]
+fn rm_counts_the_files_it_deletes() {
+    use crate::common::RecordingProgress;
+    use gat_core::progress::ProgressOperation;
+
+    for cached in [false, true] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        for file in ["data/a.bin", "data/b.bin", "data/c.bin"] {
+            std::fs::write(tmp.path().join(file), file).unwrap();
+        }
+        add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+
+        let progress = RecordingProgress::new();
+        rm_with_progress(&repo, &[PathBuf::from("data")], cached, &progress).unwrap();
+
+        assert_eq!(progress.max_active_tasks(), 1);
+        if cached {
+            assert_eq!(progress.count_of(ProgressOperation::Deleting), 0);
+        } else {
+            let task = progress.only(ProgressOperation::Deleting);
+            assert_eq!((task.position, task.total), (3, Some(3)));
+        }
+    }
+}
+
 /// Root removal must keep selection and publication progress sequential
 /// while its selection streams through the incremental path.
 #[test]

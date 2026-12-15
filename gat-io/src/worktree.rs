@@ -130,9 +130,14 @@ impl<'root> WorktreeClient<'root> {
     /// that is already gone is skipped exactly as by [`Self::remove`],
     /// leaving whatever replaced it untouched. All file removals finish
     /// before returning the first input-order error, if any; a failure skips
-    /// pruning and may leave a partially removed worktree.
-    pub fn remove_and_prune(&self, paths: &[GatPath]) -> Result<(), RemovePathError> {
-        remove_and_prune(self.root, self.working_directory, paths)
+    /// pruning and may leave a partially removed worktree. `progress` counts
+    /// each path once its removal was attempted.
+    pub fn remove_and_prune(
+        &self,
+        paths: &[GatPath],
+        progress: &gat_core::progress::ProgressHandle,
+    ) -> Result<(), RemovePathError> {
+        remove_and_prune(self.root, self.working_directory, paths, progress)
     }
 
     pub fn file_status(
@@ -618,19 +623,24 @@ fn remove_and_prune(
     root: &Path,
     working_directory: Option<&GatPath>,
     paths: &[GatPath],
+    progress: &gat_core::progress::ProgressHandle,
 ) -> Result<(), RemovePathError> {
     use rayon::prelude::*;
 
     // Complete physical work before pruning; retain input-order error selection.
     let results: Vec<_> = paths
         .par_iter()
-        .map(|path| match remove_managed_file(root, path) {
-            Ok(removed) => Ok(removed.then_some(path)),
-            Err(RemoveFileError::Path(error)) => Err(RemovePathError::Path(error)),
-            Err(RemoveFileError::Unlink(source)) => Err(RemovePathError::Delete {
-                path: path.clone(),
-                source,
-            }),
+        .map(|path| {
+            let removed = remove_managed_file(root, path);
+            progress.inc(1);
+            match removed {
+                Ok(removed) => Ok(removed.then_some(path)),
+                Err(RemoveFileError::Path(error)) => Err(RemovePathError::Path(error)),
+                Err(RemoveFileError::Unlink(source)) => Err(RemovePathError::Delete {
+                    path: path.clone(),
+                    source,
+                }),
+            }
         })
         .collect();
     let mut deleted = Vec::new();
@@ -1775,13 +1785,16 @@ mod tests {
         std::fs::write(root.path().join("vacated/file"), b"managed").unwrap();
 
         client
-            .remove_and_prune(&[
-                path("directory"),
-                path("directory/nested"),
-                path("blocker/nested"),
-                path("missing"),
-                path("vacated/file"),
-            ])
+            .remove_and_prune(
+                &[
+                    path("directory"),
+                    path("directory/nested"),
+                    path("blocker/nested"),
+                    path("missing"),
+                    path("vacated/file"),
+                ],
+                &gat_core::progress::ProgressHandle::default(),
+            )
             .unwrap();
 
         assert_eq!(
@@ -1808,11 +1821,14 @@ mod tests {
         }
 
         client
-            .remove_and_prune(&[
-                path("data/here/file"),
-                path("data/here/nested/file"),
-                path("data/gone/file"),
-            ])
+            .remove_and_prune(
+                &[
+                    path("data/here/file"),
+                    path("data/here/nested/file"),
+                    path("data/gone/file"),
+                ],
+                &gat_core::progress::ProgressHandle::default(),
+            )
             .unwrap();
 
         assert!(root.path().join("data/here").is_dir());
@@ -1830,7 +1846,12 @@ mod tests {
         std::fs::create_dir_all(root.path().join("data/here")).unwrap();
         std::fs::write(root.path().join("data/here/file"), b"managed").unwrap();
 
-        client.remove_and_prune(&[path("data/here/file")]).unwrap();
+        client
+            .remove_and_prune(
+                &[path("data/here/file")],
+                &gat_core::progress::ProgressHandle::default(),
+            )
+            .unwrap();
 
         assert!(root.path().join("data/here").is_dir());
     }

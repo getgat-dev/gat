@@ -300,7 +300,7 @@ impl<'repo> DesiredStateSession<'repo> {
         files: &[GatPath],
         strategy: IngestStrategy,
         large_file_threshold: u64,
-        progress: &gat_core::progress::WorkProgress<'_>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
         if !files.is_empty() {
             cache.prepare_write()?;
@@ -379,10 +379,11 @@ impl<'repo> DesiredStateSession<'repo> {
         residual: Option<&GatGlobPattern>,
         gatignore: Option<&GatIgnore>,
         exclusions: &mut Vec<AddExclusion>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<(GatPath, Option<Oid>)>, AddCandidateDiscoveryError> {
         let discovered = self
             .git()?
-            .discover_files(dir, residual, gatignore, exclusions)?;
+            .discover_files(dir, residual, gatignore, exclusions, progress)?;
         let (Some(first), Some(last)) = (discovered.first(), discovered.last()) else {
             return Ok(Vec::new());
         };
@@ -1016,7 +1017,7 @@ mod tests {
                 files,
                 crate::cache::DEFAULT_INGEST_STRATEGY,
                 u64::MAX,
-                &gat_core::progress::WorkProgress::default(),
+                &gat_core::progress::ProgressHandle::default(),
             )
     }
 
@@ -1394,7 +1395,13 @@ mod tests {
             let glob = GatGlobPattern::parse(pattern).unwrap();
             let before = test_support::snapshot();
             let candidates = session
-                .discover_add_candidates(None, Some(&glob), None, &mut Vec::new())
+                .discover_add_candidates(
+                    None,
+                    Some(&glob),
+                    None,
+                    &mut Vec::new(),
+                    &gat_core::progress::ProgressHandle::default(),
+                )
                 .unwrap();
             let after = test_support::snapshot();
             assert_eq!(candidates, expected);
@@ -1436,7 +1443,13 @@ mod tests {
         let mut exclusions = Vec::new();
         let before = test_support::snapshot();
         let candidates = session
-            .discover_add_candidates(None, Some(&glob), Some(&ignore), &mut exclusions)
+            .discover_add_candidates(
+                None,
+                Some(&glob),
+                Some(&ignore),
+                &mut exclusions,
+                &gat_core::progress::ProgressHandle::default(),
+            )
             .unwrap();
         let after = test_support::snapshot();
         assert!(candidates.is_empty());
@@ -1464,7 +1477,13 @@ mod tests {
         let mut exclusions = Vec::new();
 
         let candidates = session
-            .discover_add_candidates(None, None, None, &mut exclusions)
+            .discover_add_candidates(
+                None,
+                None,
+                None,
+                &mut exclusions,
+                &gat_core::progress::ProgressHandle::default(),
+            )
             .unwrap();
 
         let paths: Vec<_> = candidates.iter().map(|(path, _)| path.as_str()).collect();

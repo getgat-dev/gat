@@ -5,7 +5,8 @@ use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
 use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
-    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressTask, ProgressUnit,
+    ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
+    ProgressTask, ProgressUnit,
 };
 use gat_engine::{
     AddCandidate, AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
@@ -194,12 +195,6 @@ fn add_with_limits(
     })
 }
 
-struct HashingProgress {
-    // Join the sampler before the task clears its terminal row.
-    reporting: gat_engine::ParallelProgress,
-    task: ProgressTask,
-}
-
 struct AddContext<'a, 'repo, 'config, 'materialization> {
     exclusions: &'a mut Vec<AddExclusion>,
     limits: &'a AddLimits,
@@ -210,7 +205,7 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
     rows: Vec<AddedRow>,
     progress: &'a dyn ProgressReporter,
     discovering: Option<ProgressTask>,
-    hashing: Option<HashingProgress>,
+    hashing: Option<ProgressTask>,
     observe: &'a dyn Fn(Surface<'_>),
     desired: &'materialization DesiredState<'repo, 'config>,
     materialization: MaterializationSession<'materialization, 'repo, 'config>,
@@ -219,15 +214,26 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
 impl AddContext<'_, '_, '_, '_> {
     fn discovery_activity(&mut self, activity: ProgressActivity) {
         let task = if let Some(hashing) = &self.hashing {
-            &hashing.task
+            hashing
         } else {
             self.discovering.get_or_insert_with(|| {
-                self.progress.begin(ProgressSpec::indeterminate(
+                self.progress.begin(ProgressSpec::items(
                     ProgressOperation::DiscoveringFiles,
+                    ProgressUnit::Files,
+                    None,
                 ))
             })
         };
         task.set_activity(activity);
+    }
+
+    /// Counts files as discovery finds them. Once hashing has begun, its task
+    /// counts hashed files instead, so later finds go uncounted.
+    fn found(&self) -> ProgressHandle {
+        self.discovering
+            .as_ref()
+            .map(ProgressTask::handle)
+            .unwrap_or_default()
     }
 
     fn queue_candidate(&mut self, candidate: AddCandidate, show_path: bool) -> Result<bool> {
@@ -297,6 +303,7 @@ fn add_selectors<'a>(
                 if context.desired.is_git_tracked(path)? {
                     return Err(AddError::AlreadyGitTracked { path: path.clone() });
                 }
+                context.found().inc(1);
                 context.queue_candidate(AddCandidate::new(path.clone()), true)?;
                 // Reconciliation gives an uncovered file its own rule. Proposing
                 // it here would only defeat the proof for an unchanged one.
@@ -346,23 +353,19 @@ fn ingest_files(
         value: strategy.as_str(),
     });
     // Discovery and reuse continue between windows, so no whole-task total
-    // is known. Keep one task and one sampler for every hashing window.
+    // is known. Keep one task for every hashing window.
     context.discovering.take();
     let hashing = context.hashing.get_or_insert_with(|| {
-        let task = context.progress.begin(ProgressSpec::items(
+        context.progress.begin(ProgressSpec::items(
             ProgressOperation::Hashing,
             ProgressUnit::Files,
             None,
-        ));
-        let reporting = gat_engine::ParallelProgress::new(task.handle());
-        HashingProgress { reporting, task }
+        ))
     });
-    hashing.task.set_activity(ProgressActivity::Working);
-    Ok(hashing.reporting.run(|work| {
-        context
-            .materialization
-            .ingest_materialized_entries(files, strategy, work)
-    })?)
+    hashing.set_activity(ProgressActivity::Working);
+    Ok(context
+        .materialization
+        .ingest_materialized_entries(files, strategy, &hashing.handle())?)
 }
 
 /// Adds what is below `directory`, the root included, and proposes the one
@@ -387,7 +390,7 @@ fn add_directory<'a>(
         context.discovery_activity(ProgressActivity::WalkingDirectory);
         let candidates = context
             .desired
-            .discover_add_candidates(path, None, force, context.exclusions)
+            .discover_add_candidates(path, None, force, context.exclusions, &context.found())
             .map_err(Box::new)?;
         let count = process_candidates(context, policy, candidates, false)?;
         context.directories.insert(path.map(GatPath::as_borrowed));
@@ -420,7 +423,13 @@ fn add_glob(
     let excluded_before = excluded_count(context.exclusions);
     let candidates = context
         .desired
-        .discover_add_candidates(directory.as_ref(), Some(glob), force, context.exclusions)
+        .discover_add_candidates(
+            directory.as_ref(),
+            Some(glob),
+            force,
+            context.exclusions,
+            &context.found(),
+        )
         .map_err(Box::new)?;
     if candidates.is_empty() && excluded_count(context.exclusions) == excluded_before {
         return Err(AddError::NoMatch {

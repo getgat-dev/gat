@@ -141,9 +141,7 @@ mod merge_driver;
 mod mount;
 mod mutation;
 mod operation;
-mod parallel_progress;
 mod path_policy;
-mod progress_reporting;
 mod remote_catalog;
 mod remote_executor;
 mod remote_open;
@@ -206,12 +204,10 @@ pub use mount::{
     MountSourceLocation, MountWorkflowError, PreparedMountSource,
 };
 pub use operation::Operation;
-pub use parallel_progress::ParallelProgress;
 pub use path_policy::{
     EffectivePathPolicy, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
-pub use progress_reporting::ProgressUpdates;
 pub use remote_catalog::{
     RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError, RemoteUrlValidationError,
 };

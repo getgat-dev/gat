@@ -21,7 +21,6 @@ use super::upload::{
     worker_error,
 };
 use super::{RemotePresenceObligation, Routing, TransferServices};
-use crate::ProgressUpdates;
 use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
@@ -29,7 +28,7 @@ use crate::remote_executor::RemoteExecutor;
 use futures::StreamExt;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_core::progress::ProgressActivity;
+use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{
     CacheError, CompletedCacheVerification, RemoteClient, RemoteError, VerifiedCacheEntry,
     VerifiedCacheObject,
@@ -107,7 +106,7 @@ pub enum PublishError {
 pub struct Publisher<'op>(Pipeline<'op, PublishObject, Publish>);
 
 impl<'op> Publisher<'op> {
-    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self(Pipeline::new(services, progress))
     }
 
@@ -151,7 +150,7 @@ impl<'op> Publisher<'op> {
 pub struct PresenceCheck<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Check>);
 
 impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
-    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self(Pipeline::new(services, progress))
     }
 
@@ -711,12 +710,12 @@ struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
     clients: BTreeMap<RemoteId, RemoteClient>,
     state: PipelineState<T, M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
-    progress: ProgressUpdates,
+    progress: ProgressHandle,
     started: bool,
 }
 
 impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
-    fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self {
             services,
             clients: BTreeMap::new(),
@@ -764,7 +763,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         };
         let client = self
             .services
-            .open_remote(remote.id(), self.progress.task())
+            .open_remote(remote.id(), &self.progress)
             .map_err(|source| {
                 RemotePresenceError::remote_open(
                     self.services.remotes_catalog,
@@ -792,7 +791,6 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn drain(&mut self, retired: &mut impl FnMut(T, M::Status)) {
         self.advance(retired, 0);
         self.release_queued();
-        self.progress.flush();
     }
 
     /// Drains every admitted obligation and reports the outcome.
@@ -822,7 +820,6 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             }
             self.schedule();
             self.state.in_flight.retire(&mut *retired);
-            self.progress.flush_if_due();
             if self.spawned.is_idle() {
                 // This pipeline is its operation's only transfer coordinator
                 // and admission never refuses work while nothing is held, so
@@ -838,8 +835,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             if !self.stopping() && self.state.in_flight.len() <= keep {
                 break;
             }
-            let next =
-                tokio::runtime::Handle::current().block_on(self.progress.wait(self.spawned.next()));
+            let next = tokio::runtime::Handle::current().block_on(self.spawned.next());
             if let Some(completion) = next {
                 self.process(completion);
             }
@@ -1033,8 +1029,7 @@ fn cache_error(path: GatPath, source: CacheError) -> UploadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// Obligations stream in one at a time. File presence still shares
     /// workers instead of starting one per obligation: a partial batch only
@@ -1056,7 +1051,7 @@ mod tests {
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
         let mut pipeline = Pipeline::<PublishObject, Check>::new(
             operation.transfer_services(),
-            crate::transfer::fixtures::updates(),
+            ProgressHandle::default(),
         );
         let count = 200;
         let mut retired = 0;
@@ -1078,21 +1073,6 @@ mod tests {
             submissions <= usize::from(count) / 4,
             "{submissions} workers for {count} obligations"
         );
-    }
-
-    #[derive(Default)]
-    struct RecordingBackend {
-        increments: Mutex<Vec<u64>>,
-    }
-
-    impl ActivityBackend for RecordingBackend {
-        fn inc(&self, delta: u64) {
-            self.increments.lock().unwrap().push(delta);
-        }
-
-        fn set_activity(&self, _activity: &ProgressActivity) {}
-
-        fn finish(&self) {}
     }
 
     fn assert_send_static<T: Send + 'static>() {}
@@ -1125,15 +1105,12 @@ mod tests {
     }
 
     #[test]
-    fn completing_obligations_increments_progress_once_and_retires_in_input_order() {
-        let backend = Arc::new(RecordingBackend::default());
-        let task = ProgressTask::from_backend(backend.clone());
+    fn completed_obligations_retire_in_input_order() {
         let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a"]);
         let objects: Vec<_> = (0..4)
             .map(|tag| publish_object(handles[0].id(), tag))
             .collect();
         let mut state = admitted_state(&objects);
-        let mut progress = ProgressUpdates::new(task.handle());
         for (index, status) in [
             (1, PublishStatus::AlreadyPresent),
             (3, PublishStatus::Uploaded),
@@ -1141,7 +1118,6 @@ mod tests {
             (2, PublishStatus::CacheCorrupt),
         ] {
             state.in_flight.complete(index, status);
-            progress.inc(1);
         }
         let mut retired = Vec::new();
         state.in_flight.retire(|object, status| {
@@ -1156,8 +1132,6 @@ mod tests {
                 (3, PublishStatus::Uploaded),
             ]
         );
-        progress.flush();
-        assert_eq!(*backend.increments.lock().unwrap(), vec![4]);
     }
 
     #[test]
@@ -1645,7 +1619,7 @@ mod tests {
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
         let mut pipeline = Pipeline::<PublishObject, M>::new(
             operation.transfer_services(),
-            crate::transfer::fixtures::updates(),
+            ProgressHandle::default(),
         );
         for tag in 0..count {
             let object = publish_object(resolved.id(), tag);

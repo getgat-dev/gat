@@ -122,6 +122,33 @@ fn add_reports_discovery_when_opening_the_git_index_fails() {
     assert_eq!(progress.max_active_tasks(), 1);
 }
 
+/// Discovery counts every file it finds, whether walked or named. Files
+/// `.gatignore` excludes are not found.
+#[test]
+fn add_discovery_counts_the_files_it_finds() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/sub")).unwrap();
+    for file in ["data/a.bin", "data/sub/b.bin", "data/skip.tmp", "c.bin"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    std::fs::write(tmp.path().join(".gatignore"), "*.tmp\n").unwrap();
+    let progress = RecordingProgress::new();
+
+    add(
+        &repo,
+        &[PathBuf::from("data"), PathBuf::from("c.bin")],
+        &progress,
+    )
+    .unwrap();
+
+    let task = progress.only(gat_core::progress::ProgressOperation::DiscoveringFiles);
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+    assert_eq!((task.position, task.total), (3, None));
+    let hashing = progress.only(gat_core::progress::ProgressOperation::Hashing);
+    assert_eq!(hashing.position, 3);
+}
+
 #[test]
 fn add_reports_loading_and_preparation_before_hashing() {
     let tmp = test_repo();

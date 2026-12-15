@@ -3,7 +3,8 @@ use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
 use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
-    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
+    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
+    with_progress,
 };
 use gat_core::selection::DesiredScope;
 use gat_engine::{
@@ -162,18 +163,30 @@ pub fn remove(
         )?;
 
         let removed = &plan.paths;
+        let published = with_progress(
+            progress,
+            ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
+            |_| {
+                let (exact, prefixes) = plan.publication();
+                desired.publish_removals(exact, prefixes).map_err(Box::new)
+            },
+        )?;
+        if !request.cached {
+            with_progress(
+                progress,
+                ProgressSpec::items(
+                    ProgressOperation::Deleting,
+                    ProgressUnit::Files,
+                    Some(removed.len() as u64),
+                ),
+                |task| remove_and_prune(repo, removed, &task.handle()),
+            )
+            .map_err(|source| RemoveError::Cleanup(Box::new(source)))?;
+        }
         with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| -> Result<()> {
-                let (exact, prefixes) = plan.publication();
-                let published = desired
-                    .publish_removals(exact, prefixes)
-                    .map_err(Box::new)?;
-                if !request.cached {
-                    remove_and_prune(repo, removed)
-                        .map_err(|source| RemoveError::Cleanup(Box::new(source)))?;
-                }
                 desired.forget_materialized(removed).map_err(|source| {
                     RemoveError::ForgetMaterialized {
                         cached: request.cached,

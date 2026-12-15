@@ -766,6 +766,8 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
             .activities
             .contains(&ProgressActivity::ListingRemoteObjects)
     );
+    // One entry each in this history, this `gat.lock` and the peer's history.
+    assert_eq!(state.positions[0], 3);
     assert_eq!(state.positions[1], 3);
     assert_eq!(state.totals[2], Some(state.positions[1]));
     assert_eq!(state.positions[2], 3);

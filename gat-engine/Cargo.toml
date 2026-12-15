@@ -20,10 +20,9 @@ blake3.workspace = true
 futures.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
 test-support-git.workspace = true
 gat-core = { workspace = true, features = ["test-support"] }
 gat-io = { workspace = true, features = ["test-support"] }

@@ -5,9 +5,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
-use gat_engine::{
-    Operation, ProgressUpdates, ReceiveError, RepairObject, UnknownRemoteOverrideError, repair,
-};
+use gat_engine::{Operation, ReceiveError, RepairObject, UnknownRemoteOverrideError, repair};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -64,7 +62,6 @@ pub fn repair_with_operation(
     });
     let mut seen = HashSet::new();
     let mut errors = HashMap::new();
-    let mut reporting = ProgressUpdates::new(progress.clone());
     let mut routes = TransferRoutes::new(request.remote);
     let mut objects = Vec::new();
     for (path, oid) in request.corrupted {
@@ -75,18 +72,17 @@ pub fn repair_with_operation(
         match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
             Ok(remote) => objects.push(RepairObject::new(*oid, path.clone(), remote, count)),
             Err(error) => {
-                reporting.inc(count);
+                progress.inc(count);
                 errors.insert(*oid, Arc::new(error));
             }
         }
     }
-    for gat_engine::RepairResult { oid, result } in repair(operation, &objects, &mut reporting) {
+    for gat_engine::RepairResult { oid, result } in repair(operation, &objects, progress) {
         if let Err(error) = result {
             errors.insert(oid, Arc::new(error.into()));
         }
     }
 
-    reporting.flush();
     if errors.is_empty() {
         return RepairOutcome {
             repaired: request.corrupted.len(),

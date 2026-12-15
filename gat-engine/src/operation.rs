@@ -131,21 +131,27 @@ impl<'repo> Operation<'repo> {
     }
 
     /// Starts this operation's streaming publication pipeline.
-    pub fn publisher(&mut self, progress: crate::ProgressUpdates) -> crate::Publisher<'_> {
+    pub fn publisher(
+        &mut self,
+        progress: gat_core::progress::ProgressHandle,
+    ) -> crate::Publisher<'_> {
         crate::Publisher::new(self.transfer_services(), progress)
     }
 
     /// Starts this operation's streaming remote-presence check.
     pub fn presence_check<T: crate::RemotePresenceObligation>(
         &mut self,
-        progress: crate::ProgressUpdates,
+        progress: gat_core::progress::ProgressHandle,
     ) -> crate::PresenceCheck<'_, T> {
         crate::PresenceCheck::new(self.transfer_services(), progress)
     }
 
     /// Starts this operation's streaming download pipeline into the shared
     /// cache, which opens a remote only for objects the cache lacks.
-    pub fn downloader(&mut self, progress: crate::ProgressUpdates) -> crate::Downloader<'_> {
+    pub fn downloader(
+        &mut self,
+        progress: gat_core::progress::ProgressHandle,
+    ) -> crate::Downloader<'_> {
         crate::Downloader::new(self.transfer_services(), progress)
     }
 

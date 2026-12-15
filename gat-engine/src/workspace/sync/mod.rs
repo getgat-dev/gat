@@ -348,9 +348,38 @@ impl SyncAction {
 trait PlanSink {
     /// Consume one classified action, in merge order.
     fn action(&mut self, action: SyncAction) -> Result<()>;
-    /// Consume one validated stat-proof refresh discovered while planning,
-    /// for a path that needs no action.
-    fn state_mutation(&mut self, mutation: gat_io::StateMutation) -> Result<()>;
+    /// Consume one path that needs no action, with the stat-proof refresh
+    /// validation discovered for it, if any.
+    fn unchanged(&mut self, refresh: Option<gat_io::StateMutation>) -> Result<()>;
+}
+
+/// Counts each path on `progress` once `sink` has consumed it, so the count
+/// follows finished work rather than planned work.
+struct CountingSink<'a> {
+    sink: &'a mut dyn PlanSink,
+    progress: Option<&'a ProgressHandle>,
+}
+
+impl CountingSink<'_> {
+    fn count(&self) {
+        if let Some(progress) = self.progress {
+            progress.inc(1);
+        }
+    }
+}
+
+impl PlanSink for CountingSink<'_> {
+    fn action(&mut self, action: SyncAction) -> Result<()> {
+        self.sink.action(action)?;
+        self.count();
+        Ok(())
+    }
+
+    fn unchanged(&mut self, refresh: Option<gat_io::StateMutation>) -> Result<()> {
+        self.sink.unchanged(refresh)?;
+        self.count();
+        Ok(())
+    }
 }
 
 /// What kept a desired file from being published. Gat never removes it, even
@@ -549,7 +578,10 @@ fn plan_dry_run(
                 &opts.selection,
                 policy,
                 merge_window,
-                &mut sink,
+                &mut CountingSink {
+                    sink: &mut sink,
+                    progress,
+                },
             )
         })?;
     set_phase(progress, ProgressActivity::PlanningChanges);
@@ -614,6 +646,7 @@ fn execute_mutating_sync(
             session,
             opts.force,
             outcome,
+            progress,
             |cache, sink| {
                 let mut after: Option<gat_core::lexical_path::GatPath> = None;
                 loop {
@@ -640,6 +673,7 @@ fn execute_mutating_sync(
             session,
             opts.force,
             outcome,
+            progress,
             |cache, sink| {
                 plan::plan_into_sink(
                     repo,
@@ -663,7 +697,8 @@ fn execute_mutating_sync(
 }
 
 /// Applies every action `produce` plans, in order, to the working tree and
-/// the materialized state, adding what it did to `outcome`. The sink writes through its own connection
+/// the materialized state, adding what it did to `outcome` and counting each
+/// finished path on `progress`. The sink writes through its own connection
 /// because the caller's store stays borrowed by the planner's streaming
 /// reads; WAL lets one writer and readers share the database.
 fn execute_plan(
@@ -672,7 +707,8 @@ fn execute_plan(
     session: &mut crate::session::Session,
     force: bool,
     outcome: &mut SyncOutcome,
-    produce: impl FnOnce(&gat_io::CacheClient, &mut execute::ExecutePlanSink<'_>) -> Result<()>,
+    progress: Option<&ProgressHandle>,
+    produce: impl FnOnce(&gat_io::CacheClient, &mut dyn PlanSink) -> Result<()>,
 ) -> Result<()> {
     let mut write_store = StateStore::open(repo.layout())?;
     let mode = snapshot.materialization_strategy();
@@ -680,7 +716,7 @@ fn execute_plan(
         .cache_session_mut()
         .sync_scoped_cache(snapshot.cache_root(), |cache| {
             execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, force, outcome)
-                .run(|sink| produce(cache, sink))
+                .run(|sink| produce(cache, &mut CountingSink { sink, progress }))
         })
 }
 

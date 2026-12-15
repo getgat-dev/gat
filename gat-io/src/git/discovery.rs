@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, LexicalPathError};
+use gat_core::progress::ProgressHandle;
 
 use gix::hashtable::hash_table::HashTable;
 
@@ -233,19 +234,22 @@ impl GitDiscovery {
     /// recorded in `exclusions`. No excluded directory is entered, nor one
     /// the selector cannot match below.
     /// Gat's and Git's own files, symbolic links and nested repositories
-    /// are passed over in silence: they are never candidates.
+    /// are passed over in silence: they are never candidates. `progress`
+    /// counts each file as it is found.
     pub fn discover_files(
         &self,
         dir: Option<&GatPath>,
         selector: Option<&GatGlobPattern>,
         gatignore: Option<&GatIgnore>,
         exclusions: &mut Vec<AddExclusion>,
+        progress: &ProgressHandle,
     ) -> Result<Vec<GatPath>, GitDiscoveryError> {
         let mut walk = Walk {
             discovery: self,
             selector,
             gatignore,
             exclusions,
+            progress,
             files: Vec::new(),
         };
         match dir {
@@ -271,6 +275,7 @@ struct Walk<'a> {
     selector: Option<&'a GatGlobPattern>,
     gatignore: Option<&'a GatIgnore>,
     exclusions: &'a mut Vec<AddExclusion>,
+    progress: &'a ProgressHandle,
     files: Vec<GatPath>,
 }
 
@@ -340,6 +345,7 @@ impl Walk<'_> {
                 None => {
                     let path = self.representable(path.as_bstr())?;
                     self.files.push(path);
+                    self.progress.inc(1);
                 }
             }
         }
@@ -432,6 +438,7 @@ mod tests {
                 selector.as_ref(),
                 respect_gatignore.then_some(&gatignore),
                 &mut excluded,
+                &ProgressHandle::default(),
             )
             .unwrap();
         (files.iter().map(ToString::to_string).collect(), excluded)
@@ -519,7 +526,13 @@ mod tests {
         // Selected.
         let error = GitDiscovery::open(&layout)
             .unwrap()
-            .discover_files(None, None, None, &mut Vec::new())
+            .discover_files(
+                None,
+                None,
+                None,
+                &mut Vec::new(),
+                &ProgressHandle::default(),
+            )
             .unwrap_err();
         assert!(matches!(
             error.kind(),

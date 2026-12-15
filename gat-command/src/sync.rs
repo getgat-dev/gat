@@ -446,8 +446,10 @@ fn reconcile(
         dry_run: request.mode.is_preview(),
         policy: request.policy,
     };
-    let sync_task = progress.begin(ProgressSpec::indeterminate(
+    let sync_task = progress.begin(ProgressSpec::items(
         ProgressOperation::Synchronizing,
+        ProgressUnit::Files,
+        None,
     ));
     if !options.dry_run {
         confirmed.reshaped = operation.reshape_lock_if_needed(|| {
@@ -530,7 +532,7 @@ fn reconcile(
     if retry {
         outcome = with_progress(
             progress,
-            ProgressSpec::indeterminate(ProgressOperation::Synchronizing),
+            ProgressSpec::items(ProgressOperation::Synchronizing, ProgressUnit::Files, None),
             |task| sync_unresolved(operation, &options, outcome, Some(&task.handle())),
         )
         .map_err(|error| confirmed.failed_pass(error))?;

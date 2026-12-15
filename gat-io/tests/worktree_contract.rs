@@ -28,7 +28,10 @@ fn removal_finishes_file_work_and_reports_the_first_input_order_error() {
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
     let error = layout
         .worktree_client()
-        .remove_and_prune(&[path(invalid[0]), path("file"), path(invalid[1])])
+        .remove_and_prune(
+            &[path(invalid[0]), path("file"), path(invalid[1])],
+            &gat_core::progress::ProgressHandle::default(),
+        )
         .unwrap_err();
     #[cfg(windows)]
     assert!(matches!(
@@ -79,7 +82,10 @@ fn layout_creates_a_copyable_repository_bound_worktree_capability() {
     );
 
     worktree
-        .remove_and_prune(&[path("nested/destination.bin")])
+        .remove_and_prune(
+            &[path("nested/destination.bin")],
+            &gat_core::progress::ProgressHandle::default(),
+        )
         .unwrap();
     assert!(!temp.path().join("nested").exists());
 }
@@ -123,7 +129,11 @@ fn batch_preflight_does_not_authorize_later_symlinked_mutations() {
         worktree.validate_mutations(&paths),
         Err(WorktreePathError::SymlinkAncestor { .. })
     ));
-    assert!(worktree.remove_and_prune(&paths).is_err());
+    assert!(
+        worktree
+            .remove_and_prune(&paths, &gat_core::progress::ProgressHandle::default())
+            .is_err()
+    );
     assert_eq!(
         std::fs::read(outside.path().join("a")).unwrap(),
         b"untouched"

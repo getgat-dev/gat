@@ -132,7 +132,7 @@ impl CacheSession {
         cache_root: &CacheRoot,
         files: &[GatPath],
         strategy: IngestStrategy,
-        progress: &gat_core::progress::WorkProgress<'_>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
         state.ingest_materializations(
             self.cache(cache_root),

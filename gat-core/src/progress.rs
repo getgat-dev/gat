@@ -35,9 +35,6 @@
 //!   progress is cleared before final outcomes/errors are
 //!   rendered.
 
-mod work;
-pub use work::{WorkCounter, WorkProgress};
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One semantic operation a command can report progress for. Deliberately
@@ -80,6 +77,8 @@ pub enum ProgressOperation {
     /// distinct from `Synchronizing`, which reconciles the working tree
     /// with already-published desired state.
     ApplyingChanges,
+    /// Deleting untracked files from the working tree (`gat rm`).
+    Deleting,
     /// Inspecting cached objects against tracked paths (e.g. `gat
     /// status`'s local-cache-state pass).
     InspectingCache,
@@ -103,9 +102,9 @@ pub enum ProgressOperation {
     /// `gat system clean`: resolved-domain-level cleanup sweep.
     SystemClean,
     /// Cloning a remote source repository into a temporary directory
-    /// (`gat mount add` with a remote `url`) -- an indeterminate,
-    /// possibly long-running network operation with no byte/object count
-    /// known up front. Remote-GC repository cloning is *not* an instance
+    /// (`gat mount add` with a remote `url`) -- a possibly long-running
+    /// network operation that counts the Git objects it receives, whose
+    /// total is not known up front. Remote-GC repository cloning is *not* an instance
     /// of this: it remains covered by the caller's already-open
     /// `ComputingReachability` task (see `gat-engine/src/gc.rs`).
     CloningSource,
@@ -157,6 +156,10 @@ pub enum ProgressActivity {
     WalkingDirectory,
     /// Expanding a glob pattern to discover candidate files.
     ExpandingPattern { pattern: String },
+    /// Resolving the deltas between received Git objects.
+    ResolvingDeltas,
+    /// Writing a clone's files to its worktree.
+    CheckingOutFiles,
     /// Connecting to a remote before checking/transferring anything.
     Connecting,
     /// Resolving a user-selected set of objects/history before
@@ -326,7 +329,8 @@ impl ProgressHandle {
 
     /// Advance the logical item position by `delta` (e.g. one more file
     /// hashed, one more object fetched). Cheap: a thread-safe counter
-    /// update only, never a direct terminal redraw.
+    /// update only, never a direct terminal redraw, so workers report each
+    /// item directly instead of batching.
     pub fn inc(&self, delta: u64) {
         if let Some(backend) = &self.backend {
             backend.inc(delta);

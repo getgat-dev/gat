@@ -56,7 +56,7 @@ pub struct RepairResult {
 pub fn repair(
     operation: &mut Operation<'_>,
     objects: &[RepairObject],
-    progress: &mut crate::ProgressUpdates,
+    progress: &gat_core::progress::ProgressHandle,
 ) -> Vec<RepairResult> {
     if objects.is_empty() {
         return Vec::new();
@@ -73,7 +73,7 @@ pub fn repair(
             .map_err(ReceiveError::Identity)
             .and_then(|()| {
                 services
-                    .open_remote(object.remote.id(), progress.task())
+                    .open_remote(object.remote.id(), progress)
                     .map_err(|source| {
                         ReceiveError::remote_open(
                             services.remotes_catalog,
@@ -129,8 +129,7 @@ pub fn repair(
         for index in cancelled {
             progress.inc(collect(index, Err(WorkerError::Cancelled)));
         }
-        let Some((index, result)) =
-            tokio::runtime::Handle::current().block_on(progress.wait(spawned.next()))
+        let Some((index, result)) = tokio::runtime::Handle::current().block_on(spawned.next())
         else {
             break;
         };
@@ -142,7 +141,6 @@ pub fn repair(
     assert!(queue.is_empty(), "an idle repair queues nothing");
     drop(publications);
 
-    progress.flush();
     objects
         .iter()
         .zip(results)
@@ -238,11 +236,10 @@ mod tests {
             total: u64::try_from(objects.len()).unwrap(),
             reported: AtomicU64::new(0),
         }));
-        let mut progress = crate::ProgressUpdates::new(task.handle());
         let rows = proof_rows();
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            repair(&mut operation, &objects, &mut progress)
+            repair(&mut operation, &objects, &task.handle())
         }));
 
         assert!(
@@ -285,10 +282,9 @@ mod tests {
             .collect();
         let counter = Arc::new(Counter::default());
         let task = ProgressTask::from_backend(counter.clone());
-        let mut progress = crate::ProgressUpdates::new(task.handle());
         operation.transfer_cancellation().cancel();
 
-        let results = repair(&mut operation, &objects, &mut progress);
+        let results = repair(&mut operation, &objects, &task.handle());
 
         assert_eq!(
             results.iter().map(|result| result.oid).collect::<Vec<_>>(),

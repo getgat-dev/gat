@@ -381,6 +381,42 @@ fn hook_never_rematerializes_after_strategy_change() {
     );
 }
 
+/// The count follows every path sync finishes, including those that need no
+/// change, except under trust-state, which visits only changed paths.
+#[test]
+fn sync_progress_counts_each_visited_file_once() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let files = ["a.bin", "b.bin", "c.bin"].map(PathBuf::from);
+    for file in &files {
+        std::fs::write(tmp.path().join(file), file.to_str().unwrap()).unwrap();
+    }
+    add(&repo, &files, &NoopProgress).unwrap();
+    gat_command::sync(&repo, request(), &NoopProgress).unwrap();
+    std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
+
+    for (dry_run, trust_state, visited) in [(true, false, 3), (false, false, 3), (false, true, 0)] {
+        let progress = RecordingProgress::new();
+        gat_command::sync(
+            &repo,
+            SyncRequest {
+                dry_run,
+                trust_state,
+                ..request()
+            },
+            &progress,
+        )
+        .unwrap();
+        let task = progress.only(ProgressOperation::Synchronizing);
+        assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+        assert_eq!(task.total, None);
+        assert_eq!(
+            task.position, visited,
+            "dry_run={dry_run} trust_state={trust_state}"
+        );
+    }
+}
+
 #[test]
 fn reshape_and_reconciliation_share_one_progress_task() {
     let tmp = test_repo();

@@ -229,11 +229,13 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
+    progress: &ProgressHandle,
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
         repo.visit_history_lock_entries::<GcError>(selection, |_, oid| {
             keep.insert(oid);
+            progress.inc(1);
             Ok(())
         })?
         .shallow
@@ -242,6 +244,7 @@ fn mark_repository(
     };
     gat_io::LockStore::visit_repository_oids(repo.layout(), |oid| {
         keep.insert(oid);
+        progress.inc(1);
     })
     .map_err(crate::RepoError::from)?;
     Ok((keep, shallow))
@@ -268,6 +271,7 @@ fn inspect_additional_repository(
     location: &GitLocationSpec,
     selection: &HistorySelection,
     cancellation: &crate::TransferCancellation,
+    progress: &ProgressHandle,
 ) -> std::result::Result<HashSet<Oid>, GcRepositoryIssue> {
     let parsed = gat_io::parse_location(location).map_err(|error| {
         GcRepositoryIssue::new(
@@ -285,7 +289,10 @@ fn inspect_additional_repository(
             )
         },
     )?;
-    complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
+    complete_repository_inspection(
+        location.clone(),
+        mark_bare_repository(&prepared, selection, progress),
+    )
 }
 
 /// Run `inspect` on at most `concurrency` Rayon workers, handing each result
@@ -325,10 +332,12 @@ fn inspect_concurrently<T, R>(
 fn mark_bare_repository(
     repo: &gat_io::PreparedBareGitRepository,
     selection: &HistorySelection,
+    progress: &ProgressHandle,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
     let stats = repo.visit_history_lock_entries::<PeerMarkError>(selection, |_, oid| {
         keep.insert(oid);
+        progress.inc(1);
         Ok(())
     })?;
     Ok((keep, stats.shallow))
@@ -341,6 +350,7 @@ fn additional_repositories(
     options: &GcOptions<'_>,
     keep: &mut HashSet<Oid>,
     cancellation: &crate::TransferCancellation,
+    progress: &ProgressHandle,
 ) -> Vec<GcRepositoryIssue> {
     let mut issues = Vec::new();
     let tips = HistorySelection {
@@ -358,7 +368,7 @@ fn additional_repositories(
     inspect_concurrently(
         candidates,
         REPOSITORY_CONCURRENCY,
-        |location| inspect_additional_repository(location, selection, cancellation),
+        |location| inspect_additional_repository(location, selection, cancellation, progress),
         |index, result| match result {
             Ok(marked) => merge_keep_set(keep, marked),
             Err(issue) => issues.push((index, issue)),
@@ -372,15 +382,16 @@ fn compute_keep_set(
     repo: &Repository,
     options: &GcOptions<'_>,
     scope: &'static str,
+    progress: &ProgressHandle,
 ) -> Result<(HashSet<Oid>, GcReport)> {
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
     }
-    let (mut keep, shallow) = mark_repository(repo, options.history)?;
+    let (mut keep, shallow) = mark_repository(repo, options.history, progress)?;
     if shallow && !options.dry_run && !options.unsafe_override {
         return Err(GcError::ShallowHistory { scope });
     }
-    let issues = additional_repositories(options, &mut keep, &repo.cancellation);
+    let issues = additional_repositories(options, &mut keep, &repo.cancellation, progress);
     // Even an unsafe override must never sweep from an interrupted keep set.
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
@@ -407,8 +418,12 @@ fn gc_local(
     let cache = cache_root.maintenance();
     let (keep, mut report) = with_progress(
         progress,
-        ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
-        |_| compute_keep_set(repo, options, "local cache"),
+        ProgressSpec::items(
+            ProgressOperation::ComputingReachability,
+            ProgressUnit::Entries,
+            None,
+        ),
+        |task| compute_keep_set(repo, options, "local cache", &task.handle()),
     )?;
     let task = progress.begin(ProgressSpec::items(
         ProgressOperation::GarbageCollecting,
@@ -540,8 +555,12 @@ fn gc_remote(
     }
     let (keep, mut report) = with_progress(
         progress,
-        ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
-        |_| compute_keep_set(repo, options, "remote"),
+        ProgressSpec::items(
+            ProgressOperation::ComputingReachability,
+            ProgressUnit::Entries,
+            None,
+        ),
+        |task| compute_keep_set(repo, options, "remote", &task.handle()),
     )?;
     let listing = progress.begin(ProgressSpec::items(
         ProgressOperation::ListingRemoteObjects,
@@ -1195,6 +1214,7 @@ mod tests {
             &location,
             &HistorySelection::conservative_default(),
             &crate::TransferCancellation::default(),
+            &ProgressHandle::default(),
         ) else {
             panic!("missing remote clone should fail")
         };
@@ -1223,6 +1243,7 @@ mod tests {
             &location,
             &HistorySelection::conservative_default(),
             &crate::TransferCancellation::default(),
+            &ProgressHandle::default(),
         )
         .unwrap();
 

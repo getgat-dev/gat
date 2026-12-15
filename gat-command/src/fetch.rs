@@ -12,9 +12,9 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadFailure, Downloader, HistoryError, Operation, ProgressUpdates,
-    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, DownloadFailure, Downloader, HistoryError, Operation, ReceiveObject,
+    RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, UnknownRemoteOverrideError,
+    visit_current_state_objects, visit_history_objects,
 };
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -181,8 +181,7 @@ pub(crate) fn fetch_selected(
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (result, saw_any) = {
-        let mut downloads =
-            Downloads::new(transfers.downloader(ProgressUpdates::new(task)), remote);
+        let mut downloads = Downloads::new(transfers.downloader(task), remote);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
                 visit_current_state_objects(desired_view, selection, |object| {
@@ -236,10 +235,7 @@ pub(crate) fn fetch_objects(
         // known until the walk below finishes deduplicating by OID.
         None,
     ));
-    let mut downloads = Downloads::new(
-        operation.downloader(ProgressUpdates::new(fetching.handle())),
-        remote,
-    );
+    let mut downloads = Downloads::new(operation.downloader(fetching.handle()), remote);
     let walked = objects.iter().try_for_each(|(path, oid)| {
         downloads.record(SelectedObject {
             oid: *oid,

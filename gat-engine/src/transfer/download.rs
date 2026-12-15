@@ -22,9 +22,8 @@ use super::in_flight::InFlight;
 use super::receive::{ReceiveObject, Received, WorkerError, start_receives};
 use super::spawned::Spawned;
 use super::{ReceiveError, Routing, TransferServices};
-use crate::ProgressUpdates;
 use crate::remote_executor::TransferQueue;
-use gat_core::progress::ProgressActivity;
+use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{CachePublication, CacheWriter, ObjectVerification, RemoteClient};
 
 /// Objects verified against the cache together while downloads run or wait,
@@ -92,11 +91,11 @@ pub struct Downloader<'op> {
     publications: Vec<CachePublication>,
     downloaded: usize,
     error: LowestFailure<ReceiveError>,
-    progress: ProgressUpdates,
+    progress: ProgressHandle,
 }
 
 impl<'op> Downloader<'op> {
-    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self {
             cache_writer: services.cache_root.writer(),
             services,
@@ -175,7 +174,6 @@ impl<'op> Downloader<'op> {
     fn drain(&mut self) {
         self.advance(0);
         self.release();
-        self.progress.flush();
     }
 
     fn stopping(&self) -> bool {
@@ -196,7 +194,6 @@ impl<'op> Downloader<'op> {
             }
             self.start_downloads();
             self.in_flight.retire(|_, ()| {});
-            self.progress.flush_if_due();
             if self.verification_due(keep) {
                 self.verify();
                 continue;
@@ -212,8 +209,7 @@ impl<'op> Downloader<'op> {
             if !self.stopping() && self.in_flight.len() <= keep {
                 break;
             }
-            let next =
-                tokio::runtime::Handle::current().block_on(self.progress.wait(self.spawned.next()));
+            let next = tokio::runtime::Handle::current().block_on(self.spawned.next());
             if let Some((index, result)) = next {
                 self.received(index, result);
             }
@@ -316,7 +312,7 @@ impl<'op> Downloader<'op> {
         }
         let object = self.in_flight.get(index);
         let id = object.remote.id();
-        match self.services.open_remote(id, self.progress.task()) {
+        match self.services.open_remote(id, &self.progress) {
             Ok(client) => self.queue.push(id, index, client),
             Err(source) => {
                 let error = ReceiveError::remote_open(
@@ -387,7 +383,7 @@ impl Drop for Downloader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::fixtures::{remote_objects, repository, resolved, updates};
+    use crate::transfer::fixtures::{remote_objects, repository, resolved};
     use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
     use gat_core::progress::NoopProgress;
@@ -445,7 +441,8 @@ mod tests {
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
         let before = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests;
-        let outcome = download_all(operation.downloader(updates()), objects).unwrap();
+        let outcome =
+            download_all(operation.downloader(ProgressHandle::default()), objects).unwrap();
         assert_eq!(outcome.downloaded, 0);
         let lookups = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests - before;
         assert_eq!(
@@ -470,7 +467,7 @@ mod tests {
                 object(&operation, "origin", oid)
             })
             .collect();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         for object in objects {
             downloader
                 .unverified
@@ -515,7 +512,7 @@ mod tests {
             .map(|tag| object(&operation, "unreachable", Oid::from_bytes([tag; 32])))
             .collect();
         let before = crate::remote_session::test_support::remote_open_count_for("unreachable");
-        let result = download_all(operation.downloader(updates()), objects);
+        let result = download_all(operation.downloader(ProgressHandle::default()), objects);
         assert!(
             matches!(
                 result,
@@ -594,7 +591,8 @@ mod tests {
                 .map(|(oid, remote)| object(&operation, remote, *oid))
                 .collect();
             let rows = proof_rows();
-            let error = download_all(operation.downloader(updates()), objects).unwrap_err();
+            let error =
+                download_all(operation.downloader(ProgressHandle::default()), objects).unwrap_err();
             let received: Vec<_> = oids.iter().filter(|oid| cached(&repo, oid)).collect();
             assert!(
                 received.starts_with(&[&oids[0], &oids[1]]),
@@ -634,7 +632,7 @@ mod tests {
         let objects: Vec<_> = [0x01, 0x02]
             .map(|tag| object(&operation, "origin", Oid::from_bytes([tag; 32])))
             .into();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         let mut releases = Vec::new();
         for (object, failure) in objects.into_iter().zip(failures) {
             let index = downloader.in_flight.admit(object);
@@ -714,7 +712,7 @@ mod tests {
             .iter()
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         for object in objects {
             downloader
                 .unverified
@@ -745,7 +743,7 @@ mod tests {
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
         let rows = proof_rows();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         for object in objects {
             downloader
                 .unverified
@@ -780,7 +778,7 @@ mod tests {
             .iter()
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         for object in objects {
             downloader = downloader.download(object).unwrap();
         }
@@ -842,7 +840,7 @@ mod tests {
                 .into_iter()
                 .map(|oid| object(&operation, "origin", oid))
                 .collect();
-            let mut downloader = operation.downloader(updates());
+            let mut downloader = operation.downloader(ProgressHandle::default());
             for object in objects {
                 downloader
                     .unverified
@@ -901,7 +899,7 @@ mod tests {
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
         let rows = proof_rows();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         for object in objects {
             downloader
                 .unverified
@@ -941,7 +939,7 @@ mod tests {
                 .iter()
                 .map(|oid| object(&operation, "origin", *oid))
                 .collect();
-            let mut downloader = operation.downloader(updates());
+            let mut downloader = operation.downloader(ProgressHandle::default());
             // The oldest object's download is in flight and does not finish.
             let mut objects = objects.into_iter();
             downloader.in_flight.admit(objects.next().unwrap());
@@ -984,7 +982,7 @@ mod tests {
         let fixture = fixture(0);
         let mut operation =
             crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
-        let mut downloader = operation.downloader(updates());
+        let mut downloader = operation.downloader(ProgressHandle::default());
         let (_, publication) = downloader
             .cache_writer
             .ingest(std::io::Cursor::new("downloaded"))

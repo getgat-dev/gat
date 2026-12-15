@@ -378,17 +378,19 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     }
 
     /// The files an add of `dir` (or of the root) would track, narrowed to
-    /// those `residual` selects. `force` adds past `.gatignore`.
+    /// those `residual` selects. `force` adds past `.gatignore`. `progress`
+    /// counts each file as it is found.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
         force: bool,
         exclusions: &mut Vec<crate::AddExclusion>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<AddCandidate>, RepositoryStateError> {
         let gatignore = (!force).then_some(&self.gatignore);
         self.session
-            .discover_add_candidates(dir, residual, gatignore, exclusions)
+            .discover_add_candidates(dir, residual, gatignore, exclusions, progress)
             .map(|candidates| {
                 candidates
                     .into_iter()
@@ -445,7 +447,7 @@ impl MaterializationSession<'_, '_, '_> {
         &mut self,
         files: &[GatPath],
         strategy: IngestStrategy,
-        progress: &gat_core::progress::WorkProgress<'_>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<MaterializedEntry>, RepositoryStateError> {
         self.cache
             .ingest_materializations(

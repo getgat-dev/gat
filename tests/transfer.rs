@@ -3959,7 +3959,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
         .unwrap()
         .unwrap();
     let outcome = operation
-        .downloader(gat_engine::ProgressUpdates::new(repair_task.handle()))
+        .downloader(repair_task.handle())
         .download(gat_engine::ReceiveObject::new(oid, path, remote))
         .unwrap()
         .finish()

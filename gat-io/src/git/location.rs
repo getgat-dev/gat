@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gat_core::git_location::GitLocationSpec;
+use gat_core::progress::{ProgressActivity, ProgressHandle};
 
 use super::BoxedSource;
+use super::clone_progress::CloneProgress;
 
 /// Semantic classification of a parsed Git repository location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +200,7 @@ fn clone_with_worktree_impl(
     location: &GitLocation,
     destination: &Path,
     interrupt: &AtomicBool,
+    progress: &ProgressHandle,
 ) -> Result<(), GitCloneError> {
     check_interrupt(interrupt, destination)?;
     let mut prepare = gix::clone::PrepareFetch::new(
@@ -209,7 +212,7 @@ fn clone_with_worktree_impl(
     )
     .map_err(|source| GitCloneError::new(GitCloneErrorKind::PrepareClone, destination, source))?;
     let (mut checkout, _) = prepare
-        .fetch_then_checkout(gix::progress::Discard, interrupt)
+        .fetch_then_checkout(CloneProgress::new(progress), interrupt)
         .map_err(|source| {
             GitCloneError::new(
                 stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
@@ -217,6 +220,7 @@ fn clone_with_worktree_impl(
                 source,
             )
         })?;
+    progress.set_activity(ProgressActivity::CheckingOutFiles);
     checkout
         .main_worktree(gix::progress::Discard, interrupt)
         .map_err(|source| {
@@ -278,10 +282,12 @@ pub enum PrepareGitWorktreeError {
 
 /// Prepares a repository location for semantic engine access.
 /// The parsed location owns the source path; callers cannot substitute a
-/// different raw specification after validation.
+/// different raw specification after validation. `progress` counts the Git
+/// objects a clone receives.
 pub fn prepare_worktree(
     location: &GitLocation,
     interrupt: &AtomicBool,
+    progress: &ProgressHandle,
 ) -> Result<PreparedGitWorktree, PrepareGitWorktreeError> {
     let local = location.path.as_path();
     check_interrupt(interrupt, local)?;
@@ -306,7 +312,7 @@ pub fn prepare_worktree(
 
     let temporary = private_staging_dir("gat-clone-", None)
         .map_err(PrepareGitWorktreeError::CreateTemporary)?;
-    clone_with_worktree_impl(location, temporary.path(), interrupt)?;
+    clone_with_worktree_impl(location, temporary.path(), interrupt, progress)?;
     let root = std::fs::canonicalize(temporary.path()).map_err(|source| {
         PrepareGitWorktreeError::ResolveClone {
             path: temporary.path().to_path_buf(),
@@ -509,8 +515,12 @@ mod tests {
         let sentinel = destination.join("keep");
         std::fs::write(&sentinel, b"preserve").unwrap();
         let interrupt = AtomicBool::new(true);
-        for clone in [clone_bare_impl, clone_with_worktree_impl] {
-            let error = clone(&location, &destination, &interrupt).unwrap_err();
+        let progress = ProgressHandle::default();
+        for cloned in [
+            clone_bare_impl(&location, &destination, &interrupt),
+            clone_with_worktree_impl(&location, &destination, &interrupt, &progress),
+        ] {
+            let error = cloned.unwrap_err();
             assert_eq!(error.kind(), GitCloneErrorKind::Cancelled);
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
         }
@@ -529,7 +539,11 @@ mod tests {
         let prepare = |path: &Path| {
             let spec = GitLocationSpec::from_string(path.to_str().unwrap().to_owned());
             let location = parse_location(&spec).unwrap();
-            prepare_worktree(&location, &AtomicBool::new(false))
+            prepare_worktree(
+                &location,
+                &AtomicBool::new(false),
+                &ProgressHandle::default(),
+            )
         };
         let missing = root.path().join("missing");
         assert!(matches!(
@@ -559,7 +573,12 @@ mod tests {
             let spec = GitLocationSpec::from_string(source.to_str().unwrap().to_owned());
             parse_location(&spec).unwrap()
         };
-        let prepared = prepare_worktree(&location, &AtomicBool::new(false)).unwrap();
+        let prepared = prepare_worktree(
+            &location,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
+        .unwrap();
         assert_eq!(prepared.root(), std::fs::canonicalize(source).unwrap());
     }
 
@@ -577,7 +596,12 @@ mod tests {
 
         let spec = GitLocationSpec::from_string(source.path().display().to_string());
         let location = parse_location(&spec).unwrap();
-        let prepared = prepare_worktree(&location, &AtomicBool::new(false)).unwrap();
+        let prepared = prepare_worktree(
+            &location,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
+        .unwrap();
 
         assert!(
             prepared
@@ -585,6 +609,53 @@ mod tests {
                 .is_ok()
         );
         assert!(prepared.load_project_config().unwrap().sync.auto_fetch());
+    }
+
+    /// Counts match what Git says the source holds, and the steps after
+    /// receiving, which report no counts, are named in order.
+    #[test]
+    fn cloning_counts_received_objects_then_names_the_remaining_steps() {
+        use gat_core::progress::{ActivityBackend, ProgressTask};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Recording {
+            objects: AtomicU64,
+            activities: Mutex<Vec<ProgressActivity>>,
+        }
+        impl ActivityBackend for Recording {
+            fn inc(&self, delta: u64) {
+                self.objects.fetch_add(delta, Ordering::Relaxed);
+            }
+            fn set_activity(&self, activity: &ProgressActivity) {
+                self.activities.lock().unwrap().push(activity.clone());
+            }
+            fn finish(&self) {}
+        }
+
+        let source = test_support_git::empty_git_repo();
+        for file in ["a", "b", "c"] {
+            std::fs::write(source.path().join(file), file).unwrap();
+        }
+        git(source.path(), &["add", "-A"]);
+        git(source.path(), &["commit", "-q", "-m", "initial"]);
+
+        let spec = GitLocationSpec::from_string(file_url(source.path()));
+        let location = parse_location(&spec).unwrap();
+        let recording = Arc::new(Recording::default());
+        let task = ProgressTask::from_backend(recording.clone());
+        prepare_worktree(&location, &AtomicBool::new(false), &task.handle()).unwrap();
+
+        // Three blobs, one tree and one commit.
+        assert_eq!(recording.objects.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            *recording.activities.lock().unwrap(),
+            [
+                ProgressActivity::ResolvingDeltas,
+                ProgressActivity::CheckingOutFiles
+            ]
+        );
     }
 
     #[test]
@@ -596,7 +667,12 @@ mod tests {
 
         let spec = GitLocationSpec::from_string(file_url(source.path()));
         let location = parse_location(&spec).unwrap();
-        let prepared = prepare_worktree(&location, &AtomicBool::new(false)).unwrap();
+        let prepared = prepare_worktree(
+            &location,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
+        .unwrap();
         let cloned_root = prepared.root().to_path_buf();
 
         assert!(cloned_root.join("tracked").is_file());

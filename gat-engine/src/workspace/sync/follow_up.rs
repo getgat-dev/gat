@@ -79,6 +79,7 @@ fn retry(
         session,
         opts.force,
         outcome,
+        progress,
         |cache, sink| {
             plan::plan_paths_into_sink(repo, cache, &store, paths, policy, merge_window, sink)
         },

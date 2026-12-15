@@ -112,9 +112,13 @@ pub fn move_path(
 /// Every removal is attempted before the first failure in input order is
 /// returned; a failure skips pruning and may leave some files removed.
 /// Pruning fails when an emptied directory cannot be removed.
-pub fn remove_and_prune(repo: &Repository, paths: &[GatPath]) -> Result<(), RemoveError> {
+pub fn remove_and_prune(
+    repo: &Repository,
+    paths: &[GatPath],
+    progress: &gat_core::progress::ProgressHandle,
+) -> Result<(), RemoveError> {
     repo.worktree_client()
-        .remove_and_prune(paths)
+        .remove_and_prune(paths, progress)
         .map_err(|error| match error {
             gat_io::RemovePathError::Path(source) => RemoveError::Path(source),
             gat_io::RemovePathError::Delete { path, source } => {
@@ -166,7 +170,12 @@ mod tests {
             b"payload"
         );
 
-        remove_and_prune(&repo, &[gp("nested/b.bin")]).unwrap();
+        remove_and_prune(
+            &repo,
+            &[gp("nested/b.bin")],
+            &gat_core::progress::ProgressHandle::default(),
+        )
+        .unwrap();
         assert!(!tmp.path().join("nested").exists());
     }
 

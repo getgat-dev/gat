@@ -107,7 +107,7 @@ pub fn remote_status_with_desired_operation(
         request.history.is_some(),
     ));
 
-    let check = transfers.presence_check(gat_engine::ProgressUpdates::new(task));
+    let check = transfers.presence_check(task);
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);

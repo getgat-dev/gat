@@ -10,10 +10,9 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ProgressUpdates, PublishError, PublishObject, PublishStatus,
-    RemoteCatalogError, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
-    SelectedObject, UnknownRemoteOverrideError, UploadError, visit_current_state_objects,
-    visit_history_objects,
+    DesiredOperation, HistoryError, PublishError, PublishObject, PublishStatus, RemoteCatalogError,
+    RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
+    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -173,7 +172,7 @@ pub fn push_with_desired_operation(
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, publisher, total, excluded_mounts, mut retired) = {
-        let publisher = transfers.publisher(ProgressUpdates::new(task));
+        let publisher = transfers.publisher(task);
         let routing = publisher.routing();
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),

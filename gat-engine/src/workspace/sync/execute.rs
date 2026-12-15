@@ -338,7 +338,7 @@ impl super::PlanSink for DryRunPlanSink<'_> {
         Ok(())
     }
 
-    fn state_mutation(&mut self, _mutation: StateMutation) -> Result<()> {
+    fn unchanged(&mut self, _refresh: Option<StateMutation>) -> Result<()> {
         // Preview does not persist validated stat proofs.
         Ok(())
     }
@@ -514,8 +514,11 @@ impl super::PlanSink for ExecutePlanSink<'_> {
         self.flush_if_full()
     }
 
-    fn state_mutation(&mut self, mutation: StateMutation) -> Result<()> {
-        self.pending.push_mutation(mutation);
+    fn unchanged(&mut self, refresh: Option<StateMutation>) -> Result<()> {
+        let Some(refresh) = refresh else {
+            return Ok(());
+        };
+        self.pending.push_mutation(refresh);
         self.flush_if_full()
     }
 }
@@ -760,7 +763,7 @@ mod tests {
                 preview.action(action.clone()).unwrap();
             }
             preview
-                .state_mutation(StateMutation::remove_exact(remove.path))
+                .unchanged(Some(StateMutation::remove_exact(remove.path)))
                 .unwrap();
             let preview = preview.finish().unwrap();
             assert!(preview.dry_run);
@@ -826,16 +829,16 @@ mod tests {
             let refresh =
                 StateMutation::remove_exact(GatPath::parse_canonical("absent.bin").unwrap());
             for _ in 0..BATCH_SIZE - 2 {
-                sink.state_mutation(refresh.clone()).unwrap();
+                sink.unchanged(Some(refresh.clone())).unwrap();
             }
             assert_eq!(sink.pending.len(), BATCH_SIZE - 2);
             if last_is_action {
-                sink.state_mutation(refresh).unwrap();
+                sink.unchanged(Some(refresh)).unwrap();
                 sink.action(SyncAction::materialize(first)).unwrap();
             } else {
                 sink.action(SyncAction::materialize(first)).unwrap();
                 assert!(materialized_row(&repo, "first.bin").is_none());
-                sink.state_mutation(refresh).unwrap();
+                sink.unchanged(Some(refresh)).unwrap();
             }
             assert_eq!(sink.pending.len(), 0);
             assert!(materialized_row(&repo, "first.bin").is_some());
