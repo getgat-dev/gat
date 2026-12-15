@@ -43,9 +43,8 @@ use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
 };
-use indicatif::{ProgressBar, ProgressStyle};
-use std::sync::Arc;
-use std::sync::Mutex;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// The only place a [`ProgressOperation`] variant's fixed label is
@@ -203,25 +202,23 @@ fn style_for(class: RenderClass) -> ProgressStyle {
     }
 }
 
-/// Redraw cadence enforced by indicatif's steady tick; updates never redraw.
+/// Spinner cadence. Determinate tasks redraw as their counters advance.
 const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The [`ActivityBackend`] for one logical task: its bar plus the operation
 /// that `set_activity` needs to recompose the label.
-#[derive(Clone)]
 struct TerminalTask {
     bar: ProgressBar,
     operation: ProgressOperation,
 }
 
 impl TerminalTask {
-    fn begin(spec: ProgressSpec) -> Self {
+    fn begin(spec: ProgressSpec, target: ProgressDrawTarget) -> Self {
         let class = classify(spec.unit(), spec.total());
         // The builder methods prepare state without drawing intermediate frames.
-        let bar =
-            ProgressBar::with_draw_target(spec.total(), indicatif::ProgressDrawTarget::stderr())
-                .with_style(style_for(class))
-                .with_message(compose_message(spec.operation(), None).into_text());
+        let bar = ProgressBar::with_draw_target(spec.total(), target)
+            .with_style(style_for(class))
+            .with_message(compose_message(spec.operation(), None).into_text());
         // Determinate bars redraw as they advance; spinners need a ticker.
         if !matches!(class, RenderClass::DeterminateItems(_)) {
             bar.enable_steady_tick(STEADY_TICK_INTERVAL);
@@ -255,40 +252,41 @@ impl ActivityBackend for TerminalTask {
 
 /// The terminal implementation. Commands run their progress tasks strictly
 /// sequentially, so each task gets one stderr `ProgressBar` and no
-/// `MultiProgress`. A registry of bars lets `finish_all` reach any still open
-/// after an early error; `begin` prunes finished bars so it stays bounded.
+/// `MultiProgress`. Weak references let `finish_all` reach live tasks
+/// without keeping finished bars and their ticker threads alive.
 #[derive(Default)]
 pub struct TerminalProgress {
-    active: Mutex<Vec<ProgressBar>>,
+    active: Mutex<Vec<Weak<TerminalTask>>>,
 }
 
 impl TerminalProgress {
-    /// Test-only introspection: how many bars the registry is currently
-    /// holding onto, *before* any pruning a subsequent `begin()` would
-    /// perform -- lets a test prove the registry stays bounded rather
-    /// than growing with the total number of tasks a command opens.
-    #[cfg(test)]
-    fn registry_len(&self) -> usize {
-        self.active.lock().unwrap().len()
+    fn begin_on(&self, spec: ProgressSpec, target: ProgressDrawTarget) -> ProgressTask {
+        // Even a TTY can be hidden by indicatif (for example TERM=dumb).
+        // Skip the ticker and let workers skip progress-only work too.
+        if target.is_hidden() {
+            return NoopProgress.begin(spec);
+        }
+        let task = Arc::new(TerminalTask::begin(spec, target));
+        let mut active = self.active.lock().unwrap();
+        active.retain(|entry| entry.upgrade().is_some_and(|task| !task.bar.is_finished()));
+        active.push(Arc::downgrade(&task));
+        drop(active);
+        ProgressTask::from_backend(task)
     }
 }
 
 impl ProgressReporter for TerminalProgress {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-        let task = TerminalTask::begin(spec);
-        let mut active = self.active.lock().unwrap();
-        active.retain(|bar| !bar.is_finished());
-        active.push(task.bar.clone());
-        drop(active);
-        ProgressTask::from_backend(Arc::new(task))
+        self.begin_on(spec, ProgressDrawTarget::stderr())
     }
 
     fn finish_all(&self) {
-        // `finish_and_clear` is idempotent (a task that already finished
-        // normally simply redraws its already-cleared state), so no
-        // bookkeeping is needed to skip bars that finished earlier.
-        for bar in self.active.lock().unwrap().drain(..) {
-            bar.finish_and_clear();
+        // Clearing the terminal can block. Release the registry first.
+        let active = std::mem::take(&mut *self.active.lock().unwrap());
+        for task in active.iter().filter_map(Weak::upgrade) {
+            if !task.bar.is_finished() {
+                task.finish();
+            }
         }
     }
 }
@@ -497,7 +495,6 @@ mod test_support {
 mod tests {
     use super::test_support::FakeTerminal;
     use super::*;
-    use indicatif::ProgressDrawTarget;
 
     const RENDER_CLASSES: [RenderClass; 3] = [
         RenderClass::Indeterminate,
@@ -677,29 +674,40 @@ mod tests {
     }
 
     #[test]
-    fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
-        // A command with many sequential phases (or a loop that begins a
-        // fresh short-lived task many times) must not leave the registry
-        // growing without bound: `begin()` prunes already-finished bars
-        // before registering the new one, so the registry never holds
-        // more than the handful of tasks that are genuinely still open
-        // at any instant -- never proportional to the total number of
-        // tasks ever begun over the command's lifetime.
+    fn hidden_targets_disable_worker_updates_and_task_registration() {
         let progress = TerminalProgress::default();
+        let task = progress.begin_on(
+            ProgressSpec::indeterminate(ProgressOperation::Hashing),
+            ProgressDrawTarget::hidden(),
+        );
+        assert!(!task.handle().is_enabled());
+        assert!(progress.active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
+        let progress = TerminalProgress::default();
+        let term = FakeTerminal::new(60);
+        let begin = || {
+            progress.begin_on(
+                ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, Some(2)),
+                ProgressDrawTarget::term_like(Box::new(term.clone())),
+            )
+        };
         for _ in 0..500 {
-            let task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Hashing));
+            let task = begin();
+            assert!(task.handle().is_enabled());
+            assert_eq!(progress.active.lock().unwrap().len(), 1);
             task.finish();
-            assert!(
-                progress.registry_len() <= 1,
-                "registry must prune finished bars, not accumulate them: {}",
-                progress.registry_len()
-            );
         }
-        // `finish_all` remains a harmless, idempotent safety net even
-        // after every task has already been finished individually.
+        // A task still in scope at the end of dispatch must be cleared too.
+        let task = begin();
+        task.inc(1);
+        assert!(!term.lines().is_empty());
         progress.finish_all();
         progress.finish_all();
-        assert_eq!(progress.registry_len(), 0);
+        assert!(term.lines().is_empty());
+        assert!(progress.active.lock().unwrap().is_empty());
     }
 
     /// Draw a real `indicatif::ProgressBar` (the actual renderer, not a

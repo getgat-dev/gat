@@ -10,10 +10,7 @@ use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_command::{PushCounts, PushOutcome, PushSkip, PushSkipReason};
-use gat_core::lexical_path::GatPath;
-use gat_core::name::MountName;
 use gat_core::oid::Oid;
-use std::collections::BTreeMap;
 
 pub(super) fn render_pushed(
     output: &mut Output<'_>,
@@ -21,11 +18,11 @@ pub(super) fn render_pushed(
 ) -> Result<(), WriteFailure> {
     let report = PushReport::new(outcome);
     let layout = output.layout(Stream::Stderr);
-    let total = report.destination_rows() + report.cache_skips() + report.mounts.len();
+    let total = report.destination_rows() + outcome.skipped.len() + outcome.excluded_mounts.len();
     let selection = layout.budget(total).take(total);
     // Keep an example of each problem group, even after a long list of remotes.
-    let reserve_mount = usize::from(!report.mounts.is_empty());
-    let reserve = reserve_mount + usize::from(report.cache_skips() > 0);
+    let reserve_mount = usize::from(!outcome.excluded_mounts.is_empty());
+    let reserve = reserve_mount + usize::from(!outcome.skipped.is_empty());
     let destinations = report
         .destination_rows()
         .min(selection.visible.saturating_sub(reserve));
@@ -52,11 +49,8 @@ pub(super) fn render_pushed(
             let paths = outcome
                 .skipped
                 .iter()
-                .filter_map(|skip| {
-                    (!matches!(skip.reason, PushSkipReason::MountOwned { .. }))
-                        .then_some(&skip.path)
-                })
-                .chain(report.mounts.keys().map(|(_, path)| *path));
+                .map(|skip| &skip.path)
+                .chain(outcome.excluded_mounts.values().map(|mount| &mount.target));
             let labels = outcome
                 .destinations
                 .keys()
@@ -67,7 +61,7 @@ pub(super) fn render_pushed(
             render_selected_rows(output, rows, Stream::Stderr, selection)?;
         }
     }
-    if report.cache_skips() > 0 {
+    if !outcome.skipped.is_empty() {
         ui::hints(
             output,
             Stream::Stderr,
@@ -96,38 +90,25 @@ pub(super) fn render_pushed(
 /// deduplicated by object, independently of the number of required copies.
 struct PushReport<'a> {
     outcome: &'a PushOutcome,
-    mounts: BTreeMap<(&'a MountName, &'a GatPath), usize>,
     missing: usize,
     corrupt: usize,
 }
 
 impl<'a> PushReport<'a> {
     fn new(outcome: &'a PushOutcome) -> Self {
-        let mut mounts = BTreeMap::new();
         let mut missing = 0;
         let mut corrupt = 0;
         for skip in &outcome.skipped {
             match &skip.reason {
-                PushSkipReason::MountOwned {
-                    owner_name,
-                    owner_target,
-                } => {
-                    *mounts.entry((owner_name, owner_target)).or_default() += 1;
-                }
                 PushSkipReason::CacheMissing { .. } => missing += 1,
                 PushSkipReason::CacheCorrupt { .. } => corrupt += 1,
             }
         }
         Self {
             outcome,
-            mounts,
             missing,
             corrupt,
         }
-    }
-
-    const fn cache_skips(&self) -> usize {
-        self.missing + self.corrupt
     }
 
     fn destination_rows(&self) -> usize {
@@ -151,7 +132,11 @@ impl<'a> PushReport<'a> {
                 "corrupt cache objects",
             ),
             (
-                self.outcome.skipped.len() - self.cache_skips(),
+                self.outcome
+                    .excluded_mounts
+                    .values()
+                    .map(|mount| mount.entries)
+                    .sum(),
                 "mount-owned lock entry excluded",
                 "mount-owned lock entries excluded",
             ),
@@ -225,14 +210,14 @@ impl<'a> PushReport<'a> {
             .outcome
             .skipped
             .iter()
-            .filter_map(move |skip| push_skip_row(skip, mode))
-            .take(problems);
-        let exclusions = self.mounts.iter().map(|((name, target), count)| {
+            .take(problems)
+            .map(move |skip| push_skip_row(skip, mode));
+        let exclusions = self.outcome.excluded_mounts.iter().map(|(name, mount)| {
             ListRow::with_metadata(
                 ListStatus::Neutral,
-                UserLine::gat_path(target),
+                UserLine::gat_path(&mount.target),
                 RowDetail::message(UserLine::compose([
-                    UserLine::counted(*count, "entry excluded", "entries excluded"),
+                    UserLine::counted(mount.entries, "entry excluded", "entries excluded"),
                     UserLine::authored(" by mount "),
                     UserLine::identifier(name.as_str()).inline(),
                 ])),
@@ -300,20 +285,19 @@ fn object_id(oid: &Oid, mode: DetailMode) -> UserLine {
     })
 }
 
-fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> Option<ListRow> {
+fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> ListRow {
     let (detail, oid) = match &skip.reason {
-        PushSkipReason::MountOwned { .. } => return None,
         PushSkipReason::CacheMissing { oid } => ("uncached · ", oid),
         PushSkipReason::CacheCorrupt { oid } => ("corrupt cache object · ", oid),
     };
-    Some(ListRow::with_metadata(
+    ListRow::with_metadata(
         ListStatus::Warning,
         UserLine::gat_path(&skip.path),
         RowDetail::message(UserLine::compose([
             UserLine::authored(detail),
             object_id(oid, mode),
         ])),
-    ))
+    )
 }
 
 pub(super) fn render_fetched(
@@ -445,16 +429,7 @@ mod tests {
     #[test]
     fn push_separates_mount_exclusions_from_incomplete_publication() {
         for failed in [false, true] {
-            let mut skipped: Vec<_> = ["vendor/a.bin", "vendor/b.bin"]
-                .into_iter()
-                .map(|path| PushSkip {
-                    path: GatPath::parse_canonical(path).unwrap(),
-                    reason: PushSkipReason::MountOwned {
-                        owner_name: "assets".into(),
-                        owner_target: GatPath::parse_canonical("vendor").unwrap(),
-                    },
-                })
-                .collect();
+            let mut skipped = Vec::new();
             if failed {
                 skipped.push(PushSkip {
                     path: GatPath::parse_canonical("data.bin").unwrap(),
@@ -464,6 +439,14 @@ mod tests {
                 });
             }
             let outcome = Outcome::Pushed(PushOutcome {
+                excluded_mounts: [(
+                    "assets".into(),
+                    gat_command::MountExclusion {
+                        target: GatPath::parse_canonical("vendor").unwrap(),
+                        entries: 2,
+                    },
+                )]
+                .into(),
                 scope: SelectionScope::Unrestricted,
                 total: usize::from(failed),
                 destinations: if failed {
@@ -506,6 +489,7 @@ mod tests {
     #[test]
     fn push_reports_each_remote_even_for_the_same_content() {
         let outcome = PushOutcome {
+            excluded_mounts: Default::default(),
             scope: SelectionScope::Unrestricted,
             total: 1,
             destinations: [
@@ -543,6 +527,7 @@ mod tests {
     fn large_push_keeps_publication_results_ahead_of_skipped_paths() {
         for remotes in [2, 24] {
             let outcome = PushOutcome {
+                excluded_mounts: Default::default(),
                 scope: SelectionScope::Unrestricted,
                 total: 25 + remotes - 1,
                 destinations: (0..remotes)
@@ -609,6 +594,7 @@ mod tests {
     fn missing_revisions_of_the_same_path_have_distinct_ids() {
         let ids = [Oid::from_bytes([1; 32]), Oid::from_bytes([2; 32])];
         let outcome = PushOutcome {
+            excluded_mounts: Default::default(),
             scope: SelectionScope::Unrestricted,
             total: 2,
             destinations: [(
@@ -782,6 +768,7 @@ mod tests {
             shallow: false,
         });
         let push = Outcome::Pushed(PushOutcome {
+            excluded_mounts: Default::default(),
             scope,
             total: missing.len(),
             destinations: [(

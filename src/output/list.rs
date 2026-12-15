@@ -118,11 +118,12 @@ pub(super) fn render_full_rows<'a>(
     output: &mut Output<'_>,
     stream: Stream,
     aligned_paths: impl Iterator<Item = &'a GatPath>,
-    other_labels: impl Iterator<Item = crate::presentation::UserLine>,
+    other_labels: impl Iterator<Item = UserLine>,
     rows: impl Iterator<Item = rows::ListRow>,
 ) -> Result<(), WriteFailure> {
-    for line in ui::full_lines(aligned_paths, other_labels, rows) {
-        output.line(stream, format_args!("{line}"))?;
+    let columns = ui::FullColumns::measure(aligned_paths, other_labels);
+    for row in rows {
+        columns.row(output, stream, &row)?;
     }
     Ok(())
 }
@@ -142,13 +143,16 @@ pub(super) fn render_paths(
         paths.len() >= selection.visible,
         "visible paths must be retained for the renderer"
     );
-    let visible = selection.visible.min(paths.len());
-    let rows = paths[..visible]
+    if layout.detail_mode() == DetailMode::Full {
+        let columns = ui::FullColumns::default();
+        for path in paths {
+            columns.path(output, stream, status, path, None)?;
+        }
+        return Ok(());
+    }
+    let rows = paths
         .iter()
         .map(|path| rows::ListRow::new(status, path.into()));
-    if layout.detail_mode() == DetailMode::Full {
-        return render_full_paths(output, stream, std::iter::empty(), rows);
-    }
     render_selected_rows(output, rows, stream, selection)
 }
 
@@ -235,6 +239,30 @@ mod tests {
             assert_eq!(projected, layout.budget(1000).take(1000).visible);
             assert!(unused.is_empty());
         }
+    }
+
+    #[test]
+    fn full_path_alignment_does_not_project_unwritten_rows() {
+        let path = GatPath::parse_canonical("file.bin").unwrap();
+        let mut projected = 0;
+        let rows = (0..100).map(|_| {
+            projected += 1;
+            rows::ListRow::with_metadata(
+                rows::ListStatus::Success,
+                UserLine::gat_path(&path),
+                RowDetail::authored("cached"),
+            )
+        });
+        let mut destination = &mut [][..];
+        let error = render_full_paths(
+            &mut Output::new(&mut destination, &mut Vec::new()),
+            Stream::Stdout,
+            std::iter::once(&path),
+            rows,
+        )
+        .unwrap_err();
+        assert_eq!(error.stream, Stream::Stdout);
+        assert_eq!(projected, 1);
     }
 
     #[test]

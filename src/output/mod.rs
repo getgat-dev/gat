@@ -15,6 +15,7 @@ pub mod progress;
 mod records;
 pub mod render;
 mod rows;
+pub(crate) mod sync_summary;
 mod system;
 mod terminal;
 pub mod usage;

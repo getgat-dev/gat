@@ -13,8 +13,6 @@ mod sync;
 mod tracked;
 mod transfer;
 
-pub(crate) use sync::{change_summary, interrupted_changes};
-
 use crate::app::Outcome;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
@@ -226,6 +224,7 @@ mod tests {
                 ),
                 (
                     Outcome::Pushed(gat_command::PushOutcome {
+                        excluded_mounts: Default::default(),
                         destinations: [(
                             "origin".into(),
                             gat_command::PushCounts {

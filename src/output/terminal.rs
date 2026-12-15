@@ -421,7 +421,8 @@ struct RowColumns {
 }
 
 const STATUS_PREFIX_COLUMNS: usize = 3;
-const COLUMN_GAP: usize = 2;
+const COLUMN_SEPARATOR: &str = "  ";
+const COLUMN_GAP: usize = COLUMN_SEPARATOR.len();
 
 /// Whether the label can stand on its own without any shortening.
 pub(super) fn label_fits(columns: Option<usize>, label: &UserLine) -> bool {
@@ -587,10 +588,11 @@ impl RowColumns {
             {
                 let indent = (STATUS_PREFIX_COLUMNS + COLUMN_GAP).min(width - 2);
                 line.push('\n');
-                line.push_str(&" ".repeat(indent));
+                line.extend(std::iter::repeat_n(' ', indent));
                 append_wrapped(&mut line, detail, width, indent);
             } else {
-                line.push_str(&" ".repeat(self.label.saturating_sub(label.width()) + COLUMN_GAP));
+                let gap = self.label.saturating_sub(label.width()) + COLUMN_GAP;
+                line.extend(std::iter::repeat_n(' ', gap));
                 line.push_str(detail.as_str());
             }
         }
@@ -662,31 +664,87 @@ pub(super) fn list_items<'a>(
     items.map(move |item| layout.render(&item))
 }
 
-/// Full reports have no width cap. Only labels with details participate
-/// in alignment, so measure their escaped widths without retaining rows.
-pub(super) fn full_lines<'a>(
-    aligned_paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
-    other_labels: impl Iterator<Item = UserLine>,
-    rows: impl Iterator<Item = super::rows::ListRow>,
-) -> impl Iterator<Item = String> {
-    let layout = RowColumns {
-        total: None,
-        label: aligned_paths
-            .map(|path| crate::presentation::display_identity(path.as_str()).width())
-            .chain(other_labels.map(|label| label.as_str().width()))
+/// Full rows need only a shared label width. Write directly to the
+/// destination without constructing a new padded string for every row.
+#[derive(Default)]
+pub(super) struct FullColumns {
+    padding: String,
+}
+
+impl FullColumns {
+    // Approved labels have no controls. Both passes can count printable
+    // ASCII by byte, reserving Unicode measurement for non-ASCII labels.
+    fn width(label: &str) -> usize {
+        if label.is_ascii() {
+            label.len()
+        } else {
+            label.width()
+        }
+    }
+
+    pub(super) fn measure<'a>(
+        paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
+        labels: impl Iterator<Item = UserLine>,
+    ) -> Self {
+        let label = paths
+            .map(|path| Self::width(&crate::presentation::display_identity(path.as_str())))
+            .chain(labels.map(|label| Self::width(label.as_str())))
             .max()
-            .unwrap_or(0),
-        collisions: Default::default(),
-    };
-    rows.map(move |row| {
-        layout
-            .render(&ListItem {
-                status: row.status(),
-                path: row.path(),
-                metadata: row.metadata(super::layout::DetailMode::Full),
-            })
-            .text
-    })
+            .unwrap_or(0);
+        Self {
+            padding: " ".repeat(label),
+        }
+    }
+
+    pub(super) fn row(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        row: &super::rows::ListRow,
+    ) -> Result<(), WriteFailure> {
+        self.write(
+            output,
+            stream,
+            row.status(),
+            row.path().as_str(),
+            row.metadata(super::layout::DetailMode::Full),
+        )
+    }
+
+    /// Borrow ordinary path labels. Only identities requiring quoting allocate.
+    pub(super) fn path(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        status: Status,
+        path: &gat_core::lexical_path::GatPath,
+        detail: Option<&UserLine>,
+    ) -> Result<(), WriteFailure> {
+        let label = crate::presentation::display_identity(path.as_str());
+        self.write(output, stream, status, &label, detail)
+    }
+
+    fn write(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        status: Status,
+        label: &str,
+        detail: Option<&UserLine>,
+    ) -> Result<(), WriteFailure> {
+        let marker = status.styled();
+        if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
+            let padding = self.padding.get(Self::width(label)..).unwrap_or_default();
+            output.line(
+                stream,
+                format_args!(
+                    "{marker}{COLUMN_SEPARATOR}{label}{padding}{COLUMN_SEPARATOR}{detail}"
+                ),
+            )
+        } else {
+            output.line(stream, format_args!("{marker}{COLUMN_SEPARATOR}{label}"))
+        }
+    }
 }
 
 /// Align field values within a block; stack labels on narrow terminals.
@@ -1222,20 +1280,6 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(plain(&only), "A  short  new");
-    }
-
-    #[test]
-    fn full_path_alignment_does_not_project_unwritten_rows() {
-        let path = gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap();
-        let projected = std::cell::Cell::new(0);
-        let rows = (0..100).map(|_| {
-            projected.set(projected.get() + 1);
-            crate::output::rows::ListRow::new(Status::Success, UserLine::gat_path(&path))
-        });
-        let mut lines = super::full_lines(std::iter::empty(), std::iter::empty(), rows);
-        assert_eq!(projected.get(), 0);
-        assert!(lines.next().is_some());
-        assert_eq!(projected.get(), 1);
     }
 
     #[test]

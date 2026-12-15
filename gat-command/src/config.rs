@@ -75,12 +75,10 @@ pub enum ConfigScalarValue {
 
 pub use gat_core::settings::SettingSource as ConfigSource;
 
+/// Reads describe the effective value. A write reports the submitted change
+/// and the higher-priority source, if any, that still supplies the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigOutcome {
-    Masked {
-        change: Box<Self>,
-        source: ConfigSource,
-    },
     Value {
         key: SettingKey,
         value: ConfigScalarValue,
@@ -91,6 +89,15 @@ pub enum ConfigOutcome {
         values: Vec<String>,
         source: ConfigSource,
     },
+    Changed {
+        change: ConfigChange,
+        masked_by: Option<ConfigSource>,
+    },
+}
+
+/// One confirmed edit to a single configuration scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
     Set {
         key: SettingKey,
         value: ConfigScalarValue,
@@ -154,53 +161,62 @@ pub fn config(
     observe: &dyn Fn(Surface<'_>),
 ) -> Result<ConfigOutcome> {
     use gat_core::settings::SettingChange;
-    observe(Surface::SettingKey(request.key.as_str()));
-    validate_action(request.key, &request.action)?;
-    let key = request.key;
-    let (value, source) = match &request.action {
-        ConfigAction::Get => repo.read_setting(key)?,
+    let ConfigRequest { key, action, scope } = request;
+    observe(Surface::SettingKey(key.as_str()));
+    validate_action(key, &action)?;
+    let observe_value = |value: &SettingPresentation| {
+        if let SettingPresentation::Scalar(ConfigScalarValue::IngestStrategy(strategy)) = value {
+            observe(Surface::ConfigValue {
+                key: key.as_str(),
+                value: strategy.as_str(),
+            });
+        }
+    };
+    let (change, source) = match action {
+        ConfigAction::Get => {
+            let (value, source) = repo.read_setting(key)?;
+            let presentation = present_assignment(&value, true);
+            observe_value(&presentation);
+            return Ok(match presentation {
+                SettingPresentation::Scalar(value) => ConfigOutcome::Value { key, value, source },
+                SettingPresentation::List(values) => ConfigOutcome::Values {
+                    key,
+                    values,
+                    source,
+                },
+            });
+        }
         ConfigAction::Set(values) => {
-            let value = key.parse_values(values)?;
-            let source = repo.change_setting(request.scope, SettingChange::Set(value.clone()))?;
-            (value, source)
+            let value = key.parse_values(&values)?;
+            let presentation = present_assignment(&value, false);
+            let source = repo.change_setting(scope, SettingChange::Set(value))?;
+            observe_value(&presentation);
+            let change = match presentation {
+                SettingPresentation::Scalar(value) => ConfigChange::Set { key, value },
+                SettingPresentation::List(values) => ConfigChange::SetList { key, values },
+            };
+            (change, source)
         }
         ConfigAction::Clear => {
             let value = key
                 .parse_values(&[])
                 .map_err(|source| ConfigError::ClearAlwaysInvalid { key, source })?;
-            let source = repo.change_setting(request.scope, SettingChange::Set(value))?;
-            return Ok(masked(
-                ConfigOutcome::Cleared { key },
-                source,
-                request.scope,
-            ));
+            let source = repo.change_setting(scope, SettingChange::Set(value))?;
+            (ConfigChange::Cleared { key }, source)
         }
         ConfigAction::Unset => {
-            let source = repo.change_setting(request.scope, SettingChange::Unset(key))?;
-            return Ok(masked(ConfigOutcome::Unset { key }, source, request.scope));
+            let source = repo.change_setting(scope, SettingChange::Unset(key))?;
+            (ConfigChange::Unset { key }, source)
         }
     };
-    if let gat_core::settings::SettingAssignment::CacheIngestStrategy(strategy) = &value {
-        observe(Surface::ConfigValue {
-            key: key.as_str(),
-            value: strategy.as_str(),
-        });
-    }
-    let get = request.action == ConfigAction::Get;
-    let outcome = match present_assignment(value, get) {
-        SettingPresentation::Scalar(value) if get => ConfigOutcome::Value { key, value, source },
-        SettingPresentation::Scalar(value) => ConfigOutcome::Set { key, value },
-        SettingPresentation::List(values) if get => ConfigOutcome::Values {
-            key,
-            values,
-            source,
-        },
-        SettingPresentation::List(values) => ConfigOutcome::SetList { key, values },
+    let masked = match source {
+        ConfigSource::Environment(_) => true,
+        ConfigSource::Scope(active) => active.precedence() > scope.precedence(),
+        ConfigSource::Default => false,
     };
-    Ok(if get {
-        outcome
-    } else {
-        masked(outcome, source, request.scope)
+    Ok(ConfigOutcome::Changed {
+        change,
+        masked_by: masked.then_some(source),
     })
 }
 
@@ -209,7 +225,7 @@ enum SettingPresentation {
     List(Vec<String>),
 }
 fn present_assignment(
-    value: gat_core::settings::SettingAssignment,
+    value: &gat_core::settings::SettingAssignment,
     resolved: bool,
 ) -> SettingPresentation {
     use SettingPresentation::{List, Scalar};
@@ -218,16 +234,16 @@ fn present_assignment(
         A::CacheLocation(value) if resolved => {
             Scalar(ConfigScalarValue::Path(value.as_path().to_path_buf()))
         }
-        A::CacheLocation(value) => Scalar(ConfigScalarValue::CacheLocation(value)),
+        A::CacheLocation(value) => Scalar(ConfigScalarValue::CacheLocation(value.clone())),
         A::CacheMaterializationStrategy(value) => {
             List(value.modes().iter().map(ToString::to_string).collect())
         }
-        A::CacheIngestStrategy(value) => Scalar(ConfigScalarValue::IngestStrategy(value)),
+        A::CacheIngestStrategy(value) => Scalar(ConfigScalarValue::IngestStrategy(*value)),
         A::SyncTrustState(value)
         | A::SyncAutoFetch(value)
         | A::SyncAutoRepair(value)
-        | A::GitManageGitignore(value) => Scalar(ConfigScalarValue::Boolean(value)),
-        A::LockShardLevels(value) => Scalar(ConfigScalarValue::ShardLevels(value)),
+        | A::GitManageGitignore(value) => Scalar(ConfigScalarValue::Boolean(*value)),
+        A::LockShardLevels(value) => Scalar(ConfigScalarValue::ShardLevels(*value)),
         A::GitIgnorePatterns(value) => List(value.iter().map(|v| v.as_str().to_owned()).collect()),
         A::NetworkReadinessTimeout(value)
         | A::NetworkOperationTimeout(value)
@@ -251,22 +267,6 @@ const fn validate_action(key: SettingKey, action: &ConfigAction) -> Result<()> {
             Err(ConfigError::EmptyListNotAllowed { key })
         }
         _ => Ok(()),
-    }
-}
-
-fn masked(change: ConfigOutcome, source: ConfigSource, scope: ConfigScope) -> ConfigOutcome {
-    let higher = match source {
-        ConfigSource::Environment(_) => true,
-        ConfigSource::Scope(active) => active.precedence() > scope.precedence(),
-        ConfigSource::Default => false,
-    };
-    if higher {
-        ConfigOutcome::Masked {
-            change: Box::new(change),
-            source,
-        }
-    } else {
-        change
     }
 }
 

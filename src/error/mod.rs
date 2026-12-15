@@ -628,15 +628,16 @@ impl UserProblem {
     }
 
     /// Approved summary text for inspection. Renderers use
-    /// the internal `summary_line` accessor to retain prose and identity boundaries.
+    /// the internal `into_summary_line` accessor to retain prose and identity boundaries.
     #[must_use]
     pub const fn summary(&self) -> &str {
         self.summary.as_str()
     }
 
-    /// Approved summary, retaining identity boundaries for composition and layout.
-    pub(crate) const fn summary_line(&self) -> &UserLine {
-        &self.summary
+    /// Move the approved summary into a report without copying the text
+    /// or transferring the technical source into the presentation layer.
+    pub(crate) fn into_summary_line(self) -> UserLine {
+        self.summary
     }
 
     /// Test-only accessor for the hidden technical source; it never
@@ -649,7 +650,7 @@ impl UserProblem {
 
 impl std::fmt::Display for UserProblem {
     /// Displays only the approved summary, never its retained technical source.
-    /// Human output composes `summary_line()` instead to preserve layout metadata.
+    /// Human output composes `into_summary_line()` instead to preserve layout metadata.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.summary.as_str())
     }

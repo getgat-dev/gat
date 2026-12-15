@@ -178,6 +178,23 @@ fn broken_output_pipes_preserve_success_and_failure_exit_codes() {
 }
 
 #[test]
+fn closed_status_pipe_skips_the_post_report_integration_hint() {
+    let repo = test_support::TestRepo::empty_git_repo();
+    repo.write("data.bin", "data");
+    assert_ok(&gat(repo.path(), &["add", "data.bin"]), "add before init");
+    let status = || output_command(repo.path(), &["status"]);
+    let normal = status().output().unwrap();
+    assert_ok(&normal, "status before init");
+    assert!(stderr(&normal).contains("Git integration is not set up"));
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = status().stdout(writer).output().unwrap();
+    assert_ok(&closed, "status with closed stdout");
+    assert!(closed.stderr.is_empty(), "{}", stderr(&closed));
+}
+
+#[test]
 fn redirected_help_uses_the_same_width_regardless_of_shell_columns() {
     let dir = tempfile::tempdir().unwrap();
     for (args, code) in [

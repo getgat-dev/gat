@@ -426,9 +426,9 @@ fn unrecoverable_lock_guidance() -> UserLine {
 fn candidate_problem_line(outcome: CandidateOutcome) -> UserLine {
     match outcome {
         CandidateOutcome::Valid { .. } => UserLine::authored("valid"),
-        CandidateOutcome::Invalid(reason) => problem::candidate_invalid_problem(reason)
-            .summary_line()
-            .clone(),
+        CandidateOutcome::Invalid(reason) => {
+            problem::candidate_invalid_problem(reason).into_summary_line()
+        }
     }
 }
 

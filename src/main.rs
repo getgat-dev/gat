@@ -10,7 +10,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
-    let mut stderr = anstream::AutoStream::auto(std::io::stderr());
+    // Output flushes stderr after each line. Batch its formatting fragments
+    // into the same write, including the status marker and column padding.
+    let mut stderr = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stderr()));
     // Records are data: they bypass the ANSI-stripping presentation stream.
     let mut records = std::io::stdout();
     let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
@@ -18,6 +20,7 @@ fn main() -> ExitCode {
     // `Output` flushed every completed rendering pass; bytes still buffered
     // belong to a failed write, which dropping the buffer would retry.
     drop(stdout.into_parts());
+    drop(stderr.into_parts());
     code
 }
 
@@ -199,10 +202,14 @@ fn run_command(
     output_result(output::notices::emit(output, &context.lifecycle))?;
     let outcome = result?;
     let code = app::exit_code(&outcome);
-    output_result(output::render::render(output, outcome))?;
-    // Probed only after success: the command itself may have created the lock.
-    if code == 0 && offers_integration_hint && context.repo.git_integration_missing() {
-        output_result(output::notices::integration_hint(output))?;
-    }
+    // The command itself may have created the lock. Only probe Git once the
+    // report has reached its reader, before treating a closed pipe as success.
+    let rendered = output::render::render(output, outcome).and_then(|()| {
+        if code == 0 && offers_integration_hint && context.repo.git_integration_missing() {
+            output::notices::integration_hint(output)?;
+        }
+        Ok(())
+    });
+    output_result(rendered)?;
     Ok(code)
 }

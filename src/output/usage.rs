@@ -32,6 +32,7 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
             | ErrorKind::DisplayVersion
     );
     let rendered = usage_error(error, width).render();
+    let reset = anstyle::Reset.to_string();
     for (index, line) in rendered.ansi().to_string().lines().enumerate() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
@@ -51,14 +52,19 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
             && let Some((label, message)) = line.split_once(' ')
             && strip_str(label).eq(["error:"])
         {
-            terminal::error_summary(output, styled_words(message))?;
-        } else if !diagnostic && width < super::layout::MIN_TWO_COLUMN_WIDTH {
-            narrow_help(output, stream, line, width)?;
-        } else if diagnostic && visible_width(line) > width {
+            terminal::error_summary(output, styled_words(message, &reset))?;
+        } else if (diagnostic && visible_width(line) > width)
+            || (!diagnostic && width < super::layout::MIN_TWO_COLUMN_WIDTH)
+        {
             let body = line.trim_start();
-            let indent = &line[..line.len() - body.len()];
-            let continuation = if indent.is_empty() { "  " } else { "    " };
-            for placed in flow::measured_lines(indent, continuation, styled_words(body), width) {
+            let prefix = &line[..line.len() - body.len()];
+            let (indent, continuation) = if diagnostic {
+                (prefix, if prefix.is_empty() { "  " } else { "    " })
+            } else {
+                help_indents(prefix.len(), body)
+            };
+            let words = styled_words(body, &reset);
+            for placed in flow::measured_lines(indent, continuation, words, width) {
                 output.line(stream, format_args!("{placed}"))?;
             }
         } else {
@@ -68,16 +74,10 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
     output.flush_stdout()
 }
 
-/// Keep command names, arguments and descriptions visually distinct without
-/// spending half a narrow screen on Clap's default ten-column indentation.
-fn narrow_help(
-    output: &mut Output<'_>,
-    stream: Stream,
-    line: &str,
-    width: usize,
-) -> Result<(), WriteFailure> {
-    let body = line.trim_start();
-    let indent = match line.len() - body.len() {
+/// Leave room for descriptions on small screens by shrinking Clap's
+/// default indentation. Keep hanging indents for bullets.
+fn help_indents(spaces: usize, body: &str) -> (&'static str, &'static str) {
+    let indent = match spaces {
         0 => "",
         1..=6 => "  ",
         _ => "    ",
@@ -87,10 +87,7 @@ fn narrow_help(
     } else {
         indent
     };
-    for placed in flow::measured_lines(indent, continuation, styled_words(body), width) {
-        output.line(stream, format_args!("{placed}"))?;
-    }
-    Ok(())
+    (indent, continuation)
 }
 
 fn visible_width(text: &str) -> usize {
@@ -100,8 +97,7 @@ fn visible_width(text: &str) -> usize {
 /// Clap styles each rejected value and suggested replacement as one span.
 /// Keep spaces inside those spans, even in a quoted argument that itself
 /// contains quotes. Only Clap can produce escapes after `usage_error`.
-fn styled_words(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
-    let reset = anstyle::Reset.to_string();
+fn styled_words<'a>(mut text: &'a str, reset: &'a str) -> impl Iterator<Item = (&'a str, usize)> {
     std::iter::from_fn(move || {
         if text.is_empty() {
             return None;
@@ -114,7 +110,7 @@ fn styled_words(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
                 text = rest.trim_start_matches(' ');
                 return Some((word, visible_width(word)));
             }
-            let Some((_, after)) = rest.split_once(&reset) else {
+            let Some((_, after)) = rest.split_once(reset) else {
                 break;
             };
             rest = after;

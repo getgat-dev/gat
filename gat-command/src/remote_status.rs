@@ -14,14 +14,15 @@ use gat_engine::{
     RemotePresenceObligation, RemoteSessionError, Repository, ResolvedRemote, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRemoteObject {
     pub object: SelectedObject,
     pub remote_name: RemoteName,
     pub route: Option<RouteName>,
-    /// A push with this selection would skip the representative path.
+    /// A push with this selection skips every path requiring this copy
+    /// of the object at this destination, including the representative.
     pub requires_mount_scope: bool,
 }
 
@@ -79,8 +80,8 @@ pub fn remote_status(
 /// the crate.
 ///
 /// # Panics
-/// Never in practice: a failed check ends the walk before another object
-/// could be admitted.
+/// Only if a failed check admits another object or an unregistered copy
+/// retires. Each copy is registered before its sole presence check.
 pub fn remote_status_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: TransferRequest,
@@ -111,7 +112,8 @@ pub fn remote_status_with_desired_operation(
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
     let mut routes = TransferRoutes::new(request.remote.as_ref());
-    let mut seen = HashSet::<(RemoteId, Oid)>::new();
+    let mut push_scope = selection::PushScope::new(&selection, routing.policy);
+    let mut mount_only = HashMap::<(RemoteId, Oid), bool>::new();
     // Obligations retire in selection order, so `missing` is ordered.
     let mut absent = Vec::<StatusObligation>::new();
     let mut retired = |obligation: StatusObligation, present: bool| {
@@ -125,8 +127,23 @@ pub fn remote_status_with_desired_operation(
             routing.remotes_catalog,
             &object.representative_path,
         )?;
-        if !seen.insert((remote.id(), object.oid)) {
-            return Ok(());
+        // Keep the first path and route for display, but any eligible path
+        // lets a broad push satisfy the same destination and object.
+        let mut excluded = || {
+            push_scope
+                .excluded_by(&object.representative_path)
+                .is_some()
+        };
+        match mount_only.entry((remote.id(), object.oid)) {
+            Entry::Occupied(mut copy) => {
+                if *copy.get() && !excluded() {
+                    copy.insert(false);
+                }
+                return Ok(());
+            }
+            Entry::Vacant(copy) => {
+                copy.insert(excluded());
+            }
         }
         let admitting = check.take().expect("a failed check ends the walk");
         check = Some(admitting.check(StatusObligation { object, remote }, &mut retired)?);
@@ -150,13 +167,11 @@ pub fn remote_status_with_desired_operation(
     let operation = transfers.operation();
     let catalog = operation.remotes_catalog();
     let policy = operation.policy();
-    let allow_mount_owned = selection::allows_mount_push(&selection, policy);
     let missing = absent
         .into_iter()
         .map(|StatusObligation { object, remote }| {
             Ok(MissingRemoteObject {
-                requires_mount_scope: !allow_mount_owned
-                    && policy.owner_for_path(&object.representative_path).is_some(),
+                requires_mount_scope: mount_only[&(remote.id(), object.oid)],
                 object,
                 remote_name: catalog.remote_name(remote.id())?,
                 route: policy.route_name(&remote)?.cloned(),
@@ -166,7 +181,7 @@ pub fn remote_status_with_desired_operation(
 
     Ok(RemoteStatusOutcome {
         scope,
-        checked: seen.len(),
+        checked: mount_only.len(),
         missing,
         shallow,
     })

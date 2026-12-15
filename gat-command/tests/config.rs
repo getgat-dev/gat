@@ -1,5 +1,7 @@
-use gat_command::ConfigSource;
-use gat_command::{ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue};
+use gat_command::{
+    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
+    ConfigSource,
+};
 use gat_core::config::{ConfigScope, IngestStrategy, MaterializationMode};
 use gat_core::config_keys::{ConfigResource, SettingKey};
 use gat_core::lifecycle::Surface;
@@ -141,13 +143,16 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
     .unwrap();
     assert_eq!(
         set,
-        ConfigOutcome::SetList {
-            key: SettingKey::CacheMaterializationStrategy,
-            values: vec![
-                "reflink".to_string(),
-                "hardlink".to_string(),
-                "copy".to_string()
-            ],
+        ConfigOutcome::Changed {
+            change: ConfigChange::SetList {
+                key: SettingKey::CacheMaterializationStrategy,
+                values: vec![
+                    "reflink".to_string(),
+                    "hardlink".to_string(),
+                    "copy".to_string()
+                ],
+            },
+            masked_by: None,
         }
     );
     assert_eq!(
@@ -271,9 +276,12 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
                 )
             )
             .unwrap(),
-            ConfigOutcome::Set {
-                key: SettingKey::CacheIngestStrategy,
-                value: ConfigScalarValue::IngestStrategy(expected),
+            ConfigOutcome::Changed {
+                change: ConfigChange::Set {
+                    key: SettingKey::CacheIngestStrategy,
+                    value: ConfigScalarValue::IngestStrategy(expected),
+                },
+                masked_by: None,
             }
         );
     }
@@ -304,9 +312,12 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
     .unwrap();
     assert!(matches!(
         outcome,
-        ConfigOutcome::Set {
-            key: SettingKey::CacheLocation,
-            value: ConfigScalarValue::CacheLocation(ref value),
+        ConfigOutcome::Changed {
+            change: ConfigChange::Set {
+                key: SettingKey::CacheLocation,
+                value: ConfigScalarValue::CacheLocation(ref value),
+            },
+            masked_by: None,
         } if value.as_path() == std::path::Path::new("shared-cache")
     ));
 
@@ -345,9 +356,12 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
                 request(key, ConfigAction::Set(vec!["true".to_string()]))
             )
             .unwrap(),
-            ConfigOutcome::Set {
-                key,
-                value: ConfigScalarValue::Boolean(true),
+            ConfigOutcome::Changed {
+                change: ConfigChange::Set {
+                    key,
+                    value: ConfigScalarValue::Boolean(true),
+                },
+                masked_by: None,
             }
         );
         assert!(matches!(
@@ -426,6 +440,53 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
 }
 
 #[test]
+fn list_edits_report_the_written_change_and_any_higher_priority_source() {
+    let (_temp, repo) = repository();
+    let key = SettingKey::GitIgnorePatterns;
+    let local = Some(ConfigSource::Scope(ConfigScope::Local));
+    for (scope, action, change, masked_by) in [
+        (
+            ConfigScope::Local,
+            ConfigAction::Clear,
+            ConfigChange::Cleared { key },
+            None,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Set(vec!["*.bin".into()]),
+            ConfigChange::SetList {
+                key,
+                values: vec!["*.bin".into()],
+            },
+            local,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Clear,
+            ConfigChange::Cleared { key },
+            local,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Unset,
+            ConfigChange::Unset { key },
+            local,
+        ),
+        (
+            ConfigScope::Local,
+            ConfigAction::Unset,
+            ConfigChange::Unset { key },
+            None,
+        ),
+    ] {
+        assert_eq!(
+            config(&repo, scoped_request(key, action, scope)).unwrap(),
+            ConfigOutcome::Changed { change, masked_by }
+        );
+    }
+}
+
+#[test]
 fn ignore_patterns_preserve_commas() {
     let (temp, repo) = repository();
     let values = vec![
@@ -442,9 +503,12 @@ fn ignore_patterns_preserve_commas() {
     .unwrap();
     assert_eq!(
         outcome,
-        ConfigOutcome::SetList {
-            key: SettingKey::GitIgnorePatterns,
-            values: values.clone(),
+        ConfigOutcome::Changed {
+            change: ConfigChange::SetList {
+                key: SettingKey::GitIgnorePatterns,
+                values: values.clone(),
+            },
+            masked_by: None,
         }
     );
     assert_eq!(

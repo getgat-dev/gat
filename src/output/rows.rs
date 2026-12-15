@@ -100,7 +100,7 @@ impl RowDetail {
             annotation: None,
             rendered: UserLine::compose([
                 prefix,
-                problem.summary_line().clone(),
+                problem.into_summary_line(),
                 UserLine::authored(suffix),
             ]),
         }
@@ -109,7 +109,7 @@ impl RowDetail {
 
 impl From<UserProblem> for RowDetail {
     fn from(problem: UserProblem) -> Self {
-        Self::message(problem.summary_line().clone())
+        Self::message(problem.into_summary_line())
     }
 }
 

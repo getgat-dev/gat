@@ -63,10 +63,12 @@ pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
 /// Quote escaped controls too, so a newline differs from a literal \n.
 /// Measurement and rendering must agree about the escaped width.
 pub(crate) fn display_identity(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.is_empty()
-        || text.starts_with('"')
-        || text.trim() != text
-        || text.chars().any(needs_escape)
+    let needs_escaping = if text.is_ascii() {
+        text.as_bytes().iter().any(u8::is_ascii_control)
+    } else {
+        text.chars().any(needs_escape)
+    };
+    if text.is_empty() || text.starts_with('"') || text.trim().len() != text.len() || needs_escaping
     {
         quoted(text).into()
     } else {
@@ -148,7 +150,7 @@ impl UserLine {
         if text.contains('`') {
             return Self::quoted(text);
         }
-        Self::compose([Self::authored("`"), self, Self::authored("`")]).unbroken()
+        Self(LineStorage::Identity(format!("`{text}`").into()))
     }
 
     /// Concatenates already-approved values; composition approves nothing new.
@@ -186,14 +188,7 @@ impl UserLine {
         command: &'static str,
         scope: gat_core::config::ConfigScope,
     ) -> Self {
-        Self::compose([
-            Self::authored("`"),
-            Self::authored(command),
-            Self::authored(" --"),
-            Self::authored(scope.as_str()),
-            Self::authored("`"),
-        ])
-        .unbroken()
+        Self::raw(format!("`{command} --{}`", scope.as_str()))
     }
 
     /// "Run `command`" then `suffix`: a hint naming a command to run.

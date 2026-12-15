@@ -2,7 +2,7 @@
 //! detail blocks, and change confirmations sharing one report shape.
 
 use super::count_line;
-use crate::output::list::render_selected_rows;
+use crate::output::list::{render_full_rows, render_selected_rows};
 use crate::output::rows;
 use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
@@ -81,12 +81,56 @@ enum ListAdvice {
     },
 }
 
+/// Names carry everything needed for priority and alignment. Keep expensive
+/// details (URL redaction, pattern quoting) out of those passes.
+enum ResourceLabel<'a> {
+    Plain(&'a str),
+    Default(&'a str),
+    Warning(&'a str),
+}
+
+impl<'a> ResourceLabel<'a> {
+    const fn selectable(name: &'a str, is_default: bool) -> Self {
+        if is_default {
+            Self::Default(name)
+        } else {
+            Self::Plain(name)
+        }
+    }
+
+    fn full(&self) -> UserLine {
+        match self {
+            Self::Plain(name) | Self::Warning(name) => UserLine::quoted(name),
+            Self::Default(name) => {
+                UserLine::compose([UserLine::quoted(name), UserLine::authored(" [default]")])
+            }
+        }
+    }
+
+    fn row(&self, mut detail: UserLine, columns: Option<usize>) -> rows::ListRow {
+        let mut label = self.full();
+        // A long URL can stack independently of the default it describes.
+        // Move the marker to the detail only if the name would lose space.
+        if let Self::Default(name) = self
+            && !ui::label_fits(columns, &label)
+        {
+            label = UserLine::quoted(name);
+            detail = UserLine::compose([UserLine::authored("[default] · "), detail]);
+        }
+        let status = match self {
+            Self::Warning(_) => rows::ListStatus::Warning,
+            _ => rows::ListStatus::Neutral,
+        };
+        rows::ListRow::with_metadata(status, label, RowDetail::message(detail))
+    }
+}
+
 fn resource_list<T>(
     output: &mut Output<'_>,
     label: &'static str,
     records: &[T],
-    priority: impl Fn(&T) -> bool,
-    project: impl FnMut(&T) -> rows::ListRow,
+    identify: impl Fn(&T) -> ResourceLabel<'_>,
+    mut detail: impl FnMut(&T) -> UserLine,
     fallback: Option<rows::ListRow>,
     advice: ListAdvice,
 ) -> Result<(), WriteFailure> {
@@ -110,21 +154,33 @@ fn resource_list<T>(
     }
     if total > 0 {
         output.section(Stream::Stdout);
-        let selection = output.layout(Stream::Stdout).budget(total).take(total);
-        // Keep the fallback and important definitions visible in abbreviated
-        // lists. Preserve the original order when every record fits.
-        let abbreviated = selection.omitted > 0;
-        let first = |record: &&T| abbreviated && priority(record);
-        let ordered = records
-            .iter()
-            .filter(first)
-            .chain(records.iter().filter(|row| !first(row)));
-        render_selected_rows(
-            output,
-            fallback.into_iter().chain(ordered.map(project)),
-            Stream::Stdout,
-            selection,
-        )?;
+        let layout = output.layout(Stream::Stdout);
+        let project = |record: &T| identify(record).row(detail(record), layout.columns());
+        if layout.columns().is_none() {
+            let labels = fallback
+                .as_ref()
+                .map(|row| row.path().clone())
+                .into_iter()
+                .chain(records.iter().map(|record| identify(record).full()));
+            let rows = fallback.into_iter().chain(records.iter().map(project));
+            render_full_rows(output, Stream::Stdout, std::iter::empty(), labels, rows)?;
+        } else {
+            let selection = layout.budget(total).take(total);
+            // Only truncated lists need a priority pass.
+            let abbreviated = selection.omitted > 0;
+            let first = |record: &&T| !matches!(identify(record), ResourceLabel::Plain(_));
+            let priority = if abbreviated { records } else { &[] };
+            let ordered = priority
+                .iter()
+                .filter(first)
+                .chain(records.iter().filter(|row| !abbreviated || !first(row)));
+            render_selected_rows(
+                output,
+                fallback.into_iter().chain(ordered.map(project)),
+                Stream::Stdout,
+                selection,
+            )?;
+        }
     }
     match advice {
         ListAdvice::Warning { hints, .. } => ui::hints(output, Stream::Stdout, &hints),
@@ -183,26 +239,6 @@ fn default_advice<Name: AsRef<str>>(
             hints: vec![unset_default_hint(unset, missing.chosen_in)],
         },
     }
-}
-
-fn resource_row(
-    name: &str,
-    is_default: bool,
-    mut detail: UserLine,
-    columns: Option<usize>,
-) -> rows::ListRow {
-    let mut label = UserLine::quoted(name);
-    if is_default {
-        // A long URL can stack independently of the default it describes.
-        // Move the marker to the detail only if the name would lose space.
-        let marked = UserLine::compose([label.clone(), UserLine::authored(" [default]")]);
-        if ui::label_fits(columns, &marked) {
-            label = marked;
-        } else {
-            detail = UserLine::compose([UserLine::authored("[default] · "), detail]);
-        }
-    }
-    rows::ListRow::with_metadata(rows::ListStatus::Neutral, label, RowDetail::message(detail))
 }
 
 /// A change is confirmed on stderr. The report on stdout describes the
@@ -363,20 +399,13 @@ pub(super) fn render_selection(
             records,
             undefined_default,
         } => {
-            let columns = output.layout(Stream::Stdout).columns();
+            let full = output.layout(Stream::Stdout).columns().is_none();
             resource_list(
                 output,
                 "Selections",
                 records,
-                |record| record.is_default,
-                |record| {
-                    resource_row(
-                        record.name.as_str(),
-                        record.is_default,
-                        selection_summary(record, columns.is_none()),
-                        columns,
-                    )
-                },
+                |record| ResourceLabel::selectable(record.name.as_str(), record.is_default),
+                |record| selection_summary(record, full),
                 None,
                 default_advice(
                     undefined_default.as_ref(),
@@ -517,20 +546,14 @@ pub(super) fn render_remote(
             records,
             undefined_default,
         } => {
-            let columns = output.layout(Stream::Stdout).columns();
             resource_list(
                 output,
                 "Remotes",
                 records,
-                |record| record.is_default,
+                |record| ResourceLabel::selectable(record.name.as_str(), record.is_default),
                 |record| {
                     let display_url = crate::redaction::render_remote_template(&record.url);
-                    resource_row(
-                        record.name.as_str(),
-                        record.is_default,
-                        UserLine::redacted_url(&display_url),
-                        columns,
-                    )
+                    UserLine::redacted_url(&display_url)
                 },
                 None,
                 default_advice(
@@ -586,7 +609,7 @@ pub(super) fn render_mount(
             output,
             "Mounts",
             records,
-            |_| false,
+            |record| ResourceLabel::Plain(record.name.as_str()),
             |record| {
                 let mut parts = vec![
                     UserLine::gat_path(&record.target),
@@ -599,11 +622,7 @@ pub(super) fn render_mount(
                     parts.push(UserLine::authored(" @ "));
                     parts.push(UserLine::identifier(rev.as_str()));
                 }
-                rows::ListRow::with_metadata(
-                    rows::ListStatus::Neutral,
-                    UserLine::quoted(record.name.as_str()),
-                    RowDetail::message(UserLine::compose(parts)),
-                )
+                UserLine::compose(parts)
             },
             None,
             ListAdvice::WhenEmpty("gat mount add <name> <url> <target>"),
@@ -947,8 +966,14 @@ pub(super) fn render_route(
                 output,
                 "Routes",
                 routes,
-                |route| !route.remote_defined,
-                route_row,
+                |route| {
+                    if route.remote_defined {
+                        ResourceLabel::Plain(route.name.as_str())
+                    } else {
+                        ResourceLabel::Warning(route.name.as_str())
+                    }
+                },
+                route_detail,
                 Some(fallback),
                 advice,
             )?;
@@ -984,7 +1009,7 @@ pub(super) fn render_route(
     Ok(())
 }
 
-fn route_row(route: &gat_command::RouteRecord) -> rows::ListRow {
+fn route_detail(route: &gat_command::RouteRecord) -> UserLine {
     let mut detail = vec![
         UserLine::gat_path(&route.path),
         UserLine::authored(" → "),
@@ -996,15 +1021,7 @@ fn route_row(route: &gat_command::RouteRecord) -> rows::ListRow {
             scope_line(route.scope),
         ]);
     }
-    rows::ListRow::with_metadata(
-        if route.remote_defined {
-            rows::ListStatus::Neutral
-        } else {
-            rows::ListStatus::Warning
-        },
-        UserLine::quoted(route.name.as_str()),
-        RowDetail::message(UserLine::compose(detail)),
-    )
+    UserLine::compose(detail)
 }
 
 fn route_recovery(scope: ConfigScope) -> UserLine {
@@ -1168,6 +1185,14 @@ mod tests {
                 text.find("item-00").unwrap() < text.find("item-20").unwrap(),
                 full
             );
+            assert!(
+                text.contains("   \"item-00\"            All tracked paths\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("   \"item-20\" [default]  All tracked paths\n"),
+                "{text}"
+            );
         }
     }
 
@@ -1237,14 +1262,12 @@ mod tests {
             crate::output::OutputLayout::bounded(40),
             crate::output::OutputLayout::default(),
         );
-        resource_list(
+        render_route(
             &mut output,
-            "Routes",
-            &[] as &[rows::ListRow],
-            |_| false,
-            Clone::clone,
-            None,
-            ListAdvice::WhenEmpty("gat route add <name> <remote> <path>"),
+            &gat_command::RouteOutcome::List {
+                routes: Vec::new(),
+                default_remote: None,
+            },
         )
         .unwrap();
         let rendered = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
@@ -1315,21 +1338,24 @@ mod tests {
 
     #[test]
     fn empty_resource_hint_follows_fallback_rows_and_configured_lists_omit_it() {
-        let rows = [rows::ListRow::with_metadata(
-            rows::ListStatus::Neutral,
-            UserLine::authored("*"),
-            RowDetail::authored("no default remote"),
-        )];
         for configured in [0, 1] {
             let mut stdout = Vec::new();
-            resource_list(
+            let routes = vec![
+                gat_command::RouteRecord {
+                    name: "test".into(),
+                    path: GatPath::parse_canonical("data").unwrap(),
+                    remote: "origin".into(),
+                    remote_defined: true,
+                    scope: ConfigScope::Project,
+                };
+                configured
+            ];
+            render_route(
                 &mut Output::new(&mut stdout, &mut Vec::new()),
-                "Routes",
-                &rows[..configured],
-                |_| false,
-                Clone::clone,
-                Some(rows[0].clone()),
-                ListAdvice::WhenEmpty("gat route add <name> <remote> <path>"),
+                &gat_command::RouteOutcome::List {
+                    routes,
+                    default_remote: None,
+                },
             )
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();
@@ -1337,7 +1363,7 @@ mod tests {
                 assert!(!styled.contains("\x1b[2mhint: Run"));
                 assert_eq!(
                     crate::output::strip_ansi(&styled),
-                    "✓ Routes: none configured\n\n   *  no default remote\n\nhint: Run `gat route add <name> <remote> <path>`.\n"
+                    "✓ Routes: none configured\n\n   *  No default remote\n\nhint: Run `gat route add <name> <remote> <path>`.\n"
                 );
             } else {
                 assert!(!styled.contains("hint:"));
@@ -1349,15 +1375,12 @@ mod tests {
     fn resource_lists_project_only_visible_rows() {
         for (full, expected) in [(false, 18), (true, 25)] {
             let mut projected = 0;
-            let rows: Vec<_> = (0..25).collect();
-            let project = |&index: &i32| {
-                projected += 1;
-                rows::ListRow::new(
-                    rows::ListStatus::Neutral,
-                    UserLine::number(i64::from(index)),
-                )
-            };
-            let fallback = rows::ListRow::new(rows::ListStatus::Neutral, UserLine::authored("*"));
+            let records: Vec<_> = (0..25).map(|id| format!("route-{id}")).collect();
+            let fallback = rows::ListRow::with_metadata(
+                rows::ListStatus::Neutral,
+                UserLine::authored("*"),
+                RowDetail::authored("origin"),
+            );
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
@@ -1365,9 +1388,12 @@ mod tests {
             resource_list(
                 &mut output,
                 "Routes",
-                &rows,
-                |_| false,
-                project,
+                &records,
+                |name| ResourceLabel::Plain(name),
+                |_| {
+                    projected += 1;
+                    UserLine::authored("origin")
+                },
                 Some(fallback),
                 ListAdvice::WhenEmpty("gat route add"),
             )
@@ -1376,8 +1402,36 @@ mod tests {
             let rendered = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
             assert!(rendered.contains("25 configured"));
             assert_eq!(rendered.contains("7 more rows"), !full);
-            assert!(rendered.contains("   *"));
+            assert!(rendered.contains("   *           origin\n"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn full_resource_lists_stop_building_details_after_a_failed_row_write() {
+        // The heading fits, but the first row exceeds the writer's capacity.
+        let mut bytes = [0; 256];
+        let mut stdout = &mut bytes[..];
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut stderr);
+        output.set_full_output(true);
+        let long = "x".repeat(512);
+        let mut projected = 0;
+        let error = resource_list(
+            &mut output,
+            "Remotes",
+            &["first", "second", "third"],
+            |name| ResourceLabel::Plain(name),
+            |_| {
+                projected += 1;
+                UserLine::identifier(&long)
+            },
+            None,
+            ListAdvice::WhenEmpty("gat remote add"),
+        )
+        .unwrap_err();
+        assert_eq!(error.stream, Stream::Stdout);
+        assert_eq!(error.source.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(projected, 1);
     }
 
     #[test]

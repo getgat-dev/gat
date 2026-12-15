@@ -2,8 +2,9 @@
 
 use super::resource::resource_heading;
 use super::{render_scope_note, selection_scope_note};
+use crate::output::layout::DetailMode;
 use crate::output::list::{
-    render_full_paths, render_full_rows, render_paths, render_projected_rows, render_selected_rows,
+    render_full_rows, render_paths, render_projected_rows, render_selected_rows,
 };
 use crate::output::records::render_records;
 use crate::output::rows;
@@ -196,18 +197,14 @@ pub(super) fn render_status(
         }
         gat_command::StatusOutcome::WorkingTree { scope, rows } => (*scope, rows),
     };
-    let mut changes = 0_usize;
-    let mut missing = 0_usize;
-    let mut first_uncached = None;
-    for row in rows {
-        if !matches!(row.change, gat_command::StatusChange::Unchanged { .. }) {
-            changes += 1;
-        }
-        if row.change.cache_presence() == Some(gat_command::CachePresence::Missing) {
-            missing += 1;
-            first_uncached.get_or_insert(row);
-        }
-    }
+    let layout = output.layout(Stream::Stdout);
+    let selection = (layout.detail_mode() == DetailMode::Compact)
+        .then(|| layout.budget(rows.len()).take(rows.len()));
+    let StatusSummary {
+        changes,
+        missing,
+        preview,
+    } = summarize_status(rows, selection.as_ref().map_or(0, |s| s.visible));
     let status = if missing > 0 {
         rows::ListStatus::Warning
     } else if changes > 0 {
@@ -242,8 +239,13 @@ pub(super) fn render_status(
     if !rows.is_empty() {
         output.section(Stream::Stdout);
     }
-    if (changes > 0 || missing > 0) && output.layout(Stream::Stdout).columns().is_some() {
-        render_prioritized_status(output, rows, first_uncached)?;
+    if let Some(selection) = selection {
+        render_selected_rows(
+            output,
+            preview.into_iter().map(|row| status_row(row).project()),
+            Stream::Stdout,
+            selection,
+        )?;
     } else {
         render_tracked_rows(output, rows.iter().map(status_row))?;
     }
@@ -262,46 +264,68 @@ pub(super) fn render_status(
     Ok(())
 }
 
-fn render_prioritized_status(
-    output: &mut Output<'_>,
-    rows: &[gat_command::StatusRow],
-    first_uncached: Option<&gat_command::StatusRow>,
-) -> Result<(), WriteFailure> {
+struct StatusSummary<'a> {
+    changes: usize,
+    missing: usize,
+    preview: Vec<&'a gat_command::StatusRow>,
+}
+
+/// Count the whole inventory once. Retain at most a preview of each priority
+/// in path order, and no extra rows at all for a full report.
+fn summarize_status(rows: &[gat_command::StatusRow], limit: usize) -> StatusSummary<'_> {
     use gat_command::{CachePresence, StatusChange};
 
-    let layout = output.layout(Stream::Stdout);
-    // Preserve path order within each priority. Only the visible prefix is
-    // projected, without allocating or sorting a second inventory.
-    let changed = rows
-        .iter()
-        .filter(|row| !matches!(row.change, StatusChange::Unchanged { .. }));
-    let unchanged = |cache| {
-        rows.iter().filter(move |row| {
-            matches!(row.change, StatusChange::Unchanged { cache: actual, .. } if actual == cache)
-        })
-    };
-    let selection = layout.budget(rows.len()).take(rows.len());
-    let mut visible: Vec<_> = changed
-        .chain(unchanged(CachePresence::Missing))
-        .chain(unchanged(CachePresence::Present))
-        .take(selection.visible)
-        .collect();
-    // A long run of cached changes must not hide every path responsible
-    // for the warning. Keep the last preview slot for the first such path.
-    if let Some(uncached) = first_uncached
-        && !visible
+    let mut changes = 0;
+    let mut missing = 0;
+    let mut first_uncached = None;
+    let mut preview = Vec::new();
+    let mut uncached = Vec::new();
+    for row in rows {
+        let absent = row.change.cache_presence() == Some(CachePresence::Missing);
+        if absent {
+            missing += 1;
+            first_uncached.get_or_insert(row);
+        }
+        if !matches!(row.change, StatusChange::Unchanged { .. }) {
+            changes += 1;
+            if preview.len() < limit {
+                preview.push(row);
+            }
+        } else if absent && uncached.len() < limit {
+            uncached.push(row);
+        }
+    }
+    // If ordinary inventory rows are needed, they must come from the
+    // first `limit` paths. Never scan the whole inventory again.
+    let ordinary = rows.iter().take(limit).filter(|row| {
+        matches!(
+            row.change,
+            StatusChange::Unchanged {
+                cache: CachePresence::Present,
+                ..
+            }
+        )
+    });
+    preview.extend(
+        uncached
+            .into_iter()
+            .chain(ordinary)
+            .take(limit - preview.len()),
+    );
+    // A long run of cached changes must not hide the warning's cause.
+    if let Some(first) = first_uncached
+        && !preview
             .iter()
             .any(|row| row.change.cache_presence() == Some(CachePresence::Missing))
-        && let Some(last) = visible.last_mut()
+        && let Some(last) = preview.last_mut()
     {
-        *last = uncached;
+        *last = first;
     }
-    render_selected_rows(
-        output,
-        visible.into_iter().map(|row| status_row(row).project()),
-        Stream::Stdout,
-        selection,
-    )
+    StatusSummary {
+        changes,
+        missing,
+        preview,
+    }
 }
 
 struct TrackedRow<'a> {
@@ -312,9 +336,13 @@ struct TrackedRow<'a> {
 }
 
 impl TrackedRow<'_> {
+    fn metadata(&self) -> UserLine {
+        with_mount_metadata(UserLine::authored(self.detail), self.mount)
+    }
+
     fn project(self) -> rows::ListRow {
         let path = UserLine::gat_path(self.path);
-        let metadata = with_mount_metadata(UserLine::authored(self.detail), self.mount);
+        let metadata = self.metadata();
         rows::ListRow::with_metadata(self.status, path, RowDetail::message(metadata))
     }
 }
@@ -326,12 +354,19 @@ fn render_tracked_rows<'a>(
     if output.layout(Stream::Stdout).columns().is_some() {
         return render_projected_rows(output, rows, Stream::Stdout, TrackedRow::project);
     }
-    render_full_paths(
-        output,
-        Stream::Stdout,
-        rows.clone().map(|row| row.path),
-        rows.map(TrackedRow::project),
-    )
+    let columns = ui::FullColumns::measure(rows.clone().map(|row| row.path), std::iter::empty());
+    // Adjacent paths often share the same mount and change. Keep one
+    // formatted detail, even for reports spanning many different mounts.
+    let mut previous = None;
+    for row in rows {
+        let key = (row.detail, row.mount);
+        let detail = match &previous {
+            Some((prior, detail)) if *prior == key => detail,
+            _ => &previous.insert((key, row.metadata())).1,
+        };
+        columns.path(output, Stream::Stdout, row.status, row.path, Some(detail))?;
+    }
+    Ok(())
 }
 
 const fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
@@ -880,6 +915,43 @@ mod tests {
             assert!(text.contains(label));
             assert!(stderr.is_empty());
         }
+    }
+
+    #[test]
+    fn full_status_distinguishes_adjacent_mounts_and_changes() {
+        use gat_command::{SelectionScope, StatusChange, StatusRow};
+        let rows = [
+            ("a/1", Some("a"), StatusChange::Removed),
+            ("a/2", Some("a"), StatusChange::Removed),
+            ("b/3", Some("b"), StatusChange::Removed),
+            (
+                "b/4",
+                Some("b"),
+                StatusChange::Modified {
+                    oid: gat_core::oid::Oid::from_bytes([0; 32]),
+                    cache: gat_command::CachePresence::Present,
+                },
+            ),
+            ("c/5", None, StatusChange::Removed),
+        ]
+        .into_iter()
+        .map(|(path, mount, change)| StatusRow {
+            path: GatPath::parse_canonical(path).unwrap(),
+            mount: mount.map(Into::into),
+            change,
+        })
+        .collect();
+        let text = status_text(rows, SelectionScope::Unrestricted, 80, true);
+        assert!(
+            text.ends_with(concat!(
+                "D  a/1  removed (mount a)\n",
+                "D  a/2  removed (mount a)\n",
+                "D  b/3  removed (mount b)\n",
+                "M  b/4  changed, cached (mount b)\n",
+                "D  c/5  removed\n",
+            )),
+            "{text}"
+        );
     }
 
     #[test]

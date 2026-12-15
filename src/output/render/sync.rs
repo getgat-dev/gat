@@ -5,6 +5,7 @@ use crate::error::map::problem;
 use crate::output::layout::DetailMode;
 use crate::output::list::{render_full_paths, render_selected_rows};
 use crate::output::rows::{ListRow, ListStatus, RowDetail};
+use crate::output::sync_summary::change_summary;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
@@ -119,112 +120,6 @@ fn recovery_command(outcome: &SyncOutcome) -> Option<UserLine> {
     })
 }
 
-/// Used by both normal reports and fetch failures after local work has run.
-/// Every count names its unit: a single cache object can serve many paths.
-pub(crate) fn change_summary(outcome: &SyncOutcome) -> UserLine {
-    let sync = &outcome.outcome;
-    let mut parts = Vec::new();
-    for (count, singular, plural) in [
-        (sync.conflicts.len(), "conflict", "conflicts"),
-        (sync.obstructed.len(), "obstructed path", "obstructed paths"),
-        (
-            sync.missing.len(),
-            "path missing cached content",
-            "paths missing cached content",
-        ),
-        (
-            sync.corrupted.len(),
-            "path with corrupted cache data",
-            "paths with corrupted cache data",
-        ),
-        (
-            outcome.repair_failures.len(),
-            "failed path repair",
-            "failed path repairs",
-        ),
-    ] {
-        if count > 0 {
-            parts.push(UserLine::counted(count, singular, plural));
-        }
-    }
-    append_changes(&mut parts, outcome);
-    if parts.is_empty() {
-        UserLine::authored("no changes")
-    } else {
-        UserLine::join(parts, ", ")
-    }
-}
-
-/// An interrupted fetch has no final check of the unresolved paths. Keep
-/// confirmed work, omitting stale findings and unexecuted plans.
-pub(crate) fn interrupted_changes(outcome: &SyncOutcome) -> Option<UserLine> {
-    let mut parts = Vec::new();
-    if outcome.outcome.dry_run {
-        // The preliminary rematerialization pass only planned the file changes.
-        append_confirmed_changes(&mut parts, outcome);
-    } else {
-        append_changes(&mut parts, outcome);
-    }
-    (!parts.is_empty()).then(|| UserLine::join(parts, ", "))
-}
-
-fn append_changes(parts: &mut Vec<UserLine>, outcome: &SyncOutcome) {
-    let sync = &outcome.outcome;
-    for (count, preview, applied) in [
-        (sync.materialized, "would restore ", "restored "),
-        (sync.replaced, "would replace ", "replaced "),
-        (sync.rematerialized, "would recreate ", "recreated "),
-        (sync.removed, "would remove ", "removed "),
-    ] {
-        if count > 0 {
-            parts.push(UserLine::compose([
-                UserLine::authored(if sync.dry_run { preview } else { applied }),
-                UserLine::counted(count, "file", "files"),
-            ]));
-        }
-    }
-    if let Some(gitignore) = sync.gitignore
-        && gitignore.changed
-    {
-        parts.push(UserLine::compose([
-            UserLine::authored(if sync.dry_run {
-                "would update .gitignore ("
-            } else {
-                "updated .gitignore ("
-            }),
-            UserLine::counted(gitignore.count, "rule", "rules"),
-            UserLine::authored(")"),
-        ]));
-    }
-    append_confirmed_changes(parts, outcome);
-}
-
-fn append_confirmed_changes(parts: &mut Vec<UserLine>, outcome: &SyncOutcome) {
-    if outcome.fetched > 0 {
-        parts.push(UserLine::compose([
-            UserLine::authored("fetched "),
-            UserLine::counted(outcome.fetched, "object", "objects"),
-        ]));
-    }
-    if outcome.repaired > 0 {
-        parts.push(UserLine::compose([
-            UserLine::authored("repaired cache content for "),
-            UserLine::counted(outcome.repaired, "path", "paths"),
-        ]));
-    }
-    if let Some(levels) = outcome.reshaped {
-        let levels = usize::from(levels.get());
-        parts.push(if levels == 0 {
-            UserLine::authored("reshaped gat.lock into a flat file")
-        } else {
-            UserLine::compose([
-                UserLine::authored("reshaped gat.lock into "),
-                UserLine::counted(levels, "shard level", "shard levels"),
-            ])
-        });
-    }
-}
-
 fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(), WriteFailure> {
     let sync = &outcome.outcome;
     let mut conflicts = sync.conflicts.iter().map(|path| {
@@ -251,36 +146,34 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
             RowDetail::authored(detail),
         )
     });
-    let mut missing = sync.missing.iter().map(|(path, oid)| {
-        ListRow::with_metadata(
-            ListStatus::Warning,
-            UserLine::gat_path(path),
-            RowDetail::message(UserLine::compose([
-                UserLine::authored("missing cache object "),
+    let mode = output.layout(Stream::Stderr).detail_mode();
+    let cache_row = |path, oid, compact, full| {
+        let detail = match mode {
+            DetailMode::Compact => RowDetail::authored(compact),
+            DetailMode::Full => RowDetail::message(UserLine::compose([
+                UserLine::authored(full),
                 UserLine::oid_value(oid),
-            ]))
-            .with_annotation("uncached"),
-        )
-    });
+            ])),
+        };
+        ListRow::with_metadata(ListStatus::Warning, UserLine::gat_path(path), detail)
+    };
+    let mut missing = sync
+        .missing
+        .iter()
+        .map(|(path, oid)| cache_row(path, oid, "uncached", "missing cache object "));
     let mut repairs = outcome.repair_failures.iter().map(|failure| {
-        let problem = problem::repair_problem(failure.error.clone());
-        let annotation = UserLine::compose([
-            UserLine::authored("repair failed: "),
-            problem.summary_line().clone(),
-        ]);
+        let prefix = match mode {
+            DetailMode::Compact => UserLine::authored("repair failed: "),
+            DetailMode::Full => UserLine::compose([
+                UserLine::authored("repair failed for "),
+                UserLine::oid_value(&failure.oid),
+                UserLine::authored(": "),
+            ]),
+        };
         ListRow::with_metadata(
             ListStatus::Warning,
             UserLine::gat_path(&failure.path),
-            RowDetail::composed(
-                UserLine::compose([
-                    UserLine::authored("repair failed for "),
-                    UserLine::oid_value(&failure.oid),
-                    UserLine::authored(": "),
-                ]),
-                problem,
-                "",
-            )
-            .with_annotation(annotation),
+            RowDetail::composed(prefix, problem::repair_problem(failure.error.clone()), ""),
         )
     });
     // The failed attempts usually account for all remaining corruption. A
@@ -295,17 +188,9 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
     } else {
         &sync.corrupted[..]
     };
-    let mut corrupt = corrupted.iter().map(|(path, oid)| {
-        ListRow::with_metadata(
-            ListStatus::Warning,
-            UserLine::gat_path(path),
-            RowDetail::message(UserLine::compose([
-                UserLine::authored("corrupt cache object "),
-                UserLine::oid_value(oid),
-            ]))
-            .with_annotation("corrupt cache object"),
-        )
-    });
+    let mut corrupt = corrupted
+        .iter()
+        .map(|(path, oid)| cache_row(path, oid, "corrupt cache object", "corrupt cache object "));
     let paths = sync
         .conflicts
         .iter()
@@ -415,6 +300,35 @@ mod tests {
     }
 
     #[test]
+    fn only_full_cache_details_encode_object_ids() {
+        use gat_core::oid::test_support::take_to_hex_calls;
+        let mut result = report();
+        let oid = Oid::from_bytes([7; 32]);
+        result
+            .outcome
+            .missing
+            .push((GatPath::parse_canonical("missing").unwrap(), oid));
+        result
+            .outcome
+            .corrupted
+            .push((GatPath::parse_canonical("corrupt").unwrap(), oid));
+        result.repair_failures.push(gat_command::RepairFailure {
+            path: GatPath::parse_canonical("failed").unwrap(),
+            oid,
+            error: std::sync::Arc::new(gat_command::RepairError::DataPlane(
+                gat_engine::ReceiveError::Cancelled,
+            )),
+        });
+        for full in [false, true] {
+            let _ = take_to_hex_calls();
+            let rendered = text(&result, "Sync", 80, full);
+            assert_eq!(take_to_hex_calls(), if full { 3 } else { 0 });
+            assert!(rendered.contains("repair failed"));
+            assert_eq!(rendered.contains(&oid.to_hex()), full);
+        }
+    }
+
+    #[test]
     fn heading_failure_prevents_projection() {
         struct RejectWrites;
         impl std::io::Write for RejectWrites {
@@ -476,13 +390,17 @@ mod tests {
 
     #[test]
     fn interrupted_planning_reports_only_confirmed_effects() {
+        use crate::output::sync_summary::confirmed_changes;
+
         let mut result = report();
         result.outcome.dry_run = true;
         result.outcome.rematerialized = 3;
-        assert!(interrupted_changes(&result).is_none());
+        assert!(confirmed_changes(&result.confirmed_effects()).is_none());
         result.fetched = 1;
         assert_eq!(
-            interrupted_changes(&result).unwrap().as_str(),
+            confirmed_changes(&result.confirmed_effects())
+                .unwrap()
+                .as_str(),
             "fetched 1 object"
         );
     }
