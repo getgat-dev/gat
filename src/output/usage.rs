@@ -31,18 +31,27 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             | ErrorKind::DisplayVersion
     );
-    let rendered = usage_error(error, width).render();
+    // Clap renders help while parsing, but formats diagnostic literals like
+    // `--help` on demand. Give those the same style as the reflowed synopsis.
+    let (error, styles) = if diagnostic {
+        let styles = terminal::diagnostic_styles();
+        let command = clap::Command::default().styles(styles.clone());
+        (usage_error(error, width).with_cmd(&command), styles)
+    } else {
+        (error, terminal::help_styles())
+    };
+    let rendered = error.render();
     let reset = anstyle::Reset.to_string();
     for (index, line) in rendered.ansi().to_string().lines().enumerate() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
-        // their boundaries, before applying the common help palette.
+        // their boundaries, then apply the destination's style.
         if line.contains("Usage:") {
             let plain: String = strip_str(line).collect();
             if let Some(synopsis) = plain.strip_prefix("Usage: ") {
                 let arguments =
                     UserLine::join(synopsis.split_whitespace().map(UserLine::identifier), " ");
-                terminal::usage(output, stream, &arguments)?;
+                terminal::usage(output, stream, &arguments, &styles)?;
                 continue;
             }
         }
@@ -204,7 +213,41 @@ fn required_options(value: &str, width: usize) -> Option<String> {
 mod tests {
     use super::*;
     use crate::cli::Cli;
+    use crate::output::{OutputLayout, rendered, strip_ansi};
+    use anstyle::{AnsiColor, Style};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn argument_diagnostic_uses_bold_for_guidance_and_red_only_for_the_error() {
+        let error = Cli::try_parse_from(["gat", "status", "--deph"])
+            .err()
+            .unwrap();
+        let text = rendered(Stream::Stderr, OutputLayout::bounded(100), |output| {
+            render(output, error)
+        });
+        let red = AnsiColor::Red.on_default();
+        let label = red.bold();
+        let bold = Style::new().bold();
+        let body = text
+            .strip_prefix(&format!("{red}✗{red:#} {label}error:{label:#} "))
+            .unwrap();
+        for element in [
+            "--deph",
+            "tip:",
+            "--depth",
+            "gat status --depth <DEPTH>",
+            "--help",
+        ] {
+            assert!(
+                body.contains(&format!("{bold}{element}{bold:#}")),
+                "{text:?}"
+            );
+        }
+        let plain = body
+            .replace(&bold.to_string(), "")
+            .replace(&anstyle::Reset.to_string(), "");
+        assert_eq!(plain, strip_ansi(body));
+    }
 
     #[test]
     fn narrow_help_preserves_all_words_and_fits_the_destination() {
@@ -220,16 +263,11 @@ mod tests {
                 let error = for_width(Cli::command(), width)
                     .try_get_matches_from(std::iter::once("gat").chain(args.iter().copied()))
                     .unwrap_err();
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                let mut output = Output::new(&mut stdout, &mut stderr);
-                output.set_layouts(
-                    super::super::OutputLayout::bounded(width),
-                    Default::default(),
-                );
-                render(&mut output, error).unwrap();
-                assert!(stderr.is_empty());
-                super::super::strip_ansi(&String::from_utf8(stdout).unwrap())
+                strip_ansi(&rendered(
+                    Stream::Stdout,
+                    OutputLayout::bounded(width),
+                    |output| render(output, error),
+                ))
             };
             let wide = render_at(100);
             for width in [20, 28, 39, 40] {
@@ -260,16 +298,11 @@ mod tests {
                 let error = Cli::try_parse_from(std::iter::once("gat").chain(args.iter().copied()))
                     .err()
                     .unwrap();
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                let mut output = Output::new(&mut stdout, &mut stderr);
-                output.set_layouts(
-                    Default::default(),
-                    super::super::OutputLayout::bounded(width),
-                );
-                render(&mut output, error).unwrap();
-                assert!(stdout.is_empty());
-                super::super::strip_ansi(&String::from_utf8(stderr).unwrap())
+                strip_ansi(&rendered(
+                    Stream::Stderr,
+                    OutputLayout::bounded(width),
+                    |output| render(output, error),
+                ))
             };
             let wide = render_at(100);
             for width in [20, 28, 39, 40, 60, 80] {
@@ -326,8 +359,8 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
-            let narrow = super::super::OutputLayout::bounded(39);
-            let wide = super::super::OutputLayout::bounded(100);
+            let narrow = OutputLayout::bounded(39);
+            let wide = OutputLayout::bounded(100);
             if help {
                 output.set_layouts(narrow, wide);
             } else {
@@ -340,11 +373,25 @@ mod tests {
                 (stderr, stdout)
             };
             assert!(other.is_empty());
-            let text = super::super::strip_ansi(&String::from_utf8(destination).unwrap());
-            let usage = text
+            let text = String::from_utf8(destination).unwrap();
+            let styled_usage = text
                 .split("\n\n")
-                .find(|block| block.starts_with("Usage:"))
+                .find(|block| strip_ansi(block).starts_with("Usage:"))
                 .unwrap();
+            let command = if help {
+                AnsiColor::Cyan.on_default()
+            } else {
+                Style::new().bold()
+            };
+            for line in styled_usage.lines() {
+                let plain = strip_ansi(line);
+                let arguments = plain.strip_prefix("Usage: ").unwrap_or(&plain);
+                assert!(
+                    line.ends_with(&format!("{command}{arguments}{command:#}")),
+                    "{line:?}"
+                );
+            }
+            let usage = strip_ansi(styled_usage);
             assert!(usage.lines().count() > 1, "{text}");
             assert!(usage.lines().all(|line| line.width() <= 39));
             assert_eq!(

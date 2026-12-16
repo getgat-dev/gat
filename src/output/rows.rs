@@ -4,28 +4,26 @@ use super::layout::DetailMode;
 use crate::error::UserProblem;
 use crate::presentation::UserLine;
 
-/// Semantic status for one row in a rendered list: each state
-/// maps to one short symbol and one semantic color, so meaning survives
-/// with color stripped -- the symbols alone must remain unambiguous.
+/// Semantic status for one list row. Each marker must be legible without color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListStatus {
     /// Unmarked inventory or policy exclusion with an explicit label.
     Neutral,
-    /// → cyan: about to happen / in progress.
+    /// About to happen or in progress.
     Pending,
-    /// ✓ green: a healthy/complete state.
+    /// A healthy or complete state.
     Success,
-    /// ! yellow: needs attention but is not a hard error.
+    /// A nonfatal problem that needs attention.
     Warning,
-    /// ✗ red: a hard error or invalid state.
+    /// A hard error or invalid state.
     Error,
-    /// A green: a newly added item.
+    /// A newly added item.
     Added,
-    /// M yellow: a changed item.
+    /// A changed item.
     Modified,
-    /// D red: a removed item.
+    /// A removed item.
     Deleted,
-    /// ! red: needs attention before proceeding.
+    /// A conflict that must be resolved before proceeding.
     Conflict,
 }
 

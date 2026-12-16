@@ -12,9 +12,9 @@
 //! symbol/word that reads fine with color stripped -- never rely on color
 //! alone.
 //!
-//! Palette: bold headings and field labels, cyan actions and help literals,
-//! green success, yellow warnings, red errors. Only optional context is
-//! muted. Decisions, identities and guidance keep the terminal foreground.
+//! Bold emphasizes headings, labels and diagnostic arguments. Standalone
+//! help uses cyan, success uses green, warnings use yellow and errors use red.
+//! Only optional context is muted.
 //! Symbols: → action/changed, ✓ success, ! warning, ✗ error.
 
 use super::flow;
@@ -67,18 +67,22 @@ fn placed(
     output.line(stream, format_args!("{}{}", line.prefix, styled_body(line)))
 }
 
-/// Keep clap-owned help and usage diagnostics in the same semantic palette.
-/// Context includes invocable aliases and choices, so keep it at full contrast.
-#[must_use]
-pub(crate) const fn help_styles() -> clap::builder::Styles {
-    clap::builder::Styles::styled()
+/// Clap uses `valid` for both the tip label and the suggested replacement.
+pub(super) const fn diagnostic_styles() -> clap::builder::Styles {
+    clap::builder::Styles::plain()
         .header(BOLD)
         .usage(BOLD)
-        .literal(CYAN)
-        .placeholder(CYAN)
         .error(BOLD_RED)
-        .valid(GREEN)
-        .invalid(YELLOW)
+        .literal(BOLD)
+        .placeholder(BOLD)
+        .valid(BOLD)
+        .invalid(BOLD)
+}
+
+/// Clap renders standalone help during parsing, before it returns control.
+#[must_use]
+pub(crate) const fn help_styles() -> clap::builder::Styles {
+    diagnostic_styles().literal(CYAN).placeholder(CYAN)
 }
 
 /// Reflow a Clap synopsis without breaking individual placeholders.
@@ -86,7 +90,10 @@ pub(super) fn usage(
     output: &mut Output<'_>,
     stream: Stream,
     synopsis: &UserLine,
+    styles: &clap::builder::Styles,
 ) -> Result<(), WriteFailure> {
+    let label = styles.get_usage();
+    let command = styles.get_literal();
     for (index, line) in
         flow::lines("Usage: ", "       ", synopsis, output.prose_width(stream)).enumerate()
     {
@@ -94,13 +101,13 @@ pub(super) fn usage(
             output.line(
                 stream,
                 format_args!(
-                    "{BOLD}Usage:{BOLD:#}{}{CYAN}{}{CYAN:#}",
+                    "{label}Usage:{label:#}{}{command}{}{command:#}",
                     body_gap(&line),
                     line.body
                 ),
             )?;
         } else {
-            output.line(stream, format_args!("{CYAN}{line}{CYAN:#}"))?;
+            output.line(stream, format_args!("{command}{line}{command:#}"))?;
         }
     }
     Ok(())
@@ -192,11 +199,12 @@ impl Status {
 
     const fn style(self) -> Style {
         match self {
-            Self::Pending => CYAN,
-            Self::Success | Self::Added => GREEN,
-            Self::Warning | Self::Modified => YELLOW,
-            Self::Error | Self::Deleted | Self::Conflict => RED,
-            Self::Neutral => Style::new(),
+            Self::Success => GREEN,
+            Self::Warning => YELLOW,
+            Self::Error | Self::Conflict => RED,
+            Self::Pending | Self::Added | Self::Modified | Self::Deleted | Self::Neutral => {
+                Style::new()
+            }
         }
     }
 }
@@ -1470,6 +1478,18 @@ mod tests {
             wrapped.split_whitespace().skip(1).collect::<Vec<_>>(),
             text.split_whitespace().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn actions_and_file_changes_keep_the_terminal_foreground() {
+        for status in [
+            Status::Pending,
+            Status::Added,
+            Status::Modified,
+            Status::Deleted,
+        ] {
+            assert_eq!(status.styled().to_string(), status.symbol());
+        }
     }
 
     #[test]
