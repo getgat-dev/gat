@@ -220,64 +220,39 @@ pub(crate) fn shard_identities_for_tx(
     shard_identities_query(tx, Some(shard_ids))
 }
 
-/// `.git/info/exclude`'s currently recorded generating-input fingerprint,
-/// managed-block content identity, path count, and optional shared
-/// `StatProof`, as read back from `reconciliation_meta` in one query --
-/// see [`StateStore::exclude_record`]. Kept as one struct (rather
-/// than four independent accessor methods) so
-/// `gat-engine`'s excludes stable-observation coordinator can decide
-/// proof-hit/proof-miss/rebuild from a single, internally-consistent
-/// snapshot instead of four separate reads that could race against a
-/// concurrent write.
+/// What `reconciliation_meta` records of the managed block's last
+/// reconciliation, read in one query: the fingerprint of its inputs, its
+/// rule count, the block's content identity and the file's stat proof.
 #[derive(Debug, Clone, Default)]
-pub struct ExcludeRecord {
-    /// `H(CanonicalDesiredIdentity, git.ignore_patterns)` at the time the
-    /// managed block was last regenerated -- answers "what Gat should
-    /// render." `None` before the block has ever been generated.
+pub struct GitIgnoreRecord {
+    /// `H(CanonicalDesiredIdentity, git.ignore_patterns, mount targets)` at the time the
+    /// managed block was last reconciled. `None` before it ever was.
     fingerprint: Option<[u8; 32]>,
-    /// How many paths the managed block was last regenerated with.
+    /// How many rules the managed block was last reconciled to.
     count: usize,
-    /// `BLAKE3` of exactly the gat-managed block's own bytes (never the
-    /// whole file) -- answers "what Gat last verified it rendered."
-    /// `None` before the block has ever been generated.
+    /// `BLAKE3` of the managed block's lines, never of the whole file nor
+    /// of its line endings. `None` before the block was ever reconciled.
     block_identity: Option<[u8; 32]>,
-    /// The shared, optional `StatProof` answering "can metadata prove
-    /// that verified output is still present without rereading it."
-    /// `None` means the block identity above is known but must be
-    /// re-established from bytes before any stat-only reuse.
+    /// The stat of `.gitignore` under which that block was last seen in
+    /// place. `None` means only a read can establish it again.
     proof: Option<StatProof>,
 }
 
-impl ExcludeRecord {
-    pub const fn fingerprint(&self) -> Option<[u8; 32]> {
+impl GitIgnoreRecord {
+    pub(crate) const fn fingerprint(&self) -> Option<[u8; 32]> {
         self.fingerprint
     }
 
-    pub const fn count(&self) -> usize {
+    pub(crate) const fn count(&self) -> usize {
         self.count
     }
 
-    pub const fn block_identity(&self) -> Option<[u8; 32]> {
+    pub(crate) const fn block_identity(&self) -> Option<[u8; 32]> {
         self.block_identity
-    }
-
-    pub fn verify_info_exclude(
-        &self,
-        layout: &crate::RepositoryLayout,
-        begin: &str,
-        end: &str,
-    ) -> std::result::Result<crate::git::InfoExcludeVerification, crate::git::InfoExcludeError>
-    {
-        crate::git::verify_info_exclude(layout, self, begin, end)
     }
 
     pub(crate) const fn proof(&self) -> Option<StatProof> {
         self.proof
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub const fn has_reusable_proof(&self) -> bool {
-        self.proof.is_some()
     }
 }
 
@@ -790,24 +765,18 @@ impl StateStore {
 
     /// The current whole-desired-lock-set [`crate::lock::CanonicalDesiredIdentity`]
     /// (as raw bytes), maintained incrementally by `Self::apply_shard_refresh`.
-    /// Combined with `git.ignore_patterns`
-    /// (see `gat-engine`'s excludes fingerprint) to decide whether
-    /// `.git/info/exclude` needs regenerating, without ever loading the
-    /// full desired lock.
+    /// With `git.ignore_patterns` and the mount targets it decides whether
+    /// `.gitignore` needs reconciling, without loading the full desired
+    /// lock.
     pub fn desired_fingerprint(&self) -> Result<[u8; 32]> {
         read_desired_fingerprint(&self.conn)
     }
 
-    /// `.git/info/exclude`'s currently recorded generating-input
-    /// fingerprint, managed-block content identity, path count, and
-    /// optional shared `StatProof`, read in one query -- see
-    /// `ExcludeRecord`. `gat-engine`'s excludes stable-observation
-    /// coordinator uses this to decide, without ever reading the output
-    /// file itself, whether a proof-only fast path can apply at all.
-    pub fn exclude_record(&self) -> Result<ExcludeRecord> {
+    /// See [`GitIgnoreRecord`].
+    pub(crate) fn gitignore_record(&self) -> Result<GitIgnoreRecord> {
         self.conn
             .query_row(
-                "SELECT exclude_fingerprint, exclude_count, exclude_block_identity, exclude_proof
+                "SELECT gitignore_fingerprint, gitignore_count, gitignore_block_identity, gitignore_proof
                  FROM reconciliation_meta WHERE id = 1",
                 [],
                 |row| {
@@ -815,7 +784,7 @@ impl StateStore {
                     let count: i64 = row.get(1)?;
                     let block_identity = super::optional_blob_column(row, 2)?;
                     let proof = super::optional_blob_column(row, 3)?;
-                    Ok(ExcludeRecord {
+                    Ok(GitIgnoreRecord {
                         fingerprint: fingerprint.and_then(|bytes| bytes.try_into().ok()),
                         count: usize::try_from(count).unwrap_or(0),
                         block_identity: block_identity.and_then(|bytes| bytes.try_into().ok()),
@@ -824,62 +793,50 @@ impl StateStore {
                     })
                 },
             )
-            .state_context("reading exclude output identity")
+            .state_context("reading .gitignore output identity")
     }
 
-    /// Refresh only `reconciliation_meta`'s exclude proof (not the
-    /// fingerprint/count/block identity), for the case where a fresh
-    /// `crate::file_state::coherent_observation` of `.git/info/exclude`
-    /// proved the gat-managed block is still exactly what was last
-    /// written: `Some(proof)` carries the resulting reusable stat-only
-    /// fast path.
-    pub fn refresh_exclude_verification(
-        &mut self,
-        verification: crate::git::InfoExcludeVerification,
-    ) -> Result<()> {
-        let Some(proof) = verification.into_refreshed_proof() else {
-            return Ok(());
-        };
+    /// Replace only the recorded stat proof, after a read of `.gitignore`
+    /// found the recorded block still in place.
+    pub(crate) fn refresh_gitignore_proof(&self, proof: StatProof) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE reconciliation_meta SET exclude_proof = ?1 WHERE id = 1",
+                "UPDATE reconciliation_meta SET gitignore_proof = ?1 WHERE id = 1",
                 (crate::file_state::encode_stat_proof(&proof),),
             )
-            .state_context("refreshing exclude output proof")?;
+            .state_context("refreshing .gitignore output proof")?;
         Ok(())
     }
 
-    /// Record that `.git/info/exclude`'s gat-managed block now matches
-    /// `fingerprint` (the desired-lock-set fingerprint combined with
-    /// `git.ignore_patterns`), contains `count` paths, and has content
-    /// identity `block_identity` (`BLAKE3` of exactly the managed block's
-    /// own bytes) -- along with the opaque update receipt from the physical
-    /// publication -- so
-    /// the next clean sync's fast path can prove both the inputs and the
-    /// output file itself are unchanged, without regenerating it again.
-    pub fn record_exclude_output(
-        &mut self,
+    /// Record that `.gitignore`'s managed block was reconciled with the
+    /// inputs `fingerprint` identifies and now holds `count` rules. `update`
+    /// is the receipt of that publication: the block it left and the file's
+    /// stat proof. With both on record, the next reconciliation can prove
+    /// inputs and output unchanged instead of reconciling again.
+    pub(crate) fn record_gitignore_output(
+        &self,
         fingerprint: [u8; 32],
         count: usize,
-        block_identity: [u8; 32],
-        update: crate::git::InfoExcludeUpdate,
+        update: crate::git::GitIgnoreUpdate,
     ) -> Result<()> {
         self.conn
             .execute(
                 "UPDATE reconciliation_meta
-                 SET exclude_fingerprint = ?1, exclude_count = ?2,
-                     exclude_block_identity = ?3, exclude_proof = ?4
+                 SET gitignore_fingerprint = ?1, gitignore_count = ?2,
+                     gitignore_block_identity = ?3, gitignore_proof = ?4
                  WHERE id = 1",
                 (
                     fingerprint,
                     i64::try_from(count).unwrap_or(i64::MAX),
-                    block_identity,
+                    // All zeroes stand for no block. Verification never
+                    // takes an absent block as matching by content.
+                    update.block_identity().unwrap_or_default(),
                     update
                         .proof()
                         .map(|p| crate::file_state::encode_stat_proof(&p)),
                 ),
             )
-            .state_context("recording exclude output identity")?;
+            .state_context("recording .gitignore output identity")?;
         Ok(())
     }
 

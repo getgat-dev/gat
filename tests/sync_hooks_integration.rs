@@ -232,43 +232,43 @@ fn reset_hard_is_not_covered_by_hooks_but_manual_sync_recovers() {
 }
 
 /// Observational/unrelated commands (`status`, `ls-files`, `remote list`,
-/// `gc --dry-run`) must never write to `.git/info/exclude`: only commands that can
+/// `gc --dry-run`) must never write to `.gitignore`: only commands that can
 /// change `gat.lock` (`add`/`rm`/`mv`), reconcile the working tree against
 /// it (`sync`/`pull`), or a hook-triggered sync should touch it.
 #[test]
-fn observational_commands_never_touch_info_exclude() {
+fn observational_commands_never_touch_gitignore() {
     let tmp = setup();
     let dir = tmp.path();
-    let exclude_path = dir.join(".git/info/exclude");
-    let before = std::fs::read_to_string(&exclude_path).unwrap();
+    let gitignore_path = dir.join(".gitignore");
+    let before = std::fs::read_to_string(&gitignore_path).unwrap();
 
     assert_ok(&gat(dir, &["status"]), "gat status");
     assert_ok(&gat(dir, &["ls-files"]), "gat ls-files");
     assert_ok(&gat(dir, &["remote", "list"]), "gat remote");
     assert_ok(&gat(dir, &["gc", "--dry-run"]), "gat gc --dry-run");
 
-    let after = std::fs::read_to_string(&exclude_path).unwrap();
+    let after = std::fs::read_to_string(&gitignore_path).unwrap();
     assert_eq!(before, after);
 }
 
-/// `gat sync --dry-run` must never write `.git/info/exclude`, even when a
+/// `gat sync --dry-run` must never write `.gitignore`, even when a
 /// newly-tracked path would need to be added to it.
 #[test]
-fn sync_dry_run_never_writes_info_exclude() {
+fn sync_dry_run_never_writes_gitignore() {
     let tmp = setup();
     let dir = tmp.path();
     std::fs::write(dir.join("new.bin"), b"new content").unwrap();
     assert_ok(&gat(dir, &["add", "new.bin"]), "gat add new.bin");
 
-    let exclude_path = dir.join(".git/info/exclude");
+    let gitignore_path = dir.join(".gitignore");
     // Manually blank the managed block so a real sync would have to
     // rewrite it, then confirm `--dry-run` leaves it untouched.
-    std::fs::write(&exclude_path, "").unwrap();
-    let before = std::fs::read_to_string(&exclude_path).unwrap();
+    std::fs::write(&gitignore_path, "").unwrap();
+    let before = std::fs::read_to_string(&gitignore_path).unwrap();
 
     assert_ok(&gat(dir, &["sync", "--dry-run"]), "gat sync --dry-run");
 
-    let after = std::fs::read_to_string(&exclude_path).unwrap();
+    let after = std::fs::read_to_string(&gitignore_path).unwrap();
     assert_eq!(before, after);
 }
 

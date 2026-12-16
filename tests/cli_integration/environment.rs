@@ -13,8 +13,6 @@ use test_support::file_remote_url;
 #[test]
 fn relative_cache_override_is_self_ignoring_on_the_first_cache_command() {
     let temp = test_support::TestRepo::empty_git_repo();
-    let exclude = temp.path().join(".git/info/exclude");
-    let before = std::fs::read(&exclude).unwrap();
     let out = common::gat_with_env(
         temp.path(),
         &["system", "repair", "cache"],
@@ -29,7 +27,6 @@ fn relative_cache_override_is_self_ignoring_on_the_first_cache_command() {
         std::fs::read(temp.path().join(".gat/.gitignore")).unwrap(),
         b"*\n"
     );
-    assert_eq!(std::fs::read(exclude).unwrap(), before);
     assert!(
         common::git(
             temp.path(),

@@ -14,26 +14,27 @@ use gat_core::oid::Oid;
 use crate::RepositoryLayout;
 
 mod discovery;
-mod exclude;
+mod gitignore;
 mod history;
+mod ignore_matcher;
 mod integration;
 mod location;
 mod lock_snapshot;
 
 pub use discovery::{
-    AddExclusion, AddExclusionReason, GatIgnore, GatIgnoreError, GitDiscovery, GitDiscoveryError,
-    GitDiscoveryErrorKind, GitIgnoreMatcher, GitPathStatus,
+    AddExclusion, AddExclusionReason, GitDiscovery, GitDiscoveryError, GitDiscoveryErrorKind,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use exclude::test_support as info_exclude_test_support;
-pub(crate) use exclude::verify_info_exclude;
-pub use exclude::{
-    InfoExcludeError, InfoExcludeMutation, InfoExcludeSnapshot, InfoExcludeUpdate,
-    InfoExcludeVerification, mutate_info_exclude, read_info_exclude,
+pub use gitignore::test_support as gitignore_test_support;
+pub use gitignore::{
+    GitIgnoreFileError, GitIgnoreObservation, GitIgnoreUpdate, mutate_gitignore, read_gitignore,
 };
+pub(crate) use gitignore::{GitIgnoreVerification, verify_gitignore};
 pub use history::{GitHistoryError, GitHistoryErrorKind, HistoryStats, parse_cli_date};
+pub use ignore_matcher::GitIgnoreMatcher;
 pub use integration::{
     GitIntegration, GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus,
+    MergeAttributes,
 };
 pub use location::{
     GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind,
@@ -187,11 +188,6 @@ fn open_isolated(root: &Path) -> Result<gix::Repository, GitOpenError> {
         path: root.to_path_buf(),
         source: Box::new(source),
     })
-}
-
-/// Returns the repository's common Git directory.
-fn common_dir_at(root: &Path) -> Result<PathBuf, GitOpenError> {
-    Ok(open_isolated(root)?.common_dir().to_path_buf())
 }
 
 /// Semantic stage at which strict commit resolution failed.
@@ -350,22 +346,6 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn common_dir_reports_the_git_directory_without_exposing_a_repository() {
-        let tmp = test_support_git::empty_git_repo();
-
-        assert_eq!(common_dir_at(tmp.path()).unwrap(), tmp.path().join(".git"));
-    }
-
-    #[test]
-    fn common_dir_errors_name_the_requested_path() {
-        let tmp = tempfile::tempdir().unwrap();
-
-        let err = common_dir_at(tmp.path()).unwrap_err();
-
-        assert_eq!(err.path(), tmp.path());
-    }
 
     #[test]
     fn resolve_commit_classifies_an_unborn_head_without_exposing_gix_types() {

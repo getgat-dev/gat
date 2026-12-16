@@ -342,7 +342,7 @@ mod tests {
         let failure: Failure = MoveError::Published {
             src: path("original"),
             dst: path("destination"),
-            source: Box::new(RepositoryMutationError::RegenerateExcludes {
+            source: Box::new(RepositoryMutationError::ReconcileGitIgnore {
                 source: Box::new(
                     gat_io::StateStoreError::InvalidRow {
                         detail: "SENTINEL_STATE".into(),

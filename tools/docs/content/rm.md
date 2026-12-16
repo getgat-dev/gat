@@ -10,7 +10,7 @@ Git snapshots still reference the old content. To reclaim stored bytes, review
 
 <Accordion title="Recover from a partial failure">
 The lock is updated before working files are deleted. A later failure can leave
-file deletion, directory pruning, local ownership, or Git exclusions incomplete.
+file deletion, directory pruning, local ownership, or `.gitignore` unreconciled.
 The diagnostic names the failed stage; the paths are already untracked.
 
 Repeating `gat rm` does not resume cleanup. Inspect the remaining files and

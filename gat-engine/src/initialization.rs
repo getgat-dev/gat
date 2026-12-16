@@ -6,9 +6,6 @@ use gat_core::managed_block;
 
 use crate::repository::Repository;
 
-const BEGIN: &str = "# >>> gat >>>";
-const END: &str = "# <<< gat <<<";
-
 pub use gat_core::git::ManagedHook;
 
 /// Whether an idempotent initialization step changed its target.
@@ -54,6 +51,7 @@ pub enum InitializationErrorKind<'a> {
     GitConfig,
     GitConfigLocked,
     ConfigScaffold,
+    GatIgnoreScaffold,
 }
 
 /// Failure to converge repository initialization state. Its semantic view is
@@ -66,6 +64,7 @@ pub struct InitializationError(InitializationFailure);
 enum InitializationFailure {
     Git(gat_io::GitIntegrationError),
     ConfigScaffold(gat_io::ConfigWriteError),
+    GatIgnoreScaffold(gat_io::AtomicError),
 }
 
 impl InitializationError {
@@ -88,6 +87,9 @@ impl InitializationError {
                 GitIntegrationErrorKind::ConfigLocked => InitializationErrorKind::GitConfigLocked,
             },
             InitializationFailure::ConfigScaffold(_) => InitializationErrorKind::ConfigScaffold,
+            InitializationFailure::GatIgnoreScaffold(_) => {
+                InitializationErrorKind::GatIgnoreScaffold
+            }
         }
     }
 
@@ -99,6 +101,7 @@ impl InitializationError {
                 gat_io::ConfigWriteError::Write(source) => source.io_kind(),
                 gat_io::ConfigWriteError::Serialize { .. } => None,
             },
+            InitializationFailure::GatIgnoreScaffold(source) => source.io_kind(),
         };
         kind.map(crate::repository_access::classify_io_kind)
     }
@@ -123,6 +126,9 @@ impl std::fmt::Display for InitializationError {
             InitializationFailure::ConfigScaffold(_) => {
                 f.write_str("creating the project gat.yaml failed")
             }
+            InitializationFailure::GatIgnoreScaffold(_) => {
+                f.write_str("creating the starter .gatignore failed")
+            }
         }
     }
 }
@@ -137,6 +143,7 @@ impl std::error::Error for InitializationError {
             }
             InitializationFailure::Git(source) => Some(source),
             InitializationFailure::ConfigScaffold(source) => Some(source),
+            InitializationFailure::GatIgnoreScaffold(source) => Some(source),
         }
     }
 }
@@ -198,16 +205,13 @@ impl InitializationService<'_> {
             .map_err(InitializationError::from)
     }
 
-    pub fn install_merge_attributes(&self) -> Result<IntegrationStatus, InitializationError> {
+    /// Converges this clone's merge attributes on exactly the `wanted` ones.
+    pub fn set_merge_attributes(
+        &self,
+        wanted: gat_io::MergeAttributes,
+    ) -> Result<IntegrationStatus, InitializationError> {
         self.git
-            .install_merge_attributes()
-            .map(map_status)
-            .map_err(InitializationError::from)
-    }
-
-    pub fn uninstall_merge_attributes(&self) -> Result<IntegrationStatus, InitializationError> {
-        self.git
-            .uninstall_merge_attributes()
+            .set_merge_attributes(wanted)
             .map(map_status)
             .map_err(InitializationError::from)
     }
@@ -217,7 +221,7 @@ impl InitializationService<'_> {
         for hook in ManagedHook::ALL {
             let existing = self.git.read_hook(hook)?.unwrap_or_default();
             let body = hook_body(hook);
-            let updated = managed_block::upsert(&existing, BEGIN, END, &body);
+            let updated = managed_block::upsert(&existing, &body);
             let updated = if existing.is_empty() {
                 format!("#!/bin/sh\n{updated}")
             } else {
@@ -238,7 +242,7 @@ impl InitializationService<'_> {
             let Some(existing) = self.git.read_hook(hook)? else {
                 continue;
             };
-            let Some(updated) = managed_block::remove(&existing, BEGIN, END) else {
+            let Some(updated) = managed_block::remove(&existing) else {
                 continue;
             };
             let rest_is_empty = updated
@@ -260,6 +264,13 @@ impl InitializationService<'_> {
     ) -> Result<bool, InitializationError> {
         gat_io::ConfigStore::create_project_if_absent(self.repo.layout(), config)
             .map_err(InitializationError::from)
+    }
+
+    /// Writes `contents` as the repository's `.gatignore` unless it has
+    /// one, and returns whether it was written.
+    pub fn create_gatignore_if_absent(&self, contents: &str) -> Result<bool, InitializationError> {
+        gat_io::GatIgnore::create_if_absent(self.repo.layout(), contents)
+            .map_err(|source| InitializationError(InitializationFailure::GatIgnoreScaffold(source)))
     }
 
     pub fn initialize_cache(&self) -> Result<ResolvedCacheLocation, crate::RepositoryError> {

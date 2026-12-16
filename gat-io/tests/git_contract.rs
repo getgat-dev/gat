@@ -1,10 +1,9 @@
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock, LockShardLevels};
+use gat_core::managed_block::Edit;
 use gat_core::oid::Oid;
-use gat_io::{
-    GatIgnore, GitDiscovery, GitIntegration, GitReader, InfoExcludeMutation, RepositoryLayout,
-};
+use gat_io::{GatIgnore, GitDiscovery, GitIntegration, GitReader, RepositoryLayout};
 
 mod common;
 
@@ -20,8 +19,11 @@ fn layout(root: &std::path::Path) -> RepositoryLayout {
     RepositoryLayout::at(root.to_path_buf())
 }
 
+/// What a derivation that yields nothing beside its mutation returns.
+type Derived = Result<(Edit, ()), gat_io::GitIgnoreFileError>;
+
 #[test]
-fn local_storage_writers_ignore_their_first_files_without_exclude_sync() {
+fn local_storage_writers_ignore_their_first_files_without_a_managed_rule() {
     for writer in [
         "state",
         "lock",
@@ -35,8 +37,6 @@ fn local_storage_writers_ignore_their_first_files_without_exclude_sync() {
     ] {
         let temp = repository();
         let layout = layout(temp.path());
-        let exclude_path = temp.path().join(".git/info/exclude");
-        let before = std::fs::read(&exclude_path).unwrap();
         match writer {
             "state" => {
                 gat_io::StateStore::open(&layout).unwrap();
@@ -91,7 +91,6 @@ fn local_storage_writers_ignore_their_first_files_without_exclude_sync() {
             b"*\n",
             "{writer}"
         );
-        assert_eq!(std::fs::read(exclude_path).unwrap(), before, "{writer}");
         std::fs::write(temp.path().join("visible"), b"visible").unwrap();
         let status = test_support_git::run_git(
             temp.path(),
@@ -405,7 +404,7 @@ fn committed_malformed_shard_identity_retains_the_semantic_source() {
 }
 
 #[test]
-fn layout_binds_discovery_ignore_integration_and_exclude_access() {
+fn layout_binds_discovery_ignore_integration_and_gitignore_access() {
     let temp = repository();
     let layout = layout(temp.path());
     std::fs::write(temp.path().join("tracked.bin"), b"tracked").unwrap();
@@ -415,28 +414,30 @@ fn layout_binds_discovery_ignore_integration_and_exclude_access() {
     let tracked = GatPath::parse_canonical("tracked.bin").unwrap();
     assert!(GitDiscovery::open(&layout).unwrap().is_tracked(&tracked));
     let ignore = GatIgnore::load(&layout).unwrap();
-    assert!(ignore.is_ignored("ignored.bin"));
-    assert!(!ignore.is_ignored("tracked.bin"));
+    assert!(ignore.is_ignored(&GatPath::parse_canonical("ignored.bin").unwrap()));
+    assert!(!ignore.is_ignored(&tracked));
 
     let integration = GitIntegration::open(&layout).unwrap();
-    integration.install_merge_attributes().unwrap();
+    integration
+        .set_merge_attributes(gat_io::MergeAttributes {
+            lock: true,
+            gitignore: true,
+        })
+        .unwrap();
     assert!(
         std::fs::read_to_string(temp.path().join(".git/info/attributes"))
             .unwrap()
             .contains("/gat.lock merge=gat-lock")
     );
 
-    let update = gat_io::mutate_info_exclude(&layout, false, |_| {
-        InfoExcludeMutation::Replace("user-rule\n".to_string())
+    let (update, ()) = gat_io::mutate_gitignore(&layout, None, |_| {
+        Derived::Ok((Edit::Replace("user-rule\n".to_string()), ()))
     })
     .unwrap();
     assert!(update.changed());
     assert_eq!(
-        gat_io::read_info_exclude(&layout)
-            .unwrap()
-            .unwrap()
-            .contents(),
-        "user-rule\n"
+        gat_io::read_gitignore(&layout).unwrap().as_deref(),
+        Some("user-rule\n")
     );
 }
 
@@ -455,7 +456,10 @@ fn linked_worktree_git_integration_uses_the_common_git_directory() {
     let layout = layout(&linked);
     GitIntegration::open(&layout)
         .unwrap()
-        .install_merge_attributes()
+        .set_merge_attributes(gat_io::MergeAttributes {
+            lock: true,
+            gitignore: false,
+        })
         .unwrap();
 
     assert!(
@@ -481,77 +485,77 @@ fn invalid_repository_errors_retain_the_requested_root() {
 }
 
 #[test]
-fn exclude_mutation_retries_when_a_regular_file_appears_after_observation() {
+fn gitignore_mutation_retries_when_a_regular_file_appears_after_observation() {
     let temp = repository();
     let layout = layout(temp.path());
-    let exclude = temp.path().join(".git/info/exclude");
-    std::fs::remove_file(&exclude).unwrap();
+    let gitignore = temp.path().join(".gitignore");
     let mut calls = 0;
-    let update = gat_io::mutate_info_exclude(&layout, false, |contents| {
+    let (update, ()) = gat_io::mutate_gitignore(&layout, None, |contents| {
         calls += 1;
         if calls == 1 {
             assert!(contents.is_empty());
             // Simulate another writer between observation and revalidation.
-            std::fs::write(&exclude, "user-rule\n").unwrap();
+            std::fs::write(&gitignore, "user-rule\n").unwrap();
         }
-        InfoExcludeMutation::Replace(format!("{contents}managed-rule\n"))
+        Derived::Ok((Edit::Replace(format!("{contents}managed-rule\n")), ()))
     })
     .unwrap();
     assert!(update.changed());
     assert_eq!(calls, 2);
     assert_eq!(
-        std::fs::read_to_string(&exclude).unwrap(),
+        std::fs::read_to_string(&gitignore).unwrap(),
         "user-rule\nmanaged-rule\n"
     );
 }
 
 #[test]
-fn exclude_mutation_rejects_a_directory_that_appears_after_observation() {
+fn gitignore_mutation_rejects_a_directory_that_appears_after_observation() {
     let temp = repository();
     let layout = layout(temp.path());
-    let exclude = temp.path().join(".git/info/exclude");
-    std::fs::remove_file(&exclude).unwrap();
-    let error = gat_io::mutate_info_exclude(&layout, false, |_| {
-        std::fs::create_dir(&exclude).unwrap();
-        InfoExcludeMutation::Replace("managed-rule\n".into())
+    let gitignore = temp.path().join(".gitignore");
+    let error = gat_io::mutate_gitignore(&layout, None, |_| {
+        std::fs::create_dir(&gitignore).unwrap();
+        Derived::Ok((Edit::Replace("managed-rule\n".into()), ()))
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
-        gat_io::InfoExcludeError::NotRegularFile { .. }
+        gat_io::GitIgnoreFileError::NotRegularFile { .. }
     ));
-    assert!(exclude.is_dir());
+    assert!(gitignore.is_dir());
 }
 
 #[test]
 #[cfg(unix)]
-fn exclude_mutation_never_replaces_or_removes_a_newly_appeared_symlink() {
+fn gitignore_mutation_never_replaces_or_removes_a_newly_appeared_symlink() {
     for dangling in [false, true] {
         for remove in [false, true] {
             let temp = repository();
             let layout = layout(temp.path());
-            let exclude = temp.path().join(".git/info/exclude");
+            let gitignore = temp.path().join(".gitignore");
             let target = temp.path().join("user-file");
             if !dangling {
                 std::fs::write(&target, b"user data").unwrap();
             }
-            std::fs::remove_file(&exclude).unwrap();
-            let error = gat_io::mutate_info_exclude(&layout, false, |_| {
-                std::os::unix::fs::symlink(&target, &exclude).unwrap();
-                if remove {
-                    InfoExcludeMutation::Remove
-                } else {
-                    InfoExcludeMutation::Replace("managed-rule\n".into())
-                }
+            let error = gat_io::mutate_gitignore(&layout, None, |_| {
+                std::os::unix::fs::symlink(&target, &gitignore).unwrap();
+                Derived::Ok((
+                    if remove {
+                        Edit::Remove
+                    } else {
+                        Edit::Replace("managed-rule\n".into())
+                    },
+                    (),
+                ))
             })
             .err()
             .unwrap();
             assert!(matches!(
                 error,
-                gat_io::InfoExcludeError::NotRegularFile { .. }
+                gat_io::GitIgnoreFileError::NotRegularFile { .. }
             ));
-            assert_eq!(std::fs::read_link(&exclude).unwrap(), target);
+            assert_eq!(std::fs::read_link(&gitignore).unwrap(), target);
             if dangling {
                 assert!(!target.exists());
             } else {

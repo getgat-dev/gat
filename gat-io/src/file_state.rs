@@ -1,5 +1,5 @@
 //! Shared stat proofs for cache objects, materialized files, desired-lock
-//! shards, and managed Git exclusions. These accelerators use the same
+//! shards, and the managed `.gitignore` block. These accelerators use the same
 //! metadata comparison and coherent-observation rules.
 //!
 //! This module observes filesystem metadata but owns neither `gat.lock`

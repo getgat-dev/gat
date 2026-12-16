@@ -70,6 +70,13 @@ impl From<InitError> for Failure {
                 ),
                 err,
             ),
+            InitializationErrorKind::GatIgnoreScaffold => Self::with_source(
+                Diagnostic::new(
+                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                    "Could not create .gatignore",
+                ),
+                err,
+            ),
         }
     }
 }

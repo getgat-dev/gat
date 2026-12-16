@@ -9,6 +9,14 @@ Re-running init updates the integration to match the supplied flags.
 `--example-config` creates a commented `gat.yaml` only if none exists.
 </Note>
 
+While Gat manages the root `.gitignore` (`git.manage_gitignore`, on by default),
+init also tells Git to merge that file by union, so the rules two branches add
+combine instead of conflicting. Rerun init after changing the setting.
+
+Init also writes a starter `.gatignore` when the project has none. It lists
+secrets and dependency directories that a broad `gat add .` should skip; edit it
+to fit the project and commit it.
+
 <Accordion title="Git configuration is locked">
   Wait for the Git process to finish. Gat leaves an existing configuration lock
   intact; remove a stale lock only after confirming that no process owns it.

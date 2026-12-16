@@ -23,7 +23,9 @@ pub enum WorktreePathError {
         ancestor: String,
         verb: &'static str,
     },
-    #[error("`{path}` is gat/git infrastructure and can never be added")]
+    #[error("`{path}` is inside a nested Git repository")]
+    NestedRepository { path: String },
+    #[error("`{path}` is gat/git infrastructure and can never be tracked")]
     ForbiddenInfrastructurePath { path: String },
     #[error("`{path}` is a symlink; gat does not track symlinks")]
     UnsupportedLeafSymlink { path: String },
@@ -71,8 +73,25 @@ impl<'root> WorktreeClient<'root> {
         }
     }
 
+    /// Classify an explicit add selector without following a leaf symlink.
+    ///
+    /// # Errors
+    ///
+    /// Rejects reserved paths and selectors crossing a symlink or nested
+    /// Git repository. Reports filesystem errors during inspection.
     pub fn inspect(&self, path: &GatPath) -> PathResult<EntryKind> {
-        inspect_read_path(self.root, path).map(|(_, kind)| kind)
+        match inspect_literal_read_path(self.root, path) {
+            // Literal names take precedence over glob selection. Windows cannot
+            // contain * or ?, and reports ERROR_INVALID_NAME rather than NotFound.
+            // Preserve other errors, including confinement and symlink failures.
+            #[cfg(windows)]
+            Err(WorktreePathError::Io { source, .. })
+                if source.raw_os_error() == Some(123) && path.as_str().contains(['*', '?']) =>
+            {
+                Ok(EntryKind::Missing)
+            }
+            result => result,
+        }
     }
 
     pub fn validate_mutation(&self, path: &GatPath) -> PathResult<()> {
@@ -229,6 +248,8 @@ pub struct RemovalReceipt {
 }
 
 fn resolve_worktree_path(root: &Path, rel: &GatPath) -> PathResult<PathBuf> {
+    // A lock or materialized row may predate the checks at selector entry.
+    reject_infrastructure_path(rel.as_str())?;
     // GatPath has already excluded absolute paths, parent traversal and
     // noncanonical separators. Only Windows adds native drive-prefix syntax.
     if cfg!(windows)
@@ -244,7 +265,7 @@ fn resolve_worktree_path(root: &Path, rel: &GatPath) -> PathResult<PathBuf> {
 }
 
 fn ensure_no_symlink_ancestors(root: &Path, dest: &Path) -> PathResult<()> {
-    ancestor_symlink_check(root, dest, "mutate").map(|_| ())
+    check_ancestors(root, dest, Access::Mutate).map(|_| ())
 }
 
 /// What the confinement walk observed between the repository root and a leaf.
@@ -259,12 +280,20 @@ enum Ancestry {
     Obstructed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Mutate,
+    /// Explicit add selectors must stop at nested repository boundaries.
+    Select,
+}
+
 /// Reject `dest` when a directory between `root` (exclusive) and `dest`
 /// (exclusive) is a symlink. The root itself is where the repository lives,
 /// however it was reached; the leaf is classified by each caller. The walk
 /// stops at the first missing or non-directory ancestor, beneath which
 /// nothing can exist.
-fn ancestor_symlink_check(root: &Path, dest: &Path, verb: &'static str) -> PathResult<Ancestry> {
+fn check_ancestors(root: &Path, dest: &Path, access: Access) -> PathResult<Ancestry> {
     let rel = dest
         .strip_prefix(root)
         .map_err(|_| WorktreePathError::Internal {
@@ -275,26 +304,29 @@ fn ancestor_symlink_check(root: &Path, dest: &Path, verb: &'static str) -> PathR
     let mut ancestor = root.to_path_buf();
     for component in ancestors {
         ancestor.push(component);
-        match std::fs::symlink_metadata(&ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        match entry_kind(&ancestor)? {
+            EntryKind::Missing => return Ok(Ancestry::Missing),
+            EntryKind::File | EntryKind::Other => return Ok(Ancestry::Obstructed),
+            EntryKind::Symlink => {
                 return Err(WorktreePathError::SymlinkAncestor {
                     path: rel.display().to_string(),
                     ancestor: ancestor.display().to_string(),
-                    verb,
+                    verb: match access {
+                        Access::Read | Access::Select => "read",
+                        Access::Mutate => "mutate",
+                    },
                 });
             }
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(Ancestry::Obstructed),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Ancestry::Missing);
-            }
-            Err(source) => {
-                return Err(WorktreePathError::Io {
-                    operation: "reading",
-                    path: ancestor,
-                    source,
+            EntryKind::Directory => {}
+        }
+        if access == Access::Select {
+            ancestor.push(".git");
+            if entry_kind(&ancestor)? != EntryKind::Missing {
+                return Err(WorktreePathError::NestedRepository {
+                    path: rel.display().to_string(),
                 });
             }
+            ancestor.pop();
         }
     }
     Ok(Ancestry::Directories)
@@ -308,15 +340,19 @@ fn confine_mutation(root: &Path, path: &GatPath) -> PathResult<PathBuf> {
 
 fn confine_read(root: &Path, path: &GatPath) -> PathResult<PathBuf> {
     let dest = resolve_worktree_path(root, path)?;
-    ancestor_symlink_check(root, &dest, "read")?;
+    check_ancestors(root, &dest, Access::Read)?;
     Ok(dest)
 }
 
 pub(crate) fn is_infrastructure_path(rel: &str) -> bool {
-    matches!(
-        rel.split('/').next(),
-        Some(".git" | ".gat" | "gat.lock" | "gat.yaml")
-    )
+    // A lock created on a case-sensitive filesystem must also be safe
+    // to materialize on a case-insensitive one.
+    let mut components = rel.split('/');
+    let root = components.next().unwrap_or_default();
+    crate::repository_layout::RESERVED_ROOT_NAMES
+        .iter()
+        .any(|name| root.eq_ignore_ascii_case(name))
+        || components.any(|name| name.eq_ignore_ascii_case(".git"))
 }
 
 fn reject_infrastructure_path(rel: &str) -> PathResult<()> {
@@ -337,38 +373,28 @@ pub enum EntryKind {
     Other,
 }
 
-pub(crate) fn inspect_read_path(root: &Path, path: &GatPath) -> PathResult<(PathBuf, EntryKind)> {
-    match inspect_literal_read_path(root, path) {
-        // Literal names take precedence over glob selection. Windows cannot
-        // contain * or ?, and reports ERROR_INVALID_NAME rather than NotFound.
-        // Preserve other errors, including confinement and symlink failures.
-        #[cfg(windows)]
-        Err(WorktreePathError::Io { source, .. })
-            if source.raw_os_error() == Some(123) && path.as_str().contains(['*', '?']) =>
-        {
-            Ok((resolve_worktree_path(root, path)?, EntryKind::Missing))
-        }
-        result => result,
+fn inspect_literal_read_path(root: &Path, path: &GatPath) -> PathResult<EntryKind> {
+    let full = resolve_worktree_path(root, path)?;
+    if check_ancestors(root, &full, Access::Select)? == Ancestry::Missing {
+        return Ok(EntryKind::Missing);
     }
+    entry_kind(&full)
 }
 
-fn inspect_literal_read_path(root: &Path, path: &GatPath) -> PathResult<(PathBuf, EntryKind)> {
-    let full = confine_read(root, path)?;
-    let kind = match std::fs::symlink_metadata(&full) {
-        Ok(metadata) if metadata.file_type().is_symlink() => EntryKind::Symlink,
-        Ok(metadata) if metadata.is_file() => EntryKind::File,
-        Ok(metadata) if metadata.is_dir() => EntryKind::Directory,
-        Ok(_) => EntryKind::Other,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => EntryKind::Missing,
-        Err(source) => {
-            return Err(WorktreePathError::Io {
-                operation: "reading",
-                path: full,
-                source,
-            });
-        }
-    };
-    Ok((full, kind))
+/// Inspect the entry itself, including dangling symlinks.
+fn entry_kind(path: &Path) -> PathResult<EntryKind> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Ok(EntryKind::Symlink),
+        Ok(meta) if meta.is_file() => Ok(EntryKind::File),
+        Ok(meta) if meta.is_dir() => Ok(EntryKind::Directory),
+        Ok(_) => Ok(EntryKind::Other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(EntryKind::Missing),
+        Err(source) => Err(WorktreePathError::Io {
+            operation: "reading",
+            path: path.to_owned(),
+            source,
+        }),
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -386,16 +412,11 @@ pub enum DestinationKind {
 
 fn inspect_move_destination(root: &Path, path: &GatPath) -> PathResult<DestinationKind> {
     let full = confine_mutation(root, path)?;
-    match std::fs::symlink_metadata(&full) {
-        Ok(metadata) if metadata.is_dir() => Ok(DestinationKind::Directory),
-        Ok(_) => Ok(DestinationKind::Other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DestinationKind::Missing),
-        Err(source) => Err(WorktreePathError::Io {
-            operation: "checking",
-            path: full,
-            source,
-        }),
-    }
+    Ok(match entry_kind(&full)? {
+        EntryKind::Missing => DestinationKind::Missing,
+        EntryKind::Directory => DestinationKind::Directory,
+        EntryKind::File | EntryKind::Symlink | EntryKind::Other => DestinationKind::Other,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -954,7 +975,7 @@ fn materialize(
     strategy: &MaterializationStrategy,
 ) -> Result<Result<Option<StatProof>, Obstruction>, WorktreeMutationError> {
     let dest = resolve_worktree_path(root, path)?;
-    let ancestry = ancestor_symlink_check(root, &dest, "mutate")?;
+    let ancestry = check_ancestors(root, &dest, Access::Mutate)?;
     if ancestry == Ancestry::Obstructed {
         return Ok(Err(Obstruction::Ancestor));
     }
@@ -1119,7 +1140,7 @@ enum RemoveFileError {
 /// the location instead is left untouched.
 fn remove_managed_file(root: &Path, path: &GatPath) -> Result<bool, RemoveFileError> {
     let dest = resolve_worktree_path(root, path).map_err(RemoveFileError::Path)?;
-    if ancestor_symlink_check(root, &dest, "mutate").map_err(RemoveFileError::Path)?
+    if check_ancestors(root, &dest, Access::Mutate).map_err(RemoveFileError::Path)?
         == Ancestry::Obstructed
     {
         return Ok(false);
@@ -1315,6 +1336,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn selector_stops_at_a_nested_repository_before_inspecting_its_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("vendor");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: ../modules/vendor").unwrap();
+        std::os::unix::fs::symlink("..", nested.join("link")).unwrap();
+        let client = WorktreeClient::new(root.path());
+        assert!(matches!(
+            client.inspect(&path("vendor/link/*.bin")),
+            Err(WorktreePathError::NestedRepository { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejects_symlinked_read_ancestor() {
         use std::os::unix::fs::symlink;
 
@@ -1357,10 +1393,14 @@ mod tests {
     }
 
     #[test]
-    fn infrastructure_check_only_matches_top_level_components() {
+    fn git_metadata_is_reserved_at_any_depth_and_gat_names_only_at_the_root() {
         assert!(is_infrastructure_path(".git/info/exclude"));
         assert!(is_infrastructure_path(".gat/state/state.sqlite3"));
-        assert!(!is_infrastructure_path("vendor/.git/config"));
+        assert!(is_infrastructure_path(".GiT/config"));
+        assert!(is_infrastructure_path("GAT.LOCK/46.tsv"));
+        assert!(is_infrastructure_path("vendor/.git/config"));
+        assert!(!is_infrastructure_path("vendor/.gitignore"));
+        assert!(!is_infrastructure_path("gat.lock.backup"));
     }
 
     #[test]

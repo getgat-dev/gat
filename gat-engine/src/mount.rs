@@ -272,8 +272,8 @@ pub enum MountWorkflowError {
         #[source]
         source: BoxedSource,
     },
-    #[error("could not regenerate excludes after the mount mutation")]
-    SyncExcludes {
+    #[error("could not update .gitignore after the mount mutation")]
+    ReconcileGitIgnore {
         #[source]
         source: BoxedSource,
     },
@@ -342,8 +342,8 @@ impl MountWorkflowError {
         }
     }
 
-    fn sync_excludes(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::SyncExcludes {
+    fn reconcile_gitignore(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::ReconcileGitIgnore {
             source: Box::new(source),
         }
     }
@@ -567,7 +567,7 @@ impl<'repo> MountService<'repo> {
             layers: layers.clone(),
         };
         // Cancellation is safe before a new journaled mutation. Once it starts,
-        // finish journal, config, row replay, and excludes as one recovery unit.
+        // finish journal, config, row replay, and `.gitignore` as one recovery unit.
         self.repo.check_cancelled().map_err(E::from)?;
         operation(&mut locked, layers, effective)
     }
@@ -711,8 +711,8 @@ impl<'repo> LockedMount<'repo, '_> {
                     return Err(error);
                 }
                 mark_published(&journal, &mut record)?;
-                handle.set_activity(ProgressActivity::RegeneratingExcludes);
-                sync_mount_excludes(self.repo, self.state()?, &post_effective_config)?;
+                handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
+                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
                 Ok(replay.imported)
             },
         )?;
@@ -780,8 +780,8 @@ impl<'repo> LockedMount<'repo, '_> {
                 let mut replay = MountReplayResult::default();
                 replay_record(self.state()?, &journal, &record, &handle, &mut replay)?;
                 mark_published(&journal, &mut record)?;
-                handle.set_activity(ProgressActivity::RegeneratingExcludes);
-                sync_mount_excludes(self.repo, self.state()?, &post_effective_config)?;
+                handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
+                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
                 Ok(MountMutationOutcome {
                     removed,
                     imported: replay.imported,
@@ -837,8 +837,8 @@ impl<'repo> LockedMount<'repo, '_> {
                     .save_config_scoped(&record.post_config, record.scope)
                     .map_err(MountWorkflowError::publish_config)?;
                 mark_published(&journal, &mut record)?;
-                task.set_activity(ProgressActivity::RegeneratingExcludes);
-                sync_mount_excludes(self.repo, self.state()?, &post_effective_config)?;
+                task.set_activity(ProgressActivity::ReconcilingGitIgnore);
+                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
                 Ok(removed)
             },
         )?;
@@ -944,14 +944,14 @@ fn mount_journal(repo: &Repository) -> MountJournal {
     MountJournal::open(repo.layout())
 }
 
-fn sync_mount_excludes(
+fn reconcile_mount_gitignore(
     repo: &Repository,
     state: &mut MountMutationSession<'_>,
     config: &Config,
 ) -> Result<(), MountWorkflowError> {
-    crate::excludes::sync_from_mount_mutation(repo, state, config)
+    crate::gitignore::reconcile_proven(repo, &mut state.gitignore_state(), config, &[])
         .map(drop)
-        .map_err(MountWorkflowError::sync_excludes)
+        .map_err(MountWorkflowError::reconcile_gitignore)
 }
 
 /// Removes the active journal before its now-disposable staged rows.
@@ -1036,11 +1036,11 @@ fn recover_pending_mount_transaction_locked(
                 replay_record(&mut state, &journal, &record, &handle, &mut replay)?;
                 mark_published(&journal, &mut record)?;
             }
-            handle.set_activity(ProgressActivity::RegeneratingExcludes);
+            handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
             let effective_config = repo
                 .load_config()
-                .map_err(MountWorkflowError::sync_excludes)?;
-            sync_mount_excludes(repo, &mut state, &effective_config)?;
+                .map_err(MountWorkflowError::reconcile_gitignore)?;
+            reconcile_mount_gitignore(repo, &mut state, &effective_config)?;
             Ok::<_, MountWorkflowError>(())
         },
     )?;
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_finishes_journaled_add_and_regenerates_excludes() {
+    fn recovery_finishes_journaled_add_and_reconciles_gitignore() {
         let (_source_dir, prepared) = prepared_source('a');
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
@@ -1168,9 +1168,8 @@ mod tests {
                 .by_name
                 .contains_key(&name)
         );
-        let excludes =
-            std::fs::read_to_string(destination_dir.path().join(".git/info/exclude")).unwrap();
-        assert!(excludes.contains("/models/weights.bin"));
+        let gitignore = std::fs::read_to_string(destination_dir.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains("/models\n"));
         assert!(
             !destination_dir
                 .path()
@@ -1199,9 +1198,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome.removed, 1);
-        let excludes =
-            std::fs::read_to_string(destination_dir.path().join(".git/info/exclude")).unwrap();
-        assert!(!excludes.contains("/models/weights.bin"));
+        // Nothing is tracked any more, so Gat's block and its file are gone.
+        assert!(!destination_dir.path().join(".gitignore").exists());
     }
 
     #[test]

@@ -36,15 +36,15 @@
 //! use gat_engine::Repo;
 //! ```
 //!
-//! Managed Git exclusions are maintained through repository mutation and
+//! The managed `.gitignore` block is maintained through repository mutation and
 //! maintenance capabilities; physical helpers and their errors stay internal.
 //!
 //! ```compile_fail
-//! use gat_engine::sync_excludes_from_lock;
+//! use gat_engine::reconcile_gitignore;
 //! ```
 //!
 //! ```compile_fail
-//! use gat_engine::ExcludesError;
+//! use gat_engine::GitIgnoreError;
 //! ```
 //!
 //! Route identities stay inside the compiled policy; reports borrow the
@@ -129,9 +129,9 @@ mod compare;
 mod config_file;
 mod desired_operation;
 mod desired_view;
-mod excludes;
 mod gc;
 mod git_location;
+mod gitignore;
 mod history;
 mod initialization;
 mod invocation;
@@ -160,7 +160,7 @@ mod transfer;
 mod workspace;
 mod worktree;
 
-pub use gat_io::{AddExclusion, AddExclusionReason, InvalidFileRemoteReason};
+pub use gat_io::{AddExclusion, AddExclusionReason, InvalidFileRemoteReason, MergeAttributes};
 
 pub use cache_presence::CachePresenceSession;
 pub use compare::{
@@ -172,12 +172,12 @@ pub use config_file::{
 };
 pub use desired_operation::{DesiredOperation, SelectionOperation};
 pub use desired_view::DesiredView;
-pub use excludes::SyncStatus as ExcludesSyncStatus;
 pub use gc::{
     GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
     GcRepositoryIssue,
 };
 pub use git_location::{GitLocationValidationError, validate_git_location};
+pub use gitignore::{GitIgnoreClean, GitIgnoreStatus, GitInspect};
 pub use history::{
     HistoryError, HistoryErrorKind, HistoryVisitStats, ResolveCommitError, ResolveCommitErrorKind,
     parse_cli_date,
@@ -193,7 +193,7 @@ pub use limits::{
 };
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
+    DbIntegrityFailure, DbUnreadableReason, GitClean, GitRepair, LiveLockInvalidReason,
     LiveLockState, LockClean, LockMaintenanceState, LockRepair, LockRepairRequest,
     MaintenanceError, MaintenanceErrorKind, MaintenanceService, PreparedTxnStatus, RecoveryChoice,
     RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
@@ -231,8 +231,8 @@ pub use repository_access::{
     StateFailureKind,
 };
 pub use repository_mutation::{
-    AddCandidate, DesiredMutation, DesiredState, GitPathStatus, MaterializationSession,
-    MaterializedEntry, PreparedMove, RepositoryMutationError, RepositoryStateError,
+    AddCandidate, DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry,
+    PreparedMove, Publication, RepositoryMutationError, RepositoryStateError,
 };
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
@@ -245,8 +245,8 @@ pub use transfer::{
     visit_current_state_objects, visit_history_objects,
 };
 pub use workspace::sync::{
-    CacheFailureKind as SyncCacheFailureKind, ExcludesFailureKind as SyncExcludesFailureKind,
-    FileStateFailureKind as SyncFileStateFailureKind,
+    CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
+    GitIgnoreFailureKind as SyncGitIgnoreFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
     SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
@@ -366,12 +366,8 @@ pub mod test_support {
         crate::SyncError::flush_after_failure(primary, flush)
     }
 
-    pub use crate::excludes::{
-        managed_block_present as managed_block_present_for_test,
-        remove_managed_block as remove_managed_block_for_test, sync as sync_excludes_for_test,
-        sync_from_lock as sync_excludes_from_lock_for_test,
-    };
     pub use crate::gc::test_support::{gc_sweep_failure, repository_issue};
+    pub use crate::gitignore::reconcile as reconcile_gitignore_for_test;
     pub use crate::limits::ExecutionLimits;
     pub use crate::path_policy::test_support::{
         policy_comparisons, policy_compilations, remote_route_resolutions,

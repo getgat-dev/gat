@@ -34,18 +34,84 @@ fn mv_with_progress(
 }
 
 #[test]
-fn mv_exclude_failure_reports_completed_move_and_retry_cannot_resume() {
+fn mv_rejects_infrastructure_before_touching_the_worktree_or_lock() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let src = Path::new("a.bin");
+    std::fs::write(tmp.path().join(src), b"payload").unwrap();
+    add(&repo, &[src.to_owned()], &NoopProgress).unwrap();
+    let read = |name: &str| std::fs::read(tmp.path().join(name)).unwrap();
+    let ignore = read(".gitignore");
+    let lock = read("gat.lock");
+
+    for dst in [
+        ".gitignore",
+        ".GITIGNORE",
+        "Gat.Lock/ab.tsv",
+        ".gatignore",
+        "gat.lock/46.tsv",
+        "gat.yaml",
+        ".git/config",
+        "vendor/.GiT/config",
+        ".gat/state",
+    ] {
+        for force in [false, true] {
+            assert!(
+                matches!(
+                    mv(&repo, src, Path::new(dst), force),
+                    Err(MoveError::Path(
+                        gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+                    ))
+                ),
+                "{dst} force={force}"
+            );
+        }
+    }
+    assert_eq!(read("a.bin"), b"payload");
+    assert_eq!(read(".gitignore"), ignore);
+    assert_eq!(read("gat.lock"), lock);
+}
+
+#[test]
+fn mv_cannot_move_infrastructure_named_in_an_existing_lock() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let ignore = tmp.path().join(".gitignore");
+    std::fs::write(&ignore, b"# user settings\n").unwrap();
+    let mut lock = gat_core::lock::Lock::default();
+    lock.upsert(gp(".gitignore"), gat_core::oid::Oid::from_bytes([1; 32]));
+    repo.publish_lock_fixture(&lock).unwrap();
+
+    let result = mv(&repo, Path::new(".gitignore"), Path::new("other"), true);
+    assert!(matches!(
+        result,
+        Err(MoveError::Path(
+            gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+        ))
+    ));
+    assert_eq!(std::fs::read(ignore).unwrap(), b"# user settings\n");
+    assert!(!tmp.path().join("other").exists());
+    assert_eq!(
+        gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries,
+        lock.entries
+    );
+}
+
+#[test]
+fn mv_gitignore_failure_reports_completed_move_and_retry_cannot_resume() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    let exclude = tmp.path().join(".git/info/exclude");
-    std::fs::remove_file(&exclude).unwrap();
-    std::fs::create_dir(&exclude).unwrap();
+    let gitignore = tmp.path().join(".gitignore");
+    std::fs::remove_file(&gitignore).unwrap();
+    std::fs::create_dir(&gitignore).unwrap();
 
     let error = mv(&repo, Path::new("a.bin"), Path::new("b.bin"), false).unwrap_err();
     assert!(matches!(error, MoveError::Published { source, .. }
-        if matches!(*source, gat_engine::RepositoryMutationError::RegenerateExcludes { .. })));
+        if matches!(*source, gat_engine::RepositoryMutationError::ReconcileGitIgnore { .. })));
     assert!(!tmp.path().join("a.bin").exists());
     assert_eq!(std::fs::read(tmp.path().join("b.bin")).unwrap(), b"payload");
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
@@ -58,7 +124,7 @@ fn mv_exclude_failure_reports_completed_move_and_retry_cannot_resume() {
         mv(&repo, Path::new("a.bin"), Path::new("b.bin"), false),
         Err(MoveError::SourceNotTracked { .. })
     ));
-    assert!(exclude.is_dir());
+    assert!(gitignore.is_dir());
 }
 
 #[test]
@@ -75,9 +141,9 @@ fn mv_renames_a_tracked_file_updating_lock_and_disk() {
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     assert_eq!(lock.entries.len(), 1);
     assert_eq!(lock.entries[0].path, "b.bin");
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("b.bin"));
-    assert!(!exclude.contains("a.bin"));
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("b.bin"));
+    assert!(!gitignore.contains("a.bin"));
 }
 
 /// A flat `gat.lock` mutation must take the same sparse,

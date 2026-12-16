@@ -1,4 +1,5 @@
 use crate::ownership::{OwnershipError, assert_no_owned_entry, assert_root_owned};
+use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::lexical_path::GatPath;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
@@ -6,7 +7,7 @@ use gat_core::progress::{
 use gat_engine::{
     DestinationKind, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
     WorktreeMoveError, WorktreePathError, WorktreeRollbackError, inspect_move_destination,
-    move_worktree_path, validate_mutation_path,
+    move_worktree_path, reject_infrastructure_path, validate_mutation_path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +99,7 @@ pub fn move_path(
     progress: &dyn ProgressReporter,
 ) -> Result<MoveOutcome> {
     let MoveRequest { src, dst, force } = request;
+    reject_infrastructure_path(&dst)?;
     repo.with_desired_mutation(progress, |cfg, mut desired| {
         let policy = MountOwnership::new(&cfg.mounts)?;
         assert_root_owned(&policy, &dst)?;
@@ -132,12 +134,14 @@ pub fn move_path(
             ProgressOperation::ApplyingChanges,
         ));
         let pending = move_on_disk(repo, &src, &dst)?;
-        if let Err(error) = prepared.publish() {
-            return Err(rollback_or_report(error, pending, &src, &dst));
-        }
+        let published = match prepared.publish() {
+            Ok(published) => published,
+            Err(error) => return Err(rollback_or_report(error, pending, &src, &dst)),
+        };
         pending.commit();
+        // One rule covers a moved file and a moved directory alike.
         desired
-            .sync_excludes()
+            .reconcile_gitignore(published, &[GitIgnoreRule::path(&dst)])
             .map_err(|source| MoveError::Published {
                 src: src.clone(),
                 dst: dst.clone(),

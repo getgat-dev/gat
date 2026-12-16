@@ -226,7 +226,8 @@ mod tests {
                 SettingKey::CacheIngestStrategy => vec!["safe".into()],
                 SettingKey::SyncTrustState
                 | SettingKey::SyncAutoFetch
-                | SettingKey::SyncAutoRepair => vec!["true".into()],
+                | SettingKey::SyncAutoRepair
+                | SettingKey::GitManageGitignore => vec!["true".into()],
                 SettingKey::LockShardLevels => vec!["2".into()],
                 SettingKey::GitIgnorePatterns => vec!["a,b/**".into(), "space name/**".into()],
                 _ => vec!["7".into()],

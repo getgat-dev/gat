@@ -318,7 +318,7 @@ fn directory_coverage_respects_component_boundaries_and_root() {
 #[test]
 fn add_reports_ignored_entries_with_bounded_sorted_samples() {
     let (tmp, repo) = repository();
-    std::fs::write(tmp.path().join(".gitignore"), "*.bin\nblocked/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "*.bin\nblocked/\n").unwrap();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
     std::fs::write(tmp.path().join("blocked/unseen.bin"), b"unseen").unwrap();
     for index in (0..20).rev() {
@@ -336,7 +336,7 @@ fn add_reports_ignored_entries_with_bounded_sorted_samples() {
     let ignored = outcome
         .exclusions
         .iter()
-        .find(|item| item.reason == gat_engine::AddExclusionReason::GitIgnore)
+        .find(|item| item.reason == gat_engine::AddExclusionReason::GatIgnore)
         .unwrap();
     assert_eq!(ignored.files, 20);
     assert_eq!(ignored.directories, 1);
@@ -510,7 +510,7 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
 fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
-    std::fs::write(tmp.path().join(".gitignore"), "blocked/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "blocked/\n").unwrap();
     std::fs::write(tmp.path().join("blocked/unseen.bin"), b"ignored").unwrap();
     let error = add(
         &repo,
@@ -527,7 +527,7 @@ fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
 fn unmatched_glob_does_not_count_an_incompatible_ignored_directory() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("data")).unwrap();
-    std::fs::write(tmp.path().join(".gitignore"), "data/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "data/\n").unwrap();
     std::fs::write(tmp.path().join("data/x.bin"), b"ignored").unwrap();
     let error = add(
         &repo,
@@ -544,7 +544,7 @@ fn unmatched_glob_does_not_count_an_incompatible_ignored_directory() {
 fn compatible_ignored_subtrees_still_explain_zero_adds() {
     let (tmp, repo) = repository();
     std::fs::create_dir_all(tmp.path().join("da/nested")).unwrap();
-    std::fs::write(tmp.path().join(".gitignore"), "da/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "da/\n").unwrap();
     std::fs::write(tmp.path().join("da/nested/x.bin"), b"ignored").unwrap();
     for pattern in ["d?/*.bin", "d[ab]/*.bin", "d?/**/*.bin", "d?/**"] {
         let outcome = add(
@@ -559,7 +559,7 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
         let ignored = outcome
             .exclusions
             .iter()
-            .find(|item| item.reason == gat_engine::AddExclusionReason::GitIgnore)
+            .find(|item| item.reason == gat_engine::AddExclusionReason::GatIgnore)
             .unwrap();
         assert_eq!(ignored.files, 0);
         assert_eq!(ignored.directories, 1);
@@ -568,40 +568,24 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
 }
 
 #[test]
-fn tracked_descendants_do_not_hide_an_unsearched_ignored_scope() {
+fn git_ignore_rules_do_not_narrow_an_add() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("data")).unwrap();
-    std::fs::write(tmp.path().join("data/kept.txt"), b"tracked").unwrap();
-    add(
+    std::fs::write(tmp.path().join(".gitignore"), "data/\n*.bin\n").unwrap();
+    std::fs::write(tmp.path().join("data/new.bin"), b"new content").unwrap();
+    std::fs::write(tmp.path().join("top.bin"), b"top content").unwrap();
+
+    let outcome = add(
         &repo,
         AddRequest {
-            paths: vec![spec("data/kept.txt")],
+            paths: vec![spec("**/*.bin")],
             force: false,
         },
     )
     .unwrap();
-    std::fs::write(tmp.path().join(".gitignore"), "data/\n").unwrap();
-    std::fs::write(tmp.path().join("data/new.bin"), b"new content").unwrap();
 
-    for (selector, expected_added) in [("**/*.bin", 0), ("**/kept.txt", 1)] {
-        let outcome = add(
-            &repo,
-            AddRequest {
-                paths: vec![spec(selector)],
-                force: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(outcome.added_count, expected_added, "{selector}");
-        let ignored = outcome
-            .exclusions
-            .iter()
-            .find(|item| item.reason == gat_engine::AddExclusionReason::GitIgnore)
-            .unwrap();
-        assert_eq!(ignored.files, 0);
-        assert_eq!(ignored.directories, 1);
-        assert_eq!(ignored.samples, vec![GatPath::normalize("data").unwrap()]);
-    }
+    assert_eq!(outcome.added_count, 2);
+    assert!(outcome.exclusions.is_empty());
 }
 
 #[test]

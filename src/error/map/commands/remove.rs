@@ -14,16 +14,22 @@ impl From<RemoveError> for Failure {
             RemoveError::Glob(source) => source.into(),
             RemoveError::Acquisition(source) => (*source).into(),
             RemoveError::PathPolicy(source) => source.into(),
+            RemoveError::RepositoryMutation(source) if source.is_after_publication() => {
+                after_publication(
+                    (*source).into(),
+                    "Reconciling .gitignore failed; materialized ownership cleanup completed.",
+                )
+            }
             RemoveError::RepositoryMutation(source) => (*source).into(),
             RemoveError::Cleanup(source) => after_publication(
                 cleanup_failure(*source),
                 "Working-tree cleanup failed; some selected files or empty directories may \
-                 remain. Materialized ownership and Git exclusions have not been updated.",
+                 remain. Materialized ownership and .gitignore have not been updated.",
             ),
             RemoveError::ForgetMaterialized { cached, source } => {
                 let failure = after_publication(
                     (*source).into(),
-                    "Materialized ownership cleanup failed; Git exclusions have not been updated.",
+                    "Materialized ownership cleanup failed; .gitignore has not been updated.",
                 );
                 if !cached {
                     return failure;
@@ -36,10 +42,6 @@ impl From<RemoveError> for Failure {
                     ]))
                 })
             }
-            RemoveError::SyncExcludes(source) => after_publication(
-                (*source).into(),
-                "Git exclusion regeneration failed; materialized ownership cleanup completed.",
-            ),
         }
     }
 }
@@ -169,17 +171,18 @@ mod tests {
                 cached
             );
         }
-        let failure: Failure =
-            RemoveError::SyncExcludes(Box::new(RepositoryMutationError::RegenerateExcludes {
+        let failure: Failure = RemoveError::RepositoryMutation(Box::new(
+            RepositoryMutationError::ReconcileGitIgnore {
                 source: Box::new(
                     gat_io::AtomicError::PublishFailed {
-                        path: "exclude".into(),
+                        path: ".gitignore".into(),
                         source: std::io::Error::other(SENTINEL),
                     }
                     .into(),
                 ),
-            }))
-            .into();
+            },
+        ))
+        .into();
         assert_partial(&failure, ErrorCode::FilesystemUnavailable);
         assert!(
             failure

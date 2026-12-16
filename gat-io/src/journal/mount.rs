@@ -84,7 +84,7 @@ impl MountTxnChange {
 pub enum MountTxnPhase {
     /// Configuration and desired rows may be incomplete; replay uses staged rows.
     Publish,
-    /// Publication is durable; only derived excludes and journal cleanup remain.
+    /// Publication is durable; only `.gitignore` reconciliation and journal cleanup remain.
     Regenerate,
 }
 

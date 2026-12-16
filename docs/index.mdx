@@ -81,7 +81,7 @@ gat remote add origin gcs://my-bucket/gat
 gat add models/encoder.safetensors
 
 # Commit the metadata with Git
-git add gat.lock gat.yaml
+git add gat.lock gat.yaml .gitignore
 git commit -m "Track encoder weights"
 
 # Upload the content

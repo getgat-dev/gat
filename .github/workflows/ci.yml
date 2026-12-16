@@ -93,6 +93,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Release version bump fixtures
+        run: bash tools/check/test-bump-version.sh
       - name: Checker tests
         run: cargo test --locked -p gat-check
       - name: Repository policy checks
@@ -128,11 +130,13 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.140
+      # Use the same workspace feature set for both harnesses. Building
+      # default members first leaves a second set of binaries on disk.
       - name: Tests
         env:
           PARTITION: ${{ matrix.partition }}
         shell: bash
-        run: cargo nextest run --profile ci --all-features --locked --no-fail-fast --partition "hash:$PARTITION"
+        run: cargo nextest run --workspace --profile ci --all-features --locked --no-fail-fast --partition "hash:$PARTITION"
       # Nextest runs each test in its own process and skips doctests. Run the
       # whole workspace once under Cargo's native harness so unit, integration,
       # and doc targets stay valid there too.
@@ -141,7 +145,7 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: Doctests
         if: runner.os != 'Linux' && startsWith(matrix.partition, '1/')
-        run: cargo test --doc --all-features --locked
+        run: cargo test --workspace --doc --all-features --locked
 
   msrv:
     needs: changes

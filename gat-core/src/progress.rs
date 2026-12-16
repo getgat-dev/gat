@@ -149,8 +149,8 @@ pub enum ProgressActivity {
     PublishingDesiredState,
     /// Recording newly materialized state.
     RecordingMaterializedState,
-    /// Regenerating Git excludes.
-    RegeneratingExcludes,
+    /// Reconciling Gat's block in `.gitignore`.
+    ReconcilingGitIgnore,
     /// Checking whether a candidate can reuse an existing OID.
     CheckingReuseStatus,
     /// Walking a directory to discover candidate files.

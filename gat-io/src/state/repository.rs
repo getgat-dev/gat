@@ -7,11 +7,11 @@
 //! publication evidence, and materialized proof rows.
 
 use super::{
-    CandidateBound, DesiredQuery, DesiredRefreshError, DesiredRows, MaterializedRow, StateStore,
-    StateStoreError,
+    CandidateBound, DesiredQuery, DesiredRefreshError, MaterializedRow, StateStore, StateStoreError,
 };
+use crate::GatIgnore;
 use crate::cache::{CacheClient, CacheError, IngestStrategy};
-use crate::git::{AddExclusion, AddExclusionReason, GatIgnore, GitDiscovery, GitDiscoveryError};
+use crate::git::{AddExclusion, GitDiscovery, GitDiscoveryError, GitIgnoreVerification};
 use crate::lock::{LockError, LockShardLevels, LockStore, LockWriteGuard};
 use crate::repository_layout::RepositoryLayout;
 use crate::worktree::{self, WorktreeMutationError};
@@ -169,24 +169,16 @@ impl<'repo> DesiredStateSession<'repo> {
     }
 
     fn git(&self) -> Result<&GitDiscovery, GitDiscoveryError> {
-        if self.git.get().is_none() {
-            let _ = self.git.set(GitDiscovery::open(self.layout)?);
+        if let Some(git) = self.git.get() {
+            return Ok(git);
         }
-        Ok(self.git.get().expect("initialized above"))
+        let git = GitDiscovery::open(self.layout)?;
+        Ok(self.git.get_or_init(|| git))
     }
 
-    pub fn with_git_path_status_lookup<T, E>(
-        &self,
-        f: impl FnOnce(
-            &mut dyn FnMut(&str) -> Result<crate::git::GitPathStatus, GitDiscoveryError>,
-        ) -> Result<T, E>,
-    ) -> Result<Result<T, E>, GitDiscoveryError> {
-        self.git()?.with_path_status_lookup(f)
-    }
-
-    pub fn desired_any_exact(&self, path: &GatPath) -> Result<bool, StateStoreError> {
-        self.store
-            .desired_any(DesiredQuery::exact(std::slice::from_ref(path)))
+    /// Whether `path` is present in the plain-Git index.
+    pub fn is_git_tracked(&self, path: &GatPath) -> Result<bool, GitDiscoveryError> {
+        Ok(self.git()?.is_tracked(path))
     }
 
     /// Desired entries for exactly `paths`, in path order; a path without a
@@ -378,179 +370,39 @@ impl<'repo> DesiredStateSession<'repo> {
         }
     }
 
-    /// Discover add candidates with one Git open and one streamed desired
-    /// overlay from this session's already-refreshed store.
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "The merge arm has already matched the desired entry as Some"
-    )]
+    /// Only the filesystem walk selects candidates. Match its sorted paths
+    /// against one ordered cursor to reuse existing content IDs without
+    /// inspecting excluded files or directories again.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
-        gatignore: &GatIgnore,
-        force: bool,
+        gatignore: Option<&GatIgnore>,
         exclusions: &mut Vec<AddExclusion>,
     ) -> Result<Vec<(GatPath, Option<Oid>)>, AddCandidateDiscoveryError> {
-        let git = self.git()?;
-        let mut observation_error = None;
-        let mut ignored_files = Vec::new();
-        let discovered_paths =
-            git.discover_files_observing(dir, force, &mut |rel, reason, directory| {
-                let Ok(path) = GatPath::parse_canonical(rel) else {
-                    return true;
-                };
-                if let Some(dir) = dir {
-                    let scope = dir.as_str();
-                    if rel != scope
-                        && !rel
-                            .strip_prefix(scope)
-                            .is_some_and(|suffix| suffix.starts_with('/'))
-                        && !(directory
-                            && scope
-                                .strip_prefix(rel)
-                                .is_some_and(|suffix| suffix.starts_with('/')))
-                    {
-                        return true;
-                    }
-                }
-                if directory && let Some(glob) = residual {
-                    if !glob.can_match_descendant(rel) {
-                        return true;
-                    }
-                    let prefix = match glob.bound() {
-                        gat_core::globs::GlobBound::Any => "",
-                        gat_core::globs::GlobBound::Prefix(prefix)
-                        | gat_core::globs::GlobBound::Exact(prefix) => prefix,
-                    };
-                    if reason == AddExclusionReason::Infrastructure
-                        && !crate::worktree::is_infrastructure_path(prefix)
-                    {
-                        return true;
-                    }
-                }
-
-                if residual.is_some_and(|glob| !glob.matches(rel)) && !directory {
-                    return true;
-                }
-                if reason == AddExclusionReason::GitIgnore && !directory {
-                    ignored_files.push(path);
-                    if ignored_files.len() == 4096
-                        && let Err(error) =
-                            self.record_ignored_files(&mut ignored_files, gatignore, exclusions)
-                    {
-                        observation_error = Some(error);
-                        return false;
-                    }
-                    return true;
-                }
-                AddExclusion::record(exclusions, reason, path, directory);
-                true
-            });
-        if let Some(error) = observation_error {
-            return Err(error.into());
-        }
-        let discovered_paths = discovered_paths?;
-
-        self.record_ignored_files(&mut ignored_files, gatignore, exclusions)?;
-        let discovered_len = discovered_paths.len();
-        let discovered = discovered_paths.into_iter().filter_map(|path| {
-            let rel = path.as_str();
-            if worktree::is_infrastructure_path(rel)
-                || residual.is_some_and(|glob| !glob.matches(rel))
-            {
-                return None;
-            }
-            if !force && gatignore.is_ignored(rel) {
-                AddExclusion::record(exclusions, AddExclusionReason::GatIgnore, path, false);
-                return None;
-            }
-            Some((path, None))
-        });
-
-        let query = dir.map_or_else(DesiredQuery::all, DesiredQuery::scope);
-        let next_desired = |rows: &mut DesiredRows<'_>| {
-            while let Some(row) = rows.next()? {
-                if worktree::is_infrastructure_path(row.path.as_str())
-                    || (!force && gatignore.is_ignored(row.path.as_str()))
-                {
-                    continue;
-                }
-                if residual.is_some_and(|glob| !glob.matches(row.path.as_str())) {
-                    continue;
-                }
-                if git.is_tracked(&row.path) {
-                    continue;
-                }
-                let Ok((_, kind)) = worktree::inspect_read_path(self.layout.root_path(), &row.path)
-                else {
-                    continue;
-                };
-                if kind != worktree::EntryKind::File {
-                    continue;
-                }
-                return Ok(Some((row.path, Some(row.oid))));
-            }
-            Ok::<_, StateStoreError>(None)
+        let discovered = self
+            .git()?
+            .discover_files(dir, residual, gatignore, exclusions)?;
+        let (Some(first), Some(last)) = (discovered.first(), discovered.last()) else {
+            return Ok(Vec::new());
         };
 
+        let query = DesiredQuery::between(first, last);
         self.store.with_desired_rows(query, move |mut rows| {
-            let mut candidates = Vec::with_capacity(discovered_len);
-            let mut discovered = discovered.peekable();
-            let mut desired = next_desired(&mut rows)?;
-            loop {
-                match (discovered.peek(), &desired) {
-                    (None, None) => break,
-                    (None, Some(_)) => {
-                        candidates.push(desired.take().expect("matched Some"));
-                        desired = next_desired(&mut rows)?;
-                    }
-                    (Some(_), None) => {
-                        candidates.push(discovered.next().expect("matched Some"));
-                    }
-                    (Some((discovered_path, _)), Some((desired_path, _))) => {
-                        match discovered_path.cmp(desired_path) {
-                            std::cmp::Ordering::Less => {
-                                candidates.push(discovered.next().expect("matched Some"));
-                            }
-                            std::cmp::Ordering::Greater => {
-                                candidates.push(desired.take().expect("matched Some"));
-                                desired = next_desired(&mut rows)?;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                candidates.push(desired.take().expect("matched Some"));
-                                discovered.next();
-                                desired = next_desired(&mut rows)?;
-                            }
-                        }
-                    }
+            let mut candidates = Vec::with_capacity(discovered.len());
+            let mut desired = rows.next()?;
+            for path in discovered {
+                while desired.as_ref().is_some_and(|row| row.path < path) {
+                    desired = rows.next()?;
                 }
+                let oid = desired
+                    .as_ref()
+                    .filter(|row| row.path == path)
+                    .map(|row| row.oid);
+                candidates.push((path, oid));
             }
-            Ok::<_, AddCandidateDiscoveryError>(candidates)
+            Ok(candidates)
         })
-    }
-
-    fn record_ignored_files(
-        &self,
-        paths: &mut Vec<GatPath>,
-        gatignore: &GatIgnore,
-        exclusions: &mut Vec<AddExclusion>,
-    ) -> Result<(), StateStoreError> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let desired = self.store.desired_rows(DesiredQuery::exact(paths.iter()))?;
-        let desired: HashSet<_> = desired.iter().map(|entry| &entry.path).collect();
-        for path in paths.drain(..) {
-            if desired.contains(&path) {
-                if gatignore.is_ignored(path.as_str()) {
-                    AddExclusion::record(exclusions, AddExclusionReason::GatIgnore, path, false);
-                }
-            } else {
-                AddExclusion::record(exclusions, AddExclusionReason::GitIgnore, path, false);
-            }
-        }
-        Ok(())
     }
 
     pub fn into_mutation(
@@ -592,7 +444,7 @@ impl<'repo> DesiredStateSession<'repo> {
 ///
 /// Physical publication shape and receipts are private. The same refreshed
 /// state connection is retained through desired publication, materialized
-/// bookkeeping, and desired-path streaming for excludes.
+/// bookkeeping, and the desired-path walk for `.gitignore`.
 pub struct DesiredMutationSession<'repo> {
     layout: &'repo RepositoryLayout,
     store: StateStore,
@@ -825,91 +677,101 @@ impl<'repo> DesiredMutationSession<'repo> {
         self.store.remove_exact(paths)
     }
 
-    /// The desired paths and managed-exclude record of this session's state,
+    /// The desired paths and `.gitignore` record of this session's state,
     /// reflecting every publication already made through it.
-    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
-        ExcludeState {
+    pub const fn gitignore_state(&mut self) -> GitIgnoreState<'_> {
+        GitIgnoreState {
             store: &mut self.store,
             full_lock: self.full_lock.as_ref(),
         }
     }
 }
 
-/// One state view's desired paths together with the record of which inputs
-/// generated `.git/info/exclude`'s managed block. Sync's store and the
-/// mutation sessions hand this out so excludes are proven and recorded
+/// What [`GitIgnoreState::prove`] found of the reconciliation on record.
+pub enum GitIgnoreProof {
+    /// It holds: the block of `count` rules is in place.
+    Current { count: usize },
+    /// It does not. Where the inputs are the recorded ones, `.gitignore`
+    /// was read and found changed, and that read is where the next
+    /// reconciliation can start from.
+    Stale(Option<crate::git::GitIgnoreObservation>),
+}
+
+/// One state view's desired paths together with the record of the managed
+/// block's last reconciliation. Sync's store and the
+/// mutation sessions hand this out so the block is proven and recorded
 /// through one path, without exposing their store or publication shape.
-pub struct ExcludeState<'a> {
+pub struct GitIgnoreState<'a> {
     store: &'a mut StateStore,
     full_lock: Option<&'a Lock>,
 }
 
-impl ExcludeState<'_> {
+impl GitIgnoreState<'_> {
     /// See [`StateStore::desired_fingerprint`].
     pub fn desired_fingerprint(&self) -> Result<[u8; 32], StateStoreError> {
         self.store.desired_fingerprint()
     }
 
-    /// See [`StateStore::exclude_record`].
-    pub fn exclude_record(&self) -> Result<super::ExcludeRecord, StateStoreError> {
-        self.store.exclude_record()
-    }
-
-    /// See [`StateStore::refresh_exclude_verification`].
-    pub fn refresh_exclude_verification(
+    /// Check, as cheaply as it can be told, whether the reconciliation on
+    /// record still holds for the inputs `fingerprint` identifies: the
+    /// record names them, and one stat of `.gitignore` matches the recorded
+    /// proof or, failing that, one read finds the recorded block.
+    pub fn prove<E>(
         &mut self,
-        verification: crate::git::InfoExcludeVerification,
-    ) -> Result<(), StateStoreError> {
-        self.store.refresh_exclude_verification(verification)
+        layout: &RepositoryLayout,
+        fingerprint: [u8; 32],
+    ) -> Result<GitIgnoreProof, E>
+    where
+        E: From<StateStoreError> + From<crate::git::GitIgnoreFileError>,
+    {
+        let record = self.store.gitignore_record()?;
+        if record.fingerprint() != Some(fingerprint) {
+            return Ok(GitIgnoreProof::Stale(None));
+        }
+        Ok(match crate::git::verify_gitignore(layout, &record)? {
+            GitIgnoreVerification::Current(refreshed) => {
+                if let Some(proof) = refreshed {
+                    self.store.refresh_gitignore_proof(proof)?;
+                }
+                GitIgnoreProof::Current {
+                    count: record.count(),
+                }
+            }
+            GitIgnoreVerification::Stale(observation) => GitIgnoreProof::Stale(Some(observation)),
+        })
     }
 
-    /// See [`StateStore::record_exclude_output`].
-    pub fn record_exclude_output(
+    /// See [`StateStore::record_gitignore_output`].
+    pub fn record_gitignore_output(
         &mut self,
         fingerprint: [u8; 32],
         count: usize,
-        block_identity: [u8; 32],
-        update: crate::git::InfoExcludeUpdate,
+        update: crate::git::GitIgnoreUpdate,
     ) -> Result<(), StateStoreError> {
         self.store
-            .record_exclude_output(fingerprint, count, block_identity, update)
+            .record_gitignore_output(fingerprint, count, update)
     }
 
-    /// Visit sorted, unique desired paths from the already-available semantic
-    /// source. Full-fallback mutations reuse their retained lock; otherwise
-    /// the store streams them. Callers never observe which persistence shape
-    /// supplied the rows. Covered descendants are skipped by indexed seeks in
-    /// the store or filtered from an already-retained lock.
-    pub fn visit_desired_paths<E>(
+    /// Walk the desired paths from the already-available semantic source:
+    /// the lock a full-fallback mutation retained, else the store.
+    pub fn walk_desired_paths<E>(
         &self,
-        excluded: &super::DesiredPathExclusions,
-        mut visit: impl FnMut(&GatPath) -> Result<(), E>,
+        visit: impl FnMut(&GatPath) -> Result<super::DesiredWalk, E>,
     ) -> Result<(), E>
     where
         E: From<StateStoreError>,
     {
-        if let Some(lock) = self.full_lock {
-            let mut paths: Vec<_> = lock
-                .entries
-                .iter()
-                .map(|entry| &entry.path)
-                .filter(|path| !excluded.contains(path))
-                .collect();
-            paths.sort_unstable();
-            paths.dedup();
-            for path in paths {
-                visit(path)?;
-            }
-            return Ok(());
+        match self.full_lock {
+            Some(lock) => super::DesiredWalk::over_lock(lock, visit),
+            None => self.store.walk_desired_paths(visit),
         }
-        self.store.visit_desired_paths_excluding(excluded, visit)
     }
 }
 
 impl StateStore {
-    /// This store's desired paths and managed-exclude record.
-    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
-        ExcludeState {
+    /// This store's desired paths and `.gitignore` record.
+    pub const fn gitignore_state(&mut self) -> GitIgnoreState<'_> {
+        GitIgnoreState {
             store: self,
             full_lock: None,
         }
@@ -1079,9 +941,9 @@ impl<'repo> MountMutationSession<'repo> {
         Ok(())
     }
 
-    /// The desired paths and managed-exclude record of this session's state.
-    pub const fn exclude_state(&mut self) -> ExcludeState<'_> {
-        self.store.exclude_state()
+    /// The desired paths and `.gitignore` record of this session's state.
+    pub const fn gitignore_state(&mut self) -> GitIgnoreState<'_> {
+        self.store.gitignore_state()
     }
 }
 
@@ -1459,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_sessions_share_descendant_pruning_across_sources() {
+    fn mutation_sessions_walk_the_desired_paths_of_either_source() {
         for depth in [0, 2] {
             let (_temp, layout) = layout();
             let target = LockShardLevels::new(depth).unwrap();
@@ -1473,37 +1335,74 @@ mod tests {
                     .collect(),
             };
             StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
-            let excluded = super::super::DesiredPathExclusions::new([gp("data")]);
+            // Skips below `data` on meeting a path there.
+            let walk = |state: GitIgnoreState<'_>| {
+                let mut visited = Vec::new();
+                state
+                    .walk_desired_paths(|path| -> Result<_, StateStoreError> {
+                        visited.push(path.as_str().to_string());
+                        Ok(if path.is_or_under(&gp("data")) {
+                            crate::DesiredWalk::SkipBelow(gp("data"))
+                        } else {
+                            crate::DesiredWalk::Next
+                        })
+                    })
+                    .unwrap();
+                visited
+            };
+            let sought = ["data/a", "data0/c", "keep"];
             {
                 let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
-                for retained_lock in [false, true] {
-                    if retained_lock {
-                        let mut retained = lock.clone();
-                        retained.entries.reverse();
-                        retained.entries.push(retained.entries[0].clone());
-                        session.full_lock = Some(retained);
-                    }
-                    let mut visited = Vec::new();
-                    session
-                        .exclude_state()
-                        .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
-                            visited.push(path.as_str().to_string());
-                            Ok(())
-                        })
-                        .unwrap();
-                    assert_eq!(visited, ["data0/c", "keep"]);
-                }
+                assert_eq!(walk(session.gitignore_state()), sought);
+                // A retained lock is walked in memory, with the same skips.
+                session.full_lock = Some(lock);
+                assert_eq!(walk(session.gitignore_state()), sought);
             }
             let mut session = MountMutationSession::acquire(&layout, target).unwrap();
-            let mut visited = Vec::new();
-            session
-                .exclude_state()
-                .visit_desired_paths(&excluded, |path| -> Result<(), StateStoreError> {
-                    visited.push(path.as_str().to_string());
-                    Ok(())
-                })
+            assert_eq!(walk(session.gitignore_state()), sought);
+        }
+    }
+
+    #[test]
+    fn discovery_reads_only_the_span_of_selected_paths() {
+        let temp = test_support_git::empty_git_repo();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let entries = ["a", "m1", "m3", "z"]
+            .map(|name| Entry {
+                path: gp(name),
+                oid: oid('a'),
+            })
+            .to_vec();
+        StateStore::publish_repository_for_test(&layout, &Lock { entries }, LockShardLevels::FLAT)
+            .unwrap();
+        for name in ["a", "m1", "m2", "m3", "z"] {
+            std::fs::write(temp.path().join(name), b"x").unwrap();
+        }
+        let session = DesiredStateSession::open(&layout).unwrap();
+        for (pattern, expected) in [
+            (
+                "m*",
+                vec![
+                    (gp("m1"), Some(oid('a'))),
+                    (gp("m2"), None),
+                    (gp("m3"), Some(oid('a'))),
+                ],
+            ),
+            ("*3", vec![(gp("m3"), Some(oid('a')))]),
+            ("*2", vec![(gp("m2"), None)]),
+        ] {
+            let glob = GatGlobPattern::parse(pattern).unwrap();
+            let before = test_support::snapshot();
+            let candidates = session
+                .discover_add_candidates(None, Some(&glob), None, &mut Vec::new())
                 .unwrap();
-            assert_eq!(visited, ["data0/c", "keep"]);
+            let after = test_support::snapshot();
+            assert_eq!(candidates, expected);
+            assert_eq!(
+                after.3 - before.3,
+                expected.iter().filter(|(_, oid)| oid.is_some()).count(),
+                "{pattern}"
+            );
         }
     }
 
@@ -1511,7 +1410,7 @@ mod tests {
     fn ignored_directory_summaries_do_not_query_each_desired_subtree() {
         let temp = test_support_git::empty_git_repo();
         let layout = RepositoryLayout::at(temp.path().to_path_buf());
-        std::fs::write(temp.path().join(".gitignore"), "data/d*/\n").unwrap();
+        std::fs::write(temp.path().join(".gatignore"), "data/d*/\n").unwrap();
         let entries = (0..10)
             .map(|index| {
                 let directory = format!("data/d{index:02}");
@@ -1537,19 +1436,14 @@ mod tests {
         let mut exclusions = Vec::new();
         let before = test_support::snapshot();
         let candidates = session
-            .discover_add_candidates(None, Some(&glob), &ignore, false, &mut exclusions)
+            .discover_add_candidates(None, Some(&glob), Some(&ignore), &mut exclusions)
             .unwrap();
         let after = test_support::snapshot();
         assert!(candidates.is_empty());
-        assert_eq!(
-            after.0 - before.0,
-            1,
-            "only the desired overlay should query state"
-        );
-        assert_eq!(after.1 - before.1, 1);
+        assert_eq!(after, before, "an empty walk needs no desired-state query");
         let ignored = exclusions
             .iter()
-            .find(|item| item.reason == AddExclusionReason::GitIgnore)
+            .find(|item| item.reason == crate::AddExclusionReason::GatIgnore)
             .unwrap();
         assert_eq!(ignored.files, 0, "pruned files must stay unvisited");
         assert_eq!(ignored.directories, 10);
@@ -1557,6 +1451,30 @@ mod tests {
             ignored.samples,
             vec![gp("data/d00"), gp("data/d01"), gp("data/d02")]
         );
+    }
+
+    #[test]
+    fn git_ignore_rules_do_not_hide_files_from_an_add() {
+        let temp = test_support_git::empty_git_repo();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        std::fs::write(temp.path().join(".gitignore"), "/data/\n*.bin\n").unwrap();
+        std::fs::write(temp.path().join(".git/info/exclude"), "/more/\n").unwrap();
+        for path in ["data/a.bin", "more/b.txt", "c.bin"] {
+            let full = temp.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"x").unwrap();
+        }
+        let session = DesiredStateSession::open(&layout).unwrap();
+        let mut exclusions = Vec::new();
+
+        let candidates = session
+            .discover_add_candidates(None, None, None, &mut exclusions)
+            .unwrap();
+
+        let paths: Vec<_> = candidates.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["c.bin", "data/a.bin", "more/b.txt"]);
+        // `.gitignore` itself is never a candidate, and no news.
+        assert!(exclusions.is_empty());
     }
 
     #[test]

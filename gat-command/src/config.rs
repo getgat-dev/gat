@@ -208,9 +208,10 @@ fn present_assignment(
             List(value.modes().iter().map(ToString::to_string).collect())
         }
         A::CacheIngestStrategy(value) => Scalar(ConfigScalarValue::IngestStrategy(value)),
-        A::SyncTrustState(value) | A::SyncAutoFetch(value) | A::SyncAutoRepair(value) => {
-            Scalar(ConfigScalarValue::Boolean(value))
-        }
+        A::SyncTrustState(value)
+        | A::SyncAutoFetch(value)
+        | A::SyncAutoRepair(value)
+        | A::GitManageGitignore(value) => Scalar(ConfigScalarValue::Boolean(value)),
         A::LockShardLevels(value) => Scalar(ConfigScalarValue::ShardLevels(value)),
         A::GitIgnorePatterns(value) => List(value.iter().map(|v| v.as_str().to_owned()).collect()),
         A::NetworkReadinessTimeout(value)

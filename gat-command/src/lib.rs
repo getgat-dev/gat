@@ -66,11 +66,11 @@ pub use status::{
 pub use sync::{SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateInvalidReason,
-    CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitInspect, GitRepair,
-    LiveLockInvalidReason, LiveLockState, LockClean, LockFact, LockRepair, LockState,
-    PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState,
-    StateFact, StateInspect, StateRepair, SystemError, SystemOutcome, SystemRequest, SystemScope,
-    SystemVerb, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
+    CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitIgnoreClean,
+    GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean, LockFact, LockRepair,
+    LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean,
+    StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome, SystemRequest,
+    SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
     TransactionState, system,
 };
 

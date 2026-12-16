@@ -10,8 +10,8 @@
 //!    data and must never be silently trimmed.
 //! 3. Gat-owned canonical formats (e.g. `gat.lock`) are always written with
 //!    `LF` only; CRLF is accepted on read but never produced on write.
-//! 4. Editing a file gat doesn't own outright (Git hooks, `.git/info/
-//!    exclude`, `.git/info/attributes`, ...) must preserve that file's
+//! 4. Editing a file gat doesn't own outright (Git hooks, `.gitignore`,
+//!    `.git/info/attributes`, ...) must preserve that file's
 //!    existing newline convention rather than normalizing it.
 //!
 //! These helpers are intentionally allocation-free and streaming-friendly

@@ -61,7 +61,7 @@ Already using [Git LFS](/guides/migrating-from-git-lfs) or
   <Step title="Track and commit a file">
     ```sh
     gat add assets/model.bin
-    git add gat.lock gat.yaml
+    git add gat.lock gat.yaml .gitignore .gatignore
     git commit -m "Track model with Gat"
     ```
 
@@ -69,8 +69,9 @@ Already using [Git LFS](/guides/migrating-from-git-lfs) or
     `gat.lock`, plus the storage configuration in `gat.yaml`.
 
     <Accordion title="How does Gat keep the file out of Git?">
-      Gat manages entries in `.git/info/exclude` so ordinary `git add` commands
-      skip Gat-managed files. The bytes live in `.gat/objects` by default.
+      Gat adds a rule for the file to a block it manages in `.gitignore`, so
+      ordinary `git add` commands skip Gat-managed files. The bytes live in
+      `.gat/objects` by default.
       See [How Gat works](/concepts/how-gat-works).
     </Accordion>
   </Step>

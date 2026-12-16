@@ -2,7 +2,7 @@
 //! replacing/removing worktree files through [`gat_io::WorktreeClient`]'s
 //! confinement boundary, honoring `--force` conflict resolution, tallying
 //! [`super::SyncOutcome`], updating materialized state, and refreshing
-//! Gat-managed excludes.
+//! Gat's managed `.gitignore` block.
 //!
 //! Preview and execution use separate sinks. They share decision resolution
 //! and outcome accounting; only the execution sink owns worktree and state
@@ -240,7 +240,7 @@ impl<'a> DryRunPlanSink<'a> {
         }
     }
 
-    /// The tallied preview. The caller fills in the exclude fields.
+    /// The tallied preview. The caller fills in the `.gitignore` fields.
     ///
     /// # Errors
     ///
@@ -520,7 +520,7 @@ impl super::PlanSink for ExecutePlanSink<'_> {
 }
 
 /// Feed collected actions through the same execution boundary as streaming
-/// plans. Excludes are reconciled separately by the caller.
+/// plans. `.gitignore` is reconciled separately by the caller.
 #[cfg(test)]
 pub(crate) fn apply_actions(
     repo: &Repo,
@@ -1076,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn path_scoped_sync_still_regenerates_excludes_from_the_full_lock() {
+    fn path_scoped_sync_still_reconciles_gitignore_from_the_full_lock() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "data/a.bin", b"a");
@@ -1096,9 +1096,9 @@ mod tests {
         )
         .unwrap();
 
-        let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains("data/a.bin"));
-        assert!(exclude.contains("other.bin"));
+        let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains("/data/a.bin\n"));
+        assert!(gitignore.contains("/other.bin\n"));
     }
 
     #[test]

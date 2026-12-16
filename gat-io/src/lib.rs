@@ -293,12 +293,6 @@
 //! ```
 //!
 //! ```compile_fail
-//! fn expose_path(integration: &gat_io::GitIntegration) {
-//!     let _ = integration.info_exclude_path();
-//! }
-//! ```
-//!
-//! ```compile_fail
 //! let _ = gat_io::GatIgnore::load(std::path::Path::new("."));
 //! ```
 //!
@@ -378,7 +372,7 @@
 //! }
 //! ```
 //!
-//! File observations and exclude publication receipts are opaque as well.
+//! File observations and `.gitignore` publication receipts are opaque as well.
 //!
 //! ```compile_fail
 //! fn inspect(proof: &gat_io::file_state::StatProof) {
@@ -393,16 +387,8 @@
 //! ```
 //!
 //! ```compile_fail
-//! fn inspect(snapshot: gat_io::InfoExcludeSnapshot, update: gat_io::InfoExcludeUpdate) {
-//!     let _ = snapshot.proof();
+//! fn inspect(update: gat_io::GitIgnoreUpdate) {
 //!     let _ = update.proof();
-//! }
-//! ```
-//!
-//! ```compile_fail
-//! fn inspect(store: &gat_io::StateStore) {
-//!     let record = store.exclude_record().unwrap();
-//!     let _ = record.proof;
 //! }
 //! ```
 //!
@@ -447,6 +433,7 @@ mod config;
 mod directory_sync;
 mod env;
 mod file_state;
+mod gatignore;
 mod git;
 mod journal;
 mod local_directory;
@@ -475,17 +462,17 @@ pub use env::{
     EnvironmentName, InputValueReason, InvocationInputError, InvocationInputs, TemplateResolver,
 };
 pub use file_state::FileStateError;
+pub use gatignore::{GatIgnore, GatIgnoreError};
 pub use git::{
-    AddExclusion, AddExclusionReason, GatIgnore, GatIgnoreError, GitCloneError, GitCloneErrorKind,
-    GitDiscovery, GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
-    GitIgnoreMatcher, GitIntegration, GitIntegrationError, GitIntegrationErrorKind,
-    GitIntegrationStatus, GitLocation, GitLocationError, GitLocationKind, GitOpenError,
-    GitPathStatus, GitReader, HistoryStats, InfoExcludeError, InfoExcludeMutation,
-    InfoExcludeSnapshot, InfoExcludeUpdate, InfoExcludeVerification, LockSnapshot,
-    LockSnapshotError, LockSnapshotErrorKind, PrepareBareGitRepositoryError,
+    AddExclusion, AddExclusionReason, GitCloneError, GitCloneErrorKind, GitDiscovery,
+    GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
+    GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
+    GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
+    GitLocationError, GitLocationKind, GitOpenError, GitReader, HistoryStats, LockSnapshot,
+    LockSnapshotError, LockSnapshotErrorKind, MergeAttributes, PrepareBareGitRepositoryError,
     PrepareGitWorktreeError, PreparedBareGitRepository, PreparedGitWorktree, ResolveCommitError,
-    ResolveCommitErrorKind, SnapshotShard, mutate_info_exclude, parse_cli_date, parse_location,
-    prepare_bare_repository, prepare_worktree, read_info_exclude, resolve_commit,
+    ResolveCommitErrorKind, SnapshotShard, mutate_gitignore, parse_cli_date, parse_location,
+    prepare_bare_repository, prepare_worktree, read_gitignore, resolve_commit,
 };
 pub use journal::mount::{
     MOUNT_TXN_VERSION, MountJournal, MountJournalError, MountJournalValidationError,
@@ -513,14 +500,14 @@ pub use repository_layout::{LayoutError, RepositoryLayout};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use git::{
-    info_exclude_test_support as git_info_exclude_test_support,
-    lock_snapshot_test_support as git_lock_snapshot_test_support, test_support as git_test_support,
+    gitignore_test_support, lock_snapshot_test_support as git_lock_snapshot_test_support,
+    test_support as git_test_support,
 };
 pub use state::{
     AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
-    DesiredPathExclusions, DesiredPublicationError, DesiredQuery, DesiredRefresh,
-    DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError, DesiredStateSession,
-    DirtyRow, ExcludeState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
+    DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
+    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, GitIgnoreProof,
+    GitIgnoreState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
     MountReplayResult, PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth,
     StateDatabaseUnreadable, StateMaintenanceError, StateMutation, StateSqlError,
     StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars, inspect_database,

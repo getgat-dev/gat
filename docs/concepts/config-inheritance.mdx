@@ -22,7 +22,7 @@ They share the same configuration files and layers, but use different commands.
 
 | What you configure | Examples | Command |
 | --- | --- | --- |
-| General settings | Cache location, automatic fetching, Git exclusion patterns | [gat config](/commands/config) |
+| General settings | Cache location, automatic fetching, Git ignore patterns | [gat config](/commands/config) |
 | Remotes | Named storage locations for objects | [gat remote](/commands/remote) |
 | Routes | Named mappings from path prefixes to remotes | [gat route](/commands/route) |
 | Mounts | Named imports from other Git repositories | [gat mount](/commands/mount) |
@@ -144,7 +144,7 @@ if it would leave the effective default dangling.
 For general list settings, [`--clear`](/commands/config) saves an empty list
 where allowed; `--unset` restores inheritance. For example,
 `gat config git.ignore_patterns --local --unset` restores inherited
-[Git exclusion patterns](/guides/improving-performance#combine-file-exclusions).
+[Git ignore patterns](/guides/improving-performance#keep-ignore-rules-broad).
 
 ## Check what is active
 

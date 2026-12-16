@@ -1,6 +1,6 @@
 //! Semantic repository-maintenance capabilities for `gat system`.
 
-use crate::excludes;
+use crate::gitignore::{self, GitIgnoreClean, GitInspect};
 use crate::repository::Repository;
 use gat_io::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, LockStore, PreparedReshapeStatus,
@@ -200,25 +200,18 @@ pub struct CacheClean {
 }
 
 #[derive(Debug)]
-pub enum GitInspect {
-    Current,
-    Stale,
-    PresentButUnvalidated,
-    UnableToDeriveExpected,
-}
-
-#[derive(Debug)]
 pub enum GitRepair {
+    /// `git.manage_gitignore` is off.
+    Unmanaged,
     Rebuilt,
     AlreadyCurrent,
 }
 
+/// Results for the worktree and the clone's shared Git directory.
 #[derive(Debug)]
-pub enum GitClean {
-    NoManagedArtifacts,
-    RemovedStale,
-    NoStaleArtifacts,
-    PreservedUnvalidated,
+pub struct GitClean {
+    pub gitignore: GitIgnoreClean,
+    pub removed_legacy_excludes: bool,
 }
 
 #[derive(Debug)]
@@ -442,38 +435,42 @@ impl MaintenanceService<'_> {
         })
     }
 
+    /// Compare the managed block in the root `.gitignore` with the current lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the ignore file cannot be read. An unreadable
+    /// configuration or lock is reported as an unvalidated inspection.
     pub fn inspect_git(&self) -> Result<GitInspect, MaintenanceError> {
-        let present = excludes::managed_block_present(self.repo).map_err(MaintenanceError::git)?;
-        match excludes::sync(self.repo, true) {
-            Ok(status) if status.changed => Ok(GitInspect::Stale),
-            Ok(_) => Ok(GitInspect::Current),
-            Err(_) if present => Ok(GitInspect::PresentButUnvalidated),
-            Err(_) => Ok(GitInspect::UnableToDeriveExpected),
-        }
+        gitignore::inspect(self.repo).map_err(MaintenanceError::git)
     }
 
     pub fn repair_git(&self) -> Result<GitRepair, MaintenanceError> {
-        let status = excludes::sync(self.repo, false).map_err(MaintenanceError::git)?;
-        Ok(if status.changed {
-            GitRepair::Rebuilt
-        } else {
-            GitRepair::AlreadyCurrent
-        })
+        Ok(
+            match gitignore::reconcile(self.repo).map_err(MaintenanceError::git)? {
+                None => GitRepair::Unmanaged,
+                Some(status) if status.changed => GitRepair::Rebuilt,
+                Some(_) => GitRepair::AlreadyCurrent,
+            },
+        )
     }
 
+    /// Removes a stale root block and the legacy block in the shared
+    /// Git directory. An unmanaged root `.gitignore` is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when inspection or either file update fails.
     pub fn clean_git(&self) -> Result<GitClean, MaintenanceError> {
-        let present = excludes::managed_block_present(self.repo).map_err(MaintenanceError::git)?;
-        if !present {
-            return Ok(GitClean::NoManagedArtifacts);
-        }
-        match excludes::sync(self.repo, true) {
-            Ok(status) if status.changed => {
-                excludes::remove_managed_block(self.repo).map_err(MaintenanceError::git)?;
-                Ok(GitClean::RemovedStale)
-            }
-            Ok(_) => Ok(GitClean::NoStaleArtifacts),
-            Err(_) => Ok(GitClean::PreservedUnvalidated),
-        }
+        let gitignore = gitignore::clean(self.repo).map_err(MaintenanceError::git)?;
+        let removed_legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
+            .map_err(MaintenanceError::git)?
+            .remove_legacy_excludes()
+            .map_err(MaintenanceError::git)?;
+        Ok(GitClean {
+            gitignore,
+            removed_legacy_excludes,
+        })
     }
 
     fn cache_root(&self) -> Result<gat_io::CacheRoot, MaintenanceError> {

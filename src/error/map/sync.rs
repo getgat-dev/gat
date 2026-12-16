@@ -2,8 +2,8 @@
 
 use gat_engine::{
     RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind, SyncError,
-    SyncErrorKind, SyncExcludesFailureKind as ExcludesFailureKind,
-    SyncFileStateFailureKind as FileStateFailureKind,
+    SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
+    SyncGitIgnoreFailureKind as GitIgnoreFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
@@ -86,7 +86,7 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             ),
             path.as_deref(),
         ),
-        SyncErrorKind::Excludes(kind) => classify_excludes(kind),
+        SyncErrorKind::GitIgnore(kind) => classify_gitignore(kind),
         SyncErrorKind::Prune(kind) => Diagnostic::new(
             filesystem_code(*kind),
             "Could not remove an empty directory",
@@ -157,30 +157,27 @@ const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
     }
 }
 
-fn classify_excludes(kind: &ExcludesFailureKind) -> Diagnostic {
+fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
     match kind {
-        ExcludesFailureKind::Repository => super::history::open_repository_diagnostic(),
-        ExcludesFailureKind::Lock(kind) => {
+        GitIgnoreFailureKind::Lock(kind) => {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
-        ExcludesFailureKind::Configuration(scope, kind) => {
+        GitIgnoreFailureKind::Configuration(scope, kind) => {
             configuration_diagnostic(kind, config_load_summary(*scope))
         }
-        ExcludesFailureKind::State(kind) => state_diagnostic(*kind),
-        ExcludesFailureKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(*kind),
-            "Could not regenerate .git/info/exclude",
-        ),
-        ExcludesFailureKind::UnsupportedFileType => Diagnostic::new(
+        GitIgnoreFailureKind::State(kind) => state_diagnostic(*kind),
+        GitIgnoreFailureKind::Filesystem(kind) => {
+            Diagnostic::new(filesystem_code(*kind), "Could not reconcile .gitignore")
+        }
+        GitIgnoreFailureKind::UnsupportedFileType => Diagnostic::new(
             ErrorCode::UnsupportedFileType,
-            ".git/info/exclude is not a regular file",
+            ".gitignore is not a regular file",
         )
         .with_hint("gat refuses to manage a symlink or other special file here"),
-        ExcludesFailureKind::Conflict => Diagnostic::new(
-            ErrorCode::Conflict,
-            ".git/info/exclude was modified concurrently",
-        )
-        .with_hint(CONCURRENT_WRITER_HINT),
+        GitIgnoreFailureKind::Conflict => {
+            Diagnostic::new(ErrorCode::Conflict, ".gitignore was modified concurrently")
+                .with_hint(CONCURRENT_WRITER_HINT)
+        }
     }
 }
 

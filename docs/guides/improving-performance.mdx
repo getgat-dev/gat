@@ -9,7 +9,7 @@ workload. Keep the defaults unless a change helps. Start with the
 
 | Slow operation | Start here |
 | --- | --- |
-| Git status in a large asset tree | [Combine exclusions](#combine-file-exclusions) |
+| Git status in a large asset tree | [Keep ignore rules broad](#keep-ignore-rules-broad) |
 | Small updates to a huge lock | [Shard the lock](#shard-a-very-large-gat-lock) |
 | Copying large cached files | [Use reflinks](#avoid-unnecessary-copying-during-materialization) |
 | Syncing files you do not need | [Limit the working set](#reconcile-less-of-a-huge-repository) |
@@ -17,28 +17,78 @@ workload. Keep the defaults unless a change helps. Start with the
 | Ingesting stable large files | [Try hybrid ingest](#choose-a-faster-ingest-strategy) |
 | Checking many unchanged files | [Trust recorded state](#use-the-trust-state-fast-path-for-sync) |
 
-## Combine file exclusions
+## Keep ignore rules broad
 
-By default, Gat writes an exact `.git/info/exclude` rule for each tracked path
-that has no newline. For a directory used only for Gat assets, replace thousands
-of exact rules with a broad pattern:
+Git compares every untracked path with every ignore rule, so one rule per
+managed file slows `git status` and `git add` with the square of the file
+count. Gat therefore writes rules as broad as what you asked it to track, in a
+block it manages in the root `.gitignore`:
 
-```sh
-gat config git.ignore_patterns '/data/' '/models/'
-```
+| Command | Rule |
+| --- | --- |
+| `gat add model.bin` | `/model.bin` |
+| `gat add data` | `/data` |
+| `gat add 'data/**'` | `/data` |
+| `gat add 'data/*.bin'` | `/data/*.bin` |
+| `gat add .` at the root | `/*` |
+| `gat mv a.bin b.bin` | `/b.bin` |
 
-Gat omits redundant exact rules for paths covered by these patterns. Use one
-argument per pattern; commas do not separate list elements. Negated patterns
-such as `!keep.txt` are unsupported.
+The root is a directory like any other: `/*` ignores every root entry. Files
+Git already tracks stay tracked, and anything new you want in Git needs
+`git add -f` once. The block ends with exceptions for `gat.lock`, all its
+shards (`!/gat.lock/**`), `gat.yaml`, `.gitignore`, and `.gatignore`. These keep
+Gat's files visible to Git even when an earlier rule matches them.
+
+Gat rewrites the block, so edits inside it are lost; a comment at its top says
+so. To ignore patterns of your own there, set `git.ignore_patterns`.
+
+Gat v0.1.0 moves managed rules from `.git/info/exclude` to `.gitignore`.
+When upgrading from v0.0.15 or earlier, follow these steps.
+
+1. If Gat tracked the root `.gitignore` or `.gatignore`, use
+   `gat rm --cached` with that path to keep the file and remove its lock entry.
+2. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
+3. Run `gat system clean git` once per clone to remove the old block.
+   Linked worktrees share the old file. Gat preserves your other rules.
+
+Prefer directory and glob arguments over long lists of files. Every `add`,
+`mv`, `rm`, and `sync` then reconciles the block the same way: each tracked
+path is covered by a rule, getting an exact one if nothing covers it, and a
+rule that no tracked path needs is removed. Commit `.gitignore` with
+`gat.lock`; `gat init` makes Git merge both sides' rules instead of reporting a
+conflict.
 
 <Warning>
-  These rules also hide files Gat does not track. Use them only for directories
-  that should stay entirely out of ordinary Git tracking.
+  A Git rule can be broader than the Gat glob it came from, never narrower. A
+  rule that matches a directory hides everything below it, so `/data/*` also
+  hides the subdirectories of `data` that `gat add 'data/*'` did not track,
+  and with `core.ignorecase` Git matches rules case-insensitively. Add a file
+  Git should track there with `git add --force <path>`.
 </Warning>
+
+Expect Git to slow down noticeably from about 10,000 rules. Where files were
+added one by one, add their directories or globs instead, or pin patterns
+yourself:
+
+```sh
+gat config git.ignore_patterns '*.safetensors' '/data/raw/'
+```
+
+Gat writes these first in its block, as given, and adds no rule for paths they
+cover. Use one argument per pattern; commas do not separate list elements.
+Negated patterns such as `!keep.txt` are unsupported. Patterns hide matching
+files Gat does not track too.
+
+To write the rules yourself, tell Gat to leave `.gitignore` alone:
+
+```sh
+gat config git.manage_gitignore false
+```
 
 <AccordionGroup>
   <Accordion title="Keep temporary files out of Gat">
-    `.gatignore` filters files during `gat add`. For example:
+    `.gatignore` filters files during `gat add`, and nothing else does: Gat
+    does not read `.gitignore`. For example:
 
     ```text .gatignore
     data/tmp/
@@ -46,13 +96,13 @@ such as `!keep.txt` are unsupported.
     **/*.log
     ```
 
-    `git.ignore_patterns` controls Git exclusions after tracking. `.gatignore`
-    controls which files Gat ingests.
+    `.gitignore` controls what Git sees. `.gatignore` controls which files Gat
+    ingests.
   </Accordion>
   <Accordion title="Filenames containing newlines">
-    Git's ignore format cannot express an exact path containing LF. Gat records
-    an escaped comment instead. The file remains visible to Git unless a broader
-    pattern covers it. Review `git status` before staging.
+    Git's ignore format cannot spell a line feed, so Gat writes `?` in its
+    place. The rule also hides a file whose name differs only in that one
+    character.
   </Accordion>
 </AccordionGroup>
 
@@ -95,9 +145,9 @@ Routine sparse updates can then rewrite only affected shards.
 </Steps>
 
 <Accordion title="What sharding does and does not speed up">
-  Sharding reduces lock rewrites. Explicit root-anchored directory exclusions
-  such as `/models/` also let Gat skip covered ranges while rebuilding Git
-  exclusions. Other patterns may still require checking individual paths.
+  Sharding reduces lock rewrites. A rule that names a directory, such as
+  `/models`, also lets Gat skip everything below it while reconciling
+  `.gitignore`. Other patterns may still require checking individual paths.
 
   Existing state databases pay a one-time indexing cost. Memory and output size
   still grow with uncovered paths. Measure the full command, not just lock writes.

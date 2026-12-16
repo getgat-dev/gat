@@ -49,8 +49,6 @@ pub enum RemoveError {
         #[source]
         source: Box<RepositoryMutationError>,
     },
-    #[error("exclude regeneration failed after publishing removals")]
-    SyncExcludes(#[source] Box<RepositoryMutationError>),
 }
 
 impl From<gat_engine::RepoSnapshotError> for RemoveError {
@@ -148,7 +146,7 @@ pub fn remove(
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| -> Result<()> {
                 let (exact, prefixes) = plan.publication();
-                desired
+                let published = desired
                     .publish_removals(exact, prefixes)
                     .map_err(Box::new)?;
                 if !request.cached {
@@ -162,8 +160,8 @@ pub fn remove(
                     }
                 })?;
                 desired
-                    .sync_excludes()
-                    .map_err(|source| RemoveError::SyncExcludes(Box::new(source)))?;
+                    .reconcile_gitignore(published, &[])
+                    .map_err(Box::new)?;
                 Ok(())
             },
         )?;

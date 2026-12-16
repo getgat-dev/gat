@@ -1,4 +1,4 @@
-use crate::common::RecordingProgress;
+use crate::common::{RecordingProgress, managed_gitignore};
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::add;
 use gat_core::lexical_path::GatPath;
@@ -190,13 +190,13 @@ fn large_file_ingestion_counts_one_completed_file() {
 }
 
 /// Desired-state publication,
-/// materialized-state recording, and excludes regeneration are all
+/// materialized-state recording, and the `.gitignore` update are all
 /// part of the same final "applying changes" phase, so the
 /// `ApplyingChanges` task's activities must cover all three
 /// sub-steps in order -- none of them may run silently after the task
 /// has already finished.
 #[test]
-fn add_applying_changes_task_covers_publish_materialize_and_excludes() {
+fn add_applying_changes_task_covers_publish_materialize_and_gitignore() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
@@ -211,7 +211,7 @@ fn add_applying_changes_task_covers_publish_materialize_and_excludes() {
         vec![
             ProgressActivity::PublishingDesiredState,
             ProgressActivity::RecordingMaterializedState,
-            ProgressActivity::RegeneratingExcludes,
+            ProgressActivity::ReconcilingGitIgnore,
         ],
         "all three publication sub-steps must be reported as activity on the one \
          ApplyingChanges task, in order, before it finishes"
@@ -372,7 +372,7 @@ fn add_pending_file_then_failing_glob_never_overlaps_progress_tasks() {
 }
 
 #[test]
-fn add_records_the_lock_entry_and_exclude_rule_for_a_file() {
+fn add_records_the_lock_entry_and_gitignore_rule_for_a_file() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
@@ -380,8 +380,8 @@ fn add_records_the_lock_entry_and_exclude_rule_for_a_file() {
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     assert_eq!(lock.entries.len(), 1);
     assert_eq!(lock.entries[0].path, "big.bin");
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("big.bin"));
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("big.bin"));
     commit_all(tmp.path(), "add big.bin");
 
     let files: Vec<String> = staged_lock(tmp.path())
@@ -721,23 +721,49 @@ fn add_glob_tracks_files_without_creating_entries_for_matching_directories() {
     assert_eq!(lock.entries[0].path, "file.psd");
 }
 
-/// Glob-matched new files must respect Git ignores exactly like a
-/// directory add -- semantic parity with directory discovery
-/// (`add_dir_gitignore_governs_new_file_discovery`): a Git-ignored
-/// new file is skipped rather than raising a hard "ignored by git"
-/// error, and the outcome explains the skip as a typed `GitIgnore`
-/// exclusion.
+/// Git's ignore rules never narrow an add, whichever form selects the
+/// files: only `.gatignore` decides what Gat skips.
 #[test]
-fn add_glob_explains_a_new_gitignored_match_without_force() {
+fn add_selects_files_git_ignores_by_path_directory_and_glob() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "*.psd\n").unwrap();
+    std::fs::write(tmp.path().join(".gitignore"), "*.psd\ndata/\n").unwrap();
+    std::fs::write(tmp.path().join(".git/info/exclude"), "big.bin\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+    std::fs::write(tmp.path().join("data/.gitignore"), "*\n").unwrap();
+    for file in ["a.psd", "big.bin", "data/model.bin"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+
+    for selector in ["big.bin", "data", "*.psd"] {
+        let outcome = add(&repo, &[PathBuf::from(selector)], &NoopProgress).unwrap();
+        assert!(outcome.exclusions.is_empty(), "{selector}");
+    }
+
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["a.psd", "big.bin", "data/.gitignore", "data/model.bin"]
+    );
+    // The user's own rules stay beside Gat's block.
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(gitignore.starts_with("*.psd\ndata/\n"), "{gitignore}");
+}
+
+/// A glob skips the new files `.gatignore` ignores and says so, exactly
+/// like a directory add.
+#[test]
+fn add_glob_explains_a_new_gatignored_match_without_force() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join(".gatignore"), "*.psd\n").unwrap();
     std::fs::write(tmp.path().join("a.psd"), b"a").unwrap();
     let outcome = add(&repo, &[PathBuf::from("*.psd")], &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 0);
     assert_eq!(
         outcome.exclusions[0].reason,
-        gat_engine::AddExclusionReason::GitIgnore
+        gat_engine::AddExclusionReason::GatIgnore
     );
     assert_eq!(outcome.exclusions[0].files, 1);
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
@@ -745,14 +771,14 @@ fn add_glob_explains_a_new_gitignored_match_without_force() {
 }
 
 /// `--force` disables ignore filtering *within* the glob's matched
-/// scope, so a Git-ignored new file the glob matches is now
-/// included -- parity with `add_force_bypasses_gitignore_refusal_for_an_explicit_path`
-/// and directory-add force behavior.
+/// scope, so a new file `.gatignore` ignores is included -- parity with
+/// `add_force_bypasses_gatignore_refusal_for_an_explicit_path` and
+/// directory-add force behavior.
 #[test]
-fn add_glob_force_includes_a_new_gitignored_match() {
+fn add_glob_force_includes_a_new_gatignored_match() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "*.psd\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "*.psd\n").unwrap();
     std::fs::write(tmp.path().join("a.psd"), b"a").unwrap();
     let outcome = add_with_options(&repo, &[PathBuf::from("*.psd")], true, &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 1);
@@ -761,12 +787,10 @@ fn add_glob_force_includes_a_new_gitignored_match() {
     assert_eq!(lock.entries[0].path, "a.psd");
 }
 
-/// A glob that matches an already Gat-tracked path must keep matching
-/// it even once gat's own managed `.git/info/exclude` block makes it
-/// Git-ignored -- glob parity with
-/// `add_reuses_an_existing_gat_tracked_explicit_path_despite_gats_own_managed_exclude_block`.
+/// A glob keeps matching an already Gat-tracked path once Gat's managed
+/// `.gitignore` block hides it from Git.
 #[test]
-fn add_glob_reuses_an_existing_gat_tracked_match_despite_gats_own_managed_exclude_block() {
+fn add_glob_reuses_an_existing_gat_tracked_match_despite_gats_own_managed_block() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.psd"), b"a").unwrap();
@@ -795,12 +819,8 @@ fn add_glob_is_non_recursive_unless_double_star_is_used() {
         vec!["a.bin".to_string()]
     );
 
-    // Resetting `gat.lock` directly (bypassing `rm`) leaves gat's own
-    // managed `.git/info/exclude` block stale, which the full-stack
-    // `is_excluded()` check would otherwise treat as a
-    // hard git-ignore with no desired-state exemption to bypass it --
-    // regenerate excludes from the same empty `Lock` to keep this an
-    // ordinary, non-ignored path like a real `gat rm` would.
+    // Start over from an empty lock, with the managed block reconciled to
+    // it as a real `gat rm` would leave it.
     let empty = Lock::default();
     gat_io::StateStore::publish_repository_for_test(
         &layout(tmp.path()),
@@ -808,7 +828,7 @@ fn add_glob_is_non_recursive_unless_double_star_is_used() {
         gat_core::lock::LockShardLevels::new(0).unwrap(),
     )
     .unwrap();
-    gat_engine::test_support::sync_excludes_from_lock_for_test(&repo, &empty, false).unwrap();
+    gat_engine::test_support::reconcile_gitignore_for_test(&repo).unwrap();
     add(&repo, &[PathBuf::from("**/*.bin")], &NoopProgress).unwrap();
     let mut paths: Vec<String> =
         gat_io::LockStore::load_repository(&gat_io::RepositoryLayout::at(tmp.path().to_path_buf()))
@@ -868,17 +888,7 @@ fn add_literal_filename_containing_glob_metacharacters() {
     assert_eq!(lock.entries[0].path, "file[1].bin");
 }
 
-/// A *directory* argument containing glob metacharacters (`*`, `?`,
-/// `[`, `]`) must be treated as a literal, top-rooted path by
-/// discovery -- not an implicitly-patterned gix pathspec that could
-/// (mis)interpret those characters as wildcards. A directory named
-/// `a[b]` must select only that literal directory, not also `ab`
-/// (which an unescaped `[]` pathspec would also match). This is a
-/// defense-in-depth regression test for `:(literal,top)` in
-/// `discover_add_candidates`: the current gix dirwalk already
-/// happens to scope by literal path segment rather than glob-
-/// expanding `dir`, so this guards against that changing silently
-/// (e.g. on a gix upgrade), not a currently-reproducible bug.
+/// Literal directory names take precedence over glob syntax.
 #[test]
 fn add_directory_with_glob_metacharacters_in_its_name_is_treated_literally() {
     let tmp = test_repo();
@@ -1267,12 +1277,37 @@ fn add_directory_reports_already_git_tracked_members() {
     assert_eq!(lock.entries[0].path, "data/untracked.bin");
 }
 
-/// A Gat-tracked path in the desired overlay must never be
-/// reselected by a directory add once it becomes plain-Git-tracked
-/// (e.g. `git add -f`'d and committed after gat already recorded
-/// it): the desired overlay exists only to keep already-Gat-tracked
-/// paths addable despite Git ignores, never to override the plain-
-/// Git-tracked refusal itself.
+#[test]
+fn add_never_reselects_a_tracked_file_inside_a_new_nested_repository() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let file = tmp.path().join("vendor/lib/a.bin");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"before").unwrap();
+    add(&repo, &[PathBuf::from("vendor")], &NoopProgress).unwrap();
+    let lock = || std::fs::read(tmp.path().join("gat.lock")).unwrap();
+    let before = lock();
+
+    git(&tmp.path().join("vendor"), &["init", "-q"]);
+    std::fs::write(&file, b"after").unwrap();
+    for selector in [".", "vendor"] {
+        let outcome = add_with_options(&repo, &[selector.into()], true, &NoopProgress).unwrap();
+        assert_eq!(outcome.added_count, 0);
+    }
+    for selector in ["vendor/lib", "vendor/lib/a.bin", "vendor/lib/*.bin"] {
+        assert!(
+            matches!(
+                add_with_options(&repo, &[selector.into()], true, &NoopProgress),
+                Err(AddError::Path(
+                    gat_engine::WorktreePathError::NestedRepository { .. }
+                ))
+            ),
+            "{selector}"
+        );
+    }
+    assert_eq!(lock(), before);
+}
+
 #[test]
 fn add_directory_overlay_never_reselects_a_path_that_became_git_tracked() {
     let tmp = test_repo();
@@ -1286,7 +1321,7 @@ fn add_directory_overlay_never_reselects_a_path_that_became_git_tracked() {
     // `shared.bin`.
     commit_all(tmp.path(), "commit gat.lock");
 
-    // `git add -f` bypasses gat's own managed `.git/info/exclude`
+    // `git add -f` bypasses gat's own managed `.gitignore`
     // block and makes the path plain-Git-tracked despite still
     // having a desired-state row.
     git(tmp.path(), &["add", "-f", "shared.bin"]);
@@ -1321,7 +1356,7 @@ fn add_refuses_an_explicit_path_matching_gatignore() {
 
 /// `.git`/`.gat` are unconditional infrastructure -- explicitly naming
 /// a path under either must always fail, independent of `.gatignore`,
-/// `.gitignore`, or whatever `.git/info/exclude` currently contains.
+/// or `.gitignore`.
 #[test]
 fn add_refuses_an_explicit_path_under_dot_git_or_dot_gat() {
     let tmp = test_repo();
@@ -1358,23 +1393,14 @@ fn add_directory_never_discovers_dot_git_or_dot_gat_contents() {
     assert_eq!(paths, vec!["keep.bin"]);
 }
 
-/// A large `.gat/objects` tree with a missing/empty
-/// `.git/info/exclude` must never be discovered by `gat add .`, with
-/// or without `--force` -- root `.git`/`.gat` are pruned structurally
-/// at the gix dirwalk boundary itself (see `PruneInfraDelegate`),
-/// not merely filtered afterward by relying on gat's generated
-/// managed exclude block, which this test deliberately leaves
-/// missing.
+/// A large `.gat/objects` tree must never be discovered by `gat add .`,
+/// with or without `--force`: root `.git`/`.gat` are pruned by the walk
+/// itself, before Gat has written a single managed rule.
 #[test]
-fn add_dot_never_walks_a_large_dot_gat_objects_tree_without_managed_excludes() {
+fn add_dot_never_walks_a_large_dot_gat_objects_tree_without_a_managed_block() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("keep.bin"), b"a").unwrap();
-    // No prior `add()` call has run yet, so `.git/info/exclude` has
-    // never been (re)generated with gat's managed block -- git
-    // itself creates it empty by default, which is exactly the
-    // "missing/empty" scenario this test targets.
-    std::fs::write(tmp.path().join(".git/info/exclude"), "").unwrap();
     for shard in 0..20 {
         let dir = tmp.path().join(format!(".gat/objects/{shard:02x}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1423,37 +1449,6 @@ fn add_directory_reports_gatignored_members() {
 }
 
 #[test]
-fn add_rejects_a_new_explicit_path_that_is_gitignored() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "big.bin\n").unwrap();
-    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-
-    // A brand-new, Git-ignored path is an actionable error rather than
-    // a silent add with an advisory hint:
-    // Git ignores govern discovery of *new* Gat candidates.
-    let err = add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap_err();
-    assert!(err.to_string().contains("ignored by git"), "{err}");
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    assert!(lock.entries.is_empty());
-}
-
-#[test]
-fn add_force_bypasses_gitignore_refusal_for_an_explicit_path() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "big.bin\n").unwrap();
-    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-
-    let outcome =
-        add_with_options(&repo, &[PathBuf::from("big.bin")], true, &NoopProgress).unwrap();
-    assert_eq!(outcome.added_count, 1);
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    let paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(paths, vec!["big.bin"]);
-}
-
-#[test]
 fn add_force_bypasses_gatignore_refusal_for_an_explicit_path() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -1494,16 +1489,15 @@ fn add_force_does_not_bypass_infrastructure_path_refusal() {
 
 /// `--force` follows git's own style: normal argument selection
 /// determines scope, and force disables ignore filtering *within*
-/// it -- so `gat add --force <dir>` includes Git-ignored (and
-/// `.gatignore`d) new files under that directory instead of
-/// silently skipping them, parity with the explicit-path force
-/// behavior above (`add_force_bypasses_gitignore_refusal_for_an_explicit_path`).
+/// it -- so `gat add --force <dir>` includes the new files `.gatignore`
+/// ignores under that directory instead of skipping them, parity with
+/// the explicit-path force behavior above
+/// (`add_force_bypasses_gatignore_refusal_for_an_explicit_path`).
 #[test]
-fn add_dir_force_includes_gitignored_and_gatignored_new_members() {
+fn add_dir_force_includes_gatignored_new_members() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "*.bin\n").unwrap();
-    std::fs::write(tmp.path().join(".gatignore"), "scratch/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "*.bin\nscratch/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("data/scratch")).unwrap();
     std::fs::write(tmp.path().join("data/model.bin"), b"model").unwrap();
     std::fs::write(tmp.path().join("data/scratch/drop.bin"), b"drop").unwrap();
@@ -1522,18 +1516,17 @@ fn add_dir_force_includes_gitignored_and_gatignored_new_members() {
 
 /// The whole-*directory* ignore case (as opposed to the
 /// `*.bin`-pattern case above, which only ignores files by name, not
-/// by pruning a directory outright): `.gitignore` says `ignored/`,
+/// by pruning a directory outright): `.gatignore` says `ignored/`,
 /// and `ignored/nested/a.bin` sits two levels below that ignored
 /// root. `--force` on the ignored directory itself must still
 /// discover and add the nested file -- proving forced discovery
 /// actually descends into an ignored directory rather than only
-/// force-including files gix would otherwise emit without
-/// recursing further.
+/// force-including the files a walk reaches anyway.
 #[test]
 fn add_force_on_an_ignored_directory_descends_into_its_nested_members() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("ignored/nested")).unwrap();
     std::fs::write(tmp.path().join("ignored/nested/a.bin"), b"a").unwrap();
 
@@ -1549,25 +1542,23 @@ fn add_force_on_an_ignored_directory_descends_into_its_nested_members() {
 /// `add_force_on_an_ignored_directory_descends_into_its_nested_members`,
 /// but rooted at `.` (`gat add --force .`) instead of naming
 /// `ignored/` directly -- root-scope force must still descend into
-/// an ignored subtree while root `.git/**`/`.gat/**` stay pruned.
+/// an ignored subtree while root `.git/**`/`.gat/**` and Gat's own
+/// files stay pruned.
 #[test]
 fn add_force_dot_descends_into_an_ignored_directory_while_excluding_infra() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("ignored/nested")).unwrap();
     std::fs::write(tmp.path().join("ignored/nested/a.bin"), b"a").unwrap();
     std::fs::write(tmp.path().join("keep.bin"), b"k").unwrap();
 
     let outcome = add_with_options(&repo, &[PathBuf::from(".")], true, &NoopProgress).unwrap();
-    assert_eq!(outcome.added_count, 3);
+    assert_eq!(outcome.added_count, 2);
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     let mut paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
     paths.sort_unstable();
-    assert_eq!(
-        paths,
-        vec![".gitignore", "ignored/nested/a.bin", "keep.bin"]
-    );
+    assert_eq!(paths, vec!["ignored/nested/a.bin", "keep.bin"]);
 }
 
 /// Same whole-directory-ignore case again, this time through a glob
@@ -1578,7 +1569,7 @@ fn add_force_dot_descends_into_an_ignored_directory_while_excluding_infra() {
 fn add_force_glob_descends_into_an_ignored_directory_for_matching_members() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("ignored/nested")).unwrap();
     std::fs::write(tmp.path().join("ignored/nested/a.bin"), b"a").unwrap();
     std::fs::write(tmp.path().join("ignored/nested/b.txt"), b"b").unwrap();
@@ -1604,7 +1595,7 @@ fn add_force_glob_descends_into_an_ignored_directory_for_matching_members() {
 fn add_force_does_not_widen_directory_scope_to_a_sibling_ignored_directory() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("ignored")).unwrap();
     std::fs::create_dir_all(tmp.path().join("other")).unwrap();
     std::fs::write(tmp.path().join("ignored/outside-scope.bin"), b"a").unwrap();
@@ -1634,7 +1625,7 @@ fn add_force_does_not_widen_directory_scope_to_a_sibling_ignored_directory() {
 fn add_force_glob_does_not_widen_scope_or_bypass_the_residual_matcher() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("ignored")).unwrap();
     std::fs::create_dir_all(tmp.path().join("other")).unwrap();
     std::fs::write(tmp.path().join("ignored/outside-scope.bin"), b"a").unwrap();
@@ -1690,17 +1681,14 @@ fn add_force_does_not_bypass_the_symlink_restriction() {
 }
 
 #[test]
-fn add_reuses_an_existing_gat_tracked_explicit_path_despite_gats_own_managed_exclude_block() {
+fn add_reuses_an_existing_gat_tracked_explicit_path_despite_gats_own_managed_block() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    // `big.bin` is excluded via `.git/info/exclude`:
-    // it's already Gat-tracked, so the desired-state overlay must
-    // keep it addable even though gat's own managed block Git-
-    // ignores it -- this must never be mistaken for a *new* file
-    // that's ignored and thus refused.
+    // Gat's own managed rule now hides `big.bin` from Git; that never
+    // stands in the way of adding it again.
     let outcome = add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 1);
 }
@@ -1849,27 +1837,193 @@ fn add_dir_revisits_modified_managed_descendant() {
     assert_eq!(new_oid, oid(blake3::hash(b"new").to_hex().as_ref()));
 }
 
-/// After the first `gat add`, managed paths appear in
-/// `.git/info/exclude`. A subsequent `gat add <dir>` must
-/// still discover those paths — gat's own exclude block must not hide
-/// them from the directory walk.
+/// Adding a directory writes one rule for it. Later adds still reach
+/// what is below it, by path and by walk, and leave the user's own lines
+/// around Gat's block alone.
 #[test]
-fn add_dir_not_hidden_by_managed_exclude() {
+fn add_reaches_new_files_below_a_managed_directory_rule() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::create_dir_all(tmp.path().join("data")).unwrap();
-    std::fs::write(tmp.path().join("data/a.bin"), b"content").unwrap();
+    std::fs::create_dir_all(tmp.path().join("data/nested")).unwrap();
+    std::fs::write(tmp.path().join("data/a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    let gitignore_path = tmp.path().join(".gitignore");
+    let block = std::fs::read_to_string(&gitignore_path).unwrap();
+    assert_eq!(block, managed_gitignore("/data\n"));
+    std::fs::write(&gitignore_path, format!("*.log\n{block}*.bak\n")).unwrap();
 
-    // Confirm it's in .git/info/exclude
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-    assert!(
-        exclude.contains("data/a.bin"),
-        "managed path should be in .git/info/exclude"
+    for file in ["data/b.bin", "data/nested/c.bin", "data/run.log"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    let by_path = add(&repo, &[PathBuf::from("data/b.bin")], &NoopProgress).unwrap();
+    assert_eq!(by_path.added_count, 1);
+    let by_walk = add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    assert_eq!(by_walk.added_count, 4);
+    assert!(by_walk.exclusions.is_empty());
+
+    // The directory rule already covers every one of them.
+    assert_eq!(
+        std::fs::read_to_string(&gitignore_path).unwrap(),
+        format!("*.log\n{block}*.bak\n")
+    );
+}
+
+fn remove(repo: &Repo, paths: &[&str]) {
+    let paths = paths
+        .iter()
+        .map(|path| {
+            repo.pathspec_base()
+                .pathspec(std::path::Path::new(path))
+                .unwrap()
+        })
+        .collect();
+    let request = gat_command::RemoveRequest {
+        paths,
+        cached: true,
+    };
+    gat_command::remove(repo, request, &NoopProgress).unwrap();
+}
+
+/// The root is added like any directory: one rule ignores every root
+/// entry, and Gat's own committed files are re-included after it. What Git already tracks stays tracked; anything new for Git needs
+/// `git add -f`.
+#[test]
+fn add_of_the_root_writes_one_rule_and_keeps_gats_own_files_in_git() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/sub")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    for file in ["a.bin", "data/b.bin", "data/sub/c.bin", "src/main.rs"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    git(tmp.path(), &["add", "src/main.rs"]);
+    let gitignore = || std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    let status = || {
+        let status = git(tmp.path(), &["status", "--porcelain", "-uall"]);
+        String::from_utf8(status.stdout).unwrap()
+    };
+    let whole = managed_gitignore("/*\n");
+
+    // A narrower rule first: the root rule replaces it.
+    add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+    assert_eq!(gitignore(), whole);
+    assert_eq!(status(), "A  src/main.rs\n?? .gitignore\n?? gat.lock\n");
+
+    // A later narrower add changes nothing, and new files are Git's only
+    // when forced.
+    std::fs::write(tmp.path().join("data/d.bin"), b"d").unwrap();
+    std::fs::write(tmp.path().join("README.md"), b"readme").unwrap();
+    add(&repo, &[PathBuf::from("data/d.bin")], &NoopProgress).unwrap();
+    assert_eq!(gitignore(), whole);
+    assert_eq!(status(), "A  src/main.rs\n?? .gitignore\n?? gat.lock\n");
+    git(tmp.path(), &["add", "-f", "README.md"]);
+    assert!(status().starts_with("A  README.md\n"));
+
+    remove(&repo, &["a.bin", "data"]);
+    assert!(!tmp.path().join(".gitignore").exists());
+}
+
+/// A glob for all there is below a directory is that directory by
+/// another name: it writes the directory's rule, and the same for the root.
+#[test]
+fn add_of_everything_below_a_directory_writes_the_directory_rule() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/sub")).unwrap();
+    for file in ["a.bin", "data/b.bin", "data/sub/c.bin"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    let gitignore = || std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+
+    let added = add(&repo, &[PathBuf::from("data/**")], &NoopProgress).unwrap();
+    assert_eq!(added.added_count, 2);
+    assert_eq!(gitignore(), managed_gitignore("/data\n"));
+
+    add(&repo, &[PathBuf::from("**")], &NoopProgress).unwrap();
+    assert_eq!(gitignore(), managed_gitignore("/*\n"));
+}
+
+/// The rule an add writes is as broad as its argument: a path, a
+/// directory, or the glob itself, translated for Git.
+#[test]
+fn add_writes_one_rule_per_argument_and_rm_drops_what_covers_nothing() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/raw")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("models")).unwrap();
+    for file in [
+        "big.bin",
+        "data/raw/1.csv",
+        "data/raw/2.csv",
+        "models/a.pt",
+        "models/b.pt",
+        "models/notes.txt",
+    ] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    let gitignore = || std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+
+    add(
+        &repo,
+        &["big.bin", "data", "models/*.pt"].map(PathBuf::from),
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(
+        gitignore(),
+        managed_gitignore("/big.bin\n/data\n/models/*.pt\n")
+    );
+    let status = git(tmp.path(), &["status", "--porcelain", "-uall"]);
+    assert_eq!(
+        String::from_utf8(status.stdout).unwrap(),
+        "?? .gitignore\n?? gat.lock\n?? models/notes.txt\n"
     );
 
-    // Re-add: should still discover data/a.bin despite it being excluded
-    let outcome = add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    remove(&repo, &["data"]);
+    assert_eq!(gitignore(), managed_gitignore("/big.bin\n/models/*.pt\n"));
+    remove(&repo, &["big.bin", "models"]);
+    assert!(!tmp.path().join(".gitignore").exists());
+}
+
+/// `git.manage_gitignore: false` leaves `.gitignore` entirely to the user.
+#[test]
+fn add_leaves_gitignore_alone_when_not_managing_it() {
+    let tmp = test_repo();
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "git:\n  manage_gitignore: false\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join(".gitignore"), "mine\n").unwrap();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
+
+    let outcome = add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
+
+    assert_eq!(outcome.added_count, 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+        "mine\n"
+    );
+}
+
+/// A configured `git.ignore_patterns` entry is Gat's own rule as well: it
+/// must not hide the files it was written for from `gat add`.
+#[test]
+fn add_reaches_new_files_matching_a_configured_ignore_pattern() {
+    let tmp = test_repo();
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "git:\n  ignore_patterns:\n  - '*.safetensors'\n",
+    )
+    .unwrap();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.safetensors"), b"a").unwrap();
+    add(&repo, &[PathBuf::from("a.safetensors")], &NoopProgress).unwrap();
+
+    std::fs::write(tmp.path().join("b.safetensors"), b"b").unwrap();
+    let outcome = add(&repo, &[PathBuf::from("b.safetensors")], &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 1);
 }
 
@@ -1898,33 +2052,6 @@ fn add_dir_warm_unchanged_zero_hashes() {
     });
 }
 
-/// `.gitignore` governs discovery of *new* Gat candidates: a
-/// Git-ignored new file is never selected by a directory add; it is
-/// reported as a `GitIgnore` exclusion and only the non-ignored sibling
-/// is added. `--force` widens filtering, not scope (see
-/// `add_dir_force_includes_gitignored_and_gatignored_new_members`).
-#[test]
-fn add_dir_gitignore_governs_new_file_discovery() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "*.bin\n").unwrap();
-    std::fs::create_dir_all(tmp.path().join("data")).unwrap();
-    std::fs::write(tmp.path().join("data/model.bin"), b"model").unwrap();
-    std::fs::write(tmp.path().join("data/notes.txt"), b"notes").unwrap();
-
-    let outcome = add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
-    assert_eq!(outcome.added_count, 1);
-    assert!(
-        outcome
-            .exclusions
-            .iter()
-            .any(|item| item.reason == gat_engine::AddExclusionReason::GitIgnore)
-    );
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    assert_eq!(lock.entries.len(), 1);
-    assert_eq!(lock.entries[0].path, "data/notes.txt");
-}
-
 /// Nested recursion is explicitly covered — deeply nested paths
 /// like `data/nested/deeper/a.bin` are discovered by `gat add data`.
 #[test]
@@ -1940,61 +2067,26 @@ fn add_dir_deeply_nested() {
     assert_eq!(lock.entries[0].path, "data/nested/deeper/a.bin");
 }
 
-/// A `.gitignore`d directory (the canonical `node_modules/` case) is
-/// pruned by gix's own dirwalk rather than walked and filtered
-/// per-file: none of its (potentially huge number of) descendants are
-/// ever discovered as Gat candidates.
+/// A directory `.gatignore` ignores (the canonical `node_modules/` case)
+/// is pruned by the walk rather than walked and filtered per file: none
+/// of its (potentially huge number of) descendants is ever discovered.
 #[test]
-fn add_dot_prunes_a_gitignored_node_modules_style_directory() {
+fn add_dot_prunes_a_gatignored_node_modules_style_directory() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "node_modules/\n").unwrap();
     std::fs::create_dir_all(tmp.path().join("node_modules/pkg/nested")).unwrap();
     std::fs::write(tmp.path().join("node_modules/pkg/index.js"), b"x").unwrap();
     std::fs::write(tmp.path().join("node_modules/pkg/nested/a.js"), b"y").unwrap();
     std::fs::write(tmp.path().join("keep.bin"), b"a").unwrap();
 
-    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    let paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
-    assert!(
-        !paths.iter().any(|p| p.starts_with("node_modules/")),
-        "no descendant of the gitignored node_modules/ tree should ever be discovered, got {paths:?}"
-    );
-    assert!(paths.contains(&"keep.bin"), "got {paths:?}");
-}
-
-/// A nested `.gitignore` (rules scoped to a subdirectory, not just the
-/// repo root) is honored by directory discovery.
-#[test]
-fn add_dot_honors_a_nested_gitignore() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::create_dir_all(tmp.path().join("data")).unwrap();
-    std::fs::write(tmp.path().join("data/.gitignore"), "*.tmp\n").unwrap();
-    std::fs::write(tmp.path().join("data/keep.bin"), b"a").unwrap();
-    std::fs::write(tmp.path().join("data/drop.tmp"), b"b").unwrap();
-
-    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
-    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    let paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
-    assert!(!paths.contains(&"data/drop.tmp"), "got {paths:?}");
-    assert!(paths.contains(&"data/keep.bin"), "got {paths:?}");
-}
-
-/// A user entry in `.git/info/exclude` (independent of any
-/// `.gitignore`) is honored by directory discovery exactly like a
-/// `.gitignore` rule -- both are real Git ignore sources gix's
-/// dirwalk already understands.
-#[test]
-fn add_dot_honors_a_git_info_exclude_entry() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join(".git/info/exclude"), "drop.bin\n").unwrap();
-    std::fs::write(tmp.path().join("drop.bin"), b"a").unwrap();
-    std::fs::write(tmp.path().join("keep.bin"), b"b").unwrap();
-
-    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+    let outcome = add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+    let ignored = outcome
+        .exclusions
+        .iter()
+        .find(|item| item.reason == gat_engine::AddExclusionReason::GatIgnore)
+        .unwrap();
+    assert_eq!((ignored.files, ignored.directories), (0, 1));
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     let paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(paths, vec!["keep.bin"]);
@@ -2086,9 +2178,10 @@ fn add_dot_reusing_many_existing_gat_tracked_files_issues_one_desired_state_quer
 }
 
 /// Discovery already proves a new file has no desired entry, so preparation
-/// must not look it up again. Adding new files therefore reads desired state
-/// exactly once more than re-adding them unchanged: publication's check of
-/// the entries it writes.
+/// must not look it up again. Re-adding files unchanged reads desired state
+/// only for discovery's overlay; adding new files reads it exactly twice
+/// more, both in publication: its check of the entries it writes and its
+/// rewrite of the lock.
 #[test]
 fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
     let tmp = test_repo();
@@ -2105,9 +2198,10 @@ fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
 
     let adding = desired_rows_calls();
     let re_adding = desired_rows_calls();
+    assert_eq!(re_adding, 1, "an unchanged re-add reads only the overlay");
     assert_eq!(
         adding,
-        re_adding + 1,
+        re_adding + 2,
         "adding new files must not look up their desired entries again"
     );
 }
@@ -2195,12 +2289,12 @@ fn add_in_sharded_repo_only_rewrites_touched_shard() {
     assert_eq!(lock.entries.len(), 41);
 }
 
-/// A sharded `gat add` must keep `.git/info/exclude` in
+/// A sharded `gat add` must keep `.gitignore` in
 /// sync exactly like the flat path does, streaming desired paths from
 /// the retained mutation session instead of silently falling back to a
 /// complete-lock read that a sharded add never actually needed.
 #[test]
-fn add_in_sharded_repo_keeps_info_exclude_in_sync() {
+fn add_in_sharded_repo_keeps_gitignore_in_sync() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let mut cfg = repo.load_config().unwrap();
@@ -2209,55 +2303,45 @@ fn add_in_sharded_repo_keeps_info_exclude_in_sync() {
 
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("a.bin"), "a.bin must be excluded");
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("a.bin"), "a.bin must be ignored");
 
     std::fs::write(tmp.path().join("b.bin"), b"b").unwrap();
     add(&repo, &[PathBuf::from("b.bin")], &NoopProgress).unwrap();
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("a.bin"), "a.bin must still be excluded");
-    assert!(exclude.contains("b.bin"), "b.bin must now be excluded too");
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("a.bin"), "a.bin must still be ignored");
+    assert!(gitignore.contains("b.bin"), "b.bin must now be ignored too");
+}
+
+#[test]
+fn add_recursive_tsv_glob_keeps_lock_shards_visible_to_git() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let mut cfg = repo.load_config().unwrap();
+    cfg.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(1).unwrap());
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::write(tmp.path().join("data.tsv"), b"data").unwrap();
+
+    add(&repo, &[PathBuf::from("**/*.tsv")], &NoopProgress).unwrap();
+    let visible = git(
+        tmp.path(),
+        &["ls-files", "--others", "--exclude-standard", "--", "*.tsv"],
+    );
+    let paths = String::from_utf8(visible.stdout).unwrap();
+    assert_eq!(paths.lines().count(), 1, "{paths}");
+    assert!(paths.starts_with("gat.lock/"), "{paths}");
 }
 
 /// An already-sharded `gat add <directory>` with nested
-/// descendants must regenerate `.git/info/exclude` correctly via the
+/// descendants must reconcile `.gitignore` correctly via the
 /// retained mutation-session path, not just for individually added
 /// files. Every descendant must
 /// end up in the desired state and be genuinely ignored by git's own
 /// ignore semantics, while unrelated files stay visible.
 #[test]
 fn add_directory_in_sharded_repo_covers_nested_descendants_via_store_backed_path() {
-    use gix::bstr::BStr;
-    use gix::glob::pattern::Case;
-    use gix::ignore::Search;
-    use gix::ignore::search::Ignore;
-
-    fn is_ignored(exclude_text: &str, path: &str) -> bool {
-        let lines: Vec<String> = exclude_text
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-            .map(str::to_string)
-            .collect();
-        let search = Search::from_overrides(lines, Ignore::default());
-        let bytes = path.as_bytes();
-        let mut matched = false;
-        for (i, b) in bytes.iter().enumerate() {
-            if *b == b'/'
-                && let Some(m) = search.pattern_matching_relative_path(
-                    BStr::new(&bytes[..i]),
-                    Some(true),
-                    Case::Sensitive,
-                )
-            {
-                matched = !m.pattern.is_negative();
-            }
-        }
-        if let Some(m) =
-            search.pattern_matching_relative_path(BStr::new(bytes), Some(false), Case::Sensitive)
-        {
-            matched = !m.pattern.is_negative();
-        }
-        matched
+    fn is_ignored(gitignore: &str, path: &str) -> bool {
+        gat_io::GitIgnoreMatcher::new(gitignore.lines()).is_ignored(path)
     }
 
     let tmp = test_repo();
@@ -2287,7 +2371,7 @@ fn add_directory_in_sharded_repo_covers_nested_descendants_via_store_backed_path
 
     add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
 
-    // Still sharded afterwards -- excludes used the retained sparse
+    // Still sharded afterwards -- `.gitignore` used the retained sparse
     // mutation view, not a fallback to a full flat `Lock`.
     assert!(
         matching_lock_shape(&repo, tmp.path())
@@ -2308,19 +2392,19 @@ fn add_directory_in_sharded_repo_covers_nested_descendants_via_store_backed_path
         );
     }
 
-    let exclude = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+    let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
     for descendant in [
         "data/a.bin",
         "data/nested/b.bin",
         "data/nested/deeper/c.bin",
     ] {
         assert!(
-            is_ignored(&exclude, descendant),
+            is_ignored(&gitignore, descendant),
             "{descendant} must be ignored by git semantics"
         );
     }
     assert!(
-        !is_ignored(&exclude, "keep.txt"),
+        !is_ignored(&gitignore, "keep.txt"),
         "unrelated untracked file must not be hidden"
     );
 }

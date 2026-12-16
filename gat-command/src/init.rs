@@ -1,8 +1,29 @@
 //! Pure `gat init` orchestration.
 
 use gat_engine::{
-    InitializationError, IntegrationStatus, ManagedHook, Repository, ResolvedCacheLocation,
+    InitializationError, IntegrationStatus, ManagedHook, MergeAttributes, Repository,
+    ResolvedCacheLocation,
 };
+
+/// What `gat init` writes as a repository's first `.gatignore`. Gat adds
+/// whatever it is pointed at, Git-ignored or not, so the usual things
+/// nobody means to track are named here.
+const STARTER_GATIGNORE: &str = "\
+# .gatignore -- what `gat add` skips, in .gitignore syntax.
+#
+# Gat does not read .gitignore: what Git ignores is often exactly what Gat
+# should track. List here what neither should. `gat add --force` adds past
+# this file.
+
+# Secrets
+.env
+.env.*
+
+# Dependencies and caches
+node_modules/
+.venv/
+__pycache__/
+";
 
 /// The commented example written by `init --example-config`.
 fn example_config() -> gat_core::config::Config {
@@ -63,6 +84,7 @@ fn example_config() -> gat_core::config::Config {
                 gat_core::git_ignore::GitIgnorePattern::parse("*.safetensors")
                     .expect("valid example ignore pattern"),
             ]),
+            ..GitConfig::default()
         },
         ..Config::default()
     }
@@ -104,6 +126,9 @@ pub struct InitOutcome {
     pub merge_driver: InitGitIntegrationOutcome,
     pub attributes: InitGitIntegrationOutcome,
     pub config: Option<InitConfigOutcome>,
+    /// Whether the starter `.gatignore` was written; a repository that has
+    /// one keeps it.
+    pub gatignore_created: bool,
     /// Whether the repository already tracks content, as in a fresh clone.
     pub tracks_content: bool,
 }
@@ -118,14 +143,27 @@ pub enum InitError {
 
 pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, InitError> {
     let service = repo.initialization()?;
-    let (merge_driver, attributes) = if request.no_merge_driver {
-        let attributes = removed_status(service.uninstall_merge_attributes()?);
+    let wanted = MergeAttributes {
+        lock: !request.no_merge_driver,
+        gitignore: repo
+            .load_config()
+            .map_err(|e| InitError::Repository(Box::new(e)))?
+            .git
+            .manage_gitignore(),
+    };
+    // The attributes never name a merge driver that is not installed.
+    let (merge_driver, attributes) = if wanted.lock {
+        let merge_driver = installed_status(service.install_merge_driver()?);
+        (merge_driver, service.set_merge_attributes(wanted)?)
+    } else {
+        let attributes = service.set_merge_attributes(wanted)?;
         let merge_driver = removed_status(service.uninstall_merge_driver()?);
         (merge_driver, attributes)
+    };
+    let attributes = if wanted.is_empty() {
+        removed_status(attributes)
     } else {
-        let merge_driver = installed_status(service.install_merge_driver()?);
-        let attributes = installed_status(service.install_merge_attributes()?);
-        (merge_driver, attributes)
+        installed_status(attributes)
     };
     let hooks = if request.no_hooks {
         let changes = service.uninstall_hooks()?.changed;
@@ -153,6 +191,7 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
     } else {
         None
     };
+    let gatignore_created = service.create_gatignore_if_absent(STARTER_GATIGNORE)?;
     let cache_location = service
         .initialize_cache()
         .map_err(|e| InitError::Repository(Box::new(e)))?;
@@ -164,6 +203,7 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
         merge_driver,
         attributes,
         config,
+        gatignore_created,
         tracks_content: repo.tracks_content(),
     })
 }

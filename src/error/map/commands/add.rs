@@ -21,14 +21,6 @@ impl From<AddError> for Failure {
                         UserLine::authored("` first if you want gat to manage it"),
                     ])),
             ),
-            AddError::IgnoredByGit { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is ignored by git")
-                    .with_subject(UserLine::gat_path(path))
-                    .with_hint(
-                        "adjust the ignore rule (or its precedence), or pass --force, if you \
-                         want gat to track it",
-                    ),
-            ),
             AddError::IgnoredByGatignore { ref path } => Self::expected(
                 Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
                     .with_subject(UserLine::gat_path(path))
@@ -59,11 +51,7 @@ impl From<AddError> for Failure {
             AddError::PathPolicy(source) => source.into(),
             AddError::RepositoryState(source) => (*source).into(),
             AddError::RepositoryMutation(source) => {
-                let published = matches!(
-                    *source,
-                    gat_engine::RepositoryMutationError::RecordMaterialized { .. }
-                        | gat_engine::RepositoryMutationError::RegenerateExcludes { .. }
-                );
+                let published = source.is_after_publication();
                 let failure = Self::from(*source);
                 if !published {
                     return failure;

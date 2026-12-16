@@ -121,7 +121,7 @@ pub enum ConfigError {
     ShardLevelsExceedsMaximum { levels: u8, max: u8 },
 
     /// A `git.ignore_patterns` entry is negated (`!`-prefixed), which
-    /// gat's derived excludes do not support.
+    /// the managed `.gitignore` block does not take.
     #[error(
         "git.ignore_patterns entry `{pattern}` is negated (`!`); negated patterns are not \
          supported"
@@ -442,9 +442,8 @@ pub struct Config {
     /// ownership/mutation permission over mount-owned paths.
     #[serde(default, skip_serializing_if = "RoutesConfig::is_empty")]
     pub routes: RoutesConfig,
-    /// `.git/info/exclude` derivation policy. Set with `gat config
-    /// git.<key> <value>`. These settings control derivation of Git's
-    /// repository-local exclude file. See [`GitConfig`].
+    /// How Gat keeps its tracked paths out of Git. Set with `gat config
+    /// git.<key> <value>`. See [`GitConfig`].
     #[serde(default, skip_serializing_if = "GitConfig::is_empty")]
     pub git: GitConfig,
 }
@@ -1067,25 +1066,29 @@ pub fn parse_shard_levels(
     validate_shard_levels(levels)
 }
 
-/// `.git/info/exclude` derivation policy, nested under `git:` in
-/// `gat.yaml`. The managed block is always rebuilt from `gat.lock`, `.gat/`,
-/// and the
-/// settings here -- never from directory ownership metadata persisted in
-/// `gat.lock` itself, and never from a filesystem or git-index walk.
+/// How Gat keeps its tracked paths out of Git, nested under `git:` in
+/// `gat.yaml`. Gat reconciles one managed block in the root `.gitignore`
+/// against `gat.lock`: every tracked path is covered by a rule, and a rule
+/// that covers none is dropped.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
-    /// Ordered list of Git-ignore-style patterns written verbatim into
-    /// gat's managed `.git/info/exclude` block, e.g. `*.safetensors` or
-    /// `/artifacts/**/*.bin`. Interpreted with `.gitignore`/
-    /// `.git/info/exclude` semantics, not filesystem-glob semantics.
-    /// Line breaks and negated (`!`-prefixed) patterns are rejected. Unset
-    /// (the default) means every Gat-tracked file without LF gets its own
-    /// exact exclude rule instead; add patterns here (e.g. a directory
-    /// pattern like `/data/`) to opt into broader, hand-authored coverage
-    /// and skip the per-file rules it makes redundant. `None` means unset in
-    /// this layer (inherit from a lower-priority layer); `Some(vec![])`
-    /// is an explicit empty override -- see [`crate::settings::SettingsLayer`].
+    /// Whether Gat maintains the managed `.gitignore` block at all. Unset
+    /// means `true`; `false` leaves `.gitignore` entirely to the user. Set
+    /// with `gat config git.manage_gitignore <true\|false>`, then rerun
+    /// `gat init`: it makes Git merge the root `.gitignore` by union only
+    /// while Gat manages it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manage_gitignore: Option<bool>,
+
+    /// Ordered list of Git-ignore patterns Gat always writes, verbatim,
+    /// at the top of its managed `.gitignore` block, e.g. `*.safetensors`
+    /// or `/artifacts/**/*.bin`. Interpreted with `.gitignore` semantics,
+    /// not Gat-glob semantics. Line breaks and negated (`!`-prefixed)
+    /// patterns are rejected. A tracked path one of them covers needs no
+    /// rule of its own. `None` means unset in this layer (inherit from a
+    /// lower-priority layer); `Some(vec![])` is an explicit empty override
+    /// -- see [`crate::settings::SettingsLayer`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_patterns: Option<Vec<crate::git_ignore::GitIgnorePattern>>,
 }
@@ -1098,8 +1101,8 @@ impl GitConfig {
 
 /// Validates the values given to `gat config git.ignore_patterns <pattern>
 /// [<pattern>...]`: rejects line breaks and negated (`!`-prefixed) patterns,
-/// since gat's derived excludes only subtract paths from `git status`, never
-/// add them back. Returns the typed patterns, so the caller stores them
+/// since Gat's managed `.gitignore` block only subtracts paths from
+/// `git status`, never adds them back. Returns the typed patterns, so the caller stores them
 /// without re-parsing.
 pub fn validate_ignore_patterns(
     patterns: Vec<String>,
@@ -1764,6 +1767,7 @@ mod tests {
         let layer = Config {
             git: GitConfig {
                 ignore_patterns: Some(patterns),
+                ..GitConfig::default()
             },
             ..Default::default()
         };
@@ -1776,6 +1780,7 @@ mod tests {
         let empty = Config {
             git: GitConfig {
                 ignore_patterns: Some(Vec::new()),
+                ..GitConfig::default()
             },
             ..Default::default()
         };
@@ -2348,6 +2353,7 @@ mod tests {
                 ignore_patterns: Some(vec![
                     crate::git_ignore::GitIgnorePattern::parse("/data/").unwrap(),
                 ]),
+                ..GitConfig::default()
             },
             ..Config::default()
         };

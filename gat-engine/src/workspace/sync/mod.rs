@@ -23,7 +23,7 @@ pub(crate) mod plan;
 #[cfg(test)]
 mod test_fixtures;
 
-use crate::excludes;
+use crate::gitignore;
 use crate::repository::Repository as Repo;
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
@@ -35,7 +35,7 @@ use gat_io::LockStore;
 pub use desired_index::RefreshResult;
 pub(crate) use error::Result;
 pub use error::{
-    CacheFailureKind, ExcludesFailureKind, FileStateFailureKind, MutationAuthorityFailureKind,
+    CacheFailureKind, FileStateFailureKind, GitIgnoreFailureKind, MutationAuthorityFailureKind,
     SyncError, SyncErrorKind, WorktreePathFailureKind,
 };
 pub use follow_up::sync_unresolved;
@@ -157,7 +157,7 @@ pub struct SyncOptions {
     /// Overwrite/remove locally modified gat-managed files instead of
     /// leaving them as conflicts.
     pub force: bool,
-    /// Plan only; never touch disk, excludes, or the materialized state.
+    /// Plan only; never touch disk, `.gitignore`, or the materialized state.
     pub dry_run: bool,
     /// Validation and rematerialization policy, resolved before execution.
     /// A rebuilt materialized ledger can still require runtime validation.
@@ -397,15 +397,12 @@ pub struct SyncOutcome {
     /// `gat sync --repair`.
     pub corrupted: Vec<(gat_core::lexical_path::GatPath, Oid)>,
     pub dry_run: bool,
-    /// Whether the gat-managed block in `.git/info/exclude` changed (or,
-    /// under `--dry-run`, would change) to match `gat.lock`. Computed from
-    /// `gat.lock` alone, independent of the unresolved paths
-    /// above -- excludes describe what gat manages, not whether every file
-    /// was actually materialized.
-    pub excludes_changed: bool,
-    /// How many paths are (or, under `--dry-run`, would be) in the
-    /// gat-managed exclude block.
-    pub excludes_count: usize,
+    /// How reconciling the managed `.gitignore` block with `gat.lock` went
+    /// (or, under `--dry-run`, would go); `None` where
+    /// `git.manage_gitignore` is off. It follows from `gat.lock` alone,
+    /// independent of the unresolved paths above: the block describes what
+    /// Gat manages, not whether every file was materialized.
+    pub gitignore: Option<gitignore::GitIgnoreStatus>,
 }
 
 #[cfg(test)]
@@ -491,7 +488,7 @@ fn set_phase(progress: Option<&ProgressHandle>, activity: ProgressActivity) {
 /// # Errors
 ///
 /// Fails when mutation authority, the desired or materialized state, the
-/// cache, the working tree, or `.git/info/exclude` cannot be read or
+/// cache, the working tree, or `.gitignore` cannot be read or
 /// updated. Per-path conflicts, missing objects, and corruption are reported
 /// in [`SyncOutcome`] instead.
 pub fn sync_from_snapshot(
@@ -553,10 +550,7 @@ fn plan_dry_run(
         })?;
     set_phase(progress, ProgressActivity::PlanningChanges);
     let mut outcome = sink.finish()?;
-    let excludes_status =
-        excludes::sync_from_lock_with_config(repo, &desired_lock, true, cfg).map_err(Box::new)?;
-    outcome.excludes_changed = excludes_status.changed;
-    outcome.excludes_count = excludes_status.count;
+    outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock).map_err(Box::new)?;
     Ok(outcome)
 }
 
@@ -640,12 +634,11 @@ fn execute_mutating_sync(
         })?
     };
 
-    // The managed exclude block depends on the whole desired set and
+    // The managed `.gitignore` block depends on the whole desired set and
     // `git.ignore_patterns`, never on this run's selection.
-    let excludes_status = excludes::sync_from_store_fast_path(repo, &mut store, snapshot.config())
-        .map_err(Box::new)?;
-    outcome.excludes_changed = excludes_status.changed;
-    outcome.excludes_count = excludes_status.count;
+    outcome.gitignore =
+        gitignore::reconcile_proven(repo, &mut store.gitignore_state(), snapshot.config(), &[])
+            .map_err(Box::new)?;
     trust_proven_ledger(opts, &outcome, &mut store)?;
     Ok(outcome)
 }
@@ -833,37 +826,39 @@ mod tests {
         assert_eq!(access.count(), 0, "a warm sync must not read gat.lock");
     }
 
-    /// A warm validated sync must confirm `.git/info/exclude` from its stat
+    /// A warm validated sync must confirm `.gitignore` from its stat
     /// proof alone.
     #[test]
-    fn warm_validated_sync_does_not_read_git_info_exclude_content() {
+    fn warm_validated_sync_does_not_read_gitignore_content() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
 
-        let exclude_path = tmp.path().join(".git").join("info").join("exclude");
+        let gitignore_path = tmp.path().join(".gitignore");
         assert!(
-            exclude_path.is_file(),
-            "the first sync must have materialized a gat-managed exclude block"
+            gitignore_path.is_file(),
+            "the first sync must have written a gat-managed block"
         );
 
         // The first sync's post-write proof describes exactly the bytes
         // just written, so it's immediately reusable -- no separate
         // settling sync is needed before a truly stat-only tier-1 hit.
-        let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
+        let reads_before = gat_io::gitignore_test_support::content_read_count();
 
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
 
         assert_eq!(
-            gat_io::git_info_exclude_test_support::content_read_count(),
+            gat_io::gitignore_test_support::content_read_count(),
             reads_before,
-            "a warm sync must not read exclude contents"
+            "a warm sync must not read `.gitignore`"
         );
         assert!(outcome.did_nothing());
         assert!(
-            !outcome.excludes_changed,
-            "a warm default sync must confirm the exclude block unchanged via tier 1, \
+            outcome
+                .gitignore
+                .is_some_and(|gitignore| !gitignore.changed),
+            "a warm default sync must confirm the managed block unchanged via tier 1, \
              the same zero-read fast path Validation::TrustState uses"
         );
     }
@@ -990,12 +985,12 @@ mod tests {
     }
 
     /// A clean, unscoped `Validation::TrustState` sync (the fast path) must
-    /// record an exclude fingerprint that matches the current desired
+    /// record a `.gitignore` fingerprint that matches the current desired
     /// lock set/`git.ignore_patterns`, so the *next* clean sync can
-    /// skip exclude regeneration -- and, crucially, skip loading the
+    /// skip reconciling the block -- and, crucially, skip loading the
     /// full desired lock entirely.
     #[test]
-    fn clean_sync_records_an_exclude_fingerprint_matching_current_desired_state() {
+    fn clean_sync_records_a_gitignore_fingerprint_matching_current_desired_state() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
@@ -1004,60 +999,62 @@ mod tests {
 
         let mut store = StateStore::open(repo.layout()).unwrap();
         let cfg = repo.load_config().unwrap();
-        let expected = crate::excludes::fingerprint(
-            &store.desired_fingerprint().unwrap(),
-            cfg.git.effective_ignore_patterns(),
-        );
         // The write just happened, and its post-write proof describes
         // exactly the bytes just written, so it is recorded immediately
         // -- either a stat-proof match or a content-confirmed match is
         // acceptable, but the fast path must never fall back to a full
         // rebuild.
-        let record = store.exclude_record().unwrap();
-        assert_eq!(record.fingerprint(), Some(expected));
-        assert_eq!(record.count(), 1);
-        let outcome = crate::excludes::sync_from_store_fast_path(&repo, &mut store, &cfg).unwrap();
-        assert!(
-            !outcome.changed,
+        let status =
+            crate::gitignore::reconcile_proven(&repo, &mut store.gitignore_state(), &cfg, &[])
+                .unwrap();
+        assert_eq!(
+            status,
+            Some(crate::gitignore::GitIgnoreStatus {
+                changed: false,
+                count: 1,
+            }),
             "expected a fast-path match, not a rebuild"
         );
-        assert_eq!(outcome.count, 1);
     }
 
-    /// The trust-state counterpart of the validated exclude test above:
+    /// The trust-state counterpart of the validated `.gitignore` test above:
     /// reading the whole file on every sync would be O(tracked paths).
     #[test]
-    fn clean_sync_does_not_read_the_exclude_file_once_its_stat_is_safely_unchanged() {
+    fn clean_sync_does_not_read_gitignore_once_its_stat_is_safely_unchanged() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
 
-        let reads_before = gat_io::git_info_exclude_test_support::content_read_count();
+        let reads_before = gat_io::gitignore_test_support::content_read_count();
         let outcome = sync(&repo, &trust_state_opts()).unwrap();
 
         assert_eq!(
-            gat_io::git_info_exclude_test_support::content_read_count(),
+            gat_io::gitignore_test_support::content_read_count(),
             reads_before,
-            "a clean sync must not read exclude contents"
+            "a clean sync must not read `.gitignore`"
         );
-        assert!(!outcome.excludes_changed);
+        assert!(
+            outcome
+                .gitignore
+                .is_some_and(|gitignore| !gitignore.changed)
+        );
     }
 
     /// Changing `git.ignore_patterns` between syncs must still trigger
-    /// a full exclude rebuild on the next clean sync, even though
+    /// a full reconciliation on the next clean sync, even though
     /// nothing in `gat.lock` itself changed -- the fingerprint has to
-    /// fold in exclude inputs, not just the desired lock set.
+    /// fold in every input of the block, not just the desired lock set.
     #[test]
-    fn sync_regenerates_excludes_after_ignore_patterns_change_alone() {
+    fn sync_reconciles_gitignore_after_ignore_patterns_change_alone() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
+        let mut cfg = repo.load_config().unwrap();
         track(&repo, "data/a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
-        let before = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        let before = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
         assert!(before.contains("data/a.bin"));
 
-        let mut cfg = repo.load_config().unwrap();
         cfg.git.ignore_patterns = Some(vec![
             gat_core::git_ignore::GitIgnorePattern::parse("/data/").unwrap(),
         ]);
@@ -1065,7 +1062,7 @@ mod tests {
 
         sync(&repo, &trust_state_opts()).unwrap();
 
-        let after = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        let after = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
         assert!(after.contains("/data/"));
         assert!(
             !after.contains("data/a.bin"),
@@ -1073,24 +1070,24 @@ mod tests {
         );
     }
 
-    /// The exclude fingerprint alone only proves the *inputs* that would
-    /// regenerate `.git/info/exclude` are unchanged; deleting the file
-    /// between two otherwise-clean syncs must still trigger a rebuild,
+    /// The fingerprint alone only proves the *inputs* to reconciling
+    /// `.gitignore` are unchanged; deleting the file
+    /// between two otherwise-clean syncs must still reconcile it again,
     /// not be masked by an unchanged fingerprint.
     #[test]
-    fn sync_rewrites_info_exclude_after_it_was_deleted_between_clean_syncs() {
+    fn sync_rewrites_gitignore_after_it_was_deleted_between_clean_syncs() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
-        let exclude_path = tmp.path().join(".git/info/exclude");
-        assert!(exclude_path.exists());
+        let gitignore_path = tmp.path().join(".gitignore");
+        assert!(gitignore_path.exists());
 
-        std::fs::remove_file(&exclude_path).unwrap();
+        std::fs::remove_file(&gitignore_path).unwrap();
 
         sync(&repo, &trust_state_opts()).unwrap();
 
-        let text = std::fs::read_to_string(&exclude_path).unwrap();
+        let text = std::fs::read_to_string(&gitignore_path).unwrap();
         assert!(text.contains("a.bin"));
     }
 
@@ -1104,15 +1101,15 @@ mod tests {
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
         sync(&repo, &trust_state_opts()).unwrap();
-        let exclude_path = tmp.path().join(".git/info/exclude");
+        let gitignore_path = tmp.path().join(".gitignore");
 
         // Simulate external tampering: drop the whole file's content down
         // to something without Gat's managed block.
-        std::fs::write(&exclude_path, "# hand-edited, no gat block\n").unwrap();
+        std::fs::write(&gitignore_path, "# hand-edited, no gat block\n").unwrap();
 
         sync(&repo, &trust_state_opts()).unwrap();
 
-        let text = std::fs::read_to_string(&exclude_path).unwrap();
+        let text = std::fs::read_to_string(&gitignore_path).unwrap();
         assert!(text.contains("a.bin"));
         assert!(text.contains("# hand-edited, no gat block"));
     }
