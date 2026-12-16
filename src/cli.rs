@@ -19,7 +19,7 @@ pub struct Cli {
     pub full_output: bool,
 
     /// Disable progress bars and spinners
-    #[arg(long, global = true, display_order = 901)]
+    #[arg(short = 'p', long, global = true, display_order = 901)]
     pub no_progress: bool,
 
     #[command(subcommand)]
@@ -1301,6 +1301,15 @@ mod tests {
             assert!(text.contains("Usage: gat status"), "{text}");
             assert!(!text.contains("other\nname"), "{text}");
         }
+    }
+
+    #[test]
+    fn progress_can_be_disabled_by_shorthand_before_or_after_the_command() {
+        for args in [["gat", "-p", "status"], ["gat", "status", "-p"]] {
+            assert!(Cli::try_parse_from(args).unwrap().no_progress, "{args:?}");
+        }
+        let combined = Cli::try_parse_from(["gat", "status", "-op"]).unwrap();
+        assert!(combined.full_output && combined.no_progress);
     }
 
     #[test]
