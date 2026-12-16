@@ -14,7 +14,6 @@
 use crate::repository::Repository as Repo;
 use gat_core::config::Config;
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule};
-use gat_core::lexical_path::GatPath;
 use gat_core::lock::Lock;
 use gat_core::managed_block::{self, BEGIN, END, Edit};
 use gat_core::newline::strip_terminator;
@@ -76,6 +75,17 @@ struct FragmentLine<'a> {
 pub struct GitIgnoreStatus {
     pub changed: bool,
     pub count: usize,
+}
+
+/// Maintenance has a validated lock in memory. Mutations can stream the
+/// desired paths from the store and propose rules for newly tracked paths.
+#[derive(Clone, Copy)]
+enum Tracked<'a> {
+    Lock(&'a Lock),
+    Mutation {
+        state: &'a gat_io::GitIgnoreState<'a>,
+        proposed: &'a [GitIgnoreRule<'a>],
+    },
 }
 
 /// What configuration contributes to the block: the pinned patterns and
@@ -225,20 +235,29 @@ impl<'cfg> BlockConfig<'cfg> {
         found
     }
 
+    /// The derived lines of a block with the expected opening and closing.
+    fn derived_lines<'a>(
+        body: &'a str,
+        opening: &str,
+        closing: &str,
+    ) -> Option<std::str::Lines<'a>> {
+        let mut lines = body.lines();
+        (opening.lines().all(|line| lines.next() == Some(line))
+            && closing
+                .lines()
+                .rev()
+                .all(|line| lines.next_back() == Some(line)))
+        .then_some(lines)
+    }
+
     /// Whether `body` already holds this configuration and exactly `rules`,
     /// in any order. Their order means nothing to Git, and Git's union merge
     /// does not keep it: rewriting a merged block only to sort it would leave
     /// the working tree dirty after every merge and checkout.
     fn holds(body: &str, opening: &str, closing: &str, rules: &[GitIgnoreRule<'_>]) -> bool {
-        let mut lines = body.lines();
-        if !opening.lines().all(|line| lines.next() == Some(line))
-            || !closing
-                .lines()
-                .rev()
-                .all(|line| lines.next_back() == Some(line))
-        {
+        let Some(lines) = Self::derived_lines(body, opening, closing) else {
             return false;
-        }
+        };
         let expected = rules.iter().map(GitIgnoreRule::as_str);
         if lines.clone().eq(expected.clone()) {
             return true;
@@ -254,18 +273,64 @@ impl<'cfg> BlockConfig<'cfg> {
         held.into_iter().eq(expected)
     }
 
+    /// A validated lock cannot name both a file and its descendants. If
+    /// every line is its corresponding file's exact rule, none can subsume
+    /// another. Compare one line at a time, or write a missing block directly.
+    /// Any mismatch leaves the existing rules to full reconciliation.
+    fn exact_block(existing: &str, body: Option<&str>, lock: &Lock) -> Option<Edit> {
+        let (last, rest) = lock.entries.split_last()?;
+        let closing = Self::closing();
+        if let Some(body) = body {
+            let mut lines = Self::derived_lines(body, HEADER, &closing)?;
+            let mut scratch = String::new();
+            let mut matches = |entry: &gat_core::lock::Entry, line: &str| {
+                scratch.clear();
+                (GitIgnoreRule::append_exact_path(&mut scratch, &entry.path)? == line).then_some(())
+            };
+            // Catch a changed tail before comparing a long common prefix.
+            matches(last, lines.next_back()?)?;
+            for entry in rest {
+                matches(entry, lines.next()?)?;
+            }
+            return lines.next().is_none().then_some(Edit::Unchanged);
+        }
+
+        let mut out = String::from(HEADER);
+        let mut previous = None;
+        for entry in &lock.entries {
+            let start = out.len();
+            GitIgnoreRule::append_exact_path(&mut out, &entry.path)?;
+            // Shard order and Git escaping can both disturb rule order.
+            if let Some(range) = previous
+                && out[range] >= out[start..]
+            {
+                return None;
+            }
+            previous = Some(start..out.len());
+            out.push('\n');
+        }
+        out.push_str(&closing);
+        Some(managed_block::converge(existing, &out))
+    }
+
     /// The edit that reconciles the block `existing` holds with the tracked
-    /// paths `walk_tracked` offers, and how many rules the block then has.
-    /// The candidates are the rules already in the block, those in
-    /// [`Self::fragments`], one per configured mount, and `proposed`.
-    fn reconcile(
-        &self,
-        existing: &str,
-        proposed: &[GitIgnoreRule],
-        walk_tracked: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
-    ) -> Result<(Edit, usize)> {
+    /// paths and how many rules the block then has.
+    fn reconcile(&self, existing: &str, tracked: Tracked<'_>) -> Result<(Edit, usize)> {
         let (before, body) = managed_block::split(existing);
         let fragments = Self::fragments(before);
+        let proposed: &[GitIgnoreRule<'_>] = match tracked {
+            Tracked::Lock(lock) => {
+                if self.pinned.is_empty()
+                    && self.mounts.is_empty()
+                    && fragments.is_empty()
+                    && let Some(edit) = Self::exact_block(existing, body, lock)
+                {
+                    return Ok((edit, lock.entries.len()));
+                }
+                &[]
+            }
+            Tracked::Mutation { proposed, .. } => proposed,
+        };
         let candidates: Vec<_> = block_lines(body.unwrap_or_default())
             .filter_map(|(_, text)| GitIgnoreRule::parse(text))
             .chain(
@@ -277,7 +342,10 @@ impl<'cfg> BlockConfig<'cfg> {
             .chain(self.mounts.iter().map(GitIgnoreRule::borrowed))
             .chain(proposed.iter().map(GitIgnoreRule::borrowed))
             .collect();
-        let rules = Reconciliation::reconcile(self.pinned, &candidates, walk_tracked)?;
+        let rules = Reconciliation::reconcile(self.pinned, &candidates, |visit| match tracked {
+            Tracked::Lock(lock) => DesiredWalk::over_lock(lock, visit),
+            Tracked::Mutation { state, .. } => state.walk_desired_paths(visit),
+        })?;
         let replacement = self.replacement(body, &rules);
         let apply = |text: &str| {
             replacement
@@ -313,8 +381,7 @@ impl<'cfg> BlockConfig<'cfg> {
 
     /// What reconciling `existing` with `lock` would do, without doing it.
     fn preview(&self, existing: &str, lock: &Lock) -> Result<GitIgnoreStatus> {
-        let (edit, count) =
-            self.reconcile(existing, &[], |visit| DesiredWalk::over_lock(lock, visit))?;
+        let (edit, count) = self.reconcile(existing, Tracked::Lock(lock))?;
         Ok(GitIgnoreStatus {
             changed: edit != Edit::Unchanged,
             count,
@@ -334,9 +401,7 @@ pub fn reconcile(repo: &Repo) -> Result<Option<GitIgnoreStatus>> {
     // a refreshed mirror use [`reconcile_proven`], which streams the same
     // paths out of SQLite instead.
     let lock = LockStore::load_repository(repo.layout())?;
-    let (status, _) = publish(repo, &block, &[], None, |visit| {
-        DesiredWalk::over_lock(&lock, visit)
-    })?;
+    let (status, _) = publish(repo, &block, Tracked::Lock(&lock), None)?;
     Ok(Some(status))
 }
 
@@ -389,9 +454,12 @@ pub(crate) fn reconcile_proven(
     } else {
         None
     };
-    let (status, update) = publish(repo, &block, proposed, observed, |visit| {
-        state.walk_desired_paths::<GitIgnoreError>(visit)
-    })?;
+    let (status, update) = publish(
+        repo,
+        &block,
+        Tracked::Mutation { state, proposed },
+        observed,
+    )?;
     state.record_gitignore_output(expected, status.count, update)?;
     Ok(Some(status))
 }
@@ -407,12 +475,11 @@ pub(crate) fn reconcile_proven(
 fn publish(
     repo: &Repo,
     block: &BlockConfig<'_>,
-    proposed: &[GitIgnoreRule],
+    tracked: Tracked<'_>,
     observed: Option<GitIgnoreObservation>,
-    walk_tracked: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
 ) -> Result<(GitIgnoreStatus, gat_io::GitIgnoreUpdate)> {
     let (update, count) = gat_io::mutate_gitignore(repo.layout(), observed, |existing| {
-        block.reconcile(existing, proposed, &walk_tracked)
+        block.reconcile(existing, tracked)
     })?;
     let status = GitIgnoreStatus {
         changed: update.changed(),
@@ -500,6 +567,7 @@ mod tests {
     use super::*;
     use crate::test_harness::{git_repo, repository};
     use crate::workspace::sync::desired_index;
+    use gat_core::lexical_path::GatPath;
     use gat_io::StateStore;
     use gat_io::gitignore_test_support as hooks;
     use std::path::{Path, PathBuf};
@@ -561,6 +629,46 @@ mod tests {
 
     fn merged_block(rules: &str) -> String {
         format!("{BEGIN}\n{HEADER}{rules}{KEPT}{END}\n")
+    }
+
+    #[test]
+    fn a_missing_block_sorts_rendered_rules_and_reconciles_surrogate_wildcards() {
+        for (paths, expected) in [
+            // A sharded lock can arrive out of path order.
+            (["z", "a"], "/a\n/z\n"),
+            // Escaping a literal '*' reverses these paths' lexical order.
+            (["a*", "a-"], "/a-\n/a\\*\n"),
+            // Git can only represent the line feed with a wildcard.
+            (["a\nb", "axb"], "/a?b\n"),
+            (["a\0b", "axb"], "/a?b\n"),
+            (["dir/a\r ", "dir/é[1]"], "/dir/a[\r]\\ \n/dir/é\\[1\\]\n"),
+        ] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let lock = lock_of(&paths);
+            let status = reconcile_lock(&repo, &lock).unwrap();
+            assert_eq!(status.count, expected.lines().count());
+            assert_eq!(block(tmp.path()).unwrap(), expected);
+            assert!(!preview_lock(&repo, &lock).changed);
+        }
+    }
+
+    #[test]
+    fn a_matching_prefix_does_not_hide_missing_stale_or_broader_rules() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["a", "data/file"]);
+        for (held, expected) in [
+            ("/a\n", "/a\n/data/file\n"),
+            ("/a\n/data/file\n/stale\n", "/a\n/data/file\n"),
+            ("/a\n/data\n", "/a\n/data\n"),
+            ("/a\n/data/*\n", "/a\n/data/*\n"),
+        ] {
+            std::fs::write(gitignore(tmp.path()), merged_block(held)).unwrap();
+            let status = reconcile_lock(&repo, &lock).unwrap();
+            assert_eq!(status.changed, held != expected);
+            assert_eq!(block(tmp.path()).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -688,10 +796,7 @@ mod tests {
     fn reconcile_lock(repo: &Repo, lock: &Lock) -> Result<GitIgnoreStatus> {
         let cfg = repo.load_config().map_err(Box::new)?;
         let block = BlockConfig::of(&cfg).expect("managed");
-        let walk = |visit: &mut dyn FnMut(&GatPath) -> Result<DesiredWalk>| {
-            DesiredWalk::over_lock(lock, visit)
-        };
-        Ok(publish(repo, &block, &[], None, walk)?.0)
+        Ok(publish(repo, &block, Tracked::Lock(lock), None)?.0)
     }
 
     /// What reconciling the managed block with `lock` would do.
@@ -1187,6 +1292,22 @@ mod tests {
             text,
             format!("{BEGIN}\n{HEADER}/a.bin\n/b.bin\n{KEPT}{END}\n# concurrent edit\n")
         );
+    }
+
+    #[test]
+    fn a_directory_rule_created_during_repair_survives_the_retry() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["data/a", "data/b"]);
+        hooks::set_before_revalidate(|path| {
+            std::fs::write(path, merged_block("/data\n")).unwrap();
+        });
+        let result = reconcile_lock(&repo, &lock);
+        hooks::clear_before_revalidate();
+
+        let status = result.unwrap();
+        assert_eq!((status.changed, status.count), (false, 1));
+        assert_eq!(block(tmp.path()).unwrap(), "/data\n");
     }
 
     #[test]

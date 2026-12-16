@@ -72,13 +72,38 @@ impl GitIgnoreRule<'static> {
         Self::named(path.as_str())
     }
 
+    /// Append the exact rule for `path` and return the appended slice.
+    /// If Git requires a wildcard for LF or NUL, leave `out` untouched
+    /// and return `None` so the caller can reconcile overlapping rules.
+    pub fn append_exact_path<'a>(out: &'a mut String, path: &GatPath) -> Option<&'a str> {
+        if path.as_str().contains(['\n', '\0']) {
+            return None;
+        }
+        let start = out.len();
+        Self::append_named(out, path.as_str());
+        Some(&out[start..])
+    }
+
     /// The rule ignoring the entry `name`, each character taken literally.
     fn named(name: &str) -> Self {
         let mut rule = String::with_capacity(name.len() + 1);
-        rule.push('/');
-        name.chars().for_each(|c| push_literal(&mut rule, c));
-        escape_trailing_spaces(&mut rule);
+        Self::append_named(&mut rule, name);
         Self(rule.into())
+    }
+
+    fn append_named(out: &mut String, name: &str) {
+        out.push('/');
+        // Only ASCII can need escaping. Copy the ordinary spans intact.
+        let mut start = 0;
+        for (i, byte) in name.bytes().enumerate() {
+            if let Some(escape) = literal_escape(char::from(byte)) {
+                out.push_str(&name[start..i]);
+                out.push_str(escape);
+                start = i + 1;
+            }
+        }
+        out.push_str(&name[start..]);
+        escape_trailing_spaces(out);
     }
 
     /// The rule ignoring every path `glob` selects. A glob for all there is
@@ -201,13 +226,25 @@ impl std::fmt::Display for GitIgnoreRule<'_> {
 
 /// Appends `c` so that Git matches it literally.
 fn push_literal(rule: &mut String, c: char) {
+    if let Some(escape) = literal_escape(c) {
+        rule.push_str(escape);
+    } else {
+        rule.push(c);
+    }
+}
+
+const fn literal_escape(c: char) -> Option<&'static str> {
     match c {
         // A line feed starts another rule and a NUL truncates the line.
-        '\n' | '\0' => rule.push('?'),
+        '\n' | '\0' => Some("?"),
         // Git would strip a carriage return that ends a line.
-        '\r' => rule.push_str("[\r]"),
-        '\\' | '*' | '?' | '[' | ']' => rule.extend(['\\', c]),
-        c => rule.push(c),
+        '\r' => Some("[\r]"),
+        '\\' => Some("\\\\"),
+        '*' => Some("\\*"),
+        '?' => Some("\\?"),
+        '[' => Some("\\["),
+        ']' => Some("\\]"),
+        _ => None,
     }
 }
 
@@ -314,6 +351,16 @@ mod tests {
             ("a\r", "/a[\r]"),
         ] {
             assert_eq!(GitIgnoreRule::path(&path(raw)).as_str(), rule, "{raw:?}");
+
+            let mut out = String::from("/previous\n");
+            let exact = GitIgnoreRule::append_exact_path(&mut out, &path(raw));
+            if raw.contains(['\n', '\0']) {
+                assert_eq!(exact, None);
+                assert_eq!(out, "/previous\n");
+            } else {
+                assert_eq!(exact, Some(rule));
+                assert_eq!(out, format!("/previous\n{rule}"));
+            }
         }
     }
 

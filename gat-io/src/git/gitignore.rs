@@ -17,7 +17,9 @@ const CONCURRENT_MODIFICATION_RETRIES: u32 = 3;
 pub struct GitIgnoreUpdate {
     changed: bool,
     proof: Option<StatProof>,
-    block_identity: Option<[u8; 32]>,
+    // Keep the bytes we just observed or published until the caller records
+    // the update. Maintenance only needs `changed` and never hashes them.
+    contents: Option<String>,
 }
 
 impl GitIgnoreUpdate {
@@ -31,16 +33,16 @@ impl GitIgnoreUpdate {
     }
 
     /// Content identity of the managed block the mutation left, if any.
-    pub(crate) const fn block_identity(&self) -> Option<[u8; 32]> {
-        self.block_identity
+    pub(crate) fn block_identity(&self) -> Option<[u8; 32]> {
+        managed_block::extract_body(self.contents.as_deref()?).map(block_identity)
     }
 
     #[cfg(test)]
-    pub(crate) const fn for_test(proof: Option<StatProof>, block_identity: [u8; 32]) -> Self {
+    pub(crate) fn for_test(proof: Option<StatProof>, body: &str) -> Self {
         Self {
             changed: true,
             proof,
-            block_identity: Some(block_identity),
+            contents: Some(managed_block::upsert("", body)),
         }
     }
 }
@@ -97,6 +99,13 @@ enum Source {
 }
 
 impl Source {
+    fn into_contents(self) -> Option<String> {
+        match self {
+            Self::Missing => None,
+            Self::Present(observation) => Some(observation.value),
+        }
+    }
+
     fn contents(&self) -> &str {
         match self {
             Self::Missing => "",
@@ -157,10 +166,7 @@ fn source_is_current(path: &Path, source: &Source) -> bool {
 /// Returns [`GitIgnoreFileError`] when the path is not a regular file or the
 /// file changes while it is read.
 pub fn read_gitignore(layout: &RepositoryLayout) -> Result<Option<String>, GitIgnoreFileError> {
-    Ok(match acquire(&layout.gitignore_path())? {
-        Source::Missing => None,
-        Source::Present(observation) => Some(observation.value),
-    })
+    Ok(acquire(&layout.gitignore_path())?.into_contents())
 }
 
 /// Hash the canonical LF body. A complete block always terminates its
@@ -245,8 +251,7 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
                 let update = GitIgnoreUpdate {
                     changed: false,
                     proof: source.proof(),
-                    block_identity: managed_block::extract_body(source.contents())
-                        .map(block_identity),
+                    contents: source.into_contents(),
                 };
                 return Ok((update, derived));
             }
@@ -265,7 +270,7 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
             GitIgnoreUpdate {
                 changed: true,
                 proof: Some(written.proof),
-                block_identity: managed_block::extract_body(&contents).map(block_identity),
+                contents: Some(contents),
             }
         } else {
             std::fs::remove_file(&path).map_err(|source| GitIgnoreFileError::Remove {
@@ -275,7 +280,7 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
             GitIgnoreUpdate {
                 changed: true,
                 proof: None,
-                block_identity: None,
+                contents: None,
             }
         };
         return Ok((update, derived));

@@ -2820,17 +2820,19 @@ mod tests {
         assert!(empty.proof().is_none());
 
         let proof = crate::file_state::StatProof::for_test(3, 100, 0);
+        let first = *blake3::hash(b"/one\n").as_bytes();
+        let second = *blake3::hash(b"/two\n").as_bytes();
         store
             .record_gitignore_output(
                 [7u8; 32],
                 3,
-                crate::git::GitIgnoreUpdate::for_test(Some(proof), [1u8; 32]),
+                crate::git::GitIgnoreUpdate::for_test(Some(proof), "/one\n"),
             )
             .unwrap();
         let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([7u8; 32]));
         assert_eq!(record.count(), 3);
-        assert_eq!(record.block_identity(), Some([1u8; 32]));
+        assert_eq!(record.block_identity(), Some(first));
         assert!(record.proof().is_some());
 
         // A different fingerprint/count/identity fully replaces the prior
@@ -2839,13 +2841,13 @@ mod tests {
             .record_gitignore_output(
                 [8u8; 32],
                 5,
-                crate::git::GitIgnoreUpdate::for_test(None, [2u8; 32]),
+                crate::git::GitIgnoreUpdate::for_test(None, "/two\n"),
             )
             .unwrap();
         let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([8u8; 32]));
         assert_eq!(record.count(), 5);
-        assert_eq!(record.block_identity(), Some([2u8; 32]));
+        assert_eq!(record.block_identity(), Some(second));
         assert!(record.proof().is_none());
 
         // Refreshing a verification only touches the proof column, leaving
@@ -2855,7 +2857,7 @@ mod tests {
         let record = store.gitignore_record().unwrap();
         assert_eq!(record.fingerprint(), Some([8u8; 32]));
         assert_eq!(record.count(), 5);
-        assert_eq!(record.block_identity(), Some([2u8; 32]));
+        assert_eq!(record.block_identity(), Some(second));
         assert!(record.proof().is_some());
     }
 
