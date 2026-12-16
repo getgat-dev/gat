@@ -15,9 +15,9 @@ use crate::error::map::problem;
 use crate::presentation::UserLine;
 use gat_command::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateOutcome, DomainFact,
-    GitClean, GitFact, GitIgnoreClean, GitInspect, GitRepair, LiveLockState, LockClean, LockFact,
-    LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, StateClean, StateDbState, StateFact,
-    StateInspect, StateRepair, TransactionKind, TransactionState,
+    GitClean, GitFact, GitIgnoreClean, GitIgnoreInspect, GitInspect, GitRepair, LiveLockState,
+    LockClean, LockFact, LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, StateClean,
+    StateDbState, StateFact, StateInspect, StateRepair, TransactionKind, TransactionState,
 };
 
 /// Render a system report to stdout: a status heading, one group per domain
@@ -1135,13 +1135,13 @@ fn git_validation_guidance() -> UserLine {
 }
 
 fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
-    let (row, footer) = match inspect {
-        GitInspect::Unmanaged => (unmanaged_git_row(), Vec::new()),
-        GitInspect::Current => (
+    let (row, mut footer) = match inspect.gitignore {
+        GitIgnoreInspect::Unmanaged => (unmanaged_git_row(), Vec::new()),
+        GitIgnoreInspect::Current => (
             SystemRow::routine(".gitignore", "current", "current"),
             Vec::new(),
         ),
-        GitInspect::Stale => (
+        GitIgnoreInspect::Stale => (
             git_row(
                 SystemStatus::Warning,
                 "stale",
@@ -1152,7 +1152,7 @@ fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
                 " to update the managed .gitignore block.",
             )],
         ),
-        GitInspect::PresentButUnvalidated => (
+        GitIgnoreInspect::PresentButUnvalidated => (
             git_row(
                 SystemStatus::Warning,
                 "unvalidated",
@@ -1160,7 +1160,7 @@ fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
             ),
             vec![git_validation_guidance()],
         ),
-        GitInspect::UnableToDeriveExpected => (
+        GitIgnoreInspect::UnableToDeriveExpected => (
             git_row(
                 SystemStatus::Error,
                 "rules unknown",
@@ -1169,7 +1169,20 @@ fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
             vec![git_validation_guidance()],
         ),
     };
-    SystemGroup::new("Git", vec![row]).with_footer(footer)
+    let mut rows = vec![row];
+    if inspect.legacy_excludes {
+        rows.push(SystemRow::new(
+            SystemStatus::Warning,
+            UserLine::authored("info/exclude"),
+            "legacy block",
+            RowDetail::authored("rules from an older Gat version can still hide files from Git"),
+        ));
+        footer.push(UserLine::run_hint(
+            "gat system clean git",
+            " to remove the legacy block.",
+        ));
+    }
+    SystemGroup::new("Git", rows).with_footer(footer)
 }
 
 fn render_git_repair(repair: &GitRepair) -> SystemGroup {
@@ -1233,6 +1246,31 @@ mod tests {
     fn styled_report(outcome: gat_command::SystemOutcome, full: bool) -> String {
         let layout = crate::output::OutputLayout::default().with_full_output(full);
         crate::output::rendered(Stream::Stdout, layout, |output| render(output, outcome))
+    }
+
+    const fn git_inspect(gitignore: GitIgnoreInspect) -> GitInspect {
+        GitInspect {
+            gitignore,
+            legacy_excludes: false,
+        }
+    }
+
+    #[test]
+    fn a_legacy_exclude_block_needs_attention_after_any_gitignore_repair() {
+        for (gitignore, hints) in [
+            (GitIgnoreInspect::Current, 1),
+            (GitIgnoreInspect::Unmanaged, 1),
+            (GitIgnoreInspect::Stale, 2),
+        ] {
+            let group = render_git_inspect(&GitInspect {
+                gitignore,
+                legacy_excludes: true,
+            });
+            assert_eq!(group.status(), SystemStatus::Warning);
+            assert_eq!(group.footer.len(), hints);
+            let last = group.footer.last().unwrap().as_str();
+            assert!(last.contains("`gat system clean git`"), "{last}");
+        }
     }
 
     #[test]
@@ -1363,21 +1401,21 @@ mod tests {
     fn report_preserves_the_strongest_group_severity_in_either_order() {
         for reverse in [false, true] {
             for (fact, expected, summary) in [
-                (GitInspect::Current, SystemStatus::Success, "healthy"),
+                (GitIgnoreInspect::Current, SystemStatus::Success, "healthy"),
                 (
-                    GitInspect::Stale,
+                    GitIgnoreInspect::Stale,
                     SystemStatus::Warning,
                     "attention required",
                 ),
                 (
-                    GitInspect::UnableToDeriveExpected,
+                    GitIgnoreInspect::UnableToDeriveExpected,
                     SystemStatus::Error,
                     "attention required",
                 ),
             ] {
                 let mut facts = vec![
-                    DomainFact::Git(GitFact::Inspect(fact)),
-                    DomainFact::Git(GitFact::Inspect(GitInspect::Current)),
+                    DomainFact::Git(GitFact::Inspect(git_inspect(fact))),
+                    DomainFact::Git(GitFact::Inspect(git_inspect(GitIgnoreInspect::Current))),
                 ];
                 if reverse {
                     facts.reverse();
@@ -1995,7 +2033,9 @@ mod tests {
                                     })
                                     .collect(),
                             })),
-                            DomainFact::Git(GitFact::Inspect(GitInspect::PresentButUnvalidated)),
+                            DomainFact::Git(GitFact::Inspect(git_inspect(
+                                GitIgnoreInspect::PresentButUnvalidated,
+                            ))),
                         ],
                     },
                 )

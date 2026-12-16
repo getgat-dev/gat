@@ -69,11 +69,11 @@ pub use sync::{SyncChanges, SyncError, SyncOutcome, SyncRequest, hook, pull, syn
 pub use system::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateInvalidReason,
     CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitIgnoreClean,
-    GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean, LockFact, LockRepair,
-    LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean,
-    StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome, SystemRequest,
-    SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
-    TransactionState, system,
+    GitIgnoreInspect, GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean,
+    LockFact, LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure,
+    StateClean, StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome,
+    SystemRequest, SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind,
+    TransactionMalformedReason, TransactionState, system,
 };
 
 pub use transfer::TransferRequest;

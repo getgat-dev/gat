@@ -490,7 +490,7 @@ fn publish(
 
 /// How the root `.gitignore` compares with the rules required by the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitInspect {
+pub enum GitIgnoreInspect {
     /// `git.manage_gitignore` is off.
     Unmanaged,
     Current,
@@ -501,19 +501,19 @@ pub enum GitInspect {
     UnableToDeriveExpected,
 }
 
-pub(crate) fn inspect(repo: &Repo) -> Result<GitInspect> {
+pub(crate) fn inspect(repo: &Repo) -> Result<GitIgnoreInspect> {
     let cfg = repo.load_config().ok();
     if unmanaged(cfg.as_ref()) {
-        return Ok(GitInspect::Unmanaged);
+        return Ok(GitIgnoreInspect::Unmanaged);
     }
     let existing = gat_io::read_gitignore(repo.layout())?.unwrap_or_default();
     Ok(match inspect_existing(repo, cfg.as_ref(), &existing) {
-        Some(status) if status.changed => GitInspect::Stale,
-        Some(_) => GitInspect::Current,
+        Some(status) if status.changed => GitIgnoreInspect::Stale,
+        Some(_) => GitIgnoreInspect::Current,
         None if managed_block::extract_body(&existing).is_some() => {
-            GitInspect::PresentButUnvalidated
+            GitIgnoreInspect::PresentButUnvalidated
         }
-        None => GitInspect::UnableToDeriveExpected,
+        None => GitIgnoreInspect::UnableToDeriveExpected,
     })
 }
 
@@ -965,7 +965,7 @@ mod tests {
         let path = gitignore(tmp.path());
         std::fs::write(&path, [0xff]).unwrap();
         let reads = hooks::content_read_count();
-        assert_eq!(inspect(&repo).unwrap(), GitInspect::Unmanaged);
+        assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Unmanaged);
         assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Unmanaged);
         assert_eq!(hooks::content_read_count(), reads);
         assert_eq!(std::fs::read(path).unwrap(), [0xff]);
@@ -1097,11 +1097,11 @@ mod tests {
             format!("{END}\n*.user\n{BEGIN}\n"),
         ] {
             std::fs::write(&path, &user).unwrap();
-            assert_eq!(inspect(&repo).unwrap(), GitInspect::Current);
+            assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Current);
             assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
             reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
-            assert_eq!(inspect(&repo).unwrap(), GitInspect::Stale);
+            assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Stale);
             assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::RemovedStale);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
         }
@@ -1138,13 +1138,19 @@ mod tests {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("gat.yaml"), "git: [").unwrap();
-        assert_eq!(inspect(&repo).unwrap(), GitInspect::UnableToDeriveExpected);
+        assert_eq!(
+            inspect(&repo).unwrap(),
+            GitIgnoreInspect::UnableToDeriveExpected
+        );
         assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
 
         let path = gitignore(tmp.path());
         let original = format!("{BEGIN}\n/big.bin\n{END}\n");
         std::fs::write(&path, &original).unwrap();
-        assert_eq!(inspect(&repo).unwrap(), GitInspect::PresentButUnvalidated);
+        assert_eq!(
+            inspect(&repo).unwrap(),
+            GitIgnoreInspect::PresentButUnvalidated
+        );
         assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::PreservedUnvalidated);
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }

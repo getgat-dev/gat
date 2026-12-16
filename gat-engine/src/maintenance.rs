@@ -1,6 +1,6 @@
 //! Semantic repository-maintenance capabilities for `gat system`.
 
-use crate::gitignore::{self, GitIgnoreClean, GitInspect};
+use crate::gitignore::{self, GitIgnoreClean, GitIgnoreInspect};
 use crate::repository::Repository;
 use gat_io::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, LockStore, PreparedReshapeStatus,
@@ -226,6 +226,14 @@ pub enum GitRepair {
     Unmanaged,
     Rebuilt,
     AlreadyCurrent,
+}
+
+/// Findings for the worktree and the clone's shared Git directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitInspect {
+    pub gitignore: GitIgnoreInspect,
+    /// `info/exclude` still holds the block written before v0.1.0.
+    pub legacy_excludes: bool,
 }
 
 /// Results for the worktree and the clone's shared Git directory.
@@ -456,14 +464,23 @@ impl MaintenanceService<'_> {
         })
     }
 
-    /// Compare the managed block in the root `.gitignore` with the current lock.
+    /// Compare the managed block in the root `.gitignore` with the current
+    /// lock, and look for the legacy block in the shared Git directory.
     ///
     /// # Errors
     ///
-    /// Returns an error if the ignore file cannot be read. An unreadable
+    /// Returns an error if either ignore file cannot be read. An unreadable
     /// configuration or lock is reported as an unvalidated inspection.
     pub fn inspect_git(&self) -> Result<GitInspect, MaintenanceError> {
-        gitignore::inspect(self.repo).map_err(MaintenanceError::gitignore)
+        let gitignore = gitignore::inspect(self.repo).map_err(MaintenanceError::gitignore)?;
+        let legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
+            .map_err(MaintenanceError::git)?
+            .has_legacy_excludes()
+            .map_err(MaintenanceError::git)?;
+        Ok(GitInspect {
+            gitignore,
+            legacy_excludes,
+        })
     }
 
     /// Reconcile the managed block against the repository's current lock.

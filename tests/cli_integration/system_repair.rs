@@ -329,6 +329,12 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     let legacy = "# >>> gat >>>\r\n/old.bin\r\n# <<< gat <<<\r\n";
     std::fs::write(&exclude, format!("before\r\n{legacy}after")).unwrap();
 
+    let inspected = || {
+        let output = gat(dir, &["system", "inspect", "git"]);
+        assert_ok(&output, "gat system inspect git");
+        stdout(&output).contains("legacy block")
+    };
+    assert!(inspected());
     let clean = || {
         let output = gat(dir, &["system", "clean", "git"]);
         assert_ok(&output, "gat system clean git");
@@ -336,6 +342,7 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     };
     assert!(clean());
     assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
+    assert!(!inspected());
     assert!(!clean());
     assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
 
@@ -346,6 +353,11 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     std::fs::write(&exclude, legacy).unwrap();
     assert!(clean());
     assert!(!exclude.exists());
+    assert!(!inspected());
+
+    // Git accepts patterns that are not UTF-8, so inspection must too.
+    std::fs::write(&exclude, [b"\xff\n", legacy.as_bytes()].concat()).unwrap();
+    assert!(inspected());
 }
 
 /// With `git.manage_gitignore` off, the Git domain reports that it has

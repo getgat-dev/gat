@@ -346,6 +346,33 @@ impl GitIntegration {
         })
     }
 
+    /// Whether the common Git directory still holds the block written before
+    /// v0.1.0. The user owns the rest of the file, so inspection accepts what
+    /// Git does: a symlink, or patterns that are not UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read.
+    pub fn has_legacy_excludes(&self) -> Result<bool, GitIntegrationError> {
+        let path = self.legacy_excludes_path();
+        match std::fs::read(&path) {
+            Ok(contents) => {
+                Ok(managed_block::extract_body(&String::from_utf8_lossy(&contents)).is_some())
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(GitIntegrationError::io(
+                GitIntegrationErrorKind::Read,
+                &path,
+                format!("reading {}", path.display()),
+                source,
+            )),
+        }
+    }
+
+    fn legacy_excludes_path(&self) -> PathBuf {
+        self.common_dir.join("info").join("exclude")
+    }
+
     /// Removes the block written before v0.1.0 from the common Git
     /// directory shared by all linked worktrees. Returns whether it existed.
     ///
@@ -353,7 +380,7 @@ impl GitIntegration {
     ///
     /// Returns an error if the file cannot be safely read or updated.
     pub fn remove_legacy_excludes(&self) -> Result<bool, super::GitIgnoreFileError> {
-        let path = self.common_dir.join("info").join("exclude");
+        let path = self.legacy_excludes_path();
         let (update, ()) = super::gitignore::mutate_at(path, None, |existing| {
             Ok::<_, super::GitIgnoreFileError>((managed_block::converge(existing, ""), ()))
         })?;

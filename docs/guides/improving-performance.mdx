@@ -52,6 +52,7 @@ When upgrading from v0.0.15 or earlier, follow these steps.
 3. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
 4. Run `gat system clean git` once per clone to remove the old block.
    Linked worktrees share the old file. Gat preserves your other rules.
+   Until then, `gat system inspect git` reports the old block.
 
 Prefer directory and glob arguments over long lists of files. Every `add`,
 `mv`, `rm`, and `sync` then reconciles the block the same way: each tracked

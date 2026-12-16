@@ -5,10 +5,11 @@ use gat_engine::{LockRepairRequest, MaintenanceError, Repository};
 
 pub use gat_engine::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbUnreadableReason, GitClean, GitIgnoreClean, GitInspect, GitRepair, LiveLockInvalidReason,
-    LiveLockState, LockClean, LockMaintenanceState as LockState, LockRepair, PreparedTxnStatus,
-    RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
-    TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason, TransactionState,
+    DbUnreadableReason, GitClean, GitIgnoreClean, GitIgnoreInspect, GitInspect, GitRepair,
+    LiveLockInvalidReason, LiveLockState, LockClean, LockMaintenanceState as LockState, LockRepair,
+    PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState,
+    StateInspect, StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
+    TransactionState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

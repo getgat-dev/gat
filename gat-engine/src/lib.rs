@@ -175,7 +175,7 @@ pub use gc::{
     GcRepositoryIssue,
 };
 pub use git_location::{GitLocationValidationError, validate_git_location};
-pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreStatus, GitInspect};
+pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
 pub use history::{
     HistoryError, HistoryErrorKind, HistoryVisitStats, ResolveCommitError, ResolveCommitErrorKind,
     parse_cli_date,
@@ -191,7 +191,7 @@ pub use limits::{
 };
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbIntegrityFailure, DbUnreadableReason, GitClean, GitRepair, LiveLockInvalidReason,
+    DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
     LiveLockState, LockClean, LockMaintenanceState, LockRepair, LockRepairRequest,
     MaintenanceError, MaintenanceErrorKind, MaintenanceService, PreparedTxnStatus, RecoveryChoice,
     RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
