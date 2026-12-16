@@ -71,13 +71,8 @@ fn assert_no_ansi_escape_bytes(bytes: &[u8]) {
     );
 }
 
-/// A lifecycle notice (experimental-command warning) that fires on a
-/// command which then goes on to fail must still be rendered, ahead of
-/// the final error -- notices are not suppressed just because the
-/// overall command later fails, and "notice, then error" ordering must
-/// hold within the single combined stderr stream.
 #[test]
-fn lifecycle_notice_still_renders_before_the_final_error_when_the_command_then_fails() {
+fn one_blank_line_separates_the_lifecycle_notice_from_the_final_error() {
     let tmp = init_repo();
     let dir = tmp.path();
 
@@ -87,21 +82,9 @@ fn lifecycle_notice_still_renders_before_the_final_error_when_the_command_then_f
         "expected `gat gc --remote does-not-exist` to fail"
     );
     let err = stderr(&out);
-    let notice_pos = err.find("Experimental");
-    assert!(
-        notice_pos.is_some(),
-        "expected the experimental-command notice on stderr: {err}"
-    );
-    let error_pos = err.find('✗');
-    assert!(
-        error_pos.is_some(),
-        "expected the application error renderer's `✗` marker on stderr: {err}"
-    );
-    assert!(
-        notice_pos.unwrap() < error_pos.unwrap(),
-        "expected the lifecycle notice to render before the final error: {err}"
-    );
-    assert!(err.contains("`gat gc`"), "{err}");
+    let (notice, error) = err.split_once("\n\n").unwrap();
+    assert!(notice.starts_with("! Experimental: `gat gc`"), "{err}");
+    assert!(error.starts_with("✗ error: "), "{err}");
     assert!(
         out.stdout.is_empty(),
         "no stdout expected on this failure path"

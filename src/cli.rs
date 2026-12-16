@@ -11,7 +11,7 @@ use std::path::PathBuf;
     version,
     about = "Simple, fast, versioned large-file storage for Git.",
     max_term_width = 100,
-    styles = crate::output::help_styles()
+    styles = crate::output::CLAP_STYLES
 )]
 pub struct Cli {
     /// Show all rows and complete details

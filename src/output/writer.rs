@@ -123,6 +123,14 @@ impl<'a> Output<'a> {
         }
     }
 
+    /// Separate stderr from the next output on either stream. A subsequent
+    /// section request must not insert a second blank line.
+    pub(crate) fn end_stderr_block(&mut self) -> Result<(), WriteFailure> {
+        self.stderr(format_args!(""))?;
+        self.states[Stream::Stderr as usize] = StreamState::Empty;
+        Ok(())
+    }
+
     pub(crate) fn line(
         &mut self,
         stream: Stream,
@@ -415,9 +423,17 @@ mod tests {
     #[test]
     fn notice_failure_stops_writing_and_drains_observations() {
         use crate::lifecycle::{Lifecycle, LifecycleObserve, Surface};
-        for remaining in [0, 7] {
+        let notices = || {
             let lifecycle = Lifecycle::new();
             lifecycle.observe(Surface::Command("gc"));
+            lifecycle
+        };
+        let expected = crate::output::rendered(Stream::Stderr, Default::default(), |output| {
+            crate::output::notices::emit(output, &notices())
+        });
+        // The last byte is the blank line separating notices from the report.
+        for remaining in [0, 7, expected.len() - 1] {
+            let lifecycle = notices();
             let mut writer = FailingWriter {
                 bytes: Vec::new(),
                 remaining,
@@ -432,7 +448,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(failure.stream, Stream::Stderr);
-            assert_eq!(writer.bytes.len(), remaining);
+            assert_eq!(writer.bytes, expected.as_bytes()[..remaining]);
             assert_eq!(writer.failures, 1);
             assert!(stdout.is_empty());
             assert!(lifecycle.take_notices().is_empty());

@@ -12,15 +12,15 @@
 //! symbol/word that reads fine with color stripped -- never rely on color
 //! alone.
 //!
-//! Bold emphasizes headings, labels and diagnostic arguments. Standalone
-//! help uses cyan, success uses green, warnings use yellow and errors use red.
-//! Only optional context is muted.
-//! Symbols: → action/changed, ✓ success, ! warning, ✗ error.
+//! Help and diagnostics share bold emphasis. Each diagnostic uses only its
+//! severity color. List markers use their own colors for actions, changes
+//! and outcomes. Only optional context is muted.
 
 use super::flow;
 pub use crate::output::rows::ListStatus as Status;
 use crate::output::{Output, Stream, WriteFailure};
 use anstyle::{AnsiColor, Style};
+use clap::builder::Styles;
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
@@ -35,7 +35,7 @@ const CYAN: Style = AnsiColor::Cyan.on_default();
 const GREEN: Style = AnsiColor::Green.on_default();
 const YELLOW: Style = AnsiColor::Yellow.on_default();
 const RED: Style = AnsiColor::Red.on_default();
-const BOLD_RED: Style = AnsiColor::Red.on_default().bold();
+const BOLD_RED: Style = RED.bold();
 pub(super) const DIM: Style = Style::new().dimmed();
 
 /// Apply emphasis only after placement. Each physical line closes its own
@@ -68,47 +68,25 @@ fn placed(
 }
 
 /// Clap uses `valid` for both the tip label and the suggested replacement.
-pub(super) const fn diagnostic_styles() -> clap::builder::Styles {
-    clap::builder::Styles::plain()
-        .header(BOLD)
-        .usage(BOLD)
-        .error(BOLD_RED)
-        .literal(BOLD)
-        .placeholder(BOLD)
-        .valid(BOLD)
-        .invalid(BOLD)
-}
-
-/// Clap renders standalone help during parsing, before it returns control.
-#[must_use]
-pub(crate) const fn help_styles() -> clap::builder::Styles {
-    diagnostic_styles().literal(CYAN).placeholder(CYAN)
-}
+/// Keep inline choices plain so Clap wraps each value with its punctuation.
+pub(crate) const CLAP_STYLES: Styles = Styles::plain()
+    .header(BOLD)
+    .usage(BOLD)
+    .error(BOLD_RED)
+    .literal(BOLD)
+    .placeholder(BOLD)
+    .valid(BOLD)
+    .invalid(BOLD);
 
 /// Reflow a Clap synopsis without breaking individual placeholders.
 pub(super) fn usage(
     output: &mut Output<'_>,
     stream: Stream,
-    synopsis: &UserLine,
-    styles: &clap::builder::Styles,
+    synopsis: &str,
 ) -> Result<(), WriteFailure> {
-    let label = styles.get_usage();
-    let command = styles.get_literal();
-    for (index, line) in
-        flow::lines("Usage: ", "       ", synopsis, output.prose_width(stream)).enumerate()
-    {
-        if index == 0 {
-            output.line(
-                stream,
-                format_args!(
-                    "{label}Usage:{label:#}{}{command}{}{command:#}",
-                    body_gap(&line),
-                    line.body
-                ),
-            )?;
-        } else {
-            output.line(stream, format_args!("{command}{line}{command:#}"))?;
-        }
+    let words = synopsis.split_whitespace().map(|word| (word, word.width()));
+    for line in flow::measured_lines("Usage: ", "       ", words, output.prose_width(stream)) {
+        output.line(stream, format_args!("{BOLD}{line}{BOLD:#}"))?;
     }
     Ok(())
 }
@@ -199,12 +177,11 @@ impl Status {
 
     const fn style(self) -> Style {
         match self {
-            Self::Success => GREEN,
-            Self::Warning => YELLOW,
-            Self::Error | Self::Conflict => RED,
-            Self::Pending | Self::Added | Self::Modified | Self::Deleted | Self::Neutral => {
-                Style::new()
-            }
+            Self::Pending => CYAN,
+            Self::Success | Self::Added => GREEN,
+            Self::Warning | Self::Modified => YELLOW,
+            Self::Error | Self::Deleted | Self::Conflict => RED,
+            Self::Neutral => Style::new(),
         }
     }
 }
@@ -1481,35 +1458,28 @@ mod tests {
     }
 
     #[test]
-    fn actions_and_file_changes_keep_the_terminal_foreground() {
-        for status in [
-            Status::Pending,
-            Status::Added,
-            Status::Modified,
-            Status::Deleted,
+    fn status_markers_distinguish_actions_changes_and_outcomes() {
+        let cyan = AnsiColor::Cyan.on_default();
+        let green = AnsiColor::Green.on_default();
+        let yellow = AnsiColor::Yellow.on_default();
+        let red = AnsiColor::Red.on_default();
+        for (status, symbol, style) in [
+            (Status::Pending, "→", cyan),
+            (Status::Success, "✓", green),
+            (Status::Warning, "!", yellow),
+            (Status::Error, "✗", red),
+            (Status::Added, "A", green),
+            (Status::Modified, "M", yellow),
+            (Status::Deleted, "D", red),
+            (Status::Conflict, "!", red),
+            (Status::Neutral, " ", Style::new()),
         ] {
-            assert_eq!(status.styled().to_string(), status.symbol());
+            assert_eq!(status.symbol(), symbol);
+            assert_eq!(
+                status.styled().to_string(),
+                format!("{style}{symbol}{style:#}")
+            );
         }
-    }
-
-    #[test]
-    fn status_symbols_only_share_the_attention_marker() {
-        let all = [
-            Status::Pending,
-            Status::Success,
-            Status::Warning,
-            Status::Error,
-            Status::Added,
-            Status::Modified,
-            Status::Deleted,
-            Status::Conflict,
-            Status::Neutral,
-        ];
-        let symbols: Vec<&str> = all.iter().map(|s| s.symbol()).collect();
-        let unique: std::collections::HashSet<&&str> = symbols.iter().collect();
-        assert_eq!(unique.len(), symbols.len() - 1);
-        assert_eq!(Status::Warning.symbol(), "!");
-        assert_eq!(Status::Conflict.symbol(), "!");
     }
 
     #[test]

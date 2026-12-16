@@ -25,7 +25,7 @@ pub use layout::{OutputLayout, ReportPaths};
 pub use records::{FileListing, RecordFormat};
 pub use writer::{Output, Stream, WriteFailure};
 
-pub(crate) use terminal::help_styles;
+pub(crate) use terminal::CLAP_STYLES;
 
 /// Renders with one layout for both streams and returns the styled text of
 /// `stream`. The other stream must stay empty.

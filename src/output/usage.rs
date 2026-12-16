@@ -25,33 +25,22 @@ pub fn render(output: &mut Output<'_>, error: clap::Error) -> Result<(), WriteFa
         Stream::Stdout
     };
     let width = output.prose_width(stream);
-    let diagnostic = !matches!(
-        error.kind(),
-        ErrorKind::DisplayHelp
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            | ErrorKind::DisplayVersion
-    );
-    // Clap renders help while parsing, but formats diagnostic literals like
-    // `--help` on demand. Give those the same style as the reflowed synopsis.
-    let (error, styles) = if diagnostic {
-        let styles = terminal::diagnostic_styles();
-        let command = clap::Command::default().styles(styles.clone());
-        (usage_error(error, width).with_cmd(&command), styles)
+    let diagnostic = stream == Stream::Stderr
+        && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    let rendered = if diagnostic {
+        usage_error(error, width).render()
     } else {
-        (error, terminal::help_styles())
+        error.render()
     };
-    let rendered = error.render();
     let reset = anstyle::Reset.to_string();
     for (index, line) in rendered.ansi().to_string().lines().enumerate() {
         // Clap wraps descriptions but keeps the entire synopsis on one line.
         // Its usage tokens come from the command definition. Break only at
-        // their boundaries, then apply the destination's style.
+        // their boundaries, then style each physical line.
         if line.contains("Usage:") {
             let plain: String = strip_str(line).collect();
             if let Some(synopsis) = plain.strip_prefix("Usage: ") {
-                let arguments =
-                    UserLine::join(synopsis.split_whitespace().map(UserLine::identifier), " ");
-                terminal::usage(output, stream, &arguments, &styles)?;
+                terminal::usage(output, stream, synopsis)?;
                 continue;
             }
         }
@@ -162,19 +151,17 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
                 }
             }
             Some(ContextValue::Strings(values)) => {
-                let values = values
-                    .iter()
-                    .map(|value| {
-                        if kind == ContextKind::InvalidArg
-                            && error.kind() == ErrorKind::MissingRequiredArgument
-                            && let Some(group) = required_options(value, width)
-                        {
-                            return group;
-                        }
-                        crate::presentation::sanitize_line(value).into_owned()
-                    })
-                    .collect();
-                error.insert(kind, ContextValue::Strings(values));
+                let missing = kind == ContextKind::InvalidArg
+                    && error.kind() == ErrorKind::MissingRequiredArgument;
+                let mut lines = Vec::with_capacity(values.len());
+                for value in values {
+                    if missing && let Some(group) = required_options(value) {
+                        lines.extend(option_lines(&group, width));
+                    } else {
+                        lines.push(crate::presentation::sanitize_line(value).into_owned());
+                    }
+                }
+                error.insert(kind, ContextValue::Strings(lines));
             }
             _ => {}
         }
@@ -182,10 +169,22 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
     error
 }
 
+/// Clap adds two spaces and resets the style for each entry. Wrap at the
+/// full width so long flags can use the margin, then keep only the extra
+/// indentation needed on continuation lines.
+fn option_lines(group: &UserLine, width: usize) -> impl Iterator<Item = String> {
+    flow::lines("  ", "    ", group, width).map(|mut line| {
+        if let Some(extra) = line.prefix.strip_prefix("  ") {
+            line.body.insert_str(0, extra);
+        }
+        line.body
+    })
+}
+
 /// Clap supplies a required group as one `<--flag <VALUE>|--other>`
 /// placeholder. Derive the alternatives from that context so new options
 /// cannot drift out of the error message. Leave other placeholders alone.
-fn required_options(value: &str, width: usize) -> Option<String> {
+fn required_options(value: &str) -> Option<UserLine> {
     let group = value.strip_prefix('<')?.strip_suffix('>')?;
     if !group.contains('|') {
         return None;
@@ -196,17 +195,10 @@ fn required_options(value: &str, width: usize) -> Option<String> {
     if !options.clone().all(|arg| arg.starts_with("--")) {
         return None;
     }
-    let requirement = UserLine::compose([
+    Some(UserLine::compose([
         UserLine::authored("at least one of "),
         UserLine::join(options.map(UserLine::identifier), ", "),
-    ]);
-    // Clap indents each missing argument by two columns.
-    Some(
-        flow::lines("", "  ", &requirement, width.saturating_sub(2))
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n  "),
-    )
+    ]))
 }
 
 #[cfg(test)]
@@ -215,38 +207,89 @@ mod tests {
     use crate::cli::Cli;
     use crate::output::{OutputLayout, rendered, strip_ansi};
     use anstyle::{AnsiColor, Style};
-    use clap::{CommandFactory, Parser};
+    use clap::CommandFactory;
 
-    #[test]
-    fn argument_diagnostic_uses_bold_for_guidance_and_red_only_for_the_error() {
-        let error = Cli::try_parse_from(["gat", "status", "--deph"])
-            .err()
-            .unwrap();
-        let text = rendered(Stream::Stderr, OutputLayout::bounded(100), |output| {
+    fn render_at(args: &[&str], stream: Stream, width: usize) -> String {
+        let args = std::iter::once("gat").chain(args.iter().copied());
+        let error = for_width(Cli::command(), width)
+            .try_get_matches_from(args)
+            .unwrap_err();
+        rendered(stream, OutputLayout::bounded(width), |output| {
             render(output, error)
-        });
-        let red = AnsiColor::Red.on_default();
-        let label = red.bold();
+        })
+    }
+
+    fn assert_bold_only(text: &str, elements: &[&str]) {
         let bold = Style::new().bold();
-        let body = text
-            .strip_prefix(&format!("{red}✗{red:#} {label}error:{label:#} "))
-            .unwrap();
-        for element in [
-            "--deph",
-            "tip:",
-            "--depth",
-            "gat status --depth <DEPTH>",
-            "--help",
-        ] {
+        for element in elements {
             assert!(
-                body.contains(&format!("{bold}{element}{bold:#}")),
+                text.contains(&format!("{bold}{element}{bold:#}")),
                 "{text:?}"
             );
         }
-        let plain = body
+        let plain = text
             .replace(&bold.to_string(), "")
             .replace(&anstyle::Reset.to_string(), "");
-        assert_eq!(plain, strip_ansi(body));
+        assert_eq!(plain, strip_ansi(text));
+    }
+
+    #[test]
+    fn argument_diagnostic_uses_bold_for_guidance_and_red_only_for_the_error() {
+        let text = render_at(&["status", "--deph"], Stream::Stderr, 100);
+        let red = AnsiColor::Red.on_default();
+        let label = red.bold();
+        let body = text
+            .strip_prefix(&format!("{red}✗{red:#} {label}error:{label:#} "))
+            .unwrap();
+        assert_bold_only(
+            body,
+            &[
+                "--deph",
+                "tip:",
+                "--depth",
+                "Usage: gat status --depth <DEPTH>",
+                "--help",
+            ],
+        );
+    }
+
+    #[test]
+    fn explicit_and_implicit_help_use_bold_for_headings_commands_flags_and_placeholders() {
+        for (args, stream) in [(&["--help"][..], Stream::Stdout), (&[], Stream::Stderr)] {
+            let text = render_at(args, stream, 100);
+            assert_bold_only(
+                &text,
+                &[
+                    "Usage: gat [OPTIONS] <COMMAND>",
+                    "Commands:",
+                    "status",
+                    "Options:",
+                    "-h",
+                    "--help",
+                ],
+            );
+        }
+        let text = render_at(&["status", "--help"], Stream::Stdout, 100);
+        assert_bold_only(&text, &["Remote history:", "--depth", "<DEPTH>"]);
+    }
+
+    #[test]
+    fn inline_choices_keep_their_punctuation_when_help_wraps() {
+        let text = render_at(&["system", "repair", "--help"], Stream::Stdout, 100);
+        assert!(
+            text.contains("[possible values: lock, state, cache, git, all]"),
+            "{text:?}"
+        );
+        let short = render_at(&["system", "repair", "-h"], Stream::Stdout, 100);
+        assert!(short.contains("git, all]"), "{short:?}");
+    }
+
+    #[test]
+    fn wrapped_required_flags_can_use_the_full_terminal_width() {
+        let text = render_at(&["selection", "add"], Stream::Stderr, 10);
+        let bold = Style::new().bold();
+        let flag = format!("{bold}--include,{bold:#}");
+        assert!(text.lines().any(|line| line == flag), "{text:?}");
     }
 
     #[test]
@@ -259,19 +302,9 @@ mod tests {
             &["selection", "update", "--help"],
             &["system", "repair", "-h"],
         ] {
-            let render_at = |width| {
-                let error = for_width(Cli::command(), width)
-                    .try_get_matches_from(std::iter::once("gat").chain(args.iter().copied()))
-                    .unwrap_err();
-                strip_ansi(&rendered(
-                    Stream::Stdout,
-                    OutputLayout::bounded(width),
-                    |output| render(output, error),
-                ))
-            };
-            let wide = render_at(100);
+            let wide = strip_ansi(&render_at(args, Stream::Stdout, 100));
             for width in [20, 28, 39, 40] {
-                let text = render_at(width);
+                let text = strip_ansi(&render_at(args, Stream::Stdout, width));
                 assert!(
                     text.lines().all(|line| line.width() <= width),
                     "{width}: {text}"
@@ -294,23 +327,13 @@ mod tests {
             &["status", "--remote", "--depth", "0"],
             &["selection", "add"],
         ] {
-            let render_at = |width| {
-                let error = Cli::try_parse_from(std::iter::once("gat").chain(args.iter().copied()))
-                    .err()
-                    .unwrap();
-                strip_ansi(&rendered(
-                    Stream::Stderr,
-                    OutputLayout::bounded(width),
-                    |output| render(output, error),
-                ))
-            };
-            let wide = render_at(100);
+            let wide = strip_ansi(&render_at(args, Stream::Stderr, 100));
             for width in [20, 28, 39, 40, 60, 80] {
                 if width == 20 && args[0] == "add" {
                     // This quoted argument alone is wider than 20 columns.
                     continue;
                 }
-                let text = render_at(width);
+                let text = strip_ansi(&render_at(args, Stream::Stderr, width));
                 assert!(
                     text.lines().all(|line| line.width() <= width),
                     "{width}: {text}"
@@ -329,10 +352,8 @@ mod tests {
     #[test]
     fn missing_options_list_actual_alternatives_and_leave_other_arguments_visible() {
         for action in ["add", "update"] {
-            let error = Cli::try_parse_from(["gat", "selection", action])
-                .err()
-                .unwrap();
-            let text = usage_error(error, 39).to_string();
+            let styled = render_at(&["selection", action], Stream::Stderr, 39);
+            let text = strip_ansi(&styled);
             assert!(text.contains("at least one of"), "{text}");
             assert!(text.contains("  <NAME>"), "{text}");
             assert!(!text.contains("<--"), "{text}");
@@ -342,8 +363,14 @@ mod tests {
             for flag in ["--clear-include", "--clear-exclude"] {
                 assert_eq!(text.contains(flag), action == "update", "{text}");
             }
-            for line in text.lines().skip(1).take_while(|line| !line.is_empty()) {
-                assert!(line.width() <= 39, "{text}");
+            let bold = Style::new().bold();
+            for line in styled.lines().take_while(|line| !line.is_empty()) {
+                assert!(visible_width(line) <= 39, "{text}");
+                if line.contains("--") {
+                    let plain = strip_ansi(line);
+                    let argument = plain.strip_prefix("  ").unwrap();
+                    assert_eq!(line, format!("  {bold}{argument}{bold:#}"));
+                }
             }
         }
     }
@@ -355,7 +382,9 @@ mod tests {
             if help {
                 args.push("--help");
             }
-            let error = Cli::try_parse_from(args).err().unwrap();
+            let error = for_width(Cli::command(), 39)
+                .try_get_matches_from(args)
+                .unwrap_err();
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
@@ -378,18 +407,10 @@ mod tests {
                 .split("\n\n")
                 .find(|block| strip_ansi(block).starts_with("Usage:"))
                 .unwrap();
-            let command = if help {
-                AnsiColor::Cyan.on_default()
-            } else {
-                Style::new().bold()
-            };
+            let bold = Style::new().bold();
             for line in styled_usage.lines() {
                 let plain = strip_ansi(line);
-                let arguments = plain.strip_prefix("Usage: ").unwrap_or(&plain);
-                assert!(
-                    line.ends_with(&format!("{command}{arguments}{command:#}")),
-                    "{line:?}"
-                );
+                assert_eq!(line, format!("{bold}{plain}{bold:#}"));
             }
             let usage = strip_ansi(styled_usage);
             assert!(usage.lines().count() > 1, "{text}");
