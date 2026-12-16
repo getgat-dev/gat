@@ -98,11 +98,11 @@ gat sync --dry-run
   </Tab>
 </Tabs>
 
-A directory containing unmanaged files at a tracked file's path or a file
-blocking its parent directory counts as an obstruction. Move the obstruction
-aside before syncing again. `--force` cannot clear it. Sync and pull exit
-with an error for unresolved conflicts, obstructions or missing or corrupt
-objects. Git hooks report these paths without failing.
+If a directory with unmanaged files, or a file in place of a parent directory,
+blocks a tracked path, move it aside and sync again. `--force` does not remove it.
+
+Sync and pull fail while any path is unresolved. Git hooks only report such paths,
+so the Git operation itself still succeeds.
 
 ## Working-tree validation
 

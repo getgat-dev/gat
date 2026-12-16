@@ -6,18 +6,12 @@ Inspect and maintain <Tooltip tip="Clone-specific bookkeeping, cache data, and G
 | `repair` | Restore repository consistency. |
 | `clean` | Remove disposable state. Explicit purge flags can delete cached objects or temporary files. |
 
-A completed inspection exits with status 0 even when it reports problems.
-Repair exits with status 1 if recovery is unresolved or an incompatible database
-schema prevents the repair. An unresolved lock stops `repair all` before
-state, cache and Git repairs. An incompatible database is preserved and
-the other repairs continue. A successful state rebuild may still require
-validation. From the repository root, preview working file changes with
-`gat sync --path . --dry-run`. This overrides any default selection. Review
-the changes before running `gat sync --path .` to apply them and validate
-the working tree.
+Start with `gat system inspect`. Unresolved lock problems stop `repair all` before
+it reaches the other areas. After a repair, preview working file changes with
+`gat sync --path . --dry-run` before applying them.
 
-If a later maintenance step fails, earlier changes remain in effect. Check
-the error report for confirmed repairs and removals before retrying.
+If a repair or cleanup stops early, completed steps stay in effect. Review the
+error before retrying.
 
 <Warning>
 Purging cached objects can remove your only copy of unpublished content.
@@ -39,7 +33,7 @@ To remove unneeded stored content using history-based protection, see {{command:
   | Report | Next step |
   | --- | --- |
   | One recovery completed, but other problems remain | Review the remaining findings before continuing. |
-  | Several transactions support the requested recovery | Use `-o` for full IDs. Replace `TXN_ID` in the suggested command with a matching ID, quoted for your shell. |
+  | Several transactions support the requested recovery | Run the suggested command with a matching transaction ID. Use `-o` to see full IDs. |
   | No transaction supports the requested recovery | Review the findings; a transaction ID alone cannot make the recovery valid. |
 
   A <Tooltip tip="A recorded attempt to change the lock's layout. After an interruption, Gat inspects its saved state before offering recovery.">lock transaction</Tooltip>

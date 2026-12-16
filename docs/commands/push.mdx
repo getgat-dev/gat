@@ -7,21 +7,17 @@ Upload objects needed by the current lock. Explicit history selectors replace
 that set with objects from selected committed snapshots. Path filters apply
 before content is <Tooltip tip="Selected paths with identical content IDs need only one object within the applicable storage destination. Different filenames or revisions can reference the same bytes." cta="Content identity" href="/concepts/how-gat-works#content-identity-is-independent-of-path">deduplicated</Tooltip>.
 
-A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and summarizes
-each excluded mount. These exclusions alone leave the exit status at 0.
-Gat reports uploads and objects already present separately for each remote.
-Identical bytes routed to two remotes require a copy at each one.
-If a push fails partway, Gat finishes the uploads it already started, and the
-error reports how many copies were uploaded.
+A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and lists
+each skipped mount. With routes to several remotes, each remote receives the
+objects its paths need. If a push fails partway, completed uploads stay in place
+and you can run it again.
 
-If a required object cannot be published because the local cache entry is
-missing or corrupt, push reports the affected object once using a representative
-path and its object ID. Use `-o` for full IDs. Push exits with status 1.
-Other objects may already have been uploaded. If a current file outside a
-mount still has its original content, run `gat add <path>` from the repository root.
-For historical content, use `gat fetch --remote <name>` with the same path
-and history options from a source that holds those bytes. Retry the original
-push before sharing the Git commits. The report goes to stderr.
+<Accordion title="Content is missing or corrupt in the local cache">
+  Push uploads from the local cache. If the working file still has the original
+  content, run `gat add <path>` to cache it again. Otherwise, use
+  `gat fetch --remote NAME` to get it from a remote that has it, with the same
+  path and history options. Then retry the push before sharing your Git commits.
+</Accordion>
 
 <Accordion title="Upload imported content explicitly">
   A selection rooted at or inside a mount can upload its objects.

@@ -30,9 +30,8 @@ See [Config inheritance](/concepts/config-inheritance) for scope rules and
 </Accordion>
 
 <Note>
-Output includes headings and source information. A list shows its count and
-quotes each value. For example, `""` is one empty string, while a cleared list
-has zero values. These display quotes are independent of shell quoting.
+Output includes headings and source information. It is intended for people,
+not as a serialized configuration format.
 </Note>
 
 Environment overrides use `GAT_` followed by the uppercase setting path, replacing

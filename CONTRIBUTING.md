@@ -211,8 +211,14 @@ must be mapped.
   layout thresholds and the row limit, with color disabled as well.
 - Use templates for user-supplied arguments. Preserve the relevant working
   directory and selection in advice. Test the scope, final state and exit
-  status together. See [Terminal output](README.md#terminal-output) for
-  stream and exit conventions.
+  status together.
+- Write query results and reports from `status`, `diff`, `ls-files`, `add`,
+  `rm` and `system` to stdout. Write errors, hints outside reports, notices,
+  progress, confirmations and results from `init`, `mv`, `push`, `fetch`,
+  `pull`, `sync` and `gc` to stderr.
+- Exit with 0 on success, including inspections that report findings. Exit
+  with 1 on failure, unresolved paths or incomplete publication, and with 2
+  on invalid usage. Git hooks report unresolved paths without failing Git.
 
 ## Tests
 

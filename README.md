@@ -48,7 +48,7 @@ Replace the bucket and region and configure
 gat init
 gat remote add origin 's3://my-bucket/assets?region=eu-west-1'
 gat add models/encoder.safetensors
-git add gat.lock gat.yaml
+git add gat.lock gat.yaml .gitignore .gatignore
 git commit -m "Track encoder weights with gat"
 gat push --remote origin
 ```
@@ -60,25 +60,12 @@ transfer, or run `gat remote default origin`. See
 
 ## Terminal output
 
-Use `-o` or `--full-output` to see every row, full name and detail. Use
-`-p` or `--no-progress` to disable spinners and progress bars. On terminals that
-support dim text, Gat dims routine metadata and supporting counts. Set
-`NO_COLOR=1` to turn off color and dimming independently of progress.
+Use `-o` or `--full-output` to see every row and full names, and `-p` or
+`--no-progress` to turn off progress bars. Set `NO_COLOR=1` to turn off color.
 
-| Stream | Output |
-| --- | --- |
-| Standard output | Reports from `status`, `diff`, `ls-files`, `add`, `rm` and `system`, configuration and resource queries, effective defaults, explicit help and version |
-| Standard error | Errors, hints outside reports, lifecycle notices, progress, routine confirmations and results from `init`, `mv`, `push`, `fetch`, `pull`, `sync` and `gc` |
-
-For example, `gat sync --dry-run 2>preview.txt` captures the preview and
-any warnings. For scripts, `gat ls-files --format jsonl` or `--format raw`
-writes every selected record to standard output. Scope notices stay on
-standard error.
-
-A successful command exits with 0. A completed inspection can report findings
-and still succeed. Command failures, unresolved sync or pull results, incomplete
-publication and unresolved repairs exit with 1. Invalid usage exits with 2.
-Git hooks tolerate unresolved paths and report them without failing Git.
+In scripts, use `gat ls-files --format jsonl` or `--format raw` for stable output.
+Commands exit with 0 on success, 1 on failure or unresolved files, and 2 on
+invalid usage.
 
 ## Docs
 

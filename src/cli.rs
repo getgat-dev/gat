@@ -413,8 +413,7 @@ pub enum Command {
     },
 
     /// List paths in the current `gat.lock`, including missing working files.
-    /// Use `gat ls --format jsonl` for scripts. Both record formats write
-    /// every selected path to standard output.
+    /// Use `gat ls --format jsonl` for scripts.
     #[command(
         name = "ls-files",
         visible_alias = "ls",
@@ -435,7 +434,6 @@ pub enum Command {
     ///
     /// History options select committed locks only. A shallow clone can
     /// cover only local history. Gat checks each object once per destination.
-    /// Missing local content that prevents publication causes exit 1.
     #[command(about = "Upload tracked objects to remote storage.", long_about)]
     Push {
         #[command(flatten)]

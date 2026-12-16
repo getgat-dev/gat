@@ -77,11 +77,10 @@ and one-sided file changes can bypass the driver.
 Git's default text merge does not validate lock ordering. Do not use `merge=union`:
 it can concatenate conflicting additions out of order.
 
-The root `.gitignore` is different. Gat's managed rules there have no order to
-keep, so `gat init` has Git merge that file by union: both branches' rules
-survive the merge, and the next `gat sync` drops any the merged lock no longer
-needs. It does not rewrite the block only to sort it. Set `git.manage_gitignore` to `false` and rerun `gat init` to merge
-`.gitignore` as plain text again.
+The root `.gitignore` is different: the order of Gat's rules does not matter, so
+`gat init` has Git keep both branches' rules. The next `gat sync` removes any that
+are no longer needed. To merge `.gitignore` as plain text again, set
+`git.manage_gitignore` to `false` and rerun `gat init`.
 
 ### What merges automatically?
 

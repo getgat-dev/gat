@@ -13,8 +13,6 @@ and {{command:remote}} to manage the storage locations themselves.
 
 Use `gat route update NAME --path PATH` to change the matched path or
 `gat route update NAME --remote REMOTE` to change the destination.
-If the definition stays the same, Gat reports it as unchanged.
 
-`gat route list` shows the fallback remote in the `*` row. A missing default
-is valid. If a route or default names an undefined remote, the list flags
-that destination. Use `gat route show NAME` to see which scope defines a route.
+`gat route list` shows the default remote in the `*` row and flags any route that
+names an undefined remote.

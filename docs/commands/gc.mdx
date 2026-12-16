@@ -42,33 +42,25 @@ repositories are protected; their uncommitted changes are not included.
   resolve in each one; per-repository selectors are not supported.
 </Accordion>
 
-Start with `--dry-run`. Gat identifies the local cache or named remote and
-reports planned deletions on standard error. To save a preview, redirect
-that stream with `gat gc --dry-run 2>gc-preview.txt`.
+Start with `--dry-run`. If history is shallow or a repository cannot be inspected,
+the preview counts uncertain objects separately. Restore access, or run
+`git fetch --unshallow` in a shallow clone, then preview again.
 
-If Git history is shallow or an additional repository cannot be inspected,
-the preview counts uncertain objects separately and explains the cause.
-Restore access to the missing history and repeat the preview. In a shallow
-clone, `git fetch --unshallow` can retrieve the full history.
-
-Remote deletion requires `--unsafe`. Preview the **same options**, including
-the override, before deleting anything.
+Remote deletion requires `--unsafe`. Preview with the **same options** first:
 
 ```sh
 gat gc --remote origin --dry-run --unsafe --repository ../other-project
 gat gc --remote origin --unsafe --repository ../other-project
 ```
 
-If remote deletion stops early, confirmed deletions remain in effect.
-A failed storage batch may also have deleted objects before reporting an
-error. Preview the same remote and history again before retrying.
+If remote deletion stops early, some objects may already be gone. Preview again
+before retrying.
 
 <Danger>
-An inspection failure or shallow history blocks deletion by default.
-`--unsafe` permits deletion of uncertain objects that other histories may
-still reference. A failed or shallow additional repository contributes no
-locks to the protected set, even from its latest commit. Concurrent uploads
-and unlisted repositories sharing storage also put content at risk.
+An inspection failure or shallow history blocks deletion. `--unsafe` overrides
+this and can delete objects still in use, including everything a repository that
+failed inspection needs. It does not protect against concurrent uploads or
+unlisted repositories sharing storage.
 </Danger>
 
 ## Usage
