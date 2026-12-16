@@ -136,11 +136,16 @@ pub struct GitDiscovery {
 }
 
 // Git folds ASCII bytes only. Keep positions in the immutable index so
-// neither building the table nor querying it copies path strings.
+// neither building the table nor querying it allocates path strings. Hashing
+// folded chunks is several times faster than hashing single bytes.
 fn folded_hash(path: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for byte in path {
-        hasher.write_u8(byte.to_ascii_lowercase());
+    let mut buffer = [0; 64];
+    for chunk in path.chunks(buffer.len()) {
+        let folded = &mut buffer[..chunk.len()];
+        folded.copy_from_slice(chunk);
+        folded.make_ascii_lowercase();
+        hasher.write(folded);
     }
     hasher.finish()
 }

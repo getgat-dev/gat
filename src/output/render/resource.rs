@@ -565,7 +565,7 @@ pub(super) fn render_remote(
         }
         gat_command::RemoteOutcome::Show { record, scope } => {
             let url = crate::redaction::render_remote_template(&record.url);
-            let fields = vec![
+            let fields = [
                 ("URL".into(), UserLine::redacted_url(&url)),
                 (
                     "Default".into(),
