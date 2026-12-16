@@ -58,15 +58,6 @@ transfer, or run `gat remote default origin`. See
 [remote setup](https://getgat.dev/set-up-a-remote) for sharing storage configuration and
 [How Gat works](https://getgat.dev/concepts/how-gat-works) for the lock, cache, and working files.
 
-## Terminal output
-
-Use `-o` or `--full-output` to see every row and full names, and `-p` or
-`--no-progress` to turn off progress bars. Set `NO_COLOR=1` to turn off color.
-
-In scripts, use `gat ls-files --format jsonl` or `--format raw` for stable output.
-Commands exit with 0 on success, 1 on failure or unresolved files, and 2 on
-invalid usage.
-
 ## Docs
 
 Open the documentation at **[getgat.dev](https://getgat.dev/)**.
