@@ -4,19 +4,27 @@ use std::sync::OnceLock;
 
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, LexicalPathError};
+use gat_core::progress::ProgressHandle;
 
 use gix::hashtable::hash_table::HashTable;
 
+use gix::bstr::{BStr, ByteSlice as _};
+
 use super::BoxedSource;
+use crate::worktree::{EntryKind, WorktreeClient, WorktreePathError};
 use crate::{GatIgnore, RepositoryLayout};
 
 /// Semantic stage at which path discovery failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitDiscoveryErrorKind {
     OpenRepository,
     ReadIndex,
     Walk,
-    InvalidPath,
+    /// Gat cannot represent the name of a file it would add. Bytes that are
+    /// not UTF-8 are replaced in `path`.
+    InvalidPath {
+        path: String,
+    },
 }
 
 /// Failure to discover or classify worktree paths.
@@ -30,8 +38,8 @@ pub struct GitDiscoveryError {
 
 impl GitDiscoveryError {
     #[must_use]
-    pub const fn kind(&self) -> GitDiscoveryErrorKind {
-        self.kind
+    pub const fn kind(&self) -> &GitDiscoveryErrorKind {
+        &self.kind
     }
 
     #[must_use]
@@ -61,7 +69,7 @@ impl GitDiscoveryError {
 
 impl std::fmt::Display for GitDiscoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.kind == GitDiscoveryErrorKind::InvalidPath {
+        if matches!(self.kind, GitDiscoveryErrorKind::InvalidPath { .. }) {
             write!(f, "{} failed: {}", self.operation, self.source)
         } else {
             write!(f, "{} failed", self.operation)
@@ -88,11 +96,10 @@ pub struct AddExclusion {
     pub reason: AddExclusionReason,
     pub files: usize,
     pub directories: usize,
-    pub samples: Vec<GatPath>,
 }
 
 impl AddExclusion {
-    fn record(summary: &mut Vec<Self>, reason: AddExclusionReason, path: GatPath, directory: bool) {
+    fn record(summary: &mut Vec<Self>, reason: AddExclusionReason, directory: bool) {
         let index = summary
             .iter()
             .position(|item| item.reason == reason)
@@ -101,7 +108,6 @@ impl AddExclusion {
                     reason,
                     files: 0,
                     directories: 0,
-                    samples: Vec::new(),
                 });
                 summary.len() - 1
             });
@@ -110,12 +116,6 @@ impl AddExclusion {
             item.directories += 1;
         } else {
             item.files += 1;
-        }
-        if let Err(index) = item.samples.binary_search(&path)
-            && index < 3
-        {
-            item.samples.insert(index, path);
-            item.samples.truncate(3);
         }
     }
 }
@@ -136,11 +136,16 @@ pub struct GitDiscovery {
 }
 
 // Git folds ASCII bytes only. Keep positions in the immutable index so
-// neither building the table nor querying it copies path strings.
+// neither building the table nor querying it allocates path strings. Hashing
+// folded chunks is several times faster than hashing single bytes.
 fn folded_hash(path: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for byte in path {
-        hasher.write_u8(byte.to_ascii_lowercase());
+    let mut buffer = [0; 64];
+    for chunk in path.chunks(buffer.len()) {
+        let folded = &mut buffer[..chunk.len()];
+        folded.copy_from_slice(chunk);
+        folded.make_ascii_lowercase();
+        hasher.write(folded);
     }
     hasher.finish()
 }
@@ -199,7 +204,10 @@ impl GitDiscovery {
     /// Whether Git tracks `path` at any stage, including unresolved merges.
     #[must_use]
     pub fn is_tracked(&self, path: &GatPath) -> bool {
-        let path = gix::bstr::BStr::new(path.as_str());
+        self.tracks(BStr::new(path.as_str()))
+    }
+
+    fn tracks(&self, path: &BStr) -> bool {
         let exact = || self.index.entry_index_by_path(path).is_ok();
         let Some(folded) = &self.folded else {
             return exact();
@@ -223,38 +231,65 @@ impl GitDiscovery {
             .is_some()
     }
 
+    // Checks the ancestors that a walk starting at `dir` would never see.
+    fn can_enter(&self, dir: &GatPath) -> Result<bool, GitDiscoveryError> {
+        match WorktreeClient::new(&self.root).inspect(dir) {
+            Ok(kind) => Ok(kind == EntryKind::Directory),
+            Err(
+                WorktreePathError::SymlinkAncestor { .. }
+                | WorktreePathError::NestedRepository { .. }
+                | WorktreePathError::ForbiddenInfrastructurePath { .. },
+            ) => Ok(false),
+            Err(source) => Err(GitDiscoveryError::new(
+                GitDiscoveryErrorKind::Walk,
+                &self.root,
+                "inspecting discovery directory",
+                source,
+            )),
+        }
+    }
+
     /// Discovers, in path order, the addable regular files below the
     /// directory `dir`, or below the root, that `selector` matches; all of
-    /// them without one. `gatignore` is `None` when the add is forced past
-    /// it.
+    /// them without one. Pass an empty `gatignore` for a forced add.
     ///
     /// Each entry that is excluded although the selector reaches it is
     /// recorded in `exclusions`. No excluded directory is entered, nor one
     /// the selector cannot match below.
     /// Gat's and Git's own files, symbolic links and nested repositories
-    /// are passed over in silence: they are never candidates.
+    /// are passed over in silence: they are never candidates. `progress`
+    /// counts each file as it is found.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if inspection or traversal fails, or a selected
+    /// file's path cannot be represented in the lock.
     pub fn discover_files(
         &self,
         dir: Option<&GatPath>,
         selector: Option<&GatGlobPattern>,
-        gatignore: Option<&GatIgnore>,
+        gatignore: &GatIgnore,
         exclusions: &mut Vec<AddExclusion>,
+        progress: &ProgressHandle,
     ) -> Result<Vec<GatPath>, GitDiscoveryError> {
         let mut walk = Walk {
             discovery: self,
             selector,
             gatignore,
             exclusions,
+            progress,
             files: Vec::new(),
         };
         match dir {
-            // The walk judges entries one by one as it descends; where it
-            // starts has ancestors it never saw.
-            Some(dir) if crate::worktree::is_infrastructure_path(dir.as_str()) => {}
-            Some(dir) if gatignore.is_some_and(|ignore| ignore.is_ignored_directory(dir)) => {
-                walk.exclude(dir.clone(), AddExclusionReason::GatIgnore, true);
+            Some(dir) if !self.can_enter(dir)? => {}
+            Some(dir) if gatignore.is_ignored_directory(dir) => {
+                AddExclusion::record(walk.exclusions, AddExclusionReason::GatIgnore, true);
             }
-            dir => walk.directory(dir)?,
+            dir => {
+                let full =
+                    dir.map_or_else(|| self.root.clone(), |dir| self.root.join(dir.as_str()));
+                walk.directory(&full, dir.map(|dir| BStr::new(dir.as_str())))?;
+            }
         }
         walk.files.sort_unstable();
         Ok(walk.files)
@@ -264,31 +299,40 @@ impl GitDiscovery {
 struct Walk<'a> {
     discovery: &'a GitDiscovery,
     selector: Option<&'a GatGlobPattern>,
-    gatignore: Option<&'a GatIgnore>,
+    gatignore: &'a GatIgnore,
     exclusions: &'a mut Vec<AddExclusion>,
+    progress: &'a ProgressHandle,
     files: Vec<GatPath>,
 }
 
 impl Walk<'_> {
-    fn exclude(&mut self, path: GatPath, reason: AddExclusionReason, directory: bool) {
-        AddExclusion::record(self.exclusions, reason, path, directory);
-    }
-
-    fn directory(&mut self, dir: Option<&GatPath>) -> Result<(), GitDiscoveryError> {
+    /// Names stay as the filesystem spells them until a file is selected:
+    /// one Gat cannot represent only matters if Gat would add it.
+    fn directory(&mut self, full: &Path, dir: Option<&BStr>) -> Result<(), GitDiscoveryError> {
         let root = &self.discovery.root;
         let failed = |source: std::io::Error| {
             GitDiscoveryError::new(
                 GitDiscoveryErrorKind::Walk,
                 root,
-                format!("walking directory {}", dir.map_or("", GatPath::as_str)),
+                format!("walking directory {}", dir.unwrap_or_default()),
                 source,
             )
         };
+        let listing = match full.read_dir() {
+            Ok(listing) => listing,
+            // A selector can name a directory that is not there.
+            Err(source)
+                if dir.is_some()
+                    && matches!(
+                        source.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                return Ok(());
+            }
+            Err(source) => return Err(failed(source)),
+        };
         let mut entries = Vec::new();
-        let listing = dir
-            .map_or_else(|| root.clone(), |dir| root.join(dir.as_str()))
-            .read_dir()
-            .map_err(failed)?;
         for entry in listing {
             let entry = entry.map_err(failed)?;
             let name = entry.file_name();
@@ -298,81 +342,80 @@ impl Walk<'_> {
             }
             entries.push((name, entry.file_type().map_err(failed)?));
         }
+        let mut path = dir.unwrap_or_default().to_vec();
+        if dir.is_some() {
+            path.push(b'/');
+        }
+        let prefix_len = path.len();
         for (name, kind) in entries {
             if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
-            let path = self.path_of(dir, name)?;
+            // Preserve invalid UTF-8 until selection. A lossy conversion here
+            // could redirect a Windows name with an unpaired surrogate to
+            // a different file containing the replacement character.
+            path.truncate(prefix_len);
+            path.extend_from_slice(name.as_encoded_bytes());
+            let path = path.as_bstr();
+            let text = path.to_str_lossy();
             // Below the root the only reserved component is .git, which
             // already pruned the entire directory during enumeration.
-            if dir.is_none() && crate::worktree::is_infrastructure_path(path.as_str()) {
+            if dir.is_none() && crate::worktree::is_infrastructure_path(&text) {
                 continue;
             }
-            if !self.reaches(&path, kind.is_dir()) {
+            if !self.reaches(&text, kind.is_dir()) {
                 continue;
             }
-            match self.exclusion(&path, kind.is_dir()) {
-                Some(reason) => self.exclude(path, reason, kind.is_dir()),
-                None if kind.is_dir() => self.directory(Some(&path))?,
-                None => self.files.push(path),
+            match self.exclusion(path, &text, kind.is_dir()) {
+                Some(reason) => {
+                    AddExclusion::record(self.exclusions, reason, kind.is_dir());
+                }
+                None if kind.is_dir() => self.directory(&full.join(&name), Some(path))?,
+                None => {
+                    let path = self.representable(path)?;
+                    self.files.push(path);
+                    self.progress.inc(1);
+                }
             }
         }
         Ok(())
     }
 
     /// Whether the selector matches this entry or something below it.
-    fn reaches(&self, path: &GatPath, directory: bool) -> bool {
+    fn reaches(&self, path: &str, directory: bool) -> bool {
         self.selector.is_none_or(|glob| {
             if directory {
-                glob.can_match_descendant(path.as_str())
+                glob.can_match_descendant(path)
             } else {
-                glob.matches(path.as_str())
+                glob.matches(path)
             }
         })
     }
 
-    fn exclusion(&self, path: &GatPath, directory: bool) -> Option<AddExclusionReason> {
-        if !directory && self.discovery.is_tracked(path) {
+    /// `text` is `path` for display and patterns.
+    fn exclusion(&self, path: &BStr, text: &str, directory: bool) -> Option<AddExclusionReason> {
+        if !directory && self.discovery.tracks(path) {
             Some(AddExclusionReason::GitTracked)
-        } else if self
-            .gatignore
-            .is_some_and(|ignore| ignore.matches(path, directory))
-        {
+        } else if self.gatignore.matches(text, directory) {
             Some(AddExclusionReason::GatIgnore)
         } else {
             None
         }
     }
 
-    /// The root-relative path of the entry `name` in `dir`.
-    fn path_of(
-        &self,
-        dir: Option<&GatPath>,
-        name: std::ffi::OsString,
-    ) -> Result<GatPath, GitDiscoveryError> {
-        let invalid = |operation, source| {
-            GitDiscoveryError::new(
-                GitDiscoveryErrorKind::InvalidPath,
-                &self.discovery.root,
-                operation,
-                source,
-            )
-        };
-        let name = name.into_string().map_err(|name| {
-            invalid(
-                "decoding discovered path",
-                LexicalPathError::NonUtf8 {
-                    display: name.to_string_lossy().into_owned(),
-                },
-            )
-        })?;
-        let path = if let Some(dir) = dir {
-            [dir.as_str(), "/", &name].concat()
-        } else {
-            name
-        };
-        GatPath::from_canonical_string(path)
-            .map_err(|source| invalid("validating discovered path", source))
+    fn representable(&self, path: &BStr) -> Result<GatPath, GitDiscoveryError> {
+        let display = || path.to_str_lossy().into_owned();
+        path.to_str()
+            .map_err(|_| LexicalPathError::NonUtf8 { display: display() })
+            .and_then(GatPath::parse_canonical)
+            .map_err(|source| {
+                GitDiscoveryError::new(
+                    GitDiscoveryErrorKind::InvalidPath { path: display() },
+                    &self.discovery.root,
+                    "validating discovered path",
+                    source,
+                )
+            })
     }
 }
 
@@ -412,28 +455,32 @@ mod tests {
         respect_gatignore: bool,
     ) -> (Vec<String>, Vec<AddExclusion>) {
         let selector = selector.map(|glob| GatGlobPattern::parse(glob).unwrap());
-        let gatignore = GatIgnore::load(layout).unwrap();
+        let gatignore = if respect_gatignore {
+            GatIgnore::load(layout).unwrap()
+        } else {
+            GatIgnore::default()
+        };
         let mut excluded = Vec::new();
         let files = GitDiscovery::open(layout)
             .unwrap()
             .discover_files(
                 dir.map(path).as_ref(),
                 selector.as_ref(),
-                respect_gatignore.then_some(&gatignore),
+                &gatignore,
                 &mut excluded,
+                &ProgressHandle::default(),
             )
             .unwrap();
         (files.iter().map(ToString::to_string).collect(), excluded)
     }
 
     /// The summary of `files` files and `directories` directories ignored
-    /// by `.gatignore`, `samples` among them.
-    fn gatignored(files: usize, directories: usize, samples: &[&str]) -> AddExclusion {
+    /// by `.gatignore`.
+    const fn gatignored(files: usize, directories: usize) -> AddExclusion {
         AddExclusion {
             reason: AddExclusionReason::GatIgnore,
             files,
             directories,
-            samples: samples.iter().copied().map(path).collect(),
         }
     }
 
@@ -477,14 +524,7 @@ mod tests {
 
         let (files, excluded) = discover(&layout, None, true);
         assert_eq!(files, ["data/keep/a.bin", "e.bin"]);
-        assert_eq!(
-            excluded,
-            [gatignored(
-                1,
-                2,
-                &["data/c.tmp", "data/drop", "node_modules"]
-            )]
-        );
+        assert_eq!(excluded, [gatignored(1, 2)]);
 
         let (files, _) = discover(&layout, None, false);
         assert_eq!(
@@ -499,6 +539,59 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_name_gat_cannot_represent_fails_only_where_it_would_be_added() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = std::ffi::OsStr::from_bytes(b"bad\xff.swap");
+        let (temp, layout) = worktree(&["a.bin", "dev\\x2d.swap", "sub\\dir/c.swap"]);
+        // Some filesystems only accept UTF-8 names.
+        let non_utf8 = std::fs::write(temp.path().join(raw), b"x").is_ok();
+
+        // Not selected.
+        assert_eq!(
+            discover_selecting(&layout, None, Some("*.bin"), true).0,
+            ["a.bin"]
+        );
+        // Selected.
+        let error = GitDiscovery::open(&layout)
+            .unwrap()
+            .discover_files(
+                None,
+                None,
+                &GatIgnore::default(),
+                &mut Vec::new(),
+                &ProgressHandle::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            GitDiscoveryErrorKind::InvalidPath { path } if path.contains(".swap")
+        ));
+        // Ignored.
+        std::fs::write(temp.path().join(".gatignore"), "*.swap\n").unwrap();
+        assert_eq!(discover(&layout, None, true).0, ["a.bin"]);
+        // Tracked by Git.
+        let mut add = test_support_git::GitCommand::new(
+            temp.path(),
+            &["add", "--", "dev\\x2d.swap", "sub\\dir/c.swap"],
+        );
+        if non_utf8 {
+            add = add.arg(raw);
+        }
+        add.run();
+        assert_eq!(discover(&layout, None, false).0, ["a.bin"]);
+    }
+
+    #[test]
+    fn a_directory_that_is_not_there_holds_nothing() {
+        let (_temp, layout) = worktree(&["file"]);
+        for dir in ["missing/deep", "file", "file/deep"] {
+            let (files, excluded) = discover(&layout, Some(dir), true);
+            assert!(files.is_empty() && excluded.is_empty(), "{dir}");
+        }
+    }
+
     #[test]
     fn discovery_below_an_ignored_directory_finds_nothing() {
         let (temp, layout) = worktree(&["node_modules/pkg/index.js"]);
@@ -507,7 +600,7 @@ mod tests {
         for dir in ["node_modules", "node_modules/pkg"] {
             let (files, excluded) = discover(&layout, Some(dir), true);
             assert!(files.is_empty(), "{dir}");
-            assert_eq!(excluded, [gatignored(0, 1, &[dir])]);
+            assert_eq!(excluded, [gatignored(0, 1)]);
         }
         let (files, _) = discover(&layout, Some("node_modules"), false);
         assert_eq!(files, ["node_modules/pkg/index.js"]);
@@ -525,7 +618,7 @@ mod tests {
         let (files, excluded) = discover(&layout, None, true);
         assert!(files.is_empty());
         assert_eq!(excluded[0].reason, AddExclusionReason::GitTracked);
-        assert_eq!(excluded[0].samples, [path("data/ABC")]);
+        assert_eq!(excluded[0].files, 1);
         let git = GitDiscovery::open(&layout).unwrap();
         assert!(git.is_tracked(&path("data/abc")));
         assert!(git.is_tracked(&path("DATA/abc")));
@@ -544,7 +637,7 @@ mod tests {
         test_support_git::run_git(temp.path(), &["config", "core.ignoreCase", "invalid"]);
         assert_eq!(
             GitDiscovery::open(&layout).unwrap_err().kind(),
-            GitDiscoveryErrorKind::OpenRepository
+            &GitDiscoveryErrorKind::OpenRepository
         );
     }
 
@@ -568,7 +661,7 @@ mod tests {
         let (files, excluded) = discover(&layout, None, true);
         assert!(files.is_empty());
         assert_eq!(excluded[0].reason, AddExclusionReason::GitTracked);
-        assert_eq!(excluded[0].samples, [path("file")]);
+        assert_eq!(excluded[0].files, 1);
     }
 
     #[test]
@@ -591,11 +684,24 @@ mod tests {
                 reason: AddExclusionReason::GitTracked,
                 files: 1,
                 directories: 0,
-                samples: vec![path("tracked.txt")],
             }]
         );
-        let (files, _) = discover(&layout, Some("vendor"), true);
-        assert!(files.is_empty());
+        for dir in ["vendor", "vendor/lib"] {
+            assert!(discover(&layout, Some(dir), true).0.is_empty(), "{dir}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_never_starts_at_or_below_a_symlink() {
+        let (repo, layout) = worktree(&[]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("sub")).unwrap();
+        std::fs::write(outside.path().join("sub/file.bin"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("link")).unwrap();
+        for dir in ["link", "link/sub"] {
+            assert!(discover(&layout, Some(dir), false).0.is_empty(), "{dir}");
+        }
     }
 
     #[test]
@@ -630,11 +736,11 @@ mod tests {
         // `other` is ignored too, but `data/*` cannot reach it.
         let (files, excluded) = discover_selecting(&layout, None, Some("data/*"), true);
         assert_eq!(files, ["data/a.bin", "data/b.txt"]);
-        assert_eq!(excluded, [gatignored(1, 0, &["data/a.tmp"])]);
+        assert_eq!(excluded, [gatignored(1, 0)]);
 
         let (files, excluded) = discover_selecting(&layout, None, Some("data/**/*.bin"), true);
         assert_eq!(files, ["data/a.bin", "data/deep/c.bin"]);
-        assert_eq!(excluded, [gatignored(0, 1, &["data/scratch"])]);
+        assert_eq!(excluded, [gatignored(0, 1)]);
     }
 
     #[cfg(unix)]

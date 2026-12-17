@@ -10,6 +10,7 @@
 //! the engine-owned recovery workflow runs directly inside this barrier.
 
 use crate::repository::{Repository as Repo, RepositoryError};
+use gat_core::name::{RemoteName, RouteName, SelectionName};
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
@@ -35,9 +36,27 @@ pub enum MountRecoveryFailureKind {
     Persistence,
 }
 
-/// Semantic snapshot-compilation stage at which acquisition failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Safe context for configuration failures during snapshot acquisition.
+/// Keep the technical source private, including endpoints and route paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotFailureKind {
+    UnknownSelection(SelectionName),
+    UnknownDefaultRemote(RemoteName),
+    UnknownRouteRemote {
+        route: RouteName,
+        remote: RemoteName,
+    },
+    ConflictingRoutes {
+        first: RouteName,
+        second: RouteName,
+    },
+    /// Only mount names and repository-relative targets, never upstream URLs.
+    OverlappingMounts {
+        name: Option<String>,
+        target: String,
+        other_name: String,
+        other_target: String,
+    },
     RemoteConfiguration,
     PathPolicy,
 }
@@ -151,21 +170,34 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
             RepoSnapshotErrorKind::Filesystem(classify_io(source))
         }
         RepositoryError::NotRepository => RepoSnapshotErrorKind::Repository,
-        RepositoryError::ConfigurationChanged { scope }
-        | RepositoryError::ConfigLoad { scope, .. }
-        | RepositoryError::ConfigLoadScoped { scope, .. }
-        | RepositoryError::ConfigDirectoryCreate { scope, .. }
-        | RepositoryError::ConfigSerialize { scope, .. }
-        | RepositoryError::ConfigWrite { scope, .. } => {
-            RepoSnapshotErrorKind::Configuration(Some(*scope), source.config_failure_kind())
-        }
-        RepositoryError::ConfigPathUnavailable
-        | RepositoryError::UndefinedResourceRemote { .. }
-        | RepositoryError::InvalidEffectiveMounts(_)
-        | RepositoryError::InvalidEffectiveSelections(_)
-        | RepositoryError::InvalidEffectiveRoutes(_) => {
-            RepoSnapshotErrorKind::Configuration(None, crate::ConfigAccessFailureKind::Invalid)
-        }
+        RepositoryError::InvalidEffectiveSelections(
+            gat_core::config::ConfigError::UnknownSelection { name },
+        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownSelection(name.clone())),
+        RepositoryError::InvalidEffectiveRoutes(gat_core::config::ConfigError::RouteConflict {
+            first_name,
+            second_name,
+            ..
+        }) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
+            first: first_name.as_str().into(),
+            second: second_name.as_str().into(),
+        }),
+        RepositoryError::InvalidEffectiveMounts(
+            gat_core::config::ConfigError::MountTargetOverlap {
+                name,
+                target,
+                other_name,
+                other_target,
+            },
+        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::OverlappingMounts {
+            name: name.clone(),
+            target: target.clone(),
+            other_name: other_name.clone(),
+            other_target: other_target.clone(),
+        }),
+        _ => RepoSnapshotErrorKind::Configuration(
+            source.config_scope(),
+            source.config_failure_kind(),
+        ),
     }
 }
 
@@ -192,9 +224,10 @@ impl MountWorkflowError {
 }
 
 fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
+    use crate::gitignore::GitIgnoreFailureKind;
     use crate::workspace::sync::{
-        CacheFailureKind, FileStateFailureKind, GitIgnoreFailureKind, MutationAuthorityFailureKind,
-        SyncErrorKind, WorktreePathFailureKind,
+        CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncErrorKind,
+        WorktreePathFailureKind,
     };
 
     match source.kind() {
@@ -289,11 +322,22 @@ impl From<StateStoreError> for RepoSnapshotError {
 
 impl From<crate::snapshot::SnapshotError> for RepoSnapshotError {
     fn from(source: crate::snapshot::SnapshotError) -> Self {
-        let kind = match source {
-            crate::snapshot::SnapshotError::RemoteCatalog(_) => {
-                SnapshotFailureKind::RemoteConfiguration
+        use crate::snapshot::SnapshotError;
+        let kind = match &source {
+            SnapshotError::RemoteCatalog(crate::RemoteCatalogError::UnknownDefault { name })
+            | SnapshotError::PathPolicy(crate::PathPolicyError::UnknownDefault { name }) => {
+                SnapshotFailureKind::UnknownDefaultRemote(name.as_str().into())
             }
-            crate::snapshot::SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
+            SnapshotError::PathPolicy(crate::PathPolicyError::UnknownRouteRemote {
+                route_name,
+                remote,
+                ..
+            }) => SnapshotFailureKind::UnknownRouteRemote {
+                route: route_name.as_str().into(),
+                remote: remote.as_str().into(),
+            },
+            SnapshotError::RemoteCatalog(_) => SnapshotFailureKind::RemoteConfiguration,
+            SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
         };
         Self::new(RepoSnapshotErrorKind::Snapshot(kind), source)
     }
@@ -407,8 +451,14 @@ impl Repo {
     /// Capture add's config and pinned desired state under the coherent recovery
     /// barrier, then release repository synchronization before local preparation.
     /// The callback keeps the captured config alive through mutation publication.
+    /// With `force`, discovery skips loading and applying `.gatignore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot, state preparation, or callback errors.
     pub fn with_add_state<T, E>(
         &self,
+        force: bool,
         progress: &dyn ProgressReporter,
         run: impl FnOnce(
             &gat_core::config::Config,
@@ -421,7 +471,7 @@ impl Repo {
         let (guard, config) = lock_and_load_config(self, progress)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
-        let desired = self.desired_state(&config)?;
+        let desired = crate::DesiredState::open(self, &config, force)?;
         drop(guard);
         loading.finish();
         run(&config, desired)
@@ -632,7 +682,9 @@ mod tests {
 
         assert_eq!(
             *err.kind(),
-            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::RemoteConfiguration)
+            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownDefaultRemote(
+                "missing".into()
+            ))
         );
         assert!(
             err.source()

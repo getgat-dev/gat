@@ -155,6 +155,29 @@ impl ConfigLoadFailure {
 }
 
 impl RepositoryError {
+    /// The scope whose document failed, where the failure is of one.
+    #[must_use]
+    pub const fn config_scope(&self) -> Option<ConfigScope> {
+        match self {
+            Self::ConfigurationChanged { scope }
+            | Self::ConfigLoad { scope, .. }
+            | Self::ConfigLoadScoped { scope, .. }
+            | Self::ConfigDirectoryCreate { scope, .. }
+            | Self::ConfigSerialize { scope, .. }
+            | Self::ConfigWrite { scope, .. } => Some(*scope),
+            Self::Cancelled
+            | Self::SettingLock { .. }
+            | Self::CurrentDirectory(_)
+            | Self::PendingMountRecovery(_)
+            | Self::NotRepository
+            | Self::ConfigPathUnavailable
+            | Self::UndefinedResourceRemote { .. }
+            | Self::InvalidEffectiveMounts(_)
+            | Self::InvalidEffectiveSelections(_)
+            | Self::InvalidEffectiveRoutes(_) => None,
+        }
+    }
+
     #[must_use]
     pub fn config_failure_kind(&self) -> ConfigAccessFailureKind {
         use crate::repository_access::classify_atomic_filesystem;
@@ -236,16 +259,22 @@ pub(crate) struct ConfigurationEdit<'repo> {
 }
 
 impl ConfigurationEdit<'_> {
+    /// Validates `candidate` and writes it unless it equals the scope's loaded
+    /// configuration. Returns whether the configuration changed.
     pub(crate) fn commit(
         &self,
         layers: &ConfigLayers,
         candidate: &Config,
         scope: ConfigScope,
-    ) -> Result<(), RepositoryError> {
+    ) -> Result<bool, RepositoryError> {
         self.repo
             .validate_config_candidate(layers, candidate, scope)?;
         self.repo.check_cancelled()?;
-        self.repo.save_config_scoped(candidate, scope)
+        let changed = candidate != layers.scoped(scope);
+        if changed {
+            self.repo.save_config_scoped(candidate, scope)?;
+        }
+        Ok(changed)
     }
 }
 
@@ -442,19 +471,6 @@ impl Repository {
             inputs,
             cancellation,
         }
-    }
-
-    /// Open one unlocked, refreshed repository-state service for add
-    /// discovery and hashing. The returned session is bound to this
-    /// repository and consumes the already-resolved config snapshot.
-    pub fn desired_state<'repo, 'config>(
-        &'repo self,
-        config: &'config Config,
-    ) -> std::result::Result<
-        crate::repository_mutation::DesiredState<'repo, 'config>,
-        crate::repository_mutation::RepositoryStateError,
-    > {
-        crate::repository_mutation::DesiredState::open(self, config)
     }
 
     /// Acquire one lock-stable repository mutation service for remove/move
@@ -1438,6 +1454,39 @@ mod revision_tests {
                 .auto_fetch,
             Some(true)
         );
+    }
+
+    #[test]
+    fn an_unchanged_candidate_leaves_the_document_as_the_user_wrote_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = crate::test_harness::repository(directory.path());
+        let edit = repo.begin_configuration_edit().unwrap();
+        let path = directory.path().join("gat.yaml");
+        let layers = repo.load_config_layers().unwrap();
+        let candidate = Config::default();
+        assert!(
+            !edit
+                .commit(&layers, &candidate, ConfigScope::Project)
+                .unwrap()
+        );
+        assert!(!path.exists());
+
+        let text = "# keep this comment\nsync:\n  auto_fetch: true\n";
+        std::fs::write(&path, text).unwrap();
+        let layers = repo.load_config_layers().unwrap();
+        let mut candidate = layers.scoped(ConfigScope::Project).clone();
+        assert!(
+            !edit
+                .commit(&layers, &candidate, ConfigScope::Project)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        candidate.sync.auto_fetch = Some(false);
+        assert!(
+            edit.commit(&layers, &candidate, ConfigScope::Project)
+                .unwrap()
+        );
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

@@ -11,16 +11,14 @@ use gat_core::progress::{ProgressActivity, ProgressHandle};
 /// current cache and working tree, and returns one outcome for both passes.
 ///
 /// `first` must be the outcome of [`super::sync_from_snapshot`] with the
-/// same selection, policy and force, through the same operation. A `first`
-/// that was only planned applied nothing, so the whole pass runs. After an
-/// applied `first`, only its unresolved paths are retried: no other path can
-/// change its decision because a transfer cached an object: every other
-/// path was applied or left as a conflict or an obstruction that no object
-/// resolves, and removals the retried paths may wait for were applied by
-/// `first`. Paths are planned by exact lookups under `opts`' policy and
-/// force, so `--force` and trust-state mode decide them as `first` would.
-/// The managed `.gitignore` block depends only on `gat.lock`, which `first`
-/// already reconciled.
+/// same selection, policy and force, through the same operation. If either
+/// pass is a preview, this runs a fresh reconciliation under `opts`. A
+/// preview reports only what would still change, excluding earlier work.
+///
+/// Two applying passes only need to retry paths that lacked usable cache
+/// content. The first pass already applied the removals those paths may
+/// depend on and reconciled `.gitignore`. Fetching cannot resolve an
+/// obstruction or a conflicting local edit.
 ///
 /// The merged outcome adds both passes' work, keeps `first`'s conflicts and
 /// obstructions together with any the retried paths now meet, in path
@@ -39,7 +37,7 @@ pub fn sync_unresolved(
     mut first: SyncOutcome,
     progress: Option<&ProgressHandle>,
 ) -> Result<SyncOutcome> {
-    if first.dry_run {
+    if opts.dry_run || first.dry_run {
         return super::sync_from_snapshot(operation, opts, progress);
     }
     // The retried pass reports these paths afresh, so they move out.
@@ -51,6 +49,20 @@ pub fn sync_unresolved(
     if paths.is_empty() {
         return Ok(first);
     }
+    match retry(operation, opts, &paths, progress, &mut first) {
+        Ok(()) => Ok(first),
+        Err(error) => Err(error.after(first)),
+    }
+}
+
+/// Decides `paths` again, adding the work to `outcome`.
+fn retry(
+    operation: &mut crate::operation::Operation<'_>,
+    opts: &SyncOptions,
+    paths: &[GatPath],
+    progress: Option<&ProgressHandle>,
+    outcome: &mut SyncOutcome,
+) -> Result<()> {
     let mut guard = operation.mutate()?;
     let mut store = super::open_revalidated_store(&guard, progress)?;
 
@@ -59,34 +71,18 @@ pub fn sync_unresolved(
     let policy = opts.policy.for_ledger(store.validation_required());
 
     set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-    let retried = super::execute_plan(repo, snapshot, session, opts.force, |cache, sink| {
-        plan::plan_paths_into_sink(repo, cache, &store, &paths, policy, merge_window, sink)
-    })?;
-    let outcome = merged(first, retried);
-    super::trust_proven_ledger(opts, &outcome, &mut store)?;
-    Ok(outcome)
-}
-
-/// One outcome for a pass and the retry of its missing and corrupted paths.
-fn merged(first: SyncOutcome, retried: SyncOutcome) -> SyncOutcome {
-    let mut conflicts = first.conflicts;
-    conflicts.extend(retried.conflicts);
-    conflicts.sort_unstable();
-    let mut obstructed = first.obstructed;
-    obstructed.extend(retried.obstructed);
-    obstructed.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    SyncOutcome {
-        materialized: first.materialized + retried.materialized,
-        replaced: first.replaced + retried.replaced,
-        removed: first.removed + retried.removed,
-        rematerialized: first.rematerialized + retried.rematerialized,
-        conflicts,
-        obstructed,
-        missing: retried.missing,
-        corrupted: retried.corrupted,
-        dry_run: false,
-        gitignore: first.gitignore,
-    }
+    super::execute_plan(
+        repo,
+        snapshot,
+        session,
+        opts.force,
+        outcome,
+        progress,
+        |cache, sink| {
+            plan::plan_paths_into_sink(repo, cache, &store, paths, policy, merge_window, sink)
+        },
+    )?;
+    super::trust_proven_ledger(opts, outcome, &mut store)
 }
 
 #[cfg(test)]
@@ -200,6 +196,29 @@ mod tests {
                 b"wanted"
             );
         }
+    }
+
+    #[test]
+    fn a_follow_up_preview_after_an_applying_pass_leaves_the_tree_untouched() {
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        track(&repo, "cached.bin", b"cached");
+        let wanted = track(&repo, "wanted.bin", b"wanted").oid;
+        evict(&repo, &wanted);
+        let mut operation = operation(&repo);
+        let mut opts = SyncOptions::default();
+        let first = sync_from_snapshot(&mut operation, &opts, None).unwrap();
+        assert_eq!(first.materialized, 1);
+        assert_eq!(first.missing, [(path("wanted.bin"), wanted)]);
+
+        fetch(&mut operation, b"wanted");
+        opts.dry_run = true;
+        let preview = sync_unresolved(&mut operation, &opts, first, None).unwrap();
+
+        assert!(preview.dry_run);
+        assert!(preview.is_clean());
+        assert_eq!(preview.materialized, 1);
+        assert!(!tmp.path().join("wanted.bin").exists());
     }
 
     /// A follow-up whose object is still missing reports exactly what the

@@ -17,15 +17,17 @@ use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
 
-/// Drains `lifecycle` and renders each recorded notice to stderr.
-/// Never touches stdout. Notice content is informational, but a failed write
-/// propagates to the process boundary like any other durable output failure.
+/// Render all lifecycle notices as one stderr block. The following report
+/// may use either stream, so the separator belongs to the notices.
 pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteFailure> {
-    for notice in lifecycle.take_notices() {
-        ui::caution(output, &notice_line(&notice))?;
-        ui::section(output, Stream::Stderr)?;
+    let notices = lifecycle.take_notices();
+    if notices.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    for notice in &notices {
+        ui::caution(output, &notice_line(notice))?;
+    }
+    output.end_stderr_block()
 }
 
 /// Renders the one-line suggestion to run `gat init` in a clone whose Git
@@ -74,6 +76,7 @@ fn notice_line(notice: &Notice) -> UserLine {
 mod tests {
     use super::*;
     use crate::lifecycle::{LifecycleObserve, Surface};
+    use crate::output::{rendered, strip_ansi};
 
     #[test]
     fn registered_notices_fit_one_line_at_the_default_width() {
@@ -81,16 +84,11 @@ mod tests {
             let Some(notice) = gat_core::lifecycle::notice_for(spec) else {
                 continue;
             };
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            ui::caution(
-                &mut Output::new(&mut stdout, &mut stderr),
-                &notice_line(&notice),
-            )
-            .unwrap();
-            let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+            let text = rendered(Stream::Stderr, Default::default(), |output| {
+                ui::caution(output, &notice_line(&notice))
+            });
+            let plain = strip_ansi(&text);
             assert_eq!(plain.lines().count(), 1, "{plain}");
-            assert!(stdout.is_empty());
         }
         let notice = gat_core::lifecycle::notice_for(
             crate::lifecycle::find(Surface::Command("route")).unwrap(),
@@ -139,12 +137,12 @@ mod tests {
 
     #[test]
     fn integration_hint_is_one_stderr_hint_naming_init() {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        integration_hint(&mut Output::new(&mut stdout, &mut stderr)).unwrap();
-        assert!(stdout.is_empty());
-        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.starts_with("\nhint: "), "{plain}");
+        let plain = strip_ansi(&rendered(
+            Stream::Stderr,
+            Default::default(),
+            integration_hint,
+        ));
+        assert!(plain.starts_with("hint: "), "{plain}");
         assert_eq!(plain.matches("hint:").count(), 1, "{plain}");
         assert_eq!(
             plain.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -153,21 +151,32 @@ mod tests {
         );
     }
 
-    /// `emit` renders every recorded notice to stderr only, leaving stdout
-    /// for the durable outcome, and drains the sink it was given.
     #[test]
-    fn emit_writes_notices_to_stderr_only_and_drains_the_sink() {
+    fn notices_form_one_stderr_block_with_a_single_blank_line_after_it() {
         let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("route"));
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        emit(&mut Output::new(&mut stdout, &mut stderr), &lifecycle).unwrap();
-        assert!(stdout.is_empty());
-        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.contains("Experimental: `gat route`"), "{plain}");
-        assert!(
-            lifecycle.take_notices().is_empty(),
-            "emit must drain, not peek"
+        lifecycle.observe(Surface::SettingKey("lock.shard_levels"));
+        let text = rendered(Stream::Stderr, Default::default(), |output| {
+            emit(output, &lifecycle)?;
+            assert!(lifecycle.take_notices().is_empty());
+            emit(output, &lifecycle)
+        });
+        assert_eq!(
+            strip_ansi(&text),
+            "! Experimental: `gat route` - its interface or behavior may change.\n\
+             ! Experimental: `lock.shard_levels` - its interface or behavior may change.\n\n"
         );
+    }
+
+    #[test]
+    fn a_following_hint_does_not_repeat_the_notice_separator() {
+        let lifecycle = Lifecycle::new();
+        lifecycle.observe(Surface::Command("gc"));
+        let text = rendered(Stream::Stderr, Default::default(), |output| {
+            emit(output, &lifecycle)?;
+            integration_hint(output)
+        });
+        let plain = strip_ansi(&text);
+        assert!(plain.contains("may change.\n\nhint: "), "{plain:?}");
     }
 }

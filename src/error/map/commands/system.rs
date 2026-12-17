@@ -16,7 +16,7 @@ impl From<SystemError> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 UserLine::compose([
                     UserLine::authored(
-                        "`--restore-backup` or `--promote-staged` are only valid with ",
+                        "`--restore-backup` and `--promote-staged` are only valid with ",
                     ),
                     UserLine::command("gat system repair lock"),
                 ]),
@@ -25,33 +25,37 @@ impl From<SystemError> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 UserLine::compose([
                     UserLine::authored(
-                        "`--purge-objects` or `--purge-temporary` are only valid with ",
+                        "`--purge-objects` and `--purge-temporary` are only valid with ",
                     ),
                     UserLine::command("gat system clean cache"),
                     UserLine::authored(" or "),
                     UserLine::command("gat system clean all"),
                 ]),
             )),
-            SystemError::Maintenance(source) => {
+            SystemError::Maintenance { source, completed } => {
                 let diagnostic = match source.kind() {
                     MaintenanceErrorKind::UnsupportedCacheSchema { version } => Diagnostic::new(
                         ErrorCode::StateIncompatible,
                         "Gat's local cache uses an unsupported format version",
                     )
                     .with_detail(UserLine::compose([
-                        UserLine::authored("found format version "),
-                        UserLine::number(version),
-                        UserLine::authored("; refusing to purge objects or rewrite it"),
+                        UserLine::authored("Found format version "),
+                        UserLine::number(*version),
+                        UserLine::authored(". Gat left cached objects and metadata unchanged."),
                     ]))
-                    .with_hint("Use a compatible `gat` version to repair the cache first."),
-                    MaintenanceErrorKind::Repository => Diagnostic::new(
-                        ErrorCode::InvalidConfig,
-                        "Could not load repository maintenance configuration",
-                    ),
-                    MaintenanceErrorKind::Lock => Diagnostic::new(
-                        ErrorCode::StateUnavailable,
-                        "Could not maintain Gat lock state",
-                    ),
+                    .with_hint("Use a compatible version of Gat to repair the cache first."),
+                    MaintenanceErrorKind::Configuration(scope, kind) => {
+                        super::super::config::configuration_diagnostic(
+                            kind,
+                            super::super::config_load_summary(*scope),
+                        )
+                    }
+                    MaintenanceErrorKind::GitIgnore(kind) => {
+                        super::super::sync::classify_gitignore(kind)
+                    }
+                    MaintenanceErrorKind::Lock => {
+                        Diagnostic::new(ErrorCode::StateUnavailable, "Could not maintain gat.lock")
+                    }
                     MaintenanceErrorKind::State => Diagnostic::new(
                         ErrorCode::StateUnavailable,
                         "Could not maintain repository state metadata",
@@ -65,9 +69,62 @@ impl From<SystemError> for Failure {
                         "Could not maintain Git integration",
                     ),
                 };
+                let diagnostic = completed.iter().fold(diagnostic, completed_changes);
                 Self::with_source(diagnostic, err)
             }
         }
+    }
+}
+
+/// Only earlier domains have confirmed results. An inspection, a no-op, or
+/// an incompatible database left in place is never reported as a change.
+fn completed_changes(mut diagnostic: Diagnostic, fact: &gat_command::DomainFact) -> Diagnostic {
+    use gat_command::{
+        CacheFact, CacheRepair, DomainFact, LockFact, StateFact, StateRepair, TemporaryCleanOutcome,
+    };
+    let removed = |count, singular, plural| {
+        UserLine::compose([
+            UserLine::authored("Already removed "),
+            UserLine::counted(count, singular, plural),
+            UserLine::authored("."),
+        ])
+    };
+    match fact {
+        DomainFact::Lock(LockFact::Clean(clean)) if clean.removed > 0 => {
+            diagnostic.with_detail(removed(
+                clean.removed,
+                "disposable transaction directory",
+                "disposable transaction directories",
+            ))
+        }
+        DomainFact::State(StateFact::Clean(clean)) if clean.removed > 0 => {
+            diagnostic.with_detail(removed(
+                clean.removed,
+                "obsolete state sidecar",
+                "obsolete state sidecars",
+            ))
+        }
+        DomainFact::Cache(CacheFact::Clean(clean)) => {
+            if let TemporaryCleanOutcome::Purged { count } = clean.temporary {
+                diagnostic =
+                    diagnostic.with_detail(removed(count, "temporary object", "temporary objects"));
+            }
+            if let Some(count) = clean.objects_purged.filter(|&count| count > 0) {
+                diagnostic =
+                    diagnostic.with_detail(removed(count, "cached object", "cached objects"));
+            }
+            diagnostic
+        }
+        DomainFact::State(StateFact::Repair(StateRepair::Rebuilt)) => diagnostic
+            .with_detail("State metadata was rebuilt. Working files still need validation.")
+            .with_hint(UserLine::run_hint(
+                "gat system inspect state",
+                " to review validation steps.",
+            )),
+        DomainFact::Cache(CacheFact::Repair(CacheRepair::Rebuilt)) => {
+            diagnostic.with_detail("Cache metadata was rebuilt.")
+        }
+        _ => diagnostic,
     }
 }
 
@@ -88,10 +145,14 @@ mod tests {
             .maintenance()
             .repair_git()
             .unwrap_err();
-        assert_eq!(error.kind(), MaintenanceErrorKind::Git);
+        assert!(matches!(error.kind(), MaintenanceErrorKind::GitIgnore(_)));
 
-        let failure = Failure::from(SystemError::Maintenance(error));
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        let failure = Failure::from(SystemError::Maintenance {
+            source: error,
+            completed: Vec::new(),
+        });
+        assert_eq!(failure.diagnostic().code(), ErrorCode::UnsupportedFileType);
+        assert!(!failure.diagnostic().hints().is_empty());
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
 
@@ -112,9 +173,12 @@ mod tests {
         let error = repo.maintenance().clean_cache(false, true).unwrap_err();
         assert_eq!(
             error.kind(),
-            MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
+            &MaintenanceErrorKind::UnsupportedCacheSchema { version: 999 }
         );
-        let failure = Failure::from(SystemError::Maintenance(error));
+        let failure = Failure::from(SystemError::Maintenance {
+            source: error,
+            completed: Vec::new(),
+        });
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::StateIncompatible);
         assert_eq!(

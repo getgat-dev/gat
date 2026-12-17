@@ -21,6 +21,12 @@ leave mounts, tracked entries, and remote definitions intact. See
 [Config inheritance](/concepts/config-inheritance#what-inherits) for local overrides,
 and [gat remote](/commands/remote) to manage the storage locations themselves.
 
+Use `gat route update NAME --path PATH` to change the matched path or
+`gat route update NAME --remote REMOTE` to change the destination.
+
+`gat route list` shows the default remote in the `*` row and flags any route that
+names an undefined remote.
+
 ## Usage
 
 ```text
@@ -37,12 +43,15 @@ Commands:
   add     Add a named route that stores tracked paths under `PATH` on `REMOTE`
   update  Update an existing route in place, preserving its stable `NAME`
   remove  Remove a named route from the selected scope
-  show    Show everything about one configured route
+  show    Show a route's path, remote and defining scope
   help    Print this message or the help of the given subcommand(s)
 
 Options:
   -o, --full-output
           Show all rows and complete details
+
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
@@ -89,26 +98,24 @@ Arguments:
           beneath the path, unless overridden by a more specific route.
 
 Options:
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
-
-          Applies to every repository for this user.
-
   -o, --full-output
           Show all rows and complete details
 
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>
@@ -139,6 +146,9 @@ Usage: gat route list [OPTIONS]
 Options:
   -o, --full-output
           Show all rows and complete details
+
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
@@ -174,26 +184,24 @@ Arguments:
           Name of the route to remove
 
 Options:
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
-
-          Applies to every repository for this user.
-
   -o, --full-output
           Show all rows and complete details
 
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>
@@ -229,6 +237,9 @@ Options:
   -o, --full-output
           Show all rows and complete details
 
+  -p, --no-progress
+          Disable progress bars and spinners
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -263,9 +274,6 @@ Arguments:
           Name of the route to update (its stable `routes:` config key)
 
 Options:
-  -o, --full-output
-          Show all rows and complete details
-
       --remote <REMOTE>
           New remote to route to (keeps the current one if omitted)
 
@@ -277,23 +285,24 @@ Options:
           Relative to the current directory, like Git, and saved relative to the
           repository root.
 
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
+  -o, --full-output
+          Show all rows and complete details
 
-          Applies to every repository for this user.
-
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>

@@ -2,7 +2,10 @@
 //! corrupt state database, cache metadata database, or a stale managed
 //! `.gitignore` block.
 
-use crate::common::{assert_no_low_level_error_leak, assert_ok, gat, init_repo, stdout};
+use crate::common::{
+    assert_no_low_level_error_leak, assert_ok, gat, init_repo, only_cached_object_path, stderr,
+    stdout,
+};
 
 #[test]
 fn system_inspect_reports_a_healthy_repo() {
@@ -34,17 +37,84 @@ fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
                 args.push("-o");
             }
             let out = gat(dir, &args);
-            assert_ok(&out, "gat system repair reports unresolved state");
+            assert_eq!(out.status.code(), Some(1));
             let report = stdout(&out);
             assert!(report.contains("System repair: incomplete"), "{report}");
-            assert!(report.contains("✗ Lock"), "{report}");
+            assert!(report.contains("✗  gat.lock"), "{report}");
             assert!(report.contains("gat.lock:"), "{report}");
             assert!(!report.contains("no repair needed"), "{report}");
-            assert!(!report.contains("✓ State"), "{report}");
+            assert!(
+                report.contains("hint: Restore gat.lock from a trusted"),
+                "{report}"
+            );
+            assert_eq!(
+                report.contains("Skipped State, Cache and Git"),
+                scope == "all"
+            );
+            assert!(!report.contains("hint: Skipped"), "{report}");
             assert!(!report.contains("not a gat lock"), "{report}");
             assert_eq!(std::fs::read(dir.join("gat.lock")).unwrap(), invalid);
             assert_no_low_level_error_leak(&out, &["not a gat lock"]);
         }
+    }
+}
+
+#[test]
+fn incompatible_schemas_fail_repair_but_allow_other_domains_to_finish() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("asset.bin"), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
+    let gitignore = dir.join(".gitignore");
+    std::fs::write(&gitignore, "# preserve me\n").unwrap();
+    let databases = [
+        dir.join(".gat/state/state.sqlite3"),
+        dir.join(".gat/objects/cache.sqlite3"),
+    ];
+    for db in &databases {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .pragma_update(None, "user_version", 999_i64)
+            .unwrap();
+    }
+
+    for (action, expected_status) in [("inspect", 0), ("repair", 1)] {
+        let out = gat(dir, &["system", action, "all"]);
+        let report = stdout(&out);
+        assert_eq!(out.status.code(), Some(expected_status), "{report}");
+        assert!(report.contains("newer schema"), "{report}");
+        assert!(
+            report.contains("cache metadata") && report.contains("unsupported"),
+            "{report}"
+        );
+        assert_eq!(
+            report.matches("metadata format version 999").count(),
+            2,
+            "{report}"
+        );
+        assert!(!report.contains("Skipped"), "{report}");
+        if action == "repair" {
+            assert!(report.contains("System repair: incomplete"), "{report}");
+            assert!(report.contains("rebuilt"), "{report}");
+            assert!(
+                std::fs::read_to_string(&gitignore)
+                    .unwrap()
+                    .contains("asset.bin")
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&gitignore).unwrap(),
+                "# preserve me\n"
+            );
+        }
+    }
+    for db in &databases {
+        let version: i64 = rusqlite::Connection::open(db)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 999);
     }
 }
 
@@ -66,13 +136,80 @@ fn system_repair_state_rebuilds_a_corrupt_database() {
     let reinspect = gat(dir, &["system", "inspect", "state"]);
     assert_ok(&reinspect, "gat system inspect state (after repair)");
     for report in [stdout(&repair), stdout(&reinspect)] {
+        let report = report.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (preview, apply) = report.split_once("`gat sync --path . --dry-run`").unwrap();
+        assert!(preview.contains("From the repository root"), "{report}");
         assert!(
-            report.contains("Run `gat sync` without path restrictions"),
+            apply.contains("overriding any default selection"),
             "{report}"
         );
+        assert!(apply.contains("`gat sync --path .`"), "{report}");
     }
     assert!(stdout(&reinspect).contains("desired"));
     assert!(stdout(&reinspect).contains("current"));
+    std::fs::remove_file(dir.join("asset.bin")).unwrap();
+    let preview = gat(dir, &["sync", "--path", ".", "--dry-run"]);
+    assert_ok(&preview, "preview working tree validation");
+    assert!(stderr(&preview).contains("would restore 1 file"));
+    assert!(!dir.join("asset.bin").exists());
+    assert_ok(&gat(dir, &["sync", "--path", "."]), "validate working tree");
+    assert_eq!(tmp.read("asset.bin"), "payload");
+}
+
+#[test]
+fn maintenance_reports_earlier_changes_when_git_fails() {
+    let repo = init_repo();
+    let dir = repo.path();
+    repo.write("asset.bin", "payload");
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "add");
+    let object = only_cached_object_path(dir);
+    std::fs::remove_file(dir.join(".gitignore")).unwrap();
+    std::fs::create_dir(dir.join(".gitignore")).unwrap();
+    let temporary = dir.join(".gat/objects/tmp-unfinished");
+    std::fs::write(&temporary, b"temporary").unwrap();
+    let clean = gat(
+        dir,
+        &[
+            "system",
+            "clean",
+            "all",
+            "--purge-temporary",
+            "--purge-objects",
+        ],
+    );
+    assert_eq!(clean.status.code(), Some(1));
+    assert!(clean.stdout.is_empty());
+    let text = stderr(&clean);
+    assert!(text.contains(".gitignore is not a regular file"), "{text}");
+    for kind in ["temporary", "cached"] {
+        assert_eq!(
+            text.matches(&format!("Already removed 1 {kind} object."))
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+    assert!(!temporary.exists());
+    assert!(!object.exists());
+
+    let db = dir.join(".gat/state/state.sqlite3");
+    std::fs::write(&db, b"broken-state-db").unwrap();
+    for action in ["inspect", "repair"] {
+        let out = gat(dir, &["system", action, "all"]);
+        let text = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains(".gitignore is not a regular file"), "{text}");
+        assert_eq!(
+            text.contains("State metadata was rebuilt"),
+            action == "repair",
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(&db).unwrap() == b"broken-state-db",
+            action == "inspect"
+        );
+        assert_no_low_level_error_leak(&out, &["broken-state-db"]);
+    }
 }
 
 #[test]
@@ -120,7 +257,7 @@ fn system_repair_cache_leaves_healthy_metadata_untouched() {
         assert!(
             stdout(&repair)
                 .lines()
-                .any(|line| line.starts_with("✓  cache metadata") && line.ends_with(state))
+                .any(|line| line.starts_with("   cache metadata") && line.ends_with(state))
         );
         assert_eq!(
             std::fs::read(&cache_db).unwrap(),
@@ -192,6 +329,12 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     let legacy = "# >>> gat >>>\r\n/old.bin\r\n# <<< gat <<<\r\n";
     std::fs::write(&exclude, format!("before\r\n{legacy}after")).unwrap();
 
+    let inspected = || {
+        let output = gat(dir, &["system", "inspect", "git"]);
+        assert_ok(&output, "gat system inspect git");
+        stdout(&output).contains("legacy block")
+    };
+    assert!(inspected());
     let clean = || {
         let output = gat(dir, &["system", "clean", "git"]);
         assert_ok(&output, "gat system clean git");
@@ -199,6 +342,7 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     };
     assert!(clean());
     assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
+    assert!(!inspected());
     assert!(!clean());
     assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
 
@@ -209,6 +353,11 @@ fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
     std::fs::write(&exclude, legacy).unwrap();
     assert!(clean());
     assert!(!exclude.exists());
+    assert!(!inspected());
+
+    // Git accepts patterns that are not UTF-8, so inspection must too.
+    std::fs::write(&exclude, [b"\xff\n", legacy.as_bytes()].concat()).unwrap();
+    assert!(inspected());
 }
 
 /// With `git.manage_gitignore` off, the Git domain reports that it has

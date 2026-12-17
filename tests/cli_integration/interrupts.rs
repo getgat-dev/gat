@@ -10,16 +10,18 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
     repo.write("asset.bin", "payload");
     assert_ok(&gat(repo.path(), &["add", "asset.bin"]), "add asset");
     commit_all(repo.path(), "asset");
-    // Pushes stop at HEAD without changing local content. Run the hook last,
-    // since its fixture deliberately removes the local object and worktree file.
-    for (args, signal, code, hook) in [
+    // Interrupt push both during initial readiness and during the HEAD probe.
+    // Sync and the hook need a missing local object.
+    for (args, signal, code, interrupt_readiness) in [
+        (vec!["push"], "-INT", 130, true),
         (vec!["push"], "-INT", 130, false),
         (vec!["push"], "-TERM", 143, false),
+        (vec!["sync", "--fetch"], "-INT", 130, false),
         (
             vec!["hook", "post-checkout", "", "", "1"],
             "-INT",
             130,
-            true,
+            false,
         ),
     ] {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -32,10 +34,16 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             .append_pair("region", "fixture")
             .append_pair("skip_signature", "true");
         repo.write("gat.yaml", format!("remotes:\n  default: origin\n  origin:\n    url: '{url}'\nsync:\n  auto_fetch: true\n"));
-        if hook {
-            // Force the hook's fetch to need bytes, not just cached metadata.
+        let sync = args[0] == "sync";
+        let hook = args[0] == "hook";
+        if sync {
+            // The first pass restores local.bin before fetching asset.bin.
+            // Leave asset.bin missing for the hook as well.
             std::fs::remove_dir_all(repo.path().join(".gat/objects")).unwrap();
             std::fs::remove_file(repo.path().join("asset.bin")).unwrap();
+            repo.write("local.bin", "cached");
+            assert_ok(&gat(repo.path(), &["add", "local.bin"]), "add cached file");
+            std::fs::remove_file(repo.path().join("local.bin")).unwrap();
         }
         let (ready, request) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -51,9 +59,7 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
                     headers.push(byte[0]);
                 }
                 let headers = String::from_utf8(headers).unwrap();
-                if headers.lines().next().unwrap().contains("list-type=2") {
-                    // Let the operation's readiness check succeed; the signal must
-                    // interrupt a transfer request, not merely remote setup.
+                if !interrupt_readiness && headers.lines().next().unwrap().contains("list-type=2") {
                     let body = "<ListBucketResult><Name>fixture</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
                     write!(
                         stream,
@@ -67,7 +73,9 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
                 // No response until the client cancels. EOF proves the command
                 // dropped this request; there is no sleep or timed failure trigger.
                 let mut byte = [0];
-                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+                // `read_exact` retries when a signal interrupts the read.
+                let end = stream.read_exact(&mut byte).unwrap_err();
+                assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof);
                 break;
             }
         });
@@ -78,12 +86,18 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         isolated_child_env(&mut command);
+        command.env("NO_PROXY", "127.0.0.1");
         let mut child = test_support::ChildGuard::spawn(command);
         let headers = request.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
-            headers.starts_with(if hook { "GET " } else { "HEAD " }),
+            headers.starts_with(if hook || sync || interrupt_readiness {
+                "GET "
+            } else {
+                "HEAD "
+            }),
             "{headers}"
         );
+        assert_eq!(headers.contains("list-type=2"), interrupt_readiness);
         assert!(
             Command::new("kill")
                 .args([signal, &child.id().to_string()])
@@ -93,7 +107,10 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         );
         server.join().unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(code));
-        if !hook {
+        if sync || hook {
+            assert!(!repo.path().join("asset.bin").exists());
+            assert_eq!(repo.read("local.bin"), "cached");
+        } else {
             assert_eq!(repo.read("asset.bin"), "payload");
         }
         let mut stdout = String::new();
@@ -112,8 +129,34 @@ fn interrupted_transfers_exit_with_signal_status_and_hooks_stay_quiet() {
         if hook {
             assert!(stderr.is_empty(), "{stderr}");
         } else {
-            assert!(stderr.contains("Interrupted"), "{stderr}");
+            assert_eq!(stderr.matches("Interrupted").count(), 1, "{stderr}");
+            assert_eq!(stderr.contains("restored 1 file"), sync, "{stderr}");
+            assert!(!stderr.contains("hint:"), "{stderr}");
         }
         assert!(!stderr.contains("complete"), "{stderr}");
     }
+}
+
+/// A pass that fails midway still says which files it had already restored.
+#[test]
+fn a_failed_sync_reports_the_files_it_restored_first() {
+    let repo = init_repo();
+    for path in ["a/one.bin", "a/two.bin", "z/last.bin"] {
+        repo.write(path, path);
+    }
+    assert_ok(&gat(repo.path(), &["add", "a", "z"]), "add files");
+    for path in ["a/one.bin", "a/two.bin", "z/last.bin"] {
+        std::fs::remove_file(repo.path().join(path)).unwrap();
+    }
+    std::fs::remove_file(repo.path().join(".gitignore")).unwrap();
+    std::fs::create_dir(repo.path().join(".gitignore")).unwrap();
+
+    let output = gat(repo.path(), &["sync"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(".gitignore is not a regular file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("restored 3 files"), "{stderr}");
 }

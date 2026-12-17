@@ -567,6 +567,24 @@ fn signing_error_kind(error: &opendal::Error) -> Option<reqsign_core::ErrorKind>
         .map(reqsign_core::Error::kind)
 }
 
+/// Classifies a failure to construct an operator. `OpenDAL` creates a file
+/// remote's root then and reports any failure as unexpected, with the I/O
+/// error only in the cause chain.
+fn classify_build_error(source: opendal::Error, scheme: RemoteScheme) -> RemoteError {
+    let denied = scheme == RemoteScheme::File
+        && std::iter::successors(std::error::Error::source(&source), |cause| cause.source())
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+    if denied {
+        RemoteError::PermissionDenied {
+            denial: RemoteAccessDenial::Refused,
+            source: RemoteBackendError(source),
+        }
+    } else {
+        classify_opendal_error(source)
+    }
+}
+
 /// Classifies a local file remote I/O failure by its [`std::io::ErrorKind`]
 /// alone, retaining it as the hidden source of the backend error.
 fn classify_file_io_error(source: std::io::Error, context: &'static str) -> RemoteError {
@@ -699,7 +717,7 @@ fn build_remote_with_request_budget(
     let (operator_url, directory_sync) = operator_uri(url, scheme)?;
     Operator::from_uri(operator_url.as_ref())
         .map(|op| with_gat_defaults(op, scheme, request_budget, options))
-        .map_err(classify_opendal_error)
+        .map_err(|source| classify_build_error(source, scheme))
         .and_then(|op| check_capability_contract(op, scheme))
         .map(|op| (op, directory_sync))
 }

@@ -7,9 +7,8 @@
 //!
 //! Candidates are the rules already in the block, one per configured mount
 //! and the rules a command proposes for what it just tracked, such as the
-//! glob a `gat add` was given. Nothing here knows which command is running. The configured
-//! `git.ignore_patterns` are pinned: always written, so a path they cover
-//! needs no candidate at all.
+//! glob a `gat add` was given. The configured `git.ignore_patterns` are
+//! pinned: always written, so a path they cover needs no candidate at all.
 //!
 //! The root is a directory like any other, only the outermost: a candidate
 //! for it covers all there is, so it alone remains.
@@ -24,6 +23,8 @@ use std::collections::HashMap;
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule, GitIgnoreScope};
 use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_io::{DesiredWalk, GitIgnoreMatcher};
+
+use super::Result;
 
 /// A candidate only Git's matcher can decide, for paths starting with
 /// `prefix`.
@@ -47,12 +48,14 @@ pub(super) struct Reconciliation<'a> {
     /// Candidates naming one path, by that path.
     named: HashMap<Cow<'a, str>, usize>,
     patterns: Vec<Pattern<'a>>,
-    /// Exact rules for the tracked paths no candidate covers.
+    /// Rules for the tracked paths no candidate covers.
     uncovered: Vec<GitIgnoreRule<'static>>,
+    /// Whether a new rule can cover more than its source path.
+    approximated: bool,
 }
 
 impl<'a> Reconciliation<'a> {
-    pub fn new(pinned: &[GitIgnorePattern], candidates: &'a [GitIgnoreRule<'a>]) -> Self {
+    fn new(pinned: &[GitIgnorePattern], candidates: &'a [GitIgnoreRule<'a>]) -> Self {
         let mut named = HashMap::with_capacity(candidates.len());
         let mut patterns = Vec::new();
         let mut root = None;
@@ -80,7 +83,30 @@ impl<'a> Reconciliation<'a> {
             named,
             patterns,
             uncovered: Vec::new(),
+            approximated: false,
         }
+    }
+
+    /// Settle the rules in a single walk, except when an uncovered path
+    /// needs a surrogate `?` for LF or NUL. Such a rule can make another
+    /// file's exact rule redundant, even one visited earlier. Apply the
+    /// same coverage policy now so the next sync sees a stable block.
+    pub fn reconcile(
+        pinned: &[GitIgnorePattern],
+        candidates: &'a [GitIgnoreRule<'a>],
+        walk: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
+    ) -> Result<Vec<GitIgnoreRule<'a>>> {
+        let mut pass = Self::new(pinned, candidates);
+        walk(&mut |path| Ok(pass.cover(path)))?;
+        let approximated = pass.approximated;
+        let mut rules = pass.finish();
+        if approximated {
+            let mut check = Reconciliation::new(pinned, &rules);
+            walk(&mut |path| Ok(check.cover(path)))?;
+            let mut used = check.used.into_iter();
+            rules.retain(|_| used.next().expect("one use flag per rule"));
+        }
+        Ok(rules)
     }
 
     /// Account for the tracked `path` with the broadest rule that covers
@@ -88,7 +114,7 @@ impl<'a> Reconciliation<'a> {
     /// pattern, else the outermost candidate naming a directory above it
     /// (the root first), else every candidate pattern matching it, else
     /// the candidate naming it, else a new rule of its own.
-    pub fn cover(&mut self, path: &GatPath) -> DesiredWalk {
+    fn cover(&mut self, path: &GatPath) -> DesiredWalk {
         let text = path.as_str();
         let pinned = self.pinned.as_ref();
         if let Some(ignored) = pinned.and_then(|pinned| pinned.ignored_at(text)) {
@@ -124,9 +150,11 @@ impl<'a> Reconciliation<'a> {
         if let Some(ignored) = outermost {
             return skip_below(path, ignored);
         }
-        match self.named.get(text) {
-            Some(&candidate) => self.used[candidate] = true,
-            None => self.uncovered.push(GitIgnoreRule::path(path)),
+        if let Some(&candidate) = self.named.get(text) {
+            self.used[candidate] = true;
+        } else {
+            self.approximated |= text.contains(['\n', '\0']);
+            self.uncovered.push(GitIgnoreRule::path(path));
         }
         DesiredWalk::Next
     }
@@ -134,16 +162,18 @@ impl<'a> Reconciliation<'a> {
     /// The reconciled rules, sorted and unique. Every rule ignores, so
     /// their order means nothing to Git; a canonical one keeps the block
     /// stable and its merges in Git small.
-    pub fn finish(self) -> Vec<GitIgnoreRule<'a>> {
-        let mut rules: Vec<_> = self
-            .candidates
-            .iter()
-            .zip(self.used)
-            .filter(|&(_, used)| used)
-            .map(|(rule, _)| rule.clone())
-            .chain(self.uncovered)
-            .collect();
-        // Two sorted runs, the kept rules and the new ones in walk order,
+    fn finish(self) -> Vec<GitIgnoreRule<'a>> {
+        // Reuse the fallback allocation, especially when rebuilding a
+        // missing block where every tracked path needed its own rule.
+        let mut rules: Vec<GitIgnoreRule<'a>> = self.uncovered;
+        rules.extend(
+            self.candidates
+                .iter()
+                .zip(self.used)
+                .filter(|&(_, used)| used)
+                .map(|(rule, _)| rule.borrowed()),
+        );
+        // Two sorted runs, the new rules in walk order and the kept ones,
         // which the stable sort merges instead of sorting afresh.
         rules.sort();
         rules.dedup();
@@ -187,22 +217,23 @@ mod tests {
             .iter()
             .map(|line| GitIgnoreRule::parse(line).unwrap())
             .collect();
-        let mut reconciliation = Reconciliation::new(&pinned, &candidates);
-        let mut skipped: Vec<GatPath> = Vec::new();
-        for path in tracked {
-            let path = GatPath::parse_canonical(path).unwrap();
-            if skipped.iter().any(|directory| path.is_or_under(directory)) {
-                continue;
+        Reconciliation::reconcile(&pinned, &candidates, |visit| {
+            let mut skipped: Vec<GatPath> = Vec::new();
+            for path in tracked {
+                let path = GatPath::parse_canonical(path).unwrap();
+                if skipped.iter().any(|directory| path.is_or_under(directory)) {
+                    continue;
+                }
+                if let DesiredWalk::SkipBelow(directory) = visit(&path)? {
+                    skipped.push(directory);
+                }
             }
-            if let DesiredWalk::SkipBelow(directory) = reconciliation.cover(&path) {
-                skipped.push(directory);
-            }
-        }
-        reconciliation
-            .finish()
-            .iter()
-            .map(|rule| rule.as_str().to_owned())
-            .collect()
+            Ok(())
+        })
+        .unwrap()
+        .iter()
+        .map(|rule| rule.as_str().to_owned())
+        .collect()
     }
 
     #[test]
@@ -314,6 +345,14 @@ mod tests {
         let first = reconcile(&["/data/*.bin", "/stale"], &tracked);
         let lines: Vec<&str> = first.iter().map(String::as_str).collect();
         assert_eq!(reconcile(&lines, &tracked), first);
+    }
+
+    #[test]
+    fn fallback_wildcards_absorb_redundant_rules_on_the_first_sync() {
+        for tracked in [["a\nb", "axb"], ["axb", "a\0b"], ["a\nb", "axb/nested"]] {
+            assert_eq!(reconcile(&[], &tracked), ["/a?b"]);
+            assert_eq!(reconcile(&["/a?b"], &tracked), ["/a?b"]);
+        }
     }
 
     #[test]

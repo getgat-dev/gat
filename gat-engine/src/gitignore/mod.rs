@@ -1,40 +1,73 @@
 //! Gat's managed block in the repository's root `.gitignore`: the rules
 //! that keep every Gat-tracked path out of Git.
 //!
-//! The block opens with a comment telling a reader that Gat owns it, then
-//! the configured `git.ignore_patterns`, verbatim, and continues with the rules [`Reconciliation`] settles on: every tracked path
-//! those patterns leave uncovered is covered by a rule, and no rule covers
-//! nothing. Sync and every mutation run that same reconciliation; a
-//! mutation only adds the rules it proposes for what it just tracked.
-//! Everything outside the block's marker lines belongs to the user.
+//! The block contains the configured `git.ignore_patterns`, then derived
+//! rules covering the remaining tracked paths. Sync and every mutation
+//! run the same [`Reconciliation`]. A mutation can also propose rules for
+//! the paths it just tracked. Text outside the block belongs to the user.
 //!
-//! The block closes by re-including what Gat itself commits, under a
-//! comment saying so, so that no line before them hides those files from Git: not a broad rule of the
-//! block, such as the root's `/*` that `gat add .` proposes, nor a line of
-//! the user's above it.
+//! The block closes by re-including Gat's own committed files, even if an
+//! earlier rule such as `/*` would hide them from Git.
 //!
 //! `git.manage_gitignore false` turns all of it off.
 
 use crate::repository::Repository as Repo;
 use gat_core::config::Config;
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule};
-use gat_core::lexical_path::GatPath;
 use gat_core::lock::Lock;
 use gat_core::managed_block::{self, BEGIN, END, Edit};
+use gat_core::newline::strip_terminator;
 use gat_io::{DesiredWalk, GitIgnoreObservation, GitIgnoreProof, LockStore, RepositoryLayout};
+use std::ops::Range;
 
 mod error;
 mod reconciliation;
 
 pub use error::GitIgnoreError;
+pub use error::GitIgnoreFailureKind;
 use error::Result;
 use reconciliation::Reconciliation;
 
 /// Opens every block: whose it is, and where a reader's own patterns go.
 const HEADER: &str =
     "# Managed by Gat: edits are overwritten. Configure git.ignore_patterns to add patterns.\n";
+/// A configured pattern can look exactly like a derived rule. Keep its
+/// provenance so unsetting it also removes it from the candidate set.
+const PATTERNS_BEGIN: &str = "# Patterns from git.ignore_patterns";
+const PATTERNS_END: &str = "# End of git.ignore_patterns";
 /// Introduces the lines closing every block.
 const KEEP_HEADER: &str = "# Keep Gat's own files in Git.\n";
+
+/// Read each complete configured section as a single comment, preserving
+/// its byte range for fragment cleanup. Never scan past another opening
+/// marker when looking for a missing end marker.
+fn block_lines(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let mut lines = text.split_inclusive('\n');
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let start = offset;
+        offset += line.len();
+        let text = strip_terminator(line);
+        if text == PATTERNS_BEGIN
+            && let Some(end) = lines
+                .clone()
+                .map(strip_terminator)
+                .take_while(|line| !matches!(*line, BEGIN | PATTERNS_BEGIN))
+                .position(|line| line == PATTERNS_END)
+        {
+            offset += lines.by_ref().take(end + 1).map(str::len).sum::<usize>();
+        }
+        Some((start..offset, text))
+    })
+}
+
+/// A line of a [`BlockConfig::fragments`] run.
+struct FragmentLine<'a> {
+    range: Range<usize>,
+    /// The rule on it; `None` for a line only Gat writes.
+    rule: Option<GitIgnoreRule<'a>>,
+}
 
 /// Whether a reconciliation changed `.gitignore`, and how many rules Gat
 /// now manages there, for a `uv sync`-style status line after a command.
@@ -44,8 +77,19 @@ pub struct GitIgnoreStatus {
     pub count: usize,
 }
 
+/// Maintenance has a validated lock in memory. Mutations can stream the
+/// desired paths from the store and propose rules for newly tracked paths.
+#[derive(Clone, Copy)]
+enum Tracked<'a> {
+    Lock(&'a Lock),
+    Mutation {
+        state: &'a gat_io::GitIgnoreState<'a>,
+        proposed: &'a [GitIgnoreRule<'a>],
+    },
+}
+
 /// What configuration contributes to the block: the pinned patterns and
-/// one rule per mount. Only this reads `git.manage_gitignore`.
+/// one rule per mount.
 struct BlockConfig<'cfg> {
     pinned: &'cfg [GitIgnorePattern],
     /// A mount owns everything below its target, so one rule covers it.
@@ -71,9 +115,9 @@ impl<'cfg> BlockConfig<'cfg> {
     /// (see [`gat_io::StateStore::desired_fingerprint`]).
     fn fingerprint(&self, desired_fingerprint: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gat-gitignore-v1\0");
+        hasher.update(b"gat-gitignore-v2\0");
         hasher.update(desired_fingerprint);
-        // Either text can contain NUL, so lengths frame both lists.
+        // Frame each entry and distinguish the pinned list from mounts.
         hasher.update(&(self.pinned.len() as u64).to_le_bytes());
         let texts = self
             .pinned
@@ -87,71 +131,257 @@ impl<'cfg> BlockConfig<'cfg> {
         *hasher.finalize().as_bytes()
     }
 
-    /// The block's body: [`HEADER`], the pinned patterns, verbatim and in
-    /// their order, then `rules`, then the lines keeping Gat's own committed files in
-    /// Git's sight whatever was written above them, in the block or before
-    /// it. With nothing to ignore there is no body, and so no block.
-    fn render(&self, rules: &[GitIgnoreRule<'_>]) -> String {
+    /// Render a new body only when the existing one needs to change.
+    /// An empty replacement removes the block.
+    fn replacement(&self, existing: Option<&str>, rules: &[GitIgnoreRule<'_>]) -> Option<String> {
         if self.pinned.is_empty() && rules.is_empty() {
-            return String::new();
+            return existing.map(|_| String::new());
         }
-        let mut body = String::from(HEADER);
-        for pattern in self.pinned {
-            // A configured comment must not become a block delimiter.
-            if matches!(pattern.as_str(), BEGIN | END) {
-                body.push_str("# ");
-            }
-            body.push_str(pattern.as_str());
-            body.push('\n');
+        let mut body = self.opening();
+        let closing = Self::closing();
+        if existing.is_some_and(|held| Self::holds(held, &body, &closing, rules)) {
+            return None;
         }
         for rule in rules {
             body.push_str(rule.as_str());
             body.push('\n');
         }
-        body.push_str(KEEP_HEADER);
+        body.push_str(&closing);
+        Some(body)
+    }
+
+    /// [`HEADER`], then the pinned patterns, verbatim and in their order.
+    fn opening(&self) -> String {
+        let mut lines = String::from(HEADER);
+        if self.pinned.is_empty() {
+            return lines;
+        }
+        lines.push_str(PATTERNS_BEGIN);
+        lines.push('\n');
+        for pattern in self.pinned {
+            // A configured comment must not become a block delimiter.
+            if matches!(
+                pattern.as_str(),
+                BEGIN | END | PATTERNS_BEGIN | PATTERNS_END
+            ) {
+                lines.push_str("# ");
+            }
+            lines.push_str(pattern.as_str());
+            lines.push('\n');
+        }
+        lines.push_str(PATTERNS_END);
+        lines.push('\n');
+        lines
+    }
+
+    /// The lines keeping Gat's own committed files in Git's sight whatever
+    /// was written above them, in the block or before it.
+    fn closing() -> String {
+        let mut lines = String::from(KEEP_HEADER);
         for name in RepositoryLayout::COMMITTED_ROOT_NAMES {
-            body.push_str("!/");
-            body.push_str(name);
-            body.push('\n');
+            lines.push_str("!/");
+            lines.push_str(name);
+            lines.push('\n');
             if name == RepositoryLayout::LOCK_NAME {
                 // Reopening the directory alone leaves shards subject to
                 // globs like /**/*.tsv.
-                body.push_str("!/");
-                body.push_str(name);
-                body.push_str("/**\n");
+                lines.push_str("!/");
+                lines.push_str(name);
+                lines.push_str("/**\n");
             }
         }
-        body
+        lines
+    }
+
+    /// The lines of unclosed Gat blocks ahead of the live one. A union merge
+    /// leaves such a fragment where both sides added their first block and
+    /// one also added a line above it: the closing lines the sides share are
+    /// merged into one. A fragment starts with the marker and [`HEADER`], and
+    /// ends at the first line that could not be in a block.
+    fn fragments(before: &str) -> Vec<FragmentLine<'_>> {
+        let mut found = Vec::new();
+        let mut lines = block_lines(before).peekable();
+        while let Some((range, text)) = lines.next() {
+            if text != BEGIN {
+                continue;
+            }
+            let Some((header, _)) = lines.next_if(|&(_, next)| next == HEADER.trim_end()) else {
+                continue;
+            };
+            found.push(FragmentLine {
+                range: range.start..header.end,
+                rule: None,
+            });
+            while let Some((range, text)) = lines.peek() {
+                let rule = GitIgnoreRule::parse(text);
+                if rule.is_none() && *text != PATTERNS_BEGIN {
+                    break;
+                }
+                found.push(FragmentLine {
+                    range: range.clone(),
+                    rule,
+                });
+                lines.next();
+            }
+            // A lost end marker can leave the closing lines intact. Stop
+            // there even if the user's next line looks like a derived rule.
+            for expected in Self::closing().lines() {
+                let Some((range, _)) = lines.next_if(|&(_, line)| line == expected) else {
+                    break;
+                };
+                found.push(FragmentLine { range, rule: None });
+            }
+        }
+        found
+    }
+
+    /// The derived lines of a block with the expected opening and closing.
+    fn derived_lines<'a>(
+        body: &'a str,
+        opening: &str,
+        closing: &str,
+    ) -> Option<std::str::Lines<'a>> {
+        let mut lines = body.lines();
+        (opening.lines().all(|line| lines.next() == Some(line))
+            && closing
+                .lines()
+                .rev()
+                .all(|line| lines.next_back() == Some(line)))
+        .then_some(lines)
+    }
+
+    /// Whether `body` already holds this configuration and exactly `rules`,
+    /// in any order. Their order means nothing to Git, and Git's union merge
+    /// does not keep it: rewriting a merged block only to sort it would leave
+    /// the working tree dirty after every merge and checkout.
+    fn holds(body: &str, opening: &str, closing: &str, rules: &[GitIgnoreRule<'_>]) -> bool {
+        let Some(lines) = Self::derived_lines(body, opening, closing) else {
+            return false;
+        };
+        let expected = rules.iter().map(GitIgnoreRule::as_str);
+        if lines.clone().eq(expected.clone()) {
+            return true;
+        }
+        // A sorted, unique block that differs is already known stale.
+        // Only a possible union merge needs an unordered comparison.
+        if lines.clone().is_sorted_by(|a, b| a < b) {
+            return false;
+        }
+        let mut held: Vec<_> = lines.collect();
+        held.sort_unstable();
+        held.dedup();
+        held.into_iter().eq(expected)
+    }
+
+    /// A validated lock cannot name both a file and its descendants. If
+    /// every line is its corresponding file's exact rule, none can subsume
+    /// another. Compare one line at a time, or write a missing block directly.
+    /// Any mismatch leaves the existing rules to full reconciliation.
+    fn exact_block(existing: &str, body: Option<&str>, lock: &Lock) -> Option<Edit> {
+        let (last, rest) = lock.entries.split_last()?;
+        let closing = Self::closing();
+        if let Some(body) = body {
+            let mut lines = Self::derived_lines(body, HEADER, &closing)?;
+            let mut scratch = String::new();
+            let mut matches = |entry: &gat_core::lock::Entry, line: &str| {
+                scratch.clear();
+                (GitIgnoreRule::append_exact_path(&mut scratch, &entry.path)? == line).then_some(())
+            };
+            // Catch a changed tail before comparing a long common prefix.
+            matches(last, lines.next_back()?)?;
+            for entry in rest {
+                matches(entry, lines.next()?)?;
+            }
+            return lines.next().is_none().then_some(Edit::Unchanged);
+        }
+
+        let mut out = String::from(HEADER);
+        let mut previous = None;
+        for entry in &lock.entries {
+            let start = out.len();
+            GitIgnoreRule::append_exact_path(&mut out, &entry.path)?;
+            // Shard order and Git escaping can both disturb rule order.
+            if let Some(range) = previous
+                && out[range] >= out[start..]
+            {
+                return None;
+            }
+            previous = Some(start..out.len());
+            out.push('\n');
+        }
+        out.push_str(&closing);
+        Some(managed_block::converge(existing, &out))
     }
 
     /// The edit that reconciles the block `existing` holds with the tracked
-    /// paths `walk_tracked` offers, and how many rules the block then has.
-    /// The candidates are the rules already in the block, one per
-    /// configured mount, and `proposed`.
-    fn reconcile(
-        &self,
-        existing: &str,
-        proposed: &[GitIgnoreRule],
-        walk_tracked: impl FnOnce(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
-    ) -> Result<(Edit, usize)> {
-        let candidates: Vec<_> = managed_block::extract_body(existing)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(GitIgnoreRule::parse)
+    /// paths and how many rules the block then has.
+    fn reconcile(&self, existing: &str, tracked: Tracked<'_>) -> Result<(Edit, usize)> {
+        let (before, body) = managed_block::split(existing);
+        let fragments = Self::fragments(before);
+        let proposed: &[GitIgnoreRule<'_>] = match tracked {
+            Tracked::Lock(lock) => {
+                if self.pinned.is_empty()
+                    && self.mounts.is_empty()
+                    && fragments.is_empty()
+                    && let Some(edit) = Self::exact_block(existing, body, lock)
+                {
+                    return Ok((edit, lock.entries.len()));
+                }
+                &[]
+            }
+            Tracked::Mutation { proposed, .. } => proposed,
+        };
+        let candidates: Vec<_> = block_lines(body.unwrap_or_default())
+            .filter_map(|(_, text)| GitIgnoreRule::parse(text))
+            .chain(
+                fragments
+                    .iter()
+                    .filter_map(|line| line.rule.as_ref())
+                    .map(GitIgnoreRule::borrowed),
+            )
             .chain(self.mounts.iter().map(GitIgnoreRule::borrowed))
             .chain(proposed.iter().map(GitIgnoreRule::borrowed))
             .collect();
-        let mut reconciliation = Reconciliation::new(self.pinned, &candidates);
-        walk_tracked(&mut |path| Ok(reconciliation.cover(path)))?;
-        let rules = reconciliation.finish();
-        let edit = managed_block::converge(existing, &self.render(&rules));
+        let rules = Reconciliation::reconcile(self.pinned, &candidates, |visit| match tracked {
+            Tracked::Lock(lock) => DesiredWalk::over_lock(lock, visit),
+            Tracked::Mutation { state, .. } => state.walk_desired_paths(visit),
+        })?;
+        let replacement = self.replacement(body, &rules);
+        let apply = |text: &str| {
+            replacement
+                .as_deref()
+                .map_or(Edit::Unchanged, |body| managed_block::converge(text, body))
+        };
+        let edit = if fragments.is_empty() {
+            apply(existing)
+        } else {
+            // A rule the block does not take over may be the user's own line
+            // directly below the fragment, so it stays where it is.
+            let mut text = String::with_capacity(existing.len());
+            let mut copied = 0;
+            for line in &fragments {
+                if line
+                    .rule
+                    .as_ref()
+                    .is_none_or(|rule| rules.binary_search(rule).is_ok())
+                {
+                    text.push_str(&existing[copied..line.range.start]);
+                    copied = line.range.end;
+                }
+            }
+            text.push_str(&existing[copied..]);
+            match apply(&text) {
+                Edit::Unchanged if text.is_empty() => Edit::Remove,
+                Edit::Unchanged => Edit::Replace(text),
+                edit => edit,
+            }
+        };
         Ok((edit, self.pinned.len() + rules.len()))
     }
 
     /// What reconciling `existing` with `lock` would do, without doing it.
     fn preview(&self, existing: &str, lock: &Lock) -> Result<GitIgnoreStatus> {
-        let (edit, count) =
-            self.reconcile(existing, &[], |visit| DesiredWalk::over_lock(lock, visit))?;
+        let (edit, count) = self.reconcile(existing, Tracked::Lock(lock))?;
         Ok(GitIgnoreStatus {
             changed: edit != Edit::Unchanged,
             count,
@@ -171,9 +401,7 @@ pub fn reconcile(repo: &Repo) -> Result<Option<GitIgnoreStatus>> {
     // a refreshed mirror use [`reconcile_proven`], which streams the same
     // paths out of SQLite instead.
     let lock = LockStore::load_repository(repo.layout())?;
-    let (status, _) = publish(repo, &block, &[], None, |visit| {
-        DesiredWalk::over_lock(&lock, visit)
-    })?;
+    let (status, _) = publish(repo, &block, Tracked::Lock(&lock), None)?;
     Ok(Some(status))
 }
 
@@ -226,9 +454,12 @@ pub(crate) fn reconcile_proven(
     } else {
         None
     };
-    let (status, update) = publish(repo, &block, proposed, observed, |visit| {
-        state.walk_desired_paths::<GitIgnoreError>(visit)
-    })?;
+    let (status, update) = publish(
+        repo,
+        &block,
+        Tracked::Mutation { state, proposed },
+        observed,
+    )?;
     state.record_gitignore_output(expected, status.count, update)?;
     Ok(Some(status))
 }
@@ -244,12 +475,11 @@ pub(crate) fn reconcile_proven(
 fn publish(
     repo: &Repo,
     block: &BlockConfig<'_>,
-    proposed: &[GitIgnoreRule],
+    tracked: Tracked<'_>,
     observed: Option<GitIgnoreObservation>,
-    walk_tracked: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
 ) -> Result<(GitIgnoreStatus, gat_io::GitIgnoreUpdate)> {
     let (update, count) = gat_io::mutate_gitignore(repo.layout(), observed, |existing| {
-        block.reconcile(existing, proposed, &walk_tracked)
+        block.reconcile(existing, tracked)
     })?;
     let status = GitIgnoreStatus {
         changed: update.changed(),
@@ -260,7 +490,7 @@ fn publish(
 
 /// How the root `.gitignore` compares with the rules required by the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitInspect {
+pub enum GitIgnoreInspect {
     /// `git.manage_gitignore` is off.
     Unmanaged,
     Current,
@@ -271,30 +501,33 @@ pub enum GitInspect {
     UnableToDeriveExpected,
 }
 
-pub(crate) fn inspect(repo: &Repo) -> Result<GitInspect> {
+pub(crate) fn inspect(repo: &Repo) -> Result<GitIgnoreInspect> {
+    let cfg = repo.load_config().ok();
+    if unmanaged(cfg.as_ref()) {
+        return Ok(GitIgnoreInspect::Unmanaged);
+    }
     let existing = gat_io::read_gitignore(repo.layout())?.unwrap_or_default();
-    Ok(inspect_existing(repo, &existing))
+    Ok(match inspect_existing(repo, cfg.as_ref(), &existing) {
+        Some(status) if status.changed => GitIgnoreInspect::Stale,
+        Some(_) => GitIgnoreInspect::Current,
+        None if managed_block::extract_body(&existing).is_some() => {
+            GitIgnoreInspect::PresentButUnvalidated
+        }
+        None => GitIgnoreInspect::UnableToDeriveExpected,
+    })
 }
 
-fn inspect_existing(repo: &Repo, existing: &str) -> GitInspect {
-    let preview = || -> Result<Option<GitIgnoreStatus>> {
-        let cfg = repo.load_config().map_err(Box::new)?;
-        let Some(block) = BlockConfig::of(&cfg) else {
-            return Ok(None);
-        };
-        // Justified full read: see [`reconcile`].
-        let lock = LockStore::load_repository(repo.layout())?;
-        block.preview(existing, &lock).map(Some)
-    };
-    match preview() {
-        Ok(None) => GitInspect::Unmanaged,
-        Ok(Some(status)) if status.changed => GitInspect::Stale,
-        Ok(Some(_)) => GitInspect::Current,
-        Err(_) if managed_block::extract_body(existing).is_some() => {
-            GitInspect::PresentButUnvalidated
-        }
-        Err(_) => GitInspect::UnableToDeriveExpected,
-    }
+/// Only an explicit opt-out waives inspection. Invalid configuration
+/// leaves the block unvalidated and must never authorize cleanup.
+fn unmanaged(cfg: Option<&Config>) -> bool {
+    cfg.is_some_and(|cfg| !cfg.git.manage_gitignore())
+}
+
+fn inspect_existing(repo: &Repo, cfg: Option<&Config>, existing: &str) -> Option<GitIgnoreStatus> {
+    let block = BlockConfig::of(cfg?)?;
+    // Justified full read: see [`reconcile`].
+    let lock = LockStore::load_repository(repo.layout()).ok()?;
+    block.preview(existing, &lock).ok()
 }
 
 /// Outcome of cleaning the root `.gitignore` in this worktree.
@@ -309,20 +542,21 @@ pub enum GitIgnoreClean {
 
 /// Always validate the file generation being edited, including on retry.
 pub(crate) fn clean(repo: &Repo) -> Result<GitIgnoreClean> {
+    let cfg = repo.load_config().ok();
+    if unmanaged(cfg.as_ref()) {
+        return Ok(GitIgnoreClean::Unmanaged);
+    }
     let (_, outcome) = gat_io::mutate_gitignore(repo.layout(), None, |existing| -> Result<_> {
         if managed_block::extract_body(existing).is_none() {
             return Ok((Edit::Unchanged, GitIgnoreClean::Absent));
         }
-        Ok(match inspect_existing(repo, existing) {
-            GitInspect::Unmanaged => (Edit::Unchanged, GitIgnoreClean::Unmanaged),
-            GitInspect::Current => (Edit::Unchanged, GitIgnoreClean::Current),
-            GitInspect::Stale => (
+        Ok(match inspect_existing(repo, cfg.as_ref(), existing) {
+            Some(status) if status.changed => (
                 managed_block::converge(existing, ""),
                 GitIgnoreClean::RemovedStale,
             ),
-            GitInspect::PresentButUnvalidated | GitInspect::UnableToDeriveExpected => {
-                (Edit::Unchanged, GitIgnoreClean::PreservedUnvalidated)
-            }
+            Some(_) => (Edit::Unchanged, GitIgnoreClean::Current),
+            None => (Edit::Unchanged, GitIgnoreClean::PreservedUnvalidated),
         })
     })?;
     Ok(outcome)
@@ -333,6 +567,7 @@ mod tests {
     use super::*;
     use crate::test_harness::{git_repo, repository};
     use crate::workspace::sync::desired_index;
+    use gat_core::lexical_path::GatPath;
     use gat_io::StateStore;
     use gat_io::gitignore_test_support as hooks;
     use std::path::{Path, PathBuf};
@@ -392,6 +627,158 @@ mod tests {
         Some(body.strip_suffix(KEPT).expect("kept lines").to_owned())
     }
 
+    fn merged_block(rules: &str) -> String {
+        format!("{BEGIN}\n{HEADER}{rules}{KEPT}{END}\n")
+    }
+
+    #[test]
+    fn a_missing_block_sorts_rendered_rules_and_reconciles_surrogate_wildcards() {
+        for (paths, expected) in [
+            // A sharded lock can arrive out of path order.
+            (["z", "a"], "/a\n/z\n"),
+            // Escaping a literal '*' reverses these paths' lexical order.
+            (["a*", "a-"], "/a-\n/a\\*\n"),
+            // Git can only represent the line feed with a wildcard.
+            (["a\nb", "axb"], "/a?b\n"),
+            (["a\0b", "axb"], "/a?b\n"),
+            (["dir/a\r ", "dir/é[1]"], "/dir/a[\r]\\ \n/dir/é\\[1\\]\n"),
+        ] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let lock = lock_of(&paths);
+            let status = reconcile_lock(&repo, &lock).unwrap();
+            assert_eq!(status.count, expected.lines().count());
+            assert_eq!(block(tmp.path()).unwrap(), expected);
+            assert!(!preview_lock(&repo, &lock).changed);
+        }
+    }
+
+    #[test]
+    fn a_matching_prefix_does_not_hide_missing_stale_or_broader_rules() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["a", "data/file"]);
+        for (held, expected) in [
+            ("/a\n", "/a\n/data/file\n"),
+            ("/a\n/data/file\n/stale\n", "/a\n/data/file\n"),
+            ("/a\n/data\n", "/a\n/data\n"),
+            ("/a\n/data/*\n", "/a\n/data/*\n"),
+        ] {
+            std::fs::write(gitignore(tmp.path()), merged_block(held)).unwrap();
+            let status = reconcile_lock(&repo, &lock).unwrap();
+            assert_eq!(status.changed, held != expected);
+            assert_eq!(block(tmp.path()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_union_merged_block_in_another_order_is_left_alone() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["a.bin", "b.bin", "c.bin"]);
+        // Git can also repeat a rule both sides added.
+        let merged = merged_block("/c.bin\n/a.bin\n/b.bin\n/a.bin\n");
+        std::fs::write(gitignore(tmp.path()), &merged).unwrap();
+        assert!(!preview_lock(&repo, &lock).changed);
+        let status = reconcile_lock(&repo, &lock).unwrap();
+        assert_eq!((status.changed, status.count), (false, 3));
+        assert_eq!(
+            std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
+            merged
+        );
+
+        // A change that matters sorts the rules again.
+        reconcile_lock(&repo, &lock_of(&["a.bin", "c.bin"])).unwrap();
+        assert_eq!(block(tmp.path()).unwrap(), "/a.bin\n/c.bin\n");
+    }
+
+    #[test]
+    fn rules_after_the_kept_lines_are_not_left_alone() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        std::fs::write(
+            gitignore(tmp.path()),
+            format!("{BEGIN}\n{HEADER}{KEPT}/a.bin\n{END}\n"),
+        )
+        .unwrap();
+        assert!(reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap().changed);
+        assert_eq!(block(tmp.path()).unwrap(), "/a.bin\n");
+    }
+
+    #[test]
+    fn a_fragment_left_by_a_union_merge_joins_the_block() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let fragment = format!("{BEGIN}\n{HEADER}/b.bin\n/build\n");
+        for newline in ["\n", "\r\n"] {
+            let merged = format!("foo\n{fragment}*.log\n{}bar\n", merged_block("/a.bin\n"));
+            std::fs::write(gitignore(tmp.path()), merged.replace('\n', newline)).unwrap();
+            reconcile_lock(&repo, &lock_of(&["a.bin", "b.bin"])).unwrap();
+            // `/build` covers nothing tracked, so it may be the user's.
+            assert_eq!(
+                std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
+                format!(
+                    "foo\n/build\n*.log\n{}bar\n",
+                    merged_block("/a.bin\n/b.bin\n")
+                )
+                .replace('\n', newline)
+            );
+        }
+        assert!(!preview_lock(&repo, &lock_of(&["a.bin", "b.bin"])).changed);
+        reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
+        assert!(
+            !std::fs::read_to_string(gitignore(tmp.path()))
+                .unwrap()
+                .contains("b.bin")
+        );
+    }
+
+    #[test]
+    fn a_block_that_lost_its_end_marker_is_absorbed_whole() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        std::fs::write(
+            gitignore(tmp.path()),
+            format!("{BEGIN}\n{HEADER}/a.bin\n{KEPT}/a.bin\n*.log\n"),
+        )
+        .unwrap();
+        reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
+            format!("/a.bin\n*.log\n{}", merged_block("/a.bin\n"))
+        );
+    }
+
+    #[test]
+    fn a_cached_block_does_not_hide_a_new_merge_fragment() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["data/a.bin"]);
+        let mut store = store_with_lock(&repo, &lock);
+        reconcile_store(&repo, &mut store, &[]);
+
+        let previous = merged_block("/data/a.bin\n");
+        let merged = format!("{BEGIN}\n{HEADER}/data\n{previous}");
+        std::fs::write(gitignore(tmp.path()), merged).unwrap();
+        assert!(preview_lock(&repo, &lock).changed);
+        assert!(reconcile_store(&repo, &mut store, &[]).changed);
+        assert_eq!(block(tmp.path()).unwrap(), "/data\n");
+        assert!(!preview_lock(&repo, &lock).changed);
+    }
+
+    #[test]
+    fn a_marker_without_gats_header_stays_user_text() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let user = format!("{BEGIN}\n/mine\n");
+        std::fs::write(gitignore(tmp.path()), &user).unwrap();
+        reconcile_lock(&repo, &lock_of(&["mine"])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
+            format!("{user}{}", merged_block("/mine\n"))
+        );
+    }
+
     fn rule(line: &str) -> GitIgnoreRule<'_> {
         GitIgnoreRule::parse(line).unwrap()
     }
@@ -409,10 +796,7 @@ mod tests {
     fn reconcile_lock(repo: &Repo, lock: &Lock) -> Result<GitIgnoreStatus> {
         let cfg = repo.load_config().map_err(Box::new)?;
         let block = BlockConfig::of(&cfg).expect("managed");
-        let walk = |visit: &mut dyn FnMut(&GatPath) -> Result<DesiredWalk>| {
-            DesiredWalk::over_lock(lock, visit)
-        };
-        Ok(publish(repo, &block, &[], None, walk)?.0)
+        Ok(publish(repo, &block, Tracked::Lock(lock), None)?.0)
     }
 
     /// What reconciling the managed block with `lock` would do.
@@ -576,6 +960,15 @@ mod tests {
             std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
             user
         );
+
+        // An unmanaged file need not even be readable as UTF-8.
+        let path = gitignore(tmp.path());
+        std::fs::write(&path, [0xff]).unwrap();
+        let reads = hooks::content_read_count();
+        assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Unmanaged);
+        assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Unmanaged);
+        assert_eq!(hooks::content_read_count(), reads);
+        assert_eq!(std::fs::read(path).unwrap(), [0xff]);
     }
 
     #[test]
@@ -593,7 +986,9 @@ mod tests {
         assert_eq!(status.count, 4);
         assert_eq!(
             block(tmp.path()).unwrap(),
-            "*.safetensors\n/data/\n/unused/\n/other.bin\n"
+            format!(
+                "{PATTERNS_BEGIN}\n*.safetensors\n/data/\n/unused/\n{PATTERNS_END}\n/other.bin\n"
+            )
         );
     }
 
@@ -629,21 +1024,52 @@ mod tests {
 
         set_ignore_patterns(&repo, &["/data/"]);
         assert!(reconcile_store(&repo, &mut store, &[]).changed);
-        assert_eq!(block(tmp.path()).unwrap(), "/data/\n");
+        assert_eq!(
+            block(tmp.path()).unwrap(),
+            format!("{PATTERNS_BEGIN}\n/data/\n{PATTERNS_END}\n")
+        );
+
+        set_ignore_patterns(&repo, &[]);
+        assert!(reconcile_store(&repo, &mut store, &[]).changed);
+        assert_eq!(block(tmp.path()).unwrap(), "/data/a.bin\n");
+        assert!(!reconcile_store(&repo, &mut store, &[]).changed);
+    }
+
+    #[test]
+    fn obsolete_configured_patterns_in_a_merge_do_not_become_derived_rules() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["a.bin", "data/a.bin", "models/a.bin"]);
+        let old_patterns = format!("{PATTERNS_BEGIN}\n/data/\n*.tmp\n{PATTERNS_END}\n");
+        let fragment = format!("{BEGIN}\n{HEADER}{old_patterns}/models\n");
+        let complete = merged_block(&format!("{old_patterns}/a.bin\n"));
+        let merged = format!("{fragment}*.log\n{complete}").replace('\n', "\r\n");
+        let path = gitignore(tmp.path());
+        std::fs::write(&path, merged).unwrap();
+        assert!(reconcile_lock(&repo, &lock).unwrap().changed);
+        let body = merged_block("/a.bin\n/data/a.bin\n/models\n");
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("*.log\n{body}").replace('\n', "\r\n")
+        );
+        assert!(!preview_lock(&repo, &lock).changed);
     }
 
     #[test]
     fn configured_marker_comments_cannot_split_the_managed_block() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        set_ignore_patterns(&repo, &[END, BEGIN]);
+        set_ignore_patterns(&repo, &[END, BEGIN, PATTERNS_BEGIN, PATTERNS_END]);
 
         reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
 
         assert_eq!(
             block(tmp.path()).unwrap(),
-            format!("# {END}\n# {BEGIN}\n/a.bin\n")
+            format!(
+                "{PATTERNS_BEGIN}\n# {END}\n# {BEGIN}\n# {PATTERNS_BEGIN}\n# {PATTERNS_END}\n{PATTERNS_END}\n/a.bin\n"
+            )
         );
+        assert!(!preview_lock(&repo, &lock_of(&["a.bin"])).changed);
     }
 
     #[test]
@@ -671,11 +1097,11 @@ mod tests {
             format!("{END}\n*.user\n{BEGIN}\n"),
         ] {
             std::fs::write(&path, &user).unwrap();
-            assert_eq!(inspect(&repo).unwrap(), GitInspect::Current);
+            assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Current);
             assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
             reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
-            assert_eq!(inspect(&repo).unwrap(), GitInspect::Stale);
+            assert_eq!(inspect(&repo).unwrap(), GitIgnoreInspect::Stale);
             assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::RemovedStale);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
         }
@@ -712,13 +1138,19 @@ mod tests {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("gat.yaml"), "git: [").unwrap();
-        assert_eq!(inspect(&repo).unwrap(), GitInspect::UnableToDeriveExpected);
+        assert_eq!(
+            inspect(&repo).unwrap(),
+            GitIgnoreInspect::UnableToDeriveExpected
+        );
         assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::Absent);
 
         let path = gitignore(tmp.path());
         let original = format!("{BEGIN}\n/big.bin\n{END}\n");
         std::fs::write(&path, &original).unwrap();
-        assert_eq!(inspect(&repo).unwrap(), GitInspect::PresentButUnvalidated);
+        assert_eq!(
+            inspect(&repo).unwrap(),
+            GitIgnoreInspect::PresentButUnvalidated
+        );
         assert_eq!(clean(&repo).unwrap(), GitIgnoreClean::PreservedUnvalidated);
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
@@ -866,6 +1298,22 @@ mod tests {
             text,
             format!("{BEGIN}\n{HEADER}/a.bin\n/b.bin\n{KEPT}{END}\n# concurrent edit\n")
         );
+    }
+
+    #[test]
+    fn a_directory_rule_created_during_repair_survives_the_retry() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let lock = lock_of(&["data/a", "data/b"]);
+        hooks::set_before_revalidate(|path| {
+            std::fs::write(path, merged_block("/data\n")).unwrap();
+        });
+        let result = reconcile_lock(&repo, &lock);
+        hooks::clear_before_revalidate();
+
+        let status = result.unwrap();
+        assert_eq!((status.changed, status.count), (false, 1));
+        assert_eq!(block(tmp.path()).unwrap(), "/data\n");
     }
 
     #[test]

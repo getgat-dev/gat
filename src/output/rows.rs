@@ -1,75 +1,30 @@
-//! Presentation row/message models: `Message`/`MessageKind`/`ListRow`/`ListStatus` are
-//! how `output::render` composes a command's typed outcome into
-//! terminal-shaped rows. A command outcome must never carry rendered text
-//! or presentation-shaped rows
-//! itself -- only `output` constructs these, from already-typed domain
-//! facts.
+//! Presentation rows built by `output` from typed command outcomes.
 
 use super::layout::DetailMode;
 use crate::error::UserProblem;
 use crate::presentation::UserLine;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageKind {
-    Action,
-    Success,
-    Caution,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Message {
-    kind: MessageKind,
-    text: UserLine,
-}
-
-impl Message {
-    /// The general dynamic-composition constructor: `text` must already be
-    /// an approved [`UserLine`] (static authored prose, or explicit
-    /// fragment composition) -- never a bare `String`/`impl Display`, so
-    /// `Message::new(kind, err.to_string())` is a compile error.
-    pub(crate) const fn new(kind: MessageKind, text: UserLine) -> Self {
-        Self { kind, text }
-    }
-
-    /// Ergonomic static-text shortcut for the overwhelmingly common case
-    /// of a `&'static str` literal, equivalent to
-    /// `Message::new(kind, UserLine::authored(text))`.
-    pub(crate) fn authored(kind: MessageKind, text: &'static str) -> Self {
-        Self::new(kind, UserLine::authored(text))
-    }
-
-    pub(crate) const fn kind(&self) -> MessageKind {
-        self.kind
-    }
-
-    pub(crate) const fn line(&self) -> &UserLine {
-        &self.text
-    }
-}
-
-/// Semantic status for one row in a rendered list: each state
-/// maps to one short symbol and one semantic color, so meaning survives
-/// with color stripped -- the symbols alone must remain unambiguous.
+/// Semantic status for one list row. Each marker must be legible without color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListStatus {
-    /// → cyan: about to happen / in progress.
+    /// Unmarked inventory or policy exclusion with an explicit label.
+    Neutral,
+    /// About to happen or in progress.
     Pending,
-    /// ✓ green: a healthy/complete state.
+    /// A healthy or complete state.
     Success,
-    /// ! yellow: needs attention but is not a hard error.
+    /// A nonfatal problem that needs attention.
     Warning,
-    /// ✗ red: a hard error or invalid state.
+    /// A hard error or invalid state.
     Error,
-    /// A green: a newly added item.
+    /// A newly added item.
     Added,
-    /// M yellow: a changed item.
+    /// A changed item.
     Modified,
-    /// D red: a removed item.
+    /// A removed item.
     Deleted,
-    /// ! red: needs attention before proceeding.
+    /// A conflict that must be resolved before proceeding.
     Conflict,
-    /// . dim: intentionally not processed.
-    Skipped,
 }
 
 /// Approved row detail with an optional compact annotation. Problem summaries
@@ -102,13 +57,9 @@ impl RowDetail {
         &self.rendered
     }
 
-    /// Approved static row metadata: a `&'static str` literal compiled
-    /// into the binary, never a runtime `String`/`Display` result.
+    /// Static row metadata.
     pub(crate) fn authored(text: &'static str) -> Self {
-        Self {
-            annotation: None,
-            rendered: UserLine::authored(text),
-        }
+        Self::message(UserLine::authored(text))
     }
 
     /// Approved dynamic row metadata composed through
@@ -120,34 +71,24 @@ impl RowDetail {
         }
     }
 
-    /// Composes a `prefix`/`suffix` around `problem`'s summary (e.g.
-    /// `RowDetail::composed("disabled (", problem, ")")` renders as
-    /// `"disabled (<problem summary>)"`). `prefix` takes
-    /// `impl Into<UserLine>`, so a static authored literal and an
-    /// already-composed dynamic [`UserLine`] both work naturally.
-    /// `suffix` stays a `&'static str` literal since every call site's
-    /// suffix is static authored punctuation, not a value that ever
-    /// needs its own dynamic composition.
+    /// Wrap a problem's approved summary in context, preserving identity
+    /// boundaries for narrow displays.
     pub(crate) fn composed(
         prefix: impl Into<UserLine>,
         problem: UserProblem,
         suffix: &'static str,
     ) -> Self {
-        let prefix: UserLine = prefix.into();
-        Self {
-            annotation: None,
-            rendered: UserLine::compose([
-                prefix,
-                problem.summary_line().clone(),
-                UserLine::authored(suffix),
-            ]),
-        }
+        Self::message(UserLine::compose([
+            prefix.into(),
+            problem.into_summary_line(),
+            UserLine::authored(suffix),
+        ]))
     }
 }
 
 impl From<UserProblem> for RowDetail {
     fn from(problem: UserProblem) -> Self {
-        Self::message(problem.summary_line().clone())
+        Self::message(problem.into_summary_line())
     }
 }
 
@@ -206,17 +147,8 @@ impl ListRow {
 mod tests {
     use super::*;
 
-    /// Pins the narrowed shape of `Message`/`ListRow`'s presentation
-    /// constructors: `Message::authored` accepts a
-    /// bare `&'static str` literal, `Message::new` requires an already
-    /// composed `UserLine`, and `ListRow::new`/`with_metadata` require
-    /// the exact `UserLine`/`RowDetail` identifier types (reachable only
-    /// through an explicit constructor call, never implicitly through a
-    /// generic `impl Into<..>` bound on the constructor itself).
     #[test]
-    fn message_and_list_row_constructors_require_approved_presentation_types() {
-        let _ = Message::authored(MessageKind::Action, "static text");
-        let _ = Message::new(MessageKind::Action, UserLine::authored("static text"));
+    fn list_row_constructors_require_approved_presentation_types() {
         let _ = ListRow::new(ListStatus::Success, UserLine::identifier("path"));
         let _ = ListRow::with_metadata(
             ListStatus::Success,
@@ -309,14 +241,15 @@ mod tests {
         );
         let prefix = UserLine::compose([
             UserLine::authored("repair of object "),
-            UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m: "),
+            UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m"),
+            UserLine::authored(": "),
         ]);
         let detail = RowDetail::composed(prefix, problem, "");
         assert!(!detail.line().as_str().contains('\x1b'));
         assert!(!detail.line().as_str().contains(SENTINEL));
         assert_eq!(
             detail.line().as_str(),
-            "repair of object abc123 failed: \\u{1b}[31minjected\\u{1b}[0m: object corrupt"
+            r#"repair of object "abc123 failed: \u{1b}[31minjected\u{1b}[0m": object corrupt"#
         );
     }
 }

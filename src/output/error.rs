@@ -7,57 +7,44 @@
 //! technical source, so there is no way for third-party/OS/parser error
 //! text to reach this renderer even by mistake.
 
-use super::flow;
 use crate::error::Diagnostic;
-use crate::output::terminal::{self, ERROR};
+use crate::output::terminal;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use unicode_width::UnicodeWidthStr;
 
 /// Renders a diagnostic to borrowed stderr: a wrapped summary, optional detail,
 /// and hints. Stops on the first write failure without rendering another error.
 pub fn render(output: &mut Output<'_>, diagnostic: &Diagnostic) -> Result<(), WriteFailure> {
-    let width = output.prose_width(Stream::Stderr);
     let summary = summary_with_subject(diagnostic.summary_line(), diagnostic.subject_line());
-    for (index, line) in flow::lines("✗ error: ", "         ", &summary, width).enumerate() {
-        if index == 0 {
-            output.stderr(format_args!(
-                "{} {}{}{}",
-                terminal::red(ERROR),
-                terminal::bold_red("error:"),
-                terminal::body_gap(&line),
-                line.body
-            ))?;
-        } else {
-            output.stderr(format_args!("{line}"))?;
+    terminal::error_summary(
+        output,
+        summary.wrapping_words().map(|word| (word, word.width())),
+    )?;
+    details(output, diagnostic.detail_lines())?;
+    terminal::hints(output, Stream::Stderr, diagnostic.hint_lines())
+}
+
+pub(super) fn details(output: &mut Output<'_>, details: &[UserLine]) -> Result<(), WriteFailure> {
+    if !details.is_empty() {
+        output.section(Stream::Stderr);
+        for detail in details {
+            terminal::paragraph(output, Stream::Stderr, detail, 2)?;
         }
     }
-
-    if !diagnostic.detail_lines().is_empty() {
-        terminal::section(output, Stream::Stderr)?;
-        for detail in diagnostic.detail_lines() {
-            terminal::paragraph(
-                output,
-                Stream::Stderr,
-                detail,
-                2,
-                terminal::Emphasis::Normal,
-            )?;
-        }
-    }
-
-    terminal::hints(output, Stream::Stderr, diagnostic.hint_lines())?;
 
     Ok(())
 }
 
-/// Compose before placement: subjects stay atomic but can move to the next line.
+/// A colon introduces the subject, so summaries read as complete statements and
+/// never depend on it grammatically. Compose before placement: subjects stay
+/// atomic but can move to the next line.
 fn summary_with_subject(summary: &UserLine, subject: Option<&UserLine>) -> UserLine {
     match subject {
         Some(subject) => UserLine::compose([
             summary.clone(),
-            UserLine::authored(" `"),
-            subject.clone(),
-            UserLine::authored("`"),
+            UserLine::authored(": "),
+            subject.clone().inline(),
         ]),
         None => summary.clone(),
     }
@@ -102,6 +89,24 @@ mod tests {
     }
 
     #[test]
+    fn subjects_with_delimiters_use_one_unambiguous_pair_of_quotes() {
+        for (name, expected) in [
+            ("a`b", "\"a`b\""),
+            ("a`\"b", "\"a`\\\"b\""),
+            (" a ", "\" a \""),
+            ("a\nb", "\"a\\nb\""),
+            ("a b", "`a b`"),
+        ] {
+            let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Unknown remote")
+                .with_subject_for_test(name);
+            assert_eq!(
+                rendered_lines(&diagnostic),
+                [format!("error: Unknown remote: {expected}")]
+            );
+        }
+    }
+
+    #[test]
     fn subject_moves_to_a_continuation_line_before_exceeding_width() {
         let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Read failed")
             .with_subject_for_test("data/file.bin");
@@ -115,7 +120,7 @@ mod tests {
         render(&mut output, &diagnostic).unwrap();
         assert_eq!(
             crate::output::strip_ansi(&String::from_utf8(bytes).unwrap()),
-            "✗ error: Read failed\n         `data/file.bin`\n"
+            "✗ error: Read failed:\n         `data/file.bin`\n"
         );
     }
 

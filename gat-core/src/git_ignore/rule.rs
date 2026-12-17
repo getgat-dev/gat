@@ -13,7 +13,7 @@
 //! | `[^a]`                 | `[\^a]`              | Only `!` negates in Gat; Git also has `^`. |
 //! | `[[:alpha:]]`          | `[\[:alpha:]]`       | Git would read a POSIX class.              |
 //! | trailing space         | `\ `                 | Git strips unescaped trailing spaces.      |
-//! | line feed              | `?`                  | A line cannot hold one.                    |
+//! | line feed or NUL       | `?`                  | Git cannot read one in a rule.             |
 //! | `*`, `?`, `**`, `[!a]` | unchanged            | Same meaning in both.                      |
 //! | `data/**`, `**`        | `/data`, `/*`        | The directory's own rule; see below.       |
 //!
@@ -72,13 +72,38 @@ impl GitIgnoreRule<'static> {
         Self::named(path.as_str())
     }
 
+    /// Append the exact rule for `path` and return the appended slice.
+    /// If Git requires a wildcard for LF or NUL, leave `out` untouched
+    /// and return `None` so the caller can reconcile overlapping rules.
+    pub fn append_exact_path<'a>(out: &'a mut String, path: &GatPath) -> Option<&'a str> {
+        if path.as_str().contains(['\n', '\0']) {
+            return None;
+        }
+        let start = out.len();
+        Self::append_named(out, path.as_str());
+        Some(&out[start..])
+    }
+
     /// The rule ignoring the entry `name`, each character taken literally.
     fn named(name: &str) -> Self {
         let mut rule = String::with_capacity(name.len() + 1);
-        rule.push('/');
-        name.chars().for_each(|c| push_literal(&mut rule, c));
-        escape_trailing_spaces(&mut rule);
+        Self::append_named(&mut rule, name);
         Self(rule.into())
+    }
+
+    fn append_named(out: &mut String, name: &str) {
+        out.push('/');
+        // Only ASCII can need escaping. Copy the ordinary spans intact.
+        let mut start = 0;
+        for (i, byte) in name.bytes().enumerate() {
+            if let Some(escape) = literal_escape(char::from(byte)) {
+                out.push_str(&name[start..i]);
+                out.push_str(escape);
+                start = i + 1;
+            }
+        }
+        out.push_str(&name[start..]);
+        escape_trailing_spaces(out);
     }
 
     /// The rule ignoring every path `glob` selects. A glob for all there is
@@ -113,11 +138,30 @@ impl GitIgnoreRule<'static> {
 }
 
 impl<'a> GitIgnoreRule<'a> {
-    /// Reads one line of the managed block back. `None` for anything that
-    /// is not a rule Gat writes: a comment, a blank or an unanchored line.
+    /// Reads one line of the managed block back. Only anchored rules with
+    /// no terminator and no unescaped trailing spaces can be Gat's.
     #[must_use]
     pub fn parse(line: &'a str) -> Option<Self> {
-        (line.len() > 1 && line.starts_with('/')).then_some(Self(Cow::Borrowed(line)))
+        if line.len() <= 1
+            || !line.starts_with('/')
+            || line.contains(['\n', '\0'])
+            || line.ends_with('\r')
+        {
+            return None;
+        }
+        // Git strips unescaped trailing spaces. Treating such a line as an
+        // exact path could leave a tracked file ending in a space visible.
+        if let Some(prefix) = line.strip_suffix(' ')
+            && prefix
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count()
+                .is_multiple_of(2)
+        {
+            return None;
+        }
+        Some(Self(Cow::Borrowed(line)))
     }
 
     /// This rule without a copy of its text.
@@ -182,14 +226,25 @@ impl std::fmt::Display for GitIgnoreRule<'_> {
 
 /// Appends `c` so that Git matches it literally.
 fn push_literal(rule: &mut String, c: char) {
+    if let Some(escape) = literal_escape(c) {
+        rule.push_str(escape);
+    } else {
+        rule.push(c);
+    }
+}
+
+const fn literal_escape(c: char) -> Option<&'static str> {
     match c {
-        // No line can hold a line feed; `?` is the narrowest rule that
-        // covers one.
-        '\n' => rule.push('?'),
+        // A line feed starts another rule and a NUL truncates the line.
+        '\n' | '\0' => Some("?"),
         // Git would strip a carriage return that ends a line.
-        '\r' => rule.push_str("[\r]"),
-        '\\' | '*' | '?' | '[' | ']' => rule.extend(['\\', c]),
-        c => rule.push(c),
+        '\r' => Some("[\r]"),
+        '\\' => Some("\\\\"),
+        '*' => Some("\\*"),
+        '?' => Some("\\?"),
+        '[' => Some("\\["),
+        ']' => Some("\\]"),
+        _ => None,
     }
 }
 
@@ -206,7 +261,7 @@ fn push_class<'a>(rule: &mut String, rest: &'a str) -> &'a str {
     let first = rest.chars().next().map_or(0, char::len_utf8);
     let close = first + rest[first..].find(']').unwrap_or(rest.len() - first);
     let members = &rest[..close];
-    if members.contains('\n') {
+    if members.contains(['\n', '\0']) {
         rule.push('?');
     } else {
         rule.push('[');
@@ -267,7 +322,9 @@ mod tests {
             ("*.x ", "/*.x\\ "),
             ("*  ", "/*\\ \\ "),
             ("a\nb*", "/a?b*"),
+            ("a\0b*", "/a?b*"),
             ("[a\nb]", "/?"),
+            ("[a\0b]", "/?"),
             ("a\r*", "/a[\r]*"),
             ("#*", "/#*"),
             ("!*", "/!*"),
@@ -290,9 +347,20 @@ mod tests {
             ("x ", "/x\\ "),
             ("x  ", "/x\\ \\ "),
             ("a\nb", "/a?b"),
+            ("a\0b", "/a?b"),
             ("a\r", "/a[\r]"),
         ] {
             assert_eq!(GitIgnoreRule::path(&path(raw)).as_str(), rule, "{raw:?}");
+
+            let mut out = String::from("/previous\n");
+            let exact = GitIgnoreRule::append_exact_path(&mut out, &path(raw));
+            if raw.contains(['\n', '\0']) {
+                assert_eq!(exact, None);
+                assert_eq!(out, "/previous\n");
+            } else {
+                assert_eq!(exact, Some(rule));
+                assert_eq!(out, format!("/previous\n{rule}"));
+            }
         }
     }
 
@@ -353,10 +421,24 @@ mod tests {
     }
 
     #[test]
-    fn only_anchored_lines_parse_as_rules() {
-        for line in ["", "/", "# comment", "*.bin", "!/keep", " /x"] {
+    fn only_single_anchored_lines_with_escaped_trailing_spaces_parse_as_rules() {
+        for line in [
+            "",
+            "/",
+            "# comment",
+            "*.bin",
+            "!/keep",
+            " /x",
+            "/x\n!/y",
+            "/x\0y",
+            "/x\r",
+            "/x ",
+            "/x\\\\ ",
+        ] {
             assert_eq!(GitIgnoreRule::parse(line), None, "{line:?}");
         }
-        assert_eq!(GitIgnoreRule::parse("/x").unwrap().as_str(), "/x");
+        for line in ["/x", "/x[\r]", "/x\\ ", "/x\\ \\ "] {
+            assert_eq!(GitIgnoreRule::parse(line).unwrap().as_str(), line);
+        }
     }
 }

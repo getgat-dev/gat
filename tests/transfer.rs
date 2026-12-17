@@ -545,6 +545,11 @@ fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
 #[test]
 fn pull_rejects_a_stale_desired_revision_before_any_worktree_mutation() {
     common::enter_remote_runtime!();
+    assert_stale_pull(false);
+    assert_stale_pull(true);
+}
+
+fn assert_stale_pull(evict: bool) {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
@@ -557,6 +562,15 @@ fn pull_rejects_a_stale_desired_revision_before_any_worktree_mutation() {
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
+    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
+        .unwrap()
+        .entries[0]
+        .oid;
+    let root = cache_root(&repo);
+    if evict {
+        root.make_object_writable_for_test(&oid).unwrap();
+        std::fs::remove_file(root.object_path_for_test(&oid)).unwrap();
+    }
 
     // Captures this operation's desired-state revision now, before the
     // concurrent mutation below.
@@ -569,6 +583,22 @@ fn pull_rejects_a_stale_desired_revision_before_any_worktree_mutation() {
     add(&repo, &[PathBuf::from("second.bin")], &NoopProgress).unwrap();
 
     let err = pull_selected(desired_op, Selection::root(), None, None, &NoopProgress).unwrap_err();
+    assert!(root.object_path_for_test(&oid).exists());
+    let err = if evict {
+        let gat_command::SyncError::Partial { source, effects } = err else {
+            panic!("expected a completed download, got {err:?}");
+        };
+        assert_eq!(
+            effects,
+            gat_command::SyncChanges {
+                fetched: 1,
+                ..Default::default()
+            }
+        );
+        *source
+    } else {
+        err
+    };
     assert!(matches!(
         err,
         gat_command::SyncError::Reconciliation(ref sync)
@@ -998,7 +1028,9 @@ fn push_skips_entries_missing_from_local_cache_without_erroring() {
     assert_eq!(outcome.skipped[0].path, "big.bin");
     assert_eq!(
         outcome.skipped[0].reason,
-        gat_command::PushSkipReason::CacheMissing
+        gat_command::PushSkipReason::CacheMissing {
+            oid: gat_core::oid::Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+        }
     );
 
     // A missing-from-cache obligation still reaches a terminal outcome
@@ -1081,7 +1113,7 @@ fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
     assert_eq!(outcome.skipped.len(), 1);
     assert_eq!(
         outcome.skipped[0].reason,
-        gat_command::PushSkipReason::CacheCorrupt
+        gat_command::PushSkipReason::CacheCorrupt { oid }
     );
     // A corrupt-cache obligation still reaches a terminal outcome
     // (skipped) and must advance the `Pushing` position exactly once.
@@ -1090,6 +1122,86 @@ fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
         task.position, 1,
         "a skipped-corrupt obligation must still be counted as processed"
     );
+}
+
+/// The representative keeps the first path and route, but the same remote
+/// copy can be published through any eligible path, in either walk order.
+#[test]
+fn shared_remote_copies_can_be_pushed_via_non_mount_paths() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir(tmp.path().join("vendor")).unwrap();
+    let files = [
+        ("a.bin", "root-first"),
+        ("vendor/a.bin", "root-first"),
+        ("vendor/z.bin", "mount-first"),
+        // This sibling shares the mount's text prefix, but not its directory.
+        ("vendor0.bin", "mount-first"),
+    ];
+    for (path, content) in files {
+        std::fs::write(tmp.path().join(path), content).unwrap();
+    }
+    add(
+        &repo,
+        &files.map(|(path, _)| PathBuf::from(path)),
+        &NoopProgress,
+    )
+    .unwrap();
+    commit_all(tmp.path(), "shared objects");
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    let mut cfg = repo.load_config().unwrap();
+    cfg.mounts
+        .by_name
+        .insert("models".into(), mount_config("vendor"));
+    cfg.routes.by_name.insert(
+        "models".into(),
+        RouteConfig {
+            path: gp("vendor"),
+            remote: "origin".into(),
+        },
+    );
+    repo.write_config_fixture(&cfg).unwrap();
+
+    for history in [None, Some(rev_history_selection("HEAD"))] {
+        let before = gat_engine::test_support::transfer_admissions();
+        let status = gat_command::remote_status(
+            &repo,
+            gat_command::TransferRequest {
+                history,
+                ..Default::default()
+            },
+            &NoopProgress,
+        )
+        .unwrap();
+        assert_eq!(gat_engine::test_support::transfer_admissions() - before, 2);
+        assert_eq!(status.checked, 2);
+        assert_eq!(status.missing.len(), 2);
+        assert_eq!(status.missing[0].object.representative_path, "a.bin");
+        assert_eq!(status.missing[0].route, None);
+        assert_eq!(status.missing[1].object.representative_path, "vendor/z.bin");
+        assert_eq!(status.missing[1].route, Some("models".into()));
+        assert!(status.missing.iter().all(|copy| !copy.requires_mount_scope));
+    }
+
+    let outcome = push_with_history(
+        &repo,
+        &Selection::root(),
+        None,
+        &rev_history_selection("HEAD"),
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(outcome.destinations["origin"].uploaded, 2);
+    assert_eq!(outcome.excluded_mounts.len(), 1);
+    assert_eq!(outcome.excluded_mounts["models"].entries, 2);
+    assert!(outcome.skipped.is_empty());
 }
 
 #[test]
@@ -1143,15 +1255,25 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     );
     repo.write_config_fixture(&cfg).unwrap();
 
+    let status = gat_command::remote_status(
+        &repo,
+        gat_command::TransferRequest::default(),
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(status.checked, 2);
+    assert_eq!(status.missing.len(), 2);
+    assert!(!status.missing[0].requires_mount_scope);
+    assert!(status.missing[1].requires_mount_scope);
     let broad = push(&repo, None, None, &NoopProgress).unwrap();
     assert_eq!(broad.total, 1);
-    assert_eq!(broad.skipped.len(), 1);
-    assert_eq!(broad.skipped[0].path, "vendor/models/model.bin");
+    assert!(broad.skipped.is_empty());
+    assert_eq!(broad.excluded_mounts.len(), 1);
     assert_eq!(
-        broad.skipped[0].reason,
-        gat_command::PushSkipReason::MountOwned {
-            owner_name: "models".into(),
-            owner_target: gp("vendor/models"),
+        broad.excluded_mounts["models"],
+        gat_command::MountExclusion {
+            target: gp("vendor/models"),
+            entries: 1,
         }
     );
     assert!(
@@ -1185,11 +1307,8 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     )
     .unwrap();
     assert_eq!(configured.total, 0);
-    assert_eq!(configured.skipped.len(), 1);
-    assert!(matches!(
-        configured.skipped[0].reason,
-        gat_command::PushSkipReason::MountOwned { .. }
-    ));
+    assert!(configured.skipped.is_empty());
+    assert_eq!(configured.excluded_mounts, broad.excluded_mounts);
     assert!(
         !backup_dir
             .path()
@@ -1198,9 +1317,23 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     );
 
     let selection = scoped_selection(Path::new("vendor/models"));
+    for (scope, requires_mount_scope) in [(None, true), (Some(selection.clone()), false)] {
+        let status = gat_command::remote_status(
+            &repo,
+            gat_command::TransferRequest {
+                selection: scope,
+                ..Default::default()
+            },
+            &NoopProgress,
+        )
+        .unwrap();
+        assert_eq!(status.missing.len(), 1);
+        assert_eq!(status.missing[0].requires_mount_scope, requires_mount_scope);
+    }
     let explicit = push(&repo, Some(&selection), None, &NoopProgress).unwrap();
     assert_eq!(explicit.total, 1);
     assert!(explicit.skipped.is_empty());
+    assert!(explicit.excluded_mounts.is_empty());
     assert!(
         backup_dir
             .path()
@@ -1398,14 +1531,12 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"shared-bytes").unwrap();
-    std::fs::write(tmp.path().join("b.bin"), b"shared-bytes").unwrap();
-    add(
-        &repo,
-        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
-        &NoopProgress,
-    )
-    .unwrap();
+    // Both destinations recur after the same OID has reached the other one.
+    let paths = ["a.bin", "b.bin", "c.bin", "d.bin"].map(PathBuf::from);
+    for path in &paths {
+        std::fs::write(tmp.path().join(path), b"shared-bytes").unwrap();
+    }
+    add(&repo, &paths, &NoopProgress).unwrap();
 
     let origin_dir = tempfile::tempdir().unwrap();
     let backup_dir = tempfile::tempdir().unwrap();
@@ -1422,19 +1553,43 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
     )
     .unwrap();
     let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
+    for path in ["b.bin", "d.bin"] {
+        cfg.routes.by_name.insert(
+            path.into(),
+            RouteConfig {
+                path: gp(path),
+                remote: "backup".into(),
+            },
+        );
+    }
     repo.write_config_fixture(&cfg).unwrap();
 
     let progress = RecordingProgress::new();
     let outcome = push(&repo, None, None, &progress).unwrap();
 
     assert_eq!(outcome.total, 1, "one unique object");
+    assert!(outcome.is_complete());
+    assert_eq!(outcome.destinations.len(), 2);
+    for name in ["origin", "backup"] {
+        assert_eq!(
+            outcome.destinations[name],
+            gat_command::PushCounts {
+                uploaded: 1,
+                ..Default::default()
+            }
+        );
+    }
+    let repeat = push(&repo, None, None, &NoopProgress).unwrap();
+    assert_eq!(repeat.destinations.len(), 2);
+    for counts in repeat.destinations.values() {
+        assert_eq!(
+            *counts,
+            gat_command::PushCounts {
+                already_present: 1,
+                ..Default::default()
+            }
+        );
+    }
     let task = progress.only(ProgressOperation::Pushing);
     assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
     assert_eq!(task.position, 2, "one step per remote obligation");
@@ -2751,11 +2906,16 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
         let desired = DesiredOperation::acquire_with_limits(&repo, &progress, limits).unwrap();
         let outcome = push_selected(desired, None, &progress).unwrap();
         assert_eq!(outcome.total, 1);
+        assert!(!outcome.is_complete());
+        assert_eq!(outcome.destinations.len(), 2);
+        for counts in outcome.destinations.values() {
+            assert_eq!(counts.unpublished, 1);
+        }
         assert_eq!(
             outcome.skipped,
             [gat_command::PushSkip {
                 path: gp("first.bin"),
-                reason: gat_command::PushSkipReason::CacheMissing,
+                reason: gat_command::PushSkipReason::CacheMissing { oid },
             }]
         );
         assert_eq!(progress.only(ProgressOperation::Pushing).position, 2);
@@ -2803,8 +2963,8 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
         .unwrap();
     }
     let reason = |i: usize| match i {
-        2 | 7 => gat_command::PushSkipReason::CacheMissing,
-        _ => gat_command::PushSkipReason::CacheCorrupt,
+        2 | 7 => gat_command::PushSkipReason::CacheMissing { oid: oid_of(i) },
+        _ => gat_command::PushSkipReason::CacheCorrupt { oid: oid_of(i) },
     };
     let expected: Vec<_> = [2, 4, 7, 9]
         .into_iter()
@@ -2910,6 +3070,30 @@ fn push_and_fetch_report_the_earlier_of_a_walk_and_a_transfer_failure() {
             error.contains("m-unrouted.bin"),
             "fetch, limit {in_flight}: {error}"
         );
+    }
+}
+
+/// A transfer failure reports the uploads that completed before it, exactly
+/// as a walk failure does.
+#[test]
+fn a_failed_push_counts_the_uploads_that_completed() {
+    common::enter_remote_runtime!();
+    for in_flight in [1, 8] {
+        let fixture = common::precedence_repo(&["a-good.bin", "z-bad.bin"]);
+        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let push = || {
+            let desired =
+                DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                    .unwrap();
+            push_selected(desired, None, &NoopProgress).unwrap_err()
+        };
+        let gat_command::PushError::Partial { uploaded, source } = push() else {
+            panic!("expected a partial push, limit {in_flight}");
+        };
+        assert_eq!(uploaded.get(), 1, "limit {in_flight}");
+        assert!(source.to_string().contains("z-bad.bin"), "{source}");
+        // The copy now exists, so a repeat uploads nothing new.
+        assert!(!matches!(push(), gat_command::PushError::Partial { .. }));
     }
 }
 
@@ -3775,7 +3959,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
         .unwrap()
         .unwrap();
     let outcome = operation
-        .downloader(gat_engine::ProgressUpdates::new(repair_task.handle()))
+        .downloader(repair_task.handle())
         .download(gat_engine::ReceiveObject::new(oid, path, remote))
         .unwrap()
         .finish()

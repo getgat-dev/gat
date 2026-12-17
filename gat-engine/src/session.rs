@@ -53,9 +53,8 @@ impl Session {
     ) -> Self {
         let remote_executor =
             super::remote_executor::RemoteExecutor::with_cancellation(limits.remote, cancellation);
-        let request_budget = remote_executor.request_budget();
         Self {
-            remotes: RemoteSession::with_request_budget(request_budget, resolver, options),
+            remotes: RemoteSession::with_executor(remote_executor.clone(), resolver, options),
             remote_executor,
             limits,
             cache: CacheSession::default(),

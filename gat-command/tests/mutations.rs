@@ -316,7 +316,7 @@ fn directory_coverage_respects_component_boundaries_and_root() {
 }
 
 #[test]
-fn add_reports_ignored_entries_with_bounded_sorted_samples() {
+fn add_counts_ignored_entries_without_entering_pruned_directories() {
     let (tmp, repo) = repository();
     std::fs::write(tmp.path().join(".gatignore"), "*.bin\nblocked/\n").unwrap();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
@@ -340,14 +340,6 @@ fn add_reports_ignored_entries_with_bounded_sorted_samples() {
         .unwrap();
     assert_eq!(ignored.files, 20);
     assert_eq!(ignored.directories, 1);
-    assert_eq!(
-        ignored
-            .samples
-            .iter()
-            .map(gat_core::lexical_path::GatPath::as_str)
-            .collect::<Vec<_>>(),
-        ["00.bin", "01.bin", "02.bin"]
-    );
 }
 
 #[test]
@@ -507,6 +499,40 @@ fn add_repairs_external_cache_in_many_windows_after_state_loss() {
 }
 
 #[test]
+fn overlapping_add_selectors_process_each_file_once_but_count_exclusion_matches() {
+    let (tmp, repo) = repository();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    std::fs::write(tmp.path().join(".gatignore"), "ignored.bin\n").unwrap();
+    std::fs::write(tmp.path().join("data/ignored.bin"), b"ignored").unwrap();
+    let paths = vec![spec("data"), spec("data/*.bin")];
+    for bytes in ["first", "first", "changed"] {
+        std::fs::write(tmp.path().join("data/good.bin"), bytes).unwrap();
+        let result = add(
+            &repo,
+            AddRequest {
+                paths: paths.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.added_count, 1);
+        assert_eq!(result.exclusions.len(), 1);
+        assert_eq!(result.exclusions[0].files, 2);
+    }
+    let mut unmatched = paths;
+    unmatched.push(spec("data/*.csv"));
+    let error = add(
+        &repo,
+        AddRequest {
+            paths: unmatched,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AddError::NoMatch { pattern } if pattern == "data/*.csv"));
+}
+
+#[test]
 fn nonrecursive_unmatched_glob_is_not_blocked_by_an_ignored_subtree() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("blocked")).unwrap();
@@ -563,7 +589,6 @@ fn compatible_ignored_subtrees_still_explain_zero_adds() {
             .unwrap();
         assert_eq!(ignored.files, 0);
         assert_eq!(ignored.directories, 1);
-        assert_eq!(ignored.samples, vec![GatPath::normalize("da").unwrap()]);
     }
 }
 
@@ -615,7 +640,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
         let removed = remove(
             &repo,
             RemoveRequest {
-                paths: ["single", "branch/a", "branch", "*.log", "single", "absent"]
+                paths: ["single", "branch/a", "branch", "*.log", "single", "match.*"]
                     .iter()
                     .map(spec)
                     .collect(),

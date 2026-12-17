@@ -30,48 +30,66 @@ pub enum RouteRequest {
     },
 }
 
+/// The winning route definition and the availability of its destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteRecord {
     pub name: RouteName,
     pub path: GatPath,
     pub remote: RemoteName,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DefaultRemoteRoute {
-    Configured { remote: RemoteName },
-    Missing,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RouteDetails {
-    pub name: RouteName,
-    pub path: GatPath,
-    pub remote: RemoteName,
+    pub remote_defined: bool,
     pub scope: ConfigScope,
+}
+
+impl RouteRecord {
+    fn new(
+        layers: &crate::ConfigLayers,
+        name: &RouteName,
+        route: &RouteConfig,
+        scope: ConfigScope,
+    ) -> Self {
+        Self {
+            name: name.clone(),
+            path: route.path.clone(),
+            remote: route.remote.clone(),
+            remote_defined: remote_defined(layers, &route.remote),
+            scope,
+        }
+    }
+
+    pub(super) fn find(layers: &crate::ConfigLayers, name: &RouteName) -> Option<Self> {
+        let (route, scope) = super::resource::definition(layers, |c| c.routes.by_name.get(name))?;
+        Some(Self::new(layers, name, route, scope))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteOutcome {
     List {
         routes: Vec<RouteRecord>,
-        default_remote: DefaultRemoteRoute,
+        default_remote: Option<super::RemoteDefault>,
     },
     Added {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         path: GatPath,
         remote: RemoteName,
     },
     Updated {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         path: GatPath,
         remote: RemoteName,
+        changed: bool,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: RouteName,
         revealed: Option<ConfigScope>,
     },
-    Show(RouteDetails),
+    Show(RouteRecord),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,22 +126,11 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             let layers = repo.load_config_layers()?;
             let routes = super::resource::definitions(&layers, |c| &c.routes.by_name)
                 .into_iter()
-                .map(|(name, (route, _))| RouteRecord {
-                    name: name.clone(),
-                    path: route.path.clone(),
-                    remote: route.remote.clone(),
-                })
+                .map(|(name, (route, scope))| RouteRecord::new(&layers, name, route, scope))
                 .collect();
-            let default_remote =
-                match super::resource::definition(&layers, |c| c.remotes.default.as_ref()) {
-                    Some((remote, _)) => DefaultRemoteRoute::Configured {
-                        remote: remote.clone(),
-                    },
-                    None => DefaultRemoteRoute::Missing,
-                };
             Ok(RouteOutcome::List {
                 routes,
-                default_remote,
+                default_remote: super::RemoteDefault::effective(&layers),
             })
         }
         RouteRequest::Add {
@@ -157,7 +164,12 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 },
             );
             edit.commit(&layers, &cfg, scope)?;
-            Ok(RouteOutcome::Added { name, path, remote })
+            Ok(RouteOutcome::Added {
+                scope,
+                name,
+                path,
+                remote,
+            })
         }
         RouteRequest::Update {
             name,
@@ -190,8 +202,14 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
                 route.remote = remote;
             }
             let RouteConfig { path, remote } = route.clone();
-            edit.commit(&layers, &cfg, scope)?;
-            Ok(RouteOutcome::Updated { name, path, remote })
+            let changed = edit.commit(&layers, &cfg, scope)?;
+            Ok(RouteOutcome::Updated {
+                scope,
+                name,
+                path,
+                remote,
+                changed,
+            })
         }
         RouteRequest::Remove { name, scope } => {
             let edit = repo.begin_configuration_edit()?;
@@ -209,6 +227,7 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             }
             edit.commit(&layers, &cfg, scope)?;
             Ok(RouteOutcome::Removed {
+                scope,
                 revealed: super::resource::revealed_scope(&layers, scope, |c| {
                     c.routes.by_name.contains_key(&name)
                 }),
@@ -217,21 +236,19 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
         }
         RouteRequest::Show { name } => {
             let layers = repo.load_config_layers()?;
-            let (route, scope) =
-                super::resource::definition(&layers, |c| c.routes.by_name.get(&name))
-                    .ok_or_else(|| RouteError::NotFound { name: name.clone() })?;
-            Ok(RouteOutcome::Show(RouteDetails {
-                name,
-                path: route.path.clone(),
-                remote: route.remote.clone(),
-                scope,
-            }))
+            RouteRecord::find(&layers, &name)
+                .map(RouteOutcome::Show)
+                .ok_or(RouteError::NotFound { name })
         }
     }
 }
 
+fn remote_defined(layers: &crate::ConfigLayers, remote: &RemoteName) -> bool {
+    super::resource::definition(layers, |c| c.remotes.by_name.get(remote)).is_some()
+}
+
 fn validate_remote_exists(layers: &crate::ConfigLayers, remote: &RemoteName) -> Result<()> {
-    if super::resource::definition(layers, |c| c.remotes.by_name.get(remote)).is_some() {
+    if remote_defined(layers, remote) {
         Ok(())
     } else {
         Err(RouteError::UnknownRemote {

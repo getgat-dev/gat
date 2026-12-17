@@ -275,7 +275,7 @@ settings! {
         "Keep a managed block of rules in the root `.gitignore` that hides every Gat-tracked path from Git.",
         [ConfigDocValue::Boolean(false)];
     GitIgnorePatterns, ignore_patterns: Vec<GitIgnorePattern> => git.ignore_patterns, required(Vec::new()),
-        "Single-line, non-negated Git-ignore patterns Gat always writes into its managed `.gitignore` block.",
+        "Git ignore patterns Gat always writes into its managed `.gitignore` block. Each pattern must be a single line without a leading `!`.",
         [ConfigDocValue::List(&["*.safetensors", "/artifacts/**/*.bin"])];
     NetworkReadinessTimeout, readiness: TimeoutSeconds => network.readiness_timeout_seconds, required(const { TimeoutSeconds::checked_default(5) }),
         "Total budget in seconds for establishing remote readiness.",

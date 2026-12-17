@@ -27,6 +27,36 @@ fn lock_with(path: &str, byte: char) -> Lock {
 }
 
 #[test]
+fn git_maintenance_holds_the_repository_lock_until_publication() {
+    use gat_io::gitignore_test_support as hooks;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (temp, repo) = repository();
+    repo.publish_lock_fixture(&lock_with("data.bin", '1'))
+        .unwrap();
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(temp.path().join(".gat/state/sync.lock"))
+        .unwrap();
+    let publications = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&publications);
+    hooks::set_before_revalidate(move |_| {
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        observed.set(observed.get() + 1);
+    });
+    repo.maintenance().repair_git().unwrap();
+    repo.publish_lock_fixture(&lock_with("other.bin", '2'))
+        .unwrap();
+    repo.maintenance().clean_git().unwrap();
+    hooks::clear_before_revalidate();
+    assert_eq!(publications.get(), 2);
+}
+
+#[test]
 fn desired_operation_exposes_one_coherent_view_and_finishes_into_its_operation() {
     let (_temp, repo) = repository();
     repo.publish_lock_fixture(&lock_with("data.bin", '1'))

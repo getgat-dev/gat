@@ -23,7 +23,7 @@ pub struct Routing<'op> {
     pub remotes_catalog: &'op crate::RemoteCatalog,
 }
 pub use cache_source::TransferCacheSource;
-pub use download::{DownloadOutcome, Downloader};
+pub use download::{DownloadFailure, DownloadOutcome, Downloader};
 pub use presence::{RemotePresenceError, RemotePresenceObligation};
 pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Publisher};
 pub use receive::ReceiveObject;
@@ -179,10 +179,9 @@ pub mod test_support {
 /// Fixtures shared by the coordinators' unit tests.
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use crate::{ProgressUpdates, ResolvedRemote};
+    use crate::ResolvedRemote;
     use gat_core::config::{Config, RemoteConfig};
     use gat_core::name::RemoteName;
-    use gat_core::progress::{NoopProgress, ProgressOperation, ProgressReporter, ProgressSpec};
 
     /// A repository whose configured remotes are `remotes` (name, URL).
     pub(crate) fn repository(
@@ -211,11 +210,6 @@ pub(crate) mod fixtures {
         )
     }
 
-    pub(crate) fn updates() -> ProgressUpdates {
-        let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Fetching));
-        ProgressUpdates::new(task.handle())
-    }
-
     /// Stores `payloads` as objects of the file remote at `root`.
     pub(crate) fn remote_objects(
         root: &std::path::Path,
@@ -238,13 +232,12 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ProgressUpdates;
     use crate::{RemoteCatalog, RemoteIdentityError, ResolvedRemote};
     use gat_core::config::{RemoteConfig, RemotesConfig};
     use gat_core::lexical_path::GatPath;
     use gat_core::name::RemoteName;
     use gat_core::oid::Oid;
-    use gat_core::progress::{NoopProgress, ProgressOperation, ProgressReporter, ProgressSpec};
+    use gat_core::progress::{NoopProgress, ProgressHandle};
 
     #[test]
     fn atomic_cache_failures_preserve_the_io_classification() {
@@ -298,12 +291,7 @@ mod tests {
             let oid = Oid::from_bytes([u8::try_from(index).unwrap(); 32]);
             RepairObject::new(oid, path.clone(), objects[index], 1)
         });
-        let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
-        let results = repair(
-            &mut operation,
-            &objects,
-            &mut ProgressUpdates::new(task.handle()),
-        );
+        let results = repair(&mut operation, &objects, &ProgressHandle::default());
         assert_eq!(results.len(), objects.len());
         for (index, result) in results.into_iter().enumerate() {
             assert_eq!(
@@ -341,22 +329,22 @@ mod tests {
         let remote = ResolvedRemote::for_test(catalog.id_of(&name).unwrap());
         let oid = Oid::from_bytes([1; 32]);
         let path = GatPath::parse_canonical("data").unwrap();
-        let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
-        let progress = task.handle();
         let opens = crate::remote_session::test_support::remote_opens();
-        let updates = || ProgressUpdates::new(progress.clone());
 
         assert!(matches!(
             operation
-                .downloader(updates())
+                .downloader(ProgressHandle::default())
                 .download(ReceiveObject::new(oid, path.clone(), remote)),
-            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
+            Err(DownloadFailure {
+                downloaded: 0,
+                source: ReceiveError::Identity(RemoteIdentityError::ForeignOwner),
+            })
         ));
 
         let object = PublishObject::new(oid, path.clone(), remote);
         assert!(matches!(
             operation
-                .presence_check(updates())
+                .presence_check(ProgressHandle::default())
                 .check(object.clone(), &mut |_, _| panic!(
                     "foreign object reported"
                 )),
@@ -367,7 +355,7 @@ mod tests {
 
         assert!(matches!(
             operation
-                .publisher(updates())
+                .publisher(ProgressHandle::default())
                 .publish(object, &mut |_, _| panic!("foreign object retired")),
             Err(PublishError::Presence(RemotePresenceError::Identity(
                 RemoteIdentityError::ForeignOwner
@@ -379,7 +367,7 @@ mod tests {
             RepairObject::new(oid, path.clone(), remote, 1),
             RepairObject::new(second_oid, path, remote, 1),
         ];
-        let outcome = repair(&mut operation, &repairs, &mut updates());
+        let outcome = repair(&mut operation, &repairs, &ProgressHandle::default());
         assert_eq!(
             outcome.iter().map(|result| result.oid).collect::<Vec<_>>(),
             [oid, second_oid]

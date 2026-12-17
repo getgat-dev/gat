@@ -1,57 +1,83 @@
 //! Tracked-file reports: `add`, `rm`, `status`, `diff` and `ls-files`.
 
 use super::resource::resource_heading;
-use super::{no_changes_summary, render_scope_note, selection_scope_note};
-use crate::output::list::{render_paths, render_projected_rows};
+use super::{render_scope_note, selection_scope_note};
+use crate::output::layout::DetailMode;
+use crate::output::list::{render_paths, render_projected_rows, render_selected_rows};
 use crate::output::records::render_records;
 use crate::output::rows;
 use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
 use crate::output::{FileListing, Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
-use gat_command::{DiffOutcome, DiffTarget};
+use gat_command::{CachePresence, DiffOutcome, DiffTarget};
 
 pub(super) fn render_added(
     output: &mut Output<'_>,
     outcome: &gat_command::AddOutcome,
 ) -> Result<(), WriteFailure> {
-    ui::success_heading(
-        output,
-        Stream::Stdout,
-        &UserLine::authored("Added"),
-        &UserLine::counted(outcome.added_count, "file", "files"),
-    )?;
     let mut eligible = outcome
         .rows
         .iter()
         .filter(|row| row.file_count != Some(0))
         .peekable();
-    if eligible.peek().is_some() {
-        ui::section(output, Stream::Stdout)?;
-    }
-    render_projected_rows(output, eligible, Stream::Stdout, |row| {
-        let path = UserLine::gat_subpath(&row.path);
-        match row.file_count {
-            Some(count) => rows::ListRow::with_metadata(
-                rows::ListStatus::Added,
-                path,
-                RowDetail::message(UserLine::counted(count, "file", "files")),
-            ),
-            None => rows::ListRow::new(rows::ListStatus::Added, path),
-        }
-    })?;
-    let hints = add_hints(outcome);
-    ui::hints(output, Stream::Stdout, &hints)?;
-    ui::section(output, Stream::Stdout)?;
-    ui::list_footer(
+    // A single dot looks like an empty or truncated row. Say what it
+    // represents in the summary when the root was the only operand.
+    let root_only =
+        eligible.peek().is_some_and(|row| row.path.is_root()) && eligible.clone().nth(1).is_none();
+    ui::success_heading(
         output,
         Stream::Stdout,
-        &UserLine::counted(outcome.added_count, "file", "files"),
+        &UserLine::authored("Add"),
+        &UserLine::compose([
+            UserLine::authored("processed "),
+            UserLine::counted(outcome.added_count, "file", "files"),
+            UserLine::authored(if root_only {
+                " from the repository root"
+            } else {
+                ""
+            }),
+        ]),
     )?;
-    Ok(())
+    if root_only {
+        return ui::hints(output, Stream::Stdout, &add_hints(outcome));
+    }
+    if eligible.peek().is_some() {
+        output.section(Stream::Stdout);
+    }
+    let detail =
+        |row: &gat_command::AddedRow| row.file_count.filter(|count| *count < outcome.added_count);
+    let project = |row: &gat_command::AddedRow| {
+        let path = add_label(row);
+        match detail(row) {
+            Some(count) => rows::ListRow::with_metadata(
+                rows::ListStatus::Neutral,
+                path,
+                RowDetail::message(UserLine::counted(count, "file", "files").secondary()),
+            ),
+            None => rows::ListRow::new(rows::ListStatus::Neutral, path),
+        }
+    };
+    // Only directories have counts. Include the trailing slash without
+    // constructing a second copy of every directory label.
+    let aligned = |row: &gat_command::AddedRow| {
+        detail(row).map(|_| row.path.as_path().map_or(1, ui::path_width) + 1)
+    };
+    render_projected_rows(output, eligible, Stream::Stdout, aligned, project)?;
+    ui::hints(output, Stream::Stdout, &add_hints(outcome))
 }
 
-/// Optional explanations of selection behavior, shown before the final count.
+fn add_label(row: &gat_command::AddedRow) -> UserLine {
+    let path = UserLine::gat_subpath(&row.path);
+    if row.file_count.is_some() {
+        UserLine::compose([path, UserLine::authored("/")])
+    } else {
+        path
+    }
+}
+
+/// An excluded entry can match several selectors, even though each eligible
+/// file is processed once. Counts describe matches, not unique skipped paths.
 fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
     let mut hints = Vec::new();
     if outcome.added_count == 0 && outcome.exclusions.is_empty() {
@@ -66,7 +92,7 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
         if exclusion.files != 0 {
             hints.push(UserLine::compose([
                 UserLine::authored("Skipped "),
-                UserLine::counted(exclusion.files, "file", "files"),
+                UserLine::counted(exclusion.files, "file match", "file matches"),
                 UserLine::authored(" "),
                 UserLine::authored(reason),
                 UserLine::authored("."),
@@ -75,16 +101,23 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
         if exclusion.directories != 0 {
             hints.push(UserLine::compose([
                 UserLine::authored("Skipped "),
-                UserLine::counted(exclusion.directories, "directory", "directories"),
+                UserLine::counted(
+                    exclusion.directories,
+                    "directory match",
+                    "directory matches",
+                ),
                 UserLine::authored(" "),
                 UserLine::authored(reason),
-                UserLine::authored("; contents were not scanned (may contain glob matches)."),
+                UserLine::authored(". Contents were not scanned and may contain glob matches."),
             ]));
         }
         ignored |= exclusion.reason == gat_engine::AddExclusionReason::GatIgnore;
     }
     if ignored {
-        hints.push(UserLine::authored("Use --force to include ignored files."));
+        hints.push(UserLine::use_hint(
+            "--force",
+            " only if you intend to include all ignored files in this selection.",
+        ));
     }
     hints
 }
@@ -96,26 +129,27 @@ pub(super) fn render_removed(
     ui::success_heading(
         output,
         Stream::Stdout,
-        &UserLine::authored("Removed"),
+        &UserLine::authored("Untracked"),
         &UserLine::counted(outcome.paths.len(), "file", "files"),
     )?;
-    if !outcome.paths.is_empty() {
-        ui::section(output, Stream::Stdout)?;
-        render_paths(
-            output,
-            &outcome.paths,
-            outcome.paths.len(),
-            Stream::Stdout,
-            rows::ListStatus::Deleted,
-        )?;
-    }
-    ui::section(output, Stream::Stdout)?;
-    ui::list_footer(
+    ui::paragraph(
         output,
         Stream::Stdout,
-        &UserLine::counted(outcome.paths.len(), "file", "files"),
+        &UserLine::authored(if outcome.cached {
+            "Working files were left untouched."
+        } else {
+            "Removed any working copies that were present."
+        }),
+        2,
     )?;
-    Ok(())
+    output.section(Stream::Stdout);
+    render_paths(
+        output,
+        &outcome.paths,
+        outcome.paths.len(),
+        Stream::Stdout,
+        rows::ListStatus::Deleted,
+    )
 }
 
 pub(super) fn render_status(
@@ -136,79 +170,186 @@ pub(super) fn render_status(
             return ui::success_heading(
                 output,
                 Stream::Stdout,
-                &UserLine::authored("Gat lock"),
-                &UserLine::authored("no gat-tracked files"),
+                &UserLine::authored("gat.lock"),
+                &UserLine::authored("no tracked files"),
             );
         }
         gat_command::StatusOutcome::WorkingTree { scope, rows } => (*scope, rows),
     };
-    let mut changes = 0;
-    let mut missing = false;
-    for row in rows {
-        if !matches!(row.change, gat_command::StatusChange::Unchanged { .. }) {
-            changes += 1;
-        }
-        missing |= row.change.cache_presence() == Some(gat_command::CachePresence::Missing);
-    }
-    if changes > 0 {
-        ui::action_heading(
-            output,
-            Stream::Stdout,
-            &UserLine::authored("Gat lock"),
-            &UserLine::counted(changes, "change", "changes"),
-        )
+    let layout = output.layout(Stream::Stdout);
+    let selection = (layout.detail_mode() == DetailMode::Compact)
+        .then(|| layout.budget(rows.len()).take(rows.len()));
+    let StatusSummary {
+        changes,
+        missing,
+        preview,
+    } = summarize_status(rows, selection.as_ref().map_or(0, |s| s.visible));
+    let status = if missing > 0 {
+        rows::ListStatus::Warning
+    } else if changes > 0 {
+        rows::ListStatus::Pending
     } else {
-        ui::success_heading(
+        rows::ListStatus::Success
+    };
+    let mut summary = vec![
+        if changes > 0 {
+            UserLine::counted(changes, "change", "changes")
+        } else {
+            UserLine::authored("no changes")
+        },
+        UserLine::authored(" "),
+        UserLine::compose([
+            UserLine::authored("across "),
+            UserLine::counted(rows.len(), "file", "files"),
+        ])
+        .secondary(),
+    ];
+    if missing > 0 {
+        summary.extend([
+            UserLine::authored(", "),
+            UserLine::count(missing),
+            UserLine::authored(" uncached"),
+        ]);
+    }
+    ui::status_heading(
+        output,
+        Stream::Stdout,
+        status,
+        &UserLine::authored("gat.lock"),
+        &UserLine::compose(summary),
+    )?;
+    render_scope_note(output, Stream::Stdout, scope)?;
+    if !rows.is_empty() {
+        output.section(Stream::Stdout);
+    }
+    if let Some(selection) = selection {
+        render_selected_rows(
+            output,
+            preview.into_iter().map(|row| status_row(row).project()),
+            Stream::Stdout,
+            selection,
+        )?;
+    } else {
+        render_tracked_rows(output, rows.iter().map(status_row))?;
+    }
+    if missing > 0 {
+        // An explicit root selector may have overridden a configured default,
+        // even when the resulting scope covers the whole repository.
+        ui::hints(
             output,
             Stream::Stdout,
-            &UserLine::authored("Gat lock"),
-            &no_changes_summary(scope),
-        )
-    }?;
-    if !rows.is_empty() {
-        ui::section(output, Stream::Stdout)?;
+            &[UserLine::run_hint(
+                "gat fetch",
+                " from the same directory with the same selection options to retrieve missing cache objects.",
+            )],
+        )?;
     }
-    render_tracked_rows(output, rows.iter().map(status_row))?;
-    let mut hints: Vec<_> = selection_scope_note(scope).into_iter().collect();
-    if missing {
-        hints.push(UserLine::run_hint(
-            "gat fetch",
-            " to retrieve missing cache objects.",
-        ));
-    }
-    ui::hints(output, Stream::Stdout, &hints)?;
-    ui::section(output, Stream::Stdout)?;
-    ui::list_footer(output, Stream::Stdout, &changes_footer(changes, rows.len()))
+    Ok(())
 }
 
-fn changes_footer(changes: usize, files: usize) -> UserLine {
-    UserLine::compose([
-        UserLine::counted(changes, "change", "changes"),
-        UserLine::authored(" across "),
-        UserLine::counted(files, "file", "files"),
-    ])
+struct StatusSummary<'a> {
+    changes: usize,
+    missing: usize,
+    preview: Vec<&'a gat_command::StatusRow>,
+}
+
+/// Count the whole inventory once. Retain at most a preview of each priority
+/// in path order, and no extra rows at all for a full report.
+fn summarize_status(rows: &[gat_command::StatusRow], limit: usize) -> StatusSummary<'_> {
+    use gat_command::{CachePresence, StatusChange};
+
+    let mut changes = 0;
+    let mut missing = 0;
+    let mut first_uncached = None;
+    let mut preview = Vec::new();
+    let mut uncached = Vec::new();
+    for row in rows {
+        let absent = row.change.cache_presence() == Some(CachePresence::Missing);
+        if absent {
+            missing += 1;
+            first_uncached.get_or_insert(row);
+        }
+        if !matches!(row.change, StatusChange::Unchanged { .. }) {
+            changes += 1;
+            if preview.len() < limit {
+                preview.push(row);
+            }
+        } else if absent && uncached.len() < limit {
+            uncached.push(row);
+        }
+    }
+    // If ordinary inventory rows are needed, they must come from the
+    // first `limit` paths. Never scan the whole inventory again.
+    let ordinary = rows.iter().take(limit).filter(|row| {
+        matches!(
+            row.change,
+            StatusChange::Unchanged {
+                cache: CachePresence::Present,
+                ..
+            }
+        )
+    });
+    preview.extend(
+        uncached
+            .into_iter()
+            .chain(ordinary)
+            .take(limit - preview.len()),
+    );
+    // A long run of cached changes must not hide the warning's cause.
+    if let Some(first) = first_uncached
+        && !preview
+            .iter()
+            .any(|row| row.change.cache_presence() == Some(CachePresence::Missing))
+        && let Some(last) = preview.last_mut()
+    {
+        *last = first;
+    }
+    StatusSummary {
+        changes,
+        missing,
+        preview,
+    }
 }
 
 struct TrackedRow<'a> {
     path: &'a gat_core::lexical_path::GatPath,
     status: rows::ListStatus,
-    detail: &'static str,
+    detail: TrackedDetail,
     mount: Option<&'a gat_core::name::MountName>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackedDetail {
+    Change(&'static str),
+    Availability(Option<&'static str>, CachePresence),
+}
+
 impl TrackedRow<'_> {
-    const fn has_detail(&self) -> bool {
-        !self.detail.is_empty() || self.mount.is_some()
+    fn metadata(&self) -> UserLine {
+        let detail = match self.detail {
+            TrackedDetail::Change(label) => UserLine::authored(label),
+            TrackedDetail::Availability(change, presence) => {
+                let cache = match presence {
+                    CachePresence::Present => UserLine::authored("cached").secondary(),
+                    CachePresence::Missing => UserLine::authored("uncached"),
+                };
+                match change {
+                    Some(label) => UserLine::compose([
+                        UserLine::authored(label),
+                        UserLine::authored(", "),
+                        cache,
+                    ]),
+                    None => cache,
+                }
+            }
+        };
+        with_mount_metadata(detail, self.mount)
     }
 
     fn project(self) -> rows::ListRow {
         let path = UserLine::gat_path(self.path);
-        if self.has_detail() {
-            let metadata = with_mount_metadata(UserLine::authored(self.detail), self.mount);
-            rows::ListRow::with_metadata(self.status, path, RowDetail::message(metadata))
-        } else {
-            rows::ListRow::new(self.status, path)
-        }
+        let metadata = self.metadata();
+        rows::ListRow::with_metadata(self.status, path, RowDetail::message(metadata))
     }
 }
 
@@ -217,37 +358,42 @@ fn render_tracked_rows<'a>(
     rows: impl Iterator<Item = TrackedRow<'a>> + Clone,
 ) -> Result<(), WriteFailure> {
     if output.layout(Stream::Stdout).columns().is_some() {
-        return render_projected_rows(output, rows, Stream::Stdout, TrackedRow::project);
+        // Compact rows have no shared column to align.
+        return render_projected_rows(output, rows, Stream::Stdout, |_| None, TrackedRow::project);
     }
-    let aligned = rows
-        .clone()
-        .filter(TrackedRow::has_detail)
-        .map(|row| row.path);
-    for line in ui::full_path_lines(aligned, rows.map(TrackedRow::project)) {
-        output.line(Stream::Stdout, format_args!("{line}"))?;
+    let columns = ui::FullColumns::measure(rows.clone().map(|row| ui::path_width(row.path)));
+    // Adjacent paths often share the same mount and change. Keep one
+    // formatted detail, even for reports spanning many different mounts.
+    let mut previous = None;
+    for row in rows {
+        let key = (row.detail, row.mount);
+        let detail = match &previous {
+            Some((prior, detail)) if *prior == key => detail,
+            _ => &previous.insert((key, row.metadata())).1,
+        };
+        columns.path(output, Stream::Stdout, row.status, row.path, Some(detail))?;
     }
     Ok(())
 }
 
-fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
-    use gat_command::{CachePresence, StatusChange};
+const fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
+    use TrackedDetail::{Availability, Change};
+    use gat_command::StatusChange;
     use rows::ListStatus;
 
-    let cache_label = |cache| match cache {
-        CachePresence::Present => "cached",
-        CachePresence::Missing => "uncached",
-    };
     let (status, detail) = match row.change {
-        StatusChange::Added { cache, .. } => (
-            ListStatus::Added,
+        StatusChange::Added { cache, .. } => (ListStatus::Added, Availability(Some("new"), cache)),
+        StatusChange::Modified { cache, .. } => {
+            (ListStatus::Modified, Availability(Some("changed"), cache))
+        }
+        StatusChange::Unchanged { cache, .. } => (
             match cache {
-                CachePresence::Present => "new, cached",
-                CachePresence::Missing => "new, uncached",
+                CachePresence::Present => ListStatus::Neutral,
+                CachePresence::Missing => ListStatus::Warning,
             },
+            Availability(None, cache),
         ),
-        StatusChange::Modified { cache, .. } => (ListStatus::Modified, cache_label(cache)),
-        StatusChange::Unchanged { cache, .. } => (ListStatus::Success, cache_label(cache)),
-        StatusChange::Removed => (ListStatus::Deleted, ""),
+        StatusChange::Removed => (ListStatus::Deleted, Change("removed")),
     };
     TrackedRow {
         path: &row.path,
@@ -260,19 +406,11 @@ fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {
 fn with_mount_metadata(metadata: UserLine, mount: Option<&gat_core::name::MountName>) -> UserLine {
     match mount {
         None => metadata,
-        Some(name) => {
-            let prefix = if metadata.as_str().is_empty() {
-                "(mount "
-            } else {
-                " (mount "
-            };
-            UserLine::compose([
-                metadata,
-                UserLine::authored(prefix),
-                UserLine::identifier(name.as_str()),
-                UserLine::authored(")"),
-            ])
-        }
+        Some(name) => UserLine::compose([
+            metadata,
+            UserLine::authored(" "),
+            UserLine::with_identifier("(mount ", name.as_str(), ")").secondary(),
+        ]),
     }
 }
 
@@ -296,16 +434,22 @@ pub(super) fn render_diff(
         UserLine::identifier(diff_target_label(to)),
     ]);
     let Some(rows) = rows else {
-        ui::success_heading(output, Stream::Stdout, &label, &no_changes_summary(scope))?;
+        ui::success_heading(
+            output,
+            Stream::Stdout,
+            &label,
+            &UserLine::authored("no changes"),
+        )?;
         return render_scope_note(output, Stream::Stdout, scope);
     };
     ui::action_heading(
         output,
         Stream::Stdout,
         &label,
-        &UserLine::counted(rows.len(), "change", "changes"),
+        &UserLine::counted(rows.len(), "change", "changes").secondary(),
     )?;
-    ui::section(output, Stream::Stdout)?;
+    render_scope_note(output, Stream::Stdout, scope)?;
+    output.section(Stream::Stdout);
     render_tracked_rows(
         output,
         rows.iter().map(|row| {
@@ -313,17 +457,10 @@ pub(super) fn render_diff(
             TrackedRow {
                 path: &row.path,
                 status,
-                detail,
+                detail: TrackedDetail::Change(detail),
                 mount: row.mount.as_ref(),
             }
         }),
-    )?;
-    render_scope_note(output, Stream::Stdout, scope)?;
-    ui::section(output, Stream::Stdout)?;
-    ui::list_footer(
-        output,
-        Stream::Stdout,
-        &changes_footer(rows.len(), rows.len()),
     )
 }
 
@@ -360,17 +497,12 @@ pub(super) fn render_listed_files(
         }
     };
     let total = paths.total();
-    resource_heading(output, "Tracked files", UserLine::count(total))?;
-    if total > 0 {
-        ui::section(output, Stream::Stdout)?;
-        render_paths(
-            output,
-            paths.retained(),
-            total,
-            Stream::Stdout,
-            rows::ListStatus::Success,
-        )?;
-    }
+    let count = UserLine::count(total);
+    resource_heading(
+        output,
+        "Tracked files",
+        if total == 0 { count } else { count.secondary() },
+    )?;
     let mut hints = Vec::new();
     if total == 0 && scope != gat_command::SelectionScope::Unrestricted {
         hints.push(UserLine::authored(
@@ -379,12 +511,16 @@ pub(super) fn render_listed_files(
     }
     hints.extend(selection_scope_note(scope));
     ui::hints(output, Stream::Stdout, &hints)?;
-    ui::section(output, Stream::Stdout)?;
-    ui::list_footer(
-        output,
-        Stream::Stdout,
-        &UserLine::counted(total, "file", "files"),
-    )?;
+    if total > 0 {
+        output.section(Stream::Stdout);
+        render_paths(
+            output,
+            paths.retained(),
+            total,
+            Stream::Stdout,
+            rows::ListStatus::Neutral,
+        )?;
+    }
     Ok(())
 }
 
@@ -397,7 +533,7 @@ mod tests {
     use gat_core::lexical_path::GatPath;
 
     #[test]
-    fn ignored_selection_has_dim_hints_before_the_count_without_zero_or_sample_rows() {
+    fn ignored_selection_has_normal_contrast_guidance_without_zero_or_sample_rows() {
         let outcome = gat_command::AddOutcome {
             rows: vec![gat_command::AddedRow {
                 path: gat_core::lexical_path::GatSubpath::Path(
@@ -410,10 +546,6 @@ mod tests {
                 reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 1000,
                 directories: 0,
-                samples: vec![
-                    gat_core::lexical_path::GatPath::parse_canonical("small-files/file-000000.bin")
-                        .unwrap(),
-                ],
             }],
         };
         let mut stdout = Vec::new();
@@ -428,15 +560,16 @@ mod tests {
             .filter(|line| line.contains("hint:"))
             .collect();
         assert_eq!(hints.len(), 2);
-        assert!(hints.iter().all(|line| line.starts_with("\x1b[2mhint:")));
+        assert!(hints.iter().all(|line| line.starts_with("hint:")));
         assert_eq!(
             crate::output::strip_ansi(&styled),
-            "✓ Added: 0 files\n\nhint: Skipped 1000 files ignored by .gatignore.\nhint: Use --force to include ignored files.\n\n0 files\n"
+            "✓ Add: processed 0 files\n\nhint: Skipped 1000 file matches ignored by .gatignore.\n\
+             hint: Use `--force` only if you intend to include all ignored files in this selection.\n"
         );
     }
 
     #[test]
-    fn hints_summarize_exclusions_without_sample_paths() {
+    fn hints_summarize_exclusions() {
         let outcome = gat_command::AddOutcome {
             rows: Vec::new(),
             added_count: 0,
@@ -444,9 +577,6 @@ mod tests {
                 reason: gat_engine::AddExclusionReason::GatIgnore,
                 files: 9,
                 directories: 2,
-                samples: vec![
-                    gat_core::lexical_path::GatPath::parse_canonical("unsafe\x1b[31m.bin").unwrap(),
-                ],
             }],
         };
         let lines: Vec<_> = add_hints(&outcome)
@@ -454,13 +584,10 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(lines.iter().any(|line| {
-            line.contains("Skipped 2 directories ignored by .gatignore; contents were not scanned")
+            line.contains(
+                "Skipped 2 directory matches ignored by .gatignore. Contents were not scanned",
+            )
         }));
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.contains("samples") && !line.contains("unsafe"))
-        );
         assert!(
             lines
                 .iter()
@@ -485,7 +612,32 @@ mod tests {
     }
 
     #[test]
-    fn mutation_reports_keep_counts_last_and_omit_empty_row_sections() {
+    fn full_and_compact_add_align_counts_after_quoted_directory_names() {
+        let outcome = gat_command::AddOutcome {
+            rows: ["a", "日 "]
+                .map(|name| gat_command::AddedRow {
+                    path: gat_core::lexical_path::GatSubpath::parse_canonical(name).unwrap(),
+                    file_count: Some(1),
+                })
+                .into(),
+            added_count: 2,
+            exclusions: Vec::new(),
+        };
+        for full in [false, true] {
+            let layout = crate::output::OutputLayout::default().with_full_output(full);
+            let text = crate::output::rendered(Stream::Stdout, layout, |output| {
+                render_added(output, &outcome)
+            });
+            let plain = crate::output::strip_ansi(&text);
+            assert!(
+                plain.ends_with("   a/      1 file\n   \"日 \"/  1 file\n"),
+                "{plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_reports_count_once_and_distinguish_working_file_effects() {
         let path = GatPath::parse_canonical("data.bin").unwrap();
         for (outcome, expected) in [
             (
@@ -497,11 +649,45 @@ mod tests {
                     added_count: 1,
                     exclusions: Vec::new(),
                 }),
-                "✓ Added: 1 file\n\nA  data.bin\n\n1 file\n",
+                "✓ Add: processed 1 file\n\n   data.bin\n",
             ),
             (
-                Outcome::Removed(gat_command::RemoveOutcome { paths: vec![path] }),
-                "✓ Removed: 1 file\n\nD  data.bin\n\n1 file\n",
+                Outcome::Added(gat_command::AddOutcome {
+                    rows: vec![gat_command::AddedRow {
+                        path: gat_core::lexical_path::GatSubpath::Path(
+                            GatPath::parse_canonical("data").unwrap(),
+                        ),
+                        file_count: Some(24),
+                    }],
+                    added_count: 24,
+                    exclusions: Vec::new(),
+                }),
+                "✓ Add: processed 24 files\n\n   data/\n",
+            ),
+            (
+                Outcome::Added(gat_command::AddOutcome {
+                    rows: vec![gat_command::AddedRow {
+                        path: gat_core::lexical_path::GatSubpath::Root,
+                        file_count: Some(12),
+                    }],
+                    added_count: 12,
+                    exclusions: Vec::new(),
+                }),
+                "✓ Add: processed 12 files from the repository root\n",
+            ),
+            (
+                Outcome::Removed(gat_command::RemoveOutcome {
+                    paths: vec![path.clone()],
+                    cached: true,
+                }),
+                "✓ Untracked: 1 file\n  Working files were left untouched.\n\nD  data.bin\n",
+            ),
+            (
+                Outcome::Removed(gat_command::RemoveOutcome {
+                    paths: vec![path],
+                    cached: false,
+                }),
+                "✓ Untracked: 1 file\n  Removed any working copies that were present.\n\nD  data.bin\n",
             ),
             (
                 Outcome::Added(gat_command::AddOutcome {
@@ -509,11 +695,7 @@ mod tests {
                     added_count: 0,
                     exclusions: Vec::new(),
                 }),
-                "✓ Added: 0 files\n\nhint: No eligible files found.\n\n0 files\n",
-            ),
-            (
-                Outcome::Removed(gat_command::RemoveOutcome { paths: Vec::new() }),
-                "✓ Removed: 0 files\n\n0 files\n",
+                "✓ Add: processed 0 files\n\nhint: No eligible files found.\n",
             ),
         ] {
             let mut stdout = Vec::new();
@@ -527,44 +709,120 @@ mod tests {
         }
     }
 
+    fn status_text(
+        rows: Vec<gat_command::StatusRow>,
+        scope: gat_command::SelectionScope,
+        width: usize,
+        full: bool,
+    ) -> String {
+        let layout = crate::output::OutputLayout::bounded(width).with_full_output(full);
+        let outcome = gat_command::StatusOutcome::WorkingTree { scope, rows };
+        let styled = crate::output::rendered(Stream::Stdout, layout, |output| {
+            render_status(output, &outcome)
+        });
+        crate::output::strip_ansi(&styled)
+    }
+
     #[test]
-    fn hidden_status_rows_still_contribute_recovery_hints_and_totals() {
+    fn compact_status_prioritizes_changes_then_uncached_paths_and_full_keeps_path_order() {
+        use gat_command::{CachePresence, SelectionScope, StatusChange, StatusRow};
         let oid = gat_core::oid::Oid::from_bytes([0xaa; 32]);
-        let rows = (0..25)
-            .map(|index| gat_command::StatusRow {
-                path: GatPath::parse_canonical(&format!("file-{index:02}.bin")).unwrap(),
-                change: match index {
-                    22 => gat_command::StatusChange::Removed,
-                    23 => gat_command::StatusChange::Modified {
-                        oid,
-                        cache: gat_command::CachePresence::Present,
+        for total in [19, 20, 21, 24] {
+            let rows: Vec<_> = (0..total)
+                .map(|index| StatusRow {
+                    path: GatPath::parse_canonical(&format!("file-{index:02}.bin")).unwrap(),
+                    change: match total - index {
+                        1 => StatusChange::Added {
+                            oid,
+                            cache: CachePresence::Missing,
+                        },
+                        2 => StatusChange::Modified {
+                            oid,
+                            cache: CachePresence::Present,
+                        },
+                        3 => StatusChange::Removed,
+                        4 => StatusChange::Unchanged {
+                            oid,
+                            cache: CachePresence::Missing,
+                        },
+                        _ => StatusChange::Unchanged {
+                            oid,
+                            cache: CachePresence::Present,
+                        },
                     },
-                    24 => gat_command::StatusChange::Added {
-                        oid,
-                        cache: gat_command::CachePresence::Missing,
+                    mount: None,
+                })
+                .collect();
+            for full in [false, true] {
+                let text = status_text(rows.clone(), SelectionScope::Unrestricted, 100, full);
+                assert!(text.starts_with(&format!(
+                    "! gat.lock: 3 changes across {total} files, 2 uncached"
+                )));
+                let visible = if full || total <= 20 { total } else { 19 };
+                let order: Vec<_> = if full {
+                    (0..total).collect()
+                } else {
+                    (total - 3..total)
+                        .chain([total - 4])
+                        .chain(0..total - 4)
+                        .collect()
+                };
+                let files: Vec<_> = text.lines().filter(|line| line.contains(".bin")).collect();
+                assert_eq!(files.len(), visible);
+                for (line, index) in files.iter().zip(order) {
+                    assert!(line.contains(&format!("file-{index:02}.bin")), "{text}");
+                }
+                if total > visible {
+                    assert!(text.contains(&format!(
+                        "(... {} more rows, use -o to show all)",
+                        total - visible
+                    )));
+                } else {
+                    assert!(!text.contains("more rows"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_cached_changes_leave_room_for_the_uncached_path_and_scoped_recovery() {
+        use gat_command::{CachePresence, SelectionScope, StatusChange, StatusRow};
+        for scope in [
+            SelectionScope::Unrestricted,
+            SelectionScope::Configured,
+            SelectionScope::Explicit,
+        ] {
+            let rows = (0..24)
+                .map(|index| StatusRow {
+                    path: GatPath::parse_canonical(&format!("file-{index:02}.bin")).unwrap(),
+                    change: StatusChange::Added {
+                        oid: gat_core::oid::Oid::from_bytes([0xaa; 32]),
+                        cache: if index == 23 {
+                            CachePresence::Missing
+                        } else {
+                            CachePresence::Present
+                        },
                     },
-                    _ => gat_command::StatusChange::Unchanged {
-                        oid,
-                        cache: gat_command::CachePresence::Present,
-                    },
-                },
-                mount: None,
-            })
-            .collect();
-        let mut stdout = Vec::new();
-        render(
-            &mut Output::new(&mut stdout, &mut Vec::new()),
-            Outcome::Status(gat_command::StatusOutcome::WorkingTree {
-                scope: gat_command::SelectionScope::Unrestricted,
-                rows,
-            }),
-        )
-        .unwrap();
-        let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
-        assert!(text.contains("(... 6 more rows)"));
-        assert!(!text.contains("file-24.bin"));
-        assert_eq!(text.matches("Run `gat fetch`").count(), 1);
-        assert!(text.ends_with("3 changes across 25 files\n"));
+                    mount: None,
+                })
+                .collect();
+            let text = status_text(rows, scope, 100, false);
+            assert!(text.starts_with("! gat.lock: 24 changes across 24 files, 1 uncached"));
+            assert!(text.contains("A  file-23.bin  new, uncached"), "{text}");
+            assert!(!text.contains("file-18.bin"));
+            assert_eq!(text.matches(".bin").count(), 19);
+            assert!(text.contains("(... 5 more rows, use -o to show all)"));
+            assert_eq!(
+                text.matches(
+                    "Run `gat fetch` from the same directory with the same selection options"
+                )
+                .count(),
+                1
+            );
+            if scope != SelectionScope::Unrestricted {
+                assert!(text.find("hint:").unwrap() < text.find("file-00.bin").unwrap());
+            }
+        }
     }
 
     #[test]
@@ -594,9 +852,13 @@ mod tests {
         render_tracked_rows(&mut out, source.iter().map(status_row)).unwrap();
         let mut out = Output::new(&mut grouped, &mut stderr);
         out.set_full_output(true);
-        render_projected_rows(&mut out, source.iter(), Stream::Stdout, |row| {
-            status_row(row).project()
-        })
+        render_projected_rows(
+            &mut out,
+            source.iter(),
+            Stream::Stdout,
+            |row| Some(ui::path_width(&row.path)),
+            |row| status_row(row).project(),
+        )
         .unwrap();
         assert_eq!(streamed, grouped);
         let text = String::from_utf8(streamed).unwrap();
@@ -605,27 +867,29 @@ mod tests {
     }
 
     #[test]
-    fn cache_metadata_is_dimmed_on_unchanged_files() {
-        let outcome = Outcome::Status(gat_command::StatusOutcome::WorkingTree {
-            scope: gat_command::SelectionScope::Unrestricted,
-            rows: vec![gat_command::StatusRow {
-                path: GatPath::parse_canonical("data.bin").unwrap(),
-                change: gat_command::StatusChange::Unchanged {
-                    oid: gat_core::oid::Oid::from_bytes([0xaa; 32]),
-                    cache: gat_command::CachePresence::Missing,
-                },
-                mount: None,
-            }],
-        });
-        let mut stdout = Vec::new();
-        render(&mut Output::new(&mut stdout, &mut Vec::new()), outcome).unwrap();
-        let styled = String::from_utf8(stdout).unwrap();
-        let row = styled
-            .lines()
-            .find(|line| line.contains("data.bin"))
-            .unwrap();
-        assert!(row.contains("\x1b[2muncached"));
-        assert_eq!(crate::output::strip_ansi(row), "✓  data.bin  uncached");
+    fn uncached_files_have_a_warning_and_visible_cache_status_in_both_layouts() {
+        for width in [39, 40] {
+            let text = status_text(
+                vec![gat_command::StatusRow {
+                    path: GatPath::parse_canonical("data.bin").unwrap(),
+                    change: gat_command::StatusChange::Unchanged {
+                        oid: gat_core::oid::Oid::from_bytes([0xaa; 32]),
+                        cache: gat_command::CachePresence::Missing,
+                    },
+                    mount: None,
+                }],
+                gat_command::SelectionScope::Unrestricted,
+                width,
+                false,
+            );
+            assert!(
+                text.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("! data.bin uncached"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -660,7 +924,87 @@ mod tests {
     }
 
     #[test]
-    fn mount_metadata_follows_existing_status_details_and_is_dimmed() {
+    fn status_separates_cache_and_mount_context_from_changes_and_missing_content() {
+        use gat_command::{SelectionScope, StatusChange, StatusRow};
+        let oid = gat_core::oid::Oid::from_bytes([0; 32]);
+        for full in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(full);
+            let rows = [("a", CachePresence::Present), ("b", CachePresence::Missing)].map(
+                |(path, cache)| StatusRow {
+                    path: GatPath::parse_canonical(path).unwrap(),
+                    change: StatusChange::Modified { oid, cache },
+                    mount: Some("vendor".into()),
+                },
+            );
+            render_status(
+                &mut output,
+                &gat_command::StatusOutcome::WorkingTree {
+                    scope: SelectionScope::Explicit,
+                    rows: rows.into(),
+                },
+            )
+            .unwrap();
+            let text = String::from_utf8(stdout).unwrap();
+            let mount = ui::dim("(mount vendor)");
+            assert!(
+                text.contains(&format!(
+                    "2 changes {}, 1 uncached",
+                    ui::dim("across 2 files")
+                )),
+                "{text:?}"
+            );
+            assert!(text.contains(&format!("a  changed, {} {mount}", ui::dim("cached"))));
+            assert!(text.contains(&format!("b  changed, uncached {mount}")));
+            assert!(
+                text.lines()
+                    .filter(|line| line.starts_with("hint:"))
+                    .all(|line| !line.contains('\u{1b}'))
+            );
+        }
+    }
+
+    #[test]
+    fn full_status_distinguishes_adjacent_mounts_and_changes() {
+        use gat_command::{SelectionScope, StatusChange, StatusRow};
+        let rows = [
+            ("a/1", Some("a"), StatusChange::Removed),
+            ("a/2", Some("a"), StatusChange::Removed),
+            ("b/3", Some("b"), StatusChange::Removed),
+            (
+                "b/4",
+                Some("b"),
+                StatusChange::Modified {
+                    oid: gat_core::oid::Oid::from_bytes([0; 32]),
+                    cache: gat_command::CachePresence::Present,
+                },
+            ),
+            ("c/5", None, StatusChange::Removed),
+        ]
+        .into_iter()
+        .map(|(path, mount, change)| StatusRow {
+            path: GatPath::parse_canonical(path).unwrap(),
+            mount: mount.map(Into::into),
+            change,
+        })
+        .collect();
+        let text = status_text(rows, SelectionScope::Unrestricted, 80, true);
+        assert!(
+            text.ends_with(concat!(
+                "D  a/1  removed (mount a)\n",
+                "D  a/2  removed (mount a)\n",
+                "D  b/3  removed (mount b)\n",
+                "M  b/4  changed, cached (mount b)\n",
+                "D  c/5  removed\n",
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn mount_metadata_follows_existing_status_details() {
         let path = GatPath::parse_canonical("vendor/data.bin").unwrap();
         let oid = gat_core::oid::Oid::from_bytes([0xaa; 32]);
         for (change, expected) in [
@@ -683,9 +1027,9 @@ mod tests {
                     oid,
                     cache: gat_command::CachePresence::Present,
                 },
-                "cached (mount models)",
+                "changed, cached (mount models)",
             ),
-            (gat_command::StatusChange::Removed, "(mount models)"),
+            (gat_command::StatusChange::Removed, "removed (mount models)"),
         ] {
             let row = status_row(&gat_command::StatusRow {
                 path: path.clone(),
@@ -698,11 +1042,12 @@ mod tests {
                 &mut Output::new(&mut stdout, &mut Vec::new()),
                 std::iter::once(row),
                 Stream::Stdout,
+                |_| None,
                 |row| row,
             )
             .unwrap();
             let styled = String::from_utf8(stdout).unwrap();
-            assert!(styled.ends_with(&format!("{}\n", ui::dim(expected))));
+            assert!(crate::output::strip_ansi(&styled).ends_with(&format!("{expected}\n")));
         }
         assert_eq!(
             with_mount_metadata(UserLine::authored("new"), Some(&"models".into())).as_str(),

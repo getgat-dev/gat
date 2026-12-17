@@ -12,21 +12,20 @@ impl From<RemoteError> for Failure {
                 let diagnostic = remote_open_diagnostic(source.kind(), source.template());
                 Self::with_source(diagnostic, err)
             }
-            RemoteError::DefaultWouldDangle { name } => Self::expected(
+            RemoteError::DefaultWouldDangle { name, chosen_in } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
-                    "Removal would leave the default remote dangling",
+                    "Removal would leave the default remote undefined",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(UserLine::compose([
-                    UserLine::authored("Change or unset the default with "),
-                    UserLine::command("gat remote default"),
-                    UserLine::authored(" before removing this definition."),
-                ])),
+                .with_hint(super::default_removal_hint(
+                    "gat remote default --unset",
+                    chosen_in,
+                )),
             ),
             RemoteError::Scope(source) => source.into(),
             RemoteError::ReservedName { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "That remote name is reserved")
+                Diagnostic::new(ErrorCode::InvalidConfig, "Reserved remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint("Choose a different name."),
             ),
@@ -34,18 +33,12 @@ impl From<RemoteError> for Failure {
                 super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
             RemoteError::DuplicateRemote { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "That remote already exists")
+                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("Run `"),
-                        UserLine::compose([
-                            UserLine::authored("gat remote update "),
-                            UserLine::identifier(name.as_str()),
-                            UserLine::authored(" --url <url>"),
-                        ])
-                        .unbroken(),
-                        UserLine::authored("` instead."),
-                    ])),
+                    .with_hint(UserLine::use_hint(
+                        "gat remote update <name> --url <url>",
+                        " to change the existing remote.",
+                    )),
             ),
             RemoteError::Repository(source) => (*source).into(),
         }

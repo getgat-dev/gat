@@ -208,3 +208,41 @@ fn relative_arguments_from_inside_the_git_directory_fail_with_a_typed_error() {
         ["data/sub/b.bin", "data/sub/c.txt"]
     );
 }
+
+#[test]
+fn git_tracking_hint_keeps_a_subdirectory_path_literal_and_root_relative() {
+    use crate::common::{assert_ok, git, stderr};
+    let repo = init_repo();
+    let root = repo.path();
+    for path in ["dir/two words.bin", "dir/two", "words.bin"] {
+        repo.write(path, path);
+    }
+    assert_ok(&git(root, &["add", "--", "dir", "words.bin"]), "git add");
+    let result = gat(&root.join("dir"), &["add", "two words.bin"]);
+    assert_eq!(result.status.code(), Some(1));
+    let err = stderr(&result)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(err.matches("dir/two words.bin").count(), 1, "{err}");
+    assert!(
+        err.contains("`git --literal-pathspecs rm --cached -- <path>` from the repository root"),
+        "{err}"
+    );
+    assert!(err.contains("one shell-quoted argument"), "{err}");
+    let preview = git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--dry-run",
+            "--",
+            "dir/two words.bin",
+        ],
+    );
+    assert_ok(&preview, "git rm --dry-run");
+    let selected = stdout(&preview);
+    assert_eq!(selected.lines().count(), 1, "{selected}");
+    assert!(selected.contains("dir/two words.bin"), "{selected}");
+}

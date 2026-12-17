@@ -5,7 +5,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::progress::{NoopProgress, ProgressActivity, ProgressReporter};
 use gat_engine::test_support::LARGE_FILE_INGEST_THRESHOLD;
-use gat_engine::{AddCandidate, MaterializedEntry, Repository as Repo};
+use gat_engine::{MaterializedEntry, Repository as Repo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use test_support::git_repo_with_initial_commit as test_repo;
@@ -81,21 +81,17 @@ fn partition_with_threads(
     files: &[String],
     threads: usize,
 ) -> Result<(AddedEntries, Vec<GatPath>)> {
-    let candidates: Vec<AddCandidate> = files.iter().map(|p| AddCandidate::new(gp(p))).collect();
+    let candidates = files.iter().map(|p| gp(p)).collect();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .unwrap()
         .install(|| {
-            // The refreshed store now backs *both* halves of the reuse
-            // check (desired via `desired_rows_for_paths`, materialized via
-            // `materialized_rows_for`), so seed its desired side from the
-            // on-disk lock exactly as the production path does.
-            let cfg = repo.load_config()?;
-            let desired = repo.desired_state(&cfg).map_err(Box::new)?;
-            desired
-                .partition_reusable(candidates)
-                .map_err(AddError::from)
+            repo.with_add_state(false, &NoopProgress, |_, desired| {
+                desired
+                    .partition_reusable(candidates)
+                    .map_err(AddError::from)
+            })
         })
 }
 
@@ -120,6 +116,33 @@ fn add_reports_discovery_when_opening_the_git_index_fails() {
     assert!(task.finished);
     assert_eq!(progress.active_tasks(), 0);
     assert_eq!(progress.max_active_tasks(), 1);
+}
+
+/// Discovery counts every file it finds, whether walked or named. Files
+/// `.gatignore` excludes are not found.
+#[test]
+fn add_discovery_counts_the_files_it_finds() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/sub")).unwrap();
+    for file in ["data/a.bin", "data/sub/b.bin", "data/skip.tmp", "c.bin"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    std::fs::write(tmp.path().join(".gatignore"), "*.tmp\n").unwrap();
+    let progress = RecordingProgress::new();
+
+    add(
+        &repo,
+        &[PathBuf::from("data"), PathBuf::from("c.bin")],
+        &progress,
+    )
+    .unwrap();
+
+    let task = progress.only(gat_core::progress::ProgressOperation::DiscoveringFiles);
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+    assert_eq!((task.position, task.total), (3, None));
+    let hashing = progress.only(gat_core::progress::ProgressOperation::Hashing);
+    assert_eq!(hashing.position, 3);
 }
 
 #[test]
@@ -505,6 +528,26 @@ fn add_repeated_on_an_unchanged_file_never_rehashes_or_reingests_it() {
 }
 
 #[test]
+fn readding_shared_content_restores_a_missing_cache_object() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(tmp.path().join(path), b"shared").unwrap();
+    }
+    let paths = [PathBuf::from("*.bin")];
+    add(&repo, &paths, &NoopProgress).unwrap();
+    let before = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let object = cache_root(&repo).object_path_for_test(&before.entries[0].oid);
+    std::fs::remove_file(&object).unwrap();
+
+    let outcome = add(&repo, &paths, &NoopProgress).unwrap();
+    assert_eq!(outcome.added_count, 2);
+    assert_eq!(std::fs::read(object).unwrap(), b"shared");
+    let after = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert_eq!(after.entries, before.entries);
+}
+
+#[test]
 fn partition_reusable_large_unchanged_set_matches_single_threaded_and_default_pools() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -596,10 +639,7 @@ fn partition_reusable_reports_the_first_error_in_input_order() {
     .unwrap();
 
     let files = ["bad-b/file.bin".to_string(), "bad-a/file.bin".to_string()];
-    let candidates: Vec<AddCandidate> = files.iter().map(|p| AddCandidate::new(gp(p))).collect();
-    let cfg = repo.load_config().unwrap();
-    let desired = repo.desired_state(&cfg).unwrap();
-    let err = desired.partition_reusable(candidates).unwrap_err();
+    let err = partition_with_threads(&repo, &files, rayon::current_num_threads()).unwrap_err();
     let message = error_chain_text(&err);
     assert!(
         message.contains("bad-b"),
@@ -1309,7 +1349,7 @@ fn add_never_reselects_a_tracked_file_inside_a_new_nested_repository() {
 }
 
 #[test]
-fn add_directory_overlay_never_reselects_a_path_that_became_git_tracked() {
+fn add_directory_never_reselects_a_path_that_became_git_tracked() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("shared.bin"), b"a").unwrap();
@@ -1333,7 +1373,7 @@ fn add_directory_overlay_never_reselects_a_path_that_became_git_tracked() {
     let outcome = add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
     assert_eq!(
         outcome.added_count, 0,
-        "plain-Git-tracked shared.bin must not be reselected via the desired overlay"
+        "shared.bin must stay excluded after Git starts tracking it"
     );
 }
 
@@ -1458,6 +1498,23 @@ fn add_force_bypasses_gatignore_refusal_for_an_explicit_path() {
     let outcome =
         add_with_options(&repo, &[PathBuf::from("big.bin")], true, &NoopProgress).unwrap();
     assert_eq!(outcome.added_count, 1);
+}
+
+#[test]
+fn forced_add_does_not_read_an_invalid_gatignore() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join(".gatignore"), [0xff]).unwrap();
+    std::fs::write(tmp.path().join("first.bin"), b"a").unwrap();
+    std::fs::write(tmp.path().join("second.bin"), b"b").unwrap();
+    let paths = [PathBuf::from("first.bin"), PathBuf::from("sec*.bin")];
+
+    assert!(matches!(
+        add_with_options(&repo, &paths, false, &NoopProgress),
+        Err(AddError::RepositoryState(error)) if matches!(*error, gat_engine::RepositoryStateError::GatIgnore { .. })
+    ));
+    let outcome = add_with_options(&repo, &paths, true, &NoopProgress).unwrap();
+    assert_eq!(outcome.added_count, 2);
 }
 
 #[test]
@@ -2095,7 +2152,7 @@ fn add_dot_prunes_a_gatignored_node_modules_style_directory() {
 /// Deleting `.gat/state/state.sqlite3` (the materialized/desired
 /// state mirror) must not turn a subsequent `gat add .` into a
 /// full re-ingest of every already-tracked file: the desired-state
-/// overlay is rebuilt straight from `gat.lock`, unchanged files keep
+/// index is rebuilt straight from `gat.lock`, unchanged files keep
 /// their recorded OID, and only a verification hash (never a fresh
 /// object copy) is needed per existing file.
 #[test]
@@ -2144,61 +2201,28 @@ fn add_dot_after_state_db_deletion_recovers_without_reingesting_unchanged_files(
     }
 }
 
-/// A directory/glob-overlay candidate already carries its
-/// desired OID straight from discovery's single scoped
-/// `DesiredQuery` read (see `DesiredState::discover_add_candidates`),
-/// so `partition_reusable` must never issue a second, per-candidate
-/// `DesiredQuery::exact` lookup for it -- that would turn one bounded
-/// scoped read into `O(candidates)` additional desired-state queries.
-/// Pins this by asserting the underlying `with_desired_rows`/
-/// `desired_rows` call count for a repeated `gat add .` over many
-/// already-Gat-tracked files is a small constant (the overlay's one
-/// scoped read), never proportional to how many files are re-added.
+/// Each batch needs one exact lookup for both desired IDs and materialized
+/// proofs. Only adding new files requires the two publication queries.
 #[test]
-fn add_dot_reusing_many_existing_gat_tracked_files_issues_one_desired_state_query() {
+fn add_dot_reads_reuse_state_once_per_batch() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     for i in 0..50 {
         std::fs::write(tmp.path().join(format!("f{i}.bin")), format!("body-{i}")).unwrap();
     }
-    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
-
-    let before = gat_io::state_test_support::snapshot();
-    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
-    let after = gat_io::state_test_support::snapshot();
-    let desired_rows_calls = after.1 - before.1;
-    assert!(
-        desired_rows_calls <= 2,
-        "expected a bounded, scope-sized number of desired-state queries \
-         (discovery's one scoped overlay read, plus at most one \
-         fallback for any unresolved explicit paths -- there are none \
-         here), not one per re-added file; got {desired_rows_calls} \
-         for 50 already-Gat-tracked candidates"
-    );
-}
-
-/// Discovery already proves a new file has no desired entry, so preparation
-/// must not look it up again. Re-adding files unchanged reads desired state
-/// only for discovery's overlay; adding new files reads it exactly twice
-/// more, both in publication: its check of the entries it writes and its
-/// rewrite of the lock.
-#[test]
-fn add_dot_of_new_files_never_looks_up_their_desired_entries_again() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    for i in 0..50 {
-        std::fs::write(tmp.path().join(format!("f{i}.bin")), format!("body-{i}")).unwrap();
-    }
-    let desired_rows_calls = || {
+    let desired_rows_calls = |paths: &[PathBuf]| {
         let before = gat_io::state_test_support::snapshot();
-        let outcome = add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+        let outcome = add(&repo, paths, &NoopProgress).unwrap();
         assert_eq!(outcome.added_count, 50);
         gat_io::state_test_support::snapshot().1 - before.1
     };
 
-    let adding = desired_rows_calls();
-    let re_adding = desired_rows_calls();
-    assert_eq!(re_adding, 1, "an unchanged re-add reads only the overlay");
+    let root = [PathBuf::from(".")];
+    let adding = desired_rows_calls(&root);
+    let re_adding = desired_rows_calls(&root);
+    assert_eq!(re_adding, 1, "an unchanged re-add reads only the batch");
+    let overlapping = ["f1.bin", "*.bin", "."].map(PathBuf::from);
+    assert_eq!(desired_rows_calls(&overlapping), 1);
     assert_eq!(
         adding,
         re_adding + 2,

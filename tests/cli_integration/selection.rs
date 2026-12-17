@@ -45,7 +45,7 @@ fn named_selection_reuse_default_and_inline_replacement() {
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files"]))
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .count(),
         3
     );
@@ -57,14 +57,14 @@ fn named_selection_reuse_default_and_inline_replacement() {
     let saved = gat(&repo.path().join("datasets"), &["ls-files"]);
     assert_eq!(
         stdout(&saved),
-        "✓ Tracked files: 1\n\n✓  models/a.onnx\n\nhint: Configured path selection applied; other paths were not checked.\n\n1 file\n"
+        "✓ Tracked files: 1\n\nhint: Results cover the configured selection only.\n\n   models/a.onnx\n"
     );
-    assert!(!stderr(&saved).contains("Configured path selection applied"));
+    assert!(!stderr(&saved).contains("Results cover the configured selection only"));
     let named = gat(repo.path(), &["ls-files", "--selection", "training"]);
     assert!(named.status.success(), "{}", stderr(&named));
     assert_eq!(
         stdout(&named),
-        "✓ Tracked files: 1\n\n✓  datasets/a.parquet\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
+        "✓ Tracked files: 1\n\nhint: Results cover selected paths only.\n\n   datasets/a.parquet\n"
     );
     // Record formats carry only the selected rows: no heading, hint, or count.
     let listed = gat(
@@ -86,7 +86,7 @@ fn named_selection_reuse_default_and_inline_replacement() {
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--path", "."]))
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .count(),
         3
     );
@@ -101,11 +101,11 @@ fn named_selection_reuse_default_and_inline_replacement() {
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files"]))
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .collect::<Vec<_>>(),
         stdout(&named)
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .collect::<Vec<_>>()
     );
     let details = gat(repo.path(), &["selection", "default"]);
@@ -119,7 +119,7 @@ fn named_selection_reuse_default_and_inline_replacement() {
         1
     );
     assert!(rendered.starts_with(
-        "✓ Default selection: training\n  Chosen in: local · Defined in: project\n\n"
+        "✓ Default selection: \"training\"\n  Chosen in: local · Defined in: project\n\n"
     ));
     assert!(stdout(&details).contains("Defined in: project"));
     assert!(
@@ -215,7 +215,7 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["ls-files", "--selection", "missing"],
             1,
-            "No selection with that name `missing`",
+            "Unknown selection: `missing`",
         ),
         (
             vec!["ls-files", "--selection", "runtime", "--path", "."],
@@ -225,12 +225,12 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["ls-files", "--selection", "runtime", "--include", "**"],
             2,
-            "'--selection <NAME>' cannot be used with '--include <INCLUDE>'",
+            "'--selection <NAME>' cannot be used with '--include <GLOB>'",
         ),
         (
             vec!["ls-files", "--selection", "runtime", "--exclude", "**"],
             2,
-            "'--selection <NAME>' cannot be used with '--exclude <EXCLUDE>'",
+            "'--selection <NAME>' cannot be used with '--exclude <GLOB>'",
         ),
         (
             vec![
@@ -246,12 +246,12 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         (
             vec!["selection", "add", "default", "--path", "."],
             1,
-            "Selection name default is reserved",
+            "Reserved selection name: `default`",
         ),
         (
             vec!["selection", "default", "missing"],
             1,
-            "Default selection does not exist `missing`",
+            "Unknown selection: `missing`",
         ),
         (
             vec!["selection", "add", "bad", "--path", "../escape"],
@@ -273,9 +273,14 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
         );
     }
     repo.write("gat.yaml", "selections:\n  default: missing\n");
-    for command in ["ls-files", "status", "diff"] {
+    for command in ["ls-files", "status", "diff", "sync", "push", "fetch"] {
         let result = gat(repo.path(), &[command]);
-        assert!(!result.status.success(), "{command}");
+        assert_eq!(result.status.code(), Some(1), "{command}");
+        assert!(
+            stderr(&result).contains("Default selection does not exist: `missing`"),
+            "{command}: {}",
+            stderr(&result)
+        );
     }
     // Unsetting can repair a manually authored dangling reference.
     assert!(
@@ -391,7 +396,7 @@ fn selection_updates_preserve_omitted_fields_and_clear_lists_explicitly() {
     }
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--selection", "runtime"])),
-        "✓ Tracked files: 1\n\n✓  archive/a.bin\n\nhint: Results cover selected paths only; other paths were not checked.\n\n1 file\n"
+        "✓ Tracked files: 1\n\nhint: Results cover selected paths only.\n\n   archive/a.bin\n"
     );
     assert!(
         gat(
@@ -404,7 +409,7 @@ fn selection_updates_preserve_omitted_fields_and_clear_lists_explicitly() {
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--selection", "runtime"]))
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .count(),
         2
     );
@@ -419,7 +424,7 @@ fn selection_updates_preserve_omitted_fields_and_clear_lists_explicitly() {
     assert_eq!(
         stdout(&gat(repo.path(), &["ls-files", "--selection", "runtime"]))
             .lines()
-            .filter(|line| line.starts_with("✓  "))
+            .filter(|line| line.starts_with("   "))
             .count(),
         3
     );
@@ -464,7 +469,12 @@ fn unrestricted_selection_is_explicit_persistent_and_visible() {
         let result = gat(repo.path(), &args);
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
-        assert!(stderr(&result).contains("--path"));
+        let required = if args[1] == "add" {
+            "--path"
+        } else {
+            "--clear-include"
+        };
+        assert!(stderr(&result).contains(required), "{}", stderr(&result));
         assert_eq!(std::fs::read(repo.path().join("gat.yaml")).unwrap(), before);
     }
     let saved = gat(
@@ -472,7 +482,7 @@ fn unrestricted_selection_is_explicit_persistent_and_visible() {
         &["selection", "add", "all", "--local", "--path", "."],
     );
     assert!(saved.status.success());
-    assert!(stderr(&saved).contains("Saved selection: all (all tracked paths)"));
+    assert!(stderr(&saved).contains("Saved local selection: \"all\" (all tracked paths)"));
     assert!(!stdout(&gat(repo.path(), &["ls-files"])).contains("root.bin"));
     for args in [vec!["selection", "show", "all"], vec!["selection", "list"]] {
         assert!(stdout(&gat(repo.path(), &args)).contains("All tracked paths"));
@@ -508,5 +518,150 @@ fn unrestricted_selection_is_explicit_persistent_and_visible() {
         &["selection", "update", "all", "--local", "--clear-include"],
     );
     assert!(cleared.status.success());
-    assert!(stderr(&cleared).contains("Saved selection: all (all tracked paths)"));
+    assert!(stderr(&cleared).contains("Saved local selection: \"all\" (all tracked paths)"));
+}
+
+#[test]
+fn default_changes_separate_saved_scope_from_the_active_choice() {
+    use crate::common::{HOME_ENV_VAR, assert_ok, gat_with_env};
+    for kind in ["remote", "selection"] {
+        let repo = init_repo();
+        let home = tempfile::tempdir().unwrap();
+        let env = [(HOME_ENV_VAR, Some(home.path().to_str().unwrap()))];
+        let run = |args: &[&str]| gat_with_env(repo.path(), args, &env);
+        let storage = tempfile::tempdir().unwrap();
+        let url = test_support_git::file_remote_url(storage.path());
+        for name in ["one", "two", "one (default)", "none"] {
+            let mut args = if kind == "remote" {
+                vec![kind, "add", name, url.as_str()]
+            } else {
+                vec![kind, "add", name, "--include", "*.bin"]
+            };
+            if name == "none" {
+                args.push("--global");
+            }
+            assert_ok(&run(&args), "add resource");
+        }
+        assert_ok(&run(&[kind, "default", "one", "--local"]), "set local");
+        let project = run(&[kind, "default", "two"]);
+        assert_ok(&project, "set project");
+        assert!(stderr(&project).contains(&format!("Saved project default {kind}: \"two\"")));
+        assert!(stderr(&project).contains("local default takes precedence."));
+        assert!(stdout(&project).contains(&format!("Effective default {kind}: \"one\"")));
+        // A local choice must not allow a broken project default to be saved,
+        // or removal of the only definition that the project default names.
+        let project_file = repo.path().join("gat.yaml");
+        let before = std::fs::read(&project_file).unwrap();
+        let invalid = run(&[kind, "default", "missing"]);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(stderr(&invalid).contains("missing"));
+        assert!(stdout(&invalid).is_empty());
+        let rejected = run(&[kind, "remove", "two"]);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(stderr(&rejected).contains(&format!("gat {kind} default --unset --project")));
+        assert_eq!(std::fs::read(project_file).unwrap(), before);
+        let list = stdout(&run(&[kind, "list"]));
+        assert_eq!(list.matches("[default]").count(), 1, "{list}");
+        assert!(
+            list.lines()
+                .any(|line| line.contains("\"one\"") && line.contains("[default]"))
+                && list.contains("\"one (default)\""),
+            "{list}"
+        );
+        let rejected = run(&[kind, "remove", "one"]);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(stderr(&rejected).contains(&format!("gat {kind} default --unset --local")));
+        assert_ok(
+            &run(&[kind, "show", "one"]),
+            "rejected edit kept the definition",
+        );
+        let unset = run(&[kind, "default", "--unset", "--local"]);
+        assert_ok(&unset, "unset local");
+        assert!(stderr(&unset).contains(&format!("Unset local default {kind}")));
+        assert!(stdout(&unset).contains(&format!("Effective default {kind}: \"two\"")));
+        let global = run(&[kind, "default", "none", "--global"]);
+        assert_ok(&global, "set masked global default");
+        assert!(stderr(&global).contains("project default takes precedence."));
+        let restored = run(&[kind, "default", "--unset", "--project"]);
+        assert_ok(&restored, "restore global default");
+        let text = stdout(&restored);
+        assert!(
+            text.contains(&format!("Effective default {kind}: \"none\"")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Chosen in: global · Defined in: global"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn list_summarizes_selection_filters_and_full_output_quotes_each_pattern() {
+    let repo = init_repo();
+    for (name, flag) in [("included", "--include"), ("excluded", "--exclude")] {
+        assert!(
+            gat(repo.path(), &["selection", "add", name, flag, "*.bin"])
+                .status
+                .success()
+        );
+    }
+    let summary = stdout(&gat(repo.path(), &["selection", "list"]));
+    let full = stdout(&gat(repo.path(), &["selection", "list", "-o"]));
+    for label in ["include", "exclude"] {
+        assert!(summary.contains(&format!("1 {label} filter")), "{summary}");
+        assert!(full.contains(&format!("{label} \"*.bin\"")), "{full}");
+    }
+}
+
+#[test]
+fn first_push_guidance_requires_selection_after_adding_a_remote() {
+    use crate::common::assert_ok;
+    let repo = init_repo();
+    let storage = tempfile::tempdir().unwrap();
+    let url = test_support::file_remote_url(storage.path());
+    repo.write("sample.bin", "sample");
+    let run = |args: &[&str]| gat(repo.path(), args);
+    assert_ok(&run(&["add", "sample.bin"]), "add");
+    let no_destination = || {
+        let out = run(&["push"]);
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        assert!(
+            err.contains("No remote selected for this path: `sample.bin`"),
+            "{err}"
+        );
+        for template in [
+            "gat remote list",
+            "gat remote add <name> <url>",
+            "--remote <name>",
+            "gat remote default <name>",
+        ] {
+            assert!(err.contains(template), "{err}");
+        }
+    };
+    no_destination();
+    let added = run(&["remote", "add", "my remote", &url]);
+    assert_ok(&added, "remote add");
+    assert!(stderr(&added).contains("gat push --remote <name>"));
+    no_destination();
+    assert_ok(&run(&["push", "--remote", "my remote"]), "explicit push");
+    assert_ok(
+        &run(&["route", "add", "sample", "my remote", "sample.bin"]),
+        "route add",
+    );
+    assert_ok(&run(&["push"]), "routed push");
+    let duplicate = run(&["route", "add", "sample", "my remote", "other.bin"]);
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert!(stderr(&duplicate).contains("gat route update <name> --path <path>"));
+    let same = run(&["route", "update", "sample", "--path", "sample.bin"]);
+    assert_ok(&same, "same route");
+    assert!(stderr(&same).contains("No change to project route \"sample\""));
+    let update = run(&["route", "update", "sample", "--path", "other.bin"]);
+    assert_ok(&update, "route update");
+    let show = run(&["route", "show", "sample"]);
+    assert!(stdout(&show).contains("other.bin"));
+    no_destination();
+    assert_ok(&run(&["remote", "default", "my remote"]), "set default");
+    assert_ok(&run(&["push"]), "push to default");
 }

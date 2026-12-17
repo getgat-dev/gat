@@ -82,14 +82,12 @@ Usage: gat config [OPTIONS] <KEY> [VALUES]...
 
 Arguments:
   <KEY>
-          The `gat.yaml` key to get or set, e.g.
-          `cache.materialization_strategy`
+          Setting to read or write, such as `cache.location`
 
   [VALUES]...
           New values: one for a scalar key, or one per list element
 
-          A list-valued key takes one positional argument per element. Omit (and
-          omit `--clear`/`--unset`) to print the current (or default) value.
+          To read the effective value and its source, supply only the key.
 
 Options:
       --clear
@@ -98,32 +96,30 @@ Options:
           Writes to the selected scope. Mutually exclusive with `--unset` and
           with passing values.
 
-  -o, --full-output
-          Show all rows and complete details
-
       --unset
           Remove the key from the selected scope
 
           The key then inherits from lower layers or uses its built-in default.
           Mutually exclusive with `--clear` and with passing values.
 
-      --global
-          Write to the global config (`~/.gat/gat.yaml`)
+  -o, --full-output
+          Show all rows and complete details
 
-          Applies to every repository for this user.
-
-      --project
-          Write to the project config (`<repo_root>/gat.yaml`), the default
-
-          Committed to Git and shared with everyone who clones the repository.
-
-      --local
-          Write to the local config (`<repo_root>/.gat/gat.yaml`)
-
-          Repository-local and never committed (`.gat/` is not tracked).
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')
+
+Configuration scope:
+      --global
+          Write user-wide settings in `~/.gat/gat.yaml`
+
+      --project
+          Write shared settings in `gat.yaml` (default)
+
+      --local
+          Write clone-specific settings in `.gat/gat.yaml`
 ```
 
 </Accordion>

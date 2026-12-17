@@ -41,4 +41,26 @@ fn sync_reports_error_when_cached_object_content_is_corrupted() {
     );
     // The per-object repair failure must not leak low-level vocabulary.
     assert_no_low_level_error_leak(&out, &[]);
+
+    // Adding a remote does not select it. Only an explicit override attempts
+    // the repair, and its failure names that remote without exposing the URL.
+    let remote = tempfile::tempdir().unwrap();
+    let url = test_support::file_remote_url(remote.path());
+    assert_ok(&gat(dir, &["remote", "add", "archive", &url]), "remote add");
+    let unselected = gat(dir, &["sync", "--repair"]);
+    assert_eq!(unselected.status.code(), Some(1));
+    let text = stderr(&unselected);
+    assert!(text.contains("no remote selected for this path"), "{text}");
+    assert!(text.contains("gat remote list"), "{text}");
+    assert!(text.contains("gat fetch --remote <name>"), "{text}");
+    assert!(!text.contains("Check the remote"), "{text}");
+    let selected = gat(dir, &["sync", "--repair", "--remote", "archive"]);
+    assert_eq!(selected.status.code(), Some(1));
+    let text = stderr(&selected);
+    assert!(
+        text.contains("object missing from remote `archive`"),
+        "{text}"
+    );
+    assert!(!text.contains(&url));
+    assert!(!dir.join("big.bin").exists());
 }

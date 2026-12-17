@@ -56,7 +56,7 @@ pub struct RepairResult {
 pub fn repair(
     operation: &mut Operation<'_>,
     objects: &[RepairObject],
-    progress: &mut crate::ProgressUpdates,
+    progress: &gat_core::progress::ProgressHandle,
 ) -> Vec<RepairResult> {
     if objects.is_empty() {
         return Vec::new();
@@ -65,7 +65,7 @@ pub fn repair(
     let executor = services.remote_executor;
     let mut queue = TransferQueue::default();
     // Every object resolves to a queued download or an immediate error.
-    let mut results: Vec<Result<(), ReceiveError>> = Vec::with_capacity(objects.len());
+    let mut results = Vec::with_capacity(objects.len());
     for (index, repair) in objects.iter().enumerate() {
         let object = &repair.object;
         let opened = services
@@ -73,7 +73,7 @@ pub fn repair(
             .map_err(ReceiveError::Identity)
             .and_then(|()| {
                 services
-                    .open_remote(object.remote.id(), progress.task())
+                    .open_remote(object.remote.id(), progress)
                     .map_err(|source| {
                         ReceiveError::remote_open(
                             services.remotes_catalog,
@@ -83,16 +83,14 @@ pub fn repair(
                         )
                     })
             });
-        match opened {
-            Ok(client) => {
-                queue.push(object.remote.id(), index, client);
-                results.push(Ok(()));
-            }
-            Err(error) => {
-                progress.inc(repair.entries);
-                results.push(Err(error));
-            }
+        let result = opened.map(|client| queue.push(object.remote.id(), index, client));
+        if result.is_err() {
+            progress.inc(repair.entries);
         }
+        results.push(RepairResult {
+            oid: object.oid,
+            result,
+        });
     }
 
     progress.set_activity(gat_core::progress::ProgressActivity::Working);
@@ -106,7 +104,7 @@ pub fn repair(
         match result {
             Ok(publication) => publications.push(publication),
             Err(source) => {
-                results[index] = Err(ReceiveError::from_worker(
+                results[index].result = Err(ReceiveError::from_worker(
                     services.remotes_catalog,
                     services.policy,
                     &objects[index].object,
@@ -129,8 +127,7 @@ pub fn repair(
         for index in cancelled {
             progress.inc(collect(index, Err(WorkerError::Cancelled)));
         }
-        let Some((index, result)) =
-            tokio::runtime::Handle::current().block_on(progress.wait(spawned.next()))
+        let Some((index, result)) = tokio::runtime::Handle::current().block_on(spawned.next())
         else {
             break;
         };
@@ -142,15 +139,7 @@ pub fn repair(
     assert!(queue.is_empty(), "an idle repair queues nothing");
     drop(publications);
 
-    progress.flush();
-    objects
-        .iter()
-        .zip(results)
-        .map(|(repair, result)| RepairResult {
-            oid: repair.object.oid,
-            result,
-        })
-        .collect()
+    results
 }
 
 /// Collected proofs, persisted in bounded batches and whatever remains when
@@ -238,11 +227,10 @@ mod tests {
             total: u64::try_from(objects.len()).unwrap(),
             reported: AtomicU64::new(0),
         }));
-        let mut progress = crate::ProgressUpdates::new(task.handle());
         let rows = proof_rows();
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            repair(&mut operation, &objects, &mut progress)
+            repair(&mut operation, &objects, &task.handle())
         }));
 
         assert!(
@@ -285,10 +273,10 @@ mod tests {
             .collect();
         let counter = Arc::new(Counter::default());
         let task = ProgressTask::from_backend(counter.clone());
-        let mut progress = crate::ProgressUpdates::new(task.handle());
+        let opens = crate::remote_session::test_support::remote_opens();
         operation.transfer_cancellation().cancel();
 
-        let results = repair(&mut operation, &objects, &mut progress);
+        let results = repair(&mut operation, &objects, &task.handle());
 
         assert_eq!(
             results.iter().map(|result| result.oid).collect::<Vec<_>>(),
@@ -300,6 +288,7 @@ mod tests {
                 .all(|result| matches!(result.result, Err(ReceiveError::Cancelled)))
         );
         assert_eq!(counter.0.load(Ordering::SeqCst), 1 + 2 + 3);
+        assert_eq!(crate::remote_session::test_support::remote_opens(), opens);
         let presence = repo.resolved_cache_root().unwrap().presence();
         assert!(oids.iter().all(|oid| !presence.contains(oid)));
     }

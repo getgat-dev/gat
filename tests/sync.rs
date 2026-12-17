@@ -4,10 +4,13 @@ mod common;
 
 use ::test_support::add;
 use common::RecordingProgress;
-use gat_command::{SyncError, SyncRequest};
+use gat_command::{SyncChanges, SyncError, SyncRequest};
 use gat_core::config::{Config, ConfigScope, MaterializationMode};
 use gat_core::lock::{Lock, LockShardLevels};
-use gat_core::progress::{NoopProgress, ProgressReporter};
+use gat_core::progress::{
+    ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
+    ProgressSpec, ProgressTask,
+};
 use gat_core::selection::Selection;
 use gat_engine::Repository as Repo;
 use gat_io::CacheRoot;
@@ -46,6 +49,69 @@ fn push(repo: &Repo, progress: &dyn ProgressReporter) {
         progress,
     )
     .unwrap();
+}
+
+fn cancel_after(repo: &Repo, request: SyncRequest, step: ProgressOperation) -> SyncChanges {
+    cancel_after_nth(repo, request, step, 1)
+}
+
+/// Interrupt precisely between steps, after the `nth` task of a kind has
+/// published its work.
+fn cancel_after_nth(
+    repo: &Repo,
+    request: SyncRequest,
+    step: ProgressOperation,
+    nth: usize,
+) -> SyncChanges {
+    #[derive(Clone)]
+    struct CancelAfter(
+        ProgressOperation,
+        gat_engine::TransferCancellation,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    );
+
+    impl ProgressReporter for CancelAfter {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == self.0 {
+                ProgressTask::from_backend(std::sync::Arc::new(self.clone()))
+            } else {
+                NoopProgress.begin(spec)
+            }
+        }
+    }
+
+    impl ActivityBackend for CancelAfter {
+        fn inc(&self, _: u64) {}
+        fn set_activity(&self, _: &ProgressActivity) {}
+        fn finish(&self) {
+            if self.2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                self.1.cancel();
+            }
+        }
+    }
+
+    let mut operation = gat_engine::DesiredOperation::acquire(repo, &NoopProgress)
+        .unwrap()
+        .finish_selection();
+    let progress = CancelAfter(
+        step,
+        operation.transfer_cancellation(),
+        std::sync::Arc::new(nth.into()),
+    );
+    let error = gat_command::test_support::sync_with_operation(
+        &mut operation,
+        request,
+        0,
+        false,
+        &progress,
+    )
+    .unwrap_err();
+    let SyncError::Partial { source, effects } = error else {
+        panic!("expected completed work before interruption, got {error:?}");
+    };
+    assert!(matches!(*source, SyncError::Repository(inner)
+        if matches!(*inner, gat_engine::RepositoryError::Cancelled)));
+    effects
 }
 
 #[cfg(unix)]
@@ -313,6 +379,42 @@ fn hook_never_rematerializes_after_strategy_change() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// The count follows every path sync finishes, including those that need no
+/// change, except under trust-state, which visits only changed paths.
+#[test]
+fn sync_progress_counts_each_visited_file_once() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let files = ["a.bin", "b.bin", "c.bin"].map(PathBuf::from);
+    for file in &files {
+        std::fs::write(tmp.path().join(file), file.to_str().unwrap()).unwrap();
+    }
+    add(&repo, &files, &NoopProgress).unwrap();
+    gat_command::sync(&repo, request(), &NoopProgress).unwrap();
+    std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
+
+    for (dry_run, trust_state, visited) in [(true, false, 3), (false, false, 3), (false, true, 0)] {
+        let progress = RecordingProgress::new();
+        gat_command::sync(
+            &repo,
+            SyncRequest {
+                dry_run,
+                trust_state,
+                ..request()
+            },
+            &progress,
+        )
+        .unwrap();
+        let task = progress.only(ProgressOperation::Synchronizing);
+        assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+        assert_eq!(task.total, None);
+        assert_eq!(
+            task.position, visited,
+            "dry_run={dry_run} trust_state={trust_state}"
+        );
+    }
 }
 
 #[test]
@@ -608,13 +710,110 @@ fn sync_fetch_fetches_only_needed_objects_and_fails_when_fetching_fails() {
     drop(remote);
     assert!(matches!(
         gat_command::sync(&repo, fetching, &NoopProgress),
-        Err(SyncError::Fetch(_))
+        Err(SyncError::FetchDuringSync { .. })
     ));
     assert_eq!(
         std::fs::read(tmp.path().join("old-copy.bin")).unwrap(),
         b"old"
     );
     assert!(!tmp.path().join("clean-copy.bin").exists());
+}
+
+#[test]
+fn sync_fetch_progress_counts_shared_objects_once() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    lock.upsert(
+        gat_core::lexical_path::GatPath::parse_canonical("copy.bin").unwrap(),
+        old,
+    );
+    repo.publish_lock_fixture(&lock).unwrap();
+    let progress = RecordingProgress::new();
+    let outcome = gat_command::sync(&repo, request(), &progress).unwrap();
+    assert_eq!(outcome.fetched, 1);
+    assert_eq!(outcome.outcome.materialized, 1);
+    assert_eq!(outcome.outcome.replaced, 1);
+    let task = progress.only(gat_core::progress::ProgressOperation::Fetching);
+    assert_eq!(task.position, 1);
+    assert!(task.total.is_none_or(|total| total == task.position));
+}
+
+/// Another clone can fill the shared cache between the two sync passes.
+/// The updater can then use that object without downloading anything itself.
+#[test]
+fn sync_counts_only_downloads_performed_by_this_invocation() {
+    struct FillCache(CacheRoot);
+    impl ProgressReporter for FillCache {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == ProgressOperation::Fetching {
+                self.0.writer().ingest(&b"old"[..]).unwrap();
+            }
+            NoopProgress.begin(spec)
+        }
+    }
+
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    drop(remote);
+    let outcome = gat_command::sync(&repo, request(), &FillCache(cache_root(&repo))).unwrap();
+    assert!(outcome.is_clean());
+    assert_eq!(outcome.fetched, 0);
+    assert_eq!(outcome.outcome.replaced, 1);
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
+}
+
+#[test]
+fn cancellation_after_fetch_reports_the_download_without_pending_replacements() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, old, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+    let object = cache_root(&repo).object_path_for_test(&old);
+
+    let effects = cancel_after(&repo, request(), ProgressOperation::Fetching);
+    assert_eq!(
+        effects,
+        SyncChanges {
+            fetched: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(std::fs::read(object).unwrap(), b"old");
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"new"
+    );
+}
+
+/// The follow-up pass is the last step, so nothing after it would notice.
+#[test]
+fn cancellation_during_the_follow_up_pass_reports_the_files_it_replaced() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let (_remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+
+    let effects = cancel_after_nth(&repo, request(), ProgressOperation::Synchronizing, 2);
+    assert_eq!(
+        effects,
+        SyncChanges {
+            fetched: 1,
+            replaced: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+        b"old"
+    );
 }
 
 /// Objects that arrive before a fetch fails are written by the follow-up pass,
@@ -637,7 +836,15 @@ fn sync_fetch_writes_objects_fetched_before_a_failure() {
         &NoopProgress,
     );
 
-    assert!(matches!(result, Err(SyncError::Fetch(_))), "{result:?}");
+    let Err(SyncError::FetchDuringSync { outcome, .. }) = &result else {
+        panic!("expected a partial sync, got {result:?}");
+    };
+    assert_eq!(outcome.outcome.replaced, 1);
+    assert_eq!(outcome.fetched, 1);
+    let effects = outcome.confirmed_effects();
+    assert_eq!(effects.fetched, 1);
+    assert_eq!(effects.replaced, 1);
+    assert_eq!(outcome.outcome.missing.len(), 1);
     assert!(root.object_path_for_test(&old).exists());
     assert_eq!(
         std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
@@ -672,7 +879,7 @@ fn hook_auto_fetch_propagates_local_cache_failures() {
     let result = gat_command::hook(&repo, &NoopProgress);
     set_mode(0o755);
 
-    let Err(SyncError::Fetch(error)) = result else {
+    let Err(SyncError::FetchDuringSync { source: error, .. }) = result else {
         panic!("expected a local fetch failure, got {result:?}");
     };
     assert!(!error.is_remote_failure(), "{error:?}");
@@ -729,7 +936,7 @@ fn hook_auto_fetch_propagates_a_local_failure_beside_a_remote_failure() {
         let result = gat_command::hook(&repo, &NoopProgress);
         set_mode(0o755);
 
-        let Err(SyncError::Fetch(error)) = result else {
+        let Err(SyncError::FetchDuringSync { source: error, .. }) = result else {
             panic!("{unpushed_path}: expected a local fetch failure, got {result:?}");
         };
         assert!(
@@ -931,13 +1138,8 @@ fn sync_fetch_with_rematerialize_rewrites_each_file_once() {
     );
 }
 
-/// The report of a sync with a repair follow-up adds the work of both passes.
-#[test]
-fn repair_follow_up_reports_work_from_both_passes() {
-    common::enter_remote_runtime!();
-    let tmp = test_repo();
-    let dir = tmp.path();
-    let repo = ::test_support::repository(dir);
+/// One edited file with a corrupted cache object and a second file ready to publish.
+fn checkout_needing_repair(dir: &Path, repo: &Repo) -> tempfile::TempDir {
     repo.write_config_fixture(&Config {
         cache: gat_core::config::CacheConfig {
             materialization_strategy: Some(MaterializationMode::Copy.into()),
@@ -948,18 +1150,18 @@ fn repair_follow_up_reports_work_from_both_passes() {
     .unwrap();
     let remote_dir = tempfile::tempdir().unwrap();
     remote_add_with_default(
-        &repo,
+        repo,
         "origin",
         gat_io::remote_file_url_for_test(remote_dir.path()),
     )
     .unwrap();
     std::fs::write(dir.join("a.bin"), b"original").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    add(repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(dir, "track a.bin");
-    push(&repo, &NoopProgress);
+    push(repo, &NoopProgress);
     let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
     let oid = lock.entries[0].oid;
-    let root = cache_root(&repo);
+    let root = cache_root(repo);
     root.make_object_writable_for_test(&oid).unwrap();
     std::fs::write(root.object_path_for_test(&oid), b"corrupted").unwrap();
     std::fs::write(dir.join("a.bin"), b"edited").unwrap();
@@ -969,6 +1171,95 @@ fn repair_follow_up_reports_work_from_both_passes() {
         added,
     );
     repo.publish_lock_fixture(&lock).unwrap();
+    remote_dir
+}
+
+#[test]
+fn cancellation_after_repair_excludes_planned_rematerialization() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let _remote = checkout_needing_repair(tmp.path(), &repo);
+    let mut config = repo.load_config_scoped(ConfigScope::Project).unwrap();
+    config.lock.shard_levels = Some(LockShardLevels::new(2).unwrap());
+    repo.write_scoped_config_fixture(&config, ConfigScope::Project)
+        .unwrap();
+
+    let effects = cancel_after(
+        &repo,
+        SyncRequest {
+            force: true,
+            repair: true,
+            rematerialize: true,
+            ..request()
+        },
+        ProgressOperation::Repairing,
+    );
+    assert_eq!(
+        effects,
+        SyncChanges {
+            repaired: 1,
+            reshaped: config.lock.shard_levels,
+            ..Default::default()
+        }
+    );
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"edited");
+    assert!(!tmp.path().join("b.bin").exists());
+}
+
+#[test]
+fn stale_repair_follow_up_preserves_first_pass_and_repair_effects() {
+    struct ChangeRevision<'a>(&'a Repo);
+    impl ProgressReporter for ChangeRevision<'_> {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == ProgressOperation::Repairing {
+                self.0.publish_lock_fixture(&Lock::default()).unwrap();
+            }
+            NoopProgress.begin(spec)
+        }
+    }
+
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let _remote = checkout_needing_repair(tmp.path(), &repo);
+    let error = gat_command::sync(
+        &repo,
+        SyncRequest {
+            force: true,
+            repair: true,
+            ..request()
+        },
+        &ChangeRevision(&repo),
+    )
+    .unwrap_err();
+    let SyncError::Partial { source, effects } = error else {
+        panic!("expected a completed first pass and repair, got {error:?}");
+    };
+    assert!(matches!(*source, SyncError::Reconciliation(ref error)
+        if error.kind() == &gat_engine::SyncErrorKind::MutationAuthority(
+            gat_engine::SyncMutationAuthorityFailureKind::Conflict)));
+    assert_eq!(
+        effects,
+        SyncChanges {
+            repaired: 1,
+            materialized: 1,
+            gitignore_rules: Some(2),
+            ..Default::default()
+        }
+    );
+    assert_eq!(std::fs::read(tmp.path().join("b.bin")).unwrap(), b"added");
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"edited");
+}
+
+/// The report of a sync with a repair follow-up adds the work of both passes.
+#[test]
+fn repair_follow_up_reports_work_from_both_passes() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let dir = tmp.path();
+    let repo = ::test_support::repository(dir);
+    let _remote = checkout_needing_repair(dir, &repo);
 
     let outcome = gat_command::sync(
         &repo,

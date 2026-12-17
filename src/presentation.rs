@@ -2,10 +2,10 @@
 //! text. `error` and `output` both build their wording from it; this module
 //! alone decides what counts as safe text.
 //!
-//! Safety invariant: every constructor escapes each character that
-//! [`alters_terminal_layout`] (including `\n`, `ESC`, and bidirectional
-//! controls), so a `UserLine` can never inject a line break, forge a
-//! `hint:`/`error:` line, or emit a terminal control sequence. Only the
+//! Every constructor escapes characters that alter terminal layout,
+//! including `\n`, `ESC`, and bidirectional controls. This prevents a
+//! `UserLine` from injecting a line break, forging a
+//! `hint:`/`error:` line, or emitting a terminal control sequence. Only the
 //! renderer introduces physical line breaks. Constructors that approve
 //! dynamic values are crate-visible so code outside the root crate cannot
 //! turn arbitrary text into a `UserLine`; within the crate, only `error::map`
@@ -15,8 +15,11 @@
 //! them from validated domain values through `Output::stdout_records`,
 //! bypassing `UserLine` and the ANSI-stripping presentation stream.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
+use unicode_width::UnicodeWidthChar;
 
 /// Whether `c` could change how a terminal lays out the text around it:
 /// a control character, a line or paragraph separator, or a bidirectional
@@ -33,15 +36,20 @@ pub(crate) fn alters_terminal_layout(c: char) -> bool {
         )
 }
 
-/// Replaces every character of `text` that [`alters_terminal_layout`] with
-/// its Rust escape sequence (`\n`, `\u{1b}`, ...).
-pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
+/// Make invisible separators distinguishable in human output. Preserve
+/// combining marks and joiners that shape ordinary text and emoji.
+fn needs_escape(c: char) -> bool {
+    alters_terminal_layout(c) || matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}' | '\u{feff}')
+}
+
+/// Show controls and invisible separators as printable escape sequences.
+pub(crate) fn sanitize_line(text: &str) -> Cow<'_, str> {
     let mut chars = text
         .char_indices()
-        .filter(|&(_, c)| alters_terminal_layout(c))
+        .filter(|&(_, c)| needs_escape(c))
         .peekable();
     if chars.peek().is_none() {
-        return std::borrow::Cow::Borrowed(text);
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
@@ -51,7 +59,58 @@ pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
         start = index + c.len_utf8();
     }
     out.push_str(&text[start..]);
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
+}
+
+/// Delimit identities that could be mistaken for padding or a quoted value.
+/// Quote escaped controls too, so a newline differs from a literal \n.
+/// Measurement and rendering must agree about the escaped width.
+pub(crate) fn display_identity(text: &str) -> Cow<'_, str> {
+    let needs_escaping = if text.is_ascii() {
+        text.as_bytes().iter().any(u8::is_ascii_control)
+    } else {
+        text.chars().any(needs_escape) || invisible_identity(text)
+    };
+    if text.is_empty() || text.starts_with('"') || text.trim().len() != text.len() || needs_escaping
+    {
+        quoted(text).into()
+    } else {
+        text.into()
+    }
+}
+
+// A name made entirely of joiners or combining marks would render as a
+// blank row. Leave them intact when they shape a visible name.
+fn invisible_identity(text: &str) -> bool {
+    text.chars().all(|ch| ch.width() == Some(0))
+}
+
+fn quoted(text: &str) -> String {
+    let invisible = invisible_identity(text);
+    let mut result = String::with_capacity(text.len() + 2);
+    result.push('"');
+    for c in text.chars() {
+        if invisible || needs_escape(c) || matches!(c, '\\' | '"') {
+            result.extend(c.escape_default());
+        } else {
+            result.push(c);
+        }
+    }
+    result.push('"');
+    result
+}
+
+/// Recovery where Gat cannot rebuild an unreadable lock.
+pub(crate) const RESTORE_LOCK_HINT: &str =
+    "Restore gat.lock from a trusted version-control revision before retrying.";
+
+/// The flag that selects `scope` for a configuration write.
+pub(crate) const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &'static str {
+    match scope {
+        gat_core::config::ConfigScope::Global => "--global",
+        gat_core::config::ConfigScope::Project => "--project",
+        gat_core::config::ConfigScope::Local => "--local",
+    }
 }
 
 /// Approved user-visible text with its wrapping metadata. There is no
@@ -64,79 +123,138 @@ pub(crate) fn sanitize_line(text: &str) -> std::borrow::Cow<'_, str> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UserLine(LineStorage);
 
-// Only mixed prose/identity compositions need a separate allocation for ranges.
+// A single fragment needs no allocation for layout or emphasis metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LineStorage {
-    Prose(std::borrow::Cow<'static, str>),
-    Identity(std::borrow::Cow<'static, str>),
+    Simple {
+        text: Cow<'static, str>,
+        identity: bool,
+        secondary: bool,
+    },
     Mixed(Box<LineContent>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LineContent {
     text: String,
-    protected: Vec<std::ops::Range<usize>>,
+    protected: Vec<Range<usize>>,
+    secondary: Vec<Range<usize>>,
 }
 
 impl UserLine {
+    const fn prose(text: Cow<'static, str>) -> Self {
+        Self(LineStorage::Simple {
+            text,
+            identity: false,
+            secondary: false,
+        })
+    }
+
+    /// Mark supplementary content without adding terminal escapes to the text.
+    /// Composition carries this role independently of identity boundaries.
+    #[must_use]
+    pub(crate) fn secondary(mut self) -> Self {
+        match &mut self.0 {
+            LineStorage::Simple { secondary, .. } => *secondary = true,
+            LineStorage::Mixed(content) => {
+                content.secondary.clear();
+                content.secondary.push(0..content.text.len());
+            }
+        }
+        self
+    }
+
     /// Sanitizes a dynamic value and protects it from prose wrapping.
     /// Authored prose is sanitized separately and allows whitespace breaks.
-    fn raw<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+    fn raw<'a>(text: impl Into<Cow<'a, str>>) -> Self {
         let text = text.into();
         let text = match sanitize_line(&text) {
-            std::borrow::Cow::Borrowed(_) => text.into_owned(),
-            std::borrow::Cow::Owned(escaped) => escaped,
+            Cow::Borrowed(_) => text.into_owned(),
+            Cow::Owned(escaped) => escaped,
         };
-        Self(LineStorage::Identity(text.into()))
+        Self::prose(text.into()).unbroken()
     }
 
     /// Approved static product prose; borrows literals that need no sanitization.
     #[must_use]
     pub fn authored(text: &'static str) -> Self {
-        Self(LineStorage::Prose(sanitize_line(text)))
+        Self::prose(sanitize_line(text))
     }
 
     /// Keep already-approved fragments together during prose wrapping, for
     /// example a command assembled from a static verb and a dynamic name.
     /// This changes layout metadata only; it cannot approve new text.
     #[must_use]
-    pub(crate) fn unbroken(self) -> Self {
-        Self(LineStorage::Identity(self.into_text()))
+    pub(crate) fn unbroken(mut self) -> Self {
+        match &mut self.0 {
+            LineStorage::Simple { identity, .. } => *identity = true,
+            LineStorage::Mixed(content) => {
+                content.protected.clear();
+                content.protected.push(0..content.text.len());
+            }
+        }
+        self
+    }
+
+    /// Delimit an approved subject within prose. A literal backtick would
+    /// close a code span early. Keep already quoted identities as they are.
+    /// Apply any secondary role to the resulting identity, delimiters included.
+    pub(crate) fn inline(self) -> Self {
+        let text = self.as_str();
+        if text.starts_with('"') && text.ends_with('"') {
+            return self.unbroken();
+        }
+        if text.contains('`') {
+            return Self::quoted(text);
+        }
+        Self::prose(format!("`{text}`").into()).unbroken()
     }
 
     /// Concatenates already-approved values; composition approves nothing new.
     pub(crate) fn compose(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut out = String::new();
         let mut protected = Vec::new();
+        let mut secondary = Vec::new();
         for part in parts {
             let offset = out.len();
             protected.extend(
                 part.protected_ranges()
                     .map(|range| range.start + offset..range.end + offset),
             );
+            secondary.extend(
+                part.secondary_ranges()
+                    .map(|range| range.start + offset..range.end + offset),
+            );
             out.push_str(part.as_str());
         }
-        match protected.as_slice() {
-            [] => Self(LineStorage::Prose(out.into())),
-            [range] if range.start == 0 && range.end == out.len() => {
-                Self(LineStorage::Identity(out.into()))
+        if secondary.is_empty() {
+            match protected.as_slice() {
+                [] => return Self::prose(out.into()),
+                [range] if range.start == 0 && range.end == out.len() => {
+                    return Self::prose(out.into()).unbroken();
+                }
+                _ => {}
             }
-            _ => Self(LineStorage::Mixed(Box::new(LineContent {
-                text: out,
-                protected,
-            }))),
         }
+        Self(LineStorage::Mixed(Box::new(LineContent {
+            text: out,
+            protected,
+            secondary,
+        })))
     }
 
     /// Static command-line text (a command or flag) in backticks, kept on one
     /// line by prose wrapping.
     pub(crate) fn command(command: &'static str) -> Self {
-        Self::compose([
-            Self::authored("`"),
-            Self::authored(command),
-            Self::authored("`"),
-        ])
-        .unbroken()
+        Self::authored(command).inline()
+    }
+
+    /// Keep a command template and its explicit configuration scope together.
+    pub(crate) fn scoped_command(
+        command: &'static str,
+        scope: gat_core::config::ConfigScope,
+    ) -> Self {
+        Self::raw(format!("`{command} {}`", config_scope_flag(scope)))
     }
 
     /// "Run `command`" then `suffix`: a hint naming a command to run.
@@ -179,47 +297,52 @@ impl UserLine {
     /// A filesystem path (repo-relative or absolute) that a diagnostic or
     /// output row is about.
     pub(crate) fn path(path: &Path) -> Self {
-        Self::raw(path.to_string_lossy())
+        Self::identifier(&path.to_string_lossy())
     }
 
     /// A path held as text (e.g. a `gat.lock` row path or an object storage
     /// key), kept distinct from a short domain identifier.
     pub(crate) fn path_text(path: &str) -> Self {
-        Self::raw(path)
+        Self::identifier(path)
     }
 
     /// A canonical, root-relative Gat tracked path.
     pub(crate) fn gat_path(path: &gat_core::lexical_path::GatPath) -> Self {
-        Self::raw(path.as_str())
+        Self::identifier(path.as_str())
     }
 
     /// A canonical Gat subpath; the root renders as `.`.
     pub(crate) fn gat_subpath(path: &gat_core::lexical_path::GatSubpath) -> Self {
         match path.as_path() {
-            Some(path) => Self::raw(path.as_str()),
-            None => Self(LineStorage::Identity(".".into())),
+            Some(path) => Self::identifier(path.as_str()),
+            None => Self::prose(".".into()).unbroken(),
         }
     }
 
     /// A remote/mount/route name, revision, or other short non-path domain
     /// identifier.
     pub(crate) fn identifier(value: &str) -> Self {
-        Self::raw(value)
+        Self::prose(display_identity(value).into_owned().into()).unbroken()
+    }
+
+    /// Show each list value explicitly, including empty strings and delimiters.
+    pub(crate) fn quoted(value: &str) -> Self {
+        Self::prose(quoted(value).into()).unbroken()
     }
 
     /// A config key that a diagnostic is about.
     pub(crate) fn config_key(value: &str) -> Self {
-        Self::raw(value)
+        Self::identifier(value)
     }
 
     /// An object id or object-id-shaped prefix.
-    pub(crate) fn oid(value: &str) -> Self {
+    pub(crate) fn oid(value: String) -> Self {
         Self::raw(value)
     }
 
     /// A native object id, rendered as hex.
     pub(crate) fn oid_value(oid: &gat_core::oid::Oid) -> Self {
-        Self::raw(oid.to_hex())
+        Self::oid(oid.to_hex())
     }
 
     /// A bounded numeric value rendered in decimal.
@@ -255,26 +378,45 @@ impl UserLine {
     #[must_use]
     pub const fn as_str(&self) -> &str {
         match &self.0 {
-            LineStorage::Prose(std::borrow::Cow::Borrowed(text))
-            | LineStorage::Identity(std::borrow::Cow::Borrowed(text)) => text,
-            LineStorage::Prose(std::borrow::Cow::Owned(text))
-            | LineStorage::Identity(std::borrow::Cow::Owned(text)) => text.as_str(),
+            LineStorage::Simple {
+                text: Cow::Borrowed(text),
+                ..
+            } => text,
+            LineStorage::Simple {
+                text: Cow::Owned(text),
+                ..
+            } => text.as_str(),
             LineStorage::Mixed(content) => content.text.as_str(),
         }
     }
 
-    pub(crate) fn into_text(self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn into_text(self) -> Cow<'static, str> {
         match self.0 {
-            LineStorage::Prose(text) | LineStorage::Identity(text) => text,
+            LineStorage::Simple { text, .. } => text,
             LineStorage::Mixed(content) => content.text.into(),
         }
     }
 
-    fn protected_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+    fn protected_ranges(&self) -> impl Iterator<Item = Range<usize>> {
         let (whole, ranges) = match &self.0 {
-            LineStorage::Prose(_) => (None, &[][..]),
-            LineStorage::Identity(text) => ((!text.is_empty()).then_some(0..text.len()), &[][..]),
+            LineStorage::Simple { text, identity, .. } => (
+                (*identity && !text.is_empty()).then_some(0..text.len()),
+                &[][..],
+            ),
             LineStorage::Mixed(content) => (None, content.protected.as_slice()),
+        };
+        whole.into_iter().chain(ranges.iter().cloned())
+    }
+
+    pub(crate) fn secondary_ranges(&self) -> impl Iterator<Item = Range<usize>> + Clone {
+        let (whole, ranges) = match &self.0 {
+            LineStorage::Simple {
+                text, secondary, ..
+            } => (
+                (*secondary && !text.is_empty()).then_some(0..text.len()),
+                &[][..],
+            ),
+            LineStorage::Mixed(content) => (None, content.secondary.as_slice()),
         };
         whole.into_iter().chain(ranges.iter().cloned())
     }
@@ -282,6 +424,10 @@ impl UserLine {
     /// Prose words suitable for wrapping, keeping dynamic identities intact,
     /// including their internal spaces and adjacent punctuation.
     pub(crate) fn wrapping_words(&self) -> impl Iterator<Item = &str> {
+        self.word_ranges().map(|range| &self.as_str()[range])
+    }
+
+    pub(crate) fn word_ranges(&self) -> impl Iterator<Item = Range<usize>> {
         let mut start = 0;
         let mut chars = self.as_str().char_indices();
         let mut protected = self.protected_ranges().peekable();
@@ -293,14 +439,14 @@ impl UserLine {
                 if ch.is_whitespace()
                     && !protected.peek().is_some_and(|range| range.contains(&index))
                 {
-                    let word = &self.as_str()[start..index];
+                    let word = start..index;
                     start = index + ch.len_utf8();
                     if !word.is_empty() {
                         return Some(word);
                     }
                 }
             }
-            let word = &self.as_str()[start..];
+            let word = start..self.as_str().len();
             start = self.as_str().len();
             (!word.is_empty()).then_some(word)
         })
@@ -360,8 +506,8 @@ mod tests {
     #[test]
     fn unbroken_compositions_preserve_approval_and_identity_whitespace() {
         assert!(matches!(
-            UserLine::authored("gat sync").unbroken().0,
-            LineStorage::Identity(std::borrow::Cow::Borrowed(_))
+            UserLine::authored("gat sync").unbroken().into_text(),
+            Cow::Borrowed("gat sync")
         ));
         let command = UserLine::compose([
             UserLine::authored("gat route remove "),
@@ -431,6 +577,34 @@ mod tests {
         assert_eq!(UserLine::authored("   ").wrapping_words().next(), None);
     }
 
+    #[test]
+    fn escaped_controls_differ_from_literal_escape_sequences_and_quotes() {
+        let newline = UserLine::identifier("dir/a\nb");
+        assert_eq!(newline.as_str(), r#""dir/a\nb""#);
+        assert_ne!(newline, UserLine::identifier(r"dir/a\nb"));
+        assert_ne!(newline, UserLine::identifier(newline.as_str()));
+        assert_eq!(UserLine::identifier(r"C:\new").as_str(), r"C:\new");
+        assert_eq!(
+            UserLine::config_key(r#""a"b""#).inline().as_str(),
+            r#""\"a\"b\"""#
+        );
+    }
+
+    #[test]
+    fn invisible_separators_are_visible_without_breaking_joined_characters() {
+        assert_eq!(
+            UserLine::identifier("a\u{200b}\u{ad}\u{2060}\u{feff}b").as_str(),
+            r#""a\u{200b}\u{ad}\u{2060}\u{feff}b""#
+        );
+        let composed = "cafe\u{301} 👩\u{200d}💻";
+        assert_eq!(UserLine::identifier(composed).as_str(), composed);
+        for value in ["\u{200d}", "\u{301}", "\u{fe0f}\u{200c}"] {
+            let expected = format!("\"{}\"", value.escape_default());
+            assert_eq!(UserLine::identifier(value).as_str(), expected);
+            assert_eq!(UserLine::quoted(value).as_str(), expected);
+        }
+    }
+
     /// Every constructor shape sanitizes once: no control character, including
     /// a line break, survives, and each is replaced by its printable escape.
     #[test]
@@ -441,20 +615,20 @@ mod tests {
                     UserLine::authored("repository "),
                     UserLine::identifier("evil\x1b[31m\ninjected"),
                 ]),
-                "repository evil\\u{1b}[31m\\ninjected",
+                r#"repository "evil\u{1b}[31m\ninjected""#,
             ),
             (
                 UserLine::identifier("first\nsecond\nthird"),
-                "first\\nsecond\\nthird",
+                r#""first\nsecond\nthird""#,
             ),
             (
                 UserLine::identifier("esc\x1bcr\rtab\tbel\x07del\x7f"),
-                "esc\\u{1b}cr\\rtab\\tbel\\u{7}del\\u{7f}",
+                r#""esc\u{1b}cr\rtab\tbel\u{7}del\u{7f}""#,
             ),
             (UserLine::authored("a\nb"), "a\\nb"),
             (
                 UserLine::identifier("txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}"),
-                "txt.\\u{202e}exe\\u{2028}next\\u{200f}\\u{2066}",
+                r#""txt.\u{202e}exe\u{2028}next\u{200f}\u{2066}""#,
             ),
             (UserLine::identifier("café ✓ \\ ' \""), "café ✓ \\ ' \""),
         ];

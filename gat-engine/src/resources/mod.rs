@@ -2,9 +2,7 @@
 mod remote;
 pub use remote::{RemoteDefault, RemoteError, RemoteOutcome, RemoteRecord, RemoteRequest, remote};
 mod route;
-pub use route::{
-    DefaultRemoteRoute, RouteDetails, RouteError, RouteOutcome, RouteRecord, RouteRequest, route,
-};
+pub use route::{RouteError, RouteOutcome, RouteRecord, RouteRequest, route};
 mod saved_selection;
 pub use saved_selection::{
     SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
@@ -12,8 +10,8 @@ pub use saved_selection::{
 };
 mod mount;
 pub use mount::{
-    MatchedRoute, MountAddRequest, MountDetails, MountError, MountOutcome, MountRecord,
-    MountRequest, MountRouteBootstrap, MountUpdateRequest, mount,
+    MountAddRequest, MountDetails, MountError, MountOutcome, MountRecord, MountRequest,
+    MountRouteBootstrap, MountUpdateRequest, mount,
 };
 mod resource;
 pub use resource::{ResourceKind, ResourceScopeError};
@@ -38,10 +36,18 @@ pub enum DefaultAction<Name> {
 }
 
 impl<Name> DefaultAction<Name> {
-    fn into_name(self) -> Option<Name> {
+    const fn name(&self) -> Option<&Name> {
         match self {
             Self::Set(name) => Some(name),
             Self::Get | Self::Unset => None,
         }
     }
+}
+
+/// A chosen default with no corresponding definition in any scope.
+/// Inspection reports this without failing or hiding the remaining definitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndefinedDefault<Name> {
+    pub name: Name,
+    pub chosen_in: gat_core::config::ConfigScope,
 }

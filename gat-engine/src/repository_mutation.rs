@@ -13,52 +13,19 @@ use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
-use gat_core::oid::Oid;
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
-    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
-    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession,
-    MaterializationPreparationError, PreparedMaterialization,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
+    DesiredStateOpenError, DesiredStateSession, MaterializationPreparationError,
+    PreparedMaterialization,
 };
-use std::collections::HashMap;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Below this size, buffered streaming avoids the setup cost of the
 /// configured large-file copy/hash strategy.
 pub const LARGE_FILE_INGEST_THRESHOLD: u64 = 64 * 1024 * 1024;
-
-/// A path eligible for add preparation, carrying what is already known about
-/// its desired entry so preparation looks up only what discovery did not.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AddCandidate {
-    path: GatPath,
-    desired: DesiredOid,
-}
-
-impl AddCandidate {
-    /// A path named directly, whose desired entry is not yet known.
-    #[must_use]
-    pub const fn new(path: GatPath) -> Self {
-        Self {
-            path,
-            desired: DesiredOid::Unknown,
-        }
-    }
-
-    #[must_use]
-    pub const fn path(&self) -> &GatPath {
-        &self.path
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DesiredOid {
-    Known(Oid),
-    Absent,
-    Unknown,
-}
 
 /// An engine-owned semantic entry paired with private I/O proof state.
 ///
@@ -110,6 +77,13 @@ pub enum RepositoryStateError {
         #[source]
         source: BoxedSource,
     },
+    /// A file selected for tracking has a name no Gat path can spell.
+    #[error("could not represent a discovered path")]
+    UnrepresentablePath {
+        path: String,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("could not read the repository .gatignore")]
     GatIgnore {
         #[source]
@@ -137,12 +111,8 @@ impl RepositoryStateError {
 
     fn from_open(error: DesiredStateOpenError) -> Self {
         match error {
-            DesiredStateOpenError::Open(source) => Self::Open {
-                source: Box::new(source.into()),
-            },
-            DesiredStateOpenError::Refresh(source) => Self::Refresh {
-                source: Box::new(source.into()),
-            },
+            DesiredStateOpenError::Open(source) => Self::open(source),
+            DesiredStateOpenError::Refresh(source) => Self::refresh(source.into()),
         }
     }
 
@@ -158,9 +128,16 @@ impl RepositoryStateError {
         }
     }
 
-    fn discover(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Discover {
-            source: Box::new(source),
+    fn discover(source: gat_io::GitDiscoveryError) -> Self {
+        if let gat_io::GitDiscoveryErrorKind::InvalidPath { path } = source.kind() {
+            Self::UnrepresentablePath {
+                path: path.clone(),
+                source: Box::new(source),
+            }
+        } else {
+            Self::Discover {
+                source: Box::new(source),
+            }
         }
     }
 
@@ -283,11 +260,15 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     pub(crate) fn open(
         repo: &'repo Repository,
         config: &'config Config,
+        force: bool,
     ) -> Result<Self, RepositoryStateError> {
-        let gatignore =
+        let gatignore = if force {
+            GatIgnore::default()
+        } else {
             GatIgnore::load(repo.layout()).map_err(|error| RepositoryStateError::GatIgnore {
                 source: error.into_source(),
-            })?;
+            })?
+        };
         let session =
             DesiredStateSession::open(repo.layout()).map_err(RepositoryStateError::from_open)?;
         Ok(Self {
@@ -320,42 +301,16 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     /// paths that must be hashed, without consulting the object cache.
     pub fn partition_reusable(
         &self,
-        candidates: Vec<AddCandidate>,
+        candidates: Vec<GatPath>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
         self.partition_reusable_with(candidates, None)
     }
 
     fn partition_reusable_with(
         &self,
-        candidates: Vec<AddCandidate>,
+        candidates: Vec<GatPath>,
         presence: Option<&gat_io::CachePresence>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        let mut unknown = candidates
-            .iter()
-            .filter(|candidate| candidate.desired == DesiredOid::Unknown)
-            .map(|candidate| &candidate.path)
-            .peekable();
-        let looked_up: HashMap<GatPath, Oid> = if unknown.peek().is_none() {
-            HashMap::new()
-        } else {
-            self.session
-                .desired_entries_exact(unknown)
-                .map_err(RepositoryStateError::read)?
-                .into_iter()
-                .map(|entry| (entry.path, entry.oid))
-                .collect()
-        };
-        let candidates = candidates
-            .into_iter()
-            .map(|candidate| {
-                let oid = match candidate.desired {
-                    DesiredOid::Known(oid) => Some(oid),
-                    DesiredOid::Absent => None,
-                    DesiredOid::Unknown => looked_up.get(&candidate.path).copied(),
-                };
-                (candidate.path, oid)
-            })
-            .collect();
         let (reused, to_hash) = self
             .session
             .partition_reusable(candidates, presence)
@@ -364,30 +319,17 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     }
 
     /// The files an add of `dir` (or of the root) would track, narrowed to
-    /// those `residual` selects. `force` adds past `.gatignore`.
+    /// those `residual` selects. `progress` counts each file as it is found.
     pub fn discover_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
-        force: bool,
         exclusions: &mut Vec<crate::AddExclusion>,
-    ) -> Result<Vec<AddCandidate>, RepositoryStateError> {
-        let gatignore = (!force).then_some(&self.gatignore);
+        progress: &gat_core::progress::ProgressHandle,
+    ) -> Result<Vec<GatPath>, RepositoryStateError> {
         self.session
-            .discover_add_candidates(dir, residual, gatignore, exclusions)
-            .map(|candidates| {
-                candidates
-                    .into_iter()
-                    .map(|(path, desired_oid)| AddCandidate {
-                        path,
-                        desired: desired_oid.map_or(DesiredOid::Absent, DesiredOid::Known),
-                    })
-                    .collect()
-            })
-            .map_err(|source: AddCandidateDiscoveryError| match source {
-                AddCandidateDiscoveryError::State(source) => RepositoryStateError::read(source),
-                AddCandidateDiscoveryError::Git(source) => RepositoryStateError::discover(source),
-            })
+            .discover_add_candidates(dir, residual, &self.gatignore, exclusions, progress)
+            .map_err(RepositoryStateError::discover)
     }
 
     /// Whether Git itself tracks `path`.
@@ -421,7 +363,7 @@ impl MaterializationSession<'_, '_, '_> {
     /// Presence checks neither open the proof database nor register byte access.
     pub fn partition_reusable(
         &self,
-        candidates: Vec<AddCandidate>,
+        candidates: Vec<GatPath>,
     ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
         self.desired
             .partition_reusable_with(candidates, Some(&self.cache_root.presence()))
@@ -431,7 +373,7 @@ impl MaterializationSession<'_, '_, '_> {
         &mut self,
         files: &[GatPath],
         strategy: IngestStrategy,
-        progress: &gat_core::progress::WorkProgress<'_>,
+        progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<MaterializedEntry>, RepositoryStateError> {
         self.cache
             .ingest_materializations(
@@ -560,7 +502,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
             proposed,
         )
         .map_err(|source| RepositoryMutationError::ReconcileGitIgnore {
-            source: Box::new(Box::new(source).into()),
+            source: Box::new(source.into()),
         })
     }
 }

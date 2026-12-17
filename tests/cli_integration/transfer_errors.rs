@@ -133,8 +133,8 @@ fn push_to_permission_denied_remote_fails_cleanly() {
 /// present in the local cache is the "missing local object" scenario --
 /// exercised here on `push`, where it is a semantic, expected condition
 /// (the object simply hasn't been fetched into this working copy's cache
-/// yet), not a corruption or backend failure, so `push` reports it as a
-/// clean per-item skip rather than a hard failure.
+/// yet). The command returns an incomplete publication report and exits
+/// nonzero, without adding a second fatal diagnostic.
 #[test]
 fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
     let tmp = init_repo();
@@ -152,10 +152,17 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
     std::fs::create_dir_all(dir.join(".gat/objects")).unwrap();
 
     let out = gat(dir, &["push"]);
-    assert_ok(&out, "gat push");
+    assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(
-        err.contains("big.bin") && err.contains("not in cache"),
+        err.starts_with("! Push incomplete: remote `origin` · 1 object missing from cache"),
+        "{err}"
+    );
+    assert!(!err.contains("error:"));
+    assert!(err.contains("`gat add <path>`"));
+    assert!(err.contains("`gat fetch --remote <name>`"));
+    assert!(
+        err.contains("big.bin") && err.contains("uncached"),
         "expected the skipped item's path named on stderr: {err}"
     );
     assert_no_low_level_error_leak(&out, &[]);

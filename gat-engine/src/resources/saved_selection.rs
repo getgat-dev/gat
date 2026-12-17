@@ -1,8 +1,8 @@
 //! Configuration-only management and lookup of reusable path selections.
-use super::DefaultAction;
 use super::resource::{
     ResourceKind, ResourceScopeError, check_add_scope, check_scope, revealed_scope,
 };
+use super::{DefaultAction, UndefinedDefault};
 use crate::{Repository, RepositoryError};
 use gat_core::{
     config::{ConfigScope, SelectionConfig},
@@ -59,22 +59,40 @@ pub struct SelectionDefault {
 
 #[derive(Clone, Debug)]
 pub enum SelectionOutcome {
-    List(Vec<SelectionRecord>),
+    List {
+        records: Vec<SelectionRecord>,
+        undefined_default: Option<UndefinedDefault<SelectionName>>,
+    },
     Show(SelectionRecord),
     Saved {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: SelectionName,
         /// Extent of the saved definition, not the number of current matches.
         unrestricted: bool,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: SelectionName,
         revealed: Option<ConfigScope>,
     },
-    Default(Option<SelectionDefault>),
+    Default {
+        effective: Option<SelectionDefault>,
+        action: DefaultAction<SelectionName>,
+        scope: ConfigScope,
+    },
+    /// Read-only inspection of a default whose definition is missing.
+    UndefinedDefault(UndefinedDefault<SelectionName>),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SavedSelectionError {
+    #[error("removing selection `{name}` would leave the default dangling")]
+    DefaultWouldDangle {
+        name: SelectionName,
+        chosen_in: ConfigScope,
+    },
     #[error("selection name is reserved")]
     ReservedName,
     #[error("selection `{name}` already exists")]
@@ -105,17 +123,21 @@ pub fn saved_selection(
         SelectionRequest::List => {
             let layers = repo.load_config_layers()?;
             let default = super::resource::definition(&layers, |c| c.selections.default.as_ref());
-            Ok(SelectionOutcome::List(
-                super::resource::definitions(&layers, |c| &c.selections.by_name)
-                    .into_iter()
-                    .map(|(name, (definition, scope))| SelectionRecord {
-                        name: name.clone(),
-                        definition: definition.clone(),
-                        scope,
-                        is_default: default.is_some_and(|(default, _)| default == name),
-                    })
-                    .collect(),
-            ))
+            let definitions = super::resource::definitions(&layers, |c| &c.selections.by_name);
+            let undefined_default = super::resource::undefined_default(default, &definitions);
+            let records = definitions
+                .into_iter()
+                .map(|(name, (definition, scope))| SelectionRecord {
+                    name: name.clone(),
+                    definition: definition.clone(),
+                    scope,
+                    is_default: default.is_some_and(|(default, _)| default == name),
+                })
+                .collect();
+            Ok(SelectionOutcome::List {
+                records,
+                undefined_default,
+            })
         }
 
         SelectionRequest::Show { name } => {
@@ -131,10 +153,18 @@ pub fn saved_selection(
             if !matches!(action, DefaultAction::Get) {
                 let edit = repo.begin_configuration_edit()?;
                 let layers = repo.load_config_layers()?;
+                // A higher-priority choice must not mask an invalid requested name.
+                if let Some(name) = action.name()
+                    && super::resource::definition(&layers, |c| c.selections.by_name.get(name))
+                        .is_none()
+                {
+                    return Err(SavedSelectionError::NotFound { name: name.clone() });
+                }
                 let mut cfg = layers.scoped(scope).clone();
-                cfg.selections.default = action.into_name();
-                layers.candidate_effective(scope, &cfg)?;
+                cfg.selections.default = action.name().cloned();
                 let result = default_outcome(
+                    action,
+                    scope,
                     &layers,
                     super::resource::candidate_definition(&layers, scope, &cfg, |c| {
                         c.selections.default.as_ref()
@@ -145,6 +175,8 @@ pub fn saved_selection(
             }
             let layers = repo.load_config_layers()?;
             default_outcome(
+                action,
+                scope,
                 &layers,
                 super::resource::definition(&layers, |c| c.selections.default.as_ref()),
             )
@@ -173,7 +205,11 @@ pub fn saved_selection(
             let unrestricted = definition.is_unrestricted();
             cfg.selections.by_name.insert(name.clone(), definition);
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Saved { name, unrestricted })
+            Ok(SelectionOutcome::Saved {
+                scope,
+                name,
+                unrestricted,
+            })
         }
         SelectionRequest::Update {
             name,
@@ -208,7 +244,11 @@ pub fn saved_selection(
             }
             let unrestricted = definition.is_unrestricted();
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Saved { name, unrestricted })
+            Ok(SelectionOutcome::Saved {
+                scope,
+                name,
+                unrestricted,
+            })
         }
         SelectionRequest::Remove { name, scope } => {
             let edit = repo.begin_configuration_edit()?;
@@ -226,8 +266,19 @@ pub fn saved_selection(
             }
             let revealed =
                 revealed_scope(&layers, scope, |c| c.selections.by_name.contains_key(&name));
+            if revealed.is_none()
+                && let Some(chosen_in) = super::resource::defining_scope(&layers, |c| {
+                    c.selections.default.as_ref() == Some(&name)
+                })
+            {
+                return Err(SavedSelectionError::DefaultWouldDangle { name, chosen_in });
+            }
             edit.commit(&layers, &cfg, scope)?;
-            Ok(SelectionOutcome::Removed { name, revealed })
+            Ok(SelectionOutcome::Removed {
+                scope,
+                name,
+                revealed,
+            })
         }
     }
 }
@@ -249,17 +300,27 @@ fn selection_record(
 }
 
 fn default_outcome(
+    action: DefaultAction<SelectionName>,
+    scope: ConfigScope,
     layers: &crate::ConfigLayers,
     choice: Option<(&SelectionName, ConfigScope)>,
 ) -> Result<SelectionOutcome, SavedSelectionError> {
-    Ok(SelectionOutcome::Default(
-        choice
-            .map(|(name, chosen_in)| {
-                Ok::<_, SavedSelectionError>(SelectionDefault {
-                    record: selection_record(layers, name.clone(), true)?,
+    let effective = match choice {
+        Some((name, chosen_in)) => match selection_record(layers, name.clone(), true) {
+            Ok(record) => Some(SelectionDefault { record, chosen_in }),
+            Err(SavedSelectionError::NotFound { name }) if matches!(action, DefaultAction::Get) => {
+                return Ok(SelectionOutcome::UndefinedDefault(UndefinedDefault {
+                    name,
                     chosen_in,
-                })
-            })
-            .transpose()?,
-    ))
+                }));
+            }
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    Ok(SelectionOutcome::Default {
+        action,
+        scope,
+        effective,
+    })
 }

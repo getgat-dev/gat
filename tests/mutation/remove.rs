@@ -14,6 +14,14 @@ fn rm(repo: &Repo, paths: &[PathBuf], cached: bool) -> Result<RemoveOutcome> {
     rm_with_progress(repo, paths, cached, &NoopProgress)
 }
 
+/// `rm` rejected an argument that selects no tracked file.
+fn assert_no_match(result: Result<RemoveOutcome>, expected: &str) {
+    match result.unwrap_err() {
+        RemoveError::NoMatch { path } => assert_eq!(path.to_string(), expected),
+        error => panic!("expected an unmatched argument, got {error:?}"),
+    }
+}
+
 fn rm_with_progress(
     repo: &Repo,
     paths: &[PathBuf],
@@ -88,7 +96,7 @@ fn rm_delete_failure_publishes_removal_and_retry_does_not_resume_cleanup() {
 
     let retry = rm(&repo, &[PathBuf::from("dir/a.bin")], false);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(retry.unwrap().paths.is_empty());
+    assert_no_match(retry, "dir/a.bin");
     assert_eq!(std::fs::read(&path).unwrap(), b"tracked");
     assert_eq!(std::fs::read(&gitignore_path).unwrap(), gitignore);
     assert_eq!(
@@ -178,12 +186,7 @@ fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
         connection
             .execute_batch("DROP TRIGGER reject_forget; DROP TRIGGER reject_forget_delete;")
             .unwrap();
-        assert!(
-            rm(&repo, &[PathBuf::from("a.bin")], cached)
-                .unwrap()
-                .paths
-                .is_empty()
-        );
+        assert_no_match(rm(&repo, &[PathBuf::from("a.bin")], cached), "a.bin");
         assert_eq!(
             gat_engine::test_support::load_materialized_for_test(&repo)
                 .unwrap()
@@ -228,12 +231,7 @@ fn rm_gitignore_failure_is_post_publication_and_retry_does_not_repair_it() {
                 .is_empty()
         );
         assert_eq!(tmp.path().join("a.bin").exists(), cached);
-        assert!(
-            rm(&repo, &[PathBuf::from("a.bin")], cached)
-                .unwrap()
-                .paths
-                .is_empty()
-        );
+        assert_no_match(rm(&repo, &[PathBuf::from("a.bin")], cached), "a.bin");
         assert!(gitignore.is_dir());
     }
 }
@@ -259,8 +257,9 @@ fn rm_on_an_untracked_path_does_not_rewrite_gat_lock() {
         .set_modified(pinned)
         .unwrap();
 
-    let outcome = rm(&repo, &[PathBuf::from("not-tracked.bin")], false).unwrap();
-    assert!(outcome.paths.is_empty());
+    let paths = ["big.bin", "not-tracked.bin"].map(PathBuf::from);
+    assert_no_match(rm(&repo, &paths, false), "not-tracked.bin");
+    assert!(tmp.path().join("big.bin").exists());
 
     assert_eq!(
         std::fs::metadata(&lock_path).unwrap().modified().unwrap(),
@@ -576,8 +575,9 @@ fn rm_glob_matching_nothing_tracked_does_no_directory_cleanup() {
     let repo = ::test_support::repository(tmp.path());
     std::fs::create_dir_all(tmp.path().join("untracked")).unwrap();
 
-    let outcome = rm(&repo, &[PathBuf::from("untracked/*.bin")], false).unwrap();
-    assert!(outcome.paths.is_empty());
+    let result = rm(&repo, &[PathBuf::from("untracked/*.bin")], false);
+    assert_no_match(result, "untracked/*.bin");
+    assert_no_match(rm(&repo, &[PathBuf::from(".")], false), ".");
     assert!(tmp.path().join("untracked").exists());
 }
 
@@ -730,6 +730,7 @@ fn rm_removes_lock_entry_even_when_file_already_missing_on_disk() {
         add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
         std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
         let outcome = rm(&repo, &[PathBuf::from("big.bin")], cached).unwrap();
+        assert_eq!(outcome.cached, cached);
         assert_eq!(outcome.paths.len(), 1, "cached={cached}");
         assert!(
             gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -1463,10 +1464,9 @@ fn rm_on_a_symlinked_directory_argument_matching_nothing_tracked_does_no_cleanup
     // No lock rows live under `link`: directory cleanup is derived only
     // from concretely removed tracked paths, so a selector matching
     // nothing must never even look at (let alone recurse into) the
-    // selector's own directory argument -- succeeding with nothing
-    // removed, and leaving the symlinked target's contents untouched.
-    let outcome = rm(&repo, &[PathBuf::from("link")], false).unwrap();
-    assert!(outcome.paths.is_empty());
+    // selector's own directory argument -- failing with nothing removed,
+    // and leaving the symlinked target's contents untouched.
+    assert_no_match(rm(&repo, &[PathBuf::from("link")], false), "link");
     assert!(outside.path().join("nested").exists());
 }
 
@@ -1822,6 +1822,34 @@ fn rm_scoped_never_has_more_than_one_active_progress_task() {
         1,
         "the sparse rm pipeline must never have more than one progress task active at once"
     );
+}
+
+/// Deleting files knows its total up front; `--cached` deletes none.
+#[test]
+fn rm_counts_the_files_it_deletes() {
+    use crate::common::RecordingProgress;
+    use gat_core::progress::ProgressOperation;
+
+    for cached in [false, true] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        for file in ["data/a.bin", "data/b.bin", "data/c.bin"] {
+            std::fs::write(tmp.path().join(file), file).unwrap();
+        }
+        add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+
+        let progress = RecordingProgress::new();
+        rm_with_progress(&repo, &[PathBuf::from("data")], cached, &progress).unwrap();
+
+        assert_eq!(progress.max_active_tasks(), 1);
+        if cached {
+            assert_eq!(progress.count_of(ProgressOperation::Deleting), 0);
+        } else {
+            let task = progress.only(ProgressOperation::Deleting);
+            assert_eq!((task.position, task.total), (3, Some(3)));
+        }
+    }
 }
 
 /// Root removal must keep selection and publication progress sequential

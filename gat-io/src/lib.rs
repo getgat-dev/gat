@@ -504,14 +504,14 @@ pub use git::{
     test_support as git_test_support,
 };
 pub use state::{
-    AddCandidateDiscoveryError, DesiredMutationOpenError, DesiredMutationSession,
-    DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
-    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, GitIgnoreProof,
-    GitIgnoreState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
-    MountReplayResult, PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth,
-    StateDatabaseUnreadable, StateMaintenanceError, StateMutation, StateSqlError,
-    StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars, inspect_database,
-    rebuild_atomically, remove_stale_sidecars,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError, DesiredQuery,
+    DesiredRefresh, DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError,
+    DesiredStateSession, DesiredWalk, DirtyRow, GitIgnoreProof, GitIgnoreState,
+    MaterializationPreparationError, MaterializedRow, MountMutationSession, MountReplayResult,
+    PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth, StateDatabaseUnreadable,
+    StateMaintenanceError, StateMutation, StateSqlError, StateSqlErrorKind, StateStore,
+    StateStoreError, count_stale_sidecars, inspect_database, rebuild_atomically,
+    remove_stale_sidecars,
 };
 pub use worktree::{
     DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,

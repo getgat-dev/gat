@@ -4,6 +4,9 @@ With fewer than two revisions, the right side is the working lock: the current
 `gat.lock` on disk, shown as `working lock`. Diff never reads working files; run
 {{command:add}} first to include unrecorded edits, or `gat sync --dry-run` to find them. Mount-owned entries show their mount name.
 
+Rows use `A` for added, `M` for modified, and `D` for removed paths. Use
+`gat diff -o` to see every changed path.
+
 | Revisions supplied | Comparison |
 | --- | --- |
 | None | `HEAD` against the current lock. |

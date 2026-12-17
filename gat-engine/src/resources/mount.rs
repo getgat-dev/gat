@@ -84,13 +84,6 @@ pub struct MountRouteBootstrap {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MatchedRoute {
-    pub name: RouteName,
-    pub path: GatPath,
-    pub remote: RemoteName,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountDetails {
     pub name: MountName,
     pub location: GitLocationSpec,
@@ -101,8 +94,8 @@ pub struct MountDetails {
     pub include: Vec<GatGlobPattern>,
     pub exclude: Vec<GatGlobPattern>,
     pub tracked_rows: u64,
-    pub route: Option<MatchedRoute>,
-    pub default_remote: Option<RemoteName>,
+    pub route: Option<super::RouteRecord>,
+    pub default_remote: Option<super::RemoteDefault>,
     pub scope: ConfigScope,
 }
 
@@ -111,12 +104,16 @@ pub enum MountOutcome {
     List(Vec<MountRecord>),
     Show(Box<MountDetails>),
     Added {
+        /// Scope the change was written to, including any bootstrapped route.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         entries: usize,
         route: Option<MountRouteBootstrap>,
     },
     Updated {
+        /// Scope the change was written to, including any bootstrapped route.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         removed: usize,
@@ -124,11 +121,13 @@ pub enum MountOutcome {
         route: Option<MountRouteBootstrap>,
     },
     Removed {
+        /// Scope the change was written to.
+        scope: ConfigScope,
         name: MountName,
         target: GatPath,
         owned_rows: u64,
         detach_only: bool,
-        route_remaining: Option<RouteName>,
+        route_remaining: Option<super::RouteRecord>,
     },
 }
 
@@ -260,11 +259,7 @@ fn show_mount(
             let route = effective
                 .routes
                 .route_for(&source.target)
-                .map(|route| MatchedRoute {
-                    name: route.name.clone(),
-                    path: route.route.clone(),
-                    remote: route.remote.clone(),
-                });
+                .and_then(|route| super::RouteRecord::find(&layers, route.name));
             let scope = mount_defining_scope(&layers, &name).unwrap_or(ConfigScope::Project);
             Ok(MountOutcome::Show(Box::new(MountDetails {
                 name,
@@ -277,7 +272,7 @@ fn show_mount(
                 exclude: source.exclude,
                 tracked_rows,
                 route,
-                default_remote: effective.remotes.default,
+                default_remote: super::RemoteDefault::effective(&layers),
                 scope,
             })))
         })
@@ -309,8 +304,10 @@ fn remove_mount(
                 scope,
                 &existing.target,
             )?;
+            // Removing a mount leaves all route definitions untouched. The
+            // matching route can belong to a different configuration scope.
             let route_remaining = find_route_by_path(&post_effective.routes, &existing.target)
-                .map(|(name, _)| name.clone());
+                .and_then(|(name, _)| super::RouteRecord::find(&layers, name));
             let owned_rows = if detach_only {
                 let count = mount.desired_count(&existing.target)?;
                 mount.detach(scope, &post_config)?;
@@ -328,6 +325,7 @@ fn remove_mount(
                     .removed as u64
             };
             Ok(MountOutcome::Removed {
+                scope,
                 name,
                 target: existing.target,
                 owned_rows,
@@ -422,6 +420,7 @@ fn add_mount(
                 prepared.rows(selection),
             ))?;
             Ok(MountOutcome::Added {
+                scope,
                 name,
                 target,
                 entries: applied.imported,
@@ -559,6 +558,7 @@ fn update_mount(
                     prepared_source.rows(selection),
                 ))?;
                 Ok(Attempt::Applied(Box::new(MountOutcome::Updated {
+                    scope: request.scope,
                     name: request.name.clone(),
                     target,
                     removed: applied.removed,

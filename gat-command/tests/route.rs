@@ -1,6 +1,5 @@
 use gat_command::{
-    DefaultRemoteRoute, RemoteRequest, RouteDetails, RouteError, RouteOutcome, RouteRequest,
-    remote, route,
+    RemoteRequest, RouteError, RouteOutcome, RouteRecord, RouteRequest, remote, route,
 };
 use gat_core::config::ConfigScope;
 use gat_core::endpoint::RemoteUrlTemplate;
@@ -183,7 +182,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert!(matches!(
         updated,
-        RouteOutcome::Updated { name, path: updated_path, remote }
+        RouteOutcome::Updated { name, path: updated_path, remote, changed: true, scope: ConfigScope::Project }
             if name == route_name("models")
                 && updated_path == path("vendor/models")
                 && remote == remote_name("secure")
@@ -201,7 +200,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert!(matches!(
         updated,
-        RouteOutcome::Updated { name, path: updated_path, remote }
+        RouteOutcome::Updated { name, path: updated_path, remote, changed: true, scope: ConfigScope::Project }
             if name == route_name("models")
                 && updated_path == path("vendor/models/v2")
                 && remote == remote_name("secure")
@@ -236,9 +235,10 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert_eq!(
         shown,
-        RouteOutcome::Show(RouteDetails {
+        RouteOutcome::Show(RouteRecord {
             name: route_name("models"),
             path: path("vendor/models/local"),
+            remote_defined: true,
             remote: remote_name("origin"),
             scope: ConfigScope::Local,
         })
@@ -254,7 +254,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     };
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].name, route_name("models"));
-    assert!(matches!(default_remote, DefaultRemoteRoute::Missing));
+    assert!(default_remote.is_none());
 
     route(
         &repo,
@@ -273,7 +273,7 @@ fn update_list_show_and_remove_preserve_identity_scope_and_default_fallback() {
     .unwrap();
     assert!(matches!(
         shown,
-        RouteOutcome::Show(RouteDetails {
+        RouteOutcome::Show(RouteRecord {
             path: revealed_path,
             remote,
             scope: ConfigScope::Project,

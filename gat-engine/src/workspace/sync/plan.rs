@@ -177,11 +177,11 @@ impl<'a> MergeBuffer<'a> {
         self.flush_if_full()
     }
 
-    /// Forward a validated stat-proof refresh straight to the sink. The merge
-    /// records one only for a row that needs no action, so it never shares a
-    /// path with a buffered action and needs no ordering against the buffer.
-    fn state_mutation(&mut self, mutation: StateMutation) -> Result<()> {
-        self.sink.state_mutation(mutation)
+    /// Forward a row that needs no action straight to the sink. It never
+    /// shares a path with a buffered action, so it needs no ordering against
+    /// the buffer.
+    fn unchanged(&mut self, refresh: Option<StateMutation>) -> Result<()> {
+        self.sink.unchanged(refresh)
     }
 
     fn flush_if_full(&mut self) -> Result<()> {
@@ -332,7 +332,7 @@ impl super::PlanSink for CollectPlanSink {
         Ok(())
     }
 
-    fn state_mutation(&mut self, _mutation: StateMutation) -> Result<()> {
+    fn unchanged(&mut self, _refresh: Option<StateMutation>) -> Result<()> {
         Ok(())
     }
 }
@@ -522,6 +522,7 @@ fn merge_desired_with_prior<'a>(
             (Some(desired), Some(prior)) if &desired.path == prior.path() => {
                 let target_matches_prior = desired.oid == prior.oid();
                 let rematerialize = target_matches_prior && policy.rematerialize();
+                let mut refresh = None;
                 let intent = if validation == Validation::TrustState {
                     (!target_matches_prior)
                         .then_some(MaterializationIntent::Publish(PublishKind::Replace))
@@ -538,9 +539,7 @@ fn merge_desired_with_prior<'a>(
                             Some(MaterializationIntent::Publish(PublishKind::Replace))
                         }
                         FileStatus::Matches => {
-                            if let Some(mutation) = status.into_state_refresh(&desired.path) {
-                                buffer.state_mutation(mutation)?;
-                            }
+                            refresh = status.into_state_refresh(&desired.path);
                             None
                         }
                         FileStatus::Differs if rematerialize => Some(
@@ -551,8 +550,11 @@ fn merge_desired_with_prior<'a>(
                         }
                     }
                 };
-                if let Some(intent) = intent {
-                    buffer.push_pending(PendingCache::new(desired.into_owned(), intent))?;
+                match intent {
+                    Some(intent) => {
+                        buffer.push_pending(PendingCache::new(desired.into_owned(), intent))?;
+                    }
+                    None => buffer.unchanged(refresh)?,
                 }
                 current_desired = next_desired_checked!();
                 current_prior = next_prior_checked!();

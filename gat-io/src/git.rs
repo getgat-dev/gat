@@ -13,6 +13,7 @@ use gat_core::oid::Oid;
 
 use crate::RepositoryLayout;
 
+mod clone_progress;
 mod discovery;
 mod gitignore;
 mod history;

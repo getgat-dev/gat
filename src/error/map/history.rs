@@ -11,7 +11,7 @@ impl From<gat_core::history::ReversedTimeWindow> for Failure {
                 ErrorCode::InvalidArgumentValue,
                 "The history start date must not be later than the end date",
             )
-            .with_hint("Use --since with a date at or before --until."),
+            .with_hint("Use `--since` with a date at or before `--until`."),
             err,
         )
     }
@@ -20,7 +20,7 @@ impl From<gat_core::history::ReversedTimeWindow> for Failure {
 pub(super) fn open_repository_diagnostic() -> Diagnostic {
     Diagnostic::new(
         ErrorCode::RepositoryUnavailable,
-        "Could not open the git repository",
+        "Could not open the Git repository",
     )
 }
 
@@ -30,7 +30,11 @@ pub(super) fn unresolved_revision_diagnostic(revision: &str) -> Diagnostic {
         "Could not resolve that revision",
     )
     .with_subject(UserLine::identifier(revision))
-    .with_hint("Check the revision/branch/tag name and try again.")
+    .with_hint(if revision == "HEAD" {
+        "Check that the current branch has at least one commit."
+    } else {
+        "Check the branch, tag or commit ID and try again."
+    })
 }
 
 pub(super) fn invalid_lock_snapshot_diagnostic(label: &str) -> Diagnostic {
@@ -46,11 +50,9 @@ impl From<HistoryError> for Failure {
     fn from(err: HistoryError) -> Self {
         match err.kind() {
             HistoryErrorKind::InvalidDate => {
-                let diagnostic = Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "That date could not be parsed",
-                )
-                .with_subject(UserLine::identifier(err.subject()));
+                let diagnostic = Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid date")
+                    .with_subject(UserLine::identifier(err.subject()))
+                    .with_hint("Use a Git date such as `2025-01-30`.");
                 Self::with_source(diagnostic, err)
             }
             HistoryErrorKind::OpenRepository => {
@@ -94,6 +96,8 @@ mod tests {
 
         assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
         assert_eq!(failure.diagnostic().subject(), Some(input));
+        assert!(failure.diagnostic().hints()[0].contains("2025-01-30"));
+        assert!(gat_engine::parse_cli_date("2025-01-30").is_ok());
         assert!(
             failure
                 .technical_source()
@@ -119,7 +123,7 @@ mod tests {
         );
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not open the git repository"
+            "Could not open the Git repository"
         );
         assert_eq!(
             failure.diagnostic().subject(),

@@ -21,7 +21,6 @@ use super::upload::{
     worker_error,
 };
 use super::{RemotePresenceObligation, Routing, TransferServices};
-use crate::ProgressUpdates;
 use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
@@ -29,7 +28,7 @@ use crate::remote_executor::RemoteExecutor;
 use futures::StreamExt;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_core::progress::ProgressActivity;
+use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{
     CacheError, CompletedCacheVerification, RemoteClient, RemoteError, VerifiedCacheEntry,
     VerifiedCacheObject,
@@ -98,15 +97,16 @@ pub enum PublishError {
 ///
 /// [`Self::publish`] consumes the publisher and hands it back while the
 /// pipeline runs. On the first failure the pipeline stops admitting, drains
-/// every started request and returns the failure of the lowest input index,
-/// independent of completion order and of the in-flight limit; the publisher
-/// is gone, so nothing can be admitted or finished afterward. Otherwise call
+/// every started request, retires every completed obligation and returns the
+/// failure of the lowest input index, independent of completion order and of
+/// the in-flight limit; the publisher is gone, so nothing can be admitted or
+/// finished afterward. Otherwise call
 /// [`Self::finish`] once the walk ends, even when the walk itself failed, so
 /// an earlier object's failure takes precedence and nothing is abandoned.
-pub struct Publisher<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Publish>);
+pub struct Publisher<'op>(Pipeline<'op, PublishObject, Publish>);
 
-impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
-    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+impl<'op> Publisher<'op> {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self(Pipeline::new(services, progress))
     }
 
@@ -125,8 +125,8 @@ impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
     /// request drained.
     pub fn publish(
         mut self,
-        obligation: T,
-        retired: &mut impl FnMut(T, PublishStatus),
+        obligation: PublishObject,
+        retired: &mut impl FnMut(PublishObject, PublishStatus),
     ) -> Result<Self, PublishError> {
         self.0.admit(obligation, retired)?;
         Ok(self)
@@ -138,7 +138,7 @@ impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
     /// Returns the lowest-index failure, or cancellation.
     pub fn finish(
         mut self,
-        retired: &mut impl FnMut(T, PublishStatus),
+        retired: &mut impl FnMut(PublishObject, PublishStatus),
     ) -> Result<(), PublishError> {
         self.0.conclude(retired)
     }
@@ -150,7 +150,7 @@ impl<'op, T: RemotePresenceObligation> Publisher<'op, T> {
 pub struct PresenceCheck<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Check>);
 
 impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
-    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self(Pipeline::new(services, progress))
     }
 
@@ -710,19 +710,17 @@ struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
     clients: BTreeMap<RemoteId, RemoteClient>,
     state: PipelineState<T, M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
-    progress: ProgressUpdates,
-    started: bool,
+    progress: ProgressHandle,
 }
 
 impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
-    fn new(services: TransferServices<'op>, progress: ProgressUpdates) -> Self {
+    fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self {
             services,
             clients: BTreeMap::new(),
             state: PipelineState::default(),
             spawned: Spawned::default(),
             progress,
-            started: false,
         }
     }
 
@@ -731,11 +729,10 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         obligation: T,
         retired: &mut impl FnMut(T, M::Status),
     ) -> Result<(), M::Error> {
-        if !self.started {
-            self.started = true;
+        let index = self.state.in_flight.admit(obligation);
+        if index == 0 {
             self.progress.set_activity(M::ACTIVITY);
         }
-        let index = self.state.in_flight.admit(obligation);
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_admission(self.state.in_flight.len());
         match self.open_remote(index) {
@@ -744,7 +741,8 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         }
         self.advance(retired, self.services.limits.transfer.in_flight.get() - 1);
         if self.stopping() {
-            return Err(self.stop(retired));
+            self.drain(retired);
+            return Err(self.stopped(retired));
         }
         Ok(())
     }
@@ -762,7 +760,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         };
         let client = self
             .services
-            .open_remote(remote.id(), self.progress.task())
+            .open_remote(remote.id(), &self.progress)
             .map_err(|source| {
                 RemotePresenceError::remote_open(
                     self.services.remotes_catalog,
@@ -779,9 +777,10 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         self.state.error.is_set() || self.services.remote_executor.is_cancelled()
     }
 
-    /// Drains a stopping pipeline and returns why it stopped.
-    fn stop(&mut self, retired: &mut impl FnMut(T, M::Status)) -> M::Error {
-        self.drain(retired);
+    /// Reports what a drained, stopping pipeline completed, including work
+    /// behind the failed obligation, and returns why it stopped.
+    fn stopped(&mut self, retired: &mut impl FnMut(T, M::Status)) -> M::Error {
+        self.state.in_flight.abandon(retired);
         self.state.error.take_or(M::cancelled)
     }
 
@@ -789,14 +788,13 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn drain(&mut self, retired: &mut impl FnMut(T, M::Status)) {
         self.advance(retired, 0);
         self.release_queued();
-        self.progress.flush();
     }
 
     /// Drains every admitted obligation and reports the outcome.
     fn conclude(&mut self, retired: &mut impl FnMut(T, M::Status)) -> Result<(), M::Error> {
         self.drain(retired);
         if self.stopping() {
-            return Err(self.state.error.take_or(M::cancelled));
+            return Err(self.stopped(retired));
         }
         assert_eq!(
             self.state.in_flight.len(),
@@ -819,7 +817,6 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             }
             self.schedule();
             self.state.in_flight.retire(&mut *retired);
-            self.progress.flush_if_due();
             if self.spawned.is_idle() {
                 // This pipeline is its operation's only transfer coordinator
                 // and admission never refuses work while nothing is held, so
@@ -835,8 +832,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             if !self.stopping() && self.state.in_flight.len() <= keep {
                 break;
             }
-            let next =
-                tokio::runtime::Handle::current().block_on(self.progress.wait(self.spawned.next()));
+            let next = tokio::runtime::Handle::current().block_on(self.spawned.next());
             if let Some(completion) = next {
                 self.process(completion);
             }
@@ -1030,8 +1026,7 @@ fn cache_error(path: GatPath, source: CacheError) -> UploadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// Obligations stream in one at a time. File presence still shares
     /// workers instead of starting one per obligation: a partial batch only
@@ -1053,7 +1048,7 @@ mod tests {
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
         let mut pipeline = Pipeline::<PublishObject, Check>::new(
             operation.transfer_services(),
-            crate::transfer::fixtures::updates(),
+            ProgressHandle::default(),
         );
         let count = 200;
         let mut retired = 0;
@@ -1075,21 +1070,6 @@ mod tests {
             submissions <= usize::from(count) / 4,
             "{submissions} workers for {count} obligations"
         );
-    }
-
-    #[derive(Default)]
-    struct RecordingBackend {
-        increments: Mutex<Vec<u64>>,
-    }
-
-    impl ActivityBackend for RecordingBackend {
-        fn inc(&self, delta: u64) {
-            self.increments.lock().unwrap().push(delta);
-        }
-
-        fn set_activity(&self, _activity: &ProgressActivity) {}
-
-        fn finish(&self) {}
     }
 
     fn assert_send_static<T: Send + 'static>() {}
@@ -1122,15 +1102,12 @@ mod tests {
     }
 
     #[test]
-    fn completing_obligations_increments_progress_once_and_retires_in_input_order() {
-        let backend = Arc::new(RecordingBackend::default());
-        let task = ProgressTask::from_backend(backend.clone());
+    fn completed_obligations_retire_in_input_order() {
         let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a"]);
         let objects: Vec<_> = (0..4)
             .map(|tag| publish_object(handles[0].id(), tag))
             .collect();
         let mut state = admitted_state(&objects);
-        let mut progress = ProgressUpdates::new(task.handle());
         for (index, status) in [
             (1, PublishStatus::AlreadyPresent),
             (3, PublishStatus::Uploaded),
@@ -1138,7 +1115,6 @@ mod tests {
             (2, PublishStatus::CacheCorrupt),
         ] {
             state.in_flight.complete(index, status);
-            progress.inc(1);
         }
         let mut retired = Vec::new();
         state.in_flight.retire(|object, status| {
@@ -1153,8 +1129,6 @@ mod tests {
                 (3, PublishStatus::Uploaded),
             ]
         );
-        progress.flush();
-        assert_eq!(*backend.increments.lock().unwrap(), vec![4]);
     }
 
     #[test]
@@ -1642,7 +1616,7 @@ mod tests {
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
         let mut pipeline = Pipeline::<PublishObject, M>::new(
             operation.transfer_services(),
-            crate::transfer::fixtures::updates(),
+            ProgressHandle::default(),
         );
         for tag in 0..count {
             let object = publish_object(resolved.id(), tag);
@@ -1668,8 +1642,8 @@ mod tests {
     }
 
     /// Every order in which four presence checks can complete, two of them
-    /// failing, reports the lowest failing index and retires exactly the
-    /// obligations before it, whichever failure or success arrives first.
+    /// failing, reports the lowest failing index, retires only what precedes
+    /// it while running, and retires the later completion once it stops.
     #[test]
     fn presence_failures_report_the_lowest_index_in_every_completion_order() {
         let outcomes = [Some(true), None, Some(false), None];
@@ -1700,12 +1674,14 @@ mod tests {
                 }
                 assert_eq!(error_index(pipeline), Some(1), "order {order:?}");
                 assert_eq!(*retired, [(0, true)], "order {order:?}");
-                let mut late =
-                    |_: PublishObject, _: bool| panic!("nothing retires after a failure");
+                let mut record = |object: PublishObject, present| {
+                    retired.push((object.oid.as_bytes()[0], present));
+                };
                 assert!(matches!(
-                    pipeline.conclude(&mut late),
+                    pipeline.conclude(&mut record),
                     Err(RemotePresenceError::PresenceCheck { .. })
                 ));
+                assert_eq!(*retired, [(0, true), (2, false)], "order {order:?}");
             });
         }
     }

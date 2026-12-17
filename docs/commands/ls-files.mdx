@@ -20,9 +20,7 @@ or [gat status](/commands/status) to compare the working lock with the staged lo
 | `jsonl` | One [JSON Lines](https://jsonlines.org) object per file: `{"path":"…","oid":"…"}`. Control and bidirectional formatting characters in the path are `\u`-escaped. |
 
 <Note>
-Use `raw` or `jsonl` in scripts. Both write every selected file in lock order
-with nothing else on standard output, and an empty selection writes nothing.
-When a selection limits the listing, a hint on standard error says so.
+Use `raw` or `jsonl` in scripts. Both write every selected file in lock order.
 The `default` report is for people and may change; `--full-output` shows all
 of its rows and complete paths.
 </Note>
@@ -58,45 +56,42 @@ Options:
 
           Possible values:
           - default: Report with a heading, limited rows, hints, and a count
-          - raw:     Every file as a `gat.lock` row: `<oid><TAB><escaped path>`
+          - raw:     One `gat.lock` row per file, with a tab between the object
+            ID and escaped path
           - jsonl:   Every file as a JSON Lines object with `path` and `oid`
-
-          [default: default]
 
   -o, --full-output
           Show all rows and complete details
 
+  -p, --no-progress
+          Disable progress bars and spinners
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Path selection:
       --selection <NAME>
           Use this saved selection without changing the default
 
           Applies to this operation only.
 
       --path <PATH>
-          Select this file or subtree
+          Select a file or subtree
 
-          When selecting from this repository, the path is relative to the
-          current directory, like Git, and is stored and displayed relative to
-          the repository root: `--path .` selects the current directory (the
-          whole repository when run from its root). Any explicit `--path`,
-          `--include`, or `--exclude` replaces the complete configured
-          selection.
+          For repository operations, paths are relative to the current
+          directory. Any inline selector replaces the configured selection. Use
+          `--path .` at the repository root for all paths.
 
-      --include <INCLUDE>
-          Include paths matching this glob under `--path`; repeatable
+      --include <GLOB>
+          Include matching paths under `--path` (repeatable)
 
-          Matched relative to `--path`. Component-aware: `*.bin` matches only
-          immediate children, while `**/*.bin` matches recursively. Empty means
-          everything under `--path`.
+          Use `*.bin` for immediate children or `**/*.bin` for recursive
+          matches. The default includes everything.
 
-      --exclude <EXCLUDE>
-          Exclude paths matching this glob under `--path`; repeatable
+      --exclude <GLOB>
+          Exclude matching paths under `--path` (repeatable)
 
-          Matched relative to `--path`. Excludes from the `--include` matches
-          (or from everything under `--path`, if `--include` is empty).
-          Component-aware like `--include`; exclude always wins over include.
-
-  -h, --help
-          Print help (see a summary with '-h')
+          Exclusions take precedence over includes.
 ```
 
 </Accordion>

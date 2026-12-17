@@ -14,7 +14,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::MountName;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
-    with_progress,
+    ProgressUnit, with_progress,
 };
 use gat_core::selection::Selection;
 use gat_io::{AtomicError, RepoLock};
@@ -157,14 +157,26 @@ impl MountSourceLocation {
         cancellation: &crate::TransferCancellation,
     ) -> Result<PreparedMountSource, MountSourceError> {
         let worktree = match self.location.kind() {
-            gat_io::GitLocationKind::LocalPath => {
-                gat_io::prepare_worktree(&self.location, cancellation.git_interrupt())
-                    .map_err(MountSourceError::prepare)?
-            }
+            gat_io::GitLocationKind::LocalPath => gat_io::prepare_worktree(
+                &self.location,
+                cancellation.git_interrupt(),
+                &ProgressHandle::default(),
+            )
+            .map_err(MountSourceError::prepare)?,
             gat_io::GitLocationKind::Clone => with_progress(
                 progress,
-                ProgressSpec::indeterminate(ProgressOperation::CloningSource),
-                |_| gat_io::prepare_worktree(&self.location, cancellation.git_interrupt()),
+                ProgressSpec::items(
+                    ProgressOperation::CloningSource,
+                    ProgressUnit::Objects,
+                    None,
+                ),
+                |task| {
+                    gat_io::prepare_worktree(
+                        &self.location,
+                        cancellation.git_interrupt(),
+                        &task.handle(),
+                    )
+                },
             )
             .map_err(MountSourceError::prepare)?,
         };

@@ -4,7 +4,6 @@ use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
-use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
     with_progress,
@@ -15,7 +14,6 @@ use gat_engine::{
     SyncOptions as EngineSyncOptions, SyncOutcome as EngineSyncOutcome, sync_from_snapshot,
     sync_unresolved,
 };
-use std::collections::HashSet;
 
 /// Raw invocation preferences. Configuration precedence is resolved before any
 /// fetch, repair, or reconciliation is dispatched. Preview suppresses transfers.
@@ -38,11 +36,65 @@ pub struct SyncRequest {
 pub struct SyncOutcome {
     pub scope: super::SelectionScope,
     pub outcome: EngineSyncOutcome,
+    /// Downloads completed by this invocation, excluding cache hits.
     pub fetched: usize,
+    /// Paths whose cache content was successfully repaired.
     pub repaired: usize,
     pub repair_failures: Vec<super::RepairFailure>,
     pub reshaped: Option<LockShardLevels>,
     pub shallow: bool,
+}
+
+/// Counts of files, cache work and lock changes, independent of any findings
+/// that a subsequent reconciliation pass may invalidate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncChanges {
+    pub fetched: usize,
+    pub repaired: usize,
+    pub reshaped: Option<LockShardLevels>,
+    pub materialized: usize,
+    pub replaced: usize,
+    pub rematerialized: usize,
+    /// Managed paths removed, including stale records for files already gone.
+    pub removed: usize,
+    /// Rule count after a change to the managed block, including its removal.
+    pub gitignore_rules: Option<usize>,
+}
+
+impl SyncChanges {
+    /// These cache and lock changes with the files and rules `pass` changed.
+    fn with_pass(self, pass: &EngineSyncOutcome) -> Self {
+        Self {
+            materialized: pass.materialized,
+            replaced: pass.replaced,
+            rematerialized: pass.rematerialized,
+            removed: pass.removed,
+            gitignore_rules: pass
+                .gitignore
+                .filter(|ignore| ignore.changed)
+                .map(|ignore| ignore.count),
+            ..self
+        }
+    }
+
+    /// Keeps the work a failed pass had applied.
+    fn failed_pass(&mut self, error: EngineSyncError) -> EngineSyncError {
+        if let Some(pass) = error.completed() {
+            *self = self.with_pass(pass);
+        }
+        error
+    }
+
+    fn failure(self, source: SyncError) -> SyncError {
+        if self == Self::default() {
+            source
+        } else {
+            SyncError::Partial {
+                source: Box::new(source),
+                effects: self,
+            }
+        }
+    }
 }
 
 impl SyncOutcome {
@@ -52,6 +104,39 @@ impl SyncOutcome {
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         self.outcome.is_clean()
+    }
+
+    /// Includes planned worktree changes for a preview. Cache and lock
+    /// changes always describe completed work.
+    #[must_use]
+    pub fn changes(&self) -> SyncChanges {
+        self.cache_and_lock_changes().with_pass(&self.outcome)
+    }
+
+    /// Excludes previewed work, including a planning pass before rematerialization.
+    #[must_use]
+    pub fn confirmed_effects(&self) -> SyncChanges {
+        if self.outcome.dry_run {
+            self.cache_and_lock_changes()
+        } else {
+            self.changes()
+        }
+    }
+
+    fn cache_and_lock_changes(&self) -> SyncChanges {
+        SyncChanges {
+            fetched: self.fetched,
+            repaired: self.repaired,
+            reshaped: self.reshaped,
+            ..SyncChanges::default()
+        }
+    }
+
+    fn fetch_failure(self, source: super::FetchError) -> SyncError {
+        SyncError::FetchDuringSync {
+            source: Box::new(source),
+            outcome: Box::new(self),
+        }
     }
 }
 
@@ -69,6 +154,20 @@ pub enum SyncError {
     Reconciliation(#[from] EngineSyncError),
     #[error(transparent)]
     Fetch(#[from] Box<super::FetchError>),
+    /// Some steps completed, but there is no final reconciliation outcome.
+    #[error("{source}")]
+    Partial {
+        #[source]
+        source: Box<Self>,
+        effects: SyncChanges,
+    },
+    /// Fetch failed, but reconciliation ran and may have applied changes.
+    #[error("fetch failed during reconciliation")]
+    FetchDuringSync {
+        #[source]
+        source: Box<super::FetchError>,
+        outcome: Box<SyncOutcome>,
+    },
 }
 
 impl From<gat_engine::RepoSnapshotError> for SyncError {
@@ -309,6 +408,27 @@ fn sync_with_operation_impl(
     request: ReconciliationRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
+    let mut confirmed = SyncChanges {
+        fetched: request.fetched,
+        ..SyncChanges::default()
+    };
+    let (outcome, failure) = reconcile(operation, request, &mut confirmed, progress)
+        .map_err(|source| confirmed.failure(source))?;
+    match failure {
+        Some(source) => Err(outcome.fetch_failure(source)),
+        None => Ok(outcome),
+    }
+}
+
+/// Keeps `confirmed` at the work completed so far, so any step may fail with
+/// `?` and the caller still reports it. A failed fetch does not stop the
+/// remaining steps and is returned beside their outcome.
+fn reconcile(
+    operation: &mut Operation<'_>,
+    request: ReconciliationRequest,
+    confirmed: &mut SyncChanges,
+    progress: &dyn ProgressReporter,
+) -> Result<(SyncOutcome, Option<super::FetchError>), SyncError> {
     operation.check_cancelled()?;
     // An explicit override is validated even when nothing turns out to need
     // a transfer, so a mistyped name never passes silently.
@@ -327,16 +447,16 @@ fn sync_with_operation_impl(
         dry_run: request.mode.is_preview(),
         policy: request.policy,
     };
-    let sync_task = progress.begin(ProgressSpec::indeterminate(
+    let sync_task = progress.begin(ProgressSpec::items(
         ProgressOperation::Synchronizing,
+        ProgressUnit::Files,
+        None,
     ));
-    let reshaped = if options.dry_run {
-        None
-    } else {
-        operation.reshape_lock_if_needed(|| {
+    if !options.dry_run {
+        confirmed.reshaped = operation.reshape_lock_if_needed(|| {
             sync_task.set_activity(ProgressActivity::ReshapingLock);
-        })?
-    };
+        })?;
+    }
 
     // Rematerialization rewrites every selected clean file, so when a
     // transfer may require a follow-up pass, the first pass only plans and
@@ -350,29 +470,41 @@ fn sync_with_operation_impl(
             }
     ) && options.policy.rematerialize();
     options.dry_run |= transfers_then_rematerialize;
-    let mut outcome = sync_from_snapshot(operation, &options, Some(&sync_task.handle()))?;
+    let mut outcome = sync_from_snapshot(operation, &options, Some(&sync_task.handle()))
+        .map_err(|error| confirmed.failed_pass(error))?;
+    if !outcome.dry_run {
+        *confirmed = confirmed.with_pass(&outcome);
+    }
     options.dry_run = request.mode.is_preview();
     sync_task.finish();
     operation.check_cancelled()?;
 
-    // Missing objects are fetched by OID; `fetched` later counts those that
-    // the follow-up pass found cached, including objects from a window that
-    // failed part-way or that another clone sharing the cache provided.
-    let mut fetch_attempt: Option<(HashSet<Oid>, Option<super::FetchError>)> = None;
-    if let ReconciliationMode::Execute { fetch, remote, .. } = &request.mode
+    let (mut retry, failure) = if let ReconciliationMode::Execute { fetch, remote, .. } =
+        &request.mode
         && *fetch != Fetch::Never
         && !outcome.missing.is_empty()
     {
-        let failure =
-            super::fetch::fetch_objects(operation, &outcome.missing, remote.as_ref(), progress)
-                .err()
-                .filter(|error| *fetch == Fetch::Required || !error.is_remote_failure());
-        let requested = outcome.missing.iter().map(|(_, oid)| *oid).collect();
-        fetch_attempt = Some((requested, failure));
+        let attempt =
+            super::fetch::fetch_objects(operation, &outcome.missing, remote.as_ref(), progress);
+        // A partial download contributes once to the whole sync, even if a
+        // signal prevents a second reconciliation pass.
+        let (downloaded, error) = match attempt {
+            Ok(count) => (count, None),
+            Err(super::FetchError::Partial { downloaded, source }) => {
+                (downloaded.get(), Some(*source))
+            }
+            Err(source) => (0, Some(source)),
+        };
+        confirmed.fetched += downloaded;
         operation.check_cancelled()?;
-    }
+        let failure = error.filter(|error| *fetch == Fetch::Required || !error.is_remote_failure());
+        (true, failure)
+    } else {
+        (transfers_then_rematerialize, None)
+    };
 
-    let repair = if let ReconciliationMode::Execute {
+    let mut repair_failures = Vec::new();
+    if let ReconciliationMode::Execute {
         repair: true,
         remote,
         ..
@@ -384,45 +516,43 @@ fn sync_with_operation_impl(
             ProgressUnit::Entries,
             Some(outcome.corrupted.len() as u64),
         ));
-        Some(super::repair::repair_with_operation(
+        let repair = super::repair::repair_with_operation(
             operation,
             super::repair::RepairRequest {
                 corrupted: &outcome.corrupted,
                 remote: remote.as_ref(),
             },
             &task.handle(),
-        ))
-    } else {
-        None
-    };
-    if transfers_then_rematerialize || repair.is_some() || fetch_attempt.is_some() {
+        );
+        task.finish();
+        confirmed.repaired = repair.repaired;
+        repair_failures = repair.failures;
+        operation.check_cancelled()?;
+        retry = true;
+    }
+    if retry {
         outcome = with_progress(
             progress,
-            ProgressSpec::indeterminate(ProgressOperation::Synchronizing),
+            ProgressSpec::items(ProgressOperation::Synchronizing, ProgressUnit::Files, None),
             |task| sync_unresolved(operation, &options, outcome, Some(&task.handle())),
-        )?;
-    }
-    let repair = repair.unwrap_or_default();
-    let fetched = match fetch_attempt {
-        Some((_, Some(failure))) => return Err(failure.into()),
-        Some((mut requested, None)) => {
-            for (_, oid) in &outcome.missing {
-                requested.remove(oid);
-            }
-            requested.len()
+        )
+        .map_err(|error| confirmed.failed_pass(error))?;
+        *confirmed = confirmed.with_pass(&outcome);
+        // A fetch that failed on its own reports that and this outcome.
+        if failure.is_none() {
+            operation.check_cancelled()?;
         }
-        None => 0,
-    };
-
-    Ok(SyncOutcome {
+    }
+    let result = SyncOutcome {
         scope: request.scope,
         outcome,
-        fetched: request.fetched + fetched,
-        repaired: repair.repaired,
-        repair_failures: repair.failures,
-        reshaped,
+        fetched: confirmed.fetched,
+        repaired: confirmed.repaired,
+        repair_failures,
+        reshaped: confirmed.reshaped,
         shallow: request.shallow,
-    })
+    };
+    Ok((result, failure))
 }
 
 #[cfg(test)]

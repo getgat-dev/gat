@@ -1,363 +1,382 @@
-//! `sync`, `pull` and hook reconciliation reports on stderr: repair failures,
-//! problem groups sharing one row budget, recovery hints, and the summary.
+//! Sync, pull and Git-hook reconciliation reports on stderr.
 
-use super::{count_line, render_message, render_scope_note, render_shallow_caution};
+use super::{render_scope_note, render_shallow_caution};
 use crate::error::map::problem;
-use crate::output::layout::{DetailMode, RowBudget};
-use crate::output::list::{begin_row_section, render_selected_rows};
-use crate::output::rows;
-use crate::output::rows::RowDetail;
+use crate::output::layout::DetailMode;
+use crate::output::list::{render_full_rows, render_selected_rows};
+use crate::output::rows::{ListRow, ListStatus, RowDetail};
+use crate::output::sync_summary::{change_summary, completed_summary};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use gat_command::SyncOutcome;
 
 pub(super) fn render(
     output: &mut Output<'_>,
-    outcome: &gat_command::SyncOutcome,
+    outcome: &SyncOutcome,
     command: &'static str,
 ) -> Result<(), WriteFailure> {
     let sync = &outcome.outcome;
-    let repair_failures = repair_failure_rows(&outcome.repair_failures);
-    let mut budget = output.layout(Stream::Stderr).budget(
-        repair_failures.len()
-            + sync.missing.len()
-            + sync.conflicts.len()
-            + sync.obstructed.len()
-            + sync.corrupted.len(),
-    );
-    let repair_count = repair_failures.len();
-    render_selected_rows(
-        output,
-        repair_failures,
-        Stream::Stderr,
-        budget.take(repair_count),
-    )?;
-
-    if let Some(levels) = outcome.reshaped {
-        if repair_count > 0 {
-            ui::section(output, Stream::Stderr)?;
-        }
-        let levels = levels.get();
-        let shape = if levels == 0 {
-            UserLine::authored("a flat gat.lock file")
-        } else {
-            UserLine::compose([
-                UserLine::authored("gat.lock/ sharded into "),
-                UserLine::counted(usize::from(levels), "level", "levels"),
-            ])
-        };
-        ui::success(
-            output,
-            &UserLine::compose([
-                UserLine::authored("gat.lock reshaped to match lock.shard_levels ("),
-                shape,
-                UserLine::authored(")"),
-            ]),
-        )?;
-    }
-
-    let mut preceding_output = repair_count > 0 || outcome.reshaped.is_some();
-    render_sync_group(
-        output,
-        "Missing objects",
-        missing_rows(sync),
-        &mut budget,
-        &mut preceding_output,
-    )?;
-    render_sync_group(
-        output,
-        "Conflicts",
-        conflict_rows(sync),
-        &mut budget,
-        &mut preceding_output,
-    )?;
-    render_sync_group(
-        output,
-        "Obstructed paths",
-        obstructed_rows(sync),
-        &mut budget,
-        &mut preceding_output,
-    )?;
-    render_sync_group(
-        output,
-        "Corrupted objects",
-        corrupted_rows(sync),
-        &mut budget,
-        &mut preceding_output,
-    )?;
-    let mut hints = Vec::new();
-    if !sync.missing.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored("Run "),
-            UserLine::command("gat fetch"),
-            UserLine::authored(" or "),
-            UserLine::command("gat pull"),
-            UserLine::authored(" to retrieve missing objects, or configure a remote."),
-        ]));
-    }
-    if !sync.conflicts.is_empty() {
-        hints.push(UserLine::compose([
-            UserLine::authored("Locally modified files were left untouched. Use "),
-            UserLine::command("gat sync --force"),
-            UserLine::authored(" to overwrite them."),
-        ]));
-    }
-    if !sync.obstructed.is_empty() {
-        hints.push(obstruction_hint());
-    }
-    if !sync.corrupted.is_empty() {
-        hints.push(corruption_hint());
-    }
-    if repair_count > 0 && output.layout(Stream::Stderr).detail_mode() == DetailMode::Compact {
-        hints.push(UserLine::authored(
-            "Use --full-output to inspect individual repair failures.",
-        ));
-    }
-    ui::hints(output, Stream::Stderr, &hints)?;
-    if preceding_output {
-        ui::section(output, Stream::Stderr)?;
-    }
-
-    let mut parts: Vec<UserLine> = [
-        (sync.materialized, " materialized"),
-        (sync.replaced, " replaced"),
-        (sync.rematerialized, " rematerialized"),
-        (sync.removed, " removed"),
-        (outcome.fetched, " fetched"),
-        (outcome.repaired, " repaired"),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .map(|(count, label)| count_line(count, label))
-    .collect();
-    if let Some(gitignore) = sync.gitignore
-        && gitignore.changed
-    {
-        parts.push(UserLine::compose([
-            UserLine::authored(if sync.dry_run {
-                "would update .gitignore ("
-            } else {
-                "updated .gitignore ("
-            }),
-            UserLine::counted(gitignore.count, "rule", "rules"),
-            UserLine::authored(")"),
-        ]));
-    }
-    let summary = if parts.is_empty() {
-        UserLine::authored("no changes")
+    let label = if sync.dry_run {
+        " preview"
+    } else if outcome.is_clean() {
+        " complete"
     } else {
-        UserLine::join(parts, ", ")
+        " incomplete"
     };
-    let (kind, label) = if !outcome.is_clean() {
-        (rows::MessageKind::Caution, " incomplete (")
+    let status = if !outcome.is_clean() || !outcome.repair_failures.is_empty() {
+        ListStatus::Warning
     } else if sync.dry_run {
-        (rows::MessageKind::Action, " preview (")
+        ListStatus::Pending
     } else {
-        (rows::MessageKind::Success, " complete (")
+        ListStatus::Success
     };
-    render_message(
+    let summary = if status == ListStatus::Success {
+        completed_summary(&outcome.changes())
+    } else {
+        change_summary(outcome)
+    };
+    ui::status_heading(
         output,
-        &rows::Message::new(
-            kind,
-            UserLine::compose([
-                UserLine::authored(command),
-                UserLine::authored(label),
-                summary,
-                UserLine::authored(")"),
-            ]),
-        ),
+        Stream::Stderr,
+        status,
+        &UserLine::compose([UserLine::authored(command), UserLine::authored(label)]),
+        &summary,
     )?;
     render_scope_note(output, Stream::Stderr, outcome.scope)?;
-    render_shallow_caution(output, outcome.shallow)
+    render_shallow_caution(output, outcome.shallow)?;
+    render_problems(output, outcome)?;
+
+    // A concurrent cache update can resolve a path after a failed attempt.
+    // Keep that attempt in the report, but base advice on the final check.
+    if outcome.is_clean() {
+        return Ok(());
+    }
+    let recovery = recovery_command(outcome);
+    let mut hints = Vec::new();
+    if recovery.is_some() || (!sync.dry_run && !sync.conflicts.is_empty()) {
+        hints.push(UserLine::authored(
+            "Run follow-up commands from the same directory with the same selection options.",
+        ));
+    }
+    if !sync.conflicts.is_empty() {
+        let review = if sync.dry_run {
+            UserLine::authored("Review local edits before applying changes.")
+        } else {
+            UserLine::compose([
+                UserLine::authored("Review local edits with "),
+                UserLine::command("gat sync --dry-run"),
+                UserLine::authored("."),
+            ])
+        };
+        hints.push(UserLine::compose([
+            review,
+            UserLine::authored(" Adding "),
+            UserLine::command("--force"),
+            UserLine::authored(" can overwrite or remove local edits."),
+        ]));
+    }
+    if !sync.corrupted.is_empty() {
+        hints.extend(problem::repair_cache_hint(&outcome.repair_failures));
+    }
+    hints.extend(recovery);
+    if !sync.obstructed.is_empty() {
+        hints.push(UserLine::compose([
+            UserLine::authored("Move the blocking files or directories aside before syncing. "),
+            UserLine::command("--force"),
+            UserLine::authored(" does not clear these obstructions."),
+        ]));
+    }
+    ui::hints(output, Stream::Stderr, &hints)
 }
 
-/// Retain headings for omitted groups, but only separate a row block when it
-/// contains visible rows or the report's omission marker.
-fn render_sync_group(
+/// Choose a cache recovery command from the final unresolved paths. A
+/// preview must never lead directly to a working tree change.
+fn recovery_command(outcome: &SyncOutcome) -> Option<UserLine> {
+    let sync = &outcome.outcome;
+    let missing = !sync.missing.is_empty();
+    let corrupt = !sync.corrupted.is_empty();
+    if sync.dry_run && (missing || corrupt) {
+        return Some(UserLine::use_hint(
+            "gat fetch",
+            " with a trusted source to fill the cache without changing working files. Then repeat the original preview with the same options.",
+        ));
+    }
+    if corrupt {
+        if outcome.repair_failures.is_empty() {
+            return Some(UserLine::use_hint(
+                if missing {
+                    "gat sync --fetch --repair"
+                } else {
+                    "gat sync --repair"
+                },
+                " with a remote that has clean copies of the required objects.",
+            ));
+        }
+        if let Some(hint) = problem::repair_source_hint(&outcome.repair_failures) {
+            return Some(hint);
+        }
+    }
+    missing.then(|| {
+        UserLine::use_hint(
+            "gat sync --fetch",
+            " with a remote that has the missing objects.",
+        )
+    })
+}
+
+fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(), WriteFailure> {
+    let sync = &outcome.outcome;
+    let mut conflicts = sync.conflicts.iter().map(|path| {
+        ListRow::with_metadata(
+            ListStatus::Conflict,
+            UserLine::gat_path(path),
+            RowDetail::authored(if sync.dry_run {
+                "would keep local edits"
+            } else {
+                "local edits preserved"
+            }),
+        )
+    });
+    let mut obstructions = sync.obstructed.iter().map(|(path, obstruction)| {
+        let detail = match obstruction {
+            gat_engine::SyncObstruction::Directory => {
+                "blocked by a directory containing unmanaged data"
+            }
+            gat_engine::SyncObstruction::Ancestor => "blocked by a file in a parent directory",
+        };
+        ListRow::with_metadata(
+            ListStatus::Conflict,
+            UserLine::gat_path(path),
+            RowDetail::authored(detail),
+        )
+    });
+    let mode = output.layout(Stream::Stderr).detail_mode();
+    let cache_row = |path, oid, compact, full| {
+        let detail = match mode {
+            DetailMode::Compact => RowDetail::authored(compact),
+            DetailMode::Full => RowDetail::message(UserLine::compose([
+                UserLine::authored(full),
+                UserLine::oid_value(oid).secondary(),
+            ])),
+        };
+        ListRow::with_metadata(ListStatus::Warning, UserLine::gat_path(path), detail)
+    };
+    let mut missing = sync
+        .missing
+        .iter()
+        .map(|(path, oid)| cache_row(path, oid, "uncached", "missing cache object "));
+    let mut repairs = outcome.repair_failures.iter().map(|failure| {
+        let prefix = match mode {
+            DetailMode::Compact => UserLine::authored("repair failed: "),
+            DetailMode::Full => UserLine::compose([
+                UserLine::authored("repair failed for "),
+                UserLine::oid_value(&failure.oid).secondary(),
+                UserLine::authored(": "),
+            ]),
+        };
+        ListRow::with_metadata(
+            ListStatus::Warning,
+            UserLine::gat_path(&failure.path),
+            RowDetail::composed(prefix, problem::repair_problem(failure.error.clone()), ""),
+        )
+    });
+    // The failed attempts usually account for all remaining corruption. A
+    // concurrent change can make the final pass observe a different set.
+    let same_paths = outcome
+        .repair_failures
+        .iter()
+        .map(|failure| (&failure.path, failure.oid))
+        .eq(sync.corrupted.iter().map(|(path, oid)| (path, *oid)));
+    let corrupted = if same_paths {
+        &[][..]
+    } else {
+        &sync.corrupted[..]
+    };
+    let mut corrupt = corrupted
+        .iter()
+        .map(|(path, oid)| cache_row(path, oid, "corrupt cache object", "corrupt cache object "));
+    let paths = sync
+        .conflicts
+        .iter()
+        .chain(sync.obstructed.iter().map(|(path, _)| path))
+        .chain(sync.missing.iter().map(|(path, _)| path))
+        .chain(outcome.repair_failures.iter().map(|failure| &failure.path))
+        .chain(corrupted.iter().map(|(path, _)| path));
+    render_groups(
+        output,
+        paths,
+        [
+            &mut conflicts,
+            &mut obstructions,
+            &mut missing,
+            &mut repairs,
+            &mut corrupt,
+        ],
+    )
+}
+
+/// If the list is capped, reserve an example from each problem group before
+/// filling the remaining rows. Full reports retain the original group order.
+fn render_groups<'a, const N: usize>(
     output: &mut Output<'_>,
-    label: &'static str,
-    rows: impl ExactSizeIterator<Item = rows::ListRow>,
-    budget: &mut RowBudget,
-    preceding_output: &mut bool,
+    paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
+    mut groups: [&mut dyn ExactSizeIterator<Item = ListRow>; N],
 ) -> Result<(), WriteFailure> {
-    let total = rows.len();
+    let total = groups.iter().map(ExactSizeIterator::len).sum();
     if total == 0 {
         return Ok(());
     }
-    if *preceding_output {
-        ui::section(output, Stream::Stderr)?;
+    output.section(Stream::Stderr);
+    let layout = output.layout(Stream::Stderr);
+    if layout.detail_mode() == DetailMode::Full {
+        let widths = paths.map(ui::path_width);
+        return render_full_rows(output, Stream::Stderr, widths, groups.into_iter().flatten());
     }
-    ui::caution_heading(
+    let selection = layout.budget(total).take(total);
+    let mut examples = Vec::new();
+    if selection.omitted > 0 {
+        examples.extend(groups.iter_mut().filter_map(Iterator::next));
+    }
+    render_selected_rows(
         output,
+        examples.into_iter().chain(groups.into_iter().flatten()),
         Stream::Stderr,
-        &UserLine::authored(label),
-        &UserLine::count(total),
-    )?;
-    let selection = budget.take(total);
-    begin_row_section(output, Stream::Stderr, &selection)?;
-    render_selected_rows(output, rows, Stream::Stderr, selection)?;
-    *preceding_output = true;
-    Ok(())
-}
-
-fn missing_rows(
-    outcome: &gat_engine::SyncOutcome,
-) -> impl ExactSizeIterator<Item = rows::ListRow> + '_ {
-    outcome.missing.iter().map(|(path, oid)| {
-        rows::ListRow::with_metadata(
-            rows::ListStatus::Conflict,
-            UserLine::gat_path(path),
-            RowDetail::message(UserLine::compose([
-                UserLine::authored("object "),
-                UserLine::oid_value(oid),
-                UserLine::authored(" missing from cache; run "),
-                UserLine::command("gat fetch"),
-                UserLine::authored(" or "),
-                UserLine::command("gat pull"),
-                UserLine::authored(", or configure a remote"),
-            ]))
-            .with_annotation("uncached"),
-        )
-    })
-}
-
-fn conflict_rows(
-    outcome: &gat_engine::SyncOutcome,
-) -> impl ExactSizeIterator<Item = rows::ListRow> + '_ {
-    outcome.conflicts.iter().map(|path| {
-        rows::ListRow::with_metadata(
-            rows::ListStatus::Conflict,
-            UserLine::gat_path(path),
-            RowDetail::authored(
-                "locally modified; left untouched (use `gat sync --force` to overwrite)",
-            )
-            .with_annotation("conflict"),
-        )
-    })
-}
-
-fn obstructed_rows(
-    outcome: &gat_engine::SyncOutcome,
-) -> impl ExactSizeIterator<Item = rows::ListRow> + '_ {
-    outcome.obstructed.iter().map(|(path, obstruction)| {
-        let detail = match obstruction {
-            gat_engine::SyncObstruction::Directory => {
-                "a directory holding data gat does not manage is in the way; move or remove it"
-            }
-            gat_engine::SyncObstruction::Ancestor => {
-                "a parent path is a file, not a directory; move or remove that file"
-            }
-        };
-        rows::ListRow::with_metadata(
-            rows::ListStatus::Conflict,
-            UserLine::gat_path(path),
-            RowDetail::authored(detail).with_annotation("obstructed"),
-        )
-    })
-}
-
-fn corrupted_rows(
-    outcome: &gat_engine::SyncOutcome,
-) -> impl ExactSizeIterator<Item = rows::ListRow> + '_ {
-    outcome.corrupted.iter().map(|(path, oid)| {
-        rows::ListRow::with_metadata(
-            rows::ListStatus::Conflict,
-            UserLine::gat_path(path),
-            RowDetail::message(UserLine::compose([
-                UserLine::authored("cache object "),
-                UserLine::oid_value(oid),
-                UserLine::authored(" is corrupted; run "),
-                UserLine::command("gat sync --repair"),
-                UserLine::authored(" to re-fetch it from a remote"),
-            ]))
-            .with_annotation("corrupt"),
-        )
-    })
-}
-
-fn repair_failure_rows(
-    repair_failures: &[gat_command::RepairFailure],
-) -> impl ExactSizeIterator<Item = rows::ListRow> + '_ {
-    repair_failures.iter().map(|failure| {
-        let problem = problem::repair_problem(failure.error.clone());
-        let prefix = UserLine::compose([
-            UserLine::authored("repair of object "),
-            UserLine::oid_value(&failure.oid),
-            UserLine::authored(" failed: "),
-        ]);
-        rows::ListRow::with_metadata(
-            rows::ListStatus::Conflict,
-            UserLine::gat_path(&failure.path),
-            RowDetail::composed(prefix, problem, "").with_annotation("repair failed"),
-        )
-    })
-}
-
-/// The hint for files blocked by data gat does not manage.
-fn obstruction_hint() -> UserLine {
-    UserLine::compose([
-        UserLine::authored(
-            "Data gat does not manage blocks some files, and gat never removes it, \
-             even with ",
-        ),
-        UserLine::command("--force"),
-        UserLine::authored(". Move or remove what is in the way, then run "),
-        UserLine::command("gat sync"),
-        UserLine::authored("."),
-    ])
-}
-
-/// The hint for corrupted cache objects.
-fn corruption_hint() -> UserLine {
-    UserLine::run_hint(
-        "gat sync --repair",
-        " to re-fetch corrupted objects from a remote.",
+        selection,
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::selection_scope_note;
     use super::*;
-    use crate::app::Outcome;
+    use crate::output::{OutputLayout, strip_ansi};
+    use gat_command::SelectionScope;
     use gat_core::lexical_path::GatPath;
+    use gat_core::oid::Oid;
+
+    fn report() -> SyncOutcome {
+        SyncOutcome {
+            scope: SelectionScope::Unrestricted,
+            outcome: gat_engine::SyncOutcome::default(),
+            fetched: 0,
+            repaired: 0,
+            repair_failures: Vec::new(),
+            reshaped: None,
+            shallow: false,
+        }
+    }
+
+    fn styled(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
+        let layout = OutputLayout::bounded(width).with_full_output(full);
+        crate::output::rendered(Stream::Stderr, layout, |output| {
+            render(output, report, command)
+        })
+    }
+
+    fn text(report: &SyncOutcome, command: &'static str, width: usize, full: bool) -> String {
+        let plain = strip_ansi(&styled(report, command, width, full));
+        assert!(!plain.starts_with('\n'));
+        assert!(!plain.contains("\n\n\n"));
+        plain
+    }
 
     #[test]
-    fn sync_projects_only_visible_rows_and_omitted_groups_do_not_add_empty_blocks() {
+    fn only_a_clean_completion_mutes_supporting_statistics() {
+        let mut result = report();
+        result.fetched = 1;
+        result.outcome.removed = 1;
+        result.outcome.gitignore = Some(gat_engine::GitIgnoreStatus {
+            changed: true,
+            count: 2,
+        });
+        let complete = styled(&result, "Pull", 100, false);
+        assert!(
+            complete.ends_with(&format!(
+                "removed 1 managed path, updated .gitignore {}, {}\n",
+                ui::dim("(2 rules)"),
+                ui::dim("fetched 1 object")
+            )),
+            "{complete:?}"
+        );
+        result
+            .outcome
+            .conflicts
+            .push(GatPath::parse_canonical("a.bin").unwrap());
+        let incomplete = styled(&result, "Pull", 100, false);
+        assert!(incomplete.split_whitespace().collect::<Vec<_>>().join(" ").contains(
+            "1 conflict, removed 1 managed path, updated .gitignore (2 rules), fetched 1 object"
+        ));
+        assert!(!incomplete.contains("\x1b[2m"));
+
+        result.outcome.conflicts.clear();
+        result.fetched = 0;
+        result.outcome.dry_run = true;
+        let preview = styled(&result, "Sync", 100, false);
+        assert!(preview.contains("would remove 1 managed path, would update .gitignore (2 rules)"));
+        assert!(!preview.contains("\x1b[2m"));
+    }
+
+    #[test]
+    fn only_visible_rows_are_projected_and_each_group_gets_an_example() {
         for full in [false, true] {
+            let mut projected = 0;
+            let mut large = (0..1000_i32).map(|i| {
+                projected += 1;
+                ListRow::new(ListStatus::Conflict, UserLine::number(i64::from(i)))
+            });
+            let mut small = std::iter::once(ListRow::new(ListStatus::Warning, "last".into()));
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
             output.set_full_output(full);
-            let mut budget = output.layout(Stream::Stderr).budget(2500);
-            let mut preceding = false;
-            let mut projected = 0;
-            for (label, total) in [
-                ("Missing objects", 1000_i32),
-                ("Conflicts", 1000),
-                ("Corrupted objects", 500),
-            ] {
-                let rows = (0..total).map(|index| {
-                    projected += 1;
-                    rows::ListRow::new(
-                        rows::ListStatus::Conflict,
-                        UserLine::number(i64::from(index)),
-                    )
-                });
-                render_sync_group(&mut output, label, rows, &mut budget, &mut preceding).unwrap();
-            }
-            let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-            assert_eq!(projected, if full { 2500 } else { 19 });
-            assert!(!text.contains("\n\n\n"));
-            assert_eq!(text.contains("(... 2481 more rows)"), !full);
-            assert!(text.contains("! Conflicts: 1000"));
-            assert!(text.contains("! Corrupted objects: 500"));
+            render_groups(&mut output, std::iter::empty(), [&mut large, &mut small]).unwrap();
+            let plain = strip_ansi(&String::from_utf8(stderr).unwrap());
+            assert_eq!(projected, if full { 1000 } else { 18 });
+            assert!(plain.contains("last"));
+            assert_eq!(plain.contains("982 more rows"), !full);
+            assert_eq!(plain.ends_with("last\n"), full);
             assert!(stdout.is_empty());
         }
     }
 
     #[test]
-    fn sync_heading_failure_prevents_row_projection() {
+    fn only_full_cache_details_encode_object_ids() {
+        use gat_core::oid::test_support::take_to_hex_calls;
+        let mut result = report();
+        let oid = Oid::from_bytes([7; 32]);
+        result
+            .outcome
+            .missing
+            .push((GatPath::parse_canonical("missing").unwrap(), oid));
+        result
+            .outcome
+            .corrupted
+            .push((GatPath::parse_canonical("corrupt").unwrap(), oid));
+        result.repair_failures.push(gat_command::RepairFailure {
+            path: GatPath::parse_canonical("failed").unwrap(),
+            oid,
+            error: std::sync::Arc::new(gat_command::RepairError::DataPlane(
+                gat_engine::ReceiveError::Cancelled,
+            )),
+        });
+        for full in [false, true] {
+            let _ = take_to_hex_calls();
+            let rendered = styled(&result, "Sync", 80, full);
+            assert_eq!(take_to_hex_calls(), if full { 3 } else { 0 });
+            assert!(rendered.contains("repair failed"));
+            assert_eq!(
+                rendered.matches(&ui::dim(&oid.to_hex())).count(),
+                if full { 3 } else { 0 }
+            );
+            assert_eq!(
+                rendered.matches("\x1b[2m").count(),
+                if full { 3 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn heading_failure_prevents_projection() {
         struct RejectWrites;
         impl std::io::Write for RejectWrites {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -367,277 +386,182 @@ mod tests {
                 Ok(())
             }
         }
-        let mut stdout = Vec::new();
-        let mut writer = RejectWrites;
-        let mut output = Output::new(&mut stdout, &mut writer);
-        let mut budget = output.layout(Stream::Stderr).budget(1000);
-        let rows = (0..1000)
-            .map(|_| -> rows::ListRow { panic!("a failed heading must not project rows") });
+        let mut outcome = report();
+        outcome.outcome.missing.push((
+            GatPath::parse_canonical("data.bin").unwrap(),
+            Oid::from_bytes([7; 32]),
+        ));
+        let _ = gat_core::oid::test_support::take_to_hex_calls();
         assert!(
-            render_sync_group(
-                &mut output,
-                "Missing objects",
-                rows,
-                &mut budget,
-                &mut false
+            render(
+                &mut Output::new(&mut Vec::new(), &mut RejectWrites),
+                &outcome,
+                "Sync"
             )
             .is_err()
         );
+        assert_eq!(gat_core::oid::test_support::take_to_hex_calls(), 0);
     }
 
     #[test]
-    fn repair_only_reports_separate_the_summary_in_both_detail_modes() {
-        let outcome = gat_command::SyncOutcome {
-            scope: gat_command::SelectionScope::Unrestricted,
-            outcome: gat_engine::SyncOutcome::default(),
-            fetched: 0,
-            repaired: 0,
-            reshaped: None,
-            shallow: false,
-            repair_failures: vec![gat_command::RepairFailure {
-                path: GatPath::parse_canonical("data.bin").unwrap(),
-                oid: gat_core::oid::Oid::from_bytes([0xaa; 32]),
-                error: std::sync::Arc::new(gat_command::RepairError::UnknownRemoteOverride(
-                    gat_engine::UnknownRemoteOverrideError {
-                        name: "missing".into(),
-                    },
-                )),
-            }],
-        };
-        for full in [false, true] {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut output = Output::new(&mut stdout, &mut stderr);
-            output.set_full_output(full);
-            render(&mut output, &outcome, "Sync").unwrap();
-            let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-            assert!(text.ends_with("\n\n✓ Sync complete (no changes)\n"));
-            assert!(!text.contains("\n\n\n"));
-            assert_eq!(text.contains("hint: Use --full-output"), !full);
+    fn scope_precedes_conflicts_and_recovery_even_in_full_rows() {
+        for scope in [SelectionScope::Explicit, SelectionScope::Configured] {
+            let mut result = report();
+            result.scope = scope;
+            result
+                .outcome
+                .conflicts
+                .push(GatPath::parse_canonical("a.bin").unwrap());
+            for command in ["Sync", "Pull"] {
+                for full in [false, true] {
+                    let plain = text(&result, command, 100, full);
+                    let note = super::super::selection_scope_note(scope).unwrap();
+                    assert!(
+                        plain.starts_with(&format!(
+                            "! {command} incomplete: 1 conflict\n\nhint: {}",
+                            note.as_str()
+                        )),
+                        "{plain}"
+                    );
+                    assert!(plain.contains("a.bin  local edits preserved"));
+                    let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(
+                        joined.contains("from the same directory with the same selection options")
+                    );
+                    assert!(joined.contains("overwrite or remove local edits"));
+                    assert!(!plain.contains("gat sync --force"));
+                }
+            }
         }
     }
 
     #[test]
-    fn sync_problem_sections_have_no_leading_blank_and_separate_headings_from_rows() {
-        let path = GatPath::parse_canonical("data.bin").unwrap();
-        let oid = gat_core::oid::Oid::from_bytes([0xaa; 32]);
-        let outcome = gat_command::SyncOutcome {
-            scope: gat_command::SelectionScope::Unrestricted,
-            outcome: gat_engine::SyncOutcome {
-                missing: vec![(path.clone(), oid)],
-                conflicts: vec![path.clone()],
-                obstructed: vec![(path.clone(), gat_engine::SyncObstruction::Directory)],
-                corrupted: vec![(path, oid)],
-                ..Default::default()
-            },
-            fetched: 0,
-            repaired: 0,
-            repair_failures: Vec::new(),
-            reshaped: None,
-            shallow: false,
-        };
-        let mut stderr = Vec::new();
-        render(
-            &mut Output::new(&mut Vec::new(), &mut stderr),
-            &outcome,
-            "Sync",
-        )
-        .unwrap();
-        let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.starts_with("! Missing objects: 1\n\n!  data.bin"));
-        for heading in ["Conflicts", "Obstructed paths", "Corrupted objects"] {
-            assert!(plain.contains(&format!("\n\n! {heading}: 1\n\n!  data.bin")));
-        }
-        assert!(plain.ends_with("\n\n! Sync incomplete (no changes)\n"));
-    }
+    fn interrupted_planning_reports_only_confirmed_effects() {
+        use crate::output::sync_summary::confirmed_changes;
 
-    #[test]
-    fn obstructed_paths_name_what_is_in_the_way_without_suggesting_force() {
-        let outcome = gat_command::SyncOutcome {
-            scope: gat_command::SelectionScope::Unrestricted,
-            outcome: gat_engine::SyncOutcome {
-                obstructed: vec![
-                    (
-                        GatPath::parse_canonical("data").unwrap(),
-                        gat_engine::SyncObstruction::Directory,
-                    ),
-                    (
-                        GatPath::parse_canonical("model/weights.bin").unwrap(),
-                        gat_engine::SyncObstruction::Ancestor,
-                    ),
-                ],
-                ..Default::default()
-            },
-            fetched: 0,
-            repaired: 0,
-            repair_failures: Vec::new(),
-            reshaped: None,
-            shallow: false,
-        };
-        assert!(!outcome.is_clean());
-        for (command, full) in [("Sync", false), ("Sync", true), ("Pull", true)] {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut output = Output::new(&mut stdout, &mut stderr);
-            output.set_full_output(full);
-            render(&mut output, &outcome, command).unwrap();
-            let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-            assert!(text.starts_with("! Obstructed paths: 2\n\n"), "{text}");
-            assert!(text.contains("!  data "), "{text}");
-            assert!(text.contains("!  model/weights.bin "), "{text}");
-            assert_eq!(
-                text.contains("a directory holding data gat does not manage is in the way"),
-                full,
-                "{text}"
-            );
-            assert_eq!(
-                text.contains("a parent path is a file, not a directory"),
-                full,
-                "{text}"
-            );
-            assert!(
-                text.contains("gat never removes it, even with `--force`"),
-                "{text}"
-            );
-            assert!(text.contains("then run `gat sync`."), "{text}");
-            assert!(!text.contains("Conflicts"));
-            assert!(!text.contains("--force` to"));
-            assert!(!text.contains("gat sync --force"));
-            assert!(text.ends_with(&format!("! {command} incomplete (no changes)\n")));
-        }
-    }
-
-    #[test]
-    fn sync_groups_share_one_limit_and_retain_hidden_group_guidance() {
-        let oid = gat_core::oid::Oid::from_bytes([0xaa; 32]);
-        let outcome = gat_command::SyncOutcome {
-            scope: gat_command::SelectionScope::Unrestricted,
-            outcome: gat_engine::SyncOutcome {
-                missing: (0..25)
-                    .map(|index| {
-                        (
-                            GatPath::parse_canonical(&format!("missing-{index}.bin")).unwrap(),
-                            oid,
-                        )
-                    })
-                    .collect(),
-                conflicts: vec![GatPath::parse_canonical("hidden-conflict.bin").unwrap()],
-                ..Default::default()
-            },
-            fetched: 0,
-            repaired: 0,
-            repair_failures: Vec::new(),
-            reshaped: None,
-            shallow: false,
-        };
-        let mut stderr = Vec::new();
-        render(
-            &mut Output::new(&mut Vec::new(), &mut stderr),
-            &outcome,
-            "Sync",
-        )
-        .unwrap();
-        let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+        let mut result = report();
+        result.outcome.dry_run = true;
+        result.outcome.rematerialized = 3;
+        assert!(confirmed_changes(&result.confirmed_effects()).is_none());
+        result.fetched = 1;
         assert_eq!(
-            text.lines().filter(|line| line.starts_with("!  ")).count(),
-            19
+            confirmed_changes(&result.confirmed_effects())
+                .unwrap()
+                .as_str(),
+            "fetched 1 object"
         );
-        assert_eq!(text.matches("(... 7 more rows)").count(), 1);
-        assert!(!text.contains("hidden-conflict.bin"));
-        assert!(text.contains("! Conflicts: 1"));
-        assert!(text.contains("Use `gat sync --force`"));
     }
 
     #[test]
-    fn sync_scope_is_a_single_dim_hint_after_the_result() {
-        for scope in [
-            gat_command::SelectionScope::Explicit,
-            gat_command::SelectionScope::Configured,
-        ] {
-            for pull in [false, true] {
-                let result = gat_command::SyncOutcome {
-                    scope,
-                    outcome: gat_engine::SyncOutcome::default(),
-                    fetched: 0,
-                    repaired: 0,
-                    repair_failures: Vec::new(),
-                    reshaped: None,
-                    shallow: false,
-                };
-                let outcome = if pull {
-                    Outcome::Pulled(result)
-                } else {
-                    Outcome::Synced(result)
-                };
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                super::super::render(&mut Output::new(&mut stdout, &mut stderr), outcome).unwrap();
-                assert!(stdout.is_empty());
-                let styled = String::from_utf8(stderr).unwrap();
-                let lines: Vec<_> = styled.lines().collect();
-                assert_eq!(lines[1], "");
-                assert_eq!(
-                    crate::output::strip_ansi(lines[0]),
-                    if pull {
-                        "✓ Pull complete (no changes)"
-                    } else {
-                        "✓ Sync complete (no changes)"
-                    }
-                );
-                assert_eq!(
-                    lines[2..].join("\n"),
-                    ui::list_hint_text(&selection_scope_note(scope).unwrap(), 100)
-                );
-                assert!(lines[2].starts_with("\x1b[2mhint: "));
-            }
-        }
+    fn previews_name_planned_removal_and_recreation_without_past_tense() {
+        let mut result = report();
+        result.outcome.removed = 1;
+        result.outcome.rematerialized = 3;
+        result.outcome.dry_run = true;
+        assert_eq!(
+            text(&result, "Sync", 100, false),
+            "→ Sync preview: would recreate 3 files, would remove 1 managed path\n"
+        );
     }
 
     #[test]
-    fn sync_summaries_distinguish_completion_preview_and_incomplete_outcomes() {
-        for pull in [false, true] {
-            for (dry_run, incomplete, expected) in [
-                (false, false, "✓ Sync complete (no changes)\n"),
-                (true, false, "→ Sync preview (no changes)\n"),
-                (false, true, "! Sync incomplete (no changes)\n"),
-            ] {
-                let outcome = gat_command::SyncOutcome {
-                    scope: gat_command::SelectionScope::Unrestricted,
-                    outcome: gat_engine::SyncOutcome {
-                        dry_run,
-                        conflicts: if incomplete {
-                            vec![GatPath::parse_canonical("local.bin").unwrap()]
-                        } else {
-                            Vec::new()
-                        },
-                        ..Default::default()
-                    },
-                    fetched: 0,
-                    repaired: 0,
-                    repair_failures: Vec::new(),
-                    reshaped: None,
-                    shallow: false,
-                };
-                let mut stderr = Vec::new();
-                let outcome = if pull {
-                    Outcome::Pulled(outcome)
-                } else {
-                    Outcome::Synced(outcome)
-                };
-                super::super::render(&mut Output::new(&mut Vec::new(), &mut stderr), outcome)
-                    .unwrap();
-                let styled = String::from_utf8(stderr).unwrap();
-                let summary = styled.lines().last().unwrap();
-                assert!(!summary.contains("\x1b[2m"));
-                assert_eq!(
-                    crate::output::strip_ansi(summary) + "\n",
-                    if pull {
-                        expected.replace("Sync", "Pull")
-                    } else {
-                        expected.to_owned()
-                    }
-                );
-            }
+    fn preview_recommends_cache_only_recovery_before_rechecking_local_edits() {
+        let mut result = report();
+        result.outcome.dry_run = true;
+        result
+            .outcome
+            .conflicts
+            .push(GatPath::parse_canonical("edited").unwrap());
+        result.outcome.missing.push((
+            GatPath::parse_canonical("missing").unwrap(),
+            Oid::from_bytes([1; 32]),
+        ));
+        result.outcome.corrupted.push((
+            GatPath::parse_canonical("corrupt").unwrap(),
+            Oid::from_bytes([2; 32]),
+        ));
+        let plain = text(&result, "Sync", 39, false);
+        let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("would keep local edits"));
+        assert!(words.contains("same selection options"));
+        assert_eq!(words.matches("`gat fetch`").count(), 1);
+        assert!(words.contains("without changing working files"));
+        assert!(words.contains("repeat the original preview with the same options"));
+        assert!(!words.contains("gat sync --fetch"));
+        assert!(!words.contains("gat sync --repair"));
+
+        result.outcome.dry_run = false;
+        let applied = text(&result, "Sync", 39, false);
+        assert_eq!(applied.matches("`gat sync --fetch --repair`").count(), 1);
+        assert!(!applied.contains("`gat sync --repair`"));
+        assert!(!applied.contains("`gat sync --fetch`"));
+        assert!(applied.contains("corrupt cache object"));
+    }
+
+    #[test]
+    fn paths_count_separately_even_when_their_content_is_identical() {
+        let mut result = report();
+        let oid = Oid::from_bytes([7; 32]);
+        for path in ["a.bin", "b.bin"] {
+            result
+                .outcome
+                .missing
+                .push((GatPath::parse_canonical(path).unwrap(), oid));
         }
+        result.outcome.obstructed.push((
+            GatPath::parse_canonical("data").unwrap(),
+            gat_engine::SyncObstruction::Directory,
+        ));
+        result.outcome.obstructed.push((
+            GatPath::parse_canonical("model/data").unwrap(),
+            gat_engine::SyncObstruction::Ancestor,
+        ));
+        for width in [39, 40, 100] {
+            let plain = text(&result, "Sync", width, false);
+            let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains("2 paths missing cached content"));
+            assert_eq!(joined.matches("uncached").count(), 2);
+            assert!(joined.contains("directory containing unmanaged data"));
+            assert!(joined.contains("file in a parent directory"));
+            assert!(joined.contains("does not clear these obstructions"));
+            assert!(!joined.contains("gat sync --force"));
+        }
+        let full = text(&result, "Sync", 100, true);
+        assert_eq!(full.matches(&oid.to_hex()).count(), 2);
+    }
+
+    #[test]
+    fn failed_repair_names_the_problem_once_without_asking_for_an_identical_retry() {
+        let path = GatPath::parse_canonical("data.bin").unwrap();
+        let oid = Oid::from_bytes([0xaa; 32]);
+        let mut result = report();
+        result.outcome.corrupted.push((path.clone(), oid));
+        result.repair_failures.push(gat_command::RepairFailure {
+            path,
+            oid,
+            error: std::sync::Arc::new(gat_command::RepairError::UnknownRemoteOverride(
+                gat_engine::UnknownRemoteOverrideError {
+                    name: "missing".into(),
+                },
+            )),
+        });
+        for full in [false, true] {
+            let plain = text(&result, "Sync", 39, full);
+            let joined = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(plain.matches("data.bin").count(), 1);
+            assert!(joined.contains("does not name a configured remote"));
+            assert!(!plain.contains("gat sync --repair"));
+            assert_eq!(plain.contains(&oid.to_hex()), full);
+        }
+        result.repair_failures[0].error = std::sync::Arc::new(gat_command::RepairError::DataPlane(
+            gat_engine::ReceiveError::Cancelled,
+        ));
+        let cancelled = text(&result, "Sync", 100, false);
+        assert!(cancelled.contains("repair cancelled"));
+        assert!(!cancelled.contains("follow-up commands"));
+        result.outcome.corrupted.clear();
+        let resolved = text(&result, "Sync", 100, false);
+        assert!(resolved.contains("repair failed:"));
+        assert!(!resolved.contains("hint:"));
     }
 }

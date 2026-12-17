@@ -141,9 +141,7 @@ mod merge_driver;
 mod mount;
 mod mutation;
 mod operation;
-mod parallel_progress;
 mod path_policy;
-mod progress_reporting;
 mod remote_catalog;
 mod remote_executor;
 mod remote_open;
@@ -173,11 +171,11 @@ pub use config_file::{
 pub use desired_operation::{DesiredOperation, SelectionOperation};
 pub use desired_view::DesiredView;
 pub use gc::{
-    GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
+    GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
     GcRepositoryIssue,
 };
 pub use git_location::{GitLocationValidationError, validate_git_location};
-pub use gitignore::{GitIgnoreClean, GitIgnoreStatus, GitInspect};
+pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
 pub use history::{
     HistoryError, HistoryErrorKind, HistoryVisitStats, ResolveCommitError, ResolveCommitErrorKind,
     parse_cli_date,
@@ -193,7 +191,7 @@ pub use limits::{
 };
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbIntegrityFailure, DbUnreadableReason, GitClean, GitRepair, LiveLockInvalidReason,
+    DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
     LiveLockState, LockClean, LockMaintenanceState, LockRepair, LockRepairRequest,
     MaintenanceError, MaintenanceErrorKind, MaintenanceService, PreparedTxnStatus, RecoveryChoice,
     RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
@@ -206,12 +204,10 @@ pub use mount::{
     MountSourceLocation, MountWorkflowError, PreparedMountSource,
 };
 pub use operation::Operation;
-pub use parallel_progress::ParallelProgress;
 pub use path_policy::{
     EffectivePathPolicy, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
-pub use progress_reporting::ProgressUpdates;
 pub use remote_catalog::{
     RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError, RemoteUrlValidationError,
 };
@@ -231,14 +227,14 @@ pub use repository_access::{
     StateFailureKind,
 };
 pub use repository_mutation::{
-    AddCandidate, DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry,
-    PreparedMove, Publication, RepositoryMutationError, RepositoryStateError,
+    DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry, PreparedMove,
+    Publication, RepositoryMutationError, RepositoryStateError,
 };
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
-    DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError, PublishObject,
-    PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
+    DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError,
+    PublishObject, PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
     ReceiveRemoteFailureKind, RemotePresenceError, RemotePresenceObligation, RepairObject,
     RepairResult, Routing, SelectedObject, TransferCacheSource, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
@@ -246,7 +242,6 @@ pub use transfer::{
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
-    GitIgnoreFailureKind as SyncGitIgnoreFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
     SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
@@ -433,8 +428,9 @@ pub mod test_support {
             .id_of(&name)
             .expect("the test remote is present in the catalog");
         crate::remote_session::RemoteSession::new()
-            .open(&catalog, id, None)
+            .open(&catalog, id, &gat_core::progress::ProgressHandle::default())
             .expect_err("the test remote must fail to open")
+            .expect_failure()
     }
 
     #[must_use]

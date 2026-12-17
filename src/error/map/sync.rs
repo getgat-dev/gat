@@ -1,9 +1,8 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind, SyncError,
-    SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
-    SyncGitIgnoreFailureKind as GitIgnoreFailureKind,
+    GitIgnoreFailureKind, RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind,
+    SyncError, SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
@@ -16,7 +15,7 @@ use super::{
 };
 use crate::presentation::UserLine;
 
-const CONCURRENT_WRITER_HINT: &str = "Re-run the command; another process is writing to this file.";
+const CONCURRENT_WRITER_HINT: &str = "Wait for other writers to finish, then retry the command.";
 
 impl From<SyncError> for Failure {
     fn from(err: SyncError) -> Self {
@@ -127,11 +126,10 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
                 modes.iter().map(|mode| UserLine::identifier(mode.as_str())),
                 ", ",
             ),
-            UserLine::authored("); run "),
+            UserLine::authored("). Run "),
             UserLine::command("gat config cache.materialization_strategy <mode> [<mode>...]"),
             UserLine::authored(
-                " to change the fallback chain (e.g. `copy` works on the widest range of \
-                 filesystems)",
+                " to change the fallback order. The `copy` mode works on most filesystems.",
             ),
         ])),
         CacheFailureKind::PermissionDenied
@@ -157,7 +155,7 @@ const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
     }
 }
 
-fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
+pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
     match kind {
         GitIgnoreFailureKind::Lock(kind) => {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
@@ -173,7 +171,7 @@ fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
             ErrorCode::UnsupportedFileType,
             ".gitignore is not a regular file",
         )
-        .with_hint("gat refuses to manage a symlink or other special file here"),
+        .with_hint("Use a regular file for `.gitignore`. Gat cannot update a symlink or other special file."),
         GitIgnoreFailureKind::Conflict => {
             Diagnostic::new(ErrorCode::Conflict, ".gitignore was modified concurrently")
                 .with_hint(CONCURRENT_WRITER_HINT)

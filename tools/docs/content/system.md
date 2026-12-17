@@ -6,9 +6,18 @@ Inspect and maintain <Tooltip tip="Clone-specific bookkeeping, cache data, and G
 | `repair` | Restore repository consistency. |
 | `clean` | Remove disposable state. Explicit purge flags can delete cached objects or temporary files. |
 
+Start with `gat system inspect`. Unresolved lock problems stop `repair all` before
+it reaches the other areas. After a repair, preview working file changes with
+`gat sync --path . --dry-run` before applying them.
+
+If a repair or cleanup stops early, completed steps stay in effect. Review the
+error before retrying.
+
 <Warning>
 Purging cached objects can remove your only copy of unpublished content.
 Upload or back up needed objects before using `--purge-objects`.
+Wait for other operations using this cache to finish before purging
+temporary files.
 </Warning>
 
 For missing working files or damaged cached content, start with
@@ -17,12 +26,14 @@ To remove unneeded stored content using history-based protection, see {{command:
 
 <Accordion title="An interrupted lock update needs recovery">
   Gat reports unresolved lock state and any validated recovery commands.
+  Choose one recovery option. Restoring the backup returns to the previous
+  lock. Promoting the staged lock adopts the new layout.
   `repair all` repairs other domains only after blocking lock problems are resolved.
 
   | Report | Next step |
   | --- | --- |
   | One recovery completed, but other problems remain | Review the remaining findings before continuing. |
-  | Several transactions support the requested recovery | Use `--transaction` with an ID from a suggested command. |
+  | Several transactions support the requested recovery | Run the suggested command with a matching transaction ID. Use `-o` to see full IDs. |
   | No transaction supports the requested recovery | Review the findings; a transaction ID alone cannot make the recovery valid. |
 
   A <Tooltip tip="A recorded attempt to change the lock's layout. After an interruption, Gat inspects its saved state before offering recovery.">lock transaction</Tooltip>

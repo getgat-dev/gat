@@ -76,11 +76,9 @@ indicatif.workspace = true
 anstream = "1.0"
 anstyle = "1.0"
 terminal_size = "0.4"
+unicode-normalization = "0.1"
 unicode-width = "0.2"
 unicode-segmentation = "1.12"
-# Serializes typed config-list outcomes at the root machine-output boundary;
-# physical gat.yaml persistence remains owned separately by gat-io.
-yaml_serde.workspace = true
 # Parses scp-like Git locations for root-owned fail-closed presentation
 # redaction without importing the physical gat-io Git implementation. It
 # shares no types with gix, but it does share gix-path, gix-utils, and
@@ -124,6 +122,10 @@ console = "0.16"
 # extra indicatif feature is needed beyond the main dependency above)
 # to actually resize a real VT100 terminal emulator mid-test.
 vt100 = "0.18"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# Exercise independent terminal and pipe destinations on the real CLI.
+rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
 
 [lints]
 workspace = true

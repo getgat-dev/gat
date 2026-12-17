@@ -622,7 +622,8 @@ fn fresh_clone_suggests_init_until_any_init_runs() {
     assert!(!common::stderr(&after_opt_out).contains(HINT));
     let init = gat(&clone, &["init"]);
     assert_ok(&init, "gat init");
-    assert!(common::stderr(&init).contains("Next: `gat pull`"));
+    assert!(common::stderr(&init).contains("`gat remote list`"));
+    assert!(common::stderr(&init).contains("`gat pull`"));
     assert!(!common::stderr(&gat(&clone, &["status"])).contains(HINT));
 
     // A plain Git repository without gat.lock has nothing to set up.

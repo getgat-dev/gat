@@ -27,11 +27,11 @@
 //!   how many physical terminal lines that one entry occupies at a
 //!   given width, and how it wraps/reflows, is left entirely to
 //!   `indicatif`.
-//! - **Worker updates are cheap and decoupled from rendering.** `inc`/
-//!   `set_activity` only update the shared `indicatif::ProgressBar`'s own
-//!   counters/message; they never touch styles, tickers, or terminal
-//!   state directly -- indicatif's own throttling governs how often
-//!   anything is actually redrawn.
+//! - **Worker updates are cheap and decoupled from rendering.** `inc` only
+//!   adds to an atomic that each frame reads, so every command and worker
+//!   reports per item and none batches its own updates. `set_activity`
+//!   updates the shared `indicatif::ProgressBar`'s message. Neither touches
+//!   styles, tickers, or terminal state directly.
 //! - **Transient output remains separate from durable command output**:
 //!   progress is cleared before final outcomes/errors are
 //!   rendered.
@@ -43,9 +43,9 @@ use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
     ProgressSpec, ProgressTask, ProgressUnit,
 };
-use indicatif::{ProgressBar, ProgressStyle};
-use std::sync::Arc;
-use std::sync::Mutex;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// The only place a [`ProgressOperation`] variant's fixed label is
@@ -64,6 +64,7 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
         ProgressOperation::RemoteStatus => "checking remote",
         ProgressOperation::Synchronizing => "syncing",
         ProgressOperation::ApplyingChanges => "applying changes",
+        ProgressOperation::Deleting => "deleting",
         ProgressOperation::InspectingCache => "inspecting cache",
         ProgressOperation::Repairing => "repairing",
         ProgressOperation::GarbageCollecting => "collecting garbage",
@@ -76,15 +77,16 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
     })
 }
 
-/// The only place a [`ProgressUnit`] variant's rendered prefix is
-/// decided, same reasoning as [`operation_line`].
-fn unit_line(unit: ProgressUnit) -> UserLine {
-    UserLine::authored(match unit {
-        ProgressUnit::Files => "files",
-        ProgressUnit::Objects => "objects",
-        ProgressUnit::Entries => "entries",
-        ProgressUnit::Domains => "domains",
-    })
+/// A fraction describes the whole task ("1/2 files"). With no total,
+/// agree with the completed count on the current frame ("1 file").
+const fn unit_label(unit: ProgressUnit, count: u64) -> &'static str {
+    let (singular, plural) = match unit {
+        ProgressUnit::Files => ("file", "files"),
+        ProgressUnit::Objects => ("object", "objects"),
+        ProgressUnit::Entries => ("entry", "entries"),
+        ProgressUnit::Domains => ("domain", "domains"),
+    };
+    if count == 1 { singular } else { plural }
 }
 
 /// The only place any [`ProgressActivity`] variant's wording is decided
@@ -121,6 +123,8 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
             UserLine::authored("expanding pattern "),
             UserLine::identifier(pattern),
         ]),
+        ProgressActivity::ResolvingDeltas => UserLine::authored("resolving deltas"),
+        ProgressActivity::CheckingOutFiles => UserLine::authored("checking out files"),
         ProgressActivity::Connecting => UserLine::authored("connecting"),
         ProgressActivity::ResolvingSelection => UserLine::authored("resolving selection"),
         ProgressActivity::LoadingState => UserLine::authored("loading state"),
@@ -157,18 +161,18 @@ fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> 
 
 /// Renderer classification derived purely from a task's unit/total --
 /// never from [`ProgressOperation`] identity: indeterminate, open-ended
-/// counted, and determinate counted. The unit itself is the bar's prefix.
+/// counted, and determinate counted. Only counted tasks carry a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderClass {
     Indeterminate,
-    OpenEndedItems,
-    DeterminateItems,
+    OpenEndedItems(ProgressUnit),
+    DeterminateItems(ProgressUnit),
 }
 
 const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass {
     match (unit, total) {
-        (Some(_), Some(_)) => RenderClass::DeterminateItems,
-        (Some(_), None) => RenderClass::OpenEndedItems,
+        (Some(unit), Some(_)) => RenderClass::DeterminateItems(unit),
+        (Some(unit), None) => RenderClass::OpenEndedItems(unit),
         (None, _) => RenderClass::Indeterminate,
     }
 }
@@ -176,55 +180,72 @@ const fn classify(unit: Option<ProgressUnit>, total: Option<u64>) -> RenderClass
 /// Every style uses `{wide_msg}` (never combined with `{wide_bar}`) so
 /// indicatif itself computes remaining width and truncates the message
 /// to fit -- this module performs no terminal-width math of its own.
-fn style_for(class: RenderClass) -> ProgressStyle {
-    let template = match class {
-        RenderClass::Indeterminate => "{spinner:.cyan} {wide_msg}",
-        RenderClass::OpenEndedItems => "{spinner:.cyan} {pos} {prefix} · {wide_msg}",
-        RenderClass::DeterminateItems => "{pos}/{len} {prefix} · {wide_msg}",
+/// `finished` is the count of finished items, read once per frame.
+fn style_for(
+    class: RenderClass,
+    counter: anstyle::Style,
+    finished: Arc<AtomicU64>,
+) -> ProgressStyle {
+    let (template, unit) = match class {
+        RenderClass::Indeterminate => ("{spinner} {wide_msg}", None),
+        RenderClass::OpenEndedItems(unit) => ("{spinner} {count} · {wide_msg}", Some(unit)),
+        RenderClass::DeterminateItems(unit) => ("{count} · {wide_msg}", Some(unit)),
     };
-    ProgressStyle::with_template(template).expect("static progress templates are valid")
+    let style =
+        ProgressStyle::with_template(template).expect("static progress templates are valid");
+    if let Some(unit) = unit {
+        style.with_key(
+            "count",
+            move |state: &indicatif::ProgressState, out: &mut dyn std::fmt::Write| {
+                let finished = finished.load(Ordering::Relaxed);
+                let noun = unit_label(unit, state.len().unwrap_or(finished));
+                match state.len() {
+                    Some(total) => write!(out, "{counter}{finished}/{total} {noun}{counter:#}"),
+                    None => write!(out, "{counter}{finished} {noun}{counter:#}"),
+                }
+                .expect("writing to a String cannot fail");
+            },
+        )
+    } else {
+        style
+    }
 }
 
-/// Redraw cadence enforced by indicatif's steady tick; updates never redraw.
+/// How often a task redraws, whatever its workers report in between.
 const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The [`ActivityBackend`] for one logical task: its bar plus the operation
-/// that `set_activity` needs to recompose the label.
-#[derive(Clone)]
+/// The [`ActivityBackend`] for one logical task: its bar, the operation
+/// that `set_activity` needs to recompose the label, and the items finished
+/// so far.
 struct TerminalTask {
     bar: ProgressBar,
     operation: ProgressOperation,
+    finished: Arc<AtomicU64>,
 }
 
 impl TerminalTask {
-    fn begin(spec: ProgressSpec) -> Self {
-        let bar = ProgressBar::new_spinner();
+    fn begin(spec: ProgressSpec, target: ProgressDrawTarget, counter: anstyle::Style) -> Self {
         let class = classify(spec.unit(), spec.total());
-        bar.set_style(style_for(class));
-        if let Some(unit) = spec.unit() {
-            bar.set_prefix(unit_line(unit).into_text());
-        }
-        bar.set_message(compose_message(spec.operation(), None).into_text());
-        if let Some(total) = spec.total() {
-            bar.set_length(total);
-        }
-        // Determinate bars redraw as they advance; spinners need a ticker.
-        if class != RenderClass::DeterminateItems {
-            bar.enable_steady_tick(STEADY_TICK_INTERVAL);
-        }
+        let finished = Arc::<AtomicU64>::default();
+        // The builder methods prepare state without drawing intermediate frames.
+        let bar = ProgressBar::with_draw_target(spec.total(), target)
+            .with_style(style_for(class, counter, Arc::clone(&finished)))
+            .with_message(compose_message(spec.operation(), None).into_text());
+        bar.enable_steady_tick(STEADY_TICK_INTERVAL);
         Self {
             bar,
             operation: spec.operation(),
+            finished,
         }
     }
 }
 
 impl ActivityBackend for TerminalTask {
-    /// Cheap, thread-safe item counter update -- forwards straight to
-    /// the shared bar; indicatif's own throttling decides whether this
-    /// actually triggers a redraw.
+    /// Cheap, thread-safe item counter update, shown by the next frame.
+    /// `ProgressBar::inc` would also read the clock on every call to decide
+    /// whether to redraw, which the ticker makes unnecessary.
     fn inc(&self, delta: u64) {
-        self.bar.inc(delta);
+        self.finished.fetch_add(delta, Ordering::Relaxed);
     }
 
     /// Update only the semantic activity text; never touches styles or
@@ -241,40 +262,42 @@ impl ActivityBackend for TerminalTask {
 
 /// The terminal implementation. Commands run their progress tasks strictly
 /// sequentially, so each task gets one stderr `ProgressBar` and no
-/// `MultiProgress`. A registry of bars lets `finish_all` reach any still open
-/// after an early error; `begin` prunes finished bars so it stays bounded.
+/// `MultiProgress`. Weak references let `finish_all` reach live tasks
+/// without keeping finished bars and their ticker threads alive.
 #[derive(Default)]
 pub struct TerminalProgress {
-    active: Mutex<Vec<ProgressBar>>,
+    counter: anstyle::Style,
+    active: Mutex<Vec<Weak<TerminalTask>>>,
 }
 
 impl TerminalProgress {
-    /// Test-only introspection: how many bars the registry is currently
-    /// holding onto, *before* any pruning a subsequent `begin()` would
-    /// perform -- lets a test prove the registry stays bounded rather
-    /// than growing with the total number of tasks a command opens.
-    #[cfg(test)]
-    fn registry_len(&self) -> usize {
-        self.active.lock().unwrap().len()
+    fn begin_on(&self, spec: ProgressSpec, target: ProgressDrawTarget) -> ProgressTask {
+        // Even a TTY can be hidden by indicatif (for example TERM=dumb).
+        // Skip the ticker and let workers skip progress-only work too.
+        if target.is_hidden() {
+            return NoopProgress.begin(spec);
+        }
+        let task = Arc::new(TerminalTask::begin(spec, target, self.counter));
+        let mut active = self.active.lock().unwrap();
+        active.retain(|entry| entry.upgrade().is_some_and(|task| !task.bar.is_finished()));
+        active.push(Arc::downgrade(&task));
+        drop(active);
+        ProgressTask::from_backend(task)
     }
 }
 
 impl ProgressReporter for TerminalProgress {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-        let task = TerminalTask::begin(spec);
-        let mut active = self.active.lock().unwrap();
-        active.retain(|bar| !bar.is_finished());
-        active.push(task.bar.clone());
-        drop(active);
-        ProgressTask::from_backend(Arc::new(task))
+        self.begin_on(spec, ProgressDrawTarget::stderr())
     }
 
     fn finish_all(&self) {
-        // `finish_and_clear` is idempotent (a task that already finished
-        // normally simply redraws its already-cleared state), so no
-        // bookkeeping is needed to skip bars that finished earlier.
-        for bar in self.active.lock().unwrap().drain(..) {
-            bar.finish_and_clear();
+        // Clearing the terminal can block. Release the registry first.
+        let active = std::mem::take(&mut *self.active.lock().unwrap());
+        for task in active.iter().filter_map(Weak::upgrade) {
+            if !task.bar.is_finished() {
+                task.finish();
+            }
         }
     }
 }
@@ -286,6 +309,8 @@ pub struct ProgressOptions {
     /// Running as an internal Git command (hook or merge driver): must stay
     /// silent so transient output does not interfere with Git.
     pub hook_mode: bool,
+    /// Explicit motion opt-out independent of the color policy.
+    pub disabled: bool,
 }
 
 /// Build the reporter to use for this invocation: a real terminal
@@ -298,7 +323,15 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
     if should_suppress(options, stderr_is_tty()) {
         Box::new(NoopProgress)
     } else {
-        Box::<TerminalProgress>::default()
+        // Progress bypasses the durable stderr writer. Match its ANSI policy,
+        // including NO_COLOR and consoles that require native color handling.
+        let mut progress = TerminalProgress::default();
+        if anstream::AutoStream::auto(std::io::stderr()).current_choice()
+            == anstream::ColorChoice::AlwaysAnsi
+        {
+            progress.counter = super::terminal::DIM;
+        }
+        Box::new(progress)
     }
 }
 
@@ -307,7 +340,7 @@ pub fn for_environment(options: ProgressOptions) -> Box<dyn ProgressReporter> {
 /// real stderr tty: hook mode or a non-tty stderr each independently
 /// force full suppression.
 const fn should_suppress(options: ProgressOptions, stderr_is_tty: bool) -> bool {
-    options.hook_mode || !stderr_is_tty
+    options.disabled || options.hook_mode || !stderr_is_tty
 }
 
 fn stderr_is_tty() -> bool {
@@ -369,6 +402,16 @@ mod test_support {
             let mut parser = self.parser.lock().unwrap();
             let rows = parser.screen().size().0;
             parser.screen_mut().set_size(rows, columns(width));
+        }
+
+        pub(crate) fn dimmed_at(&self, column: u16) -> bool {
+            self.parser
+                .lock()
+                .unwrap()
+                .screen()
+                .cell(0, column)
+                .unwrap()
+                .dim()
         }
 
         /// The full current screen, top to bottom, as trimmed strings --
@@ -481,12 +524,11 @@ mod test_support {
 mod tests {
     use super::test_support::FakeTerminal;
     use super::*;
-    use indicatif::ProgressDrawTarget;
 
     const RENDER_CLASSES: [RenderClass; 3] = [
         RenderClass::Indeterminate,
-        RenderClass::OpenEndedItems,
-        RenderClass::DeterminateItems,
+        RenderClass::OpenEndedItems(ProgressUnit::Objects),
+        RenderClass::DeterminateItems(ProgressUnit::Objects),
     ];
 
     #[test]
@@ -577,11 +619,15 @@ mod tests {
         for (unit, total, expected) in [
             (None, None, RenderClass::Indeterminate),
             (None, Some(10), RenderClass::Indeterminate),
-            (Some(ProgressUnit::Files), None, RenderClass::OpenEndedItems),
+            (
+                Some(ProgressUnit::Files),
+                None,
+                RenderClass::OpenEndedItems(ProgressUnit::Files),
+            ),
             (
                 Some(ProgressUnit::Objects),
                 Some(10),
-                RenderClass::DeterminateItems,
+                RenderClass::DeterminateItems(ProgressUnit::Objects),
             ),
         ] {
             assert_eq!(classify(unit, total), expected);
@@ -590,6 +636,13 @@ mod tests {
 
     #[test]
     fn progress_is_drawn_only_on_a_tty_outside_hook_mode() {
+        assert!(should_suppress(
+            ProgressOptions {
+                hook_mode: false,
+                disabled: true
+            },
+            true
+        ));
         for (hook_mode, tty, suppressed) in [
             (true, true, true),
             (true, false, true),
@@ -597,9 +650,71 @@ mod tests {
             (false, true, false),
         ] {
             assert_eq!(
-                should_suppress(ProgressOptions { hook_mode }, tty),
+                should_suppress(
+                    ProgressOptions {
+                        hook_mode,
+                        disabled: false
+                    },
+                    tty
+                ),
                 suppressed
             );
+        }
+    }
+
+    /// Stop the background ticker before capturing a frame. Otherwise the
+    /// test can read the screen between a clear and the next redraw.
+    fn draw_frame(
+        spec: ProgressSpec,
+        counter: anstyle::Style,
+        position: u64,
+    ) -> (TerminalTask, FakeTerminal) {
+        let term = FakeTerminal::new(60);
+        let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
+        let task = TerminalTask::begin(spec, target, counter);
+        task.bar.disable_steady_tick();
+        task.inc(position);
+        task.bar.force_draw();
+        (task, term)
+    }
+
+    #[test]
+    fn progress_dims_only_the_count_on_ansi_terminals() {
+        for (counter, dimmed) in [
+            (super::super::terminal::DIM, true),
+            (anstyle::Style::new(), false),
+        ] {
+            for total in [None, Some(3)] {
+                let spec =
+                    ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, total);
+                let (_task, term) = draw_frame(spec, counter, 2);
+                let line = &term.lines()[0];
+                let start = line.find('2').unwrap();
+                let end = line.find(" · hashing").unwrap();
+                for (column, (byte, _)) in line.char_indices().enumerate() {
+                    assert_eq!(
+                        term.dimmed_at(u16::try_from(column).unwrap()),
+                        dimmed && (start..end).contains(&byte),
+                        "{line:?} at {column}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn progress_units_agree_with_the_total_or_open_ended_count() {
+        for (unit, total, position, expected) in [
+            (ProgressUnit::Files, Some(1), 0, "0/1 file ·"),
+            (ProgressUnit::Files, Some(2), 1, "1/2 files ·"),
+            (ProgressUnit::Objects, Some(1), 1, "1/1 object ·"),
+            (ProgressUnit::Entries, None, 1, "1 entry ·"),
+            (ProgressUnit::Entries, None, 2, "2 entries ·"),
+            (ProgressUnit::Domains, None, 0, "0 domains ·"),
+        ] {
+            let spec = ProgressSpec::items(ProgressOperation::Hashing, unit, total);
+            let (_task, term) = draw_frame(spec, anstyle::Style::new(), position);
+            assert!(term.lines()[0].contains(expected), "{:?}", term.lines());
         }
     }
 
@@ -607,7 +722,7 @@ mod tests {
     #[test]
     fn every_render_class_has_a_valid_template() {
         for class in RENDER_CLASSES {
-            let _ = style_for(class);
+            let _ = style_for(class, super::super::terminal::DIM, Arc::default());
         }
     }
 
@@ -624,29 +739,44 @@ mod tests {
     }
 
     #[test]
-    fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
-        // A command with many sequential phases (or a loop that begins a
-        // fresh short-lived task many times) must not leave the registry
-        // growing without bound: `begin()` prunes already-finished bars
-        // before registering the new one, so the registry never holds
-        // more than the handful of tasks that are genuinely still open
-        // at any instant -- never proportional to the total number of
-        // tasks ever begun over the command's lifetime.
+    fn hidden_targets_disable_worker_updates_and_task_registration() {
         let progress = TerminalProgress::default();
+        let task = progress.begin_on(
+            ProgressSpec::indeterminate(ProgressOperation::Hashing),
+            ProgressDrawTarget::hidden(),
+        );
+        assert!(!task.handle().is_enabled());
+        assert!(progress.active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
+        let progress = TerminalProgress::default();
+        let term = FakeTerminal::new(60);
+        let begin = || {
+            progress.begin_on(
+                ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, Some(2)),
+                ProgressDrawTarget::term_like(Box::new(term.clone())),
+            )
+        };
         for _ in 0..500 {
-            let task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Hashing));
+            let task = begin();
+            assert!(task.handle().is_enabled());
+            assert_eq!(progress.active.lock().unwrap().len(), 1);
             task.finish();
-            assert!(
-                progress.registry_len() <= 1,
-                "registry must prune finished bars, not accumulate them: {}",
-                progress.registry_len()
-            );
         }
-        // `finish_all` remains a harmless, idempotent safety net even
-        // after every task has already been finished individually.
+        // A task still in scope at the end of dispatch must be cleared too.
+        let _task = begin();
+        for active in progress.active.lock().unwrap().iter() {
+            let task = active.upgrade().unwrap();
+            task.bar.disable_steady_tick();
+            task.bar.force_draw();
+        }
+        assert!(!term.lines().is_empty());
         progress.finish_all();
         progress.finish_all();
-        assert_eq!(progress.registry_len(), 0);
+        assert!(term.lines().is_empty());
+        assert!(progress.active.lock().unwrap().is_empty());
     }
 
     /// Draw a real `indicatif::ProgressBar` (the actual renderer, not a
@@ -663,8 +793,11 @@ mod tests {
         let term = FakeTerminal::new(120);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(Some(52), draw_target);
-        bar.set_style(style_for(RenderClass::DeterminateItems));
-        bar.set_prefix(unit_line(ProgressUnit::Files).as_str().to_string());
+        bar.set_style(style_for(
+            RenderClass::DeterminateItems(ProgressUnit::Files),
+            super::super::terminal::DIM,
+            Arc::default(),
+        ));
         bar.set_message(
             compose_message(
                 ProgressOperation::Hashing,
@@ -710,7 +843,11 @@ mod tests {
         let term = FakeTerminal::new(24);
         let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
         let bar = ProgressBar::with_draw_target(None, draw_target);
-        bar.set_style(style_for(RenderClass::Indeterminate));
+        bar.set_style(style_for(
+            RenderClass::Indeterminate,
+            anstyle::Style::new(),
+            Arc::default(),
+        ));
         bar.set_message(
             compose_message(
                 ProgressOperation::Fetching,
@@ -750,10 +887,13 @@ mod tests {
         for class in RENDER_CLASSES {
             let term = FakeTerminal::new(120);
             let draw_target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 255);
-            let total = (class == RenderClass::DeterminateItems).then_some(200);
+            let total = matches!(class, RenderClass::DeterminateItems(_)).then_some(200);
             let bar = ProgressBar::with_draw_target(total, draw_target);
-            bar.set_style(style_for(class));
-            bar.set_prefix(unit_line(ProgressUnit::Objects).as_str().to_string());
+            bar.set_style(style_for(
+                class,
+                super::super::terminal::DIM,
+                Arc::default(),
+            ));
             bar.set_message(
                 compose_message(
                     ProgressOperation::Fetching,
@@ -788,8 +928,13 @@ mod tests {
         let task = TerminalTask {
             bar: bar.clone(),
             operation: ProgressOperation::Hashing,
+            finished: Arc::default(),
         };
-        bar.set_style(style_for(RenderClass::Indeterminate));
+        bar.set_style(style_for(
+            RenderClass::Indeterminate,
+            anstyle::Style::new(),
+            Arc::default(),
+        ));
         task.set_activity(&ProgressActivity::ExpandingPattern {
             pattern: "line one\nline two\r\nline three\ttabbed".to_string(),
         });

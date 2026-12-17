@@ -5,6 +5,9 @@ Manage named storage locations for large-file objects. Reads show the <Tooltip t
   use `--remote NAME` for one transfer. Gat remotes are separate from Git remotes.
 </Note>
 
+Before removing the default remote, choose another or run
+`gat remote default --unset`.
+
 Updates and removals must target the defining scope. To override a project
 remote on one machine, add the same name with `--local`.
 
@@ -14,8 +17,9 @@ remote on one machine, add the same name with `--local`.
   Read-only commands redact sensitive values without expanding templates or
   contacting storage. Redaction does not remove secrets from the saved file.
 
-  File remotes accept only the optional `root` query setting. Uploads publish
-  by atomic rename and may replace an existing object at the same key.
+  File remotes accept only the optional `root` and
+  [`dir_sync`](/references/remote-providers) query settings. Uploads publish by
+  atomic rename and may replace an existing object at the same key.
 
   See [Remote providers](/references/remote-providers) for authentication and
   [Set up a remote](/set-up-a-remote) for a complete workflow.

@@ -404,6 +404,41 @@ fn committed_malformed_shard_identity_retains_the_semantic_source() {
 }
 
 #[test]
+fn gatignore_recognizes_a_byte_order_mark_only_at_the_start_of_the_file() {
+    let temp = repository();
+    std::fs::write(
+        temp.path().join(".gatignore"),
+        "\u{feff}first\n\u{feff}second\n",
+    )
+    .unwrap();
+    let ignore = GatIgnore::load(&layout(temp.path())).unwrap();
+    let ignored = |path| ignore.is_ignored(&GatPath::parse_canonical(path).unwrap());
+    assert!(ignored("first"));
+    assert!(!ignored("\u{feff}first"));
+    assert!(!ignored("second"));
+    assert!(ignored("\u{feff}second"));
+}
+
+#[test]
+fn gatignore_preserves_significant_whitespace_and_escapes() {
+    let temp = repository();
+    std::fs::write(
+        temp.path().join(".gatignore"),
+        " secret\r\ntrailing\\ \r\nfile\r\n !file\r\n#comment\r\n",
+    )
+    .unwrap();
+    let ignore = GatIgnore::load(&layout(temp.path())).unwrap();
+    let ignored = |path| ignore.is_ignored(&GatPath::parse_canonical(path).unwrap());
+    assert!(ignored(" secret"));
+    assert!(!ignored("secret"));
+    assert!(ignored("trailing "));
+    assert!(!ignored("trailing"));
+    assert!(ignored("file"));
+    assert!(ignored(" !file"));
+    assert!(!ignored("#comment"));
+}
+
+#[test]
 fn layout_binds_discovery_ignore_integration_and_gitignore_access() {
     let temp = repository();
     let layout = layout(temp.path());

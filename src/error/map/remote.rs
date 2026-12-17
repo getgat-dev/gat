@@ -9,10 +9,12 @@ const READINESS_TIMEOUT_HINT: &str = "Credential discovery or the remote endpoin
      unreachable. Check the configured credential provider and network access.";
 const LISTING_PERMISSION_HINT: &str = "Check the credentials resolved by this backend and \
      ensure they permit listing the configured remote root.";
+pub(super) const FILE_REMOTE_PERMISSION_HINT: &str =
+    "Check that you can create, read and write files in the remote's directory.";
 const PROVIDERS_REFERENCE_HINT: &str = "See https://getgat.dev/references/remote-providers for each provider's credential sources \
-     and url options.";
+     and URL options.";
 const REMOTE_NOT_FOUND_HINT: &str = "Check the bucket or container name, the prefix, and the \
-     region or endpoint in the remote url.";
+     region or endpoint in the remote URL.";
 const TRANSIENT_HINT: &str = "Check network access to the remote endpoint; this may be \
      transient, and retrying later may succeed.";
 
@@ -23,7 +25,7 @@ fn credentials_hint(template: &RemoteUrlTemplate) -> UserLine {
     match template.scheme() {
         TemplateScheme::Supported(RemoteScheme::S3) => "Set AWS_ACCESS_KEY_ID and \
             AWS_SECRET_ACCESS_KEY (plus AWS_SESSION_TOKEN for temporary credentials), or \
-            select a profile with AWS_PROFILE or `profile=` in the remote url."
+            select a profile with AWS_PROFILE or `profile=` in the remote URL."
             .into(),
         TemplateScheme::Supported(RemoteScheme::Azblob) => "Set AZURE_STORAGE_ACCOUNT_NAME and \
             AZURE_STORAGE_ACCOUNT_KEY, AZURE_STORAGE_SAS_TOKEN, or AZURE_STORAGE_BEARER_TOKEN."
@@ -86,7 +88,7 @@ pub(super) fn remote_open_diagnostic(
             "Invalid remote configuration".into(),
         )
         .with_hint(
-            "Check the url scheme, host, and any `?query=params` (such as the region) \
+            "Check the URL scheme, host, and any `?query=params` (such as the region) \
              against the backend's documented options.",
         )
         .with_hint(PROVIDERS_REFERENCE_HINT),
@@ -94,7 +96,7 @@ pub(super) fn remote_open_diagnostic(
             ErrorCode::RemoteInvalid,
             "The remote backend does not support a requested operation or option".into(),
         )
-        .with_hint("Check the url's `?query=params` against the backend's documented options.")
+        .with_hint("Check the URL's `?query=params` against the backend's documented options.")
         .with_hint(PROVIDERS_REFERENCE_HINT),
         RemoteOpenFailureKind::InvalidFileRemote { reason } => {
             let (summary, hint) = invalid_file_remote_wording(*reason);
@@ -113,8 +115,8 @@ pub(super) fn remote_open_diagnostic(
             "Remote does not support a required operation".into(),
         )
         .with_hint(
-            "gat requires stat/read/write/list/delete for every remote, plus multipart \
-             writes for non-file remotes; check this backend's own opendal capability docs.",
+            "Gat requires stat/read/write/list/delete for every remote, plus multipart \
+             writes for non-file remotes; check this backend's own OpenDAL capability docs.",
         ),
         RemoteOpenFailureKind::CredentialsUnavailable => remote(
             ErrorCode::RemotePermissionDenied,
@@ -122,6 +124,18 @@ pub(super) fn remote_open_diagnostic(
         )
         .with_hint(credentials_hint(template))
         .with_hint(PROVIDERS_REFERENCE_HINT),
+        RemoteOpenFailureKind::PermissionDenied
+            if matches!(
+                template.scheme(),
+                TemplateScheme::Supported(RemoteScheme::File)
+            ) =>
+        {
+            remote(
+                ErrorCode::RemotePermissionDenied,
+                "Permission denied for the file remote's directory".into(),
+            )
+            .with_hint(FILE_REMOTE_PERMISSION_HINT)
+        }
         RemoteOpenFailureKind::PermissionDenied => remote(
             ErrorCode::RemotePermissionDenied,
             "The remote denied access with the resolved credentials".into(),
@@ -155,12 +169,12 @@ pub(super) fn remote_open_diagnostic(
             ErrorCode::RemoteOperationFailed,
             "The remote failed for an unexpected reason".into(),
         )
-        .with_hint("Check the remote url, credentials, and network access, then retry.")
+        .with_hint("Check the remote URL, credentials, and network access, then retry.")
         .with_hint(PROVIDERS_REFERENCE_HINT),
     }
 }
 
-/// Summary and hint for a `file://` remote url that violates a file-remote
+/// Summary and hint for a `file://` remote URL that violates a file-remote
 /// rule.
 const fn invalid_file_remote_wording(
     reason: InvalidFileRemoteReason,
@@ -182,7 +196,7 @@ const fn invalid_file_remote_wording(
         ),
         InvalidFileRemoteReason::RepeatedDirectorySync => (
             "Invalid remote option",
-            "`dir_sync` may appear only once in a file remote url.",
+            "`dir_sync` may appear only once in a file remote URL.",
         ),
         InvalidFileRemoteReason::InvalidDirectorySync => (
             "Invalid remote option",
@@ -190,7 +204,7 @@ const fn invalid_file_remote_wording(
         ),
         InvalidFileRemoteReason::UnsupportedOption => (
             "Unsupported remote option",
-            "File remote urls support only the `root` and `dir_sync` options.",
+            "File remote URLs support only the `root` and `dir_sync` options.",
         ),
     }
 }

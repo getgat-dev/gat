@@ -84,25 +84,25 @@ gat sync --dry-run
   </Tab>
   <Tab title="Discard local edits">
     <Warning>
-      `--force` can overwrite or remove locally modified managed files.
-      Preserve needed work before using it.
+      `--force` can overwrite or remove local edits, including a pre-existing
+      file at a tracked path on the first sync. Back up needed work and
+      preview the same selection from the same directory first.
     </Warning>
 
     ```sh
-    gat sync --force
+    gat sync --dry-run --path data/example.bin
+    gat sync --force --path data/example.bin
     ```
 
     Add `--fetch` if the desired objects are missing locally.
   </Tab>
 </Tabs>
 
-Sync never removes data it does not manage. When a directory that still holds
-such data occupies a desired file's path, or a file occupies a path that a
-desired file needs as a parent directory, sync reports the path as obstructed.
-`--force` does not change this: move or remove what is in the way, then sync
-again. Sync and pull exit with an error while paths remain obstructed or in
-conflict, or while desired objects are missing or corrupted; Git hooks report
-these paths without failing.
+If a directory with unmanaged files, or a file in place of a parent directory,
+blocks a tracked path, move it aside and sync again. `--force` does not remove it.
+
+Sync and pull fail while any path is unresolved. Git hooks only report such paths,
+so the Git operation itself still succeeds.
 
 ## Working-tree validation
 

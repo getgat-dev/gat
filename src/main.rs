@@ -1,6 +1,6 @@
 mod process_interrupts;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use gat::cli::Cli;
 use gat::error::Failure;
 use gat::output::error as error_output;
@@ -10,7 +10,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
-    let mut stderr = anstream::AutoStream::auto(std::io::stderr());
+    // Output flushes stderr after each line. Batch its formatting fragments
+    // into the same write, including the status marker and column padding.
+    let mut stderr = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stderr()));
     // Records are data: they bypass the ANSI-stripping presentation stream.
     let mut records = std::io::stdout();
     let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
@@ -18,6 +20,7 @@ fn main() -> ExitCode {
     // `Output` flushed every completed rendering pass; bytes still buffered
     // belong to a failed write, which dropping the buffer would retry.
     drop(stdout.into_parts());
+    drop(stderr.into_parts());
     code
 }
 
@@ -26,16 +29,10 @@ fn report(output: &mut output::Output<'_>) -> ExitCode {
     match run(output) {
         Ok(code) => ExitCode::from(code),
         Err(ProcessFailure::Usage(error)) => {
-            let (stream, code) = if error.use_stderr() {
-                (output::Stream::Stderr, 2)
-            } else {
-                (output::Stream::Stdout, 0)
-            };
-            match error.print() {
+            let code = if error.use_stderr() { 2 } else { 0 };
+            match output::usage::render(output, error) {
                 Ok(()) => ExitCode::from(code),
-                Err(source) => {
-                    report_output_failure(output, output::WriteFailure { stream, source }, code)
-                }
+                Err(failure) => report_output_failure(output, failure, code),
             }
         }
         Err(ProcessFailure::Command(failure)) => report_failure(output, &failure),
@@ -99,8 +96,31 @@ fn output_result(result: Result<(), output::WriteFailure>) -> Result<(), Process
     }
 }
 
+/// Clap lays out help during parsing. Pin it to the destination so another
+/// terminal or a shell's COLUMNS cannot change redirected output.
+fn parse_cli(output: &output::Output<'_>) -> Result<Cli, clap::Error> {
+    let stdout = output.prose_width(output::Stream::Stdout);
+    let stderr = output.prose_width(output::Stream::Stderr);
+    let parse = |width| {
+        let mut command = output::usage::for_width(Cli::command(), width);
+        let mut matches = command.try_get_matches_from_mut(std::env::args_os())?;
+        Cli::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+    };
+    match parse(stdout) {
+        // Only implicit help for a missing command goes to stderr.
+        Err(error)
+            if stdout != stderr
+                && error.kind()
+                    == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand =>
+        {
+            parse(stderr)
+        }
+        result => result,
+    }
+}
+
 fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
-    let cli = Cli::try_parse().map_err(ProcessFailure::Usage)?;
+    let cli = parse_cli(output).map_err(ProcessFailure::Usage)?;
     let invocation = Invocation::capture_process().map_err(Failure::from)?;
     // opendal auto-registers enabled services (S3/Azblob/Fs/...) via a
     // ctor at load time; call this explicitly too so `Operator::from_uri`
@@ -123,13 +143,24 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
     if let Some(code) = interrupts.exit_code() {
         // Command work has returned, including all owned cleanup. Preserve real
         // errors but never report a successful outcome after interruption.
-        if let Err(ProcessFailure::Command(failure)) = result
-            && failure.diagnostic().code() != gat::error::ErrorCode::Interrupted
-        {
-            let _ = error_output::render(output, failure.diagnostic());
-        }
+        let details: &[_] = match &result {
+            Err(ProcessFailure::Command(failure)) => {
+                let diagnostic = failure.diagnostic();
+                if diagnostic.code() == gat::error::ErrorCode::Interrupted {
+                    diagnostic.detail_lines()
+                } else {
+                    let _ = error_output::render(output, diagnostic);
+                    &[]
+                }
+            }
+            _ => &[],
+        };
         if !git_entrypoint {
-            let _ = output::render::interrupted(output);
+            let _ = if result.is_ok() {
+                output::render::interrupted_after_finishing(output)
+            } else {
+                output::render::interrupted(output, details)
+            };
         }
         return Ok(code);
     }
@@ -152,6 +183,7 @@ fn run_command(
     // that supply their own reporter.
     let progress = output::progress::for_environment(output::progress::ProgressOptions {
         hook_mode: cli.command.is_git_entrypoint(),
+        disabled: cli.no_progress,
     });
 
     let offers_integration_hint = app::offers_integration_hint(&cli.command);
@@ -174,10 +206,14 @@ fn run_command(
     output_result(output::notices::emit(output, &context.lifecycle))?;
     let outcome = result?;
     let code = app::exit_code(&outcome);
-    output_result(output::render::render(output, outcome))?;
-    // Probed only after success: the command itself may have created the lock.
-    if offers_integration_hint && context.repo.git_integration_missing() {
-        output_result(output::notices::integration_hint(output))?;
-    }
+    // The command itself may have created the lock. Only probe Git once the
+    // report has reached its reader, before treating a closed pipe as success.
+    let rendered = output::render::render(output, outcome).and_then(|()| {
+        if code == 0 && offers_integration_hint && context.repo.git_integration_missing() {
+            output::notices::integration_hint(output)?;
+        }
+        Ok(())
+    });
+    output_result(rendered)?;
     Ok(code)
 }

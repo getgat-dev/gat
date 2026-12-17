@@ -78,17 +78,16 @@ fn remote_action(
 ) -> UserLine {
     let mut parts = vec![
         UserLine::authored(action),
-        UserLine::authored("remote `"),
-        UserLine::identifier(remote_name),
-        UserLine::authored("`"),
+        UserLine::authored("remote "),
+        UserLine::identifier(remote_name).inline(),
     ];
     if let Some(route) = route {
         parts.extend([
-            UserLine::authored(" via route `"),
-            UserLine::identifier(route.name.as_str()),
-            UserLine::authored("` (`"),
-            UserLine::gat_path(&route.path),
-            UserLine::authored("`)"),
+            UserLine::authored(" via route "),
+            UserLine::identifier(route.name.as_str()).inline(),
+            UserLine::authored(" ("),
+            UserLine::gat_path(&route.path).inline(),
+            UserLine::authored(")"),
         ]);
     }
     UserLine::compose(parts)
@@ -108,6 +107,14 @@ impl From<gat_command::PushError> for Failure {
             gat_command::PushError::MissingRemoteConfig(source) => source.into(),
             gat_command::PushError::Presence(source) => source.into(),
             gat_command::PushError::Upload(source) => source.into(),
+            gat_command::PushError::Partial { uploaded, source } => Self::from(*source)
+                .map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored("Uploaded "),
+                        UserLine::counted(uploaded.get(), "object copy", "object copies"),
+                        UserLine::authored(" before the operation stopped."),
+                    ]))
+                }),
         }
     }
 }
@@ -125,6 +132,14 @@ impl From<gat_command::FetchError> for Failure {
             gat_command::FetchError::UnknownOverride(source) => source.into(),
             gat_command::FetchError::MissingRemoteConfig(source) => source.into(),
             gat_command::FetchError::Download(source) => source.into(),
+            gat_command::FetchError::Partial { downloaded, source } => Self::from(*source)
+                .map_diagnostic(|diagnostic| {
+                    diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored("Fetched "),
+                        UserLine::counted(downloaded.get(), "object", "objects"),
+                        UserLine::authored(" before the operation stopped."),
+                    ]))
+                }),
         }
     }
 }
@@ -153,17 +168,22 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
             path,
             ..
         } => {
-            let code = match kind {
-                ReceiveRemoteFailureKind::PermissionDenied => ErrorCode::RemotePermissionDenied,
-                ReceiveRemoteFailureKind::NotFound => ErrorCode::ObjectMissing,
-                ReceiveRemoteFailureKind::Unavailable => ErrorCode::RemoteUnavailable,
-                ReceiveRemoteFailureKind::OperationFailed => ErrorCode::RemoteOperationFailed,
+            let (code, message) = match kind {
+                ReceiveRemoteFailureKind::PermissionDenied => {
+                    (ErrorCode::RemotePermissionDenied, "Read access denied by ")
+                }
+                ReceiveRemoteFailureKind::NotFound => {
+                    (ErrorCode::ObjectMissing, "Object missing from ")
+                }
+                ReceiveRemoteFailureKind::Unavailable => {
+                    (ErrorCode::RemoteUnavailable, "Could not reach ")
+                }
+                ReceiveRemoteFailureKind::OperationFailed => (
+                    ErrorCode::RemoteOperationFailed,
+                    "Could not read the object from ",
+                ),
             };
-            let summary = remote_action(
-                "Could not read the object from ",
-                remote_name,
-                route.as_ref(),
-            );
+            let summary = remote_action(message, remote_name, route.as_ref());
             object_failure(code, summary, path)
         }
         ReceiveError::Cache { kind, path, .. } => {
@@ -171,7 +191,11 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                 ReceiveCacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
                 ReceiveCacheFailureKind::Unavailable => ErrorCode::CacheUnavailable,
             };
-            object_failure(code, "Could not store the downloaded object", path)
+            Presentation::Infrastructure(
+                Diagnostic::new(code, "Could not store the downloaded object")
+                    .with_subject(UserLine::gat_path(path))
+                    .with_hint(super::super::problem::cache_write_hint(*kind)),
+            )
         }
         ReceiveError::HashMismatch { path, .. } => Presentation::Expected(
             Diagnostic::new(
@@ -179,7 +203,7 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
                 "The downloaded object's content did not match its expected hash",
             )
             .with_subject(UserLine::gat_path(path))
-            .with_hint("This may indicate a corrupted or tampered remote; try fetching again"),
+            .with_hint("Verify the source and retry with a remote that holds a clean copy."),
         ),
         ReceiveError::TaskFailed { path, .. } => object_failure(
             ErrorCode::Internal,
@@ -238,11 +262,16 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
                 FileUploadFailure::Cancelled => "File upload cancelled on ",
                 FileUploadFailure::NotPublished => "Could not publish the file upload to ",
             };
-            object_failure(
-                code,
-                remote_action(action, remote_name, route.as_ref()),
-                path,
-            )
+            let diagnostic =
+                Diagnostic::new(code, remote_action(action, remote_name, route.as_ref()))
+                    .with_subject(UserLine::gat_path(path));
+            Presentation::Infrastructure(if code == ErrorCode::RemotePermissionDenied {
+                diagnostic
+                    .with_detail("Permission denied.")
+                    .with_hint(super::super::remote::FILE_REMOTE_PERMISSION_HINT)
+            } else {
+                diagnostic
+            })
         }
         UploadError::CacheVerification { kind, path, .. }
         | UploadError::CacheOpen { kind, path, .. }
@@ -431,7 +460,7 @@ mod tests {
         assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectMissing);
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not read the object from remote `origin` via route `assets` (`data files`)"
+            "Object missing from remote `origin` via route `assets` (`data files`)"
         );
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
         crate::error::map::assert_sentinel_hidden(&failure, "FILE-READ-SECRET");
@@ -544,14 +573,26 @@ mod tests {
     #[test]
     fn download_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-DOWNLOAD-SENTINEL";
-        for (kind, code) in [
+        for (kind, code, wording) in [
+            (
+                gat_engine::ReceiveRemoteFailureKind::NotFound,
+                ErrorCode::ObjectMissing,
+                "Object missing from",
+            ),
+            (
+                gat_engine::ReceiveRemoteFailureKind::Unavailable,
+                ErrorCode::RemoteUnavailable,
+                "Could not reach",
+            ),
             (
                 gat_engine::ReceiveRemoteFailureKind::OperationFailed,
                 ErrorCode::RemoteOperationFailed,
+                "Could not read the object from",
             ),
             (
                 gat_engine::ReceiveRemoteFailureKind::PermissionDenied,
                 ErrorCode::RemotePermissionDenied,
+                "Read access denied by",
             ),
         ] {
             let err = gat_engine::ReceiveError::RemoteRead {
@@ -569,6 +610,7 @@ mod tests {
 
             let failure: Failure = err.into();
             let diagnostic = failure.diagnostic();
+            assert!(diagnostic.summary().starts_with(wording));
             assert_eq!(diagnostic.code(), code);
             assert!(diagnostic.summary().contains("origin"));
             assert!(diagnostic.summary().contains("assets"));
@@ -857,6 +899,7 @@ mod tests {
             failure.diagnostic().summary(),
             "Could not store the downloaded object"
         );
+        assert!(failure.diagnostic().hints()[0].contains("free space"));
         assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }

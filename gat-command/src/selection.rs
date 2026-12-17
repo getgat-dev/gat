@@ -1,11 +1,52 @@
 //! Command-only policy. Engine reads always receive a resolved predicate.
-use gat_core::{config::Config, selection::Selection};
+use gat_core::config::{Config, MountOwner};
+use gat_core::lexical_path::GatPath;
+use gat_core::selection::Selection;
+use gat_engine::EffectivePathPolicy;
 use std::borrow::Cow;
 
 /// Keep the effective predicate and its coverage metadata consistent.
 pub(crate) struct ResolvedSelection<'a> {
     pub selection: Cow<'a, Selection>,
     pub scope: SelectionScope,
+}
+
+/// Push and remote status must agree on which selected paths can publish
+/// an object. A selection rooted inside a mount opts into publishing it.
+pub(crate) enum PushScope<'a> {
+    WithinMount,
+    Broad {
+        policy: &'a EffectivePathPolicy,
+        last: Option<MountOwner<'a>>,
+    },
+}
+
+impl<'a> PushScope<'a> {
+    pub(crate) fn new(selection: &Selection, policy: &'a EffectivePathPolicy) -> Self {
+        if selection
+            .scope_path()
+            .is_some_and(|scope| policy.owner_for_path(scope).is_some())
+        {
+            Self::WithinMount
+        } else {
+            Self::Broad { policy, last: None }
+        }
+    }
+
+    pub(crate) fn excluded_by(&mut self, path: &GatPath) -> Option<MountOwner<'a>> {
+        let Self::Broad { policy, last } = self else {
+            return None;
+        };
+        // Mount targets cannot overlap. Reuse an owner throughout its subtree,
+        // even across history snapshots, without probing every ancestor again.
+        if let Some(owner) = *last
+            && path.is_or_under(owner.target)
+        {
+            return Some(owner);
+        }
+        *last = policy.owner_for_path(path);
+        *last
+    }
 }
 
 impl<'a> ResolvedSelection<'a> {

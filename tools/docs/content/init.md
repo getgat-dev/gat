@@ -1,7 +1,9 @@
 Prepare the local cache and configure Gat's Git hooks and <Tooltip tip="A Git integration that merges lock entries by path and content ID. Independent changes can merge automatically; conflicting versions of the same path need a decision." cta="Resolve lock conflicts" href="/guides/branching-and-merging">semantic lock merge driver</Tooltip>. Run this in every clone; Git does not copy repository-local integration.
-Until it runs, `gat status`, `sync`, `pull`, `fetch`, and `add` print a hint in a
-clone that tracks files. See
+Until it runs, common commands print a reminder. See
 [Automatic sync](/concepts/automatic-sync) for hook triggers and fetching behavior.
+
+To restore files in a fresh clone, run init and then {{command:pull}}. A new
+project first needs a [remote](/set-up-a-remote).
 
 <Note>
 Re-running init updates the integration to match the supplied flags.
@@ -9,13 +11,12 @@ Re-running init updates the integration to match the supplied flags.
 `--example-config` creates a commented `gat.yaml` only if none exists.
 </Note>
 
-While Gat manages the root `.gitignore` (`git.manage_gitignore`, on by default),
-init also tells Git to merge that file by union, so the rules two branches add
-combine instead of conflicting. Rerun init after changing the setting.
+Init also tells Git to combine both branches' rules when the root `.gitignore`
+merges. Rerun it after changing `git.manage_gitignore`.
 
-Init also writes a starter `.gatignore` when the project has none. It lists
-secrets and dependency directories that a broad `gat add .` should skip; edit it
-to fit the project and commit it.
+If the project has no `.gatignore`, init writes a starter file that keeps secrets
+and dependency directories out of a broad `gat add .`. Edit it to fit the project
+and commit it.
 
 <Accordion title="Git configuration is locked">
   Wait for the Git process to finish. Gat leaves an existing configuration lock

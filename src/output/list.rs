@@ -2,20 +2,10 @@
 //! write terminal rows and their omission marker. Command wording and report
 //! hints belong to `render`; width measurement and styling belong to `terminal`.
 
-use super::layout::{DetailMode, MIN_TWO_COLUMN_WIDTH, RowSelection};
+use super::layout::{DetailMode, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
-
-/// A heading and its present rows are separate blocks in every grouped report.
-pub(super) fn begin_row_section(
-    output: &mut Output<'_>,
-    stream: Stream,
-    selection: &RowSelection,
-) -> Result<(), WriteFailure> {
-    if selection.visible > 0 || selection.omitted > 0 {
-        ui::section(output, stream)?;
-    }
-    Ok(())
-}
+use crate::presentation::UserLine;
+use gat_core::lexical_path::GatPath;
 
 fn row_items(
     rows: &[rows::ListRow],
@@ -30,13 +20,21 @@ fn row_items(
 /// Count domain rows before projecting the selected prefix. A cloneable
 /// iterator supports both slices and filters without duplicating eligibility
 /// policy. Cloning and counting must not perform presentation work.
+///
+/// A full report streams instead: `aligned` first gives the label width of
+/// each row that has a detail to align, then rows are projected one by one.
 pub(super) fn render_projected_rows<T>(
     output: &mut Output<'_>,
     source: impl Iterator<Item = T> + Clone,
     stream: Stream,
+    aligned: impl FnMut(T) -> Option<usize>,
     project: impl FnMut(T) -> rows::ListRow,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
+    if layout.detail_mode() == DetailMode::Full {
+        let widths = source.clone().filter_map(aligned);
+        return render_full_rows(output, stream, widths, source.map(project));
+    }
     let total = source.clone().count();
     let selection = layout.budget(total).take(total);
     render_selected_rows(output, source.map(project), stream, selection)
@@ -51,80 +49,118 @@ pub(super) fn render_selected_rows(
     selection: RowSelection,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
-    let columns = layout.columns();
-    let rows = rows.take(selection.visible);
-    if columns.is_some_and(|width| width < MIN_TWO_COLUMN_WIDTH) {
-        for row in rows {
-            let line = ui::list_label(row.path(), row.status(), columns);
-            output.line(stream, format_args!("{line}"))?;
-        }
-        return render_omission(output, stream, columns, selection.omitted);
-    }
-
-    let visible: Vec<_> = rows.collect();
-    render_selected_items(
+    // Alignment and collision detection require the visible group only.
+    let visible: Vec<_> = rows.take(selection.visible).collect();
+    let mut list = ListSummary::default();
+    list.render_group(
         output,
         row_items(&visible, layout.detail_mode()),
         stream,
         selection,
-    )
+    )?;
+    list.finish(output, stream)
 }
 
-/// Write the selected prefix and its marker without accessing the report budget.
-/// `items` must contain at least the selected number of visible rows.
-pub(super) fn render_selected_items<'a>(
-    output: &mut Output<'_>,
-    items: impl ExactSizeIterator<Item = ui::ListItem<'a>> + Clone,
-    stream: Stream,
-    selection: RowSelection,
-) -> Result<(), WriteFailure> {
-    let columns = output.layout(stream).columns();
-    let RowSelection { visible, omitted } = selection;
-    debug_assert!(
-        items.len() >= visible,
-        "selected rows must be supplied to the renderer"
-    );
-    for line in ui::list_items(items.take(visible), columns) {
-        output.line(stream, format_args!("{line}"))?;
+/// One full-output hint per report, even across several groups. A row
+/// omission marker already explains how to see the complete report.
+#[derive(Default)]
+pub(super) struct ListSummary {
+    shortened: bool,
+    omitted: bool,
+}
+
+impl ListSummary {
+    pub(super) fn render_group<'a>(
+        &mut self,
+        output: &mut Output<'_>,
+        items: impl Iterator<Item = ui::ListItem<'a>> + Clone,
+        stream: Stream,
+        selection: RowSelection,
+    ) -> Result<(), WriteFailure> {
+        let columns = output.layout(stream).columns();
+        let RowSelection { visible, omitted } = selection;
+        let mut rendered = 0;
+        for row in ui::list_items(items.take(visible), columns) {
+            output.line(stream, format_args!("{}", row.text))?;
+            self.shortened |= row.shortened;
+            rendered += 1;
+        }
+        debug_assert_eq!(
+            rendered, visible,
+            "selected rows must be supplied to the renderer"
+        );
+        self.omitted |= omitted > 0;
+        render_omission(output, stream, omitted)
     }
-    render_omission(output, stream, columns, omitted)
+
+    pub(super) fn finish(
+        self,
+        output: &mut Output<'_>,
+        stream: Stream,
+    ) -> Result<(), WriteFailure> {
+        if self.shortened && !self.omitted {
+            ui::hints(
+                output,
+                stream,
+                &[UserLine::use_hint("-o", " to show full names.")],
+            )?;
+        }
+        Ok(())
+    }
 }
 
-/// Write detail-free path rows from a prefix of `total` paths, such as
-/// [`super::ReportPaths::retained`]. The prefix must cover the visible rows.
+/// Stream a full report without collecting projected rows. `label_widths`
+/// covers the rows with adjacent details, which alone take part in alignment
+/// (see [`ui::path_width`] and [`ui::label_width`]).
+pub(super) fn render_full_rows(
+    output: &mut Output<'_>,
+    stream: Stream,
+    label_widths: impl Iterator<Item = usize>,
+    rows: impl Iterator<Item = rows::ListRow>,
+) -> Result<(), WriteFailure> {
+    let columns = ui::FullColumns::measure(label_widths);
+    for row in rows {
+        columns.row(output, stream, &row)?;
+    }
+    Ok(())
+}
+
+/// Write detail-free rows from a prefix of `total` paths. Callers may select
+/// full output after [`super::ReportPaths`] has already bounded the collection.
 pub(super) fn render_paths(
     output: &mut Output<'_>,
-    paths: &[gat_core::lexical_path::GatPath],
+    paths: &[GatPath],
     total: usize,
     stream: Stream,
     status: rows::ListStatus,
 ) -> Result<(), WriteFailure> {
     let layout = output.layout(stream);
-    let selection = layout.budget(total).take(total);
-    debug_assert!(
-        paths.len() >= selection.visible,
-        "visible paths must be retained for the renderer"
-    );
-    let visible = selection.visible.min(paths.len());
-    let columns = layout.columns();
-    for path in &paths[..visible] {
-        let label = crate::presentation::UserLine::gat_path(path);
-        let line = ui::list_label(&label, status, columns);
-        output.line(stream, format_args!("{line}"))?;
+    if layout.detail_mode() == DetailMode::Full {
+        let columns = ui::FullColumns::default();
+        for path in paths {
+            columns.path(output, stream, status, path, None)?;
+        }
+        return render_omission(output, stream, total - paths.len());
     }
-    render_omission(output, stream, columns, total - visible)
+    let selection = layout.budget(total).take(total);
+    let rows = paths
+        .iter()
+        .map(|path| rows::ListRow::new(status, path.into()));
+    render_selected_rows(output, rows, stream, selection)
 }
 
-fn render_omission(
+pub(super) fn render_omission(
     output: &mut Output<'_>,
     stream: Stream,
-    columns: Option<usize>,
     omitted: usize,
 ) -> Result<(), WriteFailure> {
     if omitted > 0 {
-        let marker = format!("(... {omitted} more rows)");
-        let marker = ui::dim(&ui::truncate(&marker, columns.unwrap_or(usize::MAX)));
-        output.line(stream, format_args!("{marker}"))?;
+        let marker = UserLine::compose([
+            UserLine::authored("(... "),
+            UserLine::counted(omitted, "more row", "more rows"),
+            UserLine::authored(", use -o to show all)"),
+        ]);
+        ui::paragraph(output, stream, &marker, 0)?;
     }
     Ok(())
 }
@@ -133,7 +169,62 @@ fn render_omission(
 mod tests {
     use super::*;
     use crate::output::rows::RowDetail;
-    use crate::presentation::UserLine;
+
+    #[test]
+    fn full_output_reports_paths_omitted_during_compact_collection() {
+        let mut paths = crate::output::ReportPaths::new(false);
+        for index in 0..25 {
+            paths.push(GatPath::parse_canonical(&format!("{index}.bin")).unwrap());
+        }
+        let text = crate::output::rendered(
+            Stream::Stdout,
+            crate::output::OutputLayout::full(),
+            |output| {
+                render_paths(
+                    output,
+                    paths.retained(),
+                    paths.total(),
+                    Stream::Stdout,
+                    rows::ListStatus::Neutral,
+                )
+            },
+        );
+        assert_eq!(text.matches(".bin").count(), paths.retained().len());
+        assert!(text.contains("5 more rows"), "{text}");
+    }
+
+    #[test]
+    fn full_output_guidance_requires_actual_shortening_and_appears_once() {
+        let long = "models/very-long-name-that-needs-shortening.bin";
+        let similar = "models/very-long-text-that-needs-shortening.bin";
+        for (paths, full, expected) in [
+            (vec![long], false, 1),
+            (vec![long], true, 0),
+            (vec!["literal...name"], false, 0),
+            (vec![long, similar], false, 0), // Colliding previews expand.
+            (vec![long; 21], false, 1),      // Omission marker has its own hint.
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_layouts(
+                Default::default(),
+                crate::output::OutputLayout::bounded(32).with_full_output(full),
+            );
+            render_projected_rows(
+                &mut output,
+                paths.into_iter(),
+                Stream::Stderr,
+                |_| None,
+                |name| rows::ListRow::new(rows::ListStatus::Neutral, UserLine::identifier(name)),
+            )
+            .unwrap();
+            assert!(stdout.is_empty());
+            let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+            assert_eq!(text.matches("-o").count(), expected, "{text}");
+            assert_eq!(text.contains(long), full, "{text}");
+        }
+    }
 
     #[test]
     fn a_failed_row_write_never_attempts_the_omission_marker() {
@@ -157,17 +248,47 @@ mod tests {
             let layout = crate::output::OutputLayout::bounded(30);
             output.set_layouts(layout, layout);
             let mut projected = 0;
-            let failure = render_projected_rows(&mut output, [0; 1000].iter(), stream, |_| {
-                projected += 1;
-                rows::ListRow::new(rows::ListStatus::Success, UserLine::authored("file.bin"))
-            })
+            let failure = render_projected_rows(
+                &mut output,
+                [0; 1000].iter(),
+                stream,
+                |_| None,
+                |_| {
+                    projected += 1;
+                    rows::ListRow::new(rows::ListStatus::Success, UserLine::authored("file.bin"))
+                },
+            )
             .unwrap_err();
             assert_eq!(failure.stream, stream);
             assert_eq!(failure.source.kind(), std::io::ErrorKind::BrokenPipe);
             assert_eq!(writer.0, 1);
-            assert_eq!(projected, 1);
+            assert_eq!(projected, layout.budget(1000).take(1000).visible);
             assert!(unused.is_empty());
         }
+    }
+
+    #[test]
+    fn full_path_alignment_does_not_project_unwritten_rows() {
+        let path = GatPath::parse_canonical("file.bin").unwrap();
+        let mut projected = 0;
+        let rows = (0..100).map(|_| {
+            projected += 1;
+            rows::ListRow::with_metadata(
+                rows::ListStatus::Success,
+                UserLine::gat_path(&path),
+                RowDetail::authored("cached"),
+            )
+        });
+        let mut destination = &mut [][..];
+        let error = render_full_rows(
+            &mut Output::new(&mut destination, &mut Vec::new()),
+            Stream::Stdout,
+            std::iter::once(ui::path_width(&path)),
+            rows,
+        )
+        .unwrap_err();
+        assert_eq!(error.stream, Stream::Stdout);
+        assert_eq!(projected, 1);
     }
 
     #[test]
@@ -184,14 +305,23 @@ mod tests {
                 );
             }
             let mut projected = 0;
-            render_projected_rows(&mut output, source.iter(), Stream::Stdout, |index| {
-                projected += 1;
-                rows::ListRow::new(rows::ListStatus::Success, UserLine::number(*index))
-            })
+            render_projected_rows(
+                &mut output,
+                source.iter(),
+                Stream::Stdout,
+                |_| None,
+                |index| {
+                    projected += 1;
+                    rows::ListRow::new(rows::ListStatus::Success, UserLine::number(*index))
+                },
+            )
             .unwrap();
             assert_eq!(projected, expected);
             let text = crate::output::strip_ansi(&String::from_utf8(stdout).unwrap());
-            assert_eq!(text.contains("(... 981 more rows)"), !full);
+            assert_eq!(
+                text.contains("(... 981 more rows, use -o to show all)"),
+                !full
+            );
         }
     }
 
@@ -208,10 +338,16 @@ mod tests {
                 // first row or changing the count used for omission.
                 assert_eq!(source.peek().is_some(), total > 0);
                 let mut projected = Vec::new();
-                render_projected_rows(&mut output, source, Stream::Stdout, |index| {
-                    projected.push(index);
-                    rows::ListRow::new(rows::ListStatus::Added, UserLine::number(index))
-                })
+                render_projected_rows(
+                    &mut output,
+                    source,
+                    Stream::Stdout,
+                    |_| None,
+                    |index| {
+                        projected.push(index);
+                        rows::ListRow::new(rows::ListStatus::Added, UserLine::number(index))
+                    },
+                )
                 .unwrap();
                 let visible = if !full && total > 20 { 19 } else { total };
                 assert_eq!(
@@ -220,7 +356,10 @@ mod tests {
                 );
                 let text = crate::output::strip_ansi(&String::from_utf8(bytes).unwrap());
                 assert_eq!(text.is_empty(), total == 0);
-                assert_eq!(text.contains("(... 6 more rows)"), total == 25 && !full);
+                assert_eq!(
+                    text.contains("(... 6 more rows, use -o to show all)"),
+                    total == 25 && !full
+                );
                 assert!(stderr.is_empty());
             }
         }
@@ -248,6 +387,7 @@ mod tests {
                 &mut output,
                 std::iter::once(row.clone()),
                 Stream::Stdout,
+                |_| None,
                 |row| row,
             )
             .unwrap();

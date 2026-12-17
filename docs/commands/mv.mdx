@@ -6,10 +6,8 @@ description: "Move or rename files and update `gat.lock`."
 `gat mv SOURCE DEST` moves a tracked file or directory and updates its paths in
 `gat.lock`. The content IDs stay the same, so renaming does not create new objects.
 Supply the complete destination path. Use `--force` only when you intend to
-replace an existing destination. Even with `--force`, Gat protects the root
-`.git`, `.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore` paths
-and their descendants, including case variants. Git metadata under a nested
-`.git` path is also protected.
+replace an existing destination. Gat's own files and Git metadata are always
+protected.
 
 A move can change the [route](/guides/using-multiple-remotes#remote-selection-at-a-glance)
 that selects storage for the new path. Upload the required objects before
@@ -53,12 +51,14 @@ Options:
       --force
           Replace an existing destination file instead of failing
 
-          If the destination is Gat-tracked, its `gat.lock`/materialized-state
-          ownership is replaced too. Does not allow moving into an existing
-          directory.
+          For a tracked destination, also replace its lock entry and local
+          state. The destination cannot be an existing directory.
 
   -o, --full-output
           Show all rows and complete details
+
+  -p, --no-progress
+          Disable progress bars and spinners
 
   -h, --help
           Print help (see a summary with '-h')

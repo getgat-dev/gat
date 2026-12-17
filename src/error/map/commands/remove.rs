@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::RemoveError`.
 
-use super::super::super::{Diagnostic, Failure};
+use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::RemoveError;
 use gat_engine::WorktreeRemoveError;
@@ -8,6 +8,17 @@ use gat_engine::WorktreeRemoveError;
 impl From<RemoveError> for Failure {
     fn from(err: RemoveError) -> Self {
         match err {
+            RemoveError::NoMatch { path } => Self::expected(
+                Diagnostic::new(ErrorCode::InvalidArgumentValue, "No tracked files matched")
+                    .with_subject(UserLine::gat_subpath(&path))
+                    .with_hint(UserLine::compose([
+                        UserLine::authored("Run "),
+                        UserLine::command("gat ls-files"),
+                        UserLine::authored(
+                            " to list tracked files. Quote glob patterns to let Gat expand them.",
+                        ),
+                    ])),
+            ),
             RemoveError::MountOwned(source) => source.into(),
             RemoveError::Path(source) => source.into(),
             RemoveError::Lexical(source) => source.into(),
@@ -92,7 +103,6 @@ fn after_publication(failure: Failure, stage: &'static str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorCode;
     use gat_engine::RepositoryMutationError;
 
     const SENTINEL: &str = "SENTINEL_LOW_LEVEL_REMOVE_DETAIL";
@@ -112,6 +122,21 @@ mod tests {
         assert!(!rendered.contains(SENTINEL));
         assert!(!rendered.contains('\u{1b}'));
         assert!(failure.technical_source().is_some());
+    }
+
+    #[test]
+    fn an_unmatched_argument_is_an_expected_error_with_a_safe_subject() {
+        let path = gat_core::lexical_path::GatPath::parse_canonical("no\n\u{1b}[31m*.bin").unwrap();
+        let failure: Failure = RemoveError::NoMatch {
+            path: gat_core::lexical_path::GatSubpath::Path(path),
+        }
+        .into();
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
+        let subject = diagnostic.subject().unwrap();
+        assert!(subject.contains("*.bin"), "{subject}");
+        assert!(!subject.contains(['\n', '\u{1b}']), "{subject:?}");
+        assert!(diagnostic.hints().join(" ").contains("`gat ls-files`"));
     }
 
     #[test]

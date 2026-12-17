@@ -48,7 +48,7 @@ Replace the bucket and region and configure
 gat init
 gat remote add origin 's3://my-bucket/assets?region=eu-west-1'
 gat add models/encoder.safetensors
-git add gat.lock gat.yaml
+git add gat.lock gat.yaml .gitignore .gatignore
 git commit -m "Track encoder weights with gat"
 gat push --remote origin
 ```

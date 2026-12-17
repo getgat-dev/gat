@@ -10,3 +10,9 @@ Reads combine routes from all configuration layers. Changes target one layer and
 leave mounts, tracked entries, and remote definitions intact. See
 [Config inheritance](/concepts/config-inheritance#what-inherits) for local overrides,
 and {{command:remote}} to manage the storage locations themselves.
+
+Use `gat route update NAME --path PATH` to change the matched path or
+`gat route update NAME --remote REMOTE` to change the destination.
+
+`gat route list` shows the default remote in the `*` row and flags any route that
+names an undefined remote.

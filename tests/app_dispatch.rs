@@ -9,8 +9,8 @@
 use gat::app::{self, Context};
 use gat::cli::Cli;
 use gat_command::{
-    ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome, RemoteOutcome,
-    RouteOutcome, StatusOutcome,
+    ConfigChange, ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome,
+    RemoteOutcome, RouteOutcome, StatusOutcome,
 };
 use gat_core::config::ConfigScope;
 use gat_core::progress::NoopProgress;
@@ -81,6 +81,7 @@ fn remote_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     .unwrap();
 
     let app::Outcome::Remote(RemoteOutcome::Added {
+        scope: ConfigScope::Project,
         name,
         url: configured,
     }) = outcome
@@ -122,7 +123,7 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
 
     assert!(matches!(
         outcome,
-        app::Outcome::Route(RouteOutcome::Added { name, path, remote })
+        app::Outcome::Route(RouteOutcome::Added { scope: ConfigScope::Local, name, path, remote })
             if name.as_str() == "models"
                 && path.as_str() == "vendor/models"
                 && remote.as_str() == "archive"
@@ -159,8 +160,13 @@ fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     )
     .unwrap();
 
-    let app::Outcome::Configured(ConfigOutcome::Set { key, value }) = outcome else {
-        panic!("expected Outcome::Configured(Set)");
+    let app::Outcome::Configured(ConfigOutcome::Changed {
+        change: ConfigChange::Set { key, value },
+        masked_by: None,
+        scope: ConfigScope::Project,
+    }) = outcome
+    else {
+        panic!("expected an effective setting change");
     };
     assert_eq!(key.as_str(), "sync.auto_fetch");
     assert_eq!(value, ConfigScalarValue::Boolean(true));
@@ -683,10 +689,10 @@ fn gc_no_history_overrides_conservative_default() {
         (vec!["gc", "--no-history", "--dry-run"], 1),
     ] {
         let outcome = app::run(parse(&args), &context, &NoopProgress).unwrap();
-        let app::Outcome::GarbageCollected(report) = outcome else {
+        let app::Outcome::GarbageCollected(gc) = outcome else {
             panic!("expected GC outcome");
         };
-        assert_eq!(report.deleted, expected);
+        assert_eq!(gc.report.deleted(), expected);
     }
 }
 

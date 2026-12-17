@@ -5,10 +5,11 @@ use gat_engine::{LockRepairRequest, MaintenanceError, Repository};
 
 pub use gat_engine::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbUnreadableReason, GitClean, GitIgnoreClean, GitInspect, GitRepair, LiveLockInvalidReason,
-    LiveLockState, LockClean, LockMaintenanceState as LockState, LockRepair, PreparedTxnStatus,
-    RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
-    TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason, TransactionState,
+    DbUnreadableReason, GitClean, GitIgnoreClean, GitIgnoreInspect, GitInspect, GitRepair,
+    LiveLockInvalidReason, LiveLockState, LockClean, LockMaintenanceState as LockState, LockRepair,
+    PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState,
+    StateInspect, StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
+    TransactionState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +55,14 @@ pub enum SystemError {
     RecoveryChoiceOnlyForLock,
     #[error("cache purge options are only valid for cache or all scope")]
     CachePurgeOnlyForCacheScope,
-    #[error(transparent)]
-    Maintenance(#[from] MaintenanceError),
+    /// A domain failed after zero or more completed repairs or cleanups.
+    /// No effects are inferred for the domain that failed.
+    #[error("{source}")]
+    Maintenance {
+        #[source]
+        source: MaintenanceError,
+        completed: Vec<DomainFact>,
+    },
 }
 
 #[derive(Debug)]
@@ -94,10 +101,55 @@ pub enum GitFact {
     Clean(GitClean),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Complete,
+    IncompatibleSchema,
+    UnresolvedLock,
+}
+
+impl DomainFact {
+    // Both unresolved repairs affect the exit status. Only a blocking lock
+    // makes it unsafe to continue with the other domains.
+    fn completion(&self) -> Completion {
+        match self {
+            Self::Lock(LockFact::Repair(repair)) if !repair.is_complete() => {
+                Completion::UnresolvedLock
+            }
+            Self::State(StateFact::Repair(StateRepair::NewerVersion { .. }))
+            | Self::Cache(CacheFact::Repair(CacheRepair::UnsupportedVersion { .. })) => {
+                Completion::IncompatibleSchema
+            }
+            _ => Completion::Complete,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SystemOutcome {
     pub verb: SystemVerb,
+    pub scope: SystemScope,
     pub facts: Vec<DomainFact>,
+}
+
+impl SystemOutcome {
+    /// Inspection reports findings successfully. Repair must resolve the
+    /// requested work, even if an incompatible schema was safely preserved.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.facts
+            .iter()
+            .all(|fact| fact.completion() == Completion::Complete)
+    }
+
+    #[must_use]
+    pub fn skipped_after_lock(&self) -> bool {
+        self.facts.len() < resolve_domains(self.scope).len()
+            && self
+                .facts
+                .last()
+                .is_some_and(|fact| fact.completion() == Completion::UnresolvedLock)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,26 +177,14 @@ fn inspect(
     scope: SystemScope,
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
-    let domains = resolve_domains(scope);
-    let task = progress.begin(ProgressSpec::items(
-        ProgressOperation::SystemInspect,
-        ProgressUnit::Domains,
-        Some(domains.len() as u64),
-    ));
     let maintenance = repo.maintenance();
-    let facts = run_domains(domains, |domain| {
-        let fact = match domain {
+    run_domains(scope, SystemVerb::Inspect, progress, |domain| {
+        Ok(match domain {
             Domain::Lock => DomainFact::Lock(LockFact::Inspect(maintenance.inspect_lock()?)),
             Domain::State => DomainFact::State(StateFact::Inspect(maintenance.inspect_state()?)),
             Domain::Cache => DomainFact::Cache(CacheFact::Inspect(maintenance.inspect_cache()?)),
             Domain::Git => DomainFact::Git(GitFact::Inspect(maintenance.inspect_git()?)),
-        };
-        task.inc(1);
-        Ok(fact)
-    })?;
-    Ok(SystemOutcome {
-        verb: SystemVerb::Inspect,
-        facts,
+        })
     })
 }
 
@@ -157,44 +197,16 @@ fn repair(
         scope,
         lock_request,
     } = request;
-    let domains = resolve_domains(scope);
-    let task = progress.begin(ProgressSpec::items(
-        ProgressOperation::SystemRepair,
-        ProgressUnit::Domains,
-        Some(domains.len() as u64),
-    ));
     let maintenance = repo.maintenance();
-    let mut facts = Vec::with_capacity(domains.len());
-    for &domain in domains {
-        let (fact, complete) = match domain {
+    run_domains(scope, SystemVerb::Repair, progress, |domain| {
+        Ok(match domain {
             Domain::Lock => {
-                let lock = maintenance.repair_lock(&lock_request)?;
-                let complete = lock.is_complete();
-                (DomainFact::Lock(LockFact::Repair(lock)), complete)
+                DomainFact::Lock(LockFact::Repair(maintenance.repair_lock(&lock_request)?))
             }
-            Domain::State => (
-                DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
-                true,
-            ),
-            Domain::Cache => (
-                DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
-                true,
-            ),
-            Domain::Git => (
-                DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
-                true,
-            ),
-        };
-        task.inc(1);
-        facts.push(fact);
-        // Unresolved lock state blocks repair of every later domain.
-        if !complete {
-            break;
-        }
-    }
-    Ok(SystemOutcome {
-        verb: SystemVerb::Repair,
-        facts,
+            Domain::State => DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
+            Domain::Cache => DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
+            Domain::Git => DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
+        })
     })
 }
 
@@ -208,28 +220,16 @@ fn clean(
         purge_temporary,
         purge_objects,
     } = request;
-    let domains = resolve_domains(scope);
-    let task = progress.begin(ProgressSpec::items(
-        ProgressOperation::SystemClean,
-        ProgressUnit::Domains,
-        Some(domains.len() as u64),
-    ));
     let maintenance = repo.maintenance();
-    let facts = run_domains(domains, |domain| {
-        let fact = match domain {
+    run_domains(scope, SystemVerb::Clean, progress, |domain| {
+        Ok(match domain {
             Domain::Lock => DomainFact::Lock(LockFact::Clean(maintenance.clean_lock()?)),
             Domain::State => DomainFact::State(StateFact::Clean(maintenance.clean_state()?)),
             Domain::Cache => DomainFact::Cache(CacheFact::Clean(
                 maintenance.clean_cache(purge_temporary, purge_objects)?,
             )),
             Domain::Git => DomainFact::Git(GitFact::Clean(maintenance.clean_git()?)),
-        };
-        task.inc(1);
-        Ok(fact)
-    })?;
-    Ok(SystemOutcome {
-        verb: SystemVerb::Clean,
-        facts,
+        })
     })
 }
 
@@ -308,10 +308,45 @@ const fn resolve_domains(scope: SystemScope) -> &'static [Domain] {
 }
 
 fn run_domains(
-    domains: &[Domain],
-    run: impl FnMut(Domain) -> Result<DomainFact, SystemError>,
-) -> Result<Vec<DomainFact>, SystemError> {
-    domains.iter().copied().map(run).collect()
+    scope: SystemScope,
+    verb: SystemVerb,
+    progress: &dyn ProgressReporter,
+    mut run: impl FnMut(Domain) -> Result<DomainFact, MaintenanceError>,
+) -> Result<SystemOutcome, SystemError> {
+    let domains = resolve_domains(scope);
+    let operation = match verb {
+        SystemVerb::Inspect => ProgressOperation::SystemInspect,
+        SystemVerb::Repair => ProgressOperation::SystemRepair,
+        SystemVerb::Clean => ProgressOperation::SystemClean,
+    };
+    let task = progress.begin(ProgressSpec::items(
+        operation,
+        ProgressUnit::Domains,
+        Some(domains.len() as u64),
+    ));
+    let mut facts = Vec::with_capacity(domains.len());
+    for &domain in domains {
+        let fact = match run(domain) {
+            Ok(fact) => fact,
+            Err(source) => {
+                return Err(SystemError::Maintenance {
+                    source,
+                    completed: if verb == SystemVerb::Inspect {
+                        Vec::new()
+                    } else {
+                        facts
+                    },
+                });
+            }
+        };
+        task.inc(1);
+        let completion = fact.completion();
+        facts.push(fact);
+        if completion == Completion::UnresolvedLock {
+            break;
+        }
+    }
+    Ok(SystemOutcome { verb, scope, facts })
 }
 
 #[cfg(test)]

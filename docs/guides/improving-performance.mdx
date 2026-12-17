@@ -19,10 +19,9 @@ workload. Keep the defaults unless a change helps. Start with the
 
 ## Keep ignore rules broad
 
-Git compares every untracked path with every ignore rule, so one rule per
-managed file slows `git status` and `git add` with the square of the file
-count. Gat therefore writes rules as broad as what you asked it to track, in a
-block it manages in the root `.gitignore`:
+Git compares every untracked path with every ignore rule, so thousands of
+single-file rules slow down `git status` and `git add`. Gat writes rules as broad
+as what you asked it to track, in a block it manages in the root `.gitignore`:
 
 | Command | Rule |
 | --- | --- |
@@ -33,51 +32,26 @@ block it manages in the root `.gitignore`:
 | `gat add .` at the root | `/*` |
 | `gat mv a.bin b.bin` | `/b.bin` |
 
-The root is a directory like any other: `/*` ignores every root entry. Files
-Git already tracks stay tracked, and anything new you want in Git needs
-`git add -f` once. The block ends with exceptions for `gat.lock`, all its
-shards (`!/gat.lock/**`), `gat.yaml`, `.gitignore`, and `.gatignore`. These keep
-Gat's files visible to Git even when an earlier rule matches them.
-
-Gat rewrites the block, so edits inside it are lost; a comment at its top says
-so. To ignore patterns of your own there, set `git.ignore_patterns`.
-
-Gat v0.1.0 moves managed rules from `.git/info/exclude` to `.gitignore`.
-When upgrading from v0.0.15 or earlier, follow these steps.
-
-1. If Gat tracked the root `.gitignore` or `.gatignore`, use
-   `gat rm --cached` with that path to keep the file and remove its lock entry.
-2. Run `gat system repair git` to populate the root `.gitignore` in each worktree.
-3. Run `gat system clean git` once per clone to remove the old block.
-   Linked worktrees share the old file. Gat preserves your other rules.
-
-Prefer directory and glob arguments over long lists of files. Every `add`,
-`mv`, `rm`, and `sync` then reconciles the block the same way: each tracked
-path is covered by a rule, getting an exact one if nothing covers it, and a
-rule that no tracked path needs is removed. Commit `.gitignore` with
-`gat.lock`; `gat init` makes Git merge both sides' rules instead of reporting a
-conflict.
+Prefer directories and globs over long lists of files. Commit `.gitignore` with
+`gat.lock`. Gat rewrites its block as tracked paths change, so keep your own
+rules outside it.
 
 <Warning>
-  A Git rule can be broader than the Gat glob it came from, never narrower. A
-  rule that matches a directory hides everything below it, so `/data/*` also
-  hides the subdirectories of `data` that `gat add 'data/*'` did not track,
-  and with `core.ignorecase` Git matches rules case-insensitively. Add a file
-  Git should track there with `git add --force <path>`.
+  Rules can also hide files Gat does not track: `/data/*` hides every
+  subdirectory of `data`, and `/*` hides every new root entry. Use
+  `git add --force <path>` for a file Git should track there.
 </Warning>
 
-Expect Git to slow down noticeably from about 10,000 rules. Where files were
-added one by one, add their directories or globs instead, or pin patterns
-yourself:
+Expect Git to slow down noticeably from about 10,000 rules. If files were added
+one by one, add their directories or globs instead, or set patterns yourself:
 
 ```sh
 gat config git.ignore_patterns '*.safetensors' '/data/raw/'
 ```
 
-Gat writes these first in its block, as given, and adds no rule for paths they
-cover. Use one argument per pattern; commas do not separate list elements.
-Negated patterns such as `!keep.txt` are unsupported. Patterns hide matching
-files Gat does not track too.
+Gat always includes these patterns and adds no rule for paths they cover. Use one
+argument per pattern; commas do not separate list elements. Negated patterns such
+as `!keep.txt` are unsupported.
 
 To write the rules yourself, tell Gat to leave `.gitignore` alone:
 

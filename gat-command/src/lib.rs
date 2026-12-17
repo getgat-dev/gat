@@ -27,20 +27,20 @@ mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
 pub use config::{
-    ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue, ConfigSource,
-    config,
+    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
+    ConfigSource, ResourceAction, config,
 };
 pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
 pub use fetch::{FetchError, FetchOutcome, fetch};
 // Configuration-resource workflows and the Git merge driver are owned by
 // the engine.
 pub use gat_engine::{
-    DefaultRemoteRoute, MatchedRoute, MergeDriverError, MountAddRequest, MountDetails, MountError,
-    MountOutcome, MountRecord, MountRequest, MountRouteBootstrap, MountUpdateRequest,
-    RemoteDefault, RemoteError, RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind,
-    ResourceScopeError, RouteDetails, RouteError, RouteOutcome, RouteRecord, RouteRequest,
-    SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
-    merge_driver, mount, named_selection, remote, route, saved_selection,
+    MergeDriverError, MountAddRequest, MountDetails, MountError, MountOutcome, MountRecord,
+    MountRequest, MountRouteBootstrap, MountUpdateRequest, RemoteDefault, RemoteError,
+    RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind, ResourceScopeError, RouteError,
+    RouteOutcome, RouteRecord, RouteRequest, SavedSelectionError, SelectionDefault,
+    SelectionOutcome, SelectionRecord, SelectionRequest, UndefinedDefault, merge_driver, mount,
+    named_selection, remote, route, saved_selection,
 };
 pub use gc::{
     GcEngineError, GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind,
@@ -52,7 +52,9 @@ pub use init::{
 };
 pub use move_cmd::{MoveError, MoveOutcome, MoveRequest, move_path};
 pub use ownership::OwnershipError;
-pub use push::{PushError, PushOutcome, PushSkip, PushSkipReason, push};
+pub use push::{
+    MountExclusion, PushCounts, PushError, PushOutcome, PushSkip, PushSkipReason, push,
+};
 pub use remote_status::{
     MissingRemoteObject, RemoteStatusError, RemoteStatusOutcome, remote_status,
 };
@@ -63,15 +65,15 @@ pub use status::{
     CachePresence, LsFilesError, LsFilesRequest, StatusChange, StatusError, StatusOutcome,
     StatusRequest, StatusRow, status, visit_ls_files,
 };
-pub use sync::{SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
+pub use sync::{SyncChanges, SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateInvalidReason,
     CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitIgnoreClean,
-    GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean, LockFact, LockRepair,
-    LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean,
-    StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome, SystemRequest,
-    SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
-    TransactionState, system,
+    GitIgnoreInspect, GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean,
+    LockFact, LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure,
+    StateClean, StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome,
+    SystemRequest, SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind,
+    TransactionMalformedReason, TransactionState, system,
 };
 
 pub use transfer::TransferRequest;

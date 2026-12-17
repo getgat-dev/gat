@@ -12,11 +12,13 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, Downloader, HistoryError, Operation, ProgressUpdates, ReceiveError,
-    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, DownloadFailure, Downloader, HistoryError, Operation, ReceiveObject,
+    RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, UnknownRemoteOverrideError,
+    visit_current_state_objects, visit_history_objects,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchOutcome {
@@ -46,10 +48,33 @@ pub enum FetchError {
     #[error(transparent)]
     MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
     #[error(transparent)]
-    Download(#[from] ReceiveError),
+    Download(#[from] gat_engine::ReceiveError),
+    /// Objects reached the cache before a transfer, routing or history failure.
+    #[error("{source}")]
+    Partial {
+        downloaded: NonZeroUsize,
+        #[source]
+        source: Box<Self>,
+    },
+}
+
+impl From<DownloadFailure> for FetchError {
+    fn from(error: DownloadFailure) -> Self {
+        Self::Download(error.source).after_downloads(error.downloaded)
+    }
 }
 
 impl FetchError {
+    fn after_downloads(self, count: usize) -> Self {
+        match NonZeroUsize::new(count) {
+            Some(downloaded) => Self::Partial {
+                downloaded,
+                source: Box::new(self),
+            },
+            None => self,
+        }
+    }
+
     /// Whether the failure lies with a remote or its configuration (opening,
     /// reading, or resolving a remote, or a remote serving bad bytes) rather
     /// than with local state such as the cache, lock, or repository. A Git
@@ -70,6 +95,7 @@ impl FetchError {
             },
             Self::UnknownOverride(_) | Self::MissingRemoteConfig(_) => true,
             Self::Download(error) => error.is_remote(),
+            Self::Partial { source, .. } => source.is_remote_failure(),
             Self::Repository(_)
             | Self::Acquisition(_)
             | Self::DesiredState(_)
@@ -155,30 +181,25 @@ pub(crate) fn fetch_selected(
 
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
-    let (walked, downloader, saw_any) = {
-        let mut downloads =
-            Downloads::new(transfers.downloader(ProgressUpdates::new(task)), remote);
+    let (result, saw_any) = {
+        let mut downloads = Downloads::new(transfers.downloader(task), remote);
         let mut walk = || -> Result<bool, FetchError> {
+            let mut record = |object: SelectedObject| {
+                downloads.record(object.oid, Cow::Owned(object.representative_path))
+            };
             if current {
-                visit_current_state_objects(desired_view, selection, |object| {
-                    downloads.record(object)
-                })?;
+                visit_current_state_objects(desired_view, selection, &mut record)?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |object| downloads.record(object))
+                visit_history_objects(repo, history, selection, record)
             })
         };
         let walked = walk();
-        (walked, downloads.downloader, !downloads.seen.is_empty())
+        let saw_any = !downloads.seen.is_empty();
+        (downloads.finish(walked), saw_any)
     };
-    // A failed downloader ended the walk with its failure. Otherwise drain
-    // started downloads even when the walk failed: an earlier object's
-    // download failure takes precedence over a later walk failure.
-    // Progress ends on every path once the pipeline drained.
-    let finished = downloader.map(Downloader::finish).transpose();
     fetching.finish();
-    let fetched = finished?.map_or(0, |outcome| outcome.downloaded);
-    let shallow = walked?;
+    let (fetched, shallow) = result?;
 
     if !saw_any && let Some(name) = remote {
         validate_remote_override(transfers.operation(), name)?;
@@ -208,27 +229,21 @@ pub(crate) fn fetch_objects(
     objects: &[(GatPath, Oid)],
     remote: Option<&RemoteName>,
     progress: &dyn ProgressReporter,
-) -> Result<(), FetchError> {
+) -> Result<usize, FetchError> {
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
         ProgressUnit::Objects,
-        Some(objects.len() as u64),
+        // Several paths can request one object. The unique total is not
+        // known until the walk below finishes deduplicating by OID.
+        None,
     ));
-    let mut downloads = Downloads::new(
-        operation.downloader(ProgressUpdates::new(fetching.handle())),
-        remote,
-    );
-    let walked = objects.iter().try_for_each(|(path, oid)| {
-        downloads.record(SelectedObject {
-            oid: *oid,
-            representative_path: path.clone(),
-        })
-    });
-    // Progress ends on every path once the pipeline drained.
-    let finished = downloads.downloader.map(Downloader::finish).transpose();
+    let mut downloads = Downloads::new(operation.downloader(fetching.handle()), remote);
+    let walked = objects
+        .iter()
+        .try_for_each(|(path, oid)| downloads.record(*oid, Cow::Borrowed(path)));
+    let result = downloads.finish(walked);
     fetching.finish();
-    finished?;
-    walked
+    result.map(|(count, ())| count)
 }
 
 /// Routes and globally deduplicates streamed objects into one downloader.
@@ -250,24 +265,35 @@ impl<'op, 'a> Downloads<'op, 'a> {
         }
     }
 
-    fn record(&mut self, object: SelectedObject) -> Result<(), FetchError> {
-        if !self.seen.insert(object.oid) {
+    /// Drain admitted work even when a later path fails to resolve. An earlier
+    /// download failure takes precedence. If admission consumed the downloader,
+    /// its error already carries the completed count.
+    fn finish<T>(self, walked: Result<T, FetchError>) -> Result<(usize, T), FetchError> {
+        drop(self.seen);
+        let count = self
+            .downloader
+            .map(Downloader::finish)
+            .transpose()?
+            .map_or(0, |done| done.downloaded);
+        let value = walked.map_err(|error| error.after_downloads(count))?;
+        Ok((count, value))
+    }
+
+    fn record(&mut self, oid: Oid, path: Cow<'_, GatPath>) -> Result<(), FetchError> {
+        if !self.seen.insert(oid) {
             return Ok(());
         }
         let remote = self.routes.resolve::<FetchError>(
             self.routing.policy,
             self.routing.remotes_catalog,
-            &object.representative_path,
+            &path,
         )?;
         let downloader = self
             .downloader
             .take()
             .expect("a failed download ends the walk");
-        self.downloader = Some(downloader.download(ReceiveObject::new(
-            object.oid,
-            object.representative_path,
-            remote,
-        ))?);
+        self.downloader =
+            Some(downloader.download(ReceiveObject::new(oid, path.into_owned(), remote))?);
         Ok(())
     }
 }

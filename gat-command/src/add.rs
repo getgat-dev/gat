@@ -5,12 +5,13 @@ use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
 use gat_core::lifecycle::Surface;
 use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
-    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressTask, ProgressUnit,
+    ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
+    ProgressTask, ProgressUnit,
 };
 use gat_engine::{
-    AddCandidate, AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
-    MountOwnership, PathPolicyError, Repository, RepositoryError, RepositoryMutationError,
-    RepositoryStateError, WorktreePathError, inspect_read_path,
+    AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
+    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, RepositoryStateError,
+    WorktreePathError, inspect_read_path,
 };
 use std::collections::HashSet;
 
@@ -80,24 +81,16 @@ pub enum AddError {
     #[error(transparent)]
     Glob(#[from] GlobError),
     #[error(transparent)]
-    Config(#[from] Box<RepositoryError>),
-    #[error(transparent)]
     PathPolicy(#[from] PathPolicyError),
     #[error(transparent)]
-    RepositoryState(#[from] Box<RepositoryStateError>),
+    RepositoryState(Box<RepositoryStateError>),
     #[error(transparent)]
-    RepositoryMutation(#[from] Box<RepositoryMutationError>),
+    RepositoryMutation(Box<RepositoryMutationError>),
 }
 
 impl From<gat_engine::RepoSnapshotError> for AddError {
     fn from(error: gat_engine::RepoSnapshotError) -> Self {
         Self::Snapshot(Box::new(error))
-    }
-}
-
-impl From<RepositoryError> for AddError {
-    fn from(error: RepositoryError) -> Self {
-        Self::Config(Box::new(error))
     }
 }
 
@@ -131,7 +124,7 @@ fn add_with_limits(
     observe: &dyn Fn(Surface<'_>),
     limits: &AddLimits,
 ) -> Result<AddOutcome> {
-    repo.with_add_state(progress, |cfg, desired| {
+    repo.with_add_state(request.force, progress, |cfg, desired| {
         let policy = MountOwnership::new(&cfg.mounts)?;
 
         let mut exclusions = Vec::new();
@@ -145,7 +138,9 @@ fn add_with_limits(
                 limits,
                 desired: &desired,
                 materialization: desired.materialization_session(),
-                seen: HashSet::new(),
+                // A single walk yields each path once. Only overlapping
+                // selectors need a second copy of every path.
+                seen: (request.paths.len() > 1).then(HashSet::new),
                 directories: HashSet::new(),
                 pending: Vec::new(),
                 added: Vec::new(),
@@ -156,7 +151,8 @@ fn add_with_limits(
             };
             // Opening the Git index can itself be expensive.
             context.discovery_activity(ProgressActivity::ClassifyingSelectors);
-            let classified = add_selectors(&mut context, &policy, repo, &request, &mut proposed);
+            let classified =
+                add_selectors(&mut context, &policy, repo, &request.paths, &mut proposed);
             // Earlier candidates must finish before reporting a later selector error.
             context.flush_candidates()?;
             classified?;
@@ -175,15 +171,13 @@ fn add_with_limits(
         let applying = progress.begin(ProgressSpec::indeterminate(
             ProgressOperation::ApplyingChanges,
         ));
-        let mut desired = desired.into_mutation().map_err(Box::new)?;
+        let mut desired = desired.into_mutation()?;
         applying.set_activity(ProgressActivity::PublishingDesiredState);
-        let published = desired.publish_upserts(added).map_err(Box::new)?;
+        let published = desired.publish_upserts(added)?;
         applying.set_activity(ProgressActivity::RecordingMaterializedState);
-        desired.record_published_materialized().map_err(Box::new)?;
+        desired.record_published_materialized()?;
         applying.set_activity(ProgressActivity::ReconcilingGitIgnore);
-        desired
-            .reconcile_gitignore(published, &proposed)
-            .map_err(Box::new)?;
+        desired.reconcile_gitignore(published, &proposed)?;
         applying.finish();
 
         Ok(AddOutcome {
@@ -194,23 +188,17 @@ fn add_with_limits(
     })
 }
 
-struct HashingProgress {
-    // Join the sampler before the task clears its terminal row.
-    reporting: gat_engine::ParallelProgress,
-    task: ProgressTask,
-}
-
 struct AddContext<'a, 'repo, 'config, 'materialization> {
     exclusions: &'a mut Vec<AddExclusion>,
     limits: &'a AddLimits,
-    seen: HashSet<GatPath>,
+    seen: Option<HashSet<GatPath>>,
     directories: HashSet<Option<GatPathRef<'a>>>,
-    pending: Vec<AddCandidate>,
+    pending: Vec<GatPath>,
     added: Vec<MaterializedEntry>,
     rows: Vec<AddedRow>,
     progress: &'a dyn ProgressReporter,
     discovering: Option<ProgressTask>,
-    hashing: Option<HashingProgress>,
+    hashing: Option<ProgressTask>,
     observe: &'a dyn Fn(Surface<'_>),
     desired: &'materialization DesiredState<'repo, 'config>,
     materialization: MaterializationSession<'materialization, 'repo, 'config>,
@@ -219,24 +207,37 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
 impl AddContext<'_, '_, '_, '_> {
     fn discovery_activity(&mut self, activity: ProgressActivity) {
         let task = if let Some(hashing) = &self.hashing {
-            &hashing.task
+            hashing
         } else {
             self.discovering.get_or_insert_with(|| {
-                self.progress.begin(ProgressSpec::indeterminate(
+                self.progress.begin(ProgressSpec::items(
                     ProgressOperation::DiscoveringFiles,
+                    ProgressUnit::Files,
+                    None,
                 ))
             })
         };
         task.set_activity(activity);
     }
 
-    fn queue_candidate(&mut self, candidate: AddCandidate, show_path: bool) -> Result<bool> {
-        if !self.seen.insert(candidate.path().clone()) {
+    /// Counts files as discovery finds them. Once hashing has begun, its task
+    /// counts hashed files instead, so later finds go uncounted.
+    fn found(&self) -> ProgressHandle {
+        self.discovering
+            .as_ref()
+            .map(ProgressTask::handle)
+            .unwrap_or_default()
+    }
+
+    fn queue_candidate(&mut self, candidate: GatPath, show_path: bool) -> Result<bool> {
+        if let Some(seen) = &mut self.seen
+            && !seen.insert(candidate.clone())
+        {
             return Ok(false);
         }
         if show_path {
             self.rows.push(AddedRow {
-                path: GatSubpath::Path(candidate.path().clone()),
+                path: GatSubpath::Path(candidate.clone()),
                 file_count: None,
             });
         }
@@ -268,18 +269,18 @@ fn add_selectors<'a>(
     context: &mut AddContext<'a, '_, '_, '_>,
     policy: &MountOwnership,
     repo: &Repository,
-    request: &'a AddRequest,
+    paths: &'a [Pathspec],
     proposed: &mut Vec<GitIgnoreRule<'static>>,
 ) -> Result<()> {
     let mut selectors = HashSet::new();
-    for spec in &request.paths {
+    for spec in paths {
         let path = spec.path().as_path();
         if !selectors.insert(path) {
             continue;
         }
         // The root is a directory that needs no inspecting.
         let Some(path) = path else {
-            add_directory(context, policy, spec.path(), request.force, proposed)?;
+            add_directory(context, policy, spec.path(), proposed)?;
             continue;
         };
         let kind = inspect_read_path(repo, path)?;
@@ -290,22 +291,24 @@ fn add_selectors<'a>(
                 }));
             }
             EntryKind::Directory => {
-                add_directory(context, policy, spec.path(), request.force, proposed)?;
+                add_directory(context, policy, spec.path(), proposed)?;
             }
             EntryKind::File => {
-                assert_addable(context, policy, path, request.force)?;
+                assert_addable(context, policy, path)?;
                 if context.desired.is_git_tracked(path)? {
                     return Err(AddError::AlreadyGitTracked { path: path.clone() });
                 }
-                context.queue_candidate(AddCandidate::new(path.clone()), true)?;
-                proposed.push(GitIgnoreRule::path(path));
+                context.found().inc(1);
+                context.queue_candidate(path.clone(), true)?;
+                // Reconciliation gives an uncovered file its own rule. Proposing
+                // it here would only defeat the proof for an unchanged one.
             }
             EntryKind::Other => {
                 return Err(AddError::UnsupportedFileType { path: path.clone() });
             }
             EntryKind::Missing => match spec.wildcard()? {
                 Some(glob) => {
-                    add_glob(context, policy, path, &glob, request.force)?;
+                    add_glob(context, policy, path, &glob)?;
                     proposed.push(GitIgnoreRule::glob(&glob));
                 }
                 None => {
@@ -323,10 +326,9 @@ fn assert_addable(
     context: &AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
     path: &GatPath,
-    force: bool,
 ) -> Result<()> {
     assert_root_owned(policy, path)?;
-    if !force && context.desired.is_gatignored(path) {
+    if context.desired.is_gatignored(path) {
         return Err(AddError::IgnoredByGatignore { path: path.clone() });
     }
     Ok(())
@@ -345,23 +347,19 @@ fn ingest_files(
         value: strategy.as_str(),
     });
     // Discovery and reuse continue between windows, so no whole-task total
-    // is known. Keep one task and one sampler for every hashing window.
+    // is known. Keep one task for every hashing window.
     context.discovering.take();
     let hashing = context.hashing.get_or_insert_with(|| {
-        let task = context.progress.begin(ProgressSpec::items(
+        context.progress.begin(ProgressSpec::items(
             ProgressOperation::Hashing,
             ProgressUnit::Files,
             None,
-        ));
-        let reporting = gat_engine::ParallelProgress::new(task.handle());
-        HashingProgress { reporting, task }
+        ))
     });
-    hashing.task.set_activity(ProgressActivity::Working);
-    Ok(hashing.reporting.run(|work| {
-        context
-            .materialization
-            .ingest_materialized_entries(files, strategy, work)
-    })?)
+    hashing.set_activity(ProgressActivity::Working);
+    Ok(context
+        .materialization
+        .ingest_materialized_entries(files, strategy, &hashing.handle())?)
 }
 
 /// Adds what is below `directory`, the root included, and proposes the one
@@ -370,7 +368,6 @@ fn add_directory<'a>(
     context: &mut AddContext<'a, '_, '_, '_>,
     policy: &MountOwnership,
     directory: &'a GatSubpath,
-    force: bool,
     proposed: &mut Vec<GitIgnoreRule<'static>>,
 ) -> Result<()> {
     let path = directory.as_path();
@@ -384,10 +381,12 @@ fn add_directory<'a>(
         0
     } else {
         context.discovery_activity(ProgressActivity::WalkingDirectory);
-        let candidates = context
-            .desired
-            .discover_add_candidates(path, None, force, context.exclusions)
-            .map_err(Box::new)?;
+        let candidates = context.desired.discover_add_candidates(
+            path,
+            None,
+            context.exclusions,
+            &context.found(),
+        )?;
         let count = process_candidates(context, policy, candidates, false)?;
         context.directories.insert(path.map(GatPath::as_borrowed));
         count
@@ -407,7 +406,6 @@ fn add_glob(
     policy: &MountOwnership,
     pattern: &GatPath,
     glob: &GatGlobPattern,
-    force: bool,
 ) -> Result<()> {
     let directory = match glob_traversal_dir(glob) {
         "" => None,
@@ -417,10 +415,12 @@ fn add_glob(
         pattern: pattern.to_string(),
     });
     let excluded_before = excluded_count(context.exclusions);
-    let candidates = context
-        .desired
-        .discover_add_candidates(directory.as_ref(), Some(glob), force, context.exclusions)
-        .map_err(Box::new)?;
+    let candidates = context.desired.discover_add_candidates(
+        directory.as_ref(),
+        Some(glob),
+        context.exclusions,
+        &context.found(),
+    )?;
     if candidates.is_empty() && excluded_count(context.exclusions) == excluded_before {
         return Err(AddError::NoMatch {
             pattern: pattern.clone(),
@@ -440,13 +440,13 @@ fn excluded_count(exclusions: &[AddExclusion]) -> usize {
 fn process_candidates(
     context: &mut AddContext<'_, '_, '_, '_>,
     policy: &MountOwnership,
-    candidates: Vec<AddCandidate>,
+    candidates: Vec<GatPath>,
     show_paths: bool,
 ) -> Result<usize> {
     // Check ownership for the whole selector before any of its candidates
     // can trigger a hashing window.
     for candidate in &candidates {
-        assert_root_owned(policy, candidate.path())?;
+        assert_root_owned(policy, candidate)?;
     }
     let mut count = 0;
     for candidate in candidates {

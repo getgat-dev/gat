@@ -193,6 +193,33 @@ variant and build safe wording from its fields. Use the appropriate
 URLs. Add an adversarial sentinel test whenever a new low-level error source
 must be mapped.
 
+### Terminal conventions
+
+- Lead with the operation, outcome and units. State any limited selection
+  before the rows. Use conditional wording for previews.
+- Use ✓ for completion, → for a preview or change, ! for attention and ✗
+  for failure. Reserve A, M and D for tracked changes. Leave inventory
+  unmarked and name exceptions in words. Keep recovery guidance at normal
+  contrast and show it once.
+- Use `UserLine::secondary()` for supporting statistics and routine
+  metadata. Keep actionable states, primary values, warnings and commands
+  at full contrast. Apply terminal styles after measuring and wrapping.
+- Write each error summary as a complete statement. The renderer appends the
+  subject after a colon, as in ``Unknown remote: `origin` ``.
+- Prioritize affected rows in compact reports. Preserve essential details
+  at narrow widths and keep full reports complete. Check both sides of
+  layout thresholds and the row limit, with color disabled as well.
+- Use templates for user-supplied arguments. Preserve the relevant working
+  directory and selection in advice. Test the scope, final state and exit
+  status together.
+- Write query results and reports from `status`, `diff`, `ls-files`, `add`,
+  `rm` and `system` to stdout. Write errors, hints outside reports, notices,
+  progress, confirmations and results from `init`, `mv`, `push`, `fetch`,
+  `pull`, `sync` and `gc` to stderr.
+- Exit with 0 on success, including inspections that report findings. Exit
+  with 1 on failure, unresolved paths or incomplete publication, and with 2
+  on invalid usage. Git hooks report unresolved paths without failing Git.
+
 ## Tests
 
 - Put focused tests for private logic beside the code in an inline

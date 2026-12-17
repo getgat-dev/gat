@@ -5,11 +5,30 @@
 pub struct GitIgnoreMatcher(gix::ignore::Search);
 
 impl GitIgnoreMatcher {
+    /// Compile individual rules as they appear inside a managed block.
     pub fn new<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(gix::ignore::Search::from_overrides(
-            patterns,
-            gix::ignore::search::Ignore::default(),
-        ))
+        // A block starts after its header. A byte order mark in any rule,
+        // including the first one, is part of the pattern. Parsing each
+        // line as a separate file would strip it.
+        let mut block = String::new();
+        for line in patterns {
+            block.push('\n');
+            block.push_str(line);
+        }
+        Self::from_buffer(&block, ".gitignore")
+    }
+
+    pub(crate) fn from_buffer(text: &str, source: &str) -> Self {
+        let mut search = gix::ignore::Search::default();
+        search
+            .add_patterns_buffer(
+                text.as_bytes(),
+                source,
+                None,
+                gix::ignore::search::Ignore::default(),
+            )
+            .expect("without a base directory there is no source path to resolve");
+        Self(search)
     }
 
     /// Whether the root-relative file path `rel` is ignored.
@@ -76,5 +95,12 @@ mod tests {
         assert!(!matcher.is_ignored("data/keep/notes.txt"));
         assert!(matcher.is_ignored("data/keep/weights.bin"));
         assert!(matcher.is_ignored("data/other/notes.txt"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_inside_a_managed_block_is_literal() {
+        let matcher = GitIgnoreMatcher::new(["\u{feff}*.bin"]);
+        assert!(matcher.is_ignored("\u{feff}a.bin"));
+        assert!(!matcher.is_ignored("a.bin"));
     }
 }

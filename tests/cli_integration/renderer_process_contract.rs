@@ -38,6 +38,26 @@ fn no_color_env_var_suppresses_ansi_escapes_on_a_real_spawned_process() {
     assert_ok(&out, "gat add with NO_COLOR=1");
     assert_no_ansi_escape_bytes(&out.stdout);
     assert_no_ansi_escape_bytes(&out.stderr);
+
+    let args = ["status", "--no-progress"];
+    let styled = gat_with_env(dir, &args, &[("CLICOLOR_FORCE", Some("1"))]);
+    let plain = gat_with_env(dir, &args, &no_color);
+    assert_ok(&styled, "forced-color status");
+    assert_ok(&plain, "plain status");
+    let styled = String::from_utf8(styled.stdout).unwrap();
+    let dim = anstyle::Style::new().dimmed();
+    assert!(
+        styled.contains(&format!("new, {dim}cached{dim:#}")),
+        "{styled:?}"
+    );
+    assert_eq!(
+        anstream::adapter::strip_str(&styled)
+            .collect::<String>()
+            .as_bytes(),
+        plain.stdout
+    );
+    assert_no_ansi_escape_bytes(&plain.stdout);
+    assert_no_ansi_escape_bytes(&plain.stderr);
 }
 
 /// Raw byte-level check (not the ANSI-stripped string comparison used
@@ -51,13 +71,8 @@ fn assert_no_ansi_escape_bytes(bytes: &[u8]) {
     );
 }
 
-/// A lifecycle notice (experimental-command warning) that fires on a
-/// command which then goes on to fail must still be rendered, ahead of
-/// the final error -- notices are not suppressed just because the
-/// overall command later fails, and "notice, then error" ordering must
-/// hold within the single combined stderr stream.
 #[test]
-fn lifecycle_notice_still_renders_before_the_final_error_when_the_command_then_fails() {
+fn one_blank_line_separates_the_lifecycle_notice_from_the_final_error() {
     let tmp = init_repo();
     let dir = tmp.path();
 
@@ -67,21 +82,9 @@ fn lifecycle_notice_still_renders_before_the_final_error_when_the_command_then_f
         "expected `gat gc --remote does-not-exist` to fail"
     );
     let err = stderr(&out);
-    let notice_pos = err.find("Experimental");
-    assert!(
-        notice_pos.is_some(),
-        "expected the experimental-command notice on stderr: {err}"
-    );
-    let error_pos = err.find('✗');
-    assert!(
-        error_pos.is_some(),
-        "expected the application error renderer's `✗` marker on stderr: {err}"
-    );
-    assert!(
-        notice_pos.unwrap() < error_pos.unwrap(),
-        "expected the lifecycle notice to render before the final error: {err}"
-    );
-    assert!(err.contains("`gat gc`"), "{err}");
+    let (notice, error) = err.split_once("\n\n").unwrap();
+    assert!(notice.starts_with("! Experimental: `gat gc`"), "{err}");
+    assert!(error.starts_with("✗ error: "), "{err}");
     assert!(
         out.stdout.is_empty(),
         "no stdout expected on this failure path"
@@ -109,7 +112,7 @@ fn successful_status_has_exact_output_bytes() {
     let repo = init_repo();
     let out = output_command(repo.path(), &["status"]).output().unwrap();
     assert_ok(&out, "status");
-    assert_eq!(out.stdout, "✓ Gat lock: no gat-tracked files\n".as_bytes());
+    assert_eq!(out.stdout, "✓ gat.lock: no tracked files\n".as_bytes());
     assert!(out.stderr.is_empty());
 }
 
@@ -131,7 +134,7 @@ fn stdout_failure_after_add_keeps_the_completed_mutation() {
     assert_ok(&listed, "ls-files after failed output");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  payload.bin\n\n1 file\n".as_bytes()
+        "✓ Tracked files: 1\n\n   payload.bin\n".as_bytes()
     );
 }
 
@@ -153,28 +156,153 @@ fn stderr_failure_has_no_recursive_or_stdout_fallback() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn broken_output_pipes_preserve_success_and_failure_exit_codes() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
     let repo = init_repo();
     let outside = tempfile::tempdir().unwrap();
-    for (dir, stderr, code) in [(repo.path(), false, 0), (outside.path(), true, 1)] {
-        let (reader, writer) = UnixStream::pair().unwrap();
+    for (dir, args, code) in [
+        (repo.path(), "status", 0),
+        (outside.path(), "status", 1),
+        (outside.path(), "add", 2),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let mut command = output_command(dir, &["status"]);
-        let destination = std::process::Stdio::from(OwnedFd::from(writer));
-        if stderr {
-            command.stderr(destination);
+        let mut command = output_command(dir, &[args]);
+        if code == 0 {
+            command.stdout(writer);
         } else {
-            command.stdout(destination);
+            command.stderr(writer);
         }
         let out = command.output().unwrap();
         assert_eq!(out.status.code(), Some(code));
         assert!(out.stdout.is_empty());
         assert!(out.stderr.is_empty());
     }
+}
+
+#[test]
+fn closed_status_pipe_skips_the_post_report_integration_hint() {
+    let repo = test_support::TestRepo::empty_git_repo();
+    repo.write("data.bin", "data");
+    assert_ok(&gat(repo.path(), &["add", "data.bin"]), "add before init");
+    let status = || output_command(repo.path(), &["status"]);
+    let normal = status().output().unwrap();
+    assert_ok(&normal, "status before init");
+    assert!(stderr(&normal).contains("Git integration is not set up"));
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = status().stdout(writer).output().unwrap();
+    assert_ok(&closed, "status with closed stdout");
+    assert!(closed.stderr.is_empty(), "{}", stderr(&closed));
+}
+
+#[test]
+fn redirected_help_uses_the_same_width_regardless_of_shell_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["status", "--help"][..], 0),
+        (&["help", "route"], 0),
+        (&["selection"], 2),
+    ] {
+        let run = |width| {
+            let result = output_command(dir.path(), args)
+                .env("COLUMNS", width)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(code));
+            let (help, other) = if code == 0 {
+                (result.stdout, result.stderr)
+            } else {
+                (result.stderr, result.stdout)
+            };
+            assert!(other.is_empty());
+            assert!(String::from_utf8_lossy(&help).contains("Usage: gat"));
+            help
+        };
+        assert_eq!(run("39"), run("100"), "{args:?}");
+    }
+}
+
+/// Give only stderr a terminal. Clap, the progress reporter and durable
+/// output should each respect the destination they actually write to.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn narrow_terminal_on_stderr_leaves_stdout_alone_and_honors_no_color() {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::{Errno, FdFlags, fcntl_setfd};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+    use std::io::Read;
+    use unicode_width::UnicodeWidthStr;
+
+    let repo = init_repo();
+    let run = |args: &[&str]| {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let terminal = open(
+            ptsname(&master, Vec::new()).unwrap(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        tcsetwinsize(
+            &terminal,
+            Winsize {
+                ws_row: 80,
+                ws_col: 39,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Err(error) = std::fs::File::from(master).read_to_end(&mut bytes) {
+                // Linux signals the last terminal close with EIO.
+                assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
+            }
+            String::from_utf8(bytes).unwrap()
+        });
+        let out = output_command(repo.path(), args)
+            .env("TERM", "xterm-256color")
+            .env("CLICOLOR_FORCE", "1")
+            .stderr(terminal)
+            .output()
+            .unwrap();
+        (out, reader.join().unwrap())
+    };
+
+    let (help, messages) = run(&["status", "--help"]);
+    assert_ok(&help, "explicit help");
+    assert!(messages.is_empty());
+    let redirected = output_command(repo.path(), &["status", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.stdout, redirected.stdout);
+
+    let (missing, usage) = run(&["selection"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stdout.is_empty());
+    assert!(usage.contains("Usage: gat selection"), "{usage}");
+    assert!(usage.lines().all(|line| line.width() <= 39), "{usage}");
+
+    repo.write("data.bin", "data");
+    let (added, progress) = run(&["add", "data.bin"]);
+    assert_ok(&added, "add with progress");
+    // Cursor controls are expected. Color and style escapes are not.
+    assert!(!progress.is_empty(), "expected progress on the terminal");
+    assert!(
+        !progress.split("\x1b[").skip(1).any(|sequence| sequence
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+            .starts_with('m')),
+        "{progress:?}"
+    );
+    let (listed, quiet) = run(&["status", "--no-progress"]);
+    assert_ok(&listed, "status without progress");
+    assert!(quiet.is_empty(), "{quiet:?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -222,7 +350,7 @@ fn output_failure_does_not_retry_a_completed_move() {
     assert_ok(&listed, "ls-files after move");
     assert_eq!(
         listed.stdout,
-        "✓ Tracked files: 1\n\n✓  after.bin\n\n1 file\n".as_bytes()
+        "✓ Tracked files: 1\n\n   after.bin\n".as_bytes()
     );
 }
 
@@ -254,7 +382,7 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     let empty = run(&["selection", "list"]);
     assert_eq!(
         empty.stdout,
-        "✓ Selections: none configured\n\nhint: Run `gat selection add <name> --path <path>`\n"
+        "✓ Selections: none configured\n\nhint: Run `gat selection add <name> --path <path>`.\n"
             .as_bytes()
     );
     let saved = run(&[
@@ -270,22 +398,22 @@ fn resource_output_has_shared_style_and_separates_confirmations_from_results() {
     assert!(
         saved
             .stderr
-            .ends_with("✓ Saved selection: runtime\n".as_bytes())
+            .ends_with("✓ Saved project selection: \"runtime\"\n".as_bytes())
     );
     let list = run(&["selection", "list"]);
     assert_eq!(
         list.stdout,
-        "✓ Selections: 1 configured\n\n✓  runtime  data files\n".as_bytes()
+        "✓ Selections: 1 configured\n\n   \"runtime\"  data files · 1 include filter\n".as_bytes()
     );
     let show = run(&["selection", "show", "runtime"]);
-    assert_eq!(show.stdout, "✓ Selection: runtime\n  Defined in: project\n\n  Default: no\n  Path:    data files\n  Include: **/*, final.bin\n".as_bytes());
+    assert_eq!(show.stdout, "✓ Selection: \"runtime\"\n  Defined in: project\n\n  Default: no\n  Path:    data files\n  Include: \"**/*, final.bin\"\n".as_bytes());
     assert!(stderr(&show).starts_with("! Experimental:"));
     let removed = run(&["selection", "remove", "runtime"]);
     assert!(removed.stdout.is_empty());
     assert!(
         removed
             .stderr
-            .ends_with("✓ Removed selection: runtime\n".as_bytes())
+            .ends_with("✓ Removed project selection: \"runtime\"\n".as_bytes())
     );
     for args in [["remote", "default"], ["selection", "default"]] {
         let out = run(&args);
@@ -322,7 +450,7 @@ fn config_reads_show_values_and_their_effective_source() {
     );
     assert_eq!(
         read("git.ignore_patterns"),
-        "✓ Config: git.ignore_patterns\n\n  a,b\n  data files\n  Source: project\n"
+        "✓ Config: git.ignore_patterns (2 values)\n\n  \"a,b\"\n  \"data files\"\n  Source: project\n"
     );
     let out = output_command(
         repo.path(),
@@ -333,7 +461,7 @@ fn config_reads_show_values_and_their_effective_source() {
     assert_ok(&out, "config clear");
     assert_eq!(
         read("git.ignore_patterns"),
-        "✓ Config: git.ignore_patterns\n\n  (empty)\n  Source: local\n"
+        "✓ Config: git.ignore_patterns (0 values)\n\n  Source: local\n"
     );
     let cache = repo.path().join("override-cache");
     let out = output_command(repo.path(), &["config", "cache.location"])
@@ -438,13 +566,16 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
     let bounded = gat(dir, &["ls-files"]);
     assert_ok(&bounded, "bounded list");
     let text = String::from_utf8(bounded.stdout).unwrap();
-    assert!(text.contains("(... 6 more rows)"), "{text}");
+    assert!(
+        text.contains("(... 6 more rows, use -o to show all)"),
+        "{text}"
+    );
     assert_eq!(
-        text.lines().filter(|line| line.starts_with("✓  ")).count(),
+        text.lines().filter(|line| line.starts_with("   ")).count(),
         19
     );
     assert!(text.lines().all(|line| line.width() <= 100));
-    assert!(text.ends_with("25 files\n"));
+    assert!(text.starts_with("✓ Tracked files: 25\n"));
     for args in [
         ["--full-output", "ls-files"],
         ["ls-files", "--full-output"],
@@ -456,7 +587,7 @@ fn redirected_lists_are_bounded_and_full_output_is_global() {
         let text = String::from_utf8(full.stdout).unwrap();
         assert!(!text.contains("more rows"));
         assert_eq!(
-            text.lines().filter(|line| line.starts_with("✓  ")).count(),
+            text.lines().filter(|line| line.starts_with("   ")).count(),
             25
         );
         assert!(text.lines().any(|line| line.width() > 100));
@@ -474,8 +605,12 @@ fn incomplete_sync_has_one_completion_report_and_a_nonzero_exit() {
         let result = gat(dir, &args);
         assert_failure_code(dir, &args, &result, 1);
         let text = stderr(&result);
-        assert_eq!(text.matches("Sync incomplete").count(), 1, "{text}");
-        assert!(text.contains("Conflicts: 1"));
+        assert_eq!(
+            text.matches("Sync preview: 1 conflict").count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("Sync incomplete"));
         assert!(!text.contains("✗ error:"), "{text}");
         assert!(result.stdout.is_empty());
     }
@@ -483,6 +618,58 @@ fn incomplete_sync_has_one_completion_report_and_a_nonzero_exit() {
     assert_ok(&result, "hook tolerates unresolved paths");
     let text = stderr(&result);
     assert_eq!(text.matches("Sync incomplete").count(), 1, "{text}");
-    assert!(text.contains("Conflicts: 1"), "{text}");
+    assert!(text.contains("Sync incomplete: 1 conflict"), "{text}");
     assert!(!text.contains("Sync complete"), "{text}");
+}
+
+#[test]
+fn scope_starts_on_the_first_stderr_line_and_incomplete_work_suppresses_setup() {
+    let repo = ::test_support::TestRepo::empty_git_repo();
+    repo.write("data.bin", "first version");
+    let added = gat(repo.path(), &["add", "data.bin"]);
+    assert_ok(&added, "add in a clone without integration");
+    assert!(stderr(&added).starts_with("hint: Git integration"));
+    for format in ["raw", "jsonl"] {
+        let out = gat(repo.path(), &["ls", "--format", format, "--path", "absent"]);
+        assert_ok(&out, "empty restricted listing");
+        assert!(out.stdout.is_empty());
+        assert!(stderr(&out).starts_with("hint: Results cover selected paths"));
+        assert!(!stderr(&out).ends_with("\n\n"));
+    }
+    repo.write("data.bin", "local edit");
+    let out = gat(repo.path(), &["sync", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("Sync preview: 1 conflict"));
+    assert!(!stderr(&out).contains("gat init"));
+}
+
+#[cfg(unix)]
+#[test]
+fn adjacent_spaces_in_paths_survive_full_alignment_and_record_output() {
+    let repo = init_repo();
+    for name in ["file", "file ", "file  "] {
+        repo.write(name, "same content");
+    }
+    assert_ok(&gat(repo.path(), &["add", "."]), "add spaced names");
+    for flag in [vec!["status"], vec!["status", "-o"]] {
+        let out = gat(repo.path(), &flag);
+        let text = String::from_utf8(out.stdout).unwrap();
+        for path in ["file", "\"file \"", "\"file  \""] {
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(&format!("A  {path}  "))),
+                "{text}"
+            );
+        }
+    }
+    let out = gat(repo.path(), &["ls", "--format", "jsonl"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let paths = text
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["path"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["file", "file ", "file  "]);
 }

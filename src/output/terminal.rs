@@ -12,16 +12,19 @@
 //! symbol/word that reads fine with color stripped -- never rely on color
 //! alone.
 //!
-//! Palette: bold for headings/labels, cyan for flags/commands/paths, green
-//! for success, yellow for warnings, red for errors, dim for per-row
-//! metadata, optional list hints and statistics.
-//! Symbols: → action/changed, ✓ success, ! warning, ✗ error.
+//! Help and diagnostics share bold emphasis. Each diagnostic uses only its
+//! severity color. List markers use their own colors for actions, changes
+//! and outcomes. Only optional context is muted.
 
 use super::flow;
 pub use crate::output::rows::ListStatus as Status;
 use crate::output::{Output, Stream, WriteFailure};
 use anstyle::{AnsiColor, Style};
+use clap::builder::Styles;
 use std::borrow::Cow;
+use std::fmt::{self, Write as _};
+use std::ops::Range;
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,20 +35,86 @@ const CYAN: Style = AnsiColor::Cyan.on_default();
 const GREEN: Style = AnsiColor::Green.on_default();
 const YELLOW: Style = AnsiColor::Yellow.on_default();
 const RED: Style = AnsiColor::Red.on_default();
-const BOLD_RED: Style = AnsiColor::Red.on_default().bold();
-const DIM: Style = Style::new().dimmed();
+const BOLD_RED: Style = RED.bold();
+pub(super) const DIM: Style = Style::new().dimmed();
 
-/// Keep clap-owned help and usage diagnostics in the same semantic palette.
-#[must_use]
-pub(crate) const fn help_styles() -> clap::builder::Styles {
-    clap::builder::Styles::styled()
-        .header(BOLD)
-        .usage(BOLD)
-        .literal(CYAN)
-        .placeholder(CYAN)
-        .error(BOLD_RED)
-        .valid(GREEN)
-        .invalid(YELLOW)
+/// Apply emphasis only after placement. Each physical line closes its own
+/// styles, including when a long identity splits across several rows.
+fn styled<'a>(
+    text: &'a str,
+    secondary: impl Iterator<Item = Range<usize>> + Clone + 'a,
+) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |f| {
+        let mut start = 0;
+        for span in secondary.clone() {
+            f.write_str(&text[start..span.start])?;
+            write!(f, "{DIM}{}{DIM:#}", &text[span.clone()])?;
+            start = span.end;
+        }
+        f.write_str(&text[start..])
+    })
+}
+
+fn styled_body<'a>(line: &'a flow::PhysicalLine<'_>) -> impl fmt::Display + 'a {
+    styled(&line.body, line.secondary.iter().cloned())
+}
+
+fn placed(
+    output: &mut Output<'_>,
+    stream: Stream,
+    line: &flow::PhysicalLine<'_>,
+) -> Result<(), WriteFailure> {
+    output.line(stream, format_args!("{}{}", line.prefix, styled_body(line)))
+}
+
+/// Clap uses `valid` for both the tip label and the suggested replacement.
+/// Keep inline choices plain so Clap wraps each value with its punctuation.
+pub(crate) const CLAP_STYLES: Styles = Styles::plain()
+    .header(BOLD)
+    .usage(BOLD)
+    .error(BOLD_RED)
+    .literal(BOLD)
+    .placeholder(BOLD)
+    .valid(BOLD)
+    .invalid(BOLD);
+
+/// Reflow a Clap synopsis without breaking individual placeholders.
+pub(super) fn usage(
+    output: &mut Output<'_>,
+    stream: Stream,
+    synopsis: &str,
+) -> Result<(), WriteFailure> {
+    let words = synopsis.split_whitespace().map(|word| (word, word.width()));
+    for line in flow::measured_lines("Usage: ", "       ", words, output.prose_width(stream)) {
+        output.line(stream, format_args!("{BOLD}{line}{BOLD:#}"))?;
+    }
+    Ok(())
+}
+
+/// Shared first paragraph for parser and application errors. The caller
+/// supplies visible widths so styled Clap values wrap like plain ones.
+pub(super) fn error_summary<'a>(
+    output: &mut Output<'_>,
+    words: impl Iterator<Item = (&'a str, usize)> + 'a,
+) -> Result<(), WriteFailure> {
+    let lines = flow::measured_lines(
+        "✗ error: ",
+        "         ",
+        words,
+        output.prose_width(Stream::Stderr),
+    );
+    for (index, line) in lines.enumerate() {
+        if index == 0 {
+            output.stderr(format_args!(
+                "{RED}{ERROR}{RED:#} {BOLD_RED}error:{BOLD_RED:#}{}{}",
+                body_gap(&line),
+                line.body
+            ))?;
+        } else {
+            output.stderr(format_args!("{line}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// → action/changed-item symbol.
@@ -57,19 +126,10 @@ pub const WARNING: &str = "!";
 /// ✗ error symbol.
 pub const ERROR: &str = "✗";
 
-/// Wrap `word` in red, e.g. for an error.
-pub fn red(word: &str) -> String {
-    format!("{RED}{word}{RED:#}")
-}
-
-/// Wrap row metadata, optional list hints or statistics in a dim style.
+/// Wrap optional context in a dim style.
+#[cfg(test)]
 pub fn dim(word: &str) -> String {
     format!("{DIM}{word}{DIM:#}")
-}
-
-/// Wrap `word` in bold red, e.g. for the `error:` label itself.
-pub fn bold_red(word: &str) -> String {
-    format!("{BOLD_RED}{word}{BOLD_RED:#}")
 }
 
 /// Print a → action line to stderr: something happening or about to
@@ -79,18 +139,18 @@ pub fn bold_red(word: &str) -> String {
 /// formatting entry
 /// point left here.
 pub fn action(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Pending, line)
+    message(output, Status::Pending, line)
 }
 
 /// Print a ✓ success line to stderr: a routine confirmation, not the
 /// command's actual stdout result.
 pub fn success(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Success, line)
+    message(output, Status::Success, line)
 }
 
 /// Print a ! warning line to stderr for a problem or partial result needing attention.
 pub fn caution(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
-    message(output, Stream::Stderr, Status::Warning, line)
+    message(output, Status::Warning, line)
 }
 
 impl Status {
@@ -106,7 +166,7 @@ impl Status {
             Self::Modified => "M",
             Self::Deleted => "D",
             Self::Conflict => "!",
-            Self::Skipped => ".",
+            Self::Neutral => " ",
         }
     }
 
@@ -121,7 +181,7 @@ impl Status {
             Self::Success | Self::Added => GREEN,
             Self::Warning | Self::Modified => YELLOW,
             Self::Error | Self::Deleted | Self::Conflict => RED,
-            Self::Skipped => DIM,
+            Self::Neutral => Style::new(),
         }
     }
 }
@@ -151,12 +211,6 @@ pub fn success_heading_text(label: &UserLine, summary: &UserLine, width: usize) 
         .to_owned()
 }
 
-/// Separate adjacent semantic blocks with one empty physical line. Callers own
-/// report order and omit absent blocks; this helper owns separator formatting.
-pub fn section(output: &mut Output<'_>, stream: Stream) -> Result<(), WriteFailure> {
-    output.line(stream, format_args!(""))
-}
-
 /// Hints form one optional block, independent of the number of visible rows.
 pub fn hints(
     output: &mut Output<'_>,
@@ -164,19 +218,12 @@ pub fn hints(
     hints: &[UserLine],
 ) -> Result<(), WriteFailure> {
     if !hints.is_empty() {
-        section(output, stream)?;
+        output.section(stream);
     }
     for hint in hints {
         list_hint(output, stream, hint)?;
     }
     Ok(())
-}
-
-/// Required content retains normal contrast; only optional context is muted.
-#[derive(Clone, Copy)]
-pub enum Emphasis {
-    Normal,
-    Muted,
 }
 
 fn indentation(columns: usize, width: usize) -> String {
@@ -190,40 +237,39 @@ pub fn paragraph(
     stream: Stream,
     text: &UserLine,
     indent: usize,
-    emphasis: Emphasis,
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
     let prefix = indentation(indent, width);
     for line in flow::lines(&prefix, &prefix, text, width) {
-        match emphasis {
-            Emphasis::Muted => output.line(stream, format_args!("{DIM}{line}{DIM:#}"))?,
-            Emphasis::Normal => output.line(stream, format_args!("{line}"))?,
-        }
+        placed(output, stream, &line)?;
     }
     Ok(())
 }
 
 /// The flow engine omits padding for prefix-only lines. Body whitespace belongs
 /// to approved text and must survive even when it begins with spaces.
-pub(super) const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
+const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
     if line.body.is_empty() { "" } else { " " }
 }
 
-fn message(
-    output: &mut Output<'_>,
-    stream: Stream,
-    status: Status,
-    text: &UserLine,
-) -> Result<(), WriteFailure> {
+/// One status line on stderr, continued under its text.
+fn message(output: &mut Output<'_>, status: Status, text: &UserLine) -> Result<(), WriteFailure> {
     let prefix = format!("{} ", status.symbol());
-    for (index, line) in flow::lines(&prefix, "  ", text, output.prose_width(stream)).enumerate() {
+    for (index, line) in
+        flow::lines(&prefix, "  ", text, output.prose_width(Stream::Stderr)).enumerate()
+    {
         if index == 0 {
             output.line(
-                stream,
-                format_args!("{}{}{}", status.styled(), body_gap(&line), line.body),
+                Stream::Stderr,
+                format_args!(
+                    "{}{}{}",
+                    status.styled(),
+                    body_gap(&line),
+                    styled_body(&line)
+                ),
             )?;
         } else {
-            output.line(stream, format_args!("{line}"))?;
+            placed(output, Stream::Stderr, &line)?;
         }
     }
     Ok(())
@@ -238,29 +284,40 @@ pub fn status_heading(
     summary: &UserLine,
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
-    let prefix = format!("{} {}: ", status.symbol(), label.as_str());
+    // Neutral headings have no status marker. Only list rows reserve a
+    // blank column so their labels align with marked neighbors.
+    let marker = if status == Status::Neutral {
+        String::new()
+    } else {
+        format!("{} ", status.symbol())
+    };
+    let prefix = format!("{marker}{}: ", label.as_str());
     if prefix.width() >= width {
         let title = UserLine::compose([label.clone(), UserLine::authored(":")]);
-        status_group(output, stream, status, &title)?;
+        if status == Status::Neutral {
+            group_title(output, stream, &title)?;
+        } else {
+            status_group(output, stream, status, &title)?;
+        }
         if summary.wrapping_words().next().is_some() {
-            paragraph(output, stream, summary, 2, Emphasis::Normal)?;
+            paragraph(output, stream, summary, 2)?;
         }
         return Ok(());
     }
     for (index, line) in flow::lines(&prefix, "  ", summary, width).enumerate() {
         if index == 0 {
+            let style = status.style();
             output.line(
                 stream,
                 format_args!(
-                    "{} {BOLD}{}{BOLD:#}:{}{}",
-                    status.styled(),
+                    "{style}{marker}{style:#}{BOLD}{}{BOLD:#}:{}{}",
                     label.as_str(),
                     body_gap(&line),
-                    line.body
+                    styled_body(&line)
                 ),
             )?;
         } else {
-            output.line(stream, format_args!("{line}"))?;
+            placed(output, stream, &line)?;
         }
     }
     Ok(())
@@ -289,6 +346,17 @@ pub fn caution_heading(
 ) -> Result<(), WriteFailure> {
     status_heading(output, stream, Status::Warning, label, summary)
 }
+pub fn group_title(
+    output: &mut Output<'_>,
+    stream: Stream,
+    title: &UserLine,
+) -> Result<(), WriteFailure> {
+    for line in flow::lines("", "", title, output.prose_width(stream)) {
+        output.line(stream, format_args!("{BOLD}{line}{BOLD:#}"))?;
+    }
+    Ok(())
+}
+
 pub fn status_group(
     output: &mut Output<'_>,
     stream: Stream,
@@ -319,21 +387,12 @@ pub fn list_hint(
     text: &UserLine,
 ) -> Result<(), WriteFailure> {
     for line in flow::lines("hint: ", "      ", text, output.prose_width(stream)) {
-        output.line(stream, format_args!("{DIM}{line}{DIM:#}"))?;
+        output.line(stream, format_args!("{line}"))?;
     }
     Ok(())
 }
-pub fn list_footer(
-    output: &mut Output<'_>,
-    stream: Stream,
-    text: &UserLine,
-) -> Result<(), WriteFailure> {
-    paragraph(output, stream, text, 0, Emphasis::Muted)
-}
-
 /// One row of a rendered list: a status symbol, the primary
-/// path (never wrapped or dimmed; clipped in bounded mode), and optional secondary metadata
-/// (begins after at least two spaces; always dimmed). Both `path` and
+/// identity and optional detail. Detail stacks when it cannot fit. Both `path` and
 /// `metadata` are already-approved [`UserLine`]s, not raw strings --
 /// the approved-line guarantee survives from the row model all the way
 /// to this final renderer.
@@ -362,164 +421,376 @@ impl<'a> ListItem<'a> {
     }
 }
 
-/// Computed once per visible group; all status symbols occupy one column.
+/// Computed once per visible group. Only the bounded preview needs to keep
+/// track of labels that would become indistinguishable after shortening.
 struct RowColumns {
     total: Option<usize>,
     label: usize,
-    metadata: Option<usize>,
+    collisions: std::collections::BTreeSet<String>,
 }
 
 const STATUS_PREFIX_COLUMNS: usize = 3;
-const COLUMN_GAP: usize = 2;
+const COLUMN_SEPARATOR: &str = "  ";
+const COLUMN_GAP: usize = COLUMN_SEPARATOR.len();
+
+/// Whether the label can stand on its own without any shortening.
+pub(super) fn label_fits(columns: Option<usize>, label: &UserLine) -> bool {
+    columns.is_none_or(|width| STATUS_PREFIX_COLUMNS + label_width(label) <= width)
+}
+
+/// Filesystems can supply composed or decomposed names. Compare their visible
+/// forms only for collision detection, keeping the original spelling for output.
+fn collision_key(label: Cow<'_, str>) -> Cow<'_, str> {
+    if label.is_ascii() {
+        label
+    } else {
+        Cow::Owned(label.nfc().collect())
+    }
+}
+
+fn detail_reserve(available: usize) -> usize {
+    (available / 3).min(super::layout::RESERVED_METADATA_COLUMNS)
+}
+
+// Some consoles advance by one cell per UTF-16 unit even for a joined
+// emoji or a ligature. Keep normal Unicode alignment, but measure fit and
+// wrapping in the same units, including ligatures spanning graphemes.
+fn row_width(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    grapheme.width().max(grapheme.encode_utf16().count())
+}
+
+/// Stack a detail before shortening a name. When the name must already be
+/// shortened, only let short details compete with it for the same line.
+fn inline_candidate(available: usize, name: usize, detail: usize) -> bool {
+    if name > available {
+        detail <= detail_reserve(available.saturating_sub(COLUMN_GAP))
+    } else {
+        name + COLUMN_GAP + detail <= available
+    }
+}
+
+pub(super) struct RenderedRow {
+    pub text: String,
+    pub shortened: bool,
+}
 
 impl RowColumns {
-    fn measure<'a>(items: impl Iterator<Item = ListItem<'a>>, total: Option<usize>) -> Self {
-        let metadata = total.map(|width| {
-            if width < super::layout::MIN_TWO_COLUMN_WIDTH {
-                0
-            } else {
-                super::layout::RESERVED_METADATA_COLUMNS
-                    .min(width.saturating_sub(STATUS_PREFIX_COLUMNS) / 3)
+    fn measure<'a>(
+        items: impl Iterator<Item = ListItem<'a>> + Clone,
+        total: Option<usize>,
+    ) -> Self {
+        let mut label = 0;
+        let mut detail = 0;
+        let mut longest = 0;
+        for item in items.clone() {
+            let name = label_width(item.path);
+            longest = longest.max(name);
+            if let Some(text) = item.metadata.filter(|text| !text.as_str().is_empty()) {
+                let size = label_width(text);
+                // Stacked details must not push the other columns apart.
+                if total.is_some_and(|width| {
+                    !inline_candidate(width.saturating_sub(STATUS_PREFIX_COLUMNS), name, size)
+                }) {
+                    continue;
+                }
+                label = label.max(name);
+                detail = detail.max(size);
             }
-        });
-        // A one-column layout needs neither alignment nor a metadata scan.
-        if metadata == Some(0) {
-            return Self {
-                total,
-                label: 0,
-                metadata,
-            };
         }
-        // Rows without details use the full width and need no column alignment.
-        let (label, detail) = items.fold((0, 0), |(label, detail), item| {
-            let detail_width = item.metadata.map_or(0, |text| text.as_str().width());
-            if detail_width == 0 {
-                (label, detail)
-            } else {
-                (
-                    label.max(item.path.as_str().width()),
-                    detail.max(detail_width),
-                )
-            }
-        });
-        let label = total.map_or(label, |width| {
-            let reserved = detail.min(metadata.unwrap_or(0));
-            let gap = if reserved > 0 { COLUMN_GAP } else { 0 };
-            label.min(width.saturating_sub(STATUS_PREFIX_COLUMNS + reserved + gap))
-        });
-        // The reservation protects details from long labels; it is not a cap.
-        // Give metadata the remaining physical width after group alignment.
-        let metadata = total.map(|width| {
-            if detail == 0 {
-                0
-            } else {
-                width.saturating_sub(STATUS_PREFIX_COLUMNS + label + COLUMN_GAP)
-            }
-        });
-        Self {
+        let mut layout = Self {
             total,
             label,
-            metadata,
+            collisions: Default::default(),
+        };
+        if let Some(width) = total {
+            let available = width.saturating_sub(STATUS_PREFIX_COLUMNS + COLUMN_GAP);
+            // Retain space for short decisions. Longer details get their own line.
+            layout.label = label.min(available - detail.min(detail_reserve(available)));
+            // Only a label too wide even on its own can be shortened.
+            if longest <= width.saturating_sub(STATUS_PREFIX_COLUMNS) {
+                return layout;
+            }
+            let mut seen = std::collections::BTreeMap::new();
+            for item in items {
+                let name = item.path.as_str();
+                let (shown, _) = layout.place(&item);
+                let entry = seen.entry(collision_key(shown));
+                if let std::collections::btree_map::Entry::Occupied(previous) = &entry
+                    && *previous.get() != name
+                {
+                    layout.collisions.insert(previous.key().to_string());
+                }
+                entry.or_insert(name);
+            }
         }
+        layout
     }
 
-    fn render(&self, item: &ListItem<'_>) -> String {
+    fn gap(&self, label: &str) -> usize {
+        self.label.saturating_sub(text_width(label)) + COLUMN_GAP
+    }
+
+    /// Return the visible label and whether the detail fits beside it.
+    fn place<'a>(&self, item: &ListItem<'a>) -> (Cow<'a, str>, bool) {
+        let name = item.path.as_str();
+        let Some(width) = self.total else {
+            return (Cow::Borrowed(name), true);
+        };
+        let available = width.saturating_sub(STATUS_PREFIX_COLUMNS);
+        if let Some(detail) = item
+            .metadata
+            .map(UserLine::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let size = text_width(name);
+            let detail_width = text_width(detail);
+            let used = self.label + COLUMN_GAP + detail_width;
+            if used <= available
+                && (size <= self.label
+                    || (size > available && inline_candidate(available, size, detail_width)))
+            {
+                let shown = middle_elide(name, self.label);
+                if row_width(&shown) + self.gap(&shown) + row_width(detail) <= available {
+                    return (shown, true);
+                }
+            }
+        }
+        (middle_elide(name, available), false)
+    }
+
+    fn render(&self, item: &ListItem<'_>) -> RenderedRow {
         if let Some(width) = self.total
             && width <= STATUS_PREFIX_COLUMNS
         {
-            return truncate("...", width).into_owned();
+            return RenderedRow {
+                text: ".".repeat(width),
+                shortened: true,
+            };
         }
-        let metadata = item
-            .metadata
-            .filter(|_| self.metadata != Some(0))
-            .map(|text| clip(text.as_str(), self.metadata))
-            .filter(|text| !text.is_empty());
-        let label_width = self.total.map(|width| {
-            if metadata.is_some() {
-                self.label
-            } else {
-                width.saturating_sub(STATUS_PREFIX_COLUMNS)
-            }
-        });
-        let label = clip(item.path.as_str(), label_width);
         let status = item.status.styled();
-        match metadata {
-            Some(metadata) => {
-                let padding = self.label.saturating_sub(label.width());
-                // Format padding and metadata style directly into the final allocation.
-                format!("{status}  {label}{:padding$}  {DIM}{metadata}{DIM:#}", "")
+        let (label, inline) = self.place(item);
+        let collides = !self.collisions.is_empty()
+            && self
+                .collisions
+                .contains(collision_key(Cow::Borrowed(&label)).as_ref());
+        // Even a shortened, standalone label can overflow a narrow console.
+        // Wrap its original spelling just as we do for ambiguous previews.
+        let expand = collides
+            || self
+                .total
+                .is_some_and(|width| !inline && STATUS_PREFIX_COLUMNS + row_width(&label) > width);
+        let mut line = if let Some(width) = self.total
+            && expand
+        {
+            // Reserve room for a double-width grapheme even at four columns.
+            let indent = STATUS_PREFIX_COLUMNS.min(width - 2);
+            let mut line = format!("{status}{}", " ".repeat(indent - 1));
+            append_wrapped(&mut line, item.path, width, indent);
+            line
+        } else {
+            format!("{status}  {label}")
+        };
+        if let Some(detail) = item.metadata.filter(|text| !text.as_str().is_empty()) {
+            if let Some(width) = self.total
+                && (expand || !inline)
+            {
+                let indent = (STATUS_PREFIX_COLUMNS + COLUMN_GAP).min(width - 2);
+                line.push('\n');
+                line.extend(std::iter::repeat_n(' ', indent));
+                append_wrapped(&mut line, detail, width, indent);
+            } else {
+                line.extend(std::iter::repeat_n(' ', self.gap(&label)));
+                write!(
+                    line,
+                    "{}",
+                    styled(detail.as_str(), detail.secondary_ranges())
+                )
+                .expect("writing to a String cannot fail");
             }
-            None => format!("{status}  {label}"),
+        }
+        RenderedRow {
+            text: line,
+            shortened: !expand && matches!(label, Cow::Owned(_)),
         }
     }
 }
 
-fn clip(text: &str, columns: Option<usize>) -> Cow<'_, str> {
-    columns.map_or_else(|| Cow::Borrowed(text), |width| truncate(text, width))
+/// Reuse prose placement so an identity keeps its internal whitespace and
+/// a word that exactly fills a line leaves no stray separator. Only split
+/// oversized words, and only between graphemes.
+fn append_wrapped(line: &mut String, text: &UserLine, width: usize, indent: usize) {
+    let available = width - indent;
+    let continuation = format!("\n{}", " ".repeat(indent));
+    for (index, placed) in flow::lines_with("", "", text, available, row_width).enumerate() {
+        if index != 0 {
+            line.push_str(&continuation);
+        }
+        if placed.body_width <= available {
+            write!(line, "{}", styled_body(&placed)).expect("writing to a String cannot fail");
+            continue;
+        }
+        let mut used = 0;
+        let mut start = 0;
+        for (offset, grapheme) in placed.body.grapheme_indices(true) {
+            let size = grapheme_width(grapheme);
+            if used > 0 && used + size > available {
+                append_fragment(line, &placed, start..offset);
+                line.push_str(&continuation);
+                start = offset;
+                used = 0;
+            }
+            used += size;
+        }
+        append_fragment(line, &placed, start..placed.body.len());
+    }
 }
 
-/// Clip approved, escaped text before adding ANSI styles. Never split a
-/// grapheme (including combining marks and joined emoji).
-pub(crate) fn truncate(text: &str, columns: usize) -> Cow<'_, str> {
-    if text.width() <= columns {
+fn append_fragment(out: &mut String, line: &flow::PhysicalLine<'_>, part: Range<usize>) {
+    let spans = line.secondary.iter().filter_map(|span| {
+        let start = span.start.max(part.start);
+        let end = span.end.min(part.end);
+        (start < end).then(|| start - part.start..end - part.start)
+    });
+    write!(out, "{}", styled(&line.body[part.clone()], spans))
+        .expect("writing to a String cannot fail");
+}
+
+/// Keep both the start of the path and the filename ending. Walk the two
+/// ends independently so neither combining marks nor joined emoji are split.
+fn middle_elide(text: &str, columns: usize) -> Cow<'_, str> {
+    if text_width(text) <= columns {
         return Cow::Borrowed(text);
     }
     if columns <= 3 {
         return Cow::Owned(".".repeat(columns));
     }
-    let mut result = String::new();
-    let mut width = 0;
-    for grapheme in text.graphemes(true) {
-        let next = grapheme.width();
-        if width + next > columns - 3 {
+    let mut available = columns - 3;
+    let prefix = available / 2;
+    if text.is_ascii() {
+        let suffix = text.len() - (available - prefix);
+        return Cow::Owned(format!("{}...{}", &text[..prefix], &text[suffix..]));
+    }
+    let mut start = text.len();
+    let mut end = 0;
+    for g in text.graphemes(true).rev() {
+        let width = g.width();
+        if width > available - prefix {
             break;
         }
-        result.push_str(grapheme);
-        width += next;
+        start -= g.len();
+        available -= width;
     }
-    result.push_str("...");
-    Cow::Owned(result)
+    for g in text.graphemes(true) {
+        let width = g.width();
+        if width > available {
+            break;
+        }
+        end += g.len();
+        available -= width;
+    }
+    Cow::Owned(format!("{}...{}", &text[..end], &text[start..]))
 }
 
-/// Align only visible items. Formatting stays lazy so write failures stop work.
-pub fn list_items<'a>(
+/// Measure only visible items. Formatting stays lazy so write failures stop work.
+pub(super) fn list_items<'a>(
     items: impl Iterator<Item = ListItem<'a>> + Clone,
     columns: Option<usize>,
-) -> impl Iterator<Item = String> {
+) -> impl Iterator<Item = RenderedRow> {
     let layout = RowColumns::measure(items.clone(), columns);
     items.map(move |item| layout.render(&item))
 }
 
-/// Full reports have no width cap. Only labels with details participate
-/// in alignment, so measure their escaped widths without retaining rows.
-pub(super) fn full_path_lines<'a>(
-    aligned_paths: impl Iterator<Item = &'a gat_core::lexical_path::GatPath>,
-    rows: impl Iterator<Item = super::rows::ListRow>,
-) -> impl Iterator<Item = String> {
-    let layout = RowColumns {
-        total: None,
-        label: aligned_paths
-            .map(|path| crate::presentation::sanitize_line(path.as_str()).width())
-            .max()
-            .unwrap_or(0),
-        metadata: None,
-    };
-    rows.map(move |row| {
-        layout.render(&ListItem {
-            status: row.status(),
-            path: row.path(),
-            metadata: row.metadata(super::layout::DetailMode::Full),
-        })
-    })
+/// Full rows need only a shared label width. Write directly to the
+/// destination without constructing a new padded string for every row.
+#[derive(Default)]
+pub(super) struct FullColumns {
+    padding: String,
 }
 
-pub(super) fn list_label(path: &UserLine, status: Status, columns: Option<usize>) -> String {
-    RowColumns {
-        total: columns,
-        label: 0,
-        metadata: Some(0),
+// Approved labels have no controls. Both passes can count printable ASCII by
+// byte, reserving Unicode measurement for non-ASCII labels.
+fn text_width(label: &str) -> usize {
+    if label.is_ascii() {
+        label.len()
+    } else {
+        label.width()
     }
-    .render(&ListItem::new(status, path))
+}
+
+/// The width [`FullColumns`] gives a path label, without building the label.
+pub(super) fn path_width(path: &gat_core::lexical_path::GatPath) -> usize {
+    text_width(&crate::presentation::display_identity(path.as_str()))
+}
+
+/// The alignment width for any approved label.
+pub(super) fn label_width(label: &UserLine) -> usize {
+    text_width(label.as_str())
+}
+
+impl FullColumns {
+    pub(super) fn measure(label_widths: impl Iterator<Item = usize>) -> Self {
+        Self {
+            padding: " ".repeat(label_widths.max().unwrap_or(0)),
+        }
+    }
+
+    pub(super) fn row(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        row: &super::rows::ListRow,
+    ) -> Result<(), WriteFailure> {
+        self.write(
+            output,
+            stream,
+            row.status(),
+            row.path().as_str(),
+            row.metadata(super::layout::DetailMode::Full),
+        )
+    }
+
+    /// Borrow ordinary path labels. Only identities requiring quoting allocate.
+    pub(super) fn path(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        status: Status,
+        path: &gat_core::lexical_path::GatPath,
+        detail: Option<&UserLine>,
+    ) -> Result<(), WriteFailure> {
+        let label = crate::presentation::display_identity(path.as_str());
+        self.write(output, stream, status, &label, detail)
+    }
+
+    fn write(
+        &self,
+        output: &mut Output<'_>,
+        stream: Stream,
+        status: Status,
+        label: &str,
+        detail: Option<&UserLine>,
+    ) -> Result<(), WriteFailure> {
+        let marker = status.styled();
+        if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
+            let padding = self.padding.get(text_width(label)..).unwrap_or_default();
+            let detail = styled(detail.as_str(), detail.secondary_ranges());
+            output.line(
+                stream,
+                format_args!(
+                    "{marker}{COLUMN_SEPARATOR}{label}{padding}{COLUMN_SEPARATOR}{detail}"
+                ),
+            )
+        } else {
+            output.line(stream, format_args!("{marker}{COLUMN_SEPARATOR}{label}"))
+        }
+    }
 }
 
 /// Align field values within a block; stack labels on narrow terminals.
@@ -530,45 +801,37 @@ pub fn fields(
     fields: &[(UserLine, UserLine)],
 ) -> Result<(), WriteFailure> {
     let width = output.prose_width(stream);
-    let label_width = fields
+    let widest = fields
         .iter()
-        .map(|(label, _)| label.as_str().width())
+        .map(|(label, _)| label_width(label))
         .max()
         .unwrap_or(0);
-    let stacked = width < super::layout::MIN_TWO_COLUMN_WIDTH || label_width + 4 > width / 2;
-    let indent = indentation(2, width);
+    let stacked = width < super::layout::MIN_TWO_COLUMN_WIDTH || widest + 4 > width / 2;
+    let indent = indentation(if stacked { 2 } else { widest + 4 }, width);
     for (label, value) in fields {
         if stacked {
             let label = UserLine::compose([label.clone(), UserLine::authored(":")]);
             for line in flow::lines(&indent, &indent, &label, width) {
                 output.line(stream, format_args!("{BOLD}{line}{BOLD:#}"))?;
             }
-            paragraph(output, stream, value, 4, Emphasis::Normal)?;
+            paragraph(output, stream, value, 4)?;
         } else {
-            let prefix = format!(
-                "  {}: {}",
-                label.as_str(),
-                " ".repeat(label_width - label.as_str().width())
-            );
-            let continuation = " ".repeat(prefix.width());
-            for (index, line) in flow::lines(&prefix, &continuation, value, width).enumerate() {
+            let padding = widest - label_width(label);
+            let prefix = format!("  {label}: {:padding$}", "");
+            for (index, line) in flow::lines(&prefix, &indent, value, width).enumerate() {
                 if index == 0 {
-                    let gap = if line.body.is_empty() {
-                        0
-                    } else {
-                        label_width - label.as_str().width() + 1
-                    };
+                    let gap = if line.body.is_empty() { 0 } else { padding + 1 };
                     output.line(
                         stream,
                         format_args!(
                             "  {BOLD}{}{BOLD:#}:{:gap$}{}",
                             label.as_str(),
                             "",
-                            line.body
+                            styled_body(&line)
                         ),
                     )?;
                 } else {
-                    output.line(stream, format_args!("{line}"))?;
+                    placed(output, stream, &line)?;
                 }
             }
         }
@@ -576,11 +839,11 @@ pub fn fields(
     Ok(())
 }
 
-/// Optional context below rows; required recovery uses normal paragraphs.
+/// Hints and recovery instructions use normal contrast.
 #[cfg(test)]
 pub fn list_hint_text(text: &UserLine, width: usize) -> String {
     flow::lines("hint: ", "      ", text, width)
-        .map(|line| dim(&line.to_string()))
+        .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -619,6 +882,50 @@ mod tests {
     }
 
     #[test]
+    fn secondary_spans_follow_words_across_reflow_and_grapheme_splits() {
+        let text = UserLine::compose([
+            UserLine::authored("same   "),
+            UserLine::authored("same  same").secondary(),
+            UserLine::authored(", retry"),
+        ]);
+        let mut bytes = Vec::new();
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut bytes, &mut stderr);
+        output.set_layouts(super::super::OutputLayout::bounded(10), Default::default());
+        paragraph(&mut output, Stream::Stdout, &text, 0).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!("same {}\n{},\nretry\n", dim("same"), dim("same")),
+        );
+
+        let detail = UserLine::compose([
+            UserLine::identifier("日  本語").secondary(),
+            UserLine::authored("!"),
+        ])
+        .unbroken();
+        let mut row = String::new();
+        append_wrapped(&mut row, &detail, 6, 2);
+        assert_eq!(row, format!("{}\n  {}\n  !", dim("日  "), dim("本語")));
+    }
+
+    #[test]
+    fn neutral_headings_start_at_the_margin_even_when_stacked() {
+        for width in [10, 40] {
+            let text = capture(width, false, |output| {
+                status_heading(
+                    output,
+                    Stream::Stdout,
+                    Status::Neutral,
+                    &UserLine::authored("Results"),
+                    &UserLine::authored("none selected"),
+                )
+                .unwrap();
+            });
+            assert!(text.starts_with("Results:"), "{text}");
+        }
+    }
+
+    #[test]
     fn an_empty_heading_summary_does_not_create_an_extra_block_when_stacked() {
         for width in [1, 8, 40, 100] {
             let rendered = capture(width, false, |output| {
@@ -643,7 +950,7 @@ mod tests {
                 super::success_heading(output, Stream::Stdout, &UserLine::authored("Sync"), &body)
                     .unwrap();
                 super::list_hint(output, Stream::Stdout, &body).unwrap();
-                super::list_footer(output, Stream::Stdout, &body).unwrap();
+                super::paragraph(output, Stream::Stdout, &body.clone().secondary(), 0).unwrap();
                 super::fields(
                     output,
                     Stream::Stdout,
@@ -736,21 +1043,14 @@ mod tests {
     fn indentation_collapses_consistently_when_it_consumes_the_width() {
         for width in [1, 2] {
             let rendered = capture(width, false, |output| {
-                paragraph(
-                    output,
-                    Stream::Stdout,
-                    &UserLine::authored("a b"),
-                    2,
-                    Emphasis::Normal,
-                )
-                .unwrap();
+                paragraph(output, Stream::Stdout, &UserLine::authored("a b"), 2).unwrap();
             });
             assert_eq!(rendered, "a\nb\n");
         }
     }
 
     #[test]
-    fn field_styling_targets_the_label_even_when_it_is_whitespace() {
+    fn field_styling_keeps_whitespace_labels_explicit() {
         let mut bytes = Vec::new();
         super::fields(
             &mut Output::new(&mut bytes, &mut Vec::new()),
@@ -759,7 +1059,7 @@ mod tests {
         )
         .unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
-        assert_eq!(rendered, format!("  {BOLD} {BOLD:#}: value\n"));
+        assert_eq!(rendered, format!("  {BOLD}\" \"{BOLD:#}: value\n"));
     }
 
     fn fields(entries: &[(UserLine, UserLine)]) -> Vec<String> {
@@ -777,24 +1077,72 @@ mod tests {
             .collect()
     }
 
+    fn row_text<'a>(
+        items: impl Iterator<Item = ListItem<'a>> + Clone,
+        columns: Option<usize>,
+    ) -> impl Iterator<Item = String> {
+        super::list_items(items, columns).map(|row| row.text)
+    }
+
     fn list_items(items: &[ListItem<'_>]) -> Vec<String> {
-        super::list_items(items.iter().cloned(), None).collect()
+        row_text(items.iter().cloned(), None).collect()
     }
 
     #[test]
-    fn uncut_text_is_borrowed_and_narrow_layout_skips_alignment() {
-        assert!(matches!(truncate("日本語", 6), Cow::Borrowed(_)));
-        assert!(matches!(clip("complete label", None), Cow::Borrowed(_)));
-        let path = UserLine::authored("data.bin");
-        let visits = std::cell::Cell::new(0);
-        let items = (0..10).map(|_| {
-            visits.set(visits.get() + 1);
-            ListItem::new(Status::Success, &path)
-        });
-        let mut lines = super::list_items(items, Some(39));
-        assert_eq!(visits.get(), 0);
-        assert_eq!(plain(&lines.next().unwrap()), "✓  data.bin");
-        assert_eq!(visits.get(), 1);
+    fn uncut_text_is_borrowed_and_collisions_are_shown_in_full() {
+        assert!(matches!(middle_elide("日本語", 6), Cow::Borrowed(_)));
+        let labels = [
+            "shared/very-long-prefix-one/common-suffix.bin",
+            "shared/very-long-prefix-two/common-suffix.bin",
+        ]
+        .map(UserLine::identifier);
+        let lines = row_text(
+            labels
+                .iter()
+                .map(|label| ListItem::new(Status::Neutral, label)),
+            Some(24),
+        );
+        for (line, label) in lines.zip(&labels) {
+            assert_eq!(
+                plain(&line)
+                    .lines()
+                    .map(str::trim_start)
+                    .collect::<String>(),
+                label.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn canonically_equivalent_previews_expand_in_their_original_spelling() {
+        let names = [
+            "é-long-prefix-A-same.bin",
+            "e\u{301}-long-prefix-B-same.bin",
+        ]
+        .map(UserLine::identifier);
+        let items = names
+            .iter()
+            .map(|name| ListItem::new(Status::Neutral, name));
+        for (row, name) in row_text(items, Some(12)).zip(&names) {
+            let text = plain(&row);
+            assert_eq!(text.split_whitespace().collect::<String>(), name.as_str());
+        }
+    }
+
+    #[test]
+    fn colliding_wide_names_wrap_even_next_to_the_status_marker() {
+        let names = ["日本語", "日本画"].map(UserLine::identifier);
+        for width in 4..=9 {
+            let items = names.iter().map(|name| ListItem::new(Status::Added, name));
+            for (row, name) in row_text(items, Some(width)).zip(&names) {
+                let text = plain(&row);
+                assert!(text.lines().all(|line| line.width() <= width), "{text}");
+                assert_eq!(
+                    text[1..].split_whitespace().collect::<String>(),
+                    name.as_str()
+                );
+            }
+        }
     }
 
     #[test]
@@ -808,7 +1156,7 @@ mod tests {
             Status::Modified,
             Status::Deleted,
             Status::Conflict,
-            Status::Skipped,
+            Status::Neutral,
         ] {
             assert_eq!(status.symbol().width() + COLUMN_GAP, STATUS_PREFIX_COLUMNS);
         }
@@ -819,36 +1167,142 @@ mod tests {
         let path = UserLine::identifier("日本語/e\u{301}/👩‍💻/long-file-name.bin\n\t\u{1b}[31m");
         let meta = UserLine::authored("new, cached (mount extremely-long-name)");
         for width in 0..=150 {
-            let row = super::list_items(
+            let row = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Added, &path, &meta)),
                 Some(width),
             )
             .next()
             .unwrap();
             let plain = plain(&row);
-            assert!(plain.width() <= width, "width {width}: {plain:?}");
-            assert!(!plain.contains(['\n', '\r', '\t', '\u{1b}']));
+            assert!(
+                plain.lines().all(|line| line.width() <= width),
+                "width {width}: {plain:?}"
+            );
+            assert!(!plain.contains(['\r', '\t', '\u{1b}']));
         }
-        assert_eq!(truncate("e\u{301}abcdef", 4), "e\u{301}...");
-        assert_eq!(truncate("👩‍💻abcdef", 5), "👩‍💻...");
+        assert_eq!(middle_elide("e\u{301}abcdef", 5), "e\u{301}...f");
+        assert_eq!(middle_elide("👩‍💻abcdef", 7), "👩‍💻...ef");
+        assert_eq!(middle_elide("abcdefgh", 6), "a...gh");
+        assert_eq!(middle_elide("abcdefgh", 7), "ab...gh");
     }
 
     #[test]
-    fn short_labels_release_remaining_terminal_width_to_metadata() {
+    fn joined_emoji_and_flags_fit_both_stacked_and_inline_rows() {
+        let detail = UserLine::authored("new, cached");
+        let long = UserLine::identifier("a-long-path-that-needs-shortening-at-this-width.bin");
+        for emoji in ["👩‍👩‍👧‍👦", "👩‍💻", "🇨🇦"] {
+            let name = UserLine::identifier(&format!("東京/two words {emoji}.bin"));
+            let items = [
+                ListItem::with_metadata(Status::Added, &name, &detail),
+                ListItem::with_metadata(Status::Added, &long, &detail),
+            ];
+            for width in 20..=40 {
+                let row = row_text(items.iter().cloned(), Some(width)).next().unwrap();
+                for line in plain(&row).lines() {
+                    // This fixture contains two double-width BMP characters.
+                    let cells = line.encode_utf16().count() + line.matches(['東', '京']).count();
+                    assert!(cells <= width, "{width}: {line:?}");
+                }
+            }
+            let narrow = row_text(items.iter().cloned(), Some(39)).next().unwrap();
+            assert_eq!(
+                plain(&narrow),
+                format!("A  {}\n     new, cached", name.as_str())
+            );
+            let wide = row_text(items.into_iter(), Some(80)).next().unwrap();
+            assert!(!wide.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn ligatures_spanning_graphemes_fit_on_consoles_without_shaping() {
+        let name = UserLine::identifier(&"لا".repeat(10));
+        let detail = UserLine::authored("ready");
+        for metadata in [None, Some(&detail)] {
+            let item = ListItem {
+                status: Status::Added,
+                path: &name,
+                metadata,
+            };
+            let rendered = row_text(std::iter::once(item), Some(20)).next().unwrap();
+            let text = plain(&rendered);
+            assert!(
+                text.lines().all(|line| line.encode_utf16().count() <= 20),
+                "{text}"
+            );
+            assert!(
+                text.split_whitespace()
+                    .collect::<String>()
+                    .contains(name.as_str()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_details_stack_without_losing_content() {
         let label = UserLine::authored("origin");
         let detail = UserLine::identifier(&"x".repeat(180));
         for width in 40..=200 {
-            let line = super::list_items(
+            let line = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Success, &label, &detail)),
                 Some(width),
             )
             .next()
             .unwrap();
             let text = plain(&line);
-            assert_eq!(text.width(), width.min(191));
-            assert_eq!(text.ends_with("..."), width < 191);
-            assert!(text.starts_with("✓  origin  "));
+            assert!(text.lines().all(|line| line.width() <= width));
+            assert_eq!(text.matches('x').count(), 180);
+            assert_eq!(text.contains('\n'), width < 191);
         }
+    }
+
+    #[test]
+    fn oversized_rows_with_stacked_details_do_not_pad_short_neighbors() {
+        let label = UserLine::identifier(&"path".repeat(12));
+        let detail = UserLine::authored("a long explanation that cannot fit next to its label");
+        let short = UserLine::authored("b.bin");
+        let ready = UserLine::authored("ready");
+        let items = [
+            ListItem::with_metadata(Status::Success, &short, &ready),
+            ListItem::with_metadata(Status::Warning, &label, &detail),
+        ];
+        let mut lines = row_text(items.into_iter(), Some(39));
+        assert_eq!(plain(&lines.next().unwrap()), "✓  b.bin  ready");
+        let long = plain(&lines.next().unwrap());
+        assert!(
+            long.contains("...") && long.contains("\n     a long"),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn stack_before_shortening_a_label_that_fits_on_its_own() {
+        let path = UserLine::identifier("training/run-012/model.bin");
+        let label = UserLine::identifier("b.bin");
+        let detail = UserLine::authored("uncached");
+        let items = [
+            ListItem::with_metadata(Status::Warning, &path, &detail),
+            ListItem::with_metadata(Status::Warning, &label, &detail),
+        ];
+        let lines: Vec<_> = row_text(items.into_iter(), Some(32))
+            .map(|line| plain(&line))
+            .collect();
+        assert_eq!(lines[0], "!  training/run-012/model.bin\n     uncached");
+        assert_eq!(lines[1], "!  b.bin  uncached");
+    }
+
+    #[test]
+    fn stacked_details_keep_exact_fits_and_significant_spaces() {
+        let mut text = String::new();
+        append_wrapped(&mut text, &UserLine::authored("12345678 next word"), 10, 2);
+        assert_eq!(text, "12345678\n  next\n  word");
+        text.clear();
+        append_wrapped(&mut text, &UserLine::identifier("abc  de  fg"), 10, 2);
+        assert_eq!(text.replace("\n  ", ""), "abc  de  fg");
+        text.clear();
+        append_wrapped(&mut text, &UserLine::authored("one 👩‍💻"), 8, 2);
+        assert_eq!(text, "one\n  👩‍💻");
     }
 
     #[test]
@@ -867,10 +1321,9 @@ mod tests {
                 },
             ];
             for width in [40, 80, 200] {
-                let together: Vec<_> =
-                    super::list_items(items.iter().cloned(), Some(width)).collect();
+                let together: Vec<_> = row_text(items.iter().cloned(), Some(width)).collect();
                 for (item, line) in items.iter().zip(together) {
-                    let alone = super::list_items(std::iter::once(item.clone()), Some(width))
+                    let alone = row_text(std::iter::once(item.clone()), Some(width))
                         .next()
                         .unwrap();
                     assert_eq!(line, alone);
@@ -880,11 +1333,11 @@ mod tests {
     }
 
     #[test]
-    fn two_column_layout_respects_its_minimum_width() {
+    fn short_decisions_survive_the_field_stacking_threshold() {
         let path = UserLine::authored("data.bin");
         let detail = UserLine::authored("cached");
-        for (width, expected) in [(39, "✓  data.bin"), (40, "✓  data.bin  cached")] {
-            let line = super::list_items(
+        for (width, expected) in [(39, "✓  data.bin  cached"), (40, "✓  data.bin  cached")] {
+            let line = row_text(
                 std::iter::once(ListItem::with_metadata(Status::Success, &path, &detail)),
                 Some(width),
             )
@@ -904,31 +1357,17 @@ mod tests {
             ListItem::with_metadata(Status::Added, &short, &new),
             ListItem::with_metadata(Status::Success, &long, &cached),
         ];
-        let lines: Vec<_> = super::list_items(items.iter().cloned(), Some(40))
+        let lines: Vec<_> = row_text(items.iter().cloned(), Some(40))
             .map(|line| plain(&line))
             .collect();
         assert_eq!(
             lines[0][..lines[0].find("new").unwrap()].width(),
             lines[1][..lines[1].find("cached").unwrap()].width()
         );
-        let only = super::list_items(items.iter().take(1).cloned(), Some(40))
+        let only = row_text(items.iter().take(1).cloned(), Some(40))
             .next()
             .unwrap();
         assert_eq!(plain(&only), "A  short  new");
-    }
-
-    #[test]
-    fn full_path_alignment_does_not_project_unwritten_rows() {
-        let path = gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap();
-        let projected = std::cell::Cell::new(0);
-        let rows = (0..100).map(|_| {
-            projected.set(projected.get() + 1);
-            crate::output::rows::ListRow::new(Status::Success, UserLine::gat_path(&path))
-        });
-        let mut lines = super::full_path_lines(std::iter::empty(), rows);
-        assert_eq!(projected.get(), 0);
-        assert!(lines.next().is_some());
-        assert_eq!(projected.get(), 1);
     }
 
     #[test]
@@ -939,7 +1378,7 @@ mod tests {
             visits.set(visits.get() + 1);
             ListItem::new(Status::Success, &path)
         });
-        let mut lines = super::list_items(items, None);
+        let mut lines = row_text(items, None);
         assert_eq!(visits.get(), 10); // Width pass only.
         assert!(lines.next().is_some());
         drop(lines); // A failed writer does not request another row.
@@ -959,10 +1398,12 @@ mod tests {
         assert!(wrapped.contains("'my mount'"));
         assert!(wrapped.contains("'data  files/日本語.bin'"));
         assert!(wrapped.lines().count() > 1);
+        assert!(wrapped.lines().all(|line| line.width() <= 28), "{wrapped}");
         assert!(
             wrapped
                 .lines()
                 .skip(1)
+                .filter(|line| !line.contains("日本語"))
                 .all(|line| line.starts_with("      "))
         );
         assert_eq!(
@@ -1017,23 +1458,28 @@ mod tests {
     }
 
     #[test]
-    fn status_symbols_only_share_the_attention_marker() {
-        let all = [
-            Status::Pending,
-            Status::Success,
-            Status::Warning,
-            Status::Error,
-            Status::Added,
-            Status::Modified,
-            Status::Deleted,
-            Status::Conflict,
-            Status::Skipped,
-        ];
-        let symbols: Vec<&str> = all.iter().map(|s| s.symbol()).collect();
-        let unique: std::collections::HashSet<&&str> = symbols.iter().collect();
-        assert_eq!(unique.len(), symbols.len() - 1);
-        assert_eq!(Status::Warning.symbol(), "!");
-        assert_eq!(Status::Conflict.symbol(), "!");
+    fn status_markers_distinguish_actions_changes_and_outcomes() {
+        let cyan = AnsiColor::Cyan.on_default();
+        let green = AnsiColor::Green.on_default();
+        let yellow = AnsiColor::Yellow.on_default();
+        let red = AnsiColor::Red.on_default();
+        for (status, symbol, style) in [
+            (Status::Pending, "→", cyan),
+            (Status::Success, "✓", green),
+            (Status::Warning, "!", yellow),
+            (Status::Error, "✗", red),
+            (Status::Added, "A", green),
+            (Status::Modified, "M", yellow),
+            (Status::Deleted, "D", red),
+            (Status::Conflict, "!", red),
+            (Status::Neutral, " ", Style::new()),
+        ] {
+            assert_eq!(status.symbol(), symbol);
+            assert_eq!(
+                status.styled().to_string(),
+                format!("{style}{symbol}{style:#}")
+            );
+        }
     }
 
     #[test]
@@ -1095,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn fields_remain_plain_and_row_metadata_is_always_dimmed() {
+    fn fields_and_row_metadata_retain_normal_contrast() {
         let label = UserLine::authored("url");
         let value = UserLine::identifier("storage/path with spaces");
         let field = fields(&[(label.clone(), value.clone())]).remove(0);
@@ -1106,14 +1552,14 @@ mod tests {
             Status::Warning,
             Status::Error,
             Status::Conflict,
-            Status::Skipped,
+            Status::Neutral,
         ] {
             let line = list_items(&[ListItem::with_metadata(status, &label, &value)]).remove(0);
-            assert!(line.ends_with(&dim(value.as_str())), "{line:?}");
+            assert!(line.ends_with(value.as_str()), "{line:?}");
         }
         let ordinary =
             list_items(&[ListItem::with_metadata(Status::Success, &label, &value)]).remove(0);
-        assert!(ordinary.contains("\x1b[2m"));
+        assert!(!ordinary.contains("\x1b[2m"));
     }
 
     #[test]

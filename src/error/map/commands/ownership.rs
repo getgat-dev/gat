@@ -8,24 +8,19 @@ use gat_command::OwnershipError;
 impl From<OwnershipError> for Failure {
     fn from(err: OwnershipError) -> Self {
         Self::expected(
-            Diagnostic::new(
-                ErrorCode::MountOwnedPath,
-                UserLine::compose([
-                    UserLine::authored("This path is owned by mount `"),
-                    UserLine::identifier(err.mount.as_str()),
-                    UserLine::authored("`; only "),
-                    UserLine::command("gat mount"),
-                    UserLine::authored(" commands can change it"),
-                ]),
-            )
-            .with_subject(UserLine::gat_path(&err.path))
-            .with_hint(UserLine::compose([
-                UserLine::authored("use "),
-                UserLine::command("gat mount"),
-                UserLine::authored(" commands to change paths under `"),
-                UserLine::gat_path(&err.target),
-                UserLine::authored("`"),
-            ])),
+            Diagnostic::new(ErrorCode::MountOwnedPath, "A mount manages this path")
+                .with_subject(UserLine::gat_path(&err.path))
+                .with_detail(UserLine::compose([
+                    UserLine::authored("Mount "),
+                    UserLine::identifier(err.mount.as_str()).inline(),
+                    UserLine::authored(" owns the paths under "),
+                    UserLine::gat_path(&err.target).inline(),
+                    UserLine::authored("."),
+                ]))
+                .with_hint(UserLine::run_hint(
+                    "gat mount update --help",
+                    " to see how to change the mounted files.",
+                )),
         )
     }
 }

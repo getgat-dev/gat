@@ -10,7 +10,7 @@ for storage used by multiple clones. To stop tracking a file, use {{command:rm}}
 | Explicit history flags | Selected history from every repository, plus the current working lock. |
 | `--no-history` | The current working lock and each additional repository's HEAD lock. |
 
-Use repeatable `--repository <LOCATION>` to protect other Git repositories.
+Use repeatable `--repository <REPO>` to protect other Git repositories.
 
 ```sh
 gat gc --dry-run --repository ../other-project --repository https://example.com/team/project.git
@@ -32,15 +32,23 @@ repositories are protected; their uncommitted changes are not included.
   resolve in each one; per-repository selectors are not supported.
 </Accordion>
 
-Start with `--dry-run`. Remote deletion requires `--unsafe`:
+Start with `--dry-run`. If history is shallow or a repository cannot be inspected,
+the preview counts uncertain objects separately. Restore access, or run
+`git fetch --unshallow` in a shallow clone, then preview again.
+
+Remote deletion requires `--unsafe`. Preview with the **same options** first:
 
 ```sh
+gat gc --remote origin --dry-run --unsafe --repository ../other-project
 gat gc --remote origin --unsafe --repository ../other-project
 ```
 
+If remote deletion stops early, some objects may already be gone. Preview again
+before retrying.
+
 <Danger>
-An inspection failure or shallow history blocks deletion unless `--unsafe` is
-supplied; dry runs report uncertain objects. `--unsafe` can delete objects still
-in use. It does not protect against concurrent uploads or unlisted repositories
-sharing storage.
+An inspection failure or shallow history blocks deletion. `--unsafe` overrides
+this and can delete objects still in use, including everything a repository that
+failed inspection needs. It does not protect against concurrent uploads or
+unlisted repositories sharing storage.
 </Danger>

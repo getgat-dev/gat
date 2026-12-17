@@ -2,20 +2,26 @@
 //! steps, the starter config, and next-step guidance, all on stderr.
 
 use crate::output::terminal as ui;
-use crate::output::{Output, WriteFailure};
+use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
+use gat_command::InitGitIntegrationOutcome;
+
+fn detail(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> {
+    ui::paragraph(output, Stream::Stderr, line, 2)
+}
 
 pub(super) fn render(
     output: &mut Output<'_>,
     outcome: &gat_command::InitOutcome,
 ) -> Result<(), WriteFailure> {
-    ui::success(
+    ui::success(output, &UserLine::authored("Gat initialized"))?;
+    detail(
         output,
         &UserLine::compose([
-            UserLine::authored("gat initialized (cache at "),
+            UserLine::authored("Cache: "),
             UserLine::path(outcome.cache_location.display_path()),
-            UserLine::authored(")."),
-        ]),
+        ])
+        .secondary(),
     )?;
     match &outcome.hooks {
         gat_command::InitHooksOutcome::Installed(installed) => {
@@ -25,21 +31,22 @@ pub(super) fn render(
                     .map(|hook| UserLine::identifier(hook.as_str())),
                 ", ",
             );
-            ui::success(
+            detail(
                 output,
                 &UserLine::compose([
                     UserLine::authored("Installed Git hooks: "),
                     installed,
                     UserLine::authored(". "),
                     UserLine::command("gat sync"),
-                    UserLine::authored(
-                        " now runs automatically after checkout, merge/pull, and rebase/amend.",
-                    ),
+                    UserLine::authored(" now runs after checkout, merge, pull, rebase or amend."),
                 ]),
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyInstalled => {
-            ui::success(output, &UserLine::authored("Git hooks already installed."))?;
+            detail(
+                output,
+                &UserLine::authored("Git hooks already installed.").secondary(),
+            )?;
         }
         gat_command::InitHooksOutcome::Removed(removed) => {
             let removed = UserLine::join(
@@ -48,7 +55,7 @@ pub(super) fn render(
                     .map(|hook| UserLine::identifier(hook.as_str())),
                 ", ",
             );
-            ui::success(
+            detail(
                 output,
                 &UserLine::compose([
                     UserLine::authored("Removed Git hooks: "),
@@ -58,7 +65,10 @@ pub(super) fn render(
             )?;
         }
         gat_command::InitHooksOutcome::AlreadyAbsent => {
-            ui::success(output, &UserLine::authored("Git hooks already absent."))?;
+            detail(
+                output,
+                &UserLine::authored("Git hooks already absent.").secondary(),
+            )?;
         }
     }
     render_git_integration_step(
@@ -69,79 +79,119 @@ pub(super) fn render(
     render_git_integration_step(output, "Git merge attributes", outcome.attributes)?;
     match &outcome.config {
         Some(gat_command::InitConfigOutcome::Created) => {
-            ui::success(
+            detail(
                 output,
-                &UserLine::authored("Created gat.yaml (all keys commented out; edit as needed)."),
+                &UserLine::authored("Created gat.yaml with commented examples."),
             )?;
         }
         Some(gat_command::InitConfigOutcome::AlreadyPresent) => {
-            ui::success(output, &UserLine::authored("gat.yaml already present."))?;
+            detail(
+                output,
+                &UserLine::authored("gat.yaml already present.").secondary(),
+            )?;
         }
         None => {}
     }
     if outcome.gatignore_created {
-        ui::success(
+        detail(
             output,
             &UserLine::compose([
                 UserLine::authored("Created "),
                 UserLine::identifier(".gatignore"),
-                UserLine::authored(" (what "),
+                UserLine::authored(" to control which files "),
                 UserLine::command("gat add"),
-                UserLine::authored(" skips; edit as needed)."),
+                UserLine::authored(" skips."),
             ]),
         )?;
     }
-    ui::action(output, &initialization_guidance(outcome.tracks_content))?;
-    Ok(())
-}
-
-/// Renders one always-on `gat init` Git-integration step (the merge-driver
-/// config, or its `info/attributes` selector) -- `label` names which one.
-/// Every outcome is quiet/routine: `gat init` is a declarative convergence
-/// command, so "already installed" and "already absent" are both expected
-/// steady states, not something the user needs to act on.
-fn render_git_integration_step(
-    output: &mut Output<'_>,
-    label: &'static str,
-    outcome: gat_command::InitGitIntegrationOutcome,
-) -> Result<(), WriteFailure> {
-    let (prefix, suffix) = match outcome {
-        gat_command::InitGitIntegrationOutcome::Installed => ("Installed ", "."),
-        gat_command::InitGitIntegrationOutcome::AlreadyInstalled => ("", " already installed."),
-        gat_command::InitGitIntegrationOutcome::Removed => ("Removed ", "."),
-        gat_command::InitGitIntegrationOutcome::AlreadyAbsent => ("", " already absent."),
-    };
-    ui::success(
+    ui::hints(
         output,
-        &UserLine::compose([
-            UserLine::authored(prefix),
-            UserLine::authored(label),
-            UserLine::authored(suffix),
-        ]),
+        Stream::Stderr,
+        &initialization_guidance(outcome.tracks_content),
     )
 }
 
-fn initialization_guidance(tracks_content: bool) -> UserLine {
+/// Keep changes prominent beside unchanged Git integration settings.
+fn render_git_integration_step(
+    output: &mut Output<'_>,
+    label: &'static str,
+    outcome: InitGitIntegrationOutcome,
+) -> Result<(), WriteFailure> {
+    let message = |prefix, suffix| {
+        UserLine::compose([
+            UserLine::authored(prefix),
+            UserLine::authored(label),
+            UserLine::authored(suffix),
+        ])
+    };
+    let line = match outcome {
+        InitGitIntegrationOutcome::Installed => message("Installed ", "."),
+        InitGitIntegrationOutcome::Removed => message("Removed ", "."),
+        InitGitIntegrationOutcome::AlreadyInstalled => {
+            message("", " already installed.").secondary()
+        }
+        InitGitIntegrationOutcome::AlreadyAbsent => message("", " already absent.").secondary(),
+    };
+    detail(output, &line)
+}
+
+fn initialization_guidance(tracks_content: bool) -> [UserLine; 2] {
     if tracks_content {
-        return UserLine::compose([
-            UserLine::authored("Next: "),
-            UserLine::command("gat pull"),
-            UserLine::authored(" to download and restore tracked files."),
-        ]);
+        return [
+            UserLine::run_hint("gat remote list", " to check storage."),
+            UserLine::compose([
+                UserLine::authored("With a default remote or matching routes, run "),
+                UserLine::command("gat pull"),
+                UserLine::authored(" to restore tracked files."),
+            ]),
+        ];
     }
-    UserLine::compose([
-        UserLine::authored("Next: "),
-        UserLine::command("gat add <path>"),
-        UserLine::authored(" then "),
-        UserLine::command("gat remote add origin s3://bucket/prefix"),
-        UserLine::authored("."),
-    ])
+    [
+        UserLine::run_hint("gat add <path>", " to track files."),
+        UserLine::compose([
+            UserLine::authored("Check storage with "),
+            UserLine::command("gat remote list"),
+            UserLine::authored(". To set up storage, run "),
+            UserLine::command("gat remote add <name> <url>"),
+            UserLine::authored(" then "),
+            UserLine::command("gat remote default <name>"),
+            UserLine::authored("."),
+        ]),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn unchanged_integration_is_secondary_beside_changes_and_next_steps() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut output = Output::new(&mut stdout, &mut stderr);
+        for outcome in [
+            InitGitIntegrationOutcome::AlreadyInstalled,
+            InitGitIntegrationOutcome::Removed,
+            InitGitIntegrationOutcome::AlreadyAbsent,
+            InitGitIntegrationOutcome::Installed,
+        ] {
+            render_git_integration_step(&mut output, "Git merge attributes", outcome).unwrap();
+        }
+        ui::hints(&mut output, Stream::Stderr, &initialization_guidance(true)).unwrap();
+        let styled = String::from_utf8(stderr).unwrap();
+        let mut lines = styled.lines();
+        for state in ["installed", "absent"] {
+            let unchanged = lines.next().unwrap();
+            assert!(
+                unchanged.contains(&ui::dim(&format!("Git merge attributes already {state}."))),
+                "{unchanged:?}"
+            );
+            let changed = lines.next().unwrap();
+            assert!(!changed.contains("\x1b[2m"), "{changed:?}");
+        }
+        assert!(lines.all(|line| !line.contains("\x1b[2m")));
+    }
 
     #[test]
     fn initialization_commands_remain_intact_at_narrow_widths() {
@@ -153,11 +203,12 @@ mod tests {
                 crate::output::OutputLayout::default(),
                 crate::output::OutputLayout::bounded(width),
             );
-            ui::action(&mut output, &initialization_guidance(false)).unwrap();
+            ui::hints(&mut output, Stream::Stderr, &initialization_guidance(false)).unwrap();
             assert!(stdout.is_empty());
             let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
             assert!(plain.contains("`gat add <path>`"));
-            assert!(plain.contains("`gat remote add origin s3://bucket/prefix`"));
+            assert!(plain.contains("`gat remote add <name> <url>`"));
+            assert!(plain.contains("`gat remote default <name>`"));
         }
     }
 
@@ -165,13 +216,15 @@ mod tests {
     fn a_repository_that_already_tracks_content_is_pointed_at_pull() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        ui::action(
+        ui::hints(
             &mut Output::new(&mut stdout, &mut stderr),
+            Stream::Stderr,
             &initialization_guidance(true),
         )
         .unwrap();
         let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
-        assert!(plain.contains("Next: `gat pull` to download and restore tracked files."));
+        assert!(plain.contains("hint: Run `gat remote list`"));
+        assert!(plain.contains("`gat pull` to restore tracked files."));
         assert!(!plain.contains("gat add"), "{plain}");
     }
 
@@ -187,14 +240,14 @@ mod tests {
         render_git_integration_step(
             &mut output,
             "gat.lock semantic merge driver",
-            gat_command::InitGitIntegrationOutcome::Installed,
+            InitGitIntegrationOutcome::Installed,
         )
         .unwrap();
         let text = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
         assert!(text.lines().all(|line| line.width() <= 20), "{text}");
         assert_eq!(
             text.split_whitespace().collect::<Vec<_>>().join(" "),
-            "✓ Installed gat.lock semantic merge driver."
+            "Installed gat.lock semantic merge driver."
         );
     }
 }

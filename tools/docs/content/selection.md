@@ -19,6 +19,8 @@ A filter that currently matches no tracked paths is still valid. Preview it with
   default, supported commands select the whole repository.
 </Note>
 
+Use `gat selection list -o` to see each selection's individual patterns.
+
 Paths start at the current directory and are saved relative to the repository
 root; patterns start at the selected path.
 Exclusions win. Named and inline selectors cannot be combined.

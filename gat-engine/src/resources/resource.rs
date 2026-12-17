@@ -45,6 +45,19 @@ pub(crate) fn definitions<'a, K: Ord, T>(
     result
 }
 
+/// The chosen default, if no scope defines it.
+pub(crate) fn undefined_default<K: Ord + Clone, T>(
+    default: Option<(&K, ConfigScope)>,
+    definitions: &std::collections::BTreeMap<&K, (&T, ConfigScope)>,
+) -> Option<super::UndefinedDefault<K>> {
+    default
+        .filter(|(name, _)| !definitions.contains_key(name))
+        .map(|(name, chosen_in)| super::UndefinedDefault {
+            name: name.clone(),
+            chosen_in,
+        })
+}
+
 pub(crate) fn defining_scope(
     layers: &ConfigLayers,
     contains: impl Fn(&Config) -> bool,

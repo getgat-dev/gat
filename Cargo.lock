@@ -1002,6 +1002,7 @@ dependencies = [
  "opendal",
  "rayon",
  "rusqlite",
+ "rustix",
  "serde_json",
  "tempfile",
  "terminal_size",
@@ -1009,11 +1010,11 @@ dependencies = [
  "test-support-git",
  "thiserror",
  "tokio",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "url",
  "vt100",
- "yaml_serde",
 ]
 
 [[package]]

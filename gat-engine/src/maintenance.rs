@@ -1,6 +1,6 @@
 //! Semantic repository-maintenance capabilities for `gat system`.
 
-use crate::gitignore::{self, GitIgnoreClean, GitInspect};
+use crate::gitignore::{self, GitIgnoreClean, GitIgnoreInspect};
 use crate::repository::Repository;
 use gat_io::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, LockStore, PreparedReshapeStatus,
@@ -18,14 +18,21 @@ pub use gat_io::{
     ReshapeTransactionState as TransactionState, TransactionMalformedReason,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaintenanceErrorKind {
-    Repository,
+    Configuration(
+        Option<gat_core::config::ConfigScope>,
+        crate::ConfigAccessFailureKind,
+    ),
     Lock,
     State,
     Cache,
+    /// The root `.gitignore` could not be read or reconciled.
+    GitIgnore(gitignore::GitIgnoreFailureKind),
     Git,
-    UnsupportedCacheSchema { version: i64 },
+    UnsupportedCacheSchema {
+        version: i64,
+    },
 }
 
 #[derive(Debug)]
@@ -57,23 +64,37 @@ impl MaintenanceError {
         Self::new(MaintenanceErrorKind::Cache, source)
     }
 
+    fn configuration(source: crate::RepositoryError) -> Self {
+        let kind = MaintenanceErrorKind::Configuration(
+            source.config_scope(),
+            source.config_failure_kind(),
+        );
+        Self::new(kind, source)
+    }
+
+    fn gitignore(source: gitignore::GitIgnoreError) -> Self {
+        let kind = source.failure_kind();
+        Self::new(MaintenanceErrorKind::GitIgnore(kind), source)
+    }
+
     fn git(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::new(MaintenanceErrorKind::Git, source)
     }
 
     #[must_use]
-    pub const fn kind(&self) -> MaintenanceErrorKind {
-        self.kind
+    pub const fn kind(&self) -> &MaintenanceErrorKind {
+        &self.kind
     }
 }
 
 impl std::fmt::Display for MaintenanceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let domain = match self.kind {
-            MaintenanceErrorKind::Repository => "repository configuration",
+            MaintenanceErrorKind::Configuration(..) => "repository configuration",
             MaintenanceErrorKind::Lock => "lock state",
             MaintenanceErrorKind::State => "state metadata",
             MaintenanceErrorKind::Cache => "cache state",
+            MaintenanceErrorKind::GitIgnore(_) => ".gitignore",
             MaintenanceErrorKind::Git => "Git integration",
             MaintenanceErrorKind::UnsupportedCacheSchema { .. } => "cache state",
         };
@@ -205,6 +226,14 @@ pub enum GitRepair {
     Unmanaged,
     Rebuilt,
     AlreadyCurrent,
+}
+
+/// Findings for the worktree and the clone's shared Git directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitInspect {
+    pub gitignore: GitIgnoreInspect,
+    /// `info/exclude` still holds the block written before v0.1.0.
+    pub legacy_excludes: bool,
 }
 
 /// Results for the worktree and the clone's shared Git directory.
@@ -435,19 +464,40 @@ impl MaintenanceService<'_> {
         })
     }
 
-    /// Compare the managed block in the root `.gitignore` with the current lock.
+    /// Compare the managed block in the root `.gitignore` with the current
+    /// lock, and look for the legacy block in the shared Git directory.
     ///
     /// # Errors
     ///
-    /// Returns an error if the ignore file cannot be read. An unreadable
+    /// Returns an error if either ignore file cannot be read. An unreadable
     /// configuration or lock is reported as an unvalidated inspection.
     pub fn inspect_git(&self) -> Result<GitInspect, MaintenanceError> {
-        gitignore::inspect(self.repo).map_err(MaintenanceError::git)
+        let gitignore = gitignore::inspect(self.repo).map_err(MaintenanceError::gitignore)?;
+        let legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
+            .map_err(MaintenanceError::git)?
+            .has_legacy_excludes()
+            .map_err(MaintenanceError::git)?;
+        Ok(GitInspect {
+            gitignore,
+            legacy_excludes,
+        })
     }
 
+    /// Reconcile the managed block against the repository's current lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository cannot be locked or its
+    /// configuration, lock or ignore file cannot be read or updated.
     pub fn repair_git(&self) -> Result<GitRepair, MaintenanceError> {
+        // Keep the lock generation stable through publication. A retry of
+        // an ignore-file edit alone cannot detect a concurrent add or rm.
+        let _guard = self
+            .repo
+            .acquire_configuration_lock()
+            .map_err(MaintenanceError::git)?;
         Ok(
-            match gitignore::reconcile(self.repo).map_err(MaintenanceError::git)? {
+            match gitignore::reconcile(self.repo).map_err(MaintenanceError::gitignore)? {
                 None => GitRepair::Unmanaged,
                 Some(status) if status.changed => GitRepair::Rebuilt,
                 Some(_) => GitRepair::AlreadyCurrent,
@@ -462,7 +512,13 @@ impl MaintenanceService<'_> {
     ///
     /// Returns an error when inspection or either file update fails.
     pub fn clean_git(&self) -> Result<GitClean, MaintenanceError> {
-        let gitignore = gitignore::clean(self.repo).map_err(MaintenanceError::git)?;
+        let gitignore = {
+            let _guard = self
+                .repo
+                .acquire_configuration_lock()
+                .map_err(MaintenanceError::git)?;
+            gitignore::clean(self.repo).map_err(MaintenanceError::gitignore)?
+        };
         let removed_legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
             .map_err(MaintenanceError::git)?
             .remove_legacy_excludes()
@@ -476,7 +532,7 @@ impl MaintenanceService<'_> {
     fn cache_root(&self) -> Result<gat_io::CacheRoot, MaintenanceError> {
         self.repo
             .resolved_cache_root()
-            .map_err(|source| MaintenanceError::new(MaintenanceErrorKind::Repository, source))
+            .map_err(MaintenanceError::configuration)
     }
 
     fn inspect_state_db(&self) -> Result<StateDbState, MaintenanceError> {

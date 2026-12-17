@@ -1,5 +1,7 @@
-use gat_command::ConfigSource;
-use gat_command::{ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue};
+use gat_command::{
+    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
+    ConfigSource,
+};
 use gat_core::config::{ConfigScope, IngestStrategy, MaterializationMode};
 use gat_core::config_keys::{ConfigResource, SettingKey};
 use gat_core::lifecycle::Surface;
@@ -96,13 +98,19 @@ fn resource_keys_are_rejected_before_execution_for_every_config_action() {
             ConfigAction::Clear,
             ConfigAction::Unset,
         ] {
-            let expected_read_only = action == ConfigAction::Get;
+            let expected_action = match action {
+                ConfigAction::Get => gat_command::ResourceAction::Inspect,
+                ConfigAction::Clear | ConfigAction::Unset => {
+                    gat_command::ResourceAction::Reset(ConfigScope::Local)
+                }
+                ConfigAction::Set(_) => gat_command::ResourceAction::Edit(ConfigScope::Local),
+            };
             let error =
                 ConfigRequest::from_raw(key.to_string(), action, ConfigScope::Local).unwrap_err();
             assert!(matches!(
                 error,
-                ConfigError::ManagedResource { key: rejected, resource, read_only }
-                    if rejected == key && resource == expected && read_only == expected_read_only
+                ConfigError::ManagedResource { key: rejected, resource, action }
+                    if rejected == key && resource == expected && action == expected_action
             ));
         }
     }
@@ -135,13 +143,17 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
     .unwrap();
     assert_eq!(
         set,
-        ConfigOutcome::SetList {
-            key: SettingKey::CacheMaterializationStrategy,
-            values: vec![
-                "reflink".to_string(),
-                "hardlink".to_string(),
-                "copy".to_string()
-            ],
+        ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
+            change: ConfigChange::SetList {
+                key: SettingKey::CacheMaterializationStrategy,
+                values: vec![
+                    "reflink".to_string(),
+                    "hardlink".to_string(),
+                    "copy".to_string()
+                ],
+            },
+            masked_by: None,
         }
     );
     assert_eq!(
@@ -265,9 +277,13 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
                 )
             )
             .unwrap(),
-            ConfigOutcome::Set {
-                key: SettingKey::CacheIngestStrategy,
-                value: ConfigScalarValue::IngestStrategy(expected),
+            ConfigOutcome::Changed {
+                scope: ConfigScope::Project,
+                change: ConfigChange::Set {
+                    key: SettingKey::CacheIngestStrategy,
+                    value: ConfigScalarValue::IngestStrategy(expected),
+                },
+                masked_by: None,
             }
         );
     }
@@ -298,9 +314,13 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
     .unwrap();
     assert!(matches!(
         outcome,
-        ConfigOutcome::Set {
-            key: SettingKey::CacheLocation,
-            value: ConfigScalarValue::CacheLocation(ref value),
+        ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
+            change: ConfigChange::Set {
+                key: SettingKey::CacheLocation,
+                value: ConfigScalarValue::CacheLocation(ref value),
+            },
+            masked_by: None,
         } if value.as_path() == std::path::Path::new("shared-cache")
     ));
 
@@ -339,9 +359,13 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
                 request(key, ConfigAction::Set(vec!["true".to_string()]))
             )
             .unwrap(),
-            ConfigOutcome::Set {
-                key,
-                value: ConfigScalarValue::Boolean(true),
+            ConfigOutcome::Changed {
+                scope: ConfigScope::Project,
+                change: ConfigChange::Set {
+                    key,
+                    value: ConfigScalarValue::Boolean(true),
+                },
+                masked_by: None,
             }
         );
         assert!(matches!(
@@ -420,6 +444,57 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
 }
 
 #[test]
+fn list_edits_report_the_written_change_and_any_higher_priority_source() {
+    let (_temp, repo) = repository();
+    let key = SettingKey::GitIgnorePatterns;
+    let local = Some(ConfigSource::Scope(ConfigScope::Local));
+    for (scope, action, change, masked_by) in [
+        (
+            ConfigScope::Local,
+            ConfigAction::Clear,
+            ConfigChange::Cleared { key },
+            None,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Set(vec!["*.bin".into()]),
+            ConfigChange::SetList {
+                key,
+                values: vec!["*.bin".into()],
+            },
+            local,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Clear,
+            ConfigChange::Cleared { key },
+            local,
+        ),
+        (
+            ConfigScope::Project,
+            ConfigAction::Unset,
+            ConfigChange::Unset { key },
+            local,
+        ),
+        (
+            ConfigScope::Local,
+            ConfigAction::Unset,
+            ConfigChange::Unset { key },
+            None,
+        ),
+    ] {
+        assert_eq!(
+            config(&repo, scoped_request(key, action, scope)).unwrap(),
+            ConfigOutcome::Changed {
+                scope,
+                change,
+                masked_by
+            }
+        );
+    }
+}
+
+#[test]
 fn ignore_patterns_preserve_commas() {
     let (temp, repo) = repository();
     let values = vec![
@@ -436,9 +511,13 @@ fn ignore_patterns_preserve_commas() {
     .unwrap();
     assert_eq!(
         outcome,
-        ConfigOutcome::SetList {
-            key: SettingKey::GitIgnorePatterns,
-            values: values.clone(),
+        ConfigOutcome::Changed {
+            scope: ConfigScope::Project,
+            change: ConfigChange::SetList {
+                key: SettingKey::GitIgnorePatterns,
+                values: values.clone(),
+            },
+            masked_by: None,
         }
     );
     assert_eq!(
@@ -570,7 +649,11 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
         },
     )
     .unwrap();
-    let SelectionOutcome::Default(Some(default)) = outcome else {
+    let SelectionOutcome::Default {
+        effective: Some(default),
+        ..
+    } = outcome
+    else {
         panic!("expected the persisted default");
     };
     assert!(default.record.definition.is_unrestricted());
@@ -630,7 +713,11 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
         ] {
             let before = gat_engine::test_support::config_loads();
             let (actual, chosen_in, defined_in) = if selection {
-                let SelectionOutcome::Default(default) = gat_command::saved_selection(
+                let SelectionOutcome::Default {
+                    effective: default,
+                    action,
+                    scope: saved_in,
+                } = gat_command::saved_selection(
                     &repo,
                     SelectionRequest::Default {
                         action: name.map_or(gat_engine::DefaultAction::Unset, |name| {
@@ -639,7 +726,8 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         scope,
                     },
                 )
-                .unwrap() else {
+                .unwrap()
+                else {
                     panic!("expected selection default");
                 };
                 assert!(
@@ -647,6 +735,12 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         .as_ref()
                         .is_none_or(|default| default.record.is_default)
                 );
+                assert_eq!(saved_in, scope);
+                match action {
+                    gat_engine::DefaultAction::Set(saved) => assert_eq!(Some(saved.as_str()), name),
+                    gat_engine::DefaultAction::Unset => assert!(name.is_none()),
+                    gat_engine::DefaultAction::Get => panic!("missing default change"),
+                }
                 let chosen_in = default.as_ref().map(|default| default.chosen_in);
                 let defined_in = default.as_ref().map(|default| default.record.scope);
                 (
@@ -655,7 +749,11 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                     defined_in,
                 )
             } else {
-                let RemoteOutcome::Default(default) = gat_command::remote(
+                let RemoteOutcome::Default {
+                    effective: default,
+                    action,
+                    scope: saved_in,
+                } = gat_command::remote(
                     &repo,
                     RemoteRequest::Default {
                         action: name.map_or(gat_engine::DefaultAction::Unset, |name| {
@@ -664,9 +762,16 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
                         scope,
                     },
                 )
-                .unwrap() else {
+                .unwrap()
+                else {
                     panic!("expected remote default");
                 };
+                assert_eq!(saved_in, scope);
+                match action {
+                    gat_engine::DefaultAction::Set(saved) => assert_eq!(Some(saved.as_str()), name),
+                    gat_engine::DefaultAction::Unset => assert!(name.is_none()),
+                    gat_engine::DefaultAction::Get => panic!("missing default change"),
+                }
                 let chosen_in = default.as_ref().map(|default| default.chosen_in);
                 let defined_in = default.as_ref().and_then(|default| default.defined_in);
                 (
