@@ -2531,22 +2531,29 @@ mod tests {
             .unwrap();
         assert!(!prefer_primary(&store.conn).unwrap());
         assert_eq!(store.desired_rows(DesiredQuery::all()).unwrap(), before);
-        for sql in [PRIMARY_ALL_SQL, PRIMARY_SCOPE_SQL] {
+        // Loading the next path must never require sorting all selected
+        // rows or spilling them to temporary storage.
+        for (sql, active_index) in [
+            (PRIMARY_ALL_SQL, false),
+            (PRIMARY_SCOPE_SQL, false),
+            (DESIRED_ALL_SQL, true),
+            (DESIRED_SCOPE_SQL, true),
+        ] {
             let plan = format!("EXPLAIN QUERY PLAN {sql}");
             let mut statement = store.conn.prepare(&plan).unwrap();
-            let mut rows = if sql == PRIMARY_ALL_SQL {
+            let mut rows = if statement.parameter_count() == 0 {
                 statement.query([])
             } else {
                 statement.query(("data/", "data0", "data"))
             }
             .unwrap();
+            let mut uses_active_index = false;
             while let Some(row) = rows.next().unwrap() {
                 let step: String = row.get(3).unwrap();
-                assert!(
-                    !step.contains("TEMP B-TREE") && !step.contains("state_desired_path"),
-                    "{step}"
-                );
+                assert!(!step.contains("TEMP B-TREE"), "{step}");
+                uses_active_index |= step.contains("state_desired_path");
             }
+            assert_eq!(uses_active_index, active_index, "{sql}");
         }
     }
 

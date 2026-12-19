@@ -23,8 +23,10 @@ pub const SCHEMA_VERSION: i64 = 2;
 ///   accept weaker power-loss durability.
 /// - `busy_timeout`: bounded wait for another process's write lock,
 ///   matching [`BUSY_TIMEOUT_MS`].
-/// - `temp_store = MEMORY`: keeps any transient sort/temp b-trees (e.g.
-///   sorts that cannot use an index) off disk.
+/// - `temp_store = FILE` lets large index builds spill sorted runs instead
+///   of maintaining one in-memory sort over the whole repository. SQLite
+///   can use up to two auxiliary workers for these sorts. Small sorts
+///   stay in memory and ordered index walks need no sorter.
 /// - `foreign_keys = ON` / `trusted_schema = OFF`: no foreign keys are
 ///   declared here, but both are cheap, conservative hardening defaults
 ///   for an embedded database this crate doesn't need to relax.
@@ -38,7 +40,8 @@ pub(super) fn configure(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
          PRAGMA synchronous = FULL;
-         PRAGMA temp_store = MEMORY;
+         PRAGMA temp_store = FILE;
+         PRAGMA threads = 2;
          PRAGMA foreign_keys = ON;
          PRAGMA trusted_schema = OFF;
          PRAGMA cache_size = -4000;
