@@ -107,6 +107,7 @@ impl From<gat_command::PushError> for Failure {
             gat_command::PushError::MissingRemoteConfig(source) => source.into(),
             gat_command::PushError::Presence(source) => source.into(),
             gat_command::PushError::Upload(source) => source.into(),
+            gat_command::PushError::Recovery(source) => source.into(),
             gat_command::PushError::Partial { uploaded, source } => Self::from(*source)
                 .map_diagnostic(|diagnostic| {
                     diagnostic.with_detail(UserLine::compose([
@@ -132,13 +133,29 @@ impl From<gat_command::FetchError> for Failure {
             gat_command::FetchError::UnknownOverride(source) => source.into(),
             gat_command::FetchError::MissingRemoteConfig(source) => source.into(),
             gat_command::FetchError::Download(source) => source.into(),
-            gat_command::FetchError::Partial { downloaded, source } => Self::from(*source)
-                .map_diagnostic(|diagnostic| {
-                    diagnostic.with_detail(UserLine::compose([
-                        UserLine::authored("Fetched "),
-                        UserLine::counted(downloaded.get(), "object", "objects"),
-                        UserLine::authored(" before the operation stopped."),
-                    ]))
+            gat_command::FetchError::Partial { completed, source } => Self::from(*source)
+                .map_diagnostic(|mut diagnostic| {
+                    for (label, count, detail) in [
+                        (
+                            "Recovered ",
+                            completed.recovered,
+                            " locally before the operation stopped.",
+                        ),
+                        (
+                            "Fetched ",
+                            completed.downloaded,
+                            " before the operation stopped.",
+                        ),
+                    ] {
+                        if count > 0 {
+                            diagnostic = diagnostic.with_detail(UserLine::compose([
+                                UserLine::authored(label),
+                                UserLine::counted(count, "object", "objects"),
+                                UserLine::authored(detail),
+                            ]));
+                        }
+                    }
+                    diagnostic
                 }),
         }
     }
@@ -150,8 +167,35 @@ impl From<gat_engine::ReceiveError> for Failure {
     }
 }
 
+fn cache_presentation(error: &gat_engine::TransferCacheError) -> Presentation {
+    use gat_engine::{FilesystemFailureKind, TransferCacheOperation};
+    let code = match error.kind {
+        FilesystemFailureKind::Unavailable => ErrorCode::CacheUnavailable,
+        kind => super::super::filesystem_code(kind),
+    };
+    let (summary, hint) = match error.operation {
+        TransferCacheOperation::Verify => (
+            "Could not verify the cached object",
+            UserLine::authored("Check the cache directory and read permissions before retrying."),
+        ),
+        TransferCacheOperation::Recover => (
+            "Could not cache the object from a working file",
+            super::super::problem::cache_write_hint(error.kind),
+        ),
+        TransferCacheOperation::StoreDownload => (
+            "Could not store the downloaded object",
+            super::super::problem::cache_write_hint(error.kind),
+        ),
+    };
+    Presentation::Infrastructure(
+        Diagnostic::new(code, summary)
+            .with_subject(UserLine::gat_path(&error.path))
+            .with_hint(hint),
+    )
+}
+
 fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
-    use gat_engine::{ReceiveCacheFailureKind, ReceiveError, ReceiveRemoteFailureKind};
+    use gat_engine::{ReceiveError, ReceiveRemoteFailureKind};
     match err {
         ReceiveError::Identity(source) => Presentation::Identity(*source),
         ReceiveError::Cancelled => cancelled(),
@@ -186,17 +230,7 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
             let summary = remote_action(message, remote_name, route.as_ref());
             object_failure(code, summary, path)
         }
-        ReceiveError::Cache { kind, path, .. } => {
-            let code = match kind {
-                ReceiveCacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-                ReceiveCacheFailureKind::Unavailable => ErrorCode::CacheUnavailable,
-            };
-            Presentation::Infrastructure(
-                Diagnostic::new(code, "Could not store the downloaded object")
-                    .with_subject(UserLine::gat_path(path))
-                    .with_hint(super::super::problem::cache_write_hint(*kind)),
-            )
-        }
+        ReceiveError::Cache(error) => cache_presentation(error),
         ReceiveError::HashMismatch { path, .. } => Presentation::Expected(
             Diagnostic::new(
                 ErrorCode::ObjectCorrupt,
@@ -273,9 +307,8 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
                 diagnostic
             })
         }
-        UploadError::CacheVerification { kind, path, .. }
-        | UploadError::CacheOpen { kind, path, .. }
-        | UploadError::CacheRead { kind, path, .. } => {
+        UploadError::Cache(error) => cache_presentation(error),
+        UploadError::CacheOpen { kind, path, .. } | UploadError::CacheRead { kind, path, .. } => {
             let code = match kind {
                 UploadCacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
                 UploadCacheFailureKind::Missing => ErrorCode::ObjectMissing,
@@ -886,22 +919,67 @@ mod tests {
         std::fs::write(&shard, b"not a shard directory").unwrap();
 
         let error = fetch_error(&repo);
-        assert!(
-            matches!(
-                &error,
-                gat_command::FetchError::Download(gat_engine::ReceiveError::Cache { .. })
-            ),
-            "{error:?}"
-        );
+        let gat_command::FetchError::Download(gat_engine::ReceiveError::Cache(cache)) = &error
+        else {
+            panic!("expected a local cache error, got {error:?}");
+        };
+        use gat_engine::TransferCacheOperation;
+        let (summary, hint) = match cache.operation {
+            TransferCacheOperation::Verify => {
+                ("Could not verify the cached object", "read permissions")
+            }
+            TransferCacheOperation::StoreDownload => {
+                ("Could not store the downloaded object", "free space")
+            }
+            TransferCacheOperation::Recover => panic!("fetch must not read the worktree"),
+        };
         let failure = Failure::from(error);
         assert_eq!(failure.diagnostic().code(), ErrorCode::CacheUnavailable);
-        assert_eq!(
-            failure.diagnostic().summary(),
-            "Could not store the downloaded object"
-        );
-        assert!(failure.diagnostic().hints()[0].contains("free space"));
+        assert_eq!(failure.diagnostic().summary(), summary);
+        assert!(failure.diagnostic().hints()[0].contains(hint));
         assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
         assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+    }
+
+    #[test]
+    fn push_and_pull_identify_local_recovery_writes_and_hide_the_cache_path() {
+        const SENTINEL: &str = "SENTINEL-local-recovery-root";
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        gat_engine::initialize_backends();
+        for pulling in [true, false] {
+            let remote = tempfile::tempdir().unwrap();
+            let cache_parent = tempfile::tempdir().unwrap();
+            let (tmp, repo, oid) = uncached_fetch_fixture(
+                gat_io::remote_file_url_for_test(remote.path()),
+                Remote::Empty,
+                &cache_parent.path().join(SENTINEL),
+            );
+            let object = gat_engine::test_support::cache_root(&repo).object_path_for_test(&oid);
+            // Obstruct publication only after a genuine cache miss. This
+            // distinguishes a recovery write from a verification failure.
+            let _guard =
+                gat_io::cache_race_test_hooks::install(tmp.path().join("data.bin"), move |_| {
+                    let shard = object.parent().unwrap();
+                    std::fs::remove_dir(shard).unwrap();
+                    std::fs::write(shard, b"obstruction").unwrap();
+                });
+            let request = gat_command::TransferRequest::default();
+            let progress = &gat_core::progress::NoopProgress;
+            let failure = if pulling {
+                Failure::from(gat_command::pull(&repo, request, progress).unwrap_err())
+            } else {
+                Failure::from(gat_command::push(&repo, request, progress).unwrap_err())
+            };
+            assert_eq!(failure.diagnostic().code(), ErrorCode::CacheUnavailable);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "Could not cache the object from a working file"
+            );
+            assert!(failure.diagnostic().hints()[0].contains("free space"));
+            assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
+            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
     }
 
     /// A loopback S3 endpoint that refuses every request with `403

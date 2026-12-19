@@ -3,7 +3,7 @@
 
 use super::receive::{ReceiveObject, WorkerError};
 use super::{
-    ReceiveCacheFailureKind, ReceiveRemoteFailureKind, TransferCacheSource, TransferRoute,
+    ReceiveRemoteFailureKind, TransferCacheError, TransferCacheOperation, TransferRoute,
     diagnostic_remote,
 };
 use crate::path_policy::EffectivePathPolicy;
@@ -33,11 +33,7 @@ pub enum ReceiveError {
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
-    Cache {
-        kind: ReceiveCacheFailureKind,
-        path: GatPath,
-        source: TransferCacheSource,
-    },
+    Cache(TransferCacheError),
     HashMismatch {
         path: GatPath,
         expected: Oid,
@@ -58,9 +54,7 @@ impl ReceiveError {
     pub const fn is_remote(&self) -> bool {
         match self {
             Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
-            Self::Identity(_) | Self::Cancelled | Self::Cache { .. } | Self::TaskFailed { .. } => {
-                false
-            }
+            Self::Identity(_) | Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
         }
     }
 
@@ -83,12 +77,12 @@ impl ReceiveError {
         }
     }
 
-    pub(super) fn cache(path: &GatPath, source: CacheError) -> Self {
-        Self::Cache {
-            kind: ReceiveCacheFailureKind::classify(&source),
-            path: path.clone(),
-            source: TransferCacheSource::new(source),
-        }
+    pub(super) fn cache(
+        operation: TransferCacheOperation,
+        path: &GatPath,
+        source: CacheError,
+    ) -> Self {
+        Self::Cache(TransferCacheError::new(operation, path.clone(), source))
     }
 
     /// Classifies a receive worker's failure for `object`.
@@ -102,6 +96,7 @@ impl ReceiveError {
             oid,
             representative_path: path,
             remote,
+            ..
         } = object;
         let remote_read = |kind, source: Box<dyn Error + Send + Sync>| {
             let (remote_name, route) = diagnostic_remote(catalog, policy, remote);
@@ -125,7 +120,9 @@ impl ReceiveError {
                 ReceiveRemoteFailureKind::from_io(source.kind()),
                 Box::new(CacheError::SourceUnreadable { source }),
             ),
-            WorkerError::Cache(source) => Self::cache(path, source),
+            WorkerError::Cache(source) => {
+                Self::cache(TransferCacheOperation::StoreDownload, path, source)
+            }
             WorkerError::HashMismatch { actual } => Self::HashMismatch {
                 path: path.clone(),
                 expected: *oid,
@@ -164,9 +161,7 @@ impl std::fmt::Display for ReceiveError {
                 super::write_remote_context(f, remote_name, route.as_ref())?;
                 write!(f, " selected by `{path}`")
             }
-            Self::Cache { path, .. } => {
-                write!(f, "could not cache the received object for `{path}`")
-            }
+            Self::Cache(error) => error.fmt(f),
             Self::HashMismatch {
                 path,
                 expected,
@@ -189,7 +184,7 @@ impl Error for ReceiveError {
             Self::Cancelled | Self::HashMismatch { .. } => None,
             Self::RemoteOpen { source, .. } => Some(source),
             Self::RemoteRead { source, .. } => Some(source.as_ref()),
-            Self::Cache { source, .. } => Some(source),
+            Self::Cache(error) => Some(error),
             Self::TaskFailed { source, .. } => Some(source),
         }
     }
