@@ -516,7 +516,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "Default selection",
                 ["sync"],
-                "Materialize the current desired state."
+                "Reconcile working files with the current lock."
             ),
             example!(
                 "Directory",
@@ -526,7 +526,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "Fetch",
                 ["sync", "--fetch", "--remote", "backup"],
-                "Download the objects this sync needs but the local cache lacks, then write their files."
+                "Download any content still needed after local recovery, then write its files."
             ),
             example!(
                 "Rematerialize",
@@ -569,6 +569,11 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
                 "State",
                 ["system", "repair", "state"],
                 "Rebuild derived repository state."
+            ),
+            example!(
+                "Cache",
+                ["system", "repair", "cache"],
+                "Repair cache metadata and recover missing objects from files that match the current lock. Working files and lock entries stay unchanged."
             ),
             example!(
                 "Lock backup",

@@ -40,8 +40,8 @@ IDEs do, the hook prints a notice instead of failing the Git command. Run
     gat pull
     ```
 
-    Fetch missing objects and update working files. Use this after a branch
-    switch if the required content is not cached.
+    Recover matching content locally, fetch remaining objects and update
+    working files. Use this after a branch switch to fill the selected cache.
   </Tab>
   <Tab title="During every sync">
     ```sh
@@ -49,17 +49,18 @@ IDEs do, the hook prints a notice instead of failing the Git command. Run
     ```
 
     Allow manual and hook-triggered sync to download the objects they need
-    but the local cache lacks. A sync that needs nothing never contacts the
-    remote, and objects for files that are already up to date are not
-    downloaded: use `gat fetch` or `gat pull` to download every selected object.
+    after local recovery. A sync that needs nothing never contacts the
+    remote. Use `gat fetch` or `gat pull` to fill the cache for every
+    selected object.
     Omit `--local` and commit `gat.yaml` to share the setting with your team.
   </Tab>
-  <Tab title="Cache only">
+  <Tab title="Local only">
     ```sh
     gat sync
     ```
 
-    With the default configuration, use cached objects and report missing ones.
+    With the default configuration, reuse working files and cached objects
+    and report content that is still missing.
     Set `gat config --local sync.auto_fetch false` to override inherited fetching.
     `sync.auto_repair` can independently enable network access for repair.
   </Tab>
@@ -111,14 +112,31 @@ compares tracking metadata; it does not inspect payload edits.
 
 <Accordion title="Limits of the metadata check">
   Gat treats a file as unchanged while its size and modification time match
-  what Gat recorded. A change that keeps both goes unnoticed: two same-size
-  writes within one timestamp tick on a filesystem with coarse timestamps, or
-  a tool that restores the modification time after writing.
+  what Gat recorded. An edit that keeps both can go unnoticed. This happens
+  when two same-size writes fall within one timestamp tick or a tool restores
+  the modification time after writing.
 
-  This applies to working files and to `gat.lock` itself. `gat.lock` is the
-  more exposed, because changing a content ID never changes its size; while
-  such a change is unnoticed, every command except `gat sync --dry-run` keeps
-  using the previous lock contents.
+  When Gat reads a working file to recover an object, it checks the actual
+  bytes. If a transfer or cache repair discovers an edit this way, Gat retires
+  the stale metadata before trying another copy. This protects the edit even
+  if a validating sync starts while the transfer is still running.
+
+  Recovery can stop after finding a matching copy. When rebuilding a missing
+  object, `gat add` and `gat sync --rematerialize` check each selected copy
+  independently. Before replacing a previous version with recovered content,
+  sync and pull check the working file's bytes. This also applies if an earlier
+  add, push, pull, scoped sync or cache repair restored the object.
+  A dry run previews these checks without changing the recorded metadata.
+
+  If sync stops while validating replacements, Gat keeps recovered objects
+  and checks file contents again on the next validating sync. A scoped sync
+  can leave other paths unchecked. Run `gat sync --path .` at the repository
+  root to complete validation across the checkout.
+
+  The metadata check also applies to `gat.lock`. Changing a content ID
+  leaves the lock's size unchanged. If its modification time also stays the
+  same, every command except `gat sync --dry-run` keeps using the previous
+  lock contents.
 
   To make Gat read the file again, update its modification time, for example
   with `touch gat.lock` or `touch <file>`.
@@ -140,7 +158,13 @@ compares tracking metadata; it does not inspect payload edits.
 
 <AccordionGroup>
   <Accordion title="A required object is missing locally">
-    Run `gat pull`. If the remote also lacks the object, upload it with
+    If the entire object cache is gone, `gat sync --path .` at the repository
+    root can recover it from matching working files. If that leaves uncached
+    paths, retry with `gat sync --fetch --path .` to download the remaining
+    objects from a configured remote. To find individual gaps
+    without touching working files, run `gat system repair cache`. Use
+    `gat pull` to download remaining objects and update the checkout.
+    If the remote also lacks the object, upload it with
     `gat push` from a clone that still has the content.
 
     Check the selected remote with `gat status --remote` and review

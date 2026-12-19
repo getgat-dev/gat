@@ -3,6 +3,12 @@ paths and <Tooltip tip="A BLAKE3 hash of the file bytes. Identical content share
 See [the file lifecycle](/concepts/how-gat-works#follow-one-file-through-a-change)
 for how this becomes a shared Git version.
 
+The progress counter includes each selected file once, whether Gat reuses its
+cached content or stores new bytes. If several selected files shared a missing
+cache object, Gat checks each file's bytes so an edit to one copy gets its own
+content ID. To restore missing objects while keeping the versions in `gat.lock`,
+use `gat system repair cache`.
+
 Only `.gatignore` filters what `gat add` selects; Git's own ignore rules play no
 part. A broad `gat add .` therefore picks up secrets, dependency directories, and
 build output unless `.gatignore` lists them. `gat init` writes a starter file.
