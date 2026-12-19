@@ -130,6 +130,8 @@ impl PreparedFileRead {
         }
         #[cfg(test)]
         tests::record(|counts| counts.source_opens += 1);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::file_state::read_test_hooks::fire_before_read(&self.source);
         let source = std::fs::File::open(&self.source).map_err(Self::remote_error)?;
         #[cfg(test)]
         tests::record(|counts| counts.metadata += 1);

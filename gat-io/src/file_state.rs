@@ -222,6 +222,27 @@ pub enum IdentityCheck {
     },
 }
 
+/// What metadata alone establishes about the previously recorded content.
+/// A size change rules out that content, but a second, different target
+/// still needs a hash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatCheck {
+    Proven,
+    SizeMismatch,
+    Unknown,
+}
+
+pub(crate) const fn check_stat(
+    prior: Option<&StatProof>,
+    observed: Option<StatProof>,
+) -> StatCheck {
+    match (prior, observed) {
+        (Some(prior), Some(current)) if current.matches(prior) => StatCheck::Proven,
+        (Some(prior), Some(current)) if current.size != prior.size => StatCheck::SizeMismatch,
+        _ => StatCheck::Unknown,
+    }
+}
+
 /// Decide whether `expected_oid` is still trustworthy for `path`,
 /// implementing the target rule "hash to establish identity, stat to
 /// preserve identity, re-hash only when the preservation proof is no
@@ -255,15 +276,10 @@ pub fn check_known_oid<E>(
 where
     E: From<FileStateError>,
 {
-    if let Some(prior) = prior_proof
-        && let Some(current) = observed
-    {
-        if current.matches(prior) {
-            return Ok(IdentityCheck::Proven);
-        }
-        if current.size != prior.size {
-            return Ok(IdentityCheck::SizeMismatch);
-        }
+    match check_stat(prior_proof, observed) {
+        StatCheck::Proven => return Ok(IdentityCheck::Proven),
+        StatCheck::SizeMismatch => return Ok(IdentityCheck::SizeMismatch),
+        StatCheck::Unknown => {}
     }
     let observation = coherent_observation(path, |_| hash(path))?;
     let matches = observation.value == expected_oid;
@@ -351,6 +367,9 @@ pub mod test_support {
         STAT_PROOF_FROM_METADATA_CALLS.with(Cell::get)
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod read_test_hooks;
 
 #[cfg(test)]
 mod tests {

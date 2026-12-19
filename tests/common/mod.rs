@@ -18,13 +18,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gat_core::progress::{
     ActivityBackend, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressTask, ProgressUnit,
 };
+
+/// An edit indistinguishable from the original by size and modification time.
+pub fn edit_preserving_stat(path: &Path, bytes: &[u8]) {
+    let before = path.metadata().unwrap();
+    assert_eq!(before.len(), bytes.len() as u64);
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+}
 
 /// A `.gitignore` that holds only Gat's managed block, ignoring by `rules`:
 /// one line each. Spelled out in full to pin what Gat writes.
@@ -64,6 +76,7 @@ pub struct RecordedTask {
     pub total: Option<u64>,
     pub position: u64,
     pub activities: Vec<ProgressActivity>,
+    pub activity_positions: Vec<u64>,
     pub finished: bool,
 }
 
@@ -84,7 +97,10 @@ impl ActivityBackend for RecordingBackend {
     }
 
     fn set_activity(&self, activity: &ProgressActivity) {
-        self.state.lock().unwrap().activities.push(activity.clone());
+        let mut state = self.state.lock().unwrap();
+        let position = state.position;
+        state.activities.push(activity.clone());
+        state.activity_positions.push(position);
     }
 
     fn finish(&self) {
@@ -163,6 +179,7 @@ impl ProgressReporter for RecordingProgress {
             total: spec.total(),
             position: 0,
             activities: Vec::new(),
+            activity_positions: Vec::new(),
             finished: false,
         }));
         self.tasks.lock().unwrap().push(Arc::clone(&state));
@@ -192,28 +209,6 @@ const GAT_TEST_BIN_ENV: &str = "GAT_TEST_BIN";
 pub const HOME_ENV_VAR: &str = "USERPROFILE";
 #[cfg(not(windows))]
 pub const HOME_ENV_VAR: &str = "HOME";
-
-/// An empty fake home directory shared by every spawned-`gat` helper in
-/// this module, owned for the lifetime of the integration test process
-/// (a `static` `TempDir`, lazily created once and reused by every test
-/// thread rather than one per call). Only ever *read* by spawned `gat`
-/// processes looking for `~/.gat/gat.yaml` -- never written to by any
-/// test in this crate -- so sharing it across parallel test threads is
-/// sound: every test sees the same, permanently empty global-config
-/// directory, exactly as if the developer/CI machine's real home simply
-/// had no `~/.gat/gat.yaml` at all.
-///
-/// This is the fixture behind [`gat_with_env`]'s default isolation. Without
-/// it, a spawned `gat` would fall back to the test
-/// process's own real, ambient `$HOME`/`%USERPROFILE%`, making test
-/// behavior depend on whatever global Gat configuration happens to exist
-/// on the machine running the suite.
-fn fake_home() -> &'static Path {
-    static FAKE_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    FAKE_HOME
-        .get_or_init(|| tempfile::tempdir().expect("creating shared fake-home tempdir"))
-        .path()
-}
 
 /// Path to the `gat` binary under test: [`GAT_TEST_BIN_ENV`] if set,
 /// otherwise the binary Cargo built for this test run
@@ -248,7 +243,7 @@ pub fn path_with_gat() -> OsString {
 /// executing `gat`, whether directly (a spawned `gat`) or indirectly (a
 /// spawned `git` that can invoke `gat` through an installed hook or the
 /// semantic merge driver): the child's home directory ([`HOME_ENV_VAR`])
-/// is pointed at [`fake_home`]'s permanently empty directory, the
+/// uses the test thread's own temporary directory, the
 /// global/system git config is redirected to [`isolated_gitconfig`], any
 /// `GAT_CACHE_LOCATION` the test *process* happens to have inherited is
 /// stripped from the child rather than passed through, as are the color
@@ -267,8 +262,15 @@ pub fn isolated_child_env(cmd: &mut Command) {
         cmd.env_remove(key.environment_name());
     }
     test_support_git::isolated_git_env(cmd);
-    cmd.env(HOME_ENV_VAR, fake_home())
-        .env("PATH", path_with_gat())
+    // Even repository-local edits acquire the global configuration lock.
+    // Share a home within one test without serializing unrelated tests.
+    thread_local! {
+        static HOME: tempfile::TempDir = tempfile::tempdir().expect("creating isolated test home");
+    }
+    HOME.with(|home| {
+        cmd.env(HOME_ENV_VAR, home.path());
+    });
+    cmd.env("PATH", path_with_gat())
         .env_remove("GAT_CACHE_LOCATION")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR")
