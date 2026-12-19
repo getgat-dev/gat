@@ -272,11 +272,14 @@ pub(crate) struct CacheState {
     conn: Option<Connection>,
 }
 
-/// Per-connection pragmas, applied on every open.
+/// Each proof transaction touches at most [`TRANSACTION_CHUNK`] object IDs.
+/// Keep its statement journals in memory so scattered page updates do not
+/// create a temporary file for every batch. The database journal is separate.
 fn configure(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
          PRAGMA synchronous = FULL;
+         PRAGMA temp_store = MEMORY;
          PRAGMA foreign_keys = ON;
          PRAGMA trusted_schema = OFF;"
     ))
@@ -1442,12 +1445,19 @@ mod tests {
     }
 
     #[test]
-    fn wal_connections_relax_fsync_and_map_the_file_while_other_journals_do_neither() {
+    fn proof_connection_settings_in_wal_and_rollback_modes() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         fs::create_dir_all(&objects_dir).unwrap();
         let tuning = |state: &CacheState| -> (String, i64, i64) {
             let conn = state.conn.as_ref().unwrap();
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                temp_store, 2,
+                "bounded proof updates use memory for scratch space"
+            );
             (
                 conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
                     .unwrap(),
@@ -1485,6 +1495,41 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
         Oid::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_rejected_upsert_rolls_back_removals_in_the_same_proof_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = CacheState::open_for_test(dir.path());
+        let previous = oid_from_index(0);
+        let next = oid_from_index(1);
+        let proof = StatProof::for_test(7, 7, 0);
+        state
+            .apply_many(&[CachePublication::upsert(previous, proof)])
+            .unwrap();
+        let conn = state.conn.as_ref().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON objects
+             BEGIN SELECT RAISE(ABORT, 'rejected proof'); END;",
+        )
+        .unwrap();
+
+        let result = state.apply_many(&[
+            CachePublication::remove(previous),
+            CachePublication::upsert(next, proof),
+        ]);
+        assert!(matches!(
+            result,
+            Err(CacheStateError::QueryFailed {
+                operation: "upserting cache proofs",
+                ..
+            })
+        ));
+        drop(state);
+
+        let reopened = CacheState::open_for_test(dir.path());
+        assert_eq!(reopened.lookup(&previous).unwrap(), Some(proof));
+        assert_eq!(reopened.lookup(&next).unwrap(), None);
     }
 
     #[test]
