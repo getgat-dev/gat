@@ -264,13 +264,8 @@ fn remote_status_progress_reports_selection_resolution_and_remote_checks() {
     assert_eq!(progress.max_active_tasks(), 1);
 }
 
-/// `missing_from_remote` increments
-/// the shared `RemoteStatus` handle exactly once per object it
-/// actually checks, so the task's final position must equal the
-/// exact number of unique objects checked -- never doubled by an
-/// additional batch-sized increment. Repeated across several tiny
-/// in-flight limits so no limit can hide an accidental double-count that
-/// only a production-sized limit would happen to mask.
+/// With distinct objects the path and check counts agree. Exercise tiny
+/// limits so no batch boundary can hide an extra progress increment.
 #[test]
 fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     use gat_engine::ExecutionLimits;

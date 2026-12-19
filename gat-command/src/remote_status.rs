@@ -4,11 +4,12 @@ use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
 use gat_core::name::{RemoteName, RouteName};
+use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishObject, RemoteCatalogError,
+    DesiredOperation, HistoryError, ObjectDemand, PublishObject, RemoteCatalogError, RemoteId,
     RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
@@ -30,6 +31,26 @@ pub struct RemoteStatusOutcome {
     pub checked: usize,
     pub missing: Vec<MissingRemoteObject>,
     pub shallow: bool,
+}
+
+#[derive(Default)]
+struct PendingCopies {
+    missing: Vec<PublishObject>,
+    mount_only: HashSet<(RemoteId, Oid)>,
+}
+
+impl PendingCopies {
+    // Checks complete in selection order. A later path may still change
+    // the mount requirement for a missing object, never for a present one.
+    fn retire(&mut self) -> impl FnMut(PublishObject, bool) {
+        |copy, present| {
+            if present {
+                self.mount_only.remove(&(copy.remote.id(), copy.oid));
+            } else {
+                self.missing.push(copy);
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,8 +99,7 @@ pub fn remote_status(
 /// the crate.
 ///
 /// # Panics
-/// Only if a failed check admits another object or an unregistered copy
-/// retires. Each copy is registered before its sole presence check.
+/// Only if a failed check admits another object.
 pub fn remote_status_with_desired_operation(
     desired: &mut DesiredOperation<'_>,
     request: TransferRequest,
@@ -90,9 +110,10 @@ pub fn remote_status_with_desired_operation(
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), operation.config())?;
     let repo = operation.repo();
+    let unit = request.progress_unit(ProgressUnit::Entries);
     let checking = progress.begin(ProgressSpec::items(
         ProgressOperation::RemoteStatus,
-        ProgressUnit::Entries,
+        unit,
         None,
     ));
     let task = checking.handle();
@@ -116,14 +137,7 @@ pub fn remote_status_with_desired_operation(
         &selection,
     );
     let mut checked = 0;
-    let mut mount_only = HashSet::new();
-    // Obligations retire in selection order, so `missing` is ordered.
-    let mut absent = Vec::new();
-    let mut retired = |obligation: PublishObject, present: bool| {
-        if !present {
-            absent.push(obligation);
-        }
-    };
+    let mut pending = PendingCopies::default();
     let mut visit = |object: SelectedObject| -> Result<(), RemoteStatusError> {
         let remote = routes.resolve::<RemoteStatusError>(
             routing.policy,
@@ -142,17 +156,23 @@ pub fn remote_status_with_desired_operation(
                 .map(|route| Some(route.id()))
         })? {
             if !excluded {
-                mount_only.remove(&key);
+                pending.mount_only.remove(&key);
+            }
+            if unit == ProgressUnit::Files {
+                check
+                    .as_mut()
+                    .expect("a failed check ends the walk")
+                    .share_path(object.oid, remote.id());
             }
             return Ok(());
         }
         checked += 1;
         if excluded {
-            mount_only.insert(key);
+            pending.mount_only.insert(key);
         }
         let admitting = check.take().expect("a failed check ends the walk");
         let copy = PublishObject::new(object.oid, object.representative_path, remote);
-        check = Some(admitting.check(copy, &mut retired)?);
+        check = Some(admitting.check(copy, &mut pending.retire())?);
         Ok(())
     };
 
@@ -165,7 +185,9 @@ pub fn remote_status_with_desired_operation(
     // started checks even when the walk failed: an earlier object's check
     // failure takes precedence over a later walk failure.
     // Progress ends on every path once the pipeline drained.
-    let finished = check.map(|check| check.finish(&mut retired)).transpose();
+    let finished = check
+        .map(|check| check.finish(&mut pending.retire()))
+        .transpose();
     checking.finish();
     finished?;
     let shallow = walked?;
@@ -173,11 +195,12 @@ pub fn remote_status_with_desired_operation(
     let operation = transfers.operation();
     let catalog = operation.remotes_catalog();
     let policy = operation.policy();
-    let missing = absent
+    let missing = pending
+        .missing
         .into_iter()
         .map(|copy| {
             Ok(MissingRemoteObject {
-                requires_mount_scope: mount_only.contains(&(copy.remote.id(), copy.oid)),
+                requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
                 object: SelectedObject {
                     oid: copy.oid,
                     representative_path: copy.representative_path,

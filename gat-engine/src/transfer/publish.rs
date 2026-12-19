@@ -134,9 +134,7 @@ impl<'op> Publisher<'op> {
 
     /// A duplicate path shares only its own destination's transfer.
     pub fn share_path(&mut self, oid: Oid, destination: RemoteId) {
-        self.0.state.in_flight.share(&self.0.progress, |object| {
-            object.oid == oid && object.remote.id() == destination
-        });
+        self.0.share_path(oid, destination);
     }
 
     /// Admits `obligation`, returning the publisher once fewer than the
@@ -181,6 +179,11 @@ impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
     #[must_use]
     pub const fn routing(&self) -> Routing<'op> {
         self.0.services.routing()
+    }
+
+    /// Credit another selected file when its destination check succeeds.
+    pub fn share_path(&mut self, oid: Oid, destination: RemoteId) {
+        self.0.share_path(oid, destination);
     }
 
     /// Admits `obligation`; `retired` receives `(obligation, present)` in
@@ -759,6 +762,12 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             worktree: None,
             progress,
         }
+    }
+
+    fn share_path(&mut self, oid: Oid, destination: RemoteId) {
+        self.state.in_flight.share(&self.progress, |object| {
+            object.oid() == oid && object.resolved_remote().id() == destination
+        });
     }
 
     fn admit(

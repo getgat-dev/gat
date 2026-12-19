@@ -129,11 +129,7 @@ pub fn fetch_with_desired_operation(
     let history = request.history.as_ref();
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
-        if history.is_some() {
-            ProgressUnit::Objects
-        } else {
-            ProgressUnit::Files
-        },
+        request.progress_unit(ProgressUnit::Objects),
         None,
     ));
     let fetched = fetch_selected(

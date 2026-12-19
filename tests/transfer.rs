@@ -1964,15 +1964,23 @@ fn shared_remote_copies_can_be_pushed_via_non_mount_paths() {
 
     for history in [None, Some(rev_history_selection("HEAD"))] {
         let before = gat_engine::test_support::transfer_admissions();
+        let progress = RecordingProgress::new();
+        let (unit, position) = if history.is_some() {
+            (gat_core::progress::ProgressUnit::Entries, 2)
+        } else {
+            (gat_core::progress::ProgressUnit::Files, 4)
+        };
         let status = gat_command::remote_status(
             &repo,
             gat_command::TransferRequest {
                 history,
                 ..Default::default()
             },
-            &NoopProgress,
+            &progress,
         )
         .unwrap();
+        let task = progress.only(ProgressOperation::RemoteStatus);
+        assert_eq!((task.unit, task.position), (Some(unit), position));
         assert_eq!(gat_engine::test_support::transfer_admissions() - before, 2);
         assert_eq!(status.checked, 2);
         assert_eq!(status.missing.len(), 2);

@@ -164,11 +164,7 @@ pub fn push_with_desired_operation(
     // A cache skip can repeat only if the object needs multiple copies.
     let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
-    let unit = if request.history.is_some() {
-        ProgressUnit::Entries
-    } else {
-        ProgressUnit::Files
-    };
+    let unit = request.progress_unit(ProgressUnit::Entries);
     let pushing = progress.begin(ProgressSpec::items(ProgressOperation::Pushing, unit, None));
     let task = pushing.handle();
     task.set_activity(ProgressActivity::selection_or_state(
