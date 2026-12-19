@@ -256,6 +256,11 @@ impl ActivityBackend for TerminalTask {
     }
 
     fn finish(&self) {
+        // A whole batch can complete between ticks. Flush its credits
+        // once on the coordinator without making workers redraw the bar.
+        if self.finished.load(Ordering::Relaxed) != 0 && !self.bar.is_finished() {
+            self.bar.force_draw();
+        }
         self.bar.finish_and_clear();
     }
 }
@@ -372,6 +377,7 @@ mod test_support {
     #[derive(Clone)]
     pub struct FakeTerminal {
         parser: Arc<Mutex<vt100::Parser>>,
+        last_write: Arc<Mutex<String>>,
     }
 
     impl std::fmt::Debug for FakeTerminal {
@@ -390,7 +396,12 @@ mod test_support {
         pub(crate) fn new(width: u16) -> Self {
             Self {
                 parser: Arc::new(Mutex::new(vt100::Parser::new(ROWS, columns(width), 0))),
+                last_write: Arc::default(),
             }
+        }
+
+        pub(super) fn last_write(&self) -> String {
+            self.last_write.lock().unwrap().clone()
         }
 
         /// Resize the live terminal in place -- the fake terminal's
@@ -505,6 +516,9 @@ mod test_support {
         }
 
         fn write_str(&self, s: &str) -> std::io::Result<()> {
+            if !s.trim().is_empty() {
+                s.clone_into(&mut self.last_write.lock().unwrap());
+            }
             self.parser.lock().unwrap().process(s.as_bytes());
             Ok(())
         }
@@ -700,6 +714,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_transfer_finishing_between_ticks_displays_the_final_file_count_before_clearing() {
+        let spec = ProgressSpec::items(ProgressOperation::Fetching, ProgressUnit::Files, None);
+        let (task, term) = draw_frame(spec, anstyle::Style::new(), 0);
+        task.inc(1);
+        task.inc(999);
+        task.finish();
+        assert!(term.last_write().contains("1000 files · fetching"));
+        assert!(term.lines().is_empty());
     }
 
     #[test]
