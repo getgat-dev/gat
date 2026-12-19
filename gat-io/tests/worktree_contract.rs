@@ -12,6 +12,10 @@ fn path(value: &str) -> GatPath {
 
 const fn assert_copy<T: Copy>() {}
 
+fn validation(cache: &gat_io::CacheClient, mode: RecoveryMode) -> WorktreeValidation<'_> {
+    WorktreeValidation::begin(cache, None, mode, false).unwrap()
+}
+
 fn desired(name: &str, content: &[u8]) -> Entry {
     Entry {
         path: path(name),
@@ -37,14 +41,12 @@ fn guarded_publication_preserves_edits_after_the_last_validation() {
         if existing {
             std::fs::write(&dest, content).unwrap();
         }
-        let mut batch = worktree.source().verify_files(
-            &client,
+        let mut batch = validation(&client, RecoveryMode::Publish).verify_files(
+            &worktree.source(),
             &[WorktreeCheck::Desired {
                 entry: &entry,
                 prior: None,
             }],
-            RecoveryMode::Publish,
-            &mut WorktreeValidation::default(),
             || {},
         );
         let guard = batch.files.pop().unwrap().unwrap().guard();
@@ -69,14 +71,12 @@ fn guarded_retirement_leaves_an_already_vacated_leaf_alone() {
     let entry = desired("file", b"managed");
     let dest = temp.path().join("file");
     std::fs::write(&dest, b"managed").unwrap();
-    let mut batch = worktree.source().verify_files(
-        &client,
+    let mut batch = validation(&client, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Desired {
             entry: &entry,
             prior: None,
         }],
-        RecoveryMode::Preview,
-        &mut WorktreeValidation::default(),
         || {},
     );
     let guard = batch.files.pop().unwrap().unwrap().guard();
@@ -118,14 +118,12 @@ fn equivalent_cache_locations_preserve_managed_links_and_their_guards() {
         .try_into()
         .unwrap();
     let client = layout.resolve_cache_root(Some(&location)).open_client();
-    let mut batch = worktree.source().verify_files(
-        &client,
+    let mut batch = validation(&client, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Desired {
             entry: &entry,
             prior: None,
         }],
-        RecoveryMode::Preview,
-        &mut WorktreeValidation::default(),
         || {},
     );
     let status = batch.files.pop().unwrap().unwrap();
@@ -165,11 +163,9 @@ fn retirement_checks_the_exact_link_target_again_before_unlinking() {
         .unwrap()
         .pop()
         .unwrap();
-    let mut batch = worktree.source().verify_files(
-        &client,
+    let mut batch = validation(&client, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Removed(&row)],
-        RecoveryMode::Publish,
-        &mut WorktreeValidation::default(),
         || {},
     );
     let status = batch.files.pop().unwrap().unwrap();
@@ -219,17 +215,11 @@ fn recovery_observations_do_not_adopt_a_subsequently_edited_source() {
         std::fs::write(&dest, b"edited").unwrap();
         let mut batch = match mode {
             RecoveryMode::Preview => {
-                sources.preview_files(&client, &checks, &mut WorktreeValidation::default(), || {})
+                sources.preview_files(&checks, &mut validation(&client, mode), || {})
             }
             RecoveryMode::Publish | RecoveryMode::PrepareCheckout => {
                 assert!(client.prepare_checkout(sources).is_empty());
-                worktree.source().verify_files(
-                    &client,
-                    &checks,
-                    mode,
-                    &mut WorktreeValidation::default(),
-                    || {},
-                )
+                validation(&client, mode).verify_files(&worktree.source(), &checks, || {})
             }
         };
         let status = batch.files.pop().unwrap().unwrap();
@@ -266,17 +256,11 @@ fn a_recovery_mismatch_expires_when_the_working_file_changes() {
         }];
         let batch = match mode {
             RecoveryMode::Preview => {
-                sources.preview_files(&client, &checks, &mut WorktreeValidation::default(), || {})
+                sources.preview_files(&checks, &mut validation(&client, mode), || {})
             }
             RecoveryMode::Publish | RecoveryMode::PrepareCheckout => {
                 assert!(client.prepare_checkout(sources).is_empty());
-                worktree.source().verify_files(
-                    &client,
-                    &checks,
-                    mode,
-                    &mut WorktreeValidation::default(),
-                    || {},
-                )
+                validation(&client, mode).verify_files(&worktree.source(), &checks, || {})
             }
         };
         assert!(batch.recovered.contains(&entry.oid));
@@ -310,14 +294,12 @@ fn preview_proofs_cannot_substitute_for_publication_in_a_later_pass() {
     assert!(matches!(recovered.as_slice(), [Ok(true)]));
     assert!(!cache.presence().contains(&entry.oid));
 
-    let applied = worktree.source().verify_files(
-        &client,
+    let applied = validation(&client, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Desired {
             entry: &entry,
             prior: None,
         }],
-        RecoveryMode::Publish,
-        &mut WorktreeValidation::default(),
         || {},
     );
     assert!(applied.recovered.contains(&entry.oid));
@@ -335,14 +317,12 @@ fn a_prior_proof_cannot_authorize_another_path_with_the_same_size_and_mtime() {
     let b = desired("b", b"good");
     let file = temp.path().join("a");
     std::fs::write(&file, b"good").unwrap();
-    let mut batch = worktree.source().verify_files(
-        &cache,
+    let mut batch = validation(&cache, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Desired {
             entry: &a,
             prior: None,
         }],
-        RecoveryMode::Publish,
-        &mut WorktreeValidation::default(),
         || {},
     );
     let change = batch
@@ -367,14 +347,12 @@ fn a_prior_proof_cannot_authorize_another_path_with_the_same_size_and_mtime() {
         .set_modified(std::fs::metadata(file).unwrap().modified().unwrap())
         .unwrap();
 
-    let batch = worktree.source().verify_files(
-        &cache,
+    let batch = validation(&cache, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
         &[WorktreeCheck::Desired {
             entry: &b,
             prior: Some(&row),
         }],
-        RecoveryMode::Preview,
-        &mut WorktreeValidation::default(),
         || panic!("a different path cannot prove a match"),
     );
     let status = batch.files.into_iter().next().unwrap().unwrap();
@@ -397,8 +375,8 @@ fn a_mismatching_first_source_does_not_prevent_recovery_from_a_sibling() {
         .build()
         .unwrap();
     let batch = worker.install(|| {
-        layout.worktree_client().source().verify_files(
-            &root.open_client(),
+        validation(&root.open_client(), RecoveryMode::Publish).verify_files(
+            &layout.worktree_client().source(),
             &[
                 WorktreeCheck::Desired {
                     entry: &edited,
@@ -409,8 +387,6 @@ fn a_mismatching_first_source_does_not_prevent_recovery_from_a_sibling() {
                     prior: None,
                 },
             ],
-            RecoveryMode::Publish,
-            &mut WorktreeValidation::default(),
             || {},
         )
     });
@@ -448,11 +424,9 @@ fn only_one_shared_copy_needs_staging_while_the_others_are_hashed() {
         .collect();
     let (batch, hashes) = gat_io::with_exclusive_hash_file_call_count(|| {
         let client = layout.resolve_cache_root(None).open_client();
-        let batch = layout.worktree_client().source().verify_files(
-            &client,
+        let batch = validation(&client, RecoveryMode::Publish).verify_files(
+            &layout.worktree_client().source(),
             &checks,
-            RecoveryMode::Publish,
-            &mut WorktreeValidation::default(),
             || {},
         );
         (batch, gat_io::hash_file_call_count())

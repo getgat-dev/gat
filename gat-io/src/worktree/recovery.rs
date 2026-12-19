@@ -866,7 +866,6 @@ impl<'a> RecoverySources<'a> {
     #[must_use]
     pub fn preview_files(
         &mut self,
-        cache: &CacheClient,
         checks: &[WorktreeCheck<'_>],
         validation: &mut WorktreeValidation<'_>,
         on_match: impl Fn() + Sync,
@@ -876,11 +875,9 @@ impl<'a> RecoverySources<'a> {
             .observations
             .as_mut()
             .map_or_else(Vec::new, |proofs| proofs.take(root, checks));
-        let batch = self.source.verify_window(
-            cache,
+        let batch = validation.verify_window(
+            &self.source,
             checks,
-            RecoveryMode::Preview,
-            validation,
             super::verification::WindowProofs {
                 files: prior,
                 preview: Some(&self.preview),
@@ -1546,11 +1543,9 @@ mod tests {
                         assert!(matches!(results.as_slice(), [Ok(true)]));
                     } else {
                         let checks = [WorktreeCheck::Desired { entry, prior: None }];
-                        let batch = source.verify_files(
-                            &cache,
+                        let batch = WorktreeValidation::rebuild(&cache).verify_files(
+                            &source,
                             &checks,
-                            RecoveryMode::Publish,
-                            &mut WorktreeValidation::rebuild(),
                             || {},
                         );
                         assert_eq!(batch.recovered.contains(&oid), entry.path.as_str() == "c");

@@ -1937,16 +1937,16 @@ mod tests {
                 path: path(absent),
                 oid,
             };
-            let mut batch = WorktreeClient::new(root.path()).source().verify_files(
-                &crate::CacheClient::open(cache.path().into()),
-                &[WorktreeCheck::Desired {
-                    entry: &entry,
-                    prior: None,
-                }],
-                RecoveryMode::Preview,
-                &mut WorktreeValidation::default(),
-                || {},
-            );
+            let mut batch =
+                WorktreeValidation::trusted(&crate::CacheClient::open(cache.path().into()))
+                    .verify_files(
+                        &WorktreeClient::new(root.path()).source(),
+                        &[WorktreeCheck::Desired {
+                            entry: &entry,
+                            prior: None,
+                        }],
+                        || {},
+                    );
             let status = batch.files.pop().unwrap().unwrap();
             assert_eq!(status.kind(), WorktreeStatusKind::Absent, "{absent}");
         }
@@ -1965,16 +1965,15 @@ mod tests {
         std::fs::write(&file, bytes).unwrap();
         let proof = observe_regular_file_no_follow(&file).unwrap();
         let prior = crate::MaterializedRow::from_entry(entry.clone(), Some(proof));
-        let mut batch = WorktreeClient::new(root.path()).source().verify_files(
-            &crate::CacheClient::open(cache.path().into()),
-            &[WorktreeCheck::Desired {
-                entry: &entry,
-                prior: Some(&prior),
-            }],
-            RecoveryMode::Publish,
-            &mut WorktreeValidation::rebuild(),
-            || {},
-        );
+        let mut batch = WorktreeValidation::rebuild(&crate::CacheClient::open(cache.path().into()))
+            .verify_files(
+                &WorktreeClient::new(root.path()).source(),
+                &[WorktreeCheck::Desired {
+                    entry: &entry,
+                    prior: Some(&prior),
+                }],
+                || {},
+            );
         assert_eq!(batch.recovered, HashSet::from([entry.oid]));
         let status = batch.files.pop().unwrap().unwrap();
         assert_eq!(status.kind(), WorktreeStatusKind::Matches);

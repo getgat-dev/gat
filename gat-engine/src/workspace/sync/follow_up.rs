@@ -503,16 +503,16 @@ mod tests {
         let mut store = StateStore::open(repo.layout()).unwrap();
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let prior = store.materialized_rows_for([&warm.path]).unwrap();
-        let batch = repo.recovery_source().verify_files(
-            &cache,
-            &[gat_io::WorktreeCheck::Desired {
-                entry: &warm,
-                prior: Some(&prior[0]),
-            }],
-            RecoveryMode::Publish,
-            &mut gat_io::WorktreeValidation::default(),
-            || {},
-        );
+        let batch = gat_io::WorktreeValidation::begin(&cache, None, RecoveryMode::Publish, false)
+            .unwrap()
+            .verify_files(
+                &repo.recovery_source(),
+                &[gat_io::WorktreeCheck::Desired {
+                    entry: &warm,
+                    prior: Some(&prior[0]),
+                }],
+                || {},
+            );
         assert!(batch.files[0].is_ok());
         assert!(cache.may_have_working_copy(&warm.oid));
         let local = LocalRecovery::default();

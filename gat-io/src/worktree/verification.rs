@@ -84,8 +84,9 @@ pub enum RecoveryMode {
 /// Validation scope for one ordered pass, shared by all of its windows.
 /// A normal cache rebuild needs one source per object. Before replacing
 /// working files, each copy of a reconstructed object must prove its bytes.
-#[derive(Default)]
 pub struct WorktreeValidation<'a> {
+    cache: &'a CacheClient,
+    mode: RecoveryMode,
     policy: ProofPolicy,
     checkpoint: Option<RecoveryCheckpoint<'a>>,
     // Keep the worker allocation for the pass. A full window can be large
@@ -101,7 +102,6 @@ struct CacheWindow {
 
 struct RecoveryCheckpoint<'a> {
     store: &'a StateStore,
-    prepared: Option<&'a CacheClient>,
     targets: ReplacementTargets,
 }
 
@@ -156,14 +156,34 @@ impl ProofPolicy {
 }
 
 impl<'a> WorktreeValidation<'a> {
-    #[cfg(test)]
-    pub(crate) fn rebuild() -> Self {
+    /// A trusted ledger needs only the pending cache checks. It has no
+    /// working-file recovery or checkpoint to discharge.
+    #[must_use]
+    pub fn trusted(cache: &'a CacheClient) -> Self {
         Self {
+            cache,
+            mode: RecoveryMode::Preview,
+            policy: ProofPolicy::default(),
+            checkpoint: None,
+            results: Vec::new(),
+            window: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn cache(&self) -> &'a CacheClient {
+        self.cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild(cache: &'a CacheClient) -> Self {
+        Self {
+            mode: RecoveryMode::Publish,
             policy: ProofPolicy {
                 pending: PendingRecovery::Cache,
                 ..ProofPolicy::default()
             },
-            ..Self::default()
+            ..Self::trusted(cache)
         }
     }
 
@@ -198,7 +218,6 @@ impl<'a> WorktreeValidation<'a> {
                 store.set_pending_recovery(PendingRecovery::Files)?;
                 Some(RecoveryCheckpoint {
                     store,
-                    prepared: (mode == RecoveryMode::PrepareCheckout).then_some(cache),
                     targets: ReplacementTargets::default(),
                 })
             } else {
@@ -213,9 +232,10 @@ impl<'a> WorktreeValidation<'a> {
             rematerialize,
         };
         Ok(Self {
+            mode,
             policy,
             checkpoint,
-            ..Self::default()
+            ..Self::trusted(cache)
         })
     }
 
@@ -224,9 +244,9 @@ impl<'a> WorktreeValidation<'a> {
     /// Only a positive regular-file observation can survive that transition.
     pub fn verify_cache(
         &mut self,
-        cache: &CacheClient,
         oids: &[Oid],
     ) -> std::result::Result<Vec<ObjectVerification>, crate::CacheError> {
+        let cache = self.cache;
         let window = self
             .window
             .as_ref()
@@ -270,8 +290,8 @@ impl<'a> WorktreeValidation<'a> {
             checkpoint.store.set_pending_recovery(resume)?;
             // Preparation already checked each selected copy. Keep the
             // per-file observations for checkout without forcing a reread.
-            if let Some(cache) = checkpoint.prepared {
-                cache.published.take();
+            if self.mode == RecoveryMode::PrepareCheckout {
+                self.cache.published.take();
             }
         }
         Ok(())
@@ -558,9 +578,9 @@ impl WorktreeValidation<'_> {
     pub fn verify_removal(
         &self,
         source: &WorktreeSource,
-        cache: &CacheClient,
         prior: &MaterializedRow,
     ) -> Result<WorktreeFileStatus> {
+        let cache = self.cache;
         let checks = [WorktreeCheck::Removed(prior)];
         let rejected = cache.rejected_staging.borrow();
         let published = cache.published.borrow();
@@ -582,9 +602,7 @@ impl WorktreeValidation<'_> {
         )?;
         Ok(file)
     }
-}
 
-impl WorktreeSource {
     /// Check one bounded window in parallel. The calling thread owns the
     /// proof connection and records all successful publications together.
     /// Mutating passes run under the repository mutation lock.
@@ -592,36 +610,44 @@ impl WorktreeSource {
     /// The caller resolves the remaining paths after batch cache verification.
     #[must_use]
     pub fn verify_files(
-        &self,
-        cache: &CacheClient,
+        &mut self,
+        source: &WorktreeSource,
         checks: &[WorktreeCheck<'_>],
-        mode: RecoveryMode,
-        validation: &mut WorktreeValidation<'_>,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
         let proofs = WindowProofs {
-            files: cache.worktree_proofs.borrow_mut().take(&self.root, checks),
+            files: self
+                .cache
+                .worktree_proofs
+                .borrow_mut()
+                .take(&source.root, checks),
             preview: None,
         };
-        self.verify_window(cache, checks, mode, validation, proofs, on_match)
+        self.verify_window(source, checks, proofs, on_match)
     }
 
     pub(super) fn verify_window(
-        &self,
-        cache: &CacheClient,
+        &mut self,
+        source: &WorktreeSource,
         checks: &[WorktreeCheck<'_>],
-        mode: RecoveryMode,
-        validation: &mut WorktreeValidation<'_>,
         proofs: WindowProofs<'_>,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_status_probes(checks.len());
 
+        let cache = self.cache;
+        // A lock preview can only simulate publication, even if its
+        // caller holds a validation session with write access.
+        let mode = if proofs.preview.is_some() {
+            RecoveryMode::Preview
+        } else {
+            self.mode
+        };
         let mut rejected = cache.rejected_staging.borrow_mut();
         let published = cache.published.borrow();
         let recovery = Recovery::new(
-            self,
+            source,
             cache,
             mode,
             checks,
@@ -629,12 +655,12 @@ impl WorktreeSource {
             &published,
             &rejected,
         );
-        let siblings = validation.policy.sibling_checks(checks);
+        let siblings = self.policy.sibling_checks(checks);
         let objects = cache.objects_dir();
         let verify = |index: usize| -> VerificationResult {
             let check = checks[index];
             let proof = proofs.files.get(index).copied().flatten();
-            let result = check.verify(&siblings, objects, &recovery, &validation.policy, proof)?;
+            let result = check.verify(&siblings, objects, &recovery, &self.policy, proof)?;
             if matches!(check, WorktreeCheck::Desired { .. })
                 && result.0.kind() == WorktreeStatusKind::Matches
             {
@@ -645,13 +671,13 @@ impl WorktreeSource {
         (0..checks.len())
             .into_par_iter()
             .map(verify)
-            .collect_into_vec(&mut validation.results);
+            .collect_into_vec(&mut self.results);
 
         let mut publications = WindowPublications::default();
         let mut matches = cache.matches.borrow_mut();
         let mut retained =
             (mode == RecoveryMode::PrepareCheckout).then(|| cache.worktree_proofs.borrow_mut());
-        let files = validation
+        let files = self
             .results
             .drain(..)
             .enumerate()
@@ -666,7 +692,7 @@ impl WorktreeSource {
                 }
                 if let CheckedRead::Observed(read) = read {
                     if let Some(proofs) = &mut retained {
-                        checks[index].remember(proofs, &self.root, &read);
+                        checks[index].remember(proofs, &source.root, &read);
                     }
                     if let Some(publication) = read.publication {
                         publications.push(index, publication);
@@ -688,13 +714,13 @@ impl WorktreeSource {
             .collect();
         let objects = recovery.objects.into_inner();
         drop(published);
-        let mut batch = publications.finish(&self.root, cache, files);
-        if let Some(checkpoint) = &mut validation.checkpoint {
+        let mut batch = publications.finish(&source.root, cache, files);
+        if let Some(checkpoint) = &mut self.checkpoint {
             for oid in &batch.recovered {
                 checkpoint.targets.insert(oid);
             }
         }
-        validation.window = objects.map(|mut objects| {
+        self.window = objects.map(|mut objects| {
             for (&oid, object) in &mut objects {
                 let stage = std::mem::take(
                     object
@@ -1526,13 +1552,8 @@ mod tests {
                 let mut validation =
                     WorktreeValidation::begin(&cache, None, RecoveryMode::Preview, rematerialize)
                         .unwrap();
-                let batch = layout.worktree_client().source().verify_files(
-                    &cache,
-                    &checks,
-                    RecoveryMode::Preview,
-                    &mut validation,
-                    || {},
-                );
+                let batch =
+                    validation.verify_files(&layout.worktree_client().source(), &checks, || {});
                 assert_eq!(
                     batch.files[0].as_ref().unwrap().kind(),
                     WorktreeStatusKind::MatchesPrior
@@ -1548,10 +1569,7 @@ mod tests {
                 } else {
                     ObjectVerification::Valid
                 };
-                assert_eq!(
-                    validation.verify_cache(&cache, &[object.oid]).unwrap(),
-                    [expected]
-                );
+                assert_eq!(validation.verify_cache(&[object.oid]).unwrap(), [expected]);
                 assert_eq!(
                     cache.object(&object.oid).verified_size(),
                     (!rematerialize && !stale).then_some(3)
@@ -1576,19 +1594,17 @@ mod tests {
             std::fs::write(tmp.path().join("file"), b"bytes").unwrap();
             let mut validation =
                 WorktreeValidation::begin(&client, None, RecoveryMode::Preview, true).unwrap();
-            let batch = layout.worktree_client().source().verify_files(
-                &client,
+            let batch = validation.verify_files(
+                &layout.worktree_client().source(),
                 &[WorktreeCheck::Desired {
                     entry: &entry,
                     prior: None,
                 }],
-                RecoveryMode::Preview,
-                &mut validation,
                 || {},
             );
             assert!(batch.files[0].is_ok());
             assert_eq!(
-                validation.verify_cache(&client, &[entry.oid]).unwrap(),
+                validation.verify_cache(&[entry.oid]).unwrap(),
                 [ObjectVerification::Valid]
             );
 
@@ -1596,16 +1612,17 @@ mod tests {
             // client or an invalidated ticket must inspect the leaf anew.
             root.make_object_writable_for_test(&entry.oid).unwrap();
             std::fs::remove_file(root.object_path_for_test(&entry.oid)).unwrap();
-            let next;
-            let cache = if foreign {
-                next = root.open_client();
-                &next
+            let next = root.open_client();
+            let mut other = WorktreeValidation::trusted(&next);
+            let pass = if foreign {
+                other.window = validation.window.take();
+                &mut other
             } else {
                 client.remove_proofs(&[Oid::from_bytes([7; 32])]).unwrap();
-                &client
+                &mut validation
             };
             assert_eq!(
-                validation.verify_cache(cache, &[entry.oid]).unwrap(),
+                pass.verify_cache(&[entry.oid]).unwrap(),
                 [ObjectVerification::Missing]
             );
         }
@@ -1629,26 +1646,14 @@ mod tests {
         std::fs::write(tmp.path().join("a"), b"old").unwrap();
         std::fs::write(tmp.path().join("c"), b"new").unwrap();
 
-        let mut pass = WorktreeValidation::rebuild();
-        let first = source.verify_files(
-            &cache,
-            &checks[..2],
-            RecoveryMode::Publish,
-            &mut pass,
-            || {},
-        );
+        let mut pass = WorktreeValidation::rebuild(&cache);
+        let first = pass.verify_files(&source, &checks[..2], || {});
         assert_eq!(first.recovered, HashSet::from([oid]));
         assert!(pass.results.is_empty());
         assert!(pass.results.capacity() >= 2);
         let storage = pass.results.as_ptr();
 
-        let last = source.verify_files(
-            &cache,
-            &checks[2..],
-            RecoveryMode::Publish,
-            &mut pass,
-            || {},
-        );
+        let last = pass.verify_files(&source, &checks[2..], || {});
         assert!(pass.results.is_empty());
         assert_eq!(pass.results.as_ptr(), storage);
         assert!(last.recovered.is_empty());

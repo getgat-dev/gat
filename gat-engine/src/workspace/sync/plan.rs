@@ -208,7 +208,6 @@ fn retirement(path: GatPath, file: &WorktreeFileStatus, force: bool) -> SyncActi
 /// [`merge_desired_with_prior`] never retains a whole-operation
 /// `Vec<SyncAction>` merely so a later phase can apply or collect it.
 struct MergeBuffer<'a> {
-    cache: &'a CacheClient,
     /// Buffered rows, resolved or pending, that trigger a flush. A run of
     /// cache-free rows (such as many `Remove`s) never reaches
     /// [`gat_io::VERIFY_WINDOW`]'s OID trigger, so this bounds the buffer
@@ -229,13 +228,11 @@ struct MergeBuffer<'a> {
 
 impl<'a> MergeBuffer<'a> {
     fn new(
-        cache: &'a CacheClient,
         merge_window: NonZeroUsize,
         target: &'a mut PlanTarget<'_>,
         validation: WorktreeValidation<'a>,
     ) -> Self {
         Self {
-            cache,
             merge_window,
             target: PlanTarget {
                 force: target.force,
@@ -267,9 +264,9 @@ impl<'a> MergeBuffer<'a> {
                 policy.rematerialize(),
             )?
         } else {
-            WorktreeValidation::default()
+            WorktreeValidation::trusted(cache)
         };
-        let mut buffer = Self::new(cache, merge_window, target, validation);
+        let mut buffer = Self::new(merge_window, target, validation);
         buffer.checkout = checkout;
         Ok(buffer)
     }
@@ -298,9 +295,9 @@ impl<'a> MergeBuffer<'a> {
                 continue;
             }
 
-            let file =
-                self.validation
-                    .verify_removal(&repo.recovery_source(), self.cache, &prior)?;
+            let file = self
+                .validation
+                .verify_removal(&repo.recovery_source(), &prior)?;
             let action = retirement(prior.into_entry().path, &file, self.target.force);
             let SyncAction::Remove { path, .. } = &action else {
                 break;
@@ -374,13 +371,11 @@ impl<'a> MergeBuffer<'a> {
         }
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_merge_buffer_flush(self.rows.len());
-        let mut statuses = self
-            .validation
-            .verify_cache(self.cache, &self.pending_oids)?;
+        let mut statuses = self.validation.verify_cache(&self.pending_oids)?;
         if !self.pending_oids.is_empty() {
             if let Some(preview) = &mut self.preview {
                 preview.resolve(
-                    self.cache,
+                    self.validation.cache(),
                     &self.rows,
                     &self.pending_oids,
                     &mut statuses,
@@ -449,7 +444,12 @@ impl MergeRow<'_> {
                     entry, prior: None, ..
                 } => {
                     for prior in view.spellings.previous(&entry.path)? {
-                        if file.recognize_prior(checkout, buffer.cache, &entry.path, &prior)? {
+                        if file.recognize_prior(
+                            checkout,
+                            buffer.validation.cache(),
+                            &entry.path,
+                            &prior,
+                        )? {
                             break;
                         }
                     }
@@ -546,18 +546,12 @@ fn process_window(
         }
     };
     let batch = match &mut buffer.preview {
-        Some(preview) => {
-            preview
-                .sources
-                .preview_files(buffer.cache, &checks, &mut buffer.validation, on_match)
-        }
-        None => repo.recovery_source().verify_files(
-            buffer.cache,
-            &checks,
-            buffer.target.sink.recovery_mode(),
-            &mut buffer.validation,
-            on_match,
-        ),
+        Some(preview) => preview
+            .sources
+            .preview_files(&checks, &mut buffer.validation, on_match),
+        None => buffer
+            .validation
+            .verify_files(&repo.recovery_source(), &checks, on_match),
     };
     for &oid in &batch.recovered {
         buffer.target.sink.recovered(oid);
@@ -587,7 +581,11 @@ fn process_window(
             MergeRow::Removed(_) => match file {
                 Err(error)
                     if let Some(view) = buffer.checkout
-                        && worktree.stale_descendant(&error, buffer.cache, &view.spellings)? =>
+                        && worktree.stale_descendant(
+                            &error,
+                            buffer.validation.cache(),
+                            &view.spellings,
+                        )? =>
                 {
                     buffer.push_ready(SyncAction::Forget(path.clone()))?;
                     continue;
@@ -964,7 +962,7 @@ pub(super) fn plan_from_dirty_rows(
     };
     // Dirty chunks already have their own bound. Share classification and
     // aligned verification with the full merge, without per-row memo lookups.
-    let mut buffer = MergeBuffer::new(cache, window, sink, WorktreeValidation::default());
+    let mut buffer = MergeBuffer::new(window, sink, WorktreeValidation::trusted(cache));
     for row in rows {
         match (row.desired, row.materialized) {
             (Some(oid), prior) => buffer.trusted(
@@ -1029,10 +1027,9 @@ mod tests {
             &mut || Ok(desired.take()),
             &mut || Ok(None),
             &mut MergeBuffer::new(
-                &cache,
                 NonZeroUsize::new(1).unwrap(),
                 &mut sink.target(),
-                WorktreeValidation::default(),
+                WorktreeValidation::trusted(&cache),
             ),
         )
         .unwrap();
@@ -1066,7 +1063,6 @@ mod tests {
             let mut expected = Vec::new();
             let mut target = sink.target();
             let mut buffer = MergeBuffer::new(
-                &cache,
                 NonZeroUsize::new(5).unwrap(),
                 &mut target,
                 WorktreeValidation::begin(&cache, None, RecoveryMode::Preview, unmemoized).unwrap(),
@@ -1184,16 +1180,16 @@ mod tests {
         let cache = root.open_client();
         for mode in [RecoveryMode::Preview, RecoveryMode::Publish] {
             std::fs::write(&path, b"previous content").unwrap();
-            let batch = layout.worktree_client().source().verify_files(
-                &cache,
-                &[WorktreeCheck::Desired {
-                    entry: &entry,
-                    prior: None,
-                }],
-                mode,
-                &mut WorktreeValidation::default(),
-                || panic!("a racing source cannot establish a match"),
-            );
+            let batch = WorktreeValidation::begin(&cache, None, mode, false)
+                .unwrap()
+                .verify_files(
+                    &layout.worktree_client().source(),
+                    &[WorktreeCheck::Desired {
+                        entry: &entry,
+                        prior: None,
+                    }],
+                    || panic!("a racing source cannot establish a match"),
+                );
             assert!(batch.files[0].is_err(), "{:?}", batch.files);
             assert!(batch.recovered.is_empty());
             assert!(!root.object_path_for_test(&entry.oid).exists());
