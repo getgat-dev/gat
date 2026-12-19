@@ -5,9 +5,9 @@
 use std::sync::{Condvar, Mutex};
 
 const MIB: u64 = 1024 * 1024;
-const BUDGET: u64 = 512 * MIB;
+const BUDGET: u64 = 768 * MIB;
 const MIN_WEIGHT: u64 = 8 * MIB;
-const MAX_WEIGHT: u64 = BUDGET / 4;
+const MAX_WEIGHT: u64 = 128 * MIB;
 
 #[derive(Debug, Default)]
 pub(super) struct StagingBudget {
