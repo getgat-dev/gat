@@ -61,6 +61,21 @@ impl WorktreeSource {
         self.cancelled.as_ref().is_some_and(|check| check())
     }
 
+    /// There is no missing ancestor to seek past when files live directly
+    /// under the root. Only the reserved repository entries may be ignored.
+    fn empty_checkout(&self) -> bool {
+        std::fs::read_dir(&self.root).is_ok_and(|mut entries| {
+            entries.all(|item| {
+                item.is_ok_and(|entry| {
+                    let name = entry.file_name();
+                    crate::repository_layout::RESERVED_ROOT_NAMES
+                        .iter()
+                        .any(|reserved| name == *reserved)
+                })
+            })
+        })
+    }
+
     fn absent(&self, path: &GatPath) -> Option<DesiredWalk> {
         let full = resolve_worktree_path(&self.root, path).ok()?;
         let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
@@ -771,9 +786,12 @@ impl<'a> RecoverySources<'a> {
     /// must never use a stale mirror to rule out a working copy.
     pub(crate) fn may_have_sources(&self) -> bool {
         match &self.index {
-            Index::Store(query) => !query
-                .all_absent(|path| self.source.absent(path))
-                .unwrap_or(false),
+            Index::Store(query) => {
+                !self.source.empty_checkout()
+                    && !query
+                        .all_absent(|path| self.source.absent(path))
+                        .unwrap_or(false)
+            }
             Index::Lock { .. } | Index::Repair { .. } => true,
         }
     }
@@ -1152,6 +1170,54 @@ mod tests {
     use super::*;
     use crate::cache::object::{hash_file_call_count, with_exclusive_hash_file_call_count};
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
+
+    #[test]
+    fn an_empty_root_covers_more_leaf_names_than_the_seek_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let entries: Vec<_> = (0..256)
+            .map(|n| Entry {
+                path: GatPath::parse_canonical(&format!("file-{n:03}")).unwrap(),
+                oid,
+            })
+            .collect();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join("gat.lock"), b"payload").unwrap();
+        let selection = Selection::root();
+        let mut sources = RecoverySources::from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            |_| true,
+        );
+        assert!(!sources.may_have_sources());
+
+        // A later window must reconsider the same root. An entry sharing
+        // the lock's prefix is eligible, as is a copy beyond the probe.
+        let extra = tmp.path().join("gat.lock.bak");
+        std::fs::write(&extra, b"unrelated").unwrap();
+        assert!(sources.may_have_sources());
+        std::fs::remove_file(extra).unwrap();
+        std::fs::write(tmp.path().join("file-255"), b"payload").unwrap();
+        let root = repo.resolve_cache_root(None);
+        sources.recover_selected(
+            &root.writer(),
+            [(0, oid, entries[0].path.clone())],
+            |_, result| {
+                assert!(result.unwrap().is_some());
+                None
+            },
+        );
+        assert_eq!(
+            std::fs::read(root.object_path_for_test(&oid)).unwrap(),
+            b"payload"
+        );
+    }
 
     #[test]
     fn empty_subtrees_skip_recovery_until_a_selected_source_appears() {
