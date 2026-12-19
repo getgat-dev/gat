@@ -95,9 +95,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
              CHECK ((desired_oid IS NULL) = (desired_shard_id IS NULL))
          ) WITHOUT ROWID;
 
-         CREATE INDEX IF NOT EXISTS state_dirty_path ON state(path) WHERE dirty = 1;
-         CREATE INDEX IF NOT EXISTS state_by_desired_shard ON state(desired_shard_id);
-
          -- Content-identity catalog for each shard file currently backing
          -- `gat.lock` (`shard_id` is `\"gat.lock\"` for the flat case, or a
          -- shard's path relative to the repo root when sharded). Used to
@@ -195,64 +192,109 @@ fn create_schema(conn: &Connection) -> Result<()> {
     install_indexes(conn)
 }
 
-fn install_indexes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS state_by_oid_prefix
-         ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;",
-    )
-    .state_context("indexing desired content IDs")
+/// Import into an empty mirror in one transaction. Each shard is sorted
+/// by path, but the complete stream loses that order across shards. Build
+/// indexes in bulk only for the keys that arrive out of order. Shard
+/// lookups are needed throughout the import to detect stale paths.
+pub(super) fn import_shards<T>(
+    tx: &rusqlite::Transaction<'_>,
+    count: usize,
+    import: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if count == 0
+        || tx
+            .prepare_cached("SELECT 1 FROM state LIMIT 1")?
+            .exists([])?
+    {
+        return import();
+    }
+    tx.execute_batch("DROP INDEX state_by_oid_prefix")
+        .state_context("deferring the content index for an empty checkout")?;
+    if count > 1 {
+        tx.execute_batch(
+            "DROP INDEX state_desired_path;
+             DROP INDEX state_dirty_path;",
+        )
+        .state_context("deferring path indexes for a sharded import")?;
+    }
+    let result = import()?;
+    install_indexes(tx)?;
+    Ok(result)
 }
 
-/// Older version 2 stores have the same path keys and proof encoding.
-/// Add the singleton checkpoint and discard redundant lookup indexes.
+fn install_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS state_dirty_path ON state(path) WHERE dirty = 1;
+         CREATE INDEX IF NOT EXISTS state_by_desired_shard ON state(desired_shard_id)
+         WHERE desired_shard_id <> 'gat.lock' OR desired_shard_id IS NULL;
+         CREATE INDEX IF NOT EXISTS state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS state_by_oid_prefix
+         ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;",
+    )
+    .state_context("indexing active paths and content IDs")
+}
+
+/// Version 2 stores share the same path keys and proof encoding. Keep
+/// their data and checkpoints when updating derived lookup structures.
 fn upgrade_metadata(conn: &Connection) -> Result<()> {
     // Older writers can recreate individual indexes on an existing store.
     // Only take a write lock if this store needs an upgrade.
-    let legacy = conn
+    let indexes_current: bool = conn.query_row(
+        "SELECT count(*) FILTER (WHERE partial AND name IN (
+                    'state_desired_path', 'state_by_oid_prefix',
+                    'state_by_desired_shard', 'state_dirty_path')) = 4
+            AND count(*) FILTER (WHERE name IN (
+                    'state_by_desired_oid', 'state_by_path_spelling',
+                    'state_missing_spelling_key')) = 0
+         FROM pragma_index_list('state')",
+        [],
+        |row| row.get(0),
+    )?;
+    if indexes_current
+        && conn.column_exists(None, "reconciliation_meta", "pending_recovery")?
+        && conn.column_exists(None, "reconciliation_meta", "pending_replacements")?
+        && !conn.column_exists(None, "reconciliation_meta", "duplicate_summary")?
+    {
+        return Ok(());
+    }
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // Drop the large indexes first. Adding the checked column before
+    // retiring them increases peak memory on large version 2 stores.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS state_by_desired_oid;
+         DROP INDEX IF EXISTS state_by_path_spelling;
+         DROP INDEX IF EXISTS state_missing_spelling_key;",
+    )?;
+    // The previous index has the same name but also stores the flat sentinel.
+    let full_shard_index = tx
         .prepare(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'state'
-             AND name IN ('state_desired_path', 'state_by_desired_oid',
-                          'state_by_path_spelling', 'state_missing_spelling_key')",
+            "SELECT 1 FROM pragma_index_list('state')
+             WHERE name = 'state_by_desired_shard' AND NOT partial",
         )?
         .exists([])?;
-    if legacy
-        || !conn.column_exists(None, "reconciliation_meta", "pending_recovery")?
-        || !conn.column_exists(None, "reconciliation_meta", "pending_replacements")?
-        || !conn
-            .prepare(
-                "SELECT 1 FROM sqlite_schema WHERE name='state_by_oid_prefix' AND type='index'",
-            )?
-            .exists([])?
-    {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        // Drop the large indexes first. Adding the checked column before
-        // retiring them increases peak memory on large version 2 stores.
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS state_desired_path;
-             DROP INDEX IF EXISTS state_by_desired_oid;
-             DROP INDEX IF EXISTS state_by_path_spelling;
-             DROP INDEX IF EXISTS state_missing_spelling_key;",
-        )?;
-        if tx.column_exists(None, "state", "unicode_key")? {
-            tx.execute_batch("ALTER TABLE state DROP COLUMN unicode_key")?;
-        }
-        // Another opener may have added these columns while we waited.
-        if !tx.column_exists(None, "reconciliation_meta", "pending_recovery")? {
-            tx.execute_batch(
-                "ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery
-                 INTEGER NOT NULL DEFAULT 0 CHECK (pending_recovery IN (0, 1, 2))",
-            )?;
-        }
-        if !tx.column_exists(None, "reconciliation_meta", "pending_replacements")? {
-            tx.execute_batch(
-                "ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB",
-            )?;
-        }
-        install_indexes(&tx)?;
-        tx.commit()?;
+    if full_shard_index {
+        tx.execute_batch("DROP INDEX state_by_desired_shard")?;
     }
-    Ok(())
+    if tx.column_exists(None, "state", "unicode_key")? {
+        tx.execute_batch("ALTER TABLE state DROP COLUMN unicode_key")?;
+    }
+    // Another opener may have changed these columns while we waited.
+    if tx.column_exists(None, "reconciliation_meta", "duplicate_summary")? {
+        tx.execute_batch("ALTER TABLE reconciliation_meta DROP COLUMN duplicate_summary")?;
+    }
+    if !tx.column_exists(None, "reconciliation_meta", "pending_recovery")? {
+        tx.execute_batch(
+            "ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery
+             INTEGER NOT NULL DEFAULT 0 CHECK (pending_recovery IN (0, 1, 2))",
+        )?;
+    }
+    if !tx.column_exists(None, "reconciliation_meta", "pending_replacements")? {
+        tx.execute_batch("ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB")?;
+    }
+    install_indexes(&tx)?;
+    tx.commit()
+        .state_context("committing state metadata upgrade")
 }
 
 /// Read `PRAGMA user_version`: `0` for a database file whose schema has
@@ -294,6 +336,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fresh_import_builds_indexes_in_key_order_and_rolls_them_back_with_the_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        let indexes = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let row = "INSERT INTO state(path, desired_oid, desired_shard_id)
+                   VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
+        let tx = conn.transaction().unwrap();
+        assert_eq!(import_shards(&tx, 0, || Ok(indexes(&tx))).unwrap(), 4);
+        assert_eq!(import_shards(&tx, 1, || Ok(indexes(&tx))).unwrap(), 3);
+        let failure = import_shards(&tx, 2, || {
+            assert_eq!(indexes(&tx), 1);
+            tx.execute_batch(row)?;
+            tx.execute_batch(row)?;
+            Ok(())
+        });
+        assert!(failure.is_err());
+        tx.rollback().unwrap();
+        assert_eq!(indexes(&conn), 4);
+
+        let tx = conn.transaction().unwrap();
+        import_shards(&tx, 2, || {
+            assert_eq!(indexes(&tx), 1);
+            tx.execute_batch(row)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(indexes(&tx), 4);
+        assert_eq!(import_shards(&tx, 2, || Ok(indexes(&tx))).unwrap(), 4);
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn the_shard_index_tracks_layout_changes_and_retirements() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        let indexed = || {
+            conn.query_row(
+                "SELECT count(*) FROM state INDEXED BY state_by_desired_shard
+                 WHERE desired_shard_id <> 'gat.lock' OR desired_shard_id IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        conn.execute_batch(
+            "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
+             VALUES ('file', zeroblob(32), 'gat.lock', zeroblob(32))",
+        )
+        .unwrap();
+        assert_eq!(indexed(), 0);
+        for shard in [Some("gat.lock/ab.tsv"), None, Some("gat.lock")] {
+            conn.execute(
+                "UPDATE state SET desired_shard_id = ?1,
+                 desired_oid = CASE WHEN ?1 IS NOT NULL THEN materialized_oid END",
+                [shard],
+            )
+            .unwrap();
+            assert_eq!(indexed(), i64::from(shard != Some("gat.lock")));
+        }
+    }
+
+    #[test]
     fn upgrading_preserves_interrupted_validation_and_indexes_existing_rows() {
         use crate::state::{PendingRecovery, StateStore};
 
@@ -303,19 +414,46 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP INDEX state_by_oid_prefix;
+                "DROP INDEX state_by_desired_shard;
+                 CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+                 DROP INDEX state_by_oid_prefix;
+                 ALTER TABLE reconciliation_meta ADD COLUMN duplicate_summary BLOB;
                  ALTER TABLE reconciliation_meta DROP COLUMN pending_replacements;
-                 UPDATE reconciliation_meta SET pending_recovery = 2;
+                 UPDATE reconciliation_meta SET pending_recovery = 2, duplicate_summary = zeroblob(2080);
                  INSERT INTO state(path, desired_oid, desired_shard_id)
                  VALUES ('first', zeroblob(32), 'gat.lock'), ('second', zeroblob(32), 'gat.lock');",
             )
             .unwrap();
         drop(store);
         let store = StateStore::open(&repo).unwrap();
+        assert!(
+            !store
+                .conn
+                .column_exists(None, "reconciliation_meta", "duplicate_summary")
+                .unwrap()
+        );
+        assert!(
+            store
+                .conn
+                .prepare(
+                    "SELECT 1 FROM pragma_index_list('state')
+                     WHERE name = 'state_by_desired_shard' AND partial"
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
         assert_eq!(store.pending_recovery(), PendingRecovery::Files);
         store.set_pending_recovery(PendingRecovery::None).unwrap();
-        let count: i64 = store.conn.query_row(
-            "SELECT count(*) FROM state INDEXED BY state_by_oid_prefix WHERE desired_oid = zeroblob(32)", [], |r|r.get(0)).unwrap();
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM state INDEXED BY state_by_oid_prefix
+                 WHERE desired_oid = zeroblob(32)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 2);
     }
 
@@ -373,10 +511,11 @@ mod tests {
                 "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid, materialized_proof)
                     VALUES('café', zeroblob(32), 'gat.lock', zeroblob(32), zeroblob(21));",
             ).unwrap();
-            if path_index {
-                store.conn.execute_batch(
-                    "CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;",
-                ).unwrap();
+            if !path_index {
+                store
+                    .conn
+                    .execute_batch("DROP INDEX state_desired_path")
+                    .unwrap();
             }
             if with_spelling_keys {
                 store.conn.execute_batch(
@@ -407,7 +546,7 @@ mod tests {
             let current = crate::StateStore::open(&repo).unwrap();
             let conn = &current.conn;
             assert_eq!(schema_version(conn).unwrap(), SCHEMA_VERSION);
-            assert!(!has_path_index(conn));
+            assert!(has_path_index(conn));
             assert!(!conn.column_exists(None, "state", "unicode_key").unwrap());
             let indexes = conn.prepare(
                 "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'state' ORDER BY name",
@@ -418,6 +557,7 @@ mod tests {
                 [
                     "state_by_desired_shard",
                     "state_by_oid_prefix",
+                    "state_desired_path",
                     "state_dirty_path"
                 ]
             );

@@ -1,7 +1,7 @@
 //! Temporary spelling candidates for one checkout. Folded names only
 //! narrow the search. The worktree confirms each physical directory entry.
 
-use super::query::ExcludedRanges;
+use super::query::{DESIRED_PATHS_FROM, ExcludedRanges};
 use super::{
     DesiredQuery, GatPath, MaterializedRow, Result, StateMutation, StateMutationKind,
     StateResultExt, StateStore, StateStoreError, decode_path, text_column,
@@ -15,13 +15,6 @@ use unicase::Ascii;
 
 const RETIRED: &str = "SELECT path FROM state
     WHERE desired_shard_id IS NULL AND materialized_oid IS NOT NULL AND path >= ?1 ORDER BY path";
-// Inspect eligibility after the seek decision. Filtering retired names
-// inside SQLite could force a linear scan across an entire retired suffix.
-const DESIRED: &str = "SELECT path, desired_oid IS NOT NULL
-    FROM state WHERE path >= ?1 ORDER BY path";
-// Loaded in full without seeks, then sorted by folded name.
-const ACTIVE: &str = "SELECT path FROM state INDEXED BY state_by_desired_shard
-    WHERE desired_shard_id IS NOT NULL AND path >= ?1";
 const MATERIALIZED: &str = "SELECT path FROM state WHERE materialized_oid IS NOT NULL
     AND path >= ?1 ORDER BY path";
 const ALL: &str = "SELECT path FROM state WHERE path >= ?1 ORDER BY path";
@@ -208,7 +201,7 @@ impl Names {
     fn load(
         store: &StateStore,
         sql: &str,
-        mut select: impl FnMut(&str, &rusqlite::Row<'_>) -> Result<Candidate>,
+        mut select: impl FnMut(&str) -> Result<Candidate>,
     ) -> Result<Self> {
         let mut statement = store
             .conn
@@ -222,7 +215,7 @@ impl Names {
                 #[cfg(any(test, feature = "test-support"))]
                 super::query::test_support::record_candidate_row_visited();
                 let path = text_column(row, 0)?;
-                match select(path, row)? {
+                match select(path)? {
                     Candidate::Keep => {
                         names.push((folded(path), decode_path(path.to_owned(), "checkout path")?));
                     }
@@ -266,13 +259,13 @@ impl Names {
                     .map(|entry| entry.path.clone())
                     .collect());
             }
-            Counterparts::Desired(None) => DESIRED,
+            Counterparts::Desired(None) => DESIRED_PATHS_FROM,
             Counterparts::Retired => RETIRED,
             Counterparts::Owner => ALL,
         };
         let mut rejected = 0usize;
-        Self::load(store, sql, |path, row| {
-            if matches(path) && (!matches!(source, Counterparts::Desired(_)) || row.get(1)?) {
+        Self::load(store, sql, |path| {
+            if matches(path) {
                 return Ok(Candidate::Keep);
             }
             // Amortize the search when many names share long prefixes.
@@ -377,19 +370,14 @@ impl<'a> CheckoutSpellings<'a> {
                 .map(|entry| entry.path.clone())
                 .collect());
         }
-        Names::load(self.store, DESIRED, |path, row| {
-            Ok(match candidate(path) {
-                Candidate::Keep if !row.get::<_, bool>(1)? => Candidate::Skip,
-                choice => choice,
-            })
-        })
+        Names::load(self.store, DESIRED_PATHS_FROM, |path| Ok(candidate(path)))
     }
 
     fn scoped(&self, sql: &str, keep: impl Fn(&str) -> bool) -> Result<Names> {
         let bounds = self.selection.map(SpellingBounds::new).unwrap_or_default();
         let mut excluded = self.excluded.clone();
         let owners = OnceCell::new();
-        Names::load(self.store, sql, |path, _| {
+        Names::load(self.store, sql, |path| {
             if let Some(end) = excluded.skip(path) {
                 // Do no extra lookup unless a retirement actually touches
                 // an excluded range. The enclosing scan resumes at its end.
@@ -419,7 +407,7 @@ impl<'a> CheckoutSpellings<'a> {
                     // in the lock. A former owner matters only at a desired
                     // name or at a parent that might obstruct publication.
                     let desired = lookup(&self.desired, || {
-                        Names::load(self.store, ACTIVE, |_, _| Ok(Candidate::Keep))
+                        Names::load(self.store, DESIRED_PATHS_FROM, |_| Ok(Candidate::Keep))
                     })?;
                     return desired
                         .with_parents()
@@ -826,7 +814,11 @@ mod tests {
                 .map(|s| gat_core::globs::GatGlobPattern::parse(s).unwrap())
                 .into(),
         );
-        assert!(super::super::query::sparse_desired(&store.conn).unwrap());
+        assert!(
+            ExcludedRanges::default()
+                .sparse_desired(&store.conn, None)
+                .unwrap()
+        );
         active.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let preview = Lock { entries: active };
         for lock in [None, Some(&preview)] {
@@ -874,7 +866,11 @@ mod tests {
         store
             .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        assert!(!super::super::query::sparse_desired(&store.conn).unwrap());
+        assert!(
+            !ExcludedRanges::default()
+                .sparse_desired(&store.conn, None)
+                .unwrap()
+        );
 
         let before = super::super::query::test_support::snapshot().3;
         let scope = path("Readme");
@@ -1054,7 +1050,11 @@ mod tests {
         store
             .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        assert!(super::super::query::sparse_desired(&store.conn).unwrap());
+        assert!(
+            ExcludedRanges::default()
+                .sparse_desired(&store.conn, None)
+                .unwrap()
+        );
         assert_eq!(
             store.desired_rows(DesiredQuery::all()).unwrap(),
             [current[1].clone(), current[0].clone()]
@@ -1082,7 +1082,11 @@ mod tests {
         store
             .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        assert!(super::super::query::sparse_desired(&store.conn).unwrap());
+        assert!(
+            ExcludedRanges::default()
+                .sparse_desired(&store.conn, None)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1123,6 +1127,32 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pending_additions_do_not_hide_retirements_behind_a_dirty_scan() {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let store = StateStore::open(&layout).unwrap();
+        let conn = &store.conn;
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
+             INSERT INTO state(path, desired_oid, desired_shard_id)
+             SELECT printf('file-%05d', i), zeroblob(32), 'gat.lock' FROM n",
+        )
+        .unwrap();
+        let mut retired = conn.prepare(RETIRED).unwrap();
+        assert!(!retired.exists([""]).unwrap());
+        conn.execute_batch(
+            "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL, materialized_oid = zeroblob(32)
+             WHERE path = 'file-08192'",
+        ).unwrap();
+        let path: String = retired.query_row([""], |row| row.get(0)).unwrap();
+        assert_eq!(path, "file-08192");
+        assert_eq!(retired.get_status(Sort), 0);
+        assert!(retired.get_status(VmStep) < 1000);
     }
 
     #[test]

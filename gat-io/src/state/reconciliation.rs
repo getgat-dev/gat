@@ -104,6 +104,12 @@ pub(crate) struct RemovedShard {
 /// for itself once the changed set is at least this large.
 const SPARSE_DIRECTORY_CONFLICT_PATHS: usize = 500;
 
+// The bulk conflict check already walks the mirror in path order and
+// needs the shard key on every row. The path-only index would add a
+// primary-key lookup for each row. Sparse checks keep their ordered seeks.
+const CONFLICT_ROWS: &str = "SELECT path, desired_shard_id FROM state NOT INDEXED
+    WHERE desired_oid IS NOT NULL ORDER BY path";
+
 /// Shared row-decoding for `lock_shards` catalog reads, run either over
 /// the whole table (`shard_ids: None`, [`StateStore::all_shard_identities`])
 /// or scoped to an exact, chunked set of shard ids (`Some`, used by sparse
@@ -444,7 +450,7 @@ impl StateStore {
         let has_existing_desired: bool = self
             .conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM state WHERE desired_shard_id IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM state WHERE desired_oid IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -635,10 +641,7 @@ impl StateStore {
     > {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT path, desired_shard_id FROM state
-                 WHERE desired_oid IS NOT NULL ORDER BY path",
-            )
+            .prepare(CONFLICT_ROWS)
             .state_context("preparing directory-conflict merge-walk")?;
         #[cfg(any(test, feature = "test-support"))]
         super::query::test_support::record_sql_statement_prepared();
@@ -1159,9 +1162,11 @@ fn apply_shard_refresh_tx(
     for removed in removed_shards {
         clear_shard_desired_tx(tx, removed.shard_id)?;
     }
-    for shard in changed_or_new {
-        apply_shard_entries_tx(tx, shard.shard_id, &shard.entries)?;
-    }
+    super::schema::import_shards(tx, changed_or_new.len(), || {
+        changed_or_new
+            .iter()
+            .try_for_each(|shard| apply_shard_entries_tx(tx, shard.shard_id, &shard.entries))
+    })?;
     // `apply_shard_catalog_tx` only records identity/stat metadata --
     // it never consumes the row payload -- so this passes the
     // metadata-only view rather than requiring the catalog updater to
@@ -1193,16 +1198,19 @@ pub(super) fn apply_full_lock_evidence_tx(
     }
 
     let mut meta = Vec::with_capacity(shards.len());
-    for shard in shards {
-        let shard_id = shard.shard_id();
-        meta.push(ChangedShardMeta {
-            shard_id,
-            prior_identity: prior_catalog.get(&shard_id).map(|stored| stored.identity),
-            identity: shard.identity(),
-            proof: Some(shard.proof()),
-        });
-        apply_shard_rows_tx(tx, shard_id, || shard.rows())?;
-    }
+    super::schema::import_shards(tx, shards.len(), || {
+        for shard in shards {
+            let shard_id = shard.shard_id();
+            meta.push(ChangedShardMeta {
+                shard_id,
+                prior_identity: prior_catalog.get(&shard_id).map(|stored| stored.identity),
+                identity: shard.identity(),
+                proof: Some(shard.proof()),
+            });
+            apply_shard_rows_tx(tx, shard_id, || shard.rows())?;
+        }
+        Ok(())
+    })?;
     apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)
 }
 
@@ -1442,6 +1450,20 @@ mod tests {
              conflict, visited {}",
             rows_visited_after - before.4
         );
+    }
+
+    #[test]
+    fn bulk_conflicts_read_shard_ids_in_primary_order_without_secondary_lookups() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let store = StateStore::open(&repo).unwrap();
+        let plan: String = store
+            .conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {CONFLICT_ROWS}"), [], |row| {
+                row.get(3)
+            })
+            .unwrap();
+        assert_eq!(plan, "SCAN state");
     }
 
     /// The same single-statement guarantee for a large *changed*-path

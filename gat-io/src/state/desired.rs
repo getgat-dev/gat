@@ -350,6 +350,16 @@ fn upsert_desired_chunk<'a>(
     Ok(())
 }
 
+// Only non-flat shards can use the partial shard index. Keep this term
+// explicit even for equality seeks since the shard ID is a parameter.
+const fn shard_predicate(shard: LockShardId) -> &'static str {
+    if shard.is_flat() {
+        "desired_shard_id = ?1"
+    } else {
+        "desired_shard_id <> 'gat.lock' AND desired_shard_id = ?1"
+    }
+}
+
 /// Paths currently attributed to `shard_id` that are absent from `paths`,
 /// the shard's replacement content. The replacement-path set is built
 /// lazily so importing a new shard skips it.
@@ -358,9 +368,10 @@ fn stale_shard_paths_tx<'rows>(
     shard_id: LockShardId,
     mut paths: impl Iterator<Item = &'rows str>,
 ) -> Result<Vec<GatPath>> {
+    let predicate = shard_predicate(shard_id);
     let shard_id = CanonicalShardIdBuf::encode(shard_id);
     let mut statement = tx
-        .prepare_cached("SELECT path FROM state WHERE desired_shard_id = ?1")
+        .prepare_cached(&format!("SELECT path FROM state WHERE {predicate}"))
         .state_context("preparing desired-shard path query")?;
     let mut rows = statement
         .query([shard_id.as_str()])
@@ -540,9 +551,14 @@ fn desired_rows_by_shard_ids_inner(
             break;
         }
         let placeholders = sql_placeholders("?", bufs.len());
+        let predicate = if bufs.iter().any(|id| id.as_str() == "gat.lock") {
+            ""
+        } else {
+            "desired_shard_id <> 'gat.lock' AND "
+        };
         let sql = format!(
             "SELECT desired_shard_id, path, desired_oid FROM state
-             WHERE desired_shard_id IN ({placeholders})
+             WHERE {predicate}desired_shard_id IN ({placeholders})
              ORDER BY desired_shard_id, path"
         );
         let mut stmt = conn
@@ -580,15 +596,17 @@ pub(super) fn clear_shard_desired_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
 ) -> Result<()> {
+    let predicate = shard_predicate(shard_id);
     let shard_id = CanonicalShardIdBuf::encode(shard_id);
-    tx.prepare_cached("DELETE FROM state WHERE desired_shard_id = ?1 AND materialized_oid IS NULL")
-        .state_context("preparing desired-shard row pruning")?
-        .execute([shard_id.as_str()])
-        .state_context("pruning desired-shard rows")?;
-    tx.prepare_cached(
-        "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL
-         WHERE desired_shard_id = ?1",
-    )
+    tx.prepare_cached(&format!(
+        "DELETE FROM state WHERE {predicate} AND materialized_oid IS NULL"
+    ))
+    .state_context("preparing desired-shard row pruning")?
+    .execute([shard_id.as_str()])
+    .state_context("pruning desired-shard rows")?;
+    tx.prepare_cached(&format!(
+        "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL WHERE {predicate}"
+    ))
     .state_context("preparing desired-shard row cleanup")?
     .execute([shard_id.as_str()])
     .state_context("clearing desired-shard rows")?;

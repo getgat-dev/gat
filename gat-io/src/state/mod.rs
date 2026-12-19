@@ -59,9 +59,15 @@
 //!
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
-//! CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+//! CREATE INDEX state_by_desired_shard ON state(desired_shard_id)
+//!     WHERE desired_shard_id <> 'gat.lock' OR desired_shard_id IS NULL;
+//! CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
 //! CREATE INDEX state_by_oid_prefix ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;
 //! ```
+//!
+//! The shard index keeps retired paths under the null key even for flat
+//! locks. A clean flat lock contributes no keys. The dirty index also
+//! covers additions and replacements, which can vastly outnumber removals.
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
 //! alias `path`, which is already the natural, unique key every lookup
