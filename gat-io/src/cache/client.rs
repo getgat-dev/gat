@@ -27,6 +27,16 @@ use std::sync::{Arc, Mutex};
 /// freshly produced [`CachePublication`]s one window at a time.
 pub const VERIFY_WINDOW: usize = 4096;
 
+// Keep cross-window locality for shared objects without retaining every
+// cache observation in a checkout or upload. Proofs remain in SQLite.
+const MEMO_LIMIT: usize = 2 * VERIFY_WINDOW;
+
+fn make_room(memo: &mut HashMap<Oid, CacheObservation>, incoming: usize) {
+    if memo.len().saturating_add(incoming) > MEMO_LIMIT {
+        memo.clear();
+    }
+}
+
 /// Test-only override for [`VERIFY_WINDOW`]:
 /// lets a test drive the exact same production
 /// [`CacheClient::verify_windows`]/[`CacheClient::verify_windows_unmemoized`]
@@ -307,8 +317,7 @@ impl Read for CacheObjectReader {
 /// per-object or parallel loops.
 ///
 /// - [`verify`](Self::verify) is the single-object convenience for use
-///   *outside* loops; it memoizes, so composing helpers that re-ask for
-///   the same oid never re-verify it.
+///   *outside* loops. Nearby calls share a bounded observation memo.
 /// - [`verify_windows`](Self::verify_windows) visits duplicate-free batch
 ///   results in bounded windows, with one set-based proof lookup and one
 ///   set-based proof persist per window and parallel filesystem
@@ -866,7 +875,7 @@ impl CacheClient {
     /// The directory this cache's objects are fanned out under -- used by
     /// working-tree validation to compute the exact on-disk path a
     /// `cache.materialization_strategy = symlink` materialization must point at (see
-    /// `WorktreeSource::verify_files`), without giving broader
+    /// `WorktreeValidation::verify_files`), without giving broader
     /// access to cache internals.
     pub(crate) fn objects_dir(&self) -> &Path {
         &self.root.objects_dir
@@ -964,8 +973,7 @@ impl CacheClient {
     }
 
     /// Verify one object outside a multi-object loop, reusing an
-    /// operation-local memoized result if this oid was already verified
-    /// in this session so composing helpers never re-verify the same oid.
+    /// recent observation if this session still has one for this OID.
     pub fn verify(&self, oid: &Oid) -> Result<ObjectVerification> {
         if let Some(observation) = self.memo.borrow().get(oid).copied() {
             #[cfg(any(test, feature = "test-support"))]
@@ -987,6 +995,7 @@ impl CacheClient {
             let _ = self.persist_proofs(std::slice::from_ref(&delta));
         }
         let mut memo = self.memo.borrow_mut();
+        make_room(&mut memo, 1);
         memo.insert(*oid, observation);
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_memo_size(memo.len());
@@ -1107,22 +1116,30 @@ impl CacheClient {
             writer: _,
             recovery: _,
             oids,
-            known,
+            mut known,
             results,
         } = completed;
         let mut deltas = Vec::new();
         let mut memo = self.memo.borrow_mut();
+        // A ticket already owns its hits. Eviction while workers were
+        // running cannot change the results of that ticket. An oversized
+        // direct request uses its own table for projection only.
+        let fresh = if results.len() > MEMO_LIMIT {
+            &mut known
+        } else {
+            make_room(&mut memo, results.len());
+            &mut *memo
+        };
         for result in results {
             if let Some(observation) = result.observation {
-                memo.insert(result.oid, observation);
+                fresh.insert(result.oid, observation);
             }
             deltas.extend(result.publication);
         }
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_memo_size(memo.len());
-        // Fresh observations already live in the memo; do not build a second
-        // OID-keyed map containing their observations. `known` preserves
-        // only the memo hits captured during preparation.
+        // Read captured hits before the shared memo, preserving input
+        // order even for repeated and concurrently prepared OIDs.
         let statuses = oids
             .iter()
             .map(|oid| {
@@ -1139,9 +1156,9 @@ impl CacheClient {
     /// window's oids and aligned statuses immediately after that window's
     /// set-based proof lookup, parallel filesystem verification, and
     /// set-based proof persist -- before the next window is touched. This
-    /// bounds each status buffer, but the session memo retains results for
-    /// previously verified objects. Callers with globally deduplicated OIDs
-    /// can use [`Self::verify_windows_unmemoized`] to avoid that retained memo.
+    /// bounds both the status buffer and the memo of recent observations.
+    /// Callers with globally deduplicated OIDs can skip the memo with
+    /// [`Self::verify_windows_unmemoized`].
     pub fn verify_windows<E: From<CacheError>>(
         &self,
         oids: &[Oid],
@@ -1330,9 +1347,8 @@ impl CacheClient {
 
     /// Verify exactly `oids`, returning a status per input position (so a
     /// caller can zip results back against its own list). Duplicate oids
-    /// in one request -- and any already verified earlier this session --
-    /// are verified at most once; the rest are processed in bounded
-    /// windows, each doing one set-based proof lookup, a parallel
+    /// in a window are verified at most once. Older windows may also
+    /// supply memoized observations. Each window uses a proof lookup, a parallel
     /// filesystem verification pass, and one set-based proof persist,
     /// before the next window is touched.
     ///
@@ -1424,6 +1440,37 @@ mod tests {
             assert_eq!(verify_window_size(), 7);
         }
         assert_eq!(verify_window_size(), VERIFY_WINDOW);
+    }
+
+    #[test]
+    fn memo_eviction_keeps_the_results_of_concurrent_tickets_in_input_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let cache = root.open_client();
+        let hit = root.writer().ingest(&b"hit"[..]).unwrap().0.oid;
+        let miss = Oid::from_bytes([7; 32]);
+        assert_eq!(cache.verify(&hit).unwrap(), ObjectVerification::Valid);
+        let ticket = cache
+            .prepare_verification(&[hit, miss, hit])
+            .verify()
+            .unwrap();
+        let missing: Vec<_> = (0..=MEMO_LIMIT)
+            .map(|n| Oid::from_bytes(*blake3::hash(&n.to_le_bytes()).as_bytes()))
+            .collect();
+        test_support::reset_memo_high_water();
+        cache
+            .verify_windows(&missing, |_, statuses| -> Result<()> {
+                assert!(statuses.iter().all(|s| *s == ObjectVerification::Missing));
+                Ok(())
+            })
+            .unwrap();
+        assert!(test_support::memo_high_water() <= MEMO_LIMIT);
+        assert!(cache.object(&hit).verified_size().is_none());
+        let entries = cache.commit_verified_objects(ticket).unwrap();
+        assert!(matches!(entries.as_slice(),
+            [VerifiedCacheEntry::Valid(a), VerifiedCacheEntry::Missing, VerifiedCacheEntry::Valid(b)]
+            if a.size() == 3 && b.size() == 3));
+        assert_eq!(cache.verify(&hit).unwrap(), ObjectVerification::Valid);
     }
 
     #[test]
