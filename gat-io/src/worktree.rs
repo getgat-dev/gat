@@ -1,26 +1,39 @@
 //! Repository worktree path resolution, inspection, and physical mutation.
 
+mod identity;
+mod recovery;
+mod verification;
+
 use crate::cache::{self, CacheError};
-use crate::file_state::{
-    IdentityCheck, StatProof, check_known_oid, observe_regular_file_no_follow,
-};
+use crate::file_state::{StatProof, observe_regular_file_no_follow};
 use gat_core::config::MaterializationStrategy;
 use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
+pub use identity::WorktreeCheckout;
+pub(crate) use identity::{same_object, spelling_key, spelling_literal, spelling_prefix};
+pub use recovery::{CacheRepairBatch, RecoveryEvidence, RecoverySources, WorktreeSource};
+pub(crate) use recovery::{
+    DirectoryScan, DisprovedStats, RecoveryBatch, ReplacementCheckpoint, WorktreeProofs,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+pub(crate) use verification::{FileIdentity, FileReuse, check_regular_file};
+pub use verification::{
+    RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeFileStatus, WorktreeStatusKind,
+    WorktreeValidation,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreePathError {
     #[error("path `{path}` cannot be materialized on this host")]
     NotMaterializable { path: String },
     #[error(
-        "path `{path}` traverses symlinked ancestor `{ancestor}`; refusing to {verb} outside the repository"
+        "path `{path}` traverses symlinked ancestor `{}`; refusing to {verb} outside the repository", ancestor.display()
     )]
     SymlinkAncestor {
         path: String,
-        ancestor: String,
+        ancestor: PathBuf,
         verb: &'static str,
     },
     #[error("`{path}` is inside a nested Git repository")]
@@ -140,53 +153,7 @@ impl<'root> WorktreeClient<'root> {
         remove_and_prune(self.root, self.working_directory, paths, progress)
     }
 
-    pub fn file_status(
-        &self,
-        cache: &crate::CacheClient,
-        prior: &crate::MaterializedRow,
-    ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-        file_status(
-            self.root,
-            cache.objects_dir(),
-            prior.path(),
-            &prior.oid(),
-            prior.proof(),
-        )
-    }
-
-    pub fn file_status_without_prior(
-        &self,
-        cache: &crate::CacheClient,
-        path: &GatPath,
-        expected: &Oid,
-    ) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-        file_status(self.root, cache.objects_dir(), path, expected, None)
-    }
-
-    /// Publish a privately prepared representation. Failures preserve the
-    /// destination, and an obstruction is reported without touching it.
-    pub fn materialize(
-        &self,
-        cache: &crate::CacheClient,
-        entry: &Entry,
-        strategy: &MaterializationStrategy,
-    ) -> Result<Materialization, WorktreeMutationError> {
-        let published = materialize(
-            self.root,
-            cache.objects_dir(),
-            &entry.path,
-            &entry.oid,
-            strategy,
-        )?;
-        Ok(match published {
-            Ok(proof) => Materialization::Published(crate::StateMutation::upsert(
-                crate::MaterializedRow::from_entry(entry.clone(), proof),
-            )),
-            Err(obstruction) => Materialization::Obstructed(obstruction),
-        })
-    }
-
-    /// Read-only preview of the obstruction [`Self::materialize`] would
+    /// Read-only preview of the obstruction [`WorktreeCheckout::materialize`] would
     /// report for `path` in the current working tree. Symlinked ancestors are
     /// not obstructions; the publication itself rejects them.
     pub fn obstruction(&self, path: &GatPath) -> PathResult<Option<Obstruction>> {
@@ -212,7 +179,16 @@ impl<'root> WorktreeClient<'root> {
     /// ancestor all mean the managed file is already gone; whatever occupies
     /// the location instead is left untouched.
     pub fn remove(&self, path: &GatPath) -> Result<Option<RemovalReceipt>, WorktreeMutationError> {
-        Ok(remove(self.root, path)?.then(|| RemovalReceipt { path: path.clone() }))
+        let Some(dest) = removal_destination(self.root, path)? else {
+            return Ok(None);
+        };
+        unlink_with_receipt(&dest, path)
+    }
+
+    /// Reuse physical-name lookups during one ordered checkout.
+    #[must_use]
+    pub const fn checkout(self) -> WorktreeCheckout<'root> {
+        WorktreeCheckout::new(self.root)
     }
 
     pub fn prune(&self, removed: &[RemovalReceipt]) -> Result<(), PruneError> {
@@ -224,6 +200,162 @@ impl<'root> WorktreeClient<'root> {
     }
 }
 
+impl WorktreeCheckout<'_> {
+    /// Publish content and update this checkout's view of hard-link names.
+    pub fn materialize(
+        &mut self,
+        cache: &crate::CacheClient,
+        entry: &Entry,
+        strategy: &MaterializationStrategy,
+        guard: Option<WorktreeGuard>,
+    ) -> Result<Materialization, WorktreeMutationError> {
+        let published = materialize(
+            self,
+            cache.objects_dir(),
+            &entry.path,
+            &entry.oid,
+            strategy,
+            guard,
+        )?;
+        Ok(match published {
+            Ok(proof) => Materialization::Published(crate::StateMutation::upsert(
+                crate::MaterializedRow::from_entry(entry.clone(), proof),
+            )),
+            Err(Blocked::Obstruction(obstruction)) => Materialization::Obstructed(obstruction),
+            Err(Blocked::Changed) => Materialization::Changed,
+        })
+    }
+
+    /// Confirm two spellings name a single confined file, including on
+    /// case-sensitive volumes with independently tracked hard links.
+    pub fn same_entry(&mut self, path: &GatPath, other: &GatPath) -> PathResult<bool> {
+        let selected = confine_read(self.root, path)?;
+        Ok(self.alias(&selected, other)?.is_some())
+    }
+
+    /// Adopt an existing entry under the spelling recorded by the lock.
+    /// A later directory walk (for example, add) must find that same name.
+    pub fn adopt_alias(
+        &mut self,
+        path: &GatPath,
+        prior: &GatPath,
+    ) -> Result<bool, WorktreeMutationError> {
+        let Some(new) = removal_destination(self.root, path)? else {
+            return Ok(false);
+        };
+        let Some(old) = self.alias(&new, prior)? else {
+            return Ok(false);
+        };
+        self.rename_alias(&old, &new, prior)?;
+        Ok(true)
+    }
+
+    /// Both names denote the same physical entry. Normalize from the
+    /// leaf up, stopping at the first directory with any other children.
+    /// A file selection cannot authorize renaming unrelated siblings.
+    fn rename_alias(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        prior: &GatPath,
+    ) -> Result<(), WorktreeMutationError> {
+        let mut child = None;
+        for (from, to) in old.ancestors().zip(new.ancestors()) {
+            if from == to || child.is_some_and(|name| !sole_child(from, name)) {
+                break;
+            }
+            child = to.file_name();
+            if from.file_name() == to.file_name() {
+                continue;
+            }
+            #[cfg(unix)]
+            self.before_mutation(from);
+            std::fs::rename(from, to).map_err(|source| WorktreeMutationError::Io {
+                operation: "renaming",
+                path: prior.to_string(),
+                source,
+            })?;
+            #[cfg(unix)]
+            self.update_link(from, identity::LinkChange::Renamed(to));
+        }
+        Ok(())
+    }
+
+    fn alias(&mut self, selected: &Path, other: &GatPath) -> PathResult<Option<PathBuf>> {
+        let candidate = resolve_worktree_path(self.root, other)?;
+        let same = self
+            .same_physical_entry(selected, &candidate)
+            .map_err(|source| WorktreePathError::Io {
+                operation: "comparing directory entries for",
+                path: selected.to_owned(),
+                source,
+            })?;
+        Ok(same.then_some(candidate))
+    }
+
+    /// Retire the ledger name without unlinking an entry that is still
+    /// desired under another spelling. Check the filesystem even when the
+    /// paths differ only in case. A volume can support two such names.
+    pub fn retire(
+        &mut self,
+        cache: &crate::CacheClient,
+        path: &GatPath,
+        spellings: &[GatPath],
+        guard: Option<WorktreeGuard>,
+    ) -> Result<Retirement, WorktreeMutationError> {
+        let Some(old) = removal_destination(self.root, path)? else {
+            return Ok(Retirement::Retired(None));
+        };
+        let mut alias = None;
+        for spelling in spellings {
+            if let Some(new) = self.alias(&old, spelling)? {
+                alias = Some((spelling, new));
+                break;
+            }
+        }
+        if guard.is_some_and(|guard| !guard.matches(&old, cache.objects_dir())) {
+            // An earlier rematerialization may have replaced this very
+            // entry under its new name. Retire only the old ledger row
+            // when the entry is still desired. Never touch changed bytes.
+            return Ok(if let Some((spelling, _)) = alias {
+                Retirement::Renamed(crate::StateMutation::transfer_ownership(
+                    path.clone(),
+                    spelling.clone(),
+                ))
+            } else if matches!(entry_kind(&old)?, EntryKind::Missing | EntryKind::Directory) {
+                Retirement::Retired(None)
+            } else {
+                Retirement::Changed
+            });
+        }
+        if let Some((spelling, new)) = alias {
+            self.rename_alias(&old, &new, path)?;
+            return Ok(Retirement::Renamed(crate::StateMutation::renamed(
+                path.clone(),
+                spelling.clone(),
+            )));
+        }
+        #[cfg(unix)]
+        self.before_mutation(&old);
+        let receipt = unlink_with_receipt(&old, path)?;
+        #[cfg(unix)]
+        if receipt.is_some() {
+            self.update_link(&old, identity::LinkChange::Removed);
+        }
+        Ok(Retirement::Retired(receipt))
+    }
+}
+
+/// The confined path supplied the entry. Require an exact, complete
+/// listing before changing the spelling of its containing directory.
+fn sole_child(parent: &Path, name: &std::ffi::OsStr) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    matches!(entries.next(), Some(Ok(child)) if child.file_name() == name)
+        && entries.next().is_none()
+}
+
 /// The result of publishing one desired file.
 #[must_use]
 pub enum Materialization {
@@ -231,6 +363,74 @@ pub enum Materialization {
     Published(crate::StateMutation),
     /// The working tree left in place what occupies the file's location.
     Obstructed(Obstruction),
+    /// The destination changed after validation. The staged file was discarded.
+    Changed,
+}
+
+/// A retired ledger name may have already disappeared or been renamed.
+/// Only an unlink produces a receipt authorizing directory pruning.
+#[must_use]
+pub enum Retirement {
+    Retired(Option<RemovalReceipt>),
+    /// Transfer ownership only if a newer publication has not claimed the name.
+    Renamed(crate::StateMutation),
+    Changed,
+}
+
+/// What was present when validation authorized a write. Only worktree
+/// verification can construct this precondition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorktreeGuard(Destination);
+
+impl WorktreeGuard {
+    /// The validation pass saw a file at this exact path. A preview
+    /// already knows that neither a directory nor a parent blocked it.
+    /// Publication still checks the destination again before mutation.
+    #[must_use]
+    pub const fn observed_file(self) -> bool {
+        matches!(
+            self.0,
+            Destination::Regular(_) | Destination::ManagedLink(_)
+        )
+    }
+
+    fn matches(self, path: &Path, objects: &Path) -> bool {
+        match self.0 {
+            // An absent destination only authorizes atomic no-clobber publication.
+            Destination::Vacant => false,
+            Destination::Regular(prior) => {
+                observe_regular_file_no_follow(path).is_some_and(|now| now.matches(&prior))
+            }
+            Destination::ManagedLink(oid) => std::fs::read_link(path)
+                .is_ok_and(|link| managed_link_matches(&link, objects, &oid)),
+        }
+    }
+}
+
+/// Compare directory components lexically, without following a link. The
+/// raw target must end at the object name since `Path` drops trailing
+/// separators and `/.` even though both require a directory.
+fn managed_link_matches(link: &Path, objects: &Path, oid: &Oid) -> bool {
+    let target = cache::object::cache_path_oid(objects, oid);
+    link == target
+        && target.file_name().is_some_and(|name| {
+            link.as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Vacant,
+    Regular(StatProof),
+    ManagedLink(Oid),
+}
+
+#[derive(Debug)]
+enum Blocked {
+    Obstruction(Obstruction),
+    Changed,
 }
 
 /// What prevents a file from being published at its location. Gat never
@@ -274,15 +474,15 @@ fn ensure_no_symlink_ancestors(root: &Path, dest: &Path) -> PathResult<()> {
 }
 
 /// What the confinement walk observed between the repository root and a leaf.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Ancestry {
     /// Every ancestor exists and is a directory.
     Directories,
     /// Every existing ancestor is a directory and the rest are missing, so
     /// they can be created.
-    Missing,
+    Missing(PathBuf),
     /// An ancestor is a non-directory, so nothing can exist at the leaf.
-    Obstructed,
+    Obstructed(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,12 +510,12 @@ fn check_ancestors(root: &Path, dest: &Path, access: Access) -> PathResult<Ances
     for component in ancestors {
         ancestor.push(component);
         match entry_kind(&ancestor)? {
-            EntryKind::Missing => return Ok(Ancestry::Missing),
-            EntryKind::File | EntryKind::Other => return Ok(Ancestry::Obstructed),
+            EntryKind::Missing => return Ok(Ancestry::Missing(ancestor)),
+            EntryKind::File | EntryKind::Other => return Ok(Ancestry::Obstructed(ancestor)),
             EntryKind::Symlink => {
                 return Err(WorktreePathError::SymlinkAncestor {
                     path: rel.display().to_string(),
-                    ancestor: ancestor.display().to_string(),
+                    ancestor,
                     verb: match access {
                         Access::Read | Access::Select => "read",
                         Access::Mutate => "mutate",
@@ -633,14 +833,7 @@ fn remove_and_prune(
         .map(|path| {
             let removed = remove_managed_file(root, path);
             progress.inc(1);
-            match removed {
-                Ok(removed) => Ok(removed.then_some(path)),
-                Err(RemoveFileError::Path(error)) => Err(RemovePathError::Path(error)),
-                Err(RemoveFileError::Unlink(source)) => Err(RemovePathError::Delete {
-                    path: path.clone(),
-                    source,
-                }),
-            }
+            removed.map(|removed| removed.then_some(path))
         })
         .collect();
     let mut deleted = Vec::new();
@@ -670,8 +863,8 @@ pub mod test_support {
         static STATUS_PROBES: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn record_status_probe() {
-        STATUS_PROBES.with(|counter| counter.set(counter.get() + 1));
+    pub(super) fn record_status_probes(count: usize) {
+        STATUS_PROBES.with(|counter| counter.set(counter.get() + count));
     }
 
     /// Worktree paths this thread inspected for a file status: every stat
@@ -759,202 +952,28 @@ fn canonical_parent(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(parent, _)| parent)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorktreeStatusKind {
-    /// No file occupies the path: nothing is there, a directory is, or an
-    /// ancestor is not a directory. Nothing would be lost by materializing,
-    /// which reports a remaining obstruction instead of publishing.
-    Absent,
-    Matches,
-    Differs,
-}
-
-pub struct WorktreeFileStatus {
-    kind: WorktreeStatusKind,
-    proof_refresh: Option<StatProof>,
-}
-
-impl std::fmt::Debug for WorktreeFileStatus {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WorktreeFileStatus")
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
-    }
-}
-
-impl WorktreeFileStatus {
-    #[must_use]
-    pub const fn kind(&self) -> WorktreeStatusKind {
-        self.kind
-    }
-
-    #[must_use]
-    pub fn into_state_refresh(self, path: &GatPath) -> Option<crate::StateMutation> {
-        self.proof_refresh
-            .map(|proof| crate::StateMutation::refresh_stat(path.clone(), proof))
-    }
-
-    const fn absent() -> Self {
-        Self {
-            kind: WorktreeStatusKind::Absent,
-            proof_refresh: None,
-        }
-    }
-
-    const fn matches(proof_refresh: Option<StatProof>) -> Self {
-        Self {
-            kind: WorktreeStatusKind::Matches,
-            proof_refresh,
-        }
-    }
-
-    const fn differs() -> Self {
-        Self {
-            kind: WorktreeStatusKind::Differs,
-            proof_refresh: None,
-        }
-    }
-}
-
-fn file_status(
+pub(crate) fn stage_file(
     root: &Path,
-    objects_dir: &Path,
+    writer: &cache::CacheWriter,
     path: &GatPath,
-    expected: &Oid,
-    prior_proof: Option<&StatProof>,
-) -> Result<WorktreeFileStatus, WorktreeMutationError> {
-    #[cfg(any(test, feature = "test-support"))]
-    test_support::record_status_probe();
-
-    // Ancestors are deliberately not checked for symlinks on this hot path:
-    // status only compares bytes with a known OID, and every mutation it
-    // leads to confines its own path.
-    let full = resolve_worktree_path(root, path)?;
-    let metadata = match std::fs::symlink_metadata(&full) {
-        Ok(metadata) if metadata.is_dir() => return Ok(WorktreeFileStatus::absent()),
-        Ok(metadata) => metadata,
-        // A non-directory ancestor reports NotADirectory on Unix.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(WorktreeFileStatus::absent());
-        }
-        Err(source) => {
-            return Err(WorktreeMutationError::Io {
-                operation: "reading",
-                path: path.to_string(),
-                source,
-            });
-        }
-    };
-    if metadata.file_type().is_symlink() {
-        let target = std::fs::read_link(&full).map_err(|source| WorktreeMutationError::Io {
-            operation: "reading symlink",
-            path: path.to_string(),
-            source,
-        })?;
-        return Ok(
-            if target == cache::object::cache_path_oid(objects_dir, expected) {
-                WorktreeFileStatus::matches(None)
-            } else {
-                WorktreeFileStatus::differs()
-            },
-        );
-    }
-    if !metadata.is_file() {
-        return Ok(WorktreeFileStatus::differs());
-    }
-    match check_known_oid::<WorktreeMutationError>(
-        &full,
-        *expected,
-        prior_proof,
-        crate::file_state::stat_proof_from_metadata(&metadata),
-        |candidate| cache::object::hash_file_oid(candidate).map_err(WorktreeMutationError::from),
-    )? {
-        IdentityCheck::Proven => Ok(WorktreeFileStatus::matches(None)),
-        IdentityCheck::Hashed {
-            matches: true,
-            proof,
-            ..
-        } => Ok(WorktreeFileStatus::matches(Some(proof))),
-        IdentityCheck::SizeMismatch | IdentityCheck::Hashed { matches: false, .. } => {
-            Ok(WorktreeFileStatus::differs())
-        }
-    }
-}
-
-pub(crate) fn check_regular_file(
-    root: &Path,
-    path: &GatPath,
-    expected: &Oid,
-    prior_proof: Option<&StatProof>,
-) -> Result<Option<IdentityCheck>, WorktreeMutationError> {
+    strategy: impl FnOnce(u64) -> Option<cache::IngestStrategy>,
+    staging: cache::object::Staging,
+) -> Result<
+    crate::file_state::CoherentObservation<cache::object::HashedObject>,
+    WorktreeMutationError,
+> {
     let full = confine_read(root, path)?;
-    let metadata = match std::fs::symlink_metadata(&full) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(WorktreeMutationError::Io {
-                operation: "reading",
-                path: path.to_string(),
-                source,
-            });
-        }
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    Ok(Some(check_known_oid::<WorktreeMutationError>(
-        &full,
-        *expected,
-        prior_proof,
-        crate::file_state::stat_proof_from_metadata(&metadata),
-        |candidate| cache::object::hash_file_oid(candidate).map_err(WorktreeMutationError::from),
-    )?))
-}
-
-pub(crate) struct WorktreeIngested {
-    pub(crate) ingested: cache::Ingested,
-    pub(crate) proof: StatProof,
-    pub(crate) receipt: cache::CachePublication,
-}
-
-pub(crate) fn ingest_file(
-    root: &Path,
-    objects_dir: &Path,
-    path: &GatPath,
-    strategy: cache::IngestStrategy,
-    large_file_threshold: u64,
-) -> Result<WorktreeIngested, WorktreeMutationError> {
-    let full = confine_read(root, path)?;
-    let observation = crate::file_state::coherent_observation(&full, |before| {
-        let size = before.size;
-        if size > large_file_threshold {
-            cache::object::ingest_file_delta(objects_dir, &full, strategy)
-                .map_err(WorktreeMutationError::from)
-        } else {
-            let file = std::fs::File::open(&full).map_err(|source| CacheError::PathUnreadable {
-                path: full.clone(),
-                source,
-            })?;
-            cache::object::ingest_sized_delta(objects_dir, file, size)
-                .map_err(WorktreeMutationError::from)
-        }
-    })?;
-    let (ingested, receipt) = observation.value;
-    Ok(WorktreeIngested {
-        ingested,
-        proof: observation.proof,
-        receipt,
+    crate::file_state::coherent_observation(&full, |before| {
+        writer
+            .stage_file(&full, before.size, strategy(before.size), staging)
+            .map_err(WorktreeMutationError::from)
     })
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreeMutationError {
+    #[error("worktree verification cancelled")]
+    Cancelled,
     #[error(transparent)]
     Path(#[from] WorktreePathError),
     #[error(transparent)]
@@ -972,25 +991,28 @@ pub enum WorktreeMutationError {
     Prune(#[from] PruneError),
 }
 
-/// Build privately beside the destination, then publish with one rename.
+/// Build privately beside the destination, then check the authorization
+/// against the current leaf immediately before publication.
 /// Failed strategies can clean up only staged files, never existing user data.
 /// A non-directory ancestor is reported as an obstruction before anything is
 /// staged; a directory at the destination is detected only when publishing
 /// fails, keeping the common case free of an extra `lstat`.
 fn materialize(
-    root: &Path,
+    checkout: &mut WorktreeCheckout<'_>,
     objects_dir: &Path,
     path: &GatPath,
     oid: &Oid,
     strategy: &MaterializationStrategy,
-) -> Result<Result<Option<StatProof>, Obstruction>, WorktreeMutationError> {
+    guard: Option<WorktreeGuard>,
+) -> Result<Result<Option<StatProof>, Blocked>, WorktreeMutationError> {
+    let root = checkout.root;
     let dest = resolve_worktree_path(root, path)?;
     let ancestry = check_ancestors(root, &dest, Access::Mutate)?;
-    if ancestry == Ancestry::Obstructed {
-        return Ok(Err(Obstruction::Ancestor));
+    if matches!(ancestry, Ancestry::Obstructed(_)) {
+        return Ok(Err(Blocked::Obstruction(Obstruction::Ancestor)));
     }
     let parent = dest.parent().expect("repository-relative file path");
-    if ancestry == Ancestry::Missing {
+    if matches!(ancestry, Ancestry::Missing(_)) {
         std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
             operation: "creating parent directory for",
             path: path.to_string(),
@@ -998,12 +1020,34 @@ fn materialize(
         })?;
     }
     let object = cache::object::cache_path_oid(objects_dir, oid);
-    match stage(parent, &object, strategy, path)?.persist(&dest) {
-        Ok(()) => Ok(Ok(observe_regular_file_no_follow(&dest))),
+    #[cfg(unix)]
+    checkout.before_mutation(&dest);
+    let staged = stage(parent, &object, strategy, path)?;
+    let publish = match guard {
+        Some(WorktreeGuard(Destination::Vacant)) => staged.persist_noclobber(&dest),
+        Some(guard) if !guard.matches(&dest, objects_dir) => {
+            return Ok(Err(Blocked::Changed));
+        }
+        _ => staged.persist(&dest),
+    };
+    match publish {
+        Ok(()) => {
+            let metadata = std::fs::symlink_metadata(&dest).ok();
+            #[cfg(unix)]
+            checkout.update_link(&dest, identity::LinkChange::Published(metadata.as_ref()));
+            Ok(Ok(metadata
+                .as_ref()
+                .and_then(crate::file_state::stat_proof_from_metadata)))
+        }
         // The failed persist hands back the staged path, which is removed when
         // dropped here.
         Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
-            Ok(Err(Obstruction::Directory))
+            Ok(Err(Blocked::Obstruction(Obstruction::Directory)))
+        }
+        Err(error)
+            if guard.is_some() && error.error.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            Ok(Err(Blocked::Changed))
         }
         Err(error) => Err(WorktreeMutationError::Io {
             operation: "publishing",
@@ -1052,46 +1096,18 @@ fn stage(
 }
 
 /// What [`materialize`] would find in the way, without its symlink rejection.
-/// The leaf is examined first: anything there proves its ancestors are
-/// directories, so the common case costs one `lstat`.
 fn obstruction(root: &Path, path: &GatPath) -> PathResult<Option<Obstruction>> {
     let dest = resolve_worktree_path(root, path)?;
-    match std::fs::symlink_metadata(&dest) {
-        Ok(metadata) if metadata.is_dir() => return Ok(Some(Obstruction::Directory)),
-        Ok(_) => return Ok(None),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => {}
-        Err(source) => {
-            return Err(WorktreePathError::Io {
-                operation: "reading",
-                path: dest,
-                source,
-            });
+    // The planner authorizes any retiring link. A preview must not inspect
+    // the leaf through that link while it is still on disk.
+    match check_ancestors(root, &dest, Access::Read) {
+        Ok(Ancestry::Obstructed(_)) => Ok(Some(Obstruction::Ancestor)),
+        Ok(Ancestry::Missing(_)) | Err(WorktreePathError::SymlinkAncestor { .. }) => Ok(None),
+        Ok(Ancestry::Directories) => {
+            Ok((entry_kind(&dest)? == EntryKind::Directory).then_some(Obstruction::Directory))
         }
+        Err(error) => Err(error),
     }
-    let mut ancestor = root.to_path_buf();
-    let mut components = path.as_str().split('/');
-    components.next_back();
-    for component in components {
-        ancestor.push(component);
-        match std::fs::symlink_metadata(&ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(None),
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Ok(Some(Obstruction::Ancestor)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(WorktreePathError::Io {
-                    operation: "reading",
-                    path: ancestor,
-                    source,
-                });
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Whether removing `removed` and pruning would empty `dir` (named `rel`) and
@@ -1128,41 +1144,54 @@ fn directory_clears(dir: &Path, rel: &str, removed: &HashSet<&str>) -> PathResul
     Ok(touched)
 }
 
-fn remove(root: &Path, path: &GatPath) -> Result<bool, WorktreeMutationError> {
-    remove_managed_file(root, path).map_err(|error| match error {
-        RemoveFileError::Path(error) => error.into(),
-        RemoveFileError::Unlink(source) => WorktreeMutationError::Io {
-            operation: "removing",
-            path: path.to_string(),
-            source,
-        },
+/// A missing or obstructed parent already rules out a managed leaf.
+/// Both bulk removal and guarded retirement use this confinement check.
+fn removal_destination(root: &Path, path: &GatPath) -> PathResult<Option<PathBuf>> {
+    let dest = resolve_worktree_path(root, path)?;
+    let ancestry = check_ancestors(root, &dest, Access::Mutate)?;
+    Ok((ancestry == Ancestry::Directories).then_some(dest))
+}
+
+fn remove_managed_file(root: &Path, path: &GatPath) -> Result<bool, RemovePathError> {
+    let Some(dest) = removal_destination(root, path)? else {
+        return Ok(false);
+    };
+    unlink(&dest).map_err(|source| RemovePathError::Delete {
+        path: path.clone(),
+        source,
     })
 }
 
-enum RemoveFileError {
-    Path(WorktreePathError),
-    Unlink(std::io::Error),
+fn unlink_with_receipt(
+    dest: &Path,
+    path: &GatPath,
+) -> Result<Option<RemovalReceipt>, WorktreeMutationError> {
+    let removed = unlink(dest).map_err(|source| WorktreeMutationError::Io {
+        operation: "removing",
+        path: path.to_string(),
+        source,
+    })?;
+    Ok(removed.then(|| RemovalReceipt { path: path.clone() }))
 }
 
-/// Whether `path` was removed. Nothing is removed, and nothing fails, when
-/// the managed file is already gone: the path is absent, a directory now
-/// occupies it, or an ancestor is no longer a directory. Whatever occupies
-/// the location instead is left untouched.
-fn remove_managed_file(root: &Path, path: &GatPath) -> Result<bool, RemoveFileError> {
-    let dest = resolve_worktree_path(root, path).map_err(RemoveFileError::Path)?;
-    if check_ancestors(root, &dest, Access::Mutate).map_err(RemoveFileError::Path)?
-        == Ancestry::Obstructed
-    {
-        return Ok(false);
-    }
-    match std::fs::remove_file(&dest) {
+fn unlink(dest: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(dest) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         // Checked only after a failure, keeping the common removal one call.
-        Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
+        #[cfg(windows)]
+        Err(_)
+            if std::fs::symlink_metadata(dest).is_ok_and(|metadata| {
+                use std::os::windows::fs::FileTypeExt;
+                metadata.file_type().is_symlink_dir()
+            }) =>
+        {
+            std::fs::remove_dir(dest).map(|()| true)
+        }
+        Err(_) if std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.is_dir()) => {
             Ok(false)
         }
-        Err(source) => Err(RemoveFileError::Unlink(source)),
+        Err(source) => Err(source),
     }
 }
 
@@ -1476,11 +1505,12 @@ mod tests {
         let oid = cached_object(cache.path(), b"payload");
 
         let proof = materialize(
-            root.path(),
+            &mut WorktreeCheckout::new(root.path()),
             cache.path(),
             &path("nested/file.bin"),
             &oid,
             &MaterializationMode::Copy.into(),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -1514,11 +1544,12 @@ mod tests {
                     Oid::from_bytes(*blake3::hash(b"missing").as_bytes())
                 };
                 let result = materialize(
-                    root.path(),
+                    &mut WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path("file.bin"),
                     &oid,
                     &strategy,
+                    None,
                 );
                 if available {
                     assert!(result.unwrap().unwrap().is_some());
@@ -1548,22 +1579,24 @@ mod tests {
             let missing = Oid::from_bytes([0; 32]);
             assert!(
                 materialize(
-                    root.path(),
+                    &mut WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path("file.bin"),
                     &missing,
-                    &MaterializationMode::Copy.into()
+                    &MaterializationMode::Copy.into(),
+                    None,
                 )
                 .is_err()
             );
             assert_eq!(std::fs::read_link(&destination).unwrap(), target);
             let oid = cached_object(cache.path(), b"new content");
             materialize(
-                root.path(),
+                &mut WorktreeCheckout::new(root.path()),
                 cache.path(),
                 &path("file.bin"),
                 &oid,
                 &MaterializationMode::Copy.into(),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1607,13 +1640,14 @@ mod tests {
             assert!(
                 matches!(
                     materialize(
-                        root.path(),
+                        &mut WorktreeCheckout::new(root.path()),
                         cache.path(),
                         &path("file.bin"),
                         &oid,
-                        &mode.into()
+                        &mode.into(),
+                        None,
                     ),
-                    Ok(Err(Obstruction::Directory))
+                    Ok(Err(Blocked::Obstruction(Obstruction::Directory)))
                 ),
                 "{mode}"
             );
@@ -1676,11 +1710,12 @@ mod tests {
             std::fs::write(&destination, b"local edit").unwrap();
 
             materialize(
-                root.path(),
+                &mut WorktreeCheckout::new(root.path()),
                 cache.path(),
                 &path("nested/file.bin"),
                 &oid,
                 &mode.into(),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1710,13 +1745,14 @@ mod tests {
         for nested in ["a/file.bin", "a/b/file.bin"] {
             assert!(matches!(
                 materialize(
-                    root.path(),
+                    &mut WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path(nested),
                     &oid,
-                    &MaterializationMode::Copy.into()
+                    &MaterializationMode::Copy.into(),
+                    None,
                 ),
-                Ok(Err(Obstruction::Ancestor))
+                Ok(Err(Blocked::Obstruction(Obstruction::Ancestor)))
             ));
         }
         assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"user data");
@@ -1914,14 +1950,57 @@ mod tests {
         std::fs::create_dir(root.path().join("directory")).unwrap();
         std::fs::write(root.path().join("file"), b"payload").unwrap();
         for absent in ["missing", "directory", "file/nested", "file/nested/deeper"] {
-            let status = file_status(root.path(), cache.path(), &path(absent), &oid, None).unwrap();
+            let entry = Entry {
+                path: path(absent),
+                oid,
+            };
+            let mut batch = WorktreeClient::new(root.path()).source().verify_files(
+                &crate::CacheClient::open(cache.path().into()),
+                &[WorktreeCheck::Desired {
+                    entry: &entry,
+                    prior: None,
+                }],
+                RecoveryMode::Preview,
+                &mut WorktreeValidation::default(),
+                || {},
+            );
+            let status = batch.files.pop().unwrap().unwrap();
             assert_eq!(status.kind(), WorktreeStatusKind::Absent, "{absent}");
         }
     }
 
     #[test]
+    fn recovering_bytes_with_a_current_proof_needs_no_state_write() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let bytes = b"payload";
+        let entry = Entry {
+            path: path("existing.bin"),
+            oid: Oid::from_bytes(*blake3::hash(bytes).as_bytes()),
+        };
+        let file = root.path().join(entry.path.as_str());
+        std::fs::write(&file, bytes).unwrap();
+        let proof = observe_regular_file_no_follow(&file).unwrap();
+        let prior = crate::MaterializedRow::from_entry(entry.clone(), Some(proof));
+        let mut batch = WorktreeClient::new(root.path()).source().verify_files(
+            &crate::CacheClient::open(cache.path().into()),
+            &[WorktreeCheck::Desired {
+                entry: &entry,
+                prior: Some(&prior),
+            }],
+            RecoveryMode::Publish,
+            &mut WorktreeValidation::rebuild(),
+            || {},
+        );
+        assert_eq!(batch.recovered, HashSet::from([entry.oid]));
+        let status = batch.files.pop().unwrap().unwrap();
+        assert_eq!(status.kind(), WorktreeStatusKind::Matches);
+        assert!(status.into_state_change().is_none());
+    }
+
+    #[test]
     fn status_debug_output_does_not_expose_the_private_stat_proof() {
-        let status = WorktreeFileStatus::matches(None);
+        let status = WorktreeFileStatus::new(WorktreeStatusKind::Matches, Destination::Vacant);
         let output = format!("{status:?}");
 
         assert!(output.contains("Matches"));
