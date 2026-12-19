@@ -921,6 +921,11 @@ impl StateStore {
 }
 
 #[cfg(test)]
+fn fixture_rows(entries: Vec<Entry>) -> gat_core::lock::validated::ValidatedLockFile<'static> {
+    gat_core::lock::validated::ValidatedLockFile::from_owned(Lock { entries }.to_string()).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::repository_layout::RepositoryLayout as Repo;
@@ -1046,10 +1051,26 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([byte; 32]),
                     proof,
-                    entries,
+                    entries: fixture_rows(entries),
                 }],
                 &[],
                 &[],
+            )
+            .unwrap();
+    }
+
+    // Exercise exact and descendant ranges together, including a combination
+    // of paths that cannot occur in a valid lock.
+    fn seed_overlapping_desired_paths(store: &mut StateStore) {
+        store
+            .upsert_desired_for_test(
+                &[
+                    entry("data", 1, 1),
+                    entry("data/a.bin", 2, 2),
+                    entry("data/nested/b.bin", 3, 3),
+                    entry("data.bin", 4, 4),
+                ],
+                LockShardLevels::FLAT,
             )
             .unwrap();
     }
@@ -1480,17 +1501,7 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ],
-        );
+        seed_overlapping_desired_paths(&mut store);
 
         assert_eq!(
             store
@@ -1776,17 +1787,7 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ],
-        );
+        seed_overlapping_desired_paths(&mut store);
 
         let removed = store.remove_desired_prefix(&gp("data")).unwrap();
         assert_eq!(removed, vec!["data", "data/a.bin", "data/nested/b.bin"]);
@@ -2508,7 +2509,7 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[],
@@ -2534,7 +2535,7 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[],
@@ -2552,7 +2553,7 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[RemovedShard {
@@ -2572,7 +2573,7 @@ mod tests {
                     prior_identity: Some(ShardIdentity::from_bytes([2u8; 32])),
                     identity: ShardIdentity::from_bytes([3u8; 32]),
                     proof: stat,
-                    entries: vec![changed],
+                    entries: fixture_rows(vec![changed]),
                 }],
                 &[],
                 &[],
@@ -2594,11 +2595,11 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: stat,
-                    entries: vec![
+                    entries: fixture_rows(vec![
                         entry("data/a.bin", 1, 1),
                         entry("data/b.bin", 2, 2),
                         entry("other.bin", 3, 3),
-                    ],
+                    ]),
                 }],
                 &[],
                 &[],
@@ -2672,11 +2673,11 @@ mod tests {
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
                 proof: stat,
-                entries: vec![entry(
+                entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     (i % 256).to_le_bytes()[0],
                     i as u64,
-                )],
+                )]),
             })
             .collect();
         store.apply_shard_refresh(&initial, &[], &[]).unwrap();
@@ -2687,11 +2688,11 @@ mod tests {
                 prior_identity: Some(ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32])),
                 identity: ShardIdentity::from_bytes([((i).to_le_bytes()[0]).wrapping_add(1); 32]),
                 proof: stat,
-                entries: vec![entry(
+                entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     ((i + 1) % 256).to_le_bytes()[0],
                     i as u64,
-                )],
+                )]),
             })
             .collect();
         let removed: Vec<RemovedShard> = (500..1_000usize)
@@ -2729,7 +2730,7 @@ mod tests {
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
-                    entries: vec![entry("a.bin", 1, 1)],
+                    entries: fixture_rows(vec![entry("a.bin", 1, 1)]),
                 }],
                 &[],
                 &[],
@@ -2753,7 +2754,7 @@ mod tests {
                     prior_identity: Some(ShardIdentity::from_bytes([1u8; 32])),
                     identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
-                    entries: vec![entry("a.bin", 2, 1)],
+                    entries: fixture_rows(vec![entry("a.bin", 2, 1)]),
                 }],
                 &[],
                 &[],
@@ -2799,7 +2800,7 @@ mod tests {
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([i; 32]),
                 proof: stat,
-                entries: vec![entry(&format!("path-{i}.bin"), i, u64::from(i))],
+                entries: fixture_rows(vec![entry(&format!("path-{i}.bin"), i, u64::from(i))]),
             })
             .collect();
         store.apply_shard_refresh(&seed, &[], &[]).unwrap();
@@ -2813,14 +2814,14 @@ mod tests {
                 prior_identity: Some(ShardIdentity::from_bytes([0u8; 32])),
                 identity: ShardIdentity::from_bytes([9u8; 32]),
                 proof: stat,
-                entries: vec![entry("path-0.bin", 9, 0)],
+                entries: fixture_rows(vec![entry("path-0.bin", 9, 0)]),
             },
             ChangedShard {
                 shard_id: nsid(3),
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([3u8; 32]),
                 proof: stat,
-                entries: vec![entry("path-3.bin", 3, 3)],
+                entries: fixture_rows(vec![entry("path-3.bin", 3, 3)]),
             },
         ];
         let stat_only_updates = vec![(nsid(1), stat)];
@@ -2864,7 +2865,7 @@ mod tests {
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([(i % 256).to_le_bytes()[0]; 32]),
                 proof: Some(stat),
-                entries: vec![],
+                entries: fixture_rows(vec![]),
             })
             .collect();
         store.apply_shard_refresh(&seed, &[], &[]).unwrap();

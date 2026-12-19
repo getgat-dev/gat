@@ -617,7 +617,8 @@ pub(super) fn clear_shard_desired_tx(
 }
 
 /// [`apply_shard_rows_tx`] for one shard's freshly reparsed entries.
-pub(super) fn apply_shard_entries_tx(
+#[cfg(test)]
+fn apply_shard_entries_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
     entries: &[Entry],
