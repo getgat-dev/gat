@@ -159,7 +159,6 @@ enum Index<'a> {
     Repair {
         groups: &'a [&'a [Entry]],
         prior: Option<&'a StateStore>,
-        failure: &'a mut Option<StateStoreError>,
     },
     // A preview cannot refresh a stale mirror. Sort borrowed references
     // lazily, only when an object really needs another source.
@@ -603,18 +602,21 @@ impl RecoveryBatch {
         source: &WorktreeSource,
         pending: &mut [Search],
         mut read: impl FnMut(&mut [Search]) + Send,
-    ) -> Result<(), StateStoreError> {
+    ) -> Result<(), (usize, StateStoreError)> {
+        let load = |group: &mut [Search]| {
+            Self::load_priors(store, group).map_err(|error| (group[0].slot, error))
+        };
         let mut groups = pending
             .chunks_mut(PRIOR_BATCH)
             .take_while(|_| !source.is_cancelled());
         let Some(mut ready) = groups.next() else {
             return Ok(());
         };
-        Self::load_priors(store, ready)?;
+        load(ready)?;
         for next in groups {
             rayon::in_place_scope(|scope| {
                 scope.spawn(|_| read(ready));
-                Self::load_priors(store, next)
+                load(next)
             })?;
             ready = next;
         }
@@ -627,7 +629,7 @@ impl RecoveryBatch {
     pub(crate) fn run(
         &mut self,
         writer: Option<&CacheWriter>,
-        mut sources: Option<&mut RecoverySources<'_>>,
+        sources: Option<&mut RecoverySources<'_>>,
         on_complete: impl Fn() + Sync,
     ) -> Vec<SearchResult> {
         let mut results = Vec::with_capacity(self.pending.len());
@@ -644,17 +646,15 @@ impl RecoveryBatch {
             }));
         };
         if let Some(Index::Repair {
-            prior: Some(store),
-            failure,
-            ..
-        }) = sources.as_deref_mut().map(|s| &mut s.index)
+            prior: Some(store), ..
+        }) = sources.as_deref().map(|s| &s.index)
         {
-            if let Err(error) =
+            if let Err((slot, error)) =
                 Self::read_with_priors(store, &self.reader.source, &mut self.pending, read)
             {
                 // In-flight reads have joined. Keep their results and
                 // refutations, but never start a group with unknown priors.
-                failure.replace(error);
+                results.push((slot, Err(crate::CacheError::WorktreeState(Box::new(error)))));
                 self.pending.clear();
             }
         } else {
@@ -1162,34 +1162,30 @@ impl CacheClient {
         prior: Option<&StateStore>,
         on_complete: impl Fn() + Sync,
     ) -> CacheRepairBatch {
-        let mut results = Vec::with_capacity(groups.len());
-        let mut state_error = None;
-        let disproved = {
-            let index = Index::Repair {
-                groups,
-                prior,
-                failure: &mut state_error,
-            };
-            let mut sources = RecoverySources::new(source, index, |_| true);
-            let requests = groups
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, entries)| entries.first().map(|entry| (slot, entry.oid)));
-            self.recover_window(
-                &mut sources,
-                requests,
-                RecoveryMode::Publish,
-                |_, _| true,
-                on_complete,
-                |_, result| results.push(result),
-            );
-            sources.disproved.take()
+        let mut repair = CacheRepairBatch {
+            results: Vec::with_capacity(groups.len()),
+            ..Default::default()
         };
-        CacheRepairBatch {
-            results,
-            disproved,
-            state_error,
-        }
+        let mut sources = RecoverySources::new(source, Index::Repair { groups, prior }, |_| true);
+        let requests = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entries)| entries.first().map(|entry| (slot, entry.oid)));
+        self.recover_window(
+            &mut sources,
+            requests,
+            RecoveryMode::Publish,
+            |_, _| true,
+            on_complete,
+            |_, result| match result {
+                Err(crate::CacheError::WorktreeState(error)) => {
+                    repair.state_error.get_or_insert(*error);
+                }
+                other => repair.results.push(other),
+            },
+        );
+        repair.disproved = sources.disproved.take();
+        repair
     }
 
     fn recover_window(
@@ -1582,6 +1578,47 @@ mod tests {
         assert_eq!(
             std::fs::read(root.object_path_for_test(&oid)).unwrap(),
             b"seed"
+        );
+    }
+
+    #[test]
+    fn a_failed_repair_checkpoint_is_a_state_error_and_leaves_the_source_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let store = StateStore::open(&repo).unwrap();
+        let root = repo.resolve_cache_root(None);
+        let entry = Entry {
+            path: GatPath::parse_canonical("file").unwrap(),
+            oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+        };
+        std::fs::write(tmp.path().join("file"), b"payload").unwrap();
+        let conn = rusqlite::Connection::open(repo.materialized_db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF pending_replacements
+             ON reconciliation_meta BEGIN SELECT RAISE(FAIL, 'blocked'); END;",
+        )
+        .unwrap();
+        let repair = || {
+            root.deferred_client().repair_files(
+                repo.worktree_client().source(),
+                &[std::slice::from_ref(&entry)],
+                Some(&store),
+                || {},
+            )
+        };
+        let failed = repair();
+        assert!(failed.state_error.is_some());
+        assert!(failed.results.is_empty());
+        assert!(!root.presence().contains(&entry.oid));
+
+        conn.execute_batch("DROP TRIGGER reject_checkpoint")
+            .unwrap();
+        let retried = repair();
+        assert!(retried.state_error.is_none());
+        assert!(matches!(retried.results.as_slice(), [Ok(true)]));
+        assert_eq!(
+            std::fs::read(root.object_path_for_test(&entry.oid)).unwrap(),
+            b"payload"
         );
     }
 
