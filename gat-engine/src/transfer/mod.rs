@@ -1,4 +1,10 @@
 //! Shared streaming transfer primitives.
+//!
+//! [`ObjectDemand`] decides which selected path first needs a given copy.
+//! Downloads share one cache destination. Uploads and remote status also
+//! distinguish the destination remote. The transfer coordinator associates
+//! later paths with the active copy so completing one object can credit
+//! many files. Once the copy has finished, later paths can count immediately.
 
 mod cache_error;
 mod download;

@@ -1,9 +1,6 @@
-//! SQLite-backed persistence for materialized state and reconciliation
-//! (`.gat/state/state.sqlite3`). `StateStore` is the only thing in
-//! the crate that knows SQL; every other module still deals in
-//! [`Entry`]/[`Lock`], the same semantic model `gat.lock` uses -- this
-//! module only changes how that data is stored and mutated, never what it
-//! means.
+//! Repository state and candidate discovery in `.gat/state/state.sqlite3`.
+//! [`StateStore`] owns the schema and queries. Its readers pin a desired
+//! generation so a path walk and any object lookups see the same lock.
 //!
 //! ## Derived data, never authoritative
 //!
@@ -68,6 +65,13 @@
 //! The shard index keeps retired paths under the null key even for flat
 //! locks. A clean flat lock contributes no keys. The dirty index also
 //! covers additions and replacements, which can vastly outnumber removals.
+//! Dense walks use the primary table in path order. A bounded probe of
+//! retired paths selects the active-path index for sparse walks.
+//!
+//! The six-byte prefix narrows an object lookup. Every query compares
+//! the complete desired OID and filters paths by selection before offering
+//! recovery candidates. A candidate still needs a verified content read
+//! before it can populate the cache.
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
 //! alias `path`, which is already the natural, unique key every lookup

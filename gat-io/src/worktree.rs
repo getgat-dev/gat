@@ -1,4 +1,11 @@
 //! Repository worktree path resolution, inspection, and physical mutation.
+//!
+//! [`WorktreeValidation`] observes paths in checkout order. Its file status
+//! carries the evidence needed to guard a later change to that path.
+//! [`RecoverySources`] searches by object ID when a transfer or repair
+//! needs verified bytes. Both use the same staged reads and retain evidence
+//! that contradicts a recorded file identity, even if publication fails.
+//! A cache publication alone never authorizes replacing a working file.
 
 mod identity;
 mod observations;
