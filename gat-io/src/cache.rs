@@ -7,6 +7,7 @@ pub(crate) mod maintenance;
 pub(crate) mod object;
 pub(crate) mod proof;
 pub(crate) mod root;
+mod staging;
 
 pub use root::CacheRoot;
 

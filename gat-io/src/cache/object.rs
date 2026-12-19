@@ -327,6 +327,10 @@ impl CacheWriter {
         if matches!(staging, Staging::Speculative) {
             race_test_hooks::fire_before_read(path);
         }
+        let _permit = self.root.staging.acquire(size);
+        if cancelled() {
+            return Ok(None);
+        }
         let file = File::open(path).map_err(|source| source_unreadable(path, source))?;
         let staged = match staging {
             Staging::Required => StagedObject::new(self.prepare_write()?)?,
@@ -348,9 +352,14 @@ impl CacheWriter {
         staging: Staging,
     ) -> Result<HashedObject> {
         if let Some(strategy) = strategy {
+            let file = LocalFile {
+                path,
+                size,
+                budget: &self.root.staging,
+            };
             let staged = self
                 .prepare_write()
-                .and_then(|root| ingest_file_to_tmp(root, path, strategy));
+                .and_then(|root| file.stage(root, strategy));
             return match staged {
                 Ok((tmp, oid, size)) => Ok(HashedObject {
                     tmp: Ok(tmp),
@@ -697,21 +706,19 @@ pub use gat_core::config::{DEFAULT_INGEST_STRATEGY, IngestStrategy};
 /// publication's proof through a standalone proof-store connection.
 #[cfg(any(test, feature = "test-support"))]
 pub fn ingest_file(objects_dir: &Path, path: &Path, strategy: IngestStrategy) -> Result<Ingested> {
-    let (tmp, oid, size) = ingest_file_to_tmp(objects_dir, path, strategy)?;
+    let budget = super::staging::StagingBudget::default();
+    let size = path
+        .metadata()
+        .map_err(|source| source_unreadable(path, source))?
+        .len();
+    let (tmp, oid, size) = LocalFile {
+        path,
+        size,
+        budget: &budget,
+    }
+    .stage(objects_dir, strategy)?;
     sync_staged(&tmp)?;
     finalize_tmp(objects_dir, tmp, oid, size)
-}
-
-fn ingest_file_to_tmp(
-    objects_dir: &Path,
-    path: &Path,
-    strategy: IngestStrategy,
-) -> Result<(NamedTempFile, Oid, u64)> {
-    match strategy {
-        IngestStrategy::Safe => ingest_file_safe_to_tmp(objects_dir, path),
-        IngestStrategy::Hybrid => ingest_file_hybrid_to_tmp(objects_dir, path),
-        IngestStrategy::Mmap => ingest_file_mmap_to_tmp(objects_dir, path),
-    }
 }
 
 fn source_unreadable(path: &Path, source: std::io::Error) -> CacheError {
@@ -721,94 +728,117 @@ fn source_unreadable(path: &Path, source: std::io::Error) -> CacheError {
     }
 }
 
-/// [`IngestStrategy::Safe`] (the default): copy `path` into the cache, then
-/// hash the *copy* rather than the source.
-///
-/// Hashing the durable copy guarantees the invariant a content-addressed
-/// cache depends on: a published object's bytes always match its own oid,
-/// even if the source is modified while `gat add` runs. `Hybrid` and `Mmap`
-/// trade that guarantee for speed; see their own documentation.
-fn ingest_file_safe_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let tmp = create_tmp_file(objects_dir)?;
-    let size = std::fs::copy(path, tmp.path()).map_err(|source| source_unreadable(path, source))?;
-    let oid = hash_file_oid(tmp.path(), size)?;
-    Ok((tmp, oid, size))
+/// The large-file strategies share the same private destination and
+/// scheduling budget. Only the copy competes for local write capacity.
+struct LocalFile<'a> {
+    path: &'a Path,
+    size: u64,
+    budget: &'a super::staging::StagingBudget,
 }
 
-/// Copies and hashes the source concurrently, then checks whether the
-/// source's size/mtime changed during the operation. Unchanged means the
-/// concurrent hash-of-source is trusted; changed (or unreadable) means the
-/// copy is re-hashed instead, as `Safe` does.
-///
-/// The mtime/size check is a heuristic, not a proof: a source rewritten
-/// with identical size within one mtime tick can slip past it, in which
-/// case the trusted hash and the published copy can disagree. Choosing
-/// `Hybrid` over `Safe` is an explicit trade of that narrow correctness
-/// gap for speed.
-fn ingest_file_hybrid_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let tmp = create_tmp_file(objects_dir)?;
-    // A no-follow size + mtime observation before and after the concurrent
-    // copy+hash; a missing or non-regular observation counts as changed.
-    let before = observe_regular_file_no_follow(path);
-    let (copy_result, hash_result) = rayon::join(
-        || std::fs::copy(path, tmp.path()),
-        || -> std::io::Result<blake3::Hash> {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_mmap_rayon(path)?;
-            Ok(hasher.finalize())
-        },
-    );
-    let size = copy_result.map_err(|source| source_unreadable(path, source))?;
-    let unchanged = before
-        .zip(observe_regular_file_no_follow(path))
-        .is_some_and(|(before, after)| after.matches(&before));
-    let oid = if unchanged {
-        let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
-        Oid::from_bytes(*hash.as_bytes())
-    } else {
-        hash_file_oid(tmp.path(), size)?
-    };
-    Ok((tmp, oid, size))
-}
-
-/// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
-/// the copy and the hash both read from that single mapping, instead of two
-/// independent reads of `path`.
-///
-/// The source file must remain stable for the lifetime of the mapping. A
-/// file-backed mmap is not an immutable snapshot, so concurrent writers,
-/// truncation, or replacing `path` while the mapping is alive are outside
-/// this strategy's safety assumptions. Choose `Safe` instead when
-/// source-file stability cannot be guaranteed.
-fn ingest_file_mmap_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let mut tmp = create_tmp_file(objects_dir)?;
-    let src = File::open(path).map_err(|source| source_unreadable(path, source))?;
-    let size = src
-        .metadata()
-        .map_err(|source| source_unreadable(path, source))?
-        .len();
-    if size == 0 {
-        // Mapping a zero-length file is invalid; there is nothing to copy.
-        return Ok((tmp, Oid::from_bytes(*blake3::hash(&[]).as_bytes()), 0));
+impl LocalFile<'_> {
+    fn stage(
+        &self,
+        objects_dir: &Path,
+        strategy: IngestStrategy,
+    ) -> Result<(NamedTempFile, Oid, u64)> {
+        let mut tmp = create_tmp_file(objects_dir)?;
+        let (oid, size) = match strategy {
+            IngestStrategy::Safe => {
+                // Hash exactly the bytes to be published, even if the
+                // source changed during the copy.
+                let size = self.copy(&tmp)?;
+                (hash_file_oid(tmp.path(), size)?, size)
+            }
+            IngestStrategy::Hybrid => self.hybrid(&tmp)?,
+            IngestStrategy::Mmap => self.mmap(&mut tmp)?,
+        };
+        Ok((tmp, oid, size))
     }
-    // SAFETY: file-backed mmap requires the mapped file to remain stable for
-    // the lifetime of the mapping. Callers only reach this path by
-    // explicitly choosing `IngestStrategy::Mmap`, and doing so means taking
-    // responsibility for ensuring `path` is not concurrently modified,
-    // truncated, or replaced while `mmap` is alive.
-    #[allow(unsafe_code)]
-    let mmap =
-        unsafe { memmap2::Mmap::map(&src) }.map_err(|source| source_unreadable(path, source))?;
-    let (write_result, hash) = rayon::join(
-        || tmp.as_file_mut().write_all(&mmap),
-        || {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_rayon(&mmap);
-            hasher.finalize()
-        },
-    );
-    write_result.map_err(|source| staging_unwritable(&tmp, source))?;
-    Ok((tmp, Oid::from_bytes(*hash.as_bytes()), size))
+
+    fn copy(&self, tmp: &NamedTempFile) -> Result<u64> {
+        let _permit = self.budget.acquire(self.size);
+        std::fs::copy(self.path, tmp.path()).map_err(|source| source_unreadable(self.path, source))
+    }
+
+    /// Copies and hashes the source concurrently, then checks whether the
+    /// source's size/mtime changed during the operation. Unchanged means the
+    /// concurrent hash-of-source is trusted; changed (or unreadable) means the
+    /// copy is re-hashed instead, as `Safe` does.
+    ///
+    /// The mtime/size check is a heuristic, not a proof: a source rewritten
+    /// with identical size within one mtime tick can slip past it, in which
+    /// case the trusted hash and the published copy can disagree. Choosing
+    /// `Hybrid` over `Safe` is an explicit trade of that narrow correctness
+    /// gap for speed.
+    fn hybrid(&self, tmp: &NamedTempFile) -> Result<(Oid, u64)> {
+        let path = self.path;
+        // A no-follow size + mtime observation before and after the concurrent
+        // copy+hash; a missing or non-regular observation counts as changed.
+        let before = observe_regular_file_no_follow(path);
+        let (copy_result, hash_result) = rayon::join(
+            || self.copy(tmp),
+            || -> std::io::Result<blake3::Hash> {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_mmap_rayon(path)?;
+                Ok(hasher.finalize())
+            },
+        );
+        let size = copy_result?;
+        let unchanged = before
+            .zip(observe_regular_file_no_follow(path))
+            .is_some_and(|(before, after)| after.matches(&before));
+        let oid = if unchanged {
+            let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
+            Oid::from_bytes(*hash.as_bytes())
+        } else {
+            hash_file_oid(tmp.path(), size)?
+        };
+        Ok((oid, size))
+    }
+
+    /// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
+    /// the copy and the hash both read from that single mapping, instead of two
+    /// independent reads of `path`.
+    ///
+    /// The source file must remain stable for the lifetime of the mapping. A
+    /// file-backed mmap is not an immutable snapshot, so concurrent writers,
+    /// truncation, or replacing `path` while the mapping is alive are outside
+    /// this strategy's safety assumptions. Choose `Safe` instead when
+    /// source-file stability cannot be guaranteed.
+    fn mmap(&self, tmp: &mut NamedTempFile) -> Result<(Oid, u64)> {
+        let path = self.path;
+        let src = File::open(path).map_err(|source| source_unreadable(path, source))?;
+        let size = src
+            .metadata()
+            .map_err(|source| source_unreadable(path, source))?
+            .len();
+        if size == 0 {
+            // Mapping a zero-length file is invalid; there is nothing to copy.
+            return Ok((Oid::from_bytes(*blake3::hash(&[]).as_bytes()), 0));
+        }
+        // SAFETY: file-backed mmap requires the mapped file to remain stable for
+        // the lifetime of the mapping. Callers only reach this path by
+        // explicitly choosing `IngestStrategy::Mmap`, and doing so means taking
+        // responsibility for ensuring `path` is not concurrently modified,
+        // truncated, or replaced while `mmap` is alive.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { memmap2::Mmap::map(&src) }
+            .map_err(|source| source_unreadable(path, source))?;
+        let (write_result, hash) = rayon::join(
+            || {
+                let _permit = self.budget.acquire(size);
+                tmp.as_file_mut().write_all(&mmap)
+            },
+            || {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_rayon(&mmap);
+                hasher.finalize()
+            },
+        );
+        write_result.map_err(|source| staging_unwritable(tmp, source))?;
+        Ok((Oid::from_bytes(*hash.as_bytes()), size))
+    }
 }
 
 /// Publish `tmp` with a standalone proof-store connection, trusting an

@@ -19,6 +19,7 @@ pub struct CacheRoot {
 #[derive(Debug)]
 pub(crate) struct CacheRootInner {
     pub(crate) objects_dir: PathBuf,
+    pub(super) staging: super::staging::StagingBudget,
     local_directory: Option<Arc<crate::local_directory::LocalDirectory>>,
     local_membership: OnceLock<bool>,
     membership_resolution: Mutex<()>,
@@ -83,6 +84,7 @@ impl CacheRootInner {
         };
         Self {
             objects_dir,
+            staging: Default::default(),
             local_directory,
             local_membership,
             membership_resolution: Mutex::new(()),
