@@ -2,34 +2,9 @@ use super::ReceiveError;
 use super::receive::{ReceiveObject, WorkerError, start_receives};
 use super::spawned::Spawned;
 use crate::operation::Operation;
-use crate::path_policy::ResolvedRemote;
 use crate::remote_executor::TransferQueue;
-use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::CachePublication;
-
-/// One route-resolved object to repair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepairObject {
-    object: ReceiveObject,
-    /// Desired entries referencing the object, counted as progress.
-    entries: u64,
-}
-
-impl RepairObject {
-    #[must_use]
-    pub const fn new(
-        oid: Oid,
-        representative_path: GatPath,
-        remote: ResolvedRemote,
-        entries: u64,
-    ) -> Self {
-        Self {
-            object: ReceiveObject::new(oid, representative_path, remote),
-            entries,
-        }
-    }
-}
 
 /// A terminal repair result paired with its object identity.
 #[derive(Debug)]
@@ -55,7 +30,7 @@ pub struct RepairResult {
 /// coordinator holds this operation's transfer admission.
 pub fn repair(
     operation: &mut Operation<'_>,
-    objects: &[RepairObject],
+    objects: &[ReceiveObject],
     progress: &gat_core::progress::ProgressHandle,
 ) -> Vec<RepairResult> {
     if objects.is_empty() {
@@ -66,8 +41,7 @@ pub fn repair(
     let mut queue = TransferQueue::default();
     // Every object resolves to a queued download or an immediate error.
     let mut results = Vec::with_capacity(objects.len());
-    for (index, repair) in objects.iter().enumerate() {
-        let object = &repair.object;
+    for (index, object) in objects.iter().enumerate() {
         let opened = services
             .validate_remote(&object.remote)
             .map_err(ReceiveError::Identity)
@@ -85,7 +59,7 @@ pub fn repair(
             });
         let result = opened.map(|client| queue.push(object.remote.id(), index, client));
         if result.is_err() {
-            progress.inc(repair.entries);
+            progress.inc(object.entries);
         }
         results.push(RepairResult {
             oid: object.oid,
@@ -107,7 +81,7 @@ pub fn repair(
                 results[index].result = Err(ReceiveError::from_worker(
                     services.remotes_catalog,
                     services.policy,
-                    &objects[index].object,
+                    &objects[index],
                     source,
                 ));
             }
@@ -121,7 +95,7 @@ pub fn repair(
             executor,
             usize::MAX,
             &cache_writer,
-            |index| objects[index].object.oid,
+            |index| objects[index].oid,
             &mut spawned,
         );
         for index in cancelled {
@@ -175,6 +149,7 @@ impl Drop for Publications<'_> {
 mod tests {
     use super::*;
     use crate::transfer::fixtures::{remote_objects, repository, resolved};
+    use gat_core::lexical_path::GatPath;
     use gat_core::progress::{ActivityBackend, NoopProgress, ProgressActivity, ProgressTask};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,7 +196,7 @@ mod tests {
         let path = GatPath::parse_canonical("data").unwrap();
         let objects: Vec<_> = oids
             .iter()
-            .map(|oid| RepairObject::new(*oid, path.clone(), resolved(&operation, "origin"), 1))
+            .map(|oid| ReceiveObject::new(*oid, path.clone(), resolved(&operation, "origin")))
             .collect();
         let task = ProgressTask::from_backend(Arc::new(PanicOnceComplete {
             total: u64::try_from(objects.len()).unwrap(),
@@ -268,7 +243,8 @@ mod tests {
             .iter()
             .zip(1..)
             .map(|(oid, entries)| {
-                RepairObject::new(*oid, path.clone(), resolved(&operation, "origin"), entries)
+                ReceiveObject::new(*oid, path.clone(), resolved(&operation, "origin"))
+                    .for_paths(entries)
             })
             .collect();
         let counter = Arc::new(Counter::default());

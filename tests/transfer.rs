@@ -76,12 +76,12 @@ fn push_with_history(
 }
 
 fn push_selected(
-    mut desired: DesiredOperation<'_>,
+    desired: DesiredOperation<'_>,
     remote: Option<&RemoteName>,
     progress: &dyn ProgressReporter,
 ) -> Result<gat_command::PushOutcome, gat_command::PushError> {
     gat_command::test_support::push_with_desired_operation(
-        &mut desired,
+        desired,
         gat_command::TransferRequest {
             selection: Some(Selection::root()),
             remote: remote.cloned(),
@@ -454,6 +454,798 @@ fn fetch_downloads_a_file_added_but_not_yet_git_added_or_committed() {
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
     assert!(cache_root(&repo).presence().contains(&oid));
+}
+
+#[test]
+fn pull_recovers_from_a_matching_working_file_while_fetch_remains_cache_only() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("a.bin"), b"local").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let object = common::only_cached_object_path(tmp.path());
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+    assert!(fetch_current(&repo, &Selection::root(), None, &NoopProgress).is_err());
+    assert!(!object.exists());
+    // No materialized proof survives. The coherent recovery read itself
+    // can supply one, subject to reconciliation checking the file again.
+    std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    let _hook = gat_io::cache_race_test_hooks::install(tmp.path().join("a.bin"), move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let progress = RecordingProgress::new();
+    let outcome = pull_current(&repo, Selection::root(), None, &progress).unwrap();
+    assert!(outcome.is_clean());
+    assert_eq!(outcome.fetched, 0);
+    assert_eq!(outcome.changes().recovered, 1);
+    assert_eq!(outcome.outcome.replaced, 0);
+    assert_eq!(std::fs::read(object).unwrap(), b"local");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let store = storage::StateStore::open(&layout(tmp.path())).unwrap();
+    let rows = store.load_all_raw().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(storage::state_materialized_row_has_proof_for_test(&rows[0]));
+    let task = progress.only(ProgressOperation::Pulling);
+    assert_eq!(task.position, 1);
+    assert!(
+        task.activities
+            .contains(&ProgressActivity::ReconcilingWorkingTree)
+    );
+    assert_eq!(
+        progress
+            .tasks()
+            .iter()
+            .filter(|task| task.unit.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn pull_counts_cached_recovered_and_downloaded_objects_once_and_preserves_edits() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    for file in ["cached", "recover", "download", "edited"] {
+        std::fs::write(tmp.path().join(file), file).unwrap();
+    }
+    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+    push(&repo, None, None, &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    for entry in &lock.entries {
+        if entry.path.as_str() != "cached" {
+            cache.make_object_writable_for_test(&entry.oid).unwrap();
+            std::fs::remove_file(cache.object_path_for_test(&entry.oid)).unwrap();
+        }
+        if entry.path.as_str() == "recover" {
+            std::fs::remove_file(remote.path().join(storage::object_key_oid(&entry.oid))).unwrap();
+        }
+    }
+    std::fs::remove_file(tmp.path().join("download")).unwrap();
+    std::fs::write(tmp.path().join("edited"), b"edited locally").unwrap();
+    let progress = RecordingProgress::new();
+    let outcome = pull_current(&repo, Selection::root(), None, &progress).unwrap();
+    assert_eq!(outcome.fetched, 2);
+    assert_eq!(outcome.changes().recovered, 1);
+    assert_eq!(outcome.outcome.conflicts, ["edited".to_owned()]);
+    assert_eq!(
+        std::fs::read(tmp.path().join("edited")).unwrap(),
+        b"edited locally"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("download")).unwrap(),
+        b"download"
+    );
+    assert_eq!(progress.only(ProgressOperation::Pulling).position, 4);
+    for entry in &lock.entries {
+        assert_eq!(
+            std::fs::read(cache.object_path_for_test(&entry.oid)).unwrap(),
+            entry.path.as_str().as_bytes()
+        );
+    }
+}
+
+#[test]
+fn push_recovers_current_content_only_when_the_remote_also_needs_it() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("a.bin"), b"local").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let oid = common::only_tracked_oid(tmp.path());
+    let object = cache_root(&repo).object_path_for_test(&oid);
+    let uploaded = remote.path().join(storage::object_key_oid(&oid));
+
+    for needs_upload in [true, false] {
+        std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+        let progress = RecordingProgress::new();
+        let outcome = push(&repo, None, None, &progress).unwrap();
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(std::fs::read(&uploaded).unwrap(), b"local");
+        assert_eq!(object.exists(), needs_upload);
+        assert_eq!(progress.only(ProgressOperation::Pushing).position, 1);
+        assert_eq!(common::only_tracked_oid(tmp.path()), oid);
+    }
+}
+
+#[test]
+fn current_transfers_skip_a_proven_previous_version_before_trying_another_copy() {
+    common::enter_remote_runtime!();
+    for (pulling, edited) in [(true, true), (true, false), (false, false)] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let remote = tempfile::tempdir().unwrap();
+        remote_add_with_default(
+            &repo,
+            "origin",
+            gat_io::remote_file_url_for_test(remote.path()),
+        )
+        .unwrap();
+        let prior = tmp.path().join("a.bin");
+        std::fs::write(&prior, b"stale previous version").unwrap();
+        std::fs::write(tmp.path().join("z.bin"), b"desired").unwrap();
+        add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+        let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+        let desired = lock.entries[1].oid;
+        lock.entries[0].oid = desired;
+        repo.publish_lock_fixture(&lock).unwrap();
+        std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+        if edited {
+            common::edit_preserving_stat(&prior, b"local previous version");
+        }
+        let object = cache_root(&repo).object_path_for_test(&desired);
+        let _guard = gat_io::cache_race_test_hooks::install(prior.clone(), move |_| {
+            // Only checkout can read this path, after another copy has
+            // supplied the object and a replacement is possible.
+            assert!(
+                pulling && object.is_file(),
+                "used a known previous version as a source"
+            );
+        });
+        if pulling {
+            let result = pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
+            assert_eq!(result.changes().recovered, 1);
+            if edited {
+                assert_eq!(result.outcome.conflicts, ["a.bin"]);
+                assert_eq!(std::fs::read(prior).unwrap(), b"local previous version");
+            } else {
+                assert!(result.is_clean());
+                assert_eq!(std::fs::read(prior).unwrap(), b"desired");
+            }
+        } else {
+            let result = push(&repo, None, None, &NoopProgress).unwrap();
+            assert!(result.is_complete());
+            assert_eq!(
+                std::fs::read(remote.path().join(storage::object_key_oid(&desired))).unwrap(),
+                b"desired"
+            );
+            assert_eq!(std::fs::read(prior).unwrap(), b"stale previous version");
+        }
+    }
+}
+
+/// The first path can restore the cache before any worker visits the
+/// edited destination. Its old length and timestamp still look valid.
+fn prepare_replacement(repo: &Repo, root: &Path, remote: &Path) -> [gat_core::oid::Oid; 2] {
+    remote_add_with_default(repo, "origin", gat_io::remote_file_url_for_test(remote)).unwrap();
+    for (name, bytes) in [
+        ("a.bin", "one"),
+        ("b.bin", "other"),
+        ("y.bin", "prior"),
+        ("z.bin", "old"),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    add(repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    let mut lock = gat_io::LockStore::load_repository(&layout(root)).unwrap();
+    let recovered = lock.entries[0].oid;
+    // Both destinations change. Only z needs the evicted object.
+    lock.entries[2].oid = lock.entries[1].oid;
+    lock.entries[3].oid = recovered;
+    repo.publish_lock_fixture(&lock).unwrap();
+    common::edit_preserving_stat(&root.join("z.bin"), b"new");
+    let cache = cache_root(repo);
+    cache.make_object_writable_for_test(&recovered).unwrap();
+    std::fs::remove_file(cache.object_path_for_test(&recovered)).unwrap();
+    [recovered, lock.entries[1].oid]
+}
+
+#[test]
+fn retrying_a_failed_pull_protects_the_previous_version_of_a_recovered_object() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    let [recovered, missing] = prepare_replacement(&repo, tmp.path(), remote.path());
+    let edited = tmp.path().join("z.bin");
+    std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
+    let cache = cache_root(&repo);
+    cache.make_object_writable_for_test(&missing).unwrap();
+    std::fs::remove_file(cache.object_path_for_test(&missing)).unwrap();
+
+    let pull = || pull_current(&repo, Selection::root(), None, &NoopProgress);
+    assert!(pull().is_err());
+    assert!(cache.presence().contains(&recovered));
+    assert_eq!(std::fs::read(&edited).unwrap(), b"new");
+
+    let object = remote.path().join(storage::object_key_oid(&missing));
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(object, b"other").unwrap();
+    let retry = pull().unwrap();
+    assert_eq!(retry.outcome.conflicts, ["z.bin"]);
+    assert_eq!(std::fs::read(&edited).unwrap(), b"new");
+    assert_eq!(std::fs::read(tmp.path().join("b.bin")).unwrap(), b"other");
+}
+
+fn rematerialize(
+    repo: &Repo,
+    selection: Selection,
+) -> Result<gat_engine::SyncOutcome, gat_engine::SyncError> {
+    let mut operation = DesiredOperation::acquire(repo, &NoopProgress)
+        .unwrap()
+        .finish_selection();
+    gat_engine::sync_from_snapshot(
+        &mut operation,
+        &gat_engine::SyncOptions {
+            selection,
+            policy: gat_engine::ReconciliationPolicy::Validate {
+                rematerialize: true,
+            },
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+#[test]
+fn recovery_before_checkout_requires_a_durable_replacement_check() {
+    common::enter_remote_runtime!();
+    for command in ["pull", "push", "repair", "add", "add-new", "sync"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let remote = tempfile::tempdir().unwrap();
+        let [target, _] = prepare_replacement(&repo, tmp.path(), remote.path());
+        // A newly added path can also supply bytes for another path's
+        // pending replacement, without a reuse candidate in the ledger.
+        if command == "add-new" {
+            std::fs::write(tmp.path().join("x.bin"), b"one").unwrap();
+        }
+        let db = rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF pending_recovery ON reconciliation_meta
+             WHEN OLD.pending_recovery = 0 AND (NEW.pending_recovery <> 0 OR NEW.pending_replacements IS NOT NULL)
+             BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+        ).unwrap();
+        let scoped = scoped_selection(Path::new("a.bin"));
+        let recover = || match command {
+            "pull" => pull_current(&repo, scoped.clone(), None, &NoopProgress).is_ok(),
+            "push" => push(&repo, Some(&scoped), None, &NoopProgress).is_ok(),
+            "repair" => repo.maintenance().repair_cache(&Default::default()).is_ok(),
+            "sync" => rematerialize(&repo, scoped.clone()).is_ok(),
+            "add" => add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).is_ok(),
+            "add-new" => add(&repo, &[PathBuf::from("x.bin")], &NoopProgress).is_ok(),
+            _ => unreachable!(),
+        };
+        assert!(!recover(), "{command} ignored a failed checkpoint");
+        assert!(!cache_root(&repo).presence().contains(&target), "{command}");
+
+        db.execute_batch("DROP TRIGGER reject_checkpoint").unwrap();
+        assert!(recover(), "{command}");
+        assert!(cache_root(&repo).presence().contains(&target));
+        // A successful checkout confined to a.bin cannot discharge
+        // validation for the unvisited z.bin.
+        let unrelated = tmp.path().join("y.bin");
+        let _guard = gat_io::cache_race_test_hooks::install(unrelated.clone(), |_| {
+            panic!("a different recovered object cannot require this file's bytes");
+        });
+        let result = pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
+        assert_eq!(result.outcome.conflicts, ["z.bin"], "{command}");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"other");
+        assert_eq!(std::fs::read(tmp.path().join("z.bin")).unwrap(), b"new");
+    }
+}
+
+#[test]
+fn interrupting_local_recovery_skips_siblings_and_discards_unpublished_bytes() {
+    common::enter_remote_runtime!();
+    for pulling in [true, false] {
+        for matching in [true, false] {
+            let tmp = test_repo();
+            let repo = ::test_support::repository(tmp.path());
+            let remote = tempfile::tempdir().unwrap();
+            remote_add_with_default(
+                &repo,
+                "origin",
+                gat_io::remote_file_url_for_test(remote.path()),
+            )
+            .unwrap();
+            for name in ["a.bin", "b.bin", "z.bin"] {
+                std::fs::write(tmp.path().join(name), b"shared").unwrap();
+            }
+            add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+            let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+            let object = cache_root(&repo).object_path_for_test(&oid);
+            if !matching {
+                std::fs::write(tmp.path().join("a.bin"), b"modified").unwrap();
+            }
+            std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+            std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+            let desired = DesiredOperation::acquire(&repo, &NoopProgress).unwrap();
+            let cancellation = desired.operation().transfer_cancellation();
+            let _first =
+                gat_io::cache_race_test_hooks::install(tmp.path().join("a.bin"), move |_| {
+                    cancellation.cancel();
+                });
+            let _next = gat_io::cache_race_test_hooks::install(tmp.path().join("b.bin"), |_| {
+                panic!("recovery opened a new source after cancellation")
+            });
+            if pulling {
+                let error = pull_selected(desired, Selection::root(), None, None, &NoopProgress)
+                    .unwrap_err();
+                assert!(matches!(error, gat_command::SyncError::Fetch(source)
+                    if matches!(*source, gat_command::FetchError::Download(gat_engine::ReceiveError::Cancelled))));
+            } else {
+                let error = push_selected(desired, None, &NoopProgress).unwrap_err();
+                assert!(matches!(
+                    error,
+                    gat_command::PushError::Upload(gat_engine::UploadError::Cancelled)
+                ));
+            }
+            assert!(!object.exists());
+        }
+    }
+}
+
+#[test]
+fn pull_starts_an_earlier_download_while_later_local_reads_are_pending() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("a.bin"), b"remote").unwrap();
+    std::fs::write(tmp.path().join("z.bin"), b"local").unwrap();
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    push(&repo, None, None, &NoopProgress).unwrap();
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+    std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
+
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"remote").as_bytes());
+    let (start, started) = std::sync::mpsc::channel();
+    // The file remote opens a canonical path, including the verbatim
+    // path prefix on Windows.
+    let object = std::fs::canonicalize(remote.path().join(storage::object_key_oid(&oid))).unwrap();
+    let _remote = gat_io::cache_race_test_hooks::install(object, move |_| start.send(()).unwrap());
+    let _local = gat_io::cache_race_test_hooks::install(tmp.path().join("z.bin"), move |_| {
+        started
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("download waited for later local reads");
+    });
+
+    let result = pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
+    assert!(result.is_clean());
+    assert_eq!(result.fetched, 1);
+    assert_eq!(result.changes().recovered, 1);
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"remote");
+}
+
+/// A timestamp-preserving edit disproves a stat shortcut only when recovery
+/// reads the file. The next command must see the edit even if checkout never ran.
+fn check_recovery_evidence(interrupted: bool, recover: impl FnOnce(&Repo, &Path)) {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    let edited = tmp.path().join("a.bin");
+    let sibling = tmp.path().join("b.bin");
+    std::fs::write(&edited, b"old").unwrap();
+    std::fs::write(&sibling, b"old").unwrap();
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    common::edit_preserving_stat(&edited, b"new");
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+    recover(&repo, tmp.path());
+
+    let store = storage::StateStore::open(&layout(tmp.path())).unwrap();
+    let rows = store
+        .materialized_rows_for([&gp("a.bin"), &gp("b.bin")])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(!storage::state_materialized_row_has_proof_for_test(
+        &rows[0]
+    ));
+    assert!(storage::state_materialized_row_has_proof_for_test(&rows[1]));
+    assert_eq!(std::fs::read(&edited).unwrap(), b"new");
+    if interrupted {
+        return;
+    }
+    assert!(
+        cache_root(&repo)
+            .object_path_for_test(&rows[0].oid())
+            .is_file()
+    );
+    let result = rematerialize(&repo, scoped_selection(Path::new("a.bin"))).unwrap();
+    assert_eq!(result.conflicts, [gp("a.bin")]);
+    assert_eq!(std::fs::read(edited).unwrap(), b"new");
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let lock = storage::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert_eq!(
+        lock.entries[0].oid.as_bytes(),
+        blake3::hash(b"new").as_bytes()
+    );
+}
+
+#[test]
+fn recovery_retires_disproved_stats_before_an_alternate_can_restore_the_object() {
+    common::enter_remote_runtime!();
+    for command in ["push", "pull", "repair"] {
+        check_recovery_evidence(false, |repo, root| {
+            let (send, observed) = std::sync::mpsc::channel();
+            let layout = layout(root);
+            // Read through a separate connection while the operation is still
+            // live, before any consumer can see the recovered cache object.
+            let _hook = gat_io::cache_race_test_hooks::install(root.join("b.bin"), move |_| {
+                let store = storage::StateStore::open(&layout).unwrap();
+                let rows = store.materialized_rows_for([&gp("a.bin")]).unwrap();
+                send.send(storage::state_materialized_row_has_proof_for_test(&rows[0]))
+                    .unwrap();
+            });
+            match command {
+                "push" => {
+                    let desired = DesiredOperation::acquire(repo, &NoopProgress).unwrap();
+                    push_selected(desired, None, &NoopProgress).unwrap();
+                }
+                "pull" => {
+                    pull_current(repo, Selection::root(), None, &NoopProgress).unwrap();
+                }
+                _ => {
+                    repo.maintenance()
+                        .repair_cache(&gat_core::progress::ProgressHandle::default())
+                        .unwrap();
+                }
+            }
+            assert!(
+                !observed.try_recv().unwrap(),
+                "{command} left a stale proof visible"
+            );
+        });
+    }
+}
+
+#[test]
+fn stale_transfers_still_retire_disproved_worktree_proofs() {
+    common::enter_remote_runtime!();
+    for push in [true, false] {
+        check_recovery_evidence(false, |repo, root| {
+            let desired = DesiredOperation::acquire(repo, &NoopProgress).unwrap();
+            // Advance the desired revision without replacing either proof
+            // held by the pinned reader.
+            std::fs::write(root.join("unrelated"), b"other").unwrap();
+            add(repo, &[PathBuf::from("unrelated")], &NoopProgress).unwrap();
+            let conflict = if push {
+                let error = push_selected(desired, None, &NoopProgress).unwrap_err();
+                let gat_command::PushError::Partial { source, uploaded } = error else {
+                    panic!("expected a completed upload, got {error:?}");
+                };
+                assert_eq!(uploaded.get(), 1);
+                let gat_command::PushError::Recovery(conflict) = *source else {
+                    panic!("expected a recovery failure, got {source:?}");
+                };
+                conflict
+            } else {
+                let error = pull_selected(desired, Selection::root(), None, None, &NoopProgress)
+                    .unwrap_err();
+                let gat_command::SyncError::Partial { source, effects } = error else {
+                    panic!("expected a completed recovery, got {error:?}");
+                };
+                assert_eq!(effects.recovered, 1);
+                let gat_command::SyncError::Reconciliation(conflict) = *source else {
+                    panic!("expected a reconciliation failure, got {source:?}");
+                };
+                conflict
+            };
+            assert_eq!(
+                conflict.kind(),
+                &gat_engine::SyncErrorKind::MutationAuthority(
+                    gat_engine::SyncMutationAuthorityFailureKind::Conflict
+                )
+            );
+        });
+    }
+}
+
+#[test]
+fn stopped_pull_discards_only_disproved_stats_before_another_checkout() {
+    common::enter_remote_runtime!();
+    for cancel in [false, true] {
+        check_recovery_evidence(cancel, |repo, root| {
+            let missing = root.join("c.bin");
+            std::fs::write(&missing, b"other").unwrap();
+            add(repo, &[PathBuf::from("c.bin")], &NoopProgress).unwrap();
+            std::fs::remove_file(missing).unwrap();
+            std::fs::remove_dir_all(cache_path(repo)).unwrap();
+
+            // Exercise both an error during the walk and cancellation at drain.
+            let limits = ExecutionLimits::for_test(if cancel { 8 } else { 1 }, 10_000, 4096, 8, 4);
+            let desired =
+                DesiredOperation::acquire_with_limits(repo, &NoopProgress, limits).unwrap();
+            let _hook = cancel.then(|| {
+                let token = desired.operation().transfer_cancellation();
+                gat_io::cache_race_test_hooks::install(root.join("b.bin"), move |_| token.cancel())
+            });
+            let error =
+                pull_selected(desired, Selection::root(), None, None, &NoopProgress).unwrap_err();
+            assert!(
+                matches!(error, gat_command::SyncError::Fetch(_)),
+                "{error:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn push_discards_disproved_stats_even_when_recovery_is_cancelled() {
+    common::enter_remote_runtime!();
+    for cancel in [false, true] {
+        check_recovery_evidence(cancel, |repo, root| {
+            let desired = DesiredOperation::acquire(repo, &NoopProgress).unwrap();
+            let _hook = cancel.then(|| {
+                let token = desired.operation().transfer_cancellation();
+                gat_io::cache_race_test_hooks::install(root.join("b.bin"), move |_| token.cancel())
+            });
+            let result = push_selected(desired, None, &NoopProgress);
+            if cancel {
+                assert!(matches!(
+                    result,
+                    Err(gat_command::PushError::Upload(
+                        gat_engine::UploadError::Cancelled
+                    ))
+                ));
+            } else {
+                assert!(result.unwrap().is_complete());
+            }
+        });
+    }
+}
+
+#[test]
+fn trusted_pull_discards_disproved_stats_without_checkout_validation() {
+    common::enter_remote_runtime!();
+    check_recovery_evidence(false, |repo, _| {
+        let mut cfg = repo.load_config().unwrap();
+        cfg.sync.trust_state = Some(true);
+        repo.write_config_fixture(&cfg).unwrap();
+        pull_current(repo, Selection::root(), None, &NoopProgress).unwrap();
+    });
+}
+
+#[test]
+fn cache_repair_discards_disproved_stats_without_adopting_edits() {
+    common::enter_remote_runtime!();
+    check_recovery_evidence(false, |repo, _| {
+        repo.maintenance()
+            .repair_cache(&gat_core::progress::ProgressHandle::default())
+            .unwrap();
+    });
+}
+
+#[test]
+fn partial_cache_repair_retires_disproved_stats_before_reporting_the_error() {
+    common::enter_remote_runtime!();
+    check_recovery_evidence(false, |repo, root| {
+        std::fs::write(root.join("c.bin"), b"other").unwrap();
+        add(repo, &[PathBuf::from("c.bin")], &NoopProgress).unwrap();
+        let cache = cache_root(repo);
+        let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"other").as_bytes());
+        let object = cache.object_path_for_test(&oid);
+        cache.make_object_writable_for_test(&oid).unwrap();
+        std::fs::remove_file(&object).unwrap();
+        std::fs::create_dir(&object).unwrap();
+
+        let mut failure = repo
+            .maintenance()
+            .repair_cache(&gat_core::progress::ProgressHandle::default())
+            .unwrap_err();
+        assert!(matches!(
+            failure.take_completed_cache_repair(),
+            Some(gat_engine::CacheRepair::Ready {
+                recovered: 1,
+                missing: 0,
+                ..
+            })
+        ));
+    });
+}
+
+#[test]
+fn pull_never_starts_local_recovery_after_an_earlier_remote_open_failure() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(
+        tmp.path().join("gat.yaml"),
+        "remotes:\n  default: origin\n  origin:\n    url: '${GAT_TEST_UNSET_REMOTE}'\n",
+    )
+    .unwrap();
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(tmp.path().join(name), name).unwrap();
+    }
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    let root = cache_root(&repo);
+    let lock = storage::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let first = &lock.entries[0].oid;
+    root.make_object_writable_for_test(first).unwrap();
+    std::fs::write(root.object_path_for_test(first), b"corrupt").unwrap();
+    let later = root.object_path_for_test(&lock.entries[1].oid);
+    root.make_object_writable_for_test(&lock.entries[1].oid)
+        .unwrap();
+    std::fs::remove_file(&later).unwrap();
+    let error = pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap_err();
+    assert!(
+        !later.exists(),
+        "recovered a later object after remote open failed"
+    );
+    assert!(matches!(error, gat_command::SyncError::Fetch(source)
+        if matches!(*source, gat_command::FetchError::Download(gat_engine::ReceiveError::RemoteOpen { .. }))));
+}
+
+#[test]
+fn pull_uses_a_failed_recovery_read_to_report_a_conflict_once() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    let path = tmp.path().join("edited.bin");
+    std::fs::write(&path, b"desired").unwrap();
+    add(&repo, &[PathBuf::from("edited.bin")], &NoopProgress).unwrap();
+    push(&repo, None, None, &NoopProgress).unwrap();
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+    std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+    std::fs::write(&path, b"local edit").unwrap();
+    let mut read = false;
+    let _guard = gat_io::cache_race_test_hooks::install(path.clone(), move |_| {
+        assert!(
+            !std::mem::replace(&mut read, true),
+            "conflicting file read twice"
+        );
+    });
+    let outcome = pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
+    assert_eq!(outcome.fetched, 1);
+    assert_eq!(outcome.outcome.conflicts.len(), 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"local edit");
+}
+
+#[test]
+fn selected_copies_can_supply_an_earlier_missing_path_across_transfer_windows() {
+    common::enter_remote_runtime!();
+    for pulling in [true, false] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let remote = tempfile::tempdir().unwrap();
+        remote_add_with_default(
+            &repo,
+            "origin",
+            gat_io::remote_file_url_for_test(remote.path()),
+        )
+        .unwrap();
+        for (path, bytes) in [("a.bin", "shared"), ("b.bin", "other"), ("c.bin", "shared")] {
+            std::fs::write(tmp.path().join(path), bytes).unwrap();
+        }
+        add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+        std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
+        std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+        // Restricting the selection must keep the second copy out of scope.
+        let selection = scoped_selection(Path::new("a.bin"));
+        if pulling {
+            assert!(pull_current(&repo, selection, None, &NoopProgress).is_err());
+        } else {
+            assert_eq!(
+                push(&repo, Some(&selection), None, &NoopProgress)
+                    .unwrap()
+                    .skipped
+                    .len(),
+                1
+            );
+        }
+
+        let progress = RecordingProgress::new();
+        let limits = ExecutionLimits::for_test(1, 10_000, 4096, 8, 4);
+        let desired = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
+        if pulling {
+            let outcome = pull_selected(desired, Selection::root(), None, None, &progress).unwrap();
+            assert!(outcome.is_clean());
+            assert_eq!(outcome.changes().recovered, 2);
+            assert_eq!(outcome.fetched, 0);
+            assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"shared");
+            assert_eq!(progress.only(ProgressOperation::Pulling).position, 2);
+        } else {
+            let outcome = push_selected(desired, None, &progress).unwrap();
+            assert!(outcome.skipped.is_empty());
+            let shared = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+            assert_eq!(
+                std::fs::read(remote.path().join(storage::object_key_oid(&shared))).unwrap(),
+                b"shared"
+            );
+            assert!(!tmp.path().join("a.bin").exists());
+            assert_eq!(progress.only(ProgressOperation::Pushing).position, 2);
+        }
+    }
+}
+
+#[test]
+fn broad_push_never_recovers_from_an_excluded_mount() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    std::fs::create_dir(tmp.path().join("vendor")).unwrap();
+    for file in ["a.bin", "vendor/a.bin"] {
+        std::fs::write(tmp.path().join(file), b"shared").unwrap();
+    }
+    add(&repo, &[PathBuf::from(".")], &NoopProgress).unwrap();
+    let mut cfg = repo.load_config().unwrap();
+    cfg.mounts
+        .by_name
+        .insert("models".into(), mount_config("vendor"));
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+    let outcome = push(&repo, None, None, &NoopProgress).unwrap();
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.excluded_mounts.len(), 1);
+    let selection = scoped_selection(Path::new("vendor"));
+    let selected = push(&repo, Some(&selection), None, &NoopProgress).unwrap();
+    assert!(selected.skipped.is_empty());
 }
 
 #[test]
@@ -1011,6 +1803,7 @@ fn push_skips_entries_missing_from_local_cache_without_erroring() {
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
 
+    std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
     // Simulate a fresh clone: gat.lock is committed but the local
     // object cache is empty (nothing was ever `gat add`ed/fetched here).
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
@@ -2900,6 +3693,9 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
     cache.make_object_writable_for_test(&oid).unwrap();
     std::fs::remove_file(cache.object_path_for_test(&oid)).unwrap();
 
+    for path in &paths {
+        std::fs::remove_file(temp.path().join(path)).unwrap();
+    }
     for in_flight in [1, 2] {
         let progress = RecordingProgress::new();
         let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
@@ -2951,6 +3747,7 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
     };
     let cache = cache_root(&repo);
     for i in [2, 7] {
+        std::fs::write(temp.path().join(&paths[i]), b"local edit").unwrap();
         cache.make_object_writable_for_test(&oid_of(i)).unwrap();
         std::fs::remove_file(cache.object_path_for_test(&oid_of(i))).unwrap();
     }
@@ -3492,7 +4289,10 @@ fn fetch_progress_is_invariant_across_in_flight_limits() {
         let warm = RecordingProgress::new();
         fetch_current(&repo, &Selection::root(), None, &warm).unwrap();
         let task = warm.only(ProgressOperation::Fetching);
-        assert_eq!(task.position, 0, "cached objects are not downloads");
+        assert_eq!(
+            task.position, object_count as u64,
+            "verified cache hits count once"
+        );
     }
 
     assert!(

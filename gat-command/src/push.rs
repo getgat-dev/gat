@@ -97,6 +97,8 @@ pub enum PushError {
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
     Upload(#[from] UploadError),
+    #[error(transparent)]
+    Recovery(#[from] gat_engine::SyncError),
     /// A failure stopped the push after these uploads completed. Each
     /// destination counts separately.
     #[error("{source}")]
@@ -139,12 +141,15 @@ pub fn push(
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
-    let mut desired = DesiredOperation::acquire(repo, progress)?;
-    push_with_desired_operation(&mut desired, request, progress)
+    push_with_desired_operation(
+        DesiredOperation::acquire(repo, progress)?,
+        request,
+        progress,
+    )
 }
 
 pub fn push_with_desired_operation(
-    desired: &mut DesiredOperation<'_>,
+    mut desired: DesiredOperation<'_>,
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
@@ -171,8 +176,14 @@ pub fn push_with_desired_operation(
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, publisher, total, excluded_mounts, mut retired) = {
-        let publisher = transfers.publisher(task);
+        let mut publisher = transfers.publisher(task);
         let routing = publisher.routing();
+        if request.history.is_none() {
+            let mut scope = selection::PushScope::new(&selection, routing.policy);
+            publisher = publisher.with_worktree_recovery(desired_view, &selection, move |path| {
+                scope.excluded_by(path).is_none()
+            });
+        }
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),
             routing,
@@ -214,22 +225,25 @@ pub fn push_with_desired_operation(
         })
         .transpose();
     pushing.finish();
+    let after_uploads = |error: PushError| {
+        let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
+        error.after_uploads(uploaded.sum())
+    };
+    let operation = desired
+        .finish_recovery()
+        .map_err(|error| after_uploads(error.into()))?;
     let shallow = finished
         .map_err(PushError::from)
         .and(walked)
-        .map_err(|error| {
-            let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
-            error.after_uploads(uploaded.sum())
-        })?;
+        .map_err(after_uploads)?;
     if total == 0
         && let Some(name) = remote
     {
-        let operation = transfers.operation();
         let id = operation.remotes_catalog().resolve(Some(name))?;
         operation.validate_remote(id)?;
     }
 
-    let catalog = transfers.operation().remotes_catalog();
+    let catalog = operation.remotes_catalog();
     let mut destinations = BTreeMap::new();
     for (id, counts) in retired.destinations {
         let name = catalog.remote_name(id).map_err(RemoteCatalogError::from)?;

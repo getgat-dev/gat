@@ -8,7 +8,8 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
-    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
+    ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
+    ProgressUnit,
 };
 use gat_core::selection::Selection;
 use gat_engine::{
@@ -16,9 +17,7 @@ use gat_engine::{
     RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, UnknownRemoteOverrideError,
     visit_current_state_objects, visit_history_objects,
 };
-use std::borrow::Cow;
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchOutcome {
@@ -52,26 +51,27 @@ pub enum FetchError {
     /// Objects reached the cache before a transfer, routing or history failure.
     #[error("{source}")]
     Partial {
-        downloaded: NonZeroUsize,
+        completed: gat_engine::DownloadOutcome,
         #[source]
         source: Box<Self>,
     },
 }
 
-impl From<DownloadFailure> for FetchError {
-    fn from(error: DownloadFailure) -> Self {
-        Self::Download(error.source).after_downloads(error.downloaded)
+impl From<Box<DownloadFailure>> for FetchError {
+    fn from(error: Box<DownloadFailure>) -> Self {
+        Self::Download(error.source).after_publications(error.completed)
     }
 }
 
 impl FetchError {
-    fn after_downloads(self, count: usize) -> Self {
-        match NonZeroUsize::new(count) {
-            Some(downloaded) => Self::Partial {
-                downloaded,
+    fn after_publications(self, completed: gat_engine::DownloadOutcome) -> Self {
+        if completed == gat_engine::DownloadOutcome::default() {
+            self
+        } else {
+            Self::Partial {
+                completed,
                 source: Box::new(self),
-            },
-            None => self,
+            }
         }
     }
 
@@ -128,16 +128,21 @@ pub fn fetch_with_desired_operation(
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), desired.operation().config())?;
     let history = request.history.as_ref();
+    let fetching = progress.begin(ProgressSpec::items(
+        ProgressOperation::Fetching,
+        ProgressUnit::Objects,
+        None,
+    ));
     let fetched = fetch_selected(
         desired,
         &selection,
         request.remote.as_ref(),
         history.map_or(FetchStates::Current, FetchStates::History),
-        progress,
+        fetching.handle(),
     )?;
     Ok(FetchOutcome {
         scope,
-        fetched: fetched.fetched,
+        fetched: fetched.objects.downloaded,
         shallow: fetched.shallow,
     })
 }
@@ -147,11 +152,14 @@ pub fn fetch_with_desired_operation(
 pub(crate) enum FetchStates<'a> {
     Current,
     History(&'a HistorySelection),
-    CurrentAndHistory(&'a HistorySelection),
+    Pull {
+        history: Option<&'a HistorySelection>,
+        policy: gat_engine::ReconciliationPolicy,
+    },
 }
 
 pub(crate) struct Fetched {
-    pub fetched: usize,
+    pub objects: gat_engine::DownloadOutcome,
     pub shallow: bool,
 }
 
@@ -162,50 +170,51 @@ pub(crate) fn fetch_selected(
     selection: &Selection,
     remote: Option<&RemoteName>,
     states: FetchStates<'_>,
-    progress: &dyn ProgressReporter,
+    task: ProgressHandle,
 ) -> Result<Fetched, FetchError> {
     let (mut transfers, desired_view) = desired.split_for_selection();
     let repo = transfers.operation().repo();
-    let (current, history) = match states {
-        FetchStates::Current => (true, None),
-        FetchStates::History(history) => (false, Some(history)),
-        FetchStates::CurrentAndHistory(history) => (true, Some(history)),
+    let (current, history, checkout) = match states {
+        FetchStates::Current => (true, None, None),
+        FetchStates::History(history) => (false, Some(history), None),
+        FetchStates::Pull { history, policy } => (true, history, Some(policy)),
     };
-    let fetching = progress.begin(ProgressSpec::items(
-        ProgressOperation::Fetching,
-        ProgressUnit::Objects,
-        None,
-    ));
-    let task = fetching.handle();
     task.set_activity(ProgressActivity::selection_or_state(history.is_some()));
 
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (result, saw_any) = {
-        let mut downloads = Downloads::new(transfers.downloader(task), remote);
+        let mut downloader = transfers.downloader(task);
+        if let Some(policy) = checkout {
+            downloader = downloader.with_worktree_recovery(desired_view, selection, policy);
+        }
+        let mut downloads = Downloads::new(downloader, remote);
         let mut walk = || -> Result<bool, FetchError> {
-            let mut record = |object: SelectedObject| {
-                downloads.record(object.oid, Cow::Owned(object.representative_path))
-            };
             if current {
-                visit_current_state_objects(desired_view, selection, &mut record)?;
+                visit_current_state_objects(desired_view, selection, |object| {
+                    downloads.record(object, checkout.is_some())
+                })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, record)
+                visit_history_objects(repo, history, selection, |object| {
+                    downloads.record(object, false)
+                })
             })
         };
         let walked = walk();
         let saw_any = !downloads.seen.is_empty();
         (downloads.finish(walked), saw_any)
     };
-    fetching.finish();
-    let (fetched, shallow) = result?;
+    let (outcome, shallow) = result?;
 
     if !saw_any && let Some(name) = remote {
         validate_remote_override(transfers.operation(), name)?;
     }
 
-    Ok(Fetched { fetched, shallow })
+    Ok(Fetched {
+        objects: outcome,
+        shallow,
+    })
 }
 
 /// Resolves and validates an explicit `--remote` override without opening it,
@@ -219,31 +228,22 @@ pub(crate) fn validate_remote_override(
     Ok(())
 }
 
-/// Fetches exactly `objects` through an operation the caller already holds:
-/// deduplicated by OID, routed by each object's first path (or `remote`), and
-/// downloaded only where the cache lacks a valid copy. No remote is opened
-/// when every object is already cached. Objects received before a failure
-/// stay cached.
+/// Route a sync's outstanding objects through the same downloader as
+/// standalone fetch. The pass retains the file credits on a partial fetch.
 pub(crate) fn fetch_objects(
     operation: &mut Operation<'_>,
-    objects: &[(GatPath, Oid)],
+    pass: &mut gat_engine::SyncPass<'_>,
     remote: Option<&RemoteName>,
-    progress: &dyn ProgressReporter,
 ) -> Result<usize, FetchError> {
-    let fetching = progress.begin(ProgressSpec::items(
-        ProgressOperation::Fetching,
-        ProgressUnit::Objects,
-        // Several paths can request one object. The unique total is not
-        // known until the walk below finishes deduplicating by OID.
-        None,
-    ));
-    let mut downloads = Downloads::new(operation.downloader(fetching.handle()), remote);
-    let walked = objects
-        .iter()
-        .try_for_each(|(path, oid)| downloads.record(*oid, Cow::Borrowed(path)));
-    let result = downloads.finish(walked);
-    fetching.finish();
-    result.map(|(count, ())| count)
+    pass.fetch_with(operation, |downloader, files| {
+        let mut downloads = Downloads::new(downloader, remote);
+        let walked = files
+            .distinct_objects()
+            .try_for_each(|(path, oid, count)| downloads.admit(oid, path.clone(), count, false));
+        downloads
+            .finish(walked)
+            .map(|(outcome, ())| outcome.downloaded)
+    })
 }
 
 /// Routes and globally deduplicates streamed objects into one downloader.
@@ -268,21 +268,34 @@ impl<'op, 'a> Downloads<'op, 'a> {
     /// Drain admitted work even when a later path fails to resolve. An earlier
     /// download failure takes precedence. If admission consumed the downloader,
     /// its error already carries the completed count.
-    fn finish<T>(self, walked: Result<T, FetchError>) -> Result<(usize, T), FetchError> {
+    fn finish<T>(
+        self,
+        walked: Result<T, FetchError>,
+    ) -> Result<(gat_engine::DownloadOutcome, T), FetchError> {
         drop(self.seen);
-        let count = self
+        let outcome = self
             .downloader
             .map(Downloader::finish)
             .transpose()?
-            .map_or(0, |done| done.downloaded);
-        let value = walked.map_err(|error| error.after_downloads(count))?;
-        Ok((count, value))
+            .unwrap_or_default();
+        let value = walked.map_err(|error| error.after_publications(outcome))?;
+        Ok((outcome, value))
     }
 
-    fn record(&mut self, oid: Oid, path: Cow<'_, GatPath>) -> Result<(), FetchError> {
-        if !self.seen.insert(oid) {
+    fn record(&mut self, object: SelectedObject, recover: bool) -> Result<(), FetchError> {
+        if !self.seen.insert(object.oid) {
             return Ok(());
         }
+        self.admit(object.oid, object.representative_path, 1, recover)
+    }
+
+    fn admit(
+        &mut self,
+        oid: Oid,
+        path: GatPath,
+        entries: u64,
+        recover: bool,
+    ) -> Result<(), FetchError> {
         let remote = self.routes.resolve::<FetchError>(
             self.routing.policy,
             self.routing.remotes_catalog,
@@ -292,8 +305,11 @@ impl<'op, 'a> Downloads<'op, 'a> {
             .downloader
             .take()
             .expect("a failed download ends the walk");
-        self.downloader =
-            Some(downloader.download(ReceiveObject::new(oid, path.into_owned(), remote))?);
+        let mut object = ReceiveObject::new(oid, path, remote).for_paths(entries);
+        if recover {
+            object = object.with_worktree_recovery();
+        }
+        self.downloader = Some(downloader.download(object)?);
         Ok(())
     }
 }

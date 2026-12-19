@@ -17,6 +17,10 @@ pub struct ReceiveObject {
     pub(super) oid: Oid,
     pub(super) representative_path: GatPath,
     pub(super) remote: ResolvedRemote,
+    pub(super) allow_recovery: bool,
+    /// Logical items supplied by this object. Usually one object, or
+    /// every referring file when a reconciliation owns progress.
+    pub(super) entries: u64,
 }
 
 impl ReceiveObject {
@@ -26,7 +30,23 @@ impl ReceiveObject {
             oid,
             representative_path,
             remote,
+            allow_recovery: false,
+            entries: 1,
         }
+    }
+
+    /// Credit all referring paths to one transfer.
+    #[must_use]
+    pub const fn for_paths(mut self, count: u64) -> Self {
+        self.entries = count;
+        self
+    }
+
+    /// The current tracked path may supply this exact object before download.
+    #[must_use]
+    pub const fn with_worktree_recovery(mut self) -> Self {
+        self.allow_recovery = true;
+        self
     }
 }
 

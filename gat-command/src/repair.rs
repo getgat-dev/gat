@@ -5,8 +5,8 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
-use gat_engine::{Operation, ReceiveError, RepairObject, UnknownRemoteOverrideError, repair};
-use std::collections::{HashMap, HashSet};
+use gat_engine::{Operation, ReceiveError, ReceiveObject, UnknownRemoteOverrideError, repair};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -54,9 +54,13 @@ pub fn repair_with_operation(
     let mut errors = HashMap::new();
     let mut routes = TransferRoutes::new(request.remote);
     let mut objects = Vec::new();
-    for (path, oid, count) in distinct_objects(request.corrupted, progress.is_enabled()) {
+    for (path, oid, count) in
+        gat_engine::TransferFiles::new(request.corrupted, progress).distinct_objects()
+    {
         match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
-            Ok(remote) => objects.push(RepairObject::new(oid, path.clone(), remote, count)),
+            Ok(remote) => {
+                objects.push(ReceiveObject::new(oid, path.clone(), remote).for_paths(count));
+            }
             Err(error) => {
                 progress.inc(count);
                 errors.insert(oid, Arc::new(error));
@@ -95,28 +99,4 @@ pub fn repair_with_operation(
         repaired: request.corrupted.len() - failures.len(),
         failures,
     }
-}
-
-/// Yield the first path for each object in input order. With progress enabled
-/// the per-object counts double as the deduplication set. Both modes release
-/// their table before the transfers start.
-fn distinct_objects(
-    corrupted: &[(GatPath, Oid)],
-    count_entries: bool,
-) -> impl Iterator<Item = (&GatPath, Oid, u64)> {
-    let mut remaining = count_entries.then(|| {
-        let mut counts = HashMap::new();
-        for (_, oid) in corrupted {
-            *counts.entry(oid).or_insert(0) += 1;
-        }
-        counts
-    });
-    let mut seen = HashSet::new();
-    corrupted.iter().filter_map(move |(path, oid)| {
-        let count = match &mut remaining {
-            Some(counts) => counts.remove(oid),
-            None => seen.insert(oid).then_some(1),
-        }?;
-        Some((path, *oid, count))
-    })
 }

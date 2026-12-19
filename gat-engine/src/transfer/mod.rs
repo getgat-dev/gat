@@ -1,6 +1,6 @@
 //! Shared streaming transfer primitives.
 
-mod cache_source;
+mod cache_error;
 mod download;
 mod failure;
 mod in_flight;
@@ -22,13 +22,14 @@ pub struct Routing<'op> {
     pub policy: &'op crate::EffectivePathPolicy,
     pub remotes_catalog: &'op crate::RemoteCatalog,
 }
-pub use cache_source::TransferCacheSource;
+pub use cache_error::{TransferCacheError, TransferCacheOperation};
 pub use download::{DownloadFailure, DownloadOutcome, Downloader};
 pub use presence::{RemotePresenceError, RemotePresenceObligation};
 pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Publisher};
 pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
-pub use repair::{RepairObject, RepairResult, repair};
+pub use repair::{RepairResult, repair};
+pub use selection::TransferFiles;
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{
@@ -69,37 +70,6 @@ impl ReceiveRemoteFailureKind {
             | ErrorKind::UnexpectedEof => Self::Unavailable,
             _ => Self::OperationFailed,
         }
-    }
-}
-
-/// User-relevant classification of a local cache failure while receiving an object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveCacheFailureKind {
-    PermissionDenied,
-    Unavailable,
-}
-
-impl ReceiveCacheFailureKind {
-    fn classify(source: &gat_io::CacheError) -> Self {
-        if cache_io_kind(source) == Some(std::io::ErrorKind::PermissionDenied) {
-            Self::PermissionDenied
-        } else {
-            Self::Unavailable
-        }
-    }
-}
-
-fn cache_io_kind(source: &gat_io::CacheError) -> Option<std::io::ErrorKind> {
-    use gat_io::CacheError;
-    match source {
-        CacheError::DirectoryUnavailable { source, .. }
-        | CacheError::TempFileUnavailable { source, .. }
-        | CacheError::PathUnreadable { source, .. }
-        | CacheError::SourceUnreadable { source }
-        | CacheError::EntryUnwritable { source, .. }
-        | CacheError::EntryUnreadable { source, .. } => Some(source.kind()),
-        CacheError::Atomic(source) => source.io_kind(),
-        CacheError::MaterializationFailed { .. } | CacheError::State(_) => None,
     }
 }
 
@@ -240,29 +210,6 @@ mod tests {
     use gat_core::progress::{NoopProgress, ProgressHandle};
 
     #[test]
-    fn atomic_cache_failures_preserve_the_io_classification() {
-        let source = gat_io::CacheError::Atomic(gat_io::AtomicError::PublishFailed {
-            path: std::path::PathBuf::from("PRIVATE_PATH_SENTINEL"),
-            source: std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "PRIVATE_IO_SENTINEL",
-            ),
-        });
-        assert_eq!(
-            cache_io_kind(&source),
-            Some(std::io::ErrorKind::PermissionDenied)
-        );
-        assert_eq!(
-            upload::cache_error_kind(&source),
-            UploadCacheFailureKind::PermissionDenied
-        );
-        let source = gat_io::CacheError::Atomic(gat_io::AtomicError::LockTimedOut {
-            path: std::path::PathBuf::from("PRIVATE_PATH_SENTINEL"),
-        });
-        assert_eq!(cache_io_kind(&source), None);
-    }
-
-    #[test]
     fn repair_keeps_open_and_worker_failures_aligned_with_input() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
@@ -289,7 +236,7 @@ mod tests {
         let path = GatPath::parse_canonical("data").unwrap();
         let objects = std::array::from_fn::<_, 4, _>(|index| {
             let oid = Oid::from_bytes([u8::try_from(index).unwrap(); 32]);
-            RepairObject::new(oid, path.clone(), objects[index], 1)
+            ReceiveObject::new(oid, path.clone(), objects[index])
         });
         let results = repair(&mut operation, &objects, &ProgressHandle::default());
         assert_eq!(results.len(), objects.len());
@@ -334,9 +281,13 @@ mod tests {
         assert!(matches!(
             operation
                 .downloader(ProgressHandle::default())
-                .download(ReceiveObject::new(oid, path.clone(), remote)),
+                .download(ReceiveObject::new(oid, path.clone(), remote))
+                .map_err(|error| *error),
             Err(DownloadFailure {
-                downloaded: 0,
+                completed: super::DownloadOutcome {
+                    recovered: 0,
+                    downloaded: 0
+                },
                 source: ReceiveError::Identity(RemoteIdentityError::ForeignOwner),
             })
         ));
@@ -364,8 +315,8 @@ mod tests {
 
         let second_oid = Oid::from_bytes([17; 32]);
         let repairs = vec![
-            RepairObject::new(oid, path.clone(), remote, 1),
-            RepairObject::new(second_oid, path, remote, 1),
+            ReceiveObject::new(oid, path.clone(), remote),
+            ReceiveObject::new(second_oid, path, remote),
         ];
         let outcome = repair(&mut operation, &repairs, &ProgressHandle::default());
         assert_eq!(

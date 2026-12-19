@@ -1,11 +1,10 @@
-use super::RemotePresenceObligation;
-use super::{cache_io_kind, diagnostic_remote};
+use super::{RemotePresenceObligation, TransferCacheError, diagnostic_remote};
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_executor::RemoteExecutor;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::{CacheError, CacheObject, CacheObjectOpenError};
+use gat_io::{CacheObject, CacheObjectOpenError};
 use gat_io::{RemoteClient, RemoteError, RemoteErrorClass};
 use std::error::Error;
 use std::sync::Arc;
@@ -62,11 +61,7 @@ pub enum UploadError {
         primary: Box<Self>,
         cleanup: Box<RemoteError>,
     },
-    CacheVerification {
-        kind: UploadCacheFailureKind,
-        path: GatPath,
-        source: super::TransferCacheSource,
-    },
+    Cache(TransferCacheError),
     CacheOpen {
         kind: UploadCacheFailureKind,
         path: GatPath,
@@ -119,9 +114,7 @@ impl std::fmt::Display for UploadError {
                 super::write_remote_context(f, remote_name, route.as_ref())?;
                 write!(f, " for `{path}`")
             }
-            Self::CacheVerification { path, .. } => {
-                write!(f, "could not verify the cached object for `{path}`")
-            }
+            Self::Cache(error) => error.fmt(f),
             Self::CacheOpen { path, .. } => {
                 write!(f, "could not open the cached object for `{path}`")
             }
@@ -174,7 +167,7 @@ impl Error for UploadError {
                 Some(primary.as_ref())
             }
             Self::FileWrite { source, .. } => Some(source.as_ref()),
-            Self::CacheVerification { source, .. } => Some(source),
+            Self::Cache(error) => Some(error),
             Self::CacheOpen { source, .. } => Some(source),
             Self::CacheRead { source, .. }
             | Self::WriterWrite { source, .. }
@@ -183,10 +176,6 @@ impl Error for UploadError {
             Self::TaskFailed { source, .. } => Some(source),
         }
     }
-}
-
-pub(crate) fn cache_error_kind(source: &CacheError) -> UploadCacheFailureKind {
-    cache_io_kind(source).map_or(UploadCacheFailureKind::Unavailable, io_cache_kind)
 }
 
 const fn io_cache_kind(kind: std::io::ErrorKind) -> UploadCacheFailureKind {

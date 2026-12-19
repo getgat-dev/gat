@@ -234,9 +234,9 @@ pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRe
 pub use resources::*;
 pub use transfer::{
     DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError,
-    PublishObject, PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
-    ReceiveRemoteFailureKind, RemotePresenceError, RemotePresenceObligation, RepairObject,
-    RepairResult, Routing, SelectedObject, TransferCacheSource, TransferRoute,
+    PublishObject, PublishStatus, Publisher, ReceiveError, ReceiveObject, ReceiveRemoteFailureKind,
+    RemotePresenceError, RemotePresenceObligation, RepairResult, Routing, SelectedObject,
+    TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
     visit_current_state_objects, visit_history_objects,
 };
