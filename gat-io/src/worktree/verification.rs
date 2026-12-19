@@ -129,15 +129,6 @@ impl ProofPolicy {
         matches!(self.pending, PendingRecovery::Files)
     }
 
-    fn sibling_checks<'a>(&self, checks: &[WorktreeCheck<'a>]) -> SiblingChecks<'a> {
-        // A rebuild or interrupted checkout can require a read of every
-        // file. Let the individual ancestry check do the only leaf lookup.
-        match self.pending {
-            PendingRecovery::Cache | PendingRecovery::Files => SiblingChecks::default(),
-            PendingRecovery::None | PendingRecovery::Replacements(_) => SiblingChecks::new(checks),
-        }
-    }
-
     /// Retiring files have no cache dependency. An interrupted checkout
     /// can still leave one with disproved metadata.
     const fn accepts_match(&self, desired: bool) -> bool {
@@ -678,7 +669,7 @@ impl WorktreeValidation<'_> {
             &published,
             &rejected,
         );
-        let siblings = self.policy.sibling_checks(checks);
+        let siblings = SiblingChecks::new(checks, &self.policy);
         let objects = cache.objects_dir();
         let verify = |index: usize| -> VerificationResult {
             let check = checks[index];
@@ -780,24 +771,44 @@ enum CheckedRead {
     Alternate(Oid),
 }
 
-/// Share a directory walk only for stat-only matches in this window.
-/// Every other leaf needs its own ancestry check before any read.
+/// Siblings can share evidence of absence or a stat-only match for this
+/// window. Opening a file or publishing one always checks ancestry afresh.
 #[derive(Default)]
 struct SiblingChecks<'a> {
-    parents: HashMap<&'a str, OnceLock<bool>>,
+    parents: HashMap<&'a str, OnceLock<SharedParent>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SharedParent {
+    Missing,
+    Directory,
+    /// Obstructions and errors need a path-specific diagnostic.
+    CheckIndividually,
 }
 
 impl<'a> SiblingChecks<'a> {
-    fn new(checks: &[WorktreeCheck<'a>]) -> Self {
+    fn new(checks: &[WorktreeCheck<'a>], policy: &ProofPolicy) -> Self {
         let mut siblings = Self::default();
         if checks.len() < 2 {
             return siblings;
         }
+        // A rebuild or interrupted checkout can require a read of every
+        // materialized file. Avoid an extra walk for those files.
+        let rechecking = matches!(
+            policy.pending,
+            PendingRecovery::Cache | PendingRecovery::Files
+        );
         // In path order, another sibling is possible only if the next
         // candidate is still under this directory. A child subtree can
         // intervene. Disjoint directories need no allocation or lookup.
         let mut previous = None;
-        for (prefix, _) in checks.iter().filter_map(|check| check.stat_candidate()) {
+        for check in checks {
+            if rechecking && !matches!(check, WorktreeCheck::Desired { prior: None, .. }) {
+                continue;
+            }
+            let Some((prefix, _)) = check.sibling() else {
+                continue;
+            };
             if let Some(parent) = previous.replace(prefix)
                 && prefix.starts_with(parent)
             {
@@ -815,15 +826,20 @@ impl<'a> SiblingChecks<'a> {
         stat_only: impl FnOnce() -> bool,
     ) -> Result<File> {
         let full = resolve_worktree_path(root, path)?;
-        let probe = if !self.parents.is_empty()
-            && let Some((parent, proof)) = check.stat_candidate()
+        if !self.parents.is_empty()
+            && let Some((parent, proof)) = check.sibling()
             && let Some(checked) = self.parents.get(parent)
-            && *checked.get_or_init(|| {
-                matches!(
-                    check_ancestors(root, &full, Access::Read),
-                    Ok(Ancestry::Directories)
-                )
-            }) {
+        {
+            let parent = checked.get_or_init(|| match check_ancestors(root, &full, Access::Read) {
+                Ok(Ancestry::Missing(_)) => SharedParent::Missing,
+                Ok(Ancestry::Directories) => SharedParent::Directory,
+                Ok(Ancestry::Obstructed(_)) | Err(_) => SharedParent::CheckIndividually,
+            });
+            let proof = match (parent, proof) {
+                (SharedParent::Missing, _) => return Ok(File::Absent),
+                (SharedParent::Directory, Some(proof)) => proof,
+                _ => return inspect_leaf(root, path, full, None),
+            };
             let metadata = std::fs::symlink_metadata(&full);
             if let Ok(meta) = &metadata
                 && let Some(observed) = stat_proof_from_metadata(meta)
@@ -835,23 +851,25 @@ impl<'a> SiblingChecks<'a> {
                     observed: Some(observed),
                 }));
             }
-            Some(metadata)
-        } else {
-            None
-        };
-        inspect_leaf(root, path, full, probe)
+            return inspect_leaf(root, path, full, Some(metadata));
+        }
+        inspect_leaf(root, path, full, None)
     }
 }
 
 impl<'a> WorktreeCheck<'a> {
-    fn stat_candidate(self) -> Option<(&'a str, &'a StatProof)> {
+    fn sibling(self) -> Option<(&'a str, Option<&'a StatProof>)> {
         let Self::Desired { entry, .. } = self else {
             return None;
         };
-        let prior = self.prior().filter(|prior| entry.oid == prior.oid())?;
+        let proof = match self.prior() {
+            None => None,
+            Some(prior) if entry.oid == prior.oid() => Some(prior.proof()?),
+            Some(_) => return None,
+        };
         let path = entry.path.as_str();
         let prefix = &path[..=path.rfind('/')?];
-        Some((prefix, prior.proof()?))
+        Some((prefix, proof))
     }
 
     fn prior(self) -> Option<&'a MaterializedRow> {
@@ -1747,14 +1765,47 @@ mod tests {
             entry: &entries[i],
             prior: Some(&rows[i]),
         });
-        assert!(SiblingChecks::new(&checks[2..]).parents.is_empty());
-        let siblings = SiblingChecks::new(&checks);
+        let policy = ProofPolicy::default();
+        assert!(SiblingChecks::new(&checks[2..], &policy).parents.is_empty());
+        let siblings = SiblingChecks::new(&checks, &policy);
         assert_eq!(siblings.parents.len(), 1);
         assert!(siblings.parents.contains_key("a/"));
     }
 
     #[test]
-    fn only_unchanged_siblings_share_a_directory_check() {
+    fn new_paths_share_a_missing_directory_only_within_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = ["a/b/first", "a/b/second"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes(*blake3::hash(b"data").as_bytes()),
+        });
+        let checks = entries
+            .each_ref()
+            .map(|entry| WorktreeCheck::Desired { entry, prior: None });
+        let policy = ProofPolicy {
+            pending: PendingRecovery::Cache,
+            ..ProofPolicy::default()
+        };
+        let siblings = SiblingChecks::new(&checks, &policy);
+        for (check, entry) in checks.into_iter().zip(&entries) {
+            assert!(matches!(
+                siblings.inspect(tmp.path(), &entry.path, check, || false),
+                Ok(File::Absent)
+            ));
+        }
+        assert_eq!(siblings.parents["a/b/"].get(), Some(&SharedParent::Missing));
+
+        std::fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        std::fs::write(tmp.path().join("a/b/second"), b"new edit").unwrap();
+        let next = SiblingChecks::new(&checks, &policy);
+        assert!(matches!(
+            next.inspect(tmp.path(), &entries[1].path, checks[1], || false),
+            Ok(File::Regular(_))
+        ));
+    }
+
+    #[test]
+    fn materialized_siblings_share_a_directory_check_for_stat_matches_only() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -1777,23 +1828,26 @@ mod tests {
                 rematerialize,
                 ..ProofPolicy::default()
             };
-            assert_eq!(warm.sibling_checks(&checks).parents.len(), 1);
+            assert_eq!(SiblingChecks::new(&checks, &warm).parents.len(), 1);
             for pending in [PendingRecovery::Cache, PendingRecovery::Files] {
                 let policy = ProofPolicy {
                     pending,
                     rematerialize,
                 };
-                assert!(policy.sibling_checks(&checks).parents.is_empty());
+                assert!(SiblingChecks::new(&checks, &policy).parents.is_empty());
             }
         }
-        let siblings = ProofPolicy::default().sibling_checks(&checks);
+        let siblings = SiblingChecks::new(&checks, &ProofPolicy::default());
         for (check, entry) in checks.into_iter().zip(&entries) {
             assert!(matches!(
                 siblings.inspect(root, &entry.path, check, || true),
                 Ok(File::Regular(_))
             ));
         }
-        assert_eq!(siblings.parents["a/b/"].get(), Some(&true));
+        assert_eq!(
+            siblings.parents["a/b/"].get(),
+            Some(&SharedParent::Directory)
+        );
 
         #[cfg(unix)]
         {
