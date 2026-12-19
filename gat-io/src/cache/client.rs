@@ -686,7 +686,7 @@ impl CompletedCacheVerification {
                         .then_some((slot, result.oid))
                 })
                 .peekable();
-            if missing.peek().is_none() {
+            if missing.peek().is_none() || !sources.may_have_sources() {
                 return Ok(ControlFlow::Break(self));
             }
             Box::new(RecoveryBatch::transfer(

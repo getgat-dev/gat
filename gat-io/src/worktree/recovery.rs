@@ -3,12 +3,15 @@
 //! Workers try independent objects in parallel, one source at a time per object.
 
 use super::verification::{Stage, WorktreeValidation};
-use super::{FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeClient};
+use super::{
+    Access, Ancestry, EntryKind, FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck,
+    WorktreeClient, check_ancestors, entry_kind, resolve_worktree_path,
+};
 use crate::cache::object::LocalPublication;
 use crate::cache::{CacheClient, CachePublication, CacheWriter, ObjectVerification, VERIFY_WINDOW};
 use crate::file_state::CoherentObservation;
 use crate::state::ReplacementTargets;
-use crate::{CacheResult, MaterializedRow, StateStore, StateStoreError};
+use crate::{CacheResult, DesiredWalk, MaterializedRow, StateStore, StateStoreError};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
@@ -55,6 +58,20 @@ impl WorktreeSource {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.as_ref().is_some_and(|check| check())
+    }
+
+    fn absent(&self, path: &GatPath) -> Option<DesiredWalk> {
+        let full = resolve_worktree_path(&self.root, path).ok()?;
+        match check_ancestors(&self.root, &full, Access::Read).ok()? {
+            Ancestry::Missing(parent) => {
+                let relative = parent.strip_prefix(&self.root).ok()?;
+                Some(DesiredWalk::SkipBelow(GatPath::normalize(relative).ok()?))
+            }
+            Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
+                Some(DesiredWalk::Next)
+            }
+            Ancestry::Directories | Ancestry::Obstructed(_) => None,
+        }
     }
 }
 
@@ -741,6 +758,18 @@ impl<'a> RecoverySources<'a> {
         rows
     }
 
+    /// Only skip a transfer window if the entire selection is absent.
+    /// A later window can see a newly created source. Lock-based recovery
+    /// must never use a stale mirror to rule out a working copy.
+    pub(crate) fn may_have_sources(&self) -> bool {
+        match &self.index {
+            Index::Store(query) => !query
+                .all_absent(|path| self.source.absent(path))
+                .unwrap_or(false),
+            Index::Lock { .. } | Index::Repair { .. } => true,
+        }
+    }
+
     /// Report each object's publication, final miss or error as soon as
     /// it is known. The coordinator retains ownership of cache receipts
     /// and returns the first slot excluded from further searches, if any.
@@ -751,6 +780,20 @@ impl<'a> RecoverySources<'a> {
         requests: impl IntoIterator<Item = (usize, Oid, GatPath)>,
         mut complete: impl FnMut(usize, CacheResult<Option<CachePublication>>) -> Option<usize>,
     ) {
+        if !self.may_have_sources() {
+            let mut frontier = usize::MAX;
+            for (slot, _, _) in requests {
+                if self.source.is_cancelled() {
+                    break;
+                }
+                if slot < frontier
+                    && let Some(stop) = complete(slot, Ok(None))
+                {
+                    frontier = frontier.min(stop);
+                }
+            }
+            return;
+        }
         let mut batch = RecoveryBatch::transfer(
             self,
             requests
@@ -1150,6 +1193,95 @@ mod tests {
     use super::*;
     use crate::cache::object::{hash_file_call_count, with_exclusive_hash_file_call_count};
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
+
+    #[test]
+    fn empty_subtrees_skip_recovery_until_a_selected_source_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let root = repo.resolve_cache_root(None);
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let entry = |name: &str| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        };
+        let mut entries: Vec<_> = (0..4096)
+            .map(|n| entry(&format!("data/missing/{n:04}")))
+            .collect();
+        entries.push(entry("other/copy"));
+        let mut store = StateStore::open(&repo).unwrap();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        let selection = Selection::root();
+        let mut sources = RecoverySources::from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            |_| true,
+        );
+        assert!(!sources.may_have_sources());
+        let requests = || [(2, oid, entries[0].path.clone())];
+        let mut replies = Vec::new();
+        let before = super::super::test_support::status_probes();
+        sources.recover_selected(&root.writer(), requests(), |slot, result| {
+            replies.push((slot, result.unwrap().is_some()));
+            None
+        });
+        assert_eq!(super::super::test_support::status_probes(), before);
+        assert_eq!(replies, [(2, false)]);
+        assert!(!root.presence().contains(&oid));
+
+        std::fs::create_dir(tmp.path().join("other")).unwrap();
+        std::fs::write(tmp.path().join("other/copy"), b"payload").unwrap();
+        assert!(sources.may_have_sources());
+        sources.recover_selected(&root.writer(), requests(), |slot, result| {
+            replies.push((slot, result.unwrap().is_some()));
+            None
+        });
+        assert_eq!(replies, [(2, false), (2, true)]);
+        assert_eq!(
+            std::fs::read(root.object_path_for_test(&oid)).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn a_probe_cannot_skip_a_punctuation_sibling_or_a_later_include() {
+        use gat_core::globs::GatGlobPattern;
+        use gat_core::lexical_path::GatSubpath;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let entries = ["a", "a-copy", "dir/file", "last/copy"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes([7; 32]),
+        });
+        let mut store = StateStore::open(&repo).unwrap();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        std::fs::write(tmp.path().join("a-copy"), b"present").unwrap();
+        let possible = |includes: &[&str]| {
+            let selection = Selection::from_scope_patterns(
+                GatSubpath::Root,
+                includes
+                    .iter()
+                    .map(|name| GatGlobPattern::parse(name).unwrap())
+                    .collect(),
+                Vec::new(),
+            );
+            RecoverySources::from_store(repo.worktree_client().source(), &store, &selection, |_| {
+                true
+            })
+            .may_have_sources()
+        };
+        assert!(possible(&[]));
+        assert!(!possible(&["a", "dir/**", "last/**"]));
+        std::fs::create_dir(tmp.path().join("last")).unwrap();
+        std::fs::write(tmp.path().join("last/copy"), b"present").unwrap();
+        assert!(possible(&["a", "dir/**", "last/**"]));
+        assert!(!possible(&["dir/**"]));
+    }
 
     #[test]
     fn a_stopped_stream_does_not_dispatch_queued_searches() {

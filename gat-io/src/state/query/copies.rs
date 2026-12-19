@@ -2,7 +2,7 @@
 //! short prefix, checks the entire digest and yields rows in path order.
 //! The selection and the caller's ownership policy still decide eligibility.
 
-use super::{DesiredQuery, LexicalRange};
+use super::{DESIRED_PATHS_FROM, DesiredQuery, DesiredWalk, LexicalRange, descendant_range};
 use crate::state::{Result, StateStore, decode_path, materialized::prior_identity, text_column};
 use crate::worktree::FileIdentity;
 use gat_core::lexical_path::GatPath;
@@ -36,6 +36,52 @@ impl<'a> CopyQuery<'a> {
 
     pub(crate) fn has_dirty(&self) -> Result<bool> {
         self.store.has_dirty()
+    }
+
+    fn range_from(&self, lower: &str) -> Option<&LexicalRange> {
+        let start = self
+            .ranges
+            .partition_point(|range| range.upper.as_deref().is_some_and(|end| end <= lower));
+        self.ranges.get(start)
+    }
+
+    /// Prove absence over the whole selected generation with a handful
+    /// of path-only seeks. A missing ancestor can cover millions of paths.
+    /// An inconclusive probe must leave ordinary discovery available.
+    pub(crate) fn all_absent(
+        &self,
+        mut absent: impl FnMut(&GatPath) -> Option<DesiredWalk>,
+    ) -> Result<bool> {
+        const SEEK_LIMIT: usize = 8;
+        let mut stmt = self.store.conn.prepare_cached(DESIRED_PATHS_FROM)?;
+        let mut lower = String::new();
+        for _ in 0..SEEK_LIMIT {
+            let Some(range) = self.range_from(&lower) else {
+                return Ok(true);
+            };
+            let mut rows = stmt.query([lower.as_str().max(&range.lower)])?;
+            let Some(row) = rows.next()? else {
+                return Ok(true);
+            };
+            let name = text_column(row, 0)?;
+            if range.upper.as_deref().is_some_and(|end| name >= end) {
+                name.clone_into(&mut lower);
+                continue;
+            }
+            if self.selection.matches_str(name) {
+                let path = decode_path(name.to_owned(), "worktree copy")?;
+                let Some(step) = absent(&path) else {
+                    return Ok(false);
+                };
+                if let Some(parent) = step.skipped_ancestor(&path) {
+                    lower = descendant_range(parent.as_str()).1;
+                    continue;
+                }
+            }
+            name.clone_into(&mut lower);
+            lower.push('\0');
+        }
+        Ok(false)
     }
 
     pub(crate) fn direct(
@@ -76,12 +122,8 @@ impl<'a> CopyQuery<'a> {
         let mut stmt = self.store.conn.prepare_cached(CANDIDATES)?;
         let resume = after.map(|path| format!("{path}\0"));
         let mut lower = resume.as_deref().unwrap_or_default();
-        let mut ranges = self.ranges.as_slice();
         loop {
-            let start = ranges
-                .partition_point(|range| range.upper.as_deref().is_some_and(|end| end <= lower));
-            ranges = &ranges[start..];
-            let Some(range) = ranges.first() else {
+            let Some(range) = self.range_from(lower) else {
                 return Ok(());
             };
             let mut rows = stmt.query((
@@ -118,6 +160,34 @@ impl<'a> CopyQuery<'a> {
 mod tests {
     use super::*;
     use gat_core::lock::Entry;
+
+    #[test]
+    fn an_inconclusive_probe_does_not_walk_the_selection_or_rule_out_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let entries: Vec<_> = (0..256)
+            .map(|n| Entry {
+                path: GatPath::parse_canonical(&format!("file-{n:03}")).unwrap(),
+                oid: Oid::from_bytes([7; 32]),
+            })
+            .collect();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        let selection = Selection::root();
+        let query = CopyQuery::new(&store, &selection);
+        let mut probes = 0;
+        let empty = query
+            .all_absent(|_| {
+                probes += 1;
+                Some(DesiredWalk::Next)
+            })
+            .unwrap();
+        assert!(!empty);
+        assert!(probes > 0 && probes < entries.len());
+        assert!(!query.all_absent(|_| None).unwrap());
+    }
 
     #[test]
     fn the_index_seeks_by_prefix_and_resumes_by_path_without_sorting() {
