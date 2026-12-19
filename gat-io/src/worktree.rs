@@ -1,6 +1,7 @@
 //! Repository worktree path resolution, inspection, and physical mutation.
 
 mod identity;
+mod observations;
 mod recovery;
 mod verification;
 
@@ -12,8 +13,9 @@ use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 pub use identity::WorktreeCheckout;
 pub(crate) use identity::{same_object, spelling_key, spelling_literal, spelling_prefix};
+pub(crate) use observations::WorktreeProofs;
 pub use recovery::{CacheRepairBatch, RecoveryEvidence, RecoverySources, WorktreeSource};
-pub(crate) use recovery::{DisprovedStats, RecoveryBatch, ReplacementCheckpoint, WorktreeProofs};
+pub(crate) use recovery::{DisprovedStats, RecoveryBatch, ReplacementCheckpoint};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 pub(crate) use verification::{FileIdentity, FileReuse, check_regular_file};

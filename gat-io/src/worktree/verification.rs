@@ -42,6 +42,10 @@ impl From<&MaterializedRow> for FileIdentity {
 }
 
 impl FileIdentity {
+    pub(super) fn contradicted_by(self, actual: Oid, stat: StatProof) -> bool {
+        self.oid != actual && self.proof.is_some_and(|proof| proof.matches(&stat))
+    }
+
     /// A coherent digest can refute the stat shortcut even when a file was
     /// edited within a single timestamp tick. Retain the exact refuted row.
     pub(super) fn disproved_by(
@@ -50,7 +54,7 @@ impl FileIdentity {
         actual: Oid,
         stat: StatProof,
     ) -> Option<MaterializedRow> {
-        (self.oid != actual && self.proof?.matches(&stat)).then(|| {
+        self.contradicted_by(actual, stat).then(|| {
             MaterializedRow::from_entry(
                 Entry {
                     path: path.clone(),
@@ -616,11 +620,16 @@ impl WorktreeValidation<'_> {
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
         let proofs = WindowProofs {
-            files: self
-                .cache
-                .worktree_proofs
-                .borrow_mut()
-                .take(&source.root, checks),
+            // The preparation pass produces observations for the following
+            // checkout. Its own ordered windows never repeat a destination.
+            files: match self.mode {
+                RecoveryMode::PrepareCheckout => Vec::new(),
+                RecoveryMode::Preview | RecoveryMode::Publish => self
+                    .cache
+                    .worktree_proofs
+                    .borrow_mut()
+                    .take(&source.root, checks),
+            },
             preview: None,
         };
         self.verify_window(source, checks, proofs, on_match)
@@ -839,11 +848,11 @@ impl<'a> WorktreeCheck<'a> {
         root: &std::sync::Arc<Path>,
         read: &FileRead,
     ) {
+        let prior = self.prior().map(FileIdentity::from);
         if let Self::Desired { entry, .. } = self
-            && let Some(observation) =
-                read.observation(entry.oid, self.prior().map(FileIdentity::from))
+            && let Some(observation) = read.observation(entry.oid, prior)
         {
-            proofs.record(root, entry.path.clone(), entry.oid, observation);
+            proofs.record(root, entry.path.clone(), entry.oid, prior, observation);
         }
     }
 

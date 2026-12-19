@@ -2,6 +2,7 @@
 //! unresolved objects. The coordinator owns the pinned desired view.
 //! Workers try independent objects in parallel, one source at a time per object.
 
+use super::WorktreeProofs;
 use super::verification::{Stage, WorktreeValidation};
 use super::{
     Access, Ancestry, EntryKind, FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck,
@@ -678,7 +679,7 @@ impl Search {
         if let Some(proofs) = proofs {
             for file in self.candidates.drain(..) {
                 if let Some(observed) = file.observation {
-                    proofs.record(root, file.path, self.oid, observed);
+                    proofs.record(root, file.path, self.oid, file.prior, observed);
                 }
             }
         }
@@ -750,8 +751,7 @@ impl<'a> RecoverySources<'a> {
     pub fn mismatched_sources(&self) -> impl Iterator<Item = &GatPath> {
         self.observations
             .iter()
-            .flat_map(|proofs| &proofs.files)
-            .filter_map(|(path, (oid, read))| (*oid != read.value).then_some(path))
+            .flat_map(WorktreeProofs::mismatches)
     }
 
     /// Only a preview needs to replay earlier decisions. A later window
@@ -760,7 +760,7 @@ impl<'a> RecoverySources<'a> {
     pub fn take_preview_replays(&mut self) -> Vec<MaterializedRow> {
         let mut rows = self.disproved.take();
         if let Some(proofs) = &self.observations {
-            rows.retain(|row| proofs.files.contains_key(row.path()));
+            rows.retain(|row| proofs.needs_replay(row.path()));
         }
         rows.sort_unstable_by(|a, b| a.path().cmp(b.path()));
         rows
@@ -967,53 +967,6 @@ impl<'a> RecoverySources<'a> {
         } else {
             Continuation::Done
         };
-    }
-}
-
-/// Short-lived worktree observations from local recovery. These never
-/// update the materialized ledger. Only a later validation of the same
-/// root, path, digest and current stat can consume one.
-#[derive(Default)]
-pub(crate) struct WorktreeProofs {
-    root: Option<Arc<Path>>,
-    files: HashMap<GatPath, (Oid, CoherentObservation<Oid>)>,
-}
-
-impl WorktreeProofs {
-    pub(super) fn record(
-        &mut self,
-        root: &Arc<Path>,
-        path: GatPath,
-        oid: Oid,
-        proof: CoherentObservation<Oid>,
-    ) {
-        if self.root.as_ref() != Some(root) {
-            self.files.clear();
-            self.root = Some(Arc::clone(root));
-        }
-        self.files.insert(path, (oid, proof));
-    }
-
-    pub(super) fn take(
-        &mut self,
-        root: &Path,
-        checks: &[WorktreeCheck<'_>],
-    ) -> Vec<Option<CoherentObservation<Oid>>> {
-        if self.files.is_empty() || self.root.as_deref() != Some(root) {
-            return Vec::new();
-        }
-        checks
-            .iter()
-            .map(|check| {
-                let WorktreeCheck::Desired { entry, .. } = check else {
-                    return None;
-                };
-                self.files
-                    .remove(&entry.path)
-                    .filter(|(oid, _)| *oid == entry.oid)
-                    .map(|(_, proof)| proof)
-            })
-            .collect()
     }
 }
 
@@ -1618,7 +1571,17 @@ mod tests {
             assert!(sources.observations.is_none());
             let cache = root.open_client();
             assert!(cache.prepare_checkout(sources).is_empty());
-            assert!(cache.worktree_proofs.borrow().files.is_empty());
+            let check = WorktreeCheck::Desired {
+                entry: &lock.entries[64],
+                prior: None,
+            };
+            assert!(
+                cache
+                    .worktree_proofs
+                    .borrow_mut()
+                    .take(tmp.path(), &[check])
+                    .is_empty()
+            );
             hash_file_call_count()
         });
         // Every candidate after the first gets a standalone hash, even
@@ -1810,7 +1773,7 @@ mod tests {
         assert!(matches!(results.as_slice(), [Ok(true), Ok(true)]));
         assert!(cache.prepare_checkout(sources).is_empty());
         let proofs = cache.worktree_proofs.borrow();
-        assert_eq!(proofs.files.len(), 1);
-        assert!(proofs.files.contains_key(&entries[1].path));
+        assert!(!proofs.needs_replay(&entries[0].path));
+        assert!(proofs.needs_replay(&entries[1].path));
     }
 }
