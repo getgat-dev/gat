@@ -31,6 +31,8 @@ yaml_serde.workspace = true
 rayon.workspace = true
 blake3 = { workspace = true, features = ["mmap", "rayon"] }
 rusqlite.workspace = true
+unicase = "2.10"
+unicode-normalization.workspace = true
 memmap2 = "0.9"
 reflink-copy = "0.1"
 mea = "0.6"
@@ -46,6 +48,9 @@ gix.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [dev-dependencies]
 # Standalone gat-io tests need core probes without workspace feature unification.
