@@ -137,15 +137,11 @@ impl<'a> CopyQuery<'a> {
         mut visit: impl FnMut(&str, &rusqlite::Row<'_>) -> Result<bool>,
     ) -> Result<()> {
         let mut stmt = self.store.conn.prepare_cached(CANDIDATES)?;
-        let resume = after.map(|path| format!("{path}\0"));
-        let mut lower = resume.as_deref().unwrap_or_default();
-        loop {
-            let Some(range) = self.range_from(lower) else {
-                return Ok(());
-            };
+        let mut lower = after.map_or_else(String::new, |path| format!("{path}\0"));
+        while let Some(range) = self.range_from(&lower) {
             let mut rows = stmt.query((
                 oid.as_bytes(),
-                lower.max(&range.lower),
+                lower.as_str().max(&range.lower),
                 preferred.map_or("", GatPath::as_str),
             ))?;
             loop {
@@ -156,7 +152,9 @@ impl<'a> CopyQuery<'a> {
                 if let Some(end) = &range.upper
                     && name >= end.as_str()
                 {
-                    lower = end;
+                    // This is the next copy of this OID. Intervening
+                    // include ranges cannot contain any other candidates.
+                    name.clone_into(&mut lower);
                     break;
                 }
                 #[cfg(any(test, feature = "test-support"))]
@@ -166,6 +164,7 @@ impl<'a> CopyQuery<'a> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -443,6 +442,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(paths, [path("m/b")]);
+    }
+
+    #[test]
+    fn a_distant_copy_skips_empty_include_ranges_in_one_seek() {
+        use gat_core::globs::GatGlobPattern;
+        use gat_core::lexical_path::GatSubpath;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let entry = Entry {
+            path: GatPath::parse_canonical("dir/255").unwrap(),
+            oid: Oid::from_bytes([7; 32]),
+        };
+        store
+            .upsert_desired_for_test(
+                std::slice::from_ref(&entry),
+                crate::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+        let selection = Selection::from_scope_patterns(
+            GatSubpath::Root,
+            (0..256)
+                .map(|n| GatGlobPattern::parse(&format!("dir/{n:03}")).unwrap())
+                .collect(),
+            Vec::new(),
+        );
+        let mut found = Vec::new();
+        CopyQuery::new(&store, &selection)
+            .visit(entry.oid, None, None, |path, _| {
+                found.push(path);
+                true
+            })
+            .unwrap();
+        assert_eq!(found, [entry.path]);
+        let stmt = store.conn.prepare_cached(CANDIDATES).unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 2);
     }
 
     #[test]
