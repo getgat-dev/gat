@@ -30,34 +30,37 @@ enum MaterializationIntent {
     Protect,
 }
 
-/// Classify cache integrity once. Corruption takes precedence over local edits;
-/// a missing object stays behind a conflict until force exposes it.
-fn classify_object(
-    status: ObjectVerification,
-    entry: Entry,
-    intent: MaterializationIntent,
-    sink: &mut PlanTarget<'_>,
-) -> Result<()> {
-    let action = match (status, intent) {
-        (ObjectVerification::Corrupt, _) => SyncAction::Unresolved(Unresolved::Corrupted {
-            path: entry.path,
-            oid: entry.oid,
-        }),
-        (_, MaterializationIntent::Protect) => {
-            SyncAction::Unresolved(Unresolved::Conflict(entry.path))
-        }
-        (ObjectVerification::Missing, _) => SyncAction::Unresolved(Unresolved::MissingObject {
-            path: entry.path,
-            oid: entry.oid,
-        }),
-        (ObjectVerification::Valid, MaterializationIntent::Adopt(change)) => {
-            return sink.unchanged(change);
-        }
-        (ObjectVerification::Valid, MaterializationIntent::Publish(kind, guard)) => {
-            SyncAction::Publish(Publication { kind, entry, guard })
-        }
-    };
-    sink.desired(action)
+impl MaterializationIntent {
+    /// Decide what the path permits without consulting the object store.
+    /// Only a forced checkout may discard evidence of a conflicting edit.
+    fn observed(
+        file: WorktreeFileStatus,
+        prior: Option<Oid>,
+        desired: Oid,
+        force: bool,
+        rematerialize: bool,
+    ) -> Self {
+        let kind = match file.kind() {
+            FileStatus::Absent => PublishKind::Materialize,
+            FileStatus::MatchesPrior => PublishKind::Replace,
+            FileStatus::Matches | FileStatus::MatchesPendingCache if !rematerialize => {
+                return Self::Adopt(file.into_state_change());
+            }
+            FileStatus::Matches | FileStatus::MatchesPendingCache => PublishKind::Rematerialize,
+            FileStatus::Differs if !force => return Self::Protect,
+            FileStatus::Differs if rematerialize && prior == Some(desired) => {
+                PublishKind::Rematerialize
+            }
+            FileStatus::Differs => PublishKind::Replace,
+        };
+        Self::Publish(kind, (!force).then_some(file.guard()))
+    }
+}
+
+/// A retained path may need a stat refresh but no filesystem action.
+enum DesiredChange {
+    Retain(Option<StateMutation>),
+    Act(SyncAction),
 }
 
 /// A cache-dependent classification deferred until its window's OIDs are
@@ -76,6 +79,32 @@ impl PendingCache {
             intent,
             credited: false,
         }
+    }
+
+    /// Cache corruption takes precedence over a local conflict. A missing
+    /// object matters only for paths allowed to use its content.
+    fn resolve(self, status: ObjectVerification) -> DesiredChange {
+        let entry = self.entry;
+        let action = match (status, self.intent) {
+            (ObjectVerification::Corrupt, _) => SyncAction::Unresolved(Unresolved::Corrupted {
+                path: entry.path,
+                oid: entry.oid,
+            }),
+            (_, MaterializationIntent::Protect) => {
+                SyncAction::Unresolved(Unresolved::Conflict(entry.path))
+            }
+            (ObjectVerification::Missing, _) => SyncAction::Unresolved(Unresolved::MissingObject {
+                path: entry.path,
+                oid: entry.oid,
+            }),
+            (ObjectVerification::Valid, MaterializationIntent::Adopt(change)) => {
+                return DesiredChange::Retain(change);
+            }
+            (ObjectVerification::Valid, MaterializationIntent::Publish(kind, guard)) => {
+                SyncAction::Publish(Publication { kind, entry, guard })
+            }
+        };
+        DesiredChange::Act(action)
     }
 }
 
@@ -393,7 +422,10 @@ impl<'a> MergeBuffer<'a> {
                     if self.validation.rematerialize() {
                         self.target.sink.prepared(kind.credited, status);
                     }
-                    classify_object(status, kind.entry, kind.intent, &mut self.target)?;
+                    match kind.resolve(status) {
+                        DesiredChange::Retain(change) => self.target.unchanged(change)?,
+                        DesiredChange::Act(action) => self.target.desired(action)?,
+                    }
                 }
             }
         }
@@ -427,6 +459,38 @@ impl MergeRow<'_> {
         }
     }
 
+    /// The two spellings can arrive in either order and in separate
+    /// windows. Only a mismatch can need the other name's identity.
+    fn recognize_alias(
+        &self,
+        checkout: &mut gat_io::WorktreeCheckout<'_>,
+        view: &Checkout<'_>,
+        cache: &CacheClient,
+        file: &mut WorktreeFileStatus,
+    ) -> Result<Option<SyncAction>> {
+        match self {
+            Self::Desired { entry, prior: None } => {
+                for prior in view.spellings.previous(&entry.path)? {
+                    if file.recognize_prior(checkout, cache, &entry.path, &prior)? {
+                        break;
+                    }
+                }
+            }
+            Self::Removed(prior) => {
+                for name in view.spellings.desired(prior.path())? {
+                    if view.selection.matches(&name) && checkout.same_entry(prior.path(), &name)? {
+                        return Ok(Some(SyncAction::TransferEdited {
+                            old: prior.path().clone(),
+                            new: name,
+                        }));
+                    }
+                }
+            }
+            Self::Desired { prior: Some(_), .. } => {}
+        }
+        Ok(None)
+    }
+
     fn classify(
         self,
         checkout: &mut gat_io::WorktreeCheckout<'_>,
@@ -434,40 +498,12 @@ impl MergeRow<'_> {
         buffer: &mut MergeBuffer<'_>,
         recovered: &HashSet<Oid>,
     ) -> Result<()> {
-        // The two spellings can arrive in either order and in separate
-        // windows. Only a mismatch can need the other name's identity.
         if file.kind() == FileStatus::Differs
             && let Some(view) = buffer.checkout
+            && let Some(action) =
+                self.recognize_alias(checkout, view, buffer.validation.cache(), &mut file)?
         {
-            match &self {
-                Self::Desired {
-                    entry, prior: None, ..
-                } => {
-                    for prior in view.spellings.previous(&entry.path)? {
-                        if file.recognize_prior(
-                            checkout,
-                            buffer.validation.cache(),
-                            &entry.path,
-                            &prior,
-                        )? {
-                            break;
-                        }
-                    }
-                }
-                Self::Removed(prior) => {
-                    for name in view.spellings.desired(prior.path())? {
-                        if view.selection.matches(&name)
-                            && checkout.same_entry(prior.path(), &name)?
-                        {
-                            return buffer.push_ready(SyncAction::TransferEdited {
-                                old: prior.path().clone(),
-                                new: name,
-                            });
-                        }
-                    }
-                }
-                Self::Desired { prior: Some(_), .. } => {}
-            }
+            return buffer.push_ready(action);
         }
         let force = buffer.target.force;
         let (entry, prior) = match self {
@@ -482,45 +518,31 @@ impl MergeRow<'_> {
                 return buffer.push_ready(action);
             }
         };
-        let guard = (!force).then_some(file.guard());
         let credited = file.kind() == FileStatus::Matches;
-        let same_target = prior.as_ref().is_some_and(|row| row.oid() == entry.oid);
-        let intent = match file.kind() {
-            FileStatus::Absent => MaterializationIntent::Publish(PublishKind::Materialize, guard),
-            FileStatus::MatchesPrior => MaterializationIntent::Publish(PublishKind::Replace, guard),
-            FileStatus::Matches | FileStatus::MatchesPendingCache
-                if buffer.validation.rematerialize() =>
-            {
-                MaterializationIntent::Publish(PublishKind::Rematerialize, guard)
-            }
-            // Only independent matches were already counted by a worker.
-            FileStatus::Matches => {
-                if let Some(change) = file.into_state_change() {
-                    return buffer.target.sink.unchanged(Some(change));
+        let intent = MaterializationIntent::observed(
+            file,
+            prior.as_ref().map(MaterializedRow::oid),
+            entry.oid,
+            force,
+            buffer.validation.rematerialize(),
+        );
+        match intent {
+            // Workers already credited independent matches.
+            MaterializationIntent::Adopt(change) if credited => {
+                if change.is_some() {
+                    buffer.target.sink.unchanged(change)?;
                 }
-                return Ok(());
+                Ok(())
             }
-            FileStatus::MatchesPendingCache if recovered.contains(&entry.oid) => {
-                return buffer.target.unchanged(file.into_state_change());
+            MaterializationIntent::Adopt(change) if recovered.contains(&entry.oid) => {
+                buffer.target.unchanged(change)
             }
-            FileStatus::MatchesPendingCache => {
-                MaterializationIntent::Adopt(file.into_state_change())
-            }
-            FileStatus::Differs if !force => MaterializationIntent::Protect,
-            FileStatus::Differs => {
-                let kind = if buffer.validation.rematerialize() && same_target {
-                    PublishKind::Rematerialize
-                } else {
-                    PublishKind::Replace
-                };
-                MaterializationIntent::Publish(kind, None)
-            }
-        };
-        buffer.push_pending(PendingCache {
-            entry: entry.into_owned(),
-            intent,
-            credited,
-        })
+            intent => buffer.push_pending(PendingCache {
+                entry: entry.into_owned(),
+                intent,
+                credited,
+            }),
+        }
     }
 }
 
@@ -1008,6 +1030,43 @@ mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
         Selection::from_scope_patterns(scope, include, exclude)
+    }
+
+    #[test]
+    fn object_availability_never_authorizes_replacing_an_edit() {
+        use DesiredChange::{Act, Retain};
+        use MaterializationIntent::{Adopt, Protect, Publish};
+        use ObjectVerification::{Corrupt, Missing, Valid};
+
+        let entry = Entry {
+            path: GatPath::parse_canonical("model").unwrap(),
+            oid: Oid::from_bytes([17; 32]),
+        };
+        let resolve = |intent, status| PendingCache::new(entry.clone(), intent).resolve(status);
+        for status in [Valid, Missing] {
+            assert!(matches!(resolve(Protect, status),
+                Act(SyncAction::Unresolved(Unresolved::Conflict(path))) if path == entry.path));
+        }
+        for intent in [Protect, Adopt(None), Publish(PublishKind::Replace, None)] {
+            assert!(matches!(resolve(intent, Corrupt),
+                Act(SyncAction::Unresolved(Unresolved::Corrupted { path, oid }))
+                    if path == entry.path && oid == entry.oid));
+        }
+        for intent in [Adopt(None), Publish(PublishKind::Replace, None)] {
+            assert!(matches!(resolve(intent, Missing),
+                Act(SyncAction::Unresolved(Unresolved::MissingObject { path, oid }))
+                    if path == entry.path && oid == entry.oid));
+        }
+        assert!(matches!(resolve(Adopt(None), Valid), Retain(None)));
+        for kind in [
+            PublishKind::Materialize,
+            PublishKind::Replace,
+            PublishKind::Rematerialize,
+        ] {
+            assert!(matches!(resolve(Publish(kind, None), Valid),
+                Act(SyncAction::Publish(publication))
+                    if publication.entry == entry && publication.kind == kind));
+        }
     }
 
     #[test]
@@ -2170,7 +2229,7 @@ mod tests {
     /// A conflict whose forced resolution references the same oid as
     /// another conflicting path in the same operation must not trigger a
     /// second filesystem verification: conflicts are cache-dependent
-    /// (`MaterializationIntent::ConflictOr`) exactly like `Replace` rows,
+    /// (`MaterializationIntent::Protect`) exactly like `Replace` rows,
     /// so they go through the same memoized `verify_windows` path under
     /// ordinary sync.
     #[test]
