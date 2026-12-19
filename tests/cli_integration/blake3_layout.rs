@@ -10,8 +10,41 @@ use gat_io::{OBJECT_HASH_NAMESPACE, RepositoryLayout, object_key_oid};
 
 use crate::common::{
     add_default_file_remote, assert_ok, commit_all, corrupt_only_cached_object, count_files, gat,
-    git, init_repo, only_tracked_oid,
+    git, init_repo, only_tracked_oid, stderr,
 };
+
+#[test]
+fn scoped_sync_recovers_a_lost_cache_even_with_warm_materialized_state() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let file = dir.join("big.bin");
+    std::fs::write(&file, b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
+    let lock = std::fs::read(dir.join("gat.lock")).unwrap();
+    let cache = RepositoryLayout::at(dir.to_path_buf()).resolve_cache_root(None);
+    let oid = only_tracked_oid(dir);
+    let object = cache.object_path_for_test(&oid);
+    cache.make_object_writable_for_test(&oid).unwrap();
+    std::fs::remove_dir_all(cache.display_path()).unwrap();
+
+    let trusted = gat(dir, &["sync", "--path", ".", "--trust-state"]);
+    assert_ok(&trusted, "gat sync --path . --trust-state");
+    assert!(!object.exists());
+
+    let preview = gat(dir, &["sync", "--path", ".", "--dry-run"]);
+    assert_ok(&preview, "gat sync --path . --dry-run");
+    assert!(preview.stdout.is_empty());
+    assert!(stderr(&preview).contains("would recover 1 cache object from working files"));
+    assert!(!object.exists());
+
+    let sync = gat(dir, &["sync", "--path", "."]);
+    assert_ok(&sync, "gat sync --path .");
+    assert!(sync.stdout.is_empty());
+    assert!(stderr(&sync).contains("recovered 1 cache object from working files"));
+    assert_eq!(std::fs::read(&object).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&file).unwrap(), b"payload");
+    assert_eq!(std::fs::read(dir.join("gat.lock")).unwrap(), lock);
+}
 
 #[test]
 fn add_push_fetch_sync_only_ever_touch_the_blake3_namespaced_local_and_remote_paths() {

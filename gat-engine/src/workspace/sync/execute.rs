@@ -1,21 +1,24 @@
 //! Applying classified [`super::SyncAction`]s: materializing/
 //! replacing/removing worktree files through [`gat_io::WorktreeClient`]'s
-//! confinement boundary, honoring `--force` conflict resolution, tallying
+//! confinement boundary, tallying
 //! [`super::SyncOutcome`], updating materialized state, and refreshing
 //! Gat's managed `.gitignore` block.
 //!
-//! Preview and execution use separate sinks. They share decision resolution
-//! and outcome accounting; only the execution sink owns worktree and state
+//! Preview and execution use separate sinks. They consume the same
+//! resolved decisions and share outcome accounting; only the execution sink owns worktree and state
 //! persistence capabilities.
 
+use super::follow_up::LocalRecovery;
 use super::{
-    Obstruction, Publication, PublishKind, Result, SyncAction, SyncError, SyncOutcome, Unresolved,
+    Obstruction, PathDisposition, Publication, PublishKind, Result, SyncAction, SyncError,
+    SyncOutcome, Unresolved, may_contain_later,
 };
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
+use gat_core::oid::Oid;
 use gat_io::{
     CacheClient, RemovalReceipt, StateMutation, StateStore, WorktreeClient,
-    WorktreeMaterialization as Materialization, WorktreeObstruction,
+    WorktreeMaterialization as Materialization, WorktreeObstruction, WorktreeRetirement,
 };
 
 /// How many already-successful filesystem mutations accumulate before
@@ -76,15 +79,11 @@ impl PendingBatch {
         !self.removals.is_empty()
     }
 
-    fn push_mutation(&mut self, mutation: StateMutation) {
-        self.ops.push(mutation);
-    }
-
     /// Records the logical state removal and, when a file was unlinked, the
     /// opaque receipt needed for later ancestor pruning.
-    fn push_remove(
+    fn push_removal(
         &mut self,
-        path: GatPath,
+        change: StateMutation,
         receipt: Option<RemovalReceipt>,
         outcome: &mut SyncOutcome,
     ) {
@@ -94,7 +93,7 @@ impl PendingBatch {
         } else {
             self.forgotten += 1;
         }
-        self.ops.push(StateMutation::remove_exact(path));
+        self.ops.push(change);
     }
 
     /// Persist and clear everything accumulated so far, in one
@@ -106,12 +105,20 @@ impl PendingBatch {
     fn flush(
         &mut self,
         store: &mut StateStore,
+        spellings: &gat_io::CheckoutSpellings<'_>,
         worktree: WorktreeClient<'_>,
+        checkout: &mut gat_io::WorktreeCheckout<'_>,
         outcome: &mut SyncOutcome,
     ) -> Result<()> {
         if self.ops.is_empty() {
             return Ok(());
         }
+        // A scoped checkout, an early error or a batch boundary can leave
+        // the former spelling outside this transaction. Retire only actual
+        // aliases, atomically with the new name, before any pruning.
+        spellings.retire_aliases(&mut self.ops, |path, old| {
+            checkout.adopt_alias(path, old).map_err(SyncError::from)
+        })?;
         store.apply_batch(&self.ops)?;
         outcome.removed += std::mem::take(&mut self.forgotten);
         self.ops.clear();
@@ -139,22 +146,24 @@ fn flush_after_failure(primary: SyncError, flush_result: Result<()>) -> SyncErro
     }
 }
 
-/// Resolve force-overridden conflicts without changing the decision or touching I/O.
-fn resolve_action(action: SyncAction, force: bool) -> SyncAction {
-    match action {
-        SyncAction::Unresolved(Unresolved::Conflict(resolution)) if force => {
-            resolution.into_action()
-        }
-        other => other,
-    }
-}
-
 /// Retain an unresolved path in the outcome list that reports it.
-fn record_unresolved(outcome: &mut SyncOutcome, unresolved: Unresolved) {
+pub(super) fn record_unresolved(
+    outcome: &mut SyncOutcome,
+    unresolved: Unresolved,
+) -> PathDisposition {
     match unresolved {
-        Unresolved::MissingObject { path, oid } => outcome.missing.push((path, oid)),
-        Unresolved::Corrupted { path, oid } => outcome.corrupted.push((path, oid)),
-        Unresolved::Conflict(resolution) => outcome.conflicts.push(resolution.path().clone()),
+        Unresolved::MissingObject { path, oid } => {
+            outcome.missing.push((path, oid));
+            PathDisposition::Missing
+        }
+        Unresolved::Corrupted { path, oid } => {
+            outcome.corrupted.push((path, oid));
+            PathDisposition::Corrupted
+        }
+        Unresolved::Conflict(path) => {
+            outcome.conflicts.push(path);
+            PathDisposition::Complete
+        }
     }
 }
 
@@ -171,25 +180,15 @@ fn record_obstruction(outcome: &mut SyncOutcome, path: &GatPath, obstruction: Ob
     outcome.obstructed.push((path.clone(), obstruction));
 }
 
-/// Report obstructions in path order. Both sinks decide a directory
-/// obstruction only once the stream leaves its subtree, after obstructions
-/// found at later paths, so discovery order is not meaningful.
-///
-/// A retry adds its conflicts and obstructions to those of the pass before it.
+/// Deferred publications, local retries and preview replays can all
+/// report earlier paths after the ordered pass has advanced.
 fn sort_unresolved(outcome: &mut SyncOutcome) {
+    outcome.missing.sort_unstable();
+    outcome.corrupted.sort_unstable();
     outcome.conflicts.sort_unstable();
     outcome
         .obstructed
         .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-}
-
-/// Whether a path at or after `prefix` in path order can still be `prefix`
-/// itself or lie beneath it. Paths beneath `prefix` sort contiguously after
-/// it, preceded only by siblings that extend it with a byte below `/`.
-fn may_contain_later(prefix: &GatPath, path: &GatPath) -> bool {
-    path.as_str()
-        .strip_prefix(prefix.as_str())
-        .is_some_and(|rest| rest.bytes().next().is_none_or(|byte| byte <= b'/'))
 }
 
 /// Whether `path` lies strictly beneath `ancestor`.
@@ -233,7 +232,6 @@ struct BlockedPreview {
 /// tracked files with one file retains N paths until the subtree is decided.
 pub(crate) struct DryRunPlanSink<'a> {
     worktree: WorktreeClient<'a>,
-    force: bool,
     /// Planned removals that may still be an ancestor of a later path. Each
     /// remains a prefix of the latest path, so these are bounded by its
     /// length.
@@ -245,10 +243,9 @@ pub(crate) struct DryRunPlanSink<'a> {
 }
 
 impl<'a> DryRunPlanSink<'a> {
-    pub(crate) fn new(repo: &'a Repo, force: bool) -> Self {
+    pub(crate) fn new(repo: &'a Repo) -> Self {
         Self {
             worktree: repo.worktree_client(),
-            force,
             removed: Vec::new(),
             blocked: Vec::new(),
             outcome: SyncOutcome {
@@ -271,28 +268,6 @@ impl<'a> DryRunPlanSink<'a> {
         Ok(self.outcome)
     }
 
-    /// Drop retained paths the stream has left behind, deciding blocked
-    /// publications whose subtree is now complete.
-    fn advance(&mut self, path: &GatPath) -> Result<()> {
-        self.removed
-            .retain(|removed| may_contain_later(removed, path));
-        if self
-            .blocked
-            .iter()
-            .all(|blocked| may_contain_later(blocked.publication.path(), path))
-        {
-            return Ok(());
-        }
-        let (open, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.blocked)
-            .into_iter()
-            .partition(|blocked| may_contain_later(blocked.publication.path(), path));
-        self.blocked = open;
-        for blocked in done {
-            self.decide(blocked)?;
-        }
-        Ok(())
-    }
-
     fn decide(&mut self, blocked: BlockedPreview) -> Result<()> {
         let path = blocked.publication.path();
         if self.worktree.directory_clears(path, &blocked.removed)? {
@@ -304,6 +279,13 @@ impl<'a> DryRunPlanSink<'a> {
     }
 
     fn preview_publication(&mut self, publication: Publication) -> Result<()> {
+        if publication
+            .guard
+            .is_some_and(gat_io::WorktreeGuard::observed_file)
+        {
+            record_publication(&mut self.outcome, &publication);
+            return Ok(());
+        }
         let path = publication.path();
         // A planned ancestor removal with nothing in its way is a file that
         // execution unlinks first, or already absent; either way nothing
@@ -334,12 +316,40 @@ impl<'a> DryRunPlanSink<'a> {
 }
 
 impl super::PlanSink for DryRunPlanSink<'_> {
-    fn action(&mut self, action: SyncAction) -> Result<()> {
-        let action = resolve_action(action, self.force);
-        self.advance(action.path())?;
+    fn retiring_alias(&mut self, parent: &GatPath) {
+        self.removed.push(parent.clone());
+    }
+
+    fn recovered(&mut self, _oid: Oid) {
+        self.outcome.recovered += 1;
+    }
+
+    /// Drop retained paths the stream has left behind, deciding blocked
+    /// publications whose subtree is now complete.
+    fn advance(&mut self, path: &GatPath) -> Result<()> {
+        self.removed
+            .retain(|removed| may_contain_later(removed, path));
+        if self
+            .blocked
+            .iter()
+            .all(|blocked| may_contain_later(blocked.publication.path(), path))
+        {
+            return Ok(());
+        }
+        let (open, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.blocked)
+            .into_iter()
+            .partition(|blocked| may_contain_later(blocked.publication.path(), path));
+        self.blocked = open;
+        for blocked in done {
+            self.decide(blocked)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, action: SyncAction) -> Result<PathDisposition> {
         match action {
             SyncAction::Publish(publication) => self.preview_publication(publication)?,
-            SyncAction::Remove(path) => {
+            SyncAction::Remove { path, .. } => {
                 for blocked in &mut self.blocked {
                     if is_beneath(&path, blocked.publication.path()) {
                         blocked.removed.push(path.clone());
@@ -348,10 +358,12 @@ impl super::PlanSink for DryRunPlanSink<'_> {
                 self.removed.push(path);
                 self.outcome.removed += 1;
             }
-            SyncAction::Forget(_) => self.outcome.removed += 1,
-            SyncAction::Unresolved(unresolved) => record_unresolved(&mut self.outcome, unresolved),
+            SyncAction::Forget(_) | SyncAction::TransferEdited { .. } => self.outcome.removed += 1,
+            SyncAction::Unresolved(unresolved) => {
+                record_unresolved(&mut self.outcome, unresolved);
+            }
         }
-        Ok(())
+        Ok(PathDisposition::Complete)
     }
 
     fn unchanged(&mut self, _refresh: Option<StateMutation>) -> Result<()> {
@@ -367,9 +379,11 @@ pub(crate) struct ExecutePlanSink<'a> {
     worktree: WorktreeClient<'a>,
     cache: &'a CacheClient,
     mode: &'a gat_core::config::MaterializationStrategy,
-    force: bool,
+    spellings: &'a gat_io::CheckoutSpellings<'a>,
     store: &'a mut StateStore,
+    checkout: gat_io::WorktreeCheckout<'a>,
     pending: PendingBatch,
+    local: LocalRecovery,
     flush_failed: bool,
     /// Publications a directory obstructed whose subtree has not yet streamed
     /// past. Path order streams a file before the removals of what its
@@ -386,17 +400,19 @@ impl<'a> ExecutePlanSink<'a> {
         repo: &'a Repo,
         cache: &'a CacheClient,
         mode: &'a gat_core::config::MaterializationStrategy,
+        spellings: &'a gat_io::CheckoutSpellings<'a>,
         store: &'a mut StateStore,
-        force: bool,
         outcome: &'a mut SyncOutcome,
     ) -> Self {
         Self {
             worktree: repo.worktree_client(),
             cache,
             mode,
-            force,
+            spellings,
             store,
+            checkout: repo.worktree_client().checkout().with_spellings(spellings),
             pending: PendingBatch::default(),
+            local: LocalRecovery::default(),
             flush_failed: false,
             held: Vec::new(),
             outcome,
@@ -405,9 +421,14 @@ impl<'a> ExecutePlanSink<'a> {
 
     /// Own the producer's completion boundary, including planner failures that
     /// occur between actions. An already-failed full-batch flush is never retried.
-    pub(crate) fn run(mut self, produce: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    pub(super) fn run(
+        mut self,
+        produce: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<LocalRecovery> {
         let result = produce(&mut self);
-        self.finish(result)
+        let local = std::mem::take(&mut self.local);
+        self.finish(result)?;
+        Ok(local)
     }
 
     fn finish(mut self, result: Result<()>) -> Result<()> {
@@ -422,8 +443,8 @@ impl<'a> ExecutePlanSink<'a> {
 }
 
 impl ExecutePlanSink<'_> {
-    fn apply_action(&mut self, action: SyncAction) -> Result<()> {
-        match resolve_action(action, self.force) {
+    fn apply_action(&mut self, action: SyncAction) -> Result<PathDisposition> {
+        match action {
             SyncAction::Publish(publication) => match self.publish(&publication)? {
                 None => {}
                 // Removals streaming later may still empty the directory.
@@ -436,16 +457,51 @@ impl ExecutePlanSink<'_> {
                     Obstruction::from_worktree(obstruction),
                 ),
             },
-            SyncAction::Remove(path) => {
-                // A file already gone, or replaced by a directory, yields no
-                // pruning receipt and is left in place.
-                let receipt = self.worktree.remove(&path)?;
-                self.pending.push_remove(path, receipt, self.outcome);
+            SyncAction::Remove { path, guard } => {
+                let spellings = self.spellings.desired(&path)?;
+                // Trusted checkouts do not run the planner's worktree probes.
+                let retirement = match self.checkout.retire(self.cache, &path, &spellings, guard) {
+                    Err(error)
+                        if self.worktree.stale_descendant(
+                            &error,
+                            self.cache,
+                            self.spellings,
+                        )? =>
+                    {
+                        WorktreeRetirement::Retired(None)
+                    }
+                    result => result?,
+                };
+                match retirement {
+                    WorktreeRetirement::Retired(receipt) => {
+                        self.pending.push_removal(
+                            StateMutation::remove_exact(path),
+                            receipt,
+                            self.outcome,
+                        );
+                    }
+                    WorktreeRetirement::Renamed(change) => {
+                        self.pending.push_removal(change, None, self.outcome);
+                    }
+                    WorktreeRetirement::Changed => self.outcome.conflicts.push(path),
+                }
             }
-            SyncAction::Forget(path) => self.pending.push_remove(path, None, self.outcome),
-            SyncAction::Unresolved(unresolved) => record_unresolved(self.outcome, unresolved),
+            SyncAction::Forget(path) => {
+                self.pending
+                    .push_removal(StateMutation::remove_exact(path), None, self.outcome);
+            }
+            SyncAction::TransferEdited { old, new } => {
+                self.pending.push_removal(
+                    StateMutation::transfer_ownership(old, new),
+                    None,
+                    self.outcome,
+                );
+            }
+            SyncAction::Unresolved(unresolved) => {
+                return Ok(record_unresolved(self.outcome, unresolved));
+            }
         }
-        Ok(())
+        Ok(PathDisposition::Complete)
     }
 
     /// Publish `publication`, recording it once published. Returns what left
@@ -455,16 +511,23 @@ impl ExecutePlanSink<'_> {
         if publication.kind == PublishKind::Rematerialize {
             test_support::record_do_rematerialize_call();
         }
-        let published = self
-            .worktree
-            .materialize(self.cache, &publication.entry, self.mode)?;
+        let published = self.checkout.materialize(
+            self.cache,
+            &publication.entry,
+            self.mode,
+            publication.guard,
+        )?;
         Ok(match published {
             Materialization::Published(mutation) => {
-                self.pending.push_mutation(mutation);
                 record_publication(self.outcome, publication);
+                self.pending.ops.push(mutation);
                 None
             }
             Materialization::Obstructed(obstruction) => Some(obstruction),
+            Materialization::Changed => {
+                self.outcome.conflicts.push(publication.path().clone());
+                None
+            }
         })
     }
 
@@ -503,7 +566,13 @@ impl ExecutePlanSink<'_> {
     }
 
     fn flush_pending(&mut self) -> Result<()> {
-        let result = self.pending.flush(self.store, self.worktree, self.outcome);
+        let result = self.pending.flush(
+            self.store,
+            self.spellings,
+            self.worktree,
+            &mut self.checkout,
+            self.outcome,
+        );
         self.flush_failed = result.is_err();
         result
     }
@@ -517,17 +586,34 @@ impl ExecutePlanSink<'_> {
 }
 
 impl super::PlanSink for ExecutePlanSink<'_> {
-    fn action(&mut self, action: SyncAction) -> Result<()> {
-        self.release_held(Some(action.path()))?;
-        self.apply_action(action)?;
-        self.flush_if_full()
+    fn recovery_mode(&self) -> gat_io::RecoveryMode {
+        gat_io::RecoveryMode::Publish
+    }
+
+    fn recovered(&mut self, oid: Oid) {
+        self.outcome.recovered += 1;
+        self.local.record(&self.outcome.missing, oid);
+    }
+
+    fn skipped_cache(&mut self, entry: &gat_core::lock::Entry, block: gat_io::RecoveryBlock) {
+        self.local.skipped(entry, block);
+    }
+
+    fn advance(&mut self, next: &GatPath) -> Result<()> {
+        self.release_held(Some(next))
+    }
+
+    fn apply(&mut self, action: SyncAction) -> Result<PathDisposition> {
+        let disposition = self.apply_action(action)?;
+        self.flush_if_full()?;
+        Ok(disposition)
     }
 
     fn unchanged(&mut self, refresh: Option<StateMutation>) -> Result<()> {
         let Some(refresh) = refresh else {
             return Ok(());
         };
-        self.pending.push_mutation(refresh);
+        self.pending.ops.push(refresh);
         self.flush_if_full()
     }
 }
@@ -541,12 +627,19 @@ pub(crate) fn apply_actions(
     mode: &gat_core::config::MaterializationStrategy,
     store: &mut StateStore,
     actions: Vec<SyncAction>,
-    force: bool,
 ) -> Result<SyncOutcome> {
     use super::PlanSink as _;
 
     let mut outcome = SyncOutcome::default();
-    ExecutePlanSink::new(repo, cache, mode, store, force, &mut outcome).run(|sink| {
+    ExecutePlanSink::new(
+        repo,
+        cache,
+        mode,
+        &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout())?, None),
+        store,
+        &mut outcome,
+    )
+    .run(|sink| {
         for action in actions {
             sink.action(action)?;
         }
@@ -588,7 +681,9 @@ mod tests {
     use crate::test_harness::repository;
     #[cfg(unix)]
     use crate::workspace::sync::WorktreePathFailureKind;
-    use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track, untrack};
+    use crate::workspace::sync::test_fixtures::{
+        edit_preserving_stat, ingest, set_strategy, track, untrack,
+    };
     use crate::workspace::sync::{
         PlanSink, SyncErrorKind, SyncOptions, Validation, sync, sync_with_limits,
     };
@@ -734,91 +829,82 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_execution_account_for_every_action_with_and_without_force() {
-        for force in [false, true] {
-            let tmp = git_repo();
-            let repo = repository(tmp.path());
-            set_strategy(&repo, "copy");
-            track(&repo, "replace.bin", b"old");
-            let rematerialize = track(&repo, "rematerialize.bin", b"unchanged");
-            let remove = track(&repo, "remove.bin", b"remove");
-            track(&repo, "conflict.bin", b"local");
-            sync(&repo, &SyncOptions::default()).unwrap();
-            let create = track(&repo, "create.bin", b"created");
-            let replace = track(&repo, "replace.bin", b"new");
-            let conflict = track(&repo, "conflict.bin", b"desired");
-            let actions = vec![
-                SyncAction::materialize(create),
-                SyncAction::replace(replace),
-                SyncAction::rematerialize(rematerialize),
-                SyncAction::Remove(remove.path.clone()),
-                SyncAction::Unresolved(Unresolved::MissingObject {
-                    path: GatPath::parse_canonical("missing.bin").unwrap(),
-                    oid: remove.oid,
-                }),
-                SyncAction::Unresolved(Unresolved::Corrupted {
-                    path: GatPath::parse_canonical("corrupted.bin").unwrap(),
-                    oid: remove.oid,
-                }),
-                SyncAction::Unresolved(Unresolved::Conflict(
-                    super::super::ConflictResolution::Publish {
-                        kind: super::super::ConflictPublish::Replace,
-                        entry: conflict,
-                    },
-                )),
-            ];
-            let mut preview = DryRunPlanSink::new(&repo, force);
-            for action in &actions {
-                preview.action(action.clone()).unwrap();
-            }
-            preview
-                .unchanged(Some(StateMutation::remove_exact(remove.path)))
-                .unwrap();
-            let preview = preview.finish().unwrap();
-            assert!(preview.dry_run);
-            assert!(!tmp.path().join("create.bin").exists());
-            assert_eq!(
-                std::fs::read(tmp.path().join("replace.bin")).unwrap(),
-                b"old"
-            );
-            assert!(tmp.path().join("remove.bin").exists());
-            assert!(materialized_row(&repo, "remove.bin").is_some());
-
-            let mut store = StateStore::open(repo.layout()).unwrap();
-            let executed = apply_actions(
-                &repo,
-                &repo.resolved_cache_root().unwrap().open_client(),
-                &gat_core::config::MaterializationMode::Copy.into(),
-                &mut store,
-                actions,
-                force,
-            )
-            .unwrap();
-            assert!(!executed.dry_run);
-            assert_eq!(preview.materialized, executed.materialized);
-            assert_eq!(preview.replaced, executed.replaced);
-            assert_eq!(preview.rematerialized, executed.rematerialized);
-            assert_eq!(preview.removed, executed.removed);
-            assert_eq!(preview.conflicts, executed.conflicts);
-            assert_eq!(preview.missing, executed.missing);
-            assert_eq!(preview.corrupted, executed.corrupted);
-            assert_eq!(executed.materialized, 1);
-            assert_eq!(executed.replaced, 1 + usize::from(force));
-            assert_eq!(executed.rematerialized, 1);
-            assert_eq!(executed.removed, 1);
-            assert_eq!(executed.conflicts.len(), usize::from(!force));
-            assert_eq!(executed.missing.len(), 1);
-            assert_eq!(executed.corrupted.len(), 1);
-            assert_eq!(
-                std::fs::read(tmp.path().join("conflict.bin")).unwrap(),
-                if force {
-                    b"desired".as_slice()
-                } else {
-                    b"local".as_slice()
-                }
-            );
-            assert!(materialized_row(&repo, "remove.bin").is_none());
+    fn preview_and_execution_account_for_every_resolved_action() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "replace.bin", b"old");
+        let rematerialize = track(&repo, "rematerialize.bin", b"unchanged");
+        let remove = track(&repo, "remove.bin", b"remove");
+        track(&repo, "conflict.bin", b"local");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let create = track(&repo, "create.bin", b"created");
+        let replace = track(&repo, "replace.bin", b"new");
+        let conflict = track(&repo, "conflict.bin", b"desired");
+        let actions = vec![
+            SyncAction::materialize(create),
+            SyncAction::replace(replace),
+            SyncAction::rematerialize(rematerialize),
+            SyncAction::remove(remove.path.clone()),
+            SyncAction::Unresolved(Unresolved::MissingObject {
+                path: GatPath::parse_canonical("missing.bin").unwrap(),
+                oid: remove.oid,
+            }),
+            SyncAction::Unresolved(Unresolved::Corrupted {
+                path: GatPath::parse_canonical("corrupted.bin").unwrap(),
+                oid: remove.oid,
+            }),
+            SyncAction::Unresolved(Unresolved::Conflict(conflict.path)),
+        ];
+        let mut preview = DryRunPlanSink::new(&repo);
+        for action in &actions {
+            preview.action(action.clone()).unwrap();
         }
+        preview
+            .unchanged(Some(StateMutation::remove_exact(remove.path)))
+            .unwrap();
+        let preview = preview.finish().unwrap();
+        assert!(preview.dry_run);
+        assert!(!tmp.path().join("create.bin").exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join("replace.bin")).unwrap(),
+            b"old"
+        );
+        assert!(tmp.path().join("remove.bin").exists());
+        assert!(materialized_row(&repo, "remove.bin").is_some());
+
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let executed = apply_actions(
+            &repo,
+            &repo.resolved_cache_root().unwrap().open_client(),
+            &gat_core::config::MaterializationMode::Copy.into(),
+            &mut store,
+            actions,
+        )
+        .unwrap();
+        assert!(!executed.dry_run);
+        assert_eq!(preview.materialized, executed.materialized);
+        assert_eq!(preview.replaced, executed.replaced);
+        assert_eq!(preview.rematerialized, executed.rematerialized);
+        assert_eq!(preview.removed, executed.removed);
+        assert_eq!(preview.conflicts, executed.conflicts);
+        assert_eq!(preview.missing, executed.missing);
+        assert_eq!(preview.corrupted, executed.corrupted);
+        assert_eq!(executed.materialized, 1);
+        assert_eq!(executed.replaced, 1);
+        assert_eq!(executed.rematerialized, 1);
+        assert_eq!(executed.removed, 1);
+        assert_eq!(
+            executed.conflicts,
+            [GatPath::parse_canonical("conflict.bin").unwrap()]
+        );
+        assert_eq!(executed.missing.len(), 1);
+        assert_eq!(executed.corrupted.len(), 1);
+        assert_eq!(
+            std::fs::read(tmp.path().join("conflict.bin")).unwrap(),
+            b"local"
+        );
+        assert!(materialized_row(&repo, "remove.bin").is_none());
     }
 
     #[test]
@@ -832,8 +918,10 @@ mod tests {
             let mode = gat_core::config::MaterializationMode::Copy.into();
             let mut store = StateStore::open(repo.layout()).unwrap();
             let mut outcome = SyncOutcome::default();
+            let reader = StateStore::open(repo.layout()).unwrap();
+            let spellings = gat_io::CheckoutSpellings::new(&reader, None);
             let mut sink =
-                ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false, &mut outcome);
+                ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
             // No-op state removals fill the batch without extra filesystem work.
             let refresh =
                 StateMutation::remove_exact(GatPath::parse_canonical("absent.bin").unwrap());
@@ -883,6 +971,442 @@ mod tests {
     }
 
     #[test]
+    fn edits_between_validation_and_retirement_need_force() {
+        for force in [false, true] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let entry = track(&repo, "retired", b"managed");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            untrack(&repo, "retired");
+            let planned = super::super::plan::plan_with_force(
+                &repo,
+                &gat_core::selection::Selection::root(),
+                Validation::Validate,
+                force,
+            )
+            .unwrap();
+            let file = tmp.path().join("retired");
+            std::fs::write(&file, b"concurrent edit").unwrap();
+
+            let mut store = StateStore::open(repo.layout()).unwrap();
+            let result = apply_actions(
+                &repo,
+                &repo.resolved_cache_root().unwrap().open_client(),
+                &Default::default(),
+                &mut store,
+                planned.actions,
+            )
+            .unwrap();
+            assert_eq!(result.removed, usize::from(force));
+            if force {
+                assert!(result.is_clean());
+                assert!(!file.exists());
+                assert!(materialized_paths(&repo).is_empty());
+            } else {
+                assert_eq!(result.conflicts, [entry.path]);
+                assert_eq!(std::fs::read(file).unwrap(), b"concurrent edit");
+                assert_eq!(materialized_paths(&repo), ["retired"]);
+            }
+        }
+    }
+
+    fn scoped_to(path: &str) -> SyncOptions {
+        SyncOptions {
+            selection: gat_core::selection::Selection::from_scope_patterns(
+                gat_core::lexical_path::GatSubpath::normalize(path).unwrap(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retiring_a_directory_does_not_descend_into_an_unselected_spelling() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        track(&repo, "Dir/nested/file", b"managed");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let unrelated = tmp.path().join("dir");
+        if unrelated.exists() {
+            return;
+        }
+        untrack(&repo, "Dir/nested/file");
+        track(&repo, "dir/nested/file", b"managed");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = sync(&repo, &scoped_to("Dir"));
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.unwrap().removed, 1);
+        assert!(!tmp.path().join("Dir/nested/file").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_distinct_unselected_symlink_cannot_block_a_removal() {
+        let tmp = git_repo();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = repository(tmp.path());
+        track(&repo, "Dir/file", b"managed");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        if tmp.path().join("dir").exists() {
+            return; // Cannot create independent directories on this volume.
+        }
+        untrack(&repo, "Dir/file");
+        track(&repo, "dir/file", b"managed");
+        std::fs::write(outside.path().join("file"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("dir")).unwrap();
+
+        let result = sync(&repo, &scoped_to("Dir")).unwrap();
+        assert!(result.is_clean());
+        assert_eq!(result.removed, 1);
+        assert!(!tmp.path().join("Dir/file").exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("file")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_a_trailing_separator_is_not_a_managed_cache_link() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entry = track(&repo, "link", b"managed");
+        let mut target = repo
+            .resolved_cache_root()
+            .unwrap()
+            .object_path_for_test(&entry.oid);
+        target.push("");
+        let dest = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        let result = sync(&repo, &SyncOptions::default()).unwrap();
+        assert_eq!(result.conflicts, [entry.path]);
+        assert!(materialized_paths(&repo).is_empty());
+        assert_eq!(
+            std::fs::read_link(dest).unwrap().as_os_str(),
+            target.as_os_str()
+        );
+    }
+
+    #[test]
+    fn case_only_renames_preserve_the_desired_file_in_either_merge_order() {
+        for (old, new) in [
+            ("Model.bin", "model.bin"),
+            ("model.bin", "Model.bin"),
+            ("MÖDEL.bin", "mödel.bin"),
+            ("AΣ1.bin", "aσ1.bin"),
+            ("οσ", "ΟΣ"),
+        ] {
+            for (window, rematerialize) in [(1, false), (4, false), (4, true)] {
+                let tmp = git_repo();
+                let repo = repository(tmp.path());
+                set_strategy(&repo, "copy");
+                track(&repo, old, b"model");
+                sync(&repo, &SyncOptions::default()).unwrap();
+                untrack(&repo, old);
+                track(&repo, new, b"model");
+                let mut limits = crate::limits::ExecutionLimits::tiny();
+                limits.sync.merge_window = std::num::NonZeroUsize::new(window).unwrap();
+                let options = SyncOptions {
+                    policy: crate::ReconciliationPolicy::Validate { rematerialize },
+                    ..Default::default()
+                };
+                let result = previewed_sync(&repo, &options, limits, new);
+
+                assert!(result.is_clean(), "{result:?}");
+                assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"model");
+                assert_eq!(materialized_paths(&repo), [new]);
+                assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
+            }
+        }
+    }
+
+    #[test]
+    fn case_only_renames_can_change_content_in_either_merge_order() {
+        for (old, new) in [("Model.bin", "model.bin"), ("model.bin", "Model.bin")] {
+            for window in [1, 4] {
+                let tmp = git_repo();
+                let repo = repository(tmp.path());
+                set_strategy(&repo, "copy");
+                track(&repo, old, b"managed");
+                sync(&repo, &SyncOptions::default()).unwrap();
+                untrack(&repo, old);
+                track(&repo, new, b"replacement");
+                let mut limits = crate::limits::ExecutionLimits::tiny();
+                limits.sync.merge_window = std::num::NonZeroUsize::new(window).unwrap();
+                let result = previewed_sync(&repo, &SyncOptions::default(), limits, new);
+                assert!(result.is_clean(), "{result:?}");
+                assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"replacement");
+                assert_eq!(materialized_paths(&repo), [new]);
+                assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
+            }
+        }
+    }
+
+    #[test]
+    fn case_only_renames_adopt_edits_matching_the_new_content() {
+        for (old, new) in [("Model", "model"), ("model", "Model")] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, old, b"managed");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            if !tmp.path().join(new).exists() {
+                continue;
+            }
+            untrack(&repo, old);
+            track(&repo, new, b"replacement");
+            std::fs::write(tmp.path().join(old), b"replacement").unwrap();
+
+            let result = previewed_sync(&repo, &SyncOptions::default(), Default::default(), new);
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(materialized_paths(&repo), [new]);
+            assert!(
+                std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .any(|entry| entry.unwrap().file_name() == new)
+            );
+        }
+    }
+
+    #[test]
+    fn case_only_renames_converge_when_the_user_restores_the_managed_bytes() {
+        for (old, new) in [("Model", "model"), ("model", "Model")] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let prior = track(&repo, old, b"managed");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let alias = tmp.path().join(new).exists();
+            untrack(&repo, old);
+            let desired = track(&repo, new, b"replacement");
+            let file = tmp.path().join(old);
+            std::fs::write(&file, b"local edit").unwrap();
+            let opts = SyncOptions::default();
+            let result = previewed_sync(&repo, &opts, crate::limits::ExecutionLimits::tiny(), new);
+            assert_eq!(
+                result.conflicts,
+                [if alias { desired.path } else { prior.path }]
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"local edit");
+            std::fs::write(&file, b"managed").unwrap();
+            let retry = previewed_sync(&repo, &opts, Default::default(), new);
+            assert!(retry.is_clean(), "{retry:?}");
+            assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"replacement");
+            assert_eq!(materialized_paths(&repo), [new]);
+        }
+    }
+
+    #[test]
+    fn case_only_renames_do_not_transfer_a_disproved_stat_to_the_new_owner() {
+        for (old, new) in [("Model", "model"), ("model", "Model")] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, old, b"old");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let file = tmp.path().join(new);
+            if !file.exists() {
+                // Both names must identify the same directory entry.
+                continue;
+            }
+            untrack(&repo, old);
+            let desired = track(&repo, new, b"replacement");
+            crate::workspace::sync::test_fixtures::edit_preserving_stat(&file, b"new");
+            for _ in 0..2 {
+                let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+                assert_eq!(outcome.conflicts, std::slice::from_ref(&desired.path));
+                assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_rename_normalizes_only_the_exclusive_directory_chain() {
+        for shared in [false, true] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let old = "Data/Files/item";
+            let new = "data/files/item";
+            track(&repo, old, b"item");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            if !tmp.path().join(new).exists() {
+                continue;
+            }
+            if shared {
+                std::fs::write(tmp.path().join("Data/local"), b"keep").unwrap();
+            }
+            untrack(&repo, old);
+            track(&repo, new, b"item");
+            let result = previewed_sync(&repo, &scoped_to(new), Default::default(), new);
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(materialized_paths(&repo), [new]);
+            let listed = |dir: &str, name: &str| {
+                std::fs::read_dir(tmp.path().join(dir))
+                    .unwrap()
+                    .any(|entry| entry.unwrap().file_name() == name)
+            };
+            assert!(listed("data", "files"));
+            assert!(listed("", if shared { "Data" } else { "data" }));
+            assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"item");
+            if shared {
+                assert_eq!(
+                    std::fs::read(tmp.path().join("Data/local")).unwrap(),
+                    b"keep"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_rename_gives_the_physical_file_one_owner() {
+        for adopt in [false, true] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, "Model.bin", b"original");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let file = tmp.path().join("model.bin");
+            let alias = file.exists();
+            untrack(&repo, "Model.bin");
+            let wanted = track(&repo, "model.bin", b"new");
+            if adopt {
+                std::fs::write(&file, b"new").unwrap();
+            }
+            let scoped = scoped_to("model.bin");
+            let result = previewed_sync(&repo, &scoped, Default::default(), "scoped rename");
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            if alias {
+                assert_eq!(materialized_paths(&repo), ["model.bin"]);
+                assert!(
+                    std::fs::read_dir(tmp.path())
+                        .unwrap()
+                        .any(|entry| entry.unwrap().file_name() == "model.bin")
+                );
+            } else {
+                assert_eq!(materialized_paths(&repo), ["Model.bin", "model.bin"]);
+            }
+
+            // These bytes match the retired name's identity, but are a
+            // local edit to the current file. No other row can delete it.
+            std::fs::write(&file, b"original").unwrap();
+            untrack(&repo, "model.bin");
+            let result =
+                previewed_sync(&repo, &SyncOptions::default(), Default::default(), "edited");
+            assert_eq!(result.conflicts, [wanted.path]);
+            assert_eq!(std::fs::read(&file).unwrap(), b"original");
+            assert_eq!(materialized_paths(&repo), ["model.bin"]);
+        }
+    }
+
+    #[test]
+    fn case_only_renames_keep_the_prior_identity_until_replacement_is_available() {
+        for scoped in [false, true] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, "Model.bin", b"managed");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            untrack(&repo, "Model.bin");
+            let wanted = track(&repo, "model.bin", b"replacement");
+            evict(&repo, &wanted);
+            let options = if scoped {
+                scoped_to("Model.bin")
+            } else {
+                SyncOptions::default()
+            };
+            let first = previewed_sync(&repo, &options, Default::default(), "missing object");
+            assert!(first.conflicts.is_empty());
+            assert_eq!(first.missing.is_empty(), scoped);
+            ingest(&repo, b"replacement".as_slice());
+            let second = sync(&repo, &SyncOptions::default()).unwrap();
+            assert!(second.is_clean(), "{second:?}");
+            assert_eq!(
+                std::fs::read(tmp.path().join("model.bin")).unwrap(),
+                b"replacement"
+            );
+            assert_eq!(materialized_paths(&repo), ["model.bin"]);
+        }
+    }
+
+    #[test]
+    fn a_folded_spelling_collision_never_replaces_a_distinct_local_edit() {
+        for (old, physical, desired) in [
+            ("Straße.bin", "STRASSE.bin", "strasse.bin"),
+            ("café.bin", "CAFE\u{301}.bin", "cafe\u{301}.bin"),
+        ] {
+            for scoped in [false, true] {
+                let tmp = git_repo();
+                let repo = repository(tmp.path());
+                set_strategy(&repo, "copy");
+                track(&repo, old, b"managed");
+                sync(&repo, &SyncOptions::default()).unwrap();
+                if tmp.path().join(physical).exists() || tmp.path().join(desired).exists() {
+                    continue; // This volume cannot distinguish the two files.
+                }
+                std::fs::write(tmp.path().join(physical), b"local edit").unwrap();
+                // On a case-sensitive filesystem the desired name is a
+                // third independent entry. Exercise the collision there too.
+                if !tmp.path().join(desired).exists() {
+                    std::fs::write(tmp.path().join(desired), b"local edit").unwrap();
+                }
+                untrack(&repo, old);
+                let wanted = track(&repo, desired, b"managed");
+                let options = if scoped {
+                    scoped_to(old)
+                } else {
+                    SyncOptions::default()
+                };
+                let result = previewed_sync(&repo, &options, Default::default(), desired);
+                if scoped {
+                    assert!(result.is_clean(), "{result:?}");
+                } else {
+                    assert_eq!(result.conflicts, [wanted.path]);
+                }
+                assert_eq!(
+                    std::fs::read(tmp.path().join(physical)).unwrap(),
+                    b"local edit"
+                );
+                assert_eq!(
+                    std::fs::read(tmp.path().join(desired)).unwrap(),
+                    b"local edit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_hardlinks_differing_only_in_case_are_not_aliases() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "Model.bin", b"model");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let old = tmp.path().join("Model.bin");
+        let new = tmp.path().join("model.bin");
+        if new.exists() {
+            return; // Cannot create two distinct names on this volume.
+        }
+        std::fs::hard_link(&old, &new).unwrap();
+        untrack(&repo, "Model.bin");
+        track(&repo, "model.bin", b"model");
+
+        assert!(sync(&repo, &SyncOptions::default()).unwrap().is_clean());
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(new).unwrap(), b"model");
+        assert_eq!(materialized_paths(&repo), ["model.bin"]);
+    }
+
+    #[test]
     fn initial_sync_materializes_every_tracked_file() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
@@ -893,6 +1417,552 @@ mod tests {
         assert_eq!(outcome.materialized, 1);
         assert!(outcome.is_clean());
         assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"hello");
+    }
+
+    fn evict(repo: &Repo, entry: &Entry) -> std::path::PathBuf {
+        let root = repo.resolved_cache_root().unwrap();
+        root.make_object_writable_for_test(&entry.oid).unwrap();
+        let object = root.object_path_for_test(&entry.oid);
+        std::fs::remove_file(&object).unwrap();
+        object
+    }
+
+    /// A fixed, old mtime distinguishes adoption from recreating a copy,
+    /// even on filesystems with coarse timestamp resolution.
+    fn existing_file(path: &std::path::Path, bytes: &[u8]) -> std::time::SystemTime {
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        file.set_modified(fixed).unwrap();
+        drop(file);
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn adopt_matching_working_file_with_no_proof_or_a_different_prior_version() {
+        for prior in [
+            None,
+            Some(b"prior".as_slice()),
+            Some(b"longer previous version"),
+        ] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            if let Some(bytes) = prior {
+                track(&repo, "a.bin", bytes);
+                sync(&repo, &SyncOptions::default()).unwrap();
+            }
+            let entry = track(&repo, "a.bin", b"hello");
+            let path = tmp.path().join("a.bin");
+            let before = existing_file(&path, b"hello");
+            let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+
+            assert!(outcome.is_clean());
+            assert!(outcome.did_nothing(), "{outcome:?}");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                before
+            );
+            assert_eq!(materialized_row(&repo, "a.bin").unwrap().oid(), entry.oid);
+            assert!(materialized_has_proof(&repo, "a.bin"));
+            with_exclusive_hash_file_call_count(|| {
+                assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
+                assert_eq!(hash_file_call_count(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn cold_recovery_previews_then_adopts_without_rewriting_the_file_or_lock() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        let entry = track(&repo, "a.bin", b"hello");
+        let lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
+        let object = evict(&repo, &entry);
+        let path = tmp.path().join("a.bin");
+        let before = existing_file(&path, b"hello");
+
+        for dry_run in [true, false] {
+            let outcome = sync(
+                &repo,
+                &SyncOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(outcome.is_clean(), "{outcome:?}");
+            assert_eq!(outcome.recovered, 1);
+            assert_eq!((outcome.materialized, outcome.replaced), (0, 0));
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                before
+            );
+            assert_eq!(
+                gat_io::LockStore::load_repository(repo.layout()).unwrap(),
+                lock
+            );
+            assert_eq!(object.exists(), !dry_run);
+            assert_eq!(materialized_has_proof(&repo, "a.bin"), !dry_run);
+        }
+        assert_eq!(std::fs::read(object).unwrap(), b"hello");
+        assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
+    }
+
+    #[test]
+    fn preview_lookahead_reads_previous_versions_and_edits_only_once() {
+        for edited in [false, true] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, "z", b"previous");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let desired = track(&repo, "a", b"desired");
+            track(&repo, "z", b"desired");
+            let object = evict(&repo, &desired);
+            let path = tmp.path().join("z");
+            if edited {
+                std::fs::write(&path, b"local edit").unwrap();
+            }
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = reads.clone();
+            let _guard = gat_io::cache_race_test_hooks::install(path, move |_| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            let mut limits = crate::limits::ExecutionLimits::tiny();
+            limits.sync.merge_window = std::num::NonZeroUsize::MIN;
+            let result = sync_with_limits(
+                &repo,
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                limits,
+            )
+            .unwrap();
+            assert_eq!(result.conflicts.len(), usize::from(edited));
+            assert_eq!(result.missing.len(), if edited { 1 } else { 2 });
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(!object.exists());
+        }
+    }
+
+    #[test]
+    fn a_later_matching_path_supplies_one_missing_object_across_merge_windows() {
+        for size in [1, 4] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let entry = track(&repo, "absent.bin", b"shared");
+            for name in ["b.bin", "c.bin", "d.bin"] {
+                track(&repo, name, b"shared");
+                std::fs::write(tmp.path().join(name), b"shared").unwrap();
+            }
+            let object = evict(&repo, &entry);
+            let mut limits = crate::limits::ExecutionLimits::tiny();
+            limits.sync.merge_window = std::num::NonZeroUsize::new(size).unwrap();
+            for dry_run in [true, false] {
+                let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed = reads.clone();
+                let _guard =
+                    gat_io::cache_race_test_hooks::install(tmp.path().join("b.bin"), move |_| {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                let outcome = sync_with_limits(
+                    &repo,
+                    &SyncOptions {
+                        dry_run,
+                        ..Default::default()
+                    },
+                    limits,
+                )
+                .unwrap();
+                assert!(outcome.is_clean(), "{outcome:?}");
+                assert_eq!((outcome.materialized, outcome.recovered), (1, 1));
+                assert_eq!(object.exists(), !dry_run);
+                assert_eq!(tmp.path().join("absent.bin").exists(), !dry_run);
+                assert_eq!(
+                    reads.load(std::sync::atomic::Ordering::Relaxed),
+                    1,
+                    "the source should be read once per pass even across windows"
+                );
+            }
+            assert_eq!(
+                std::fs::read(tmp.path().join("absent.bin")).unwrap(),
+                b"shared"
+            );
+        }
+    }
+
+    #[test]
+    fn one_proven_copy_supplies_the_whole_object_after_cache_loss() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        let names = ["a", "b", "c", "d"];
+        let entries = names.map(|name| track(&repo, name, b"shared"));
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let object = evict(&repo, &entries[0]);
+        std::fs::remove_dir_all(repo.resolved_cache_root().unwrap().display_path()).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let _guards = names.map(|name| {
+            let reads = Arc::clone(&reads);
+            gat_io::cache_race_test_hooks::install(tmp.path().join(name), move |_| {
+                reads.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+
+        for (window, dry_run) in [(4, true), (1, true), (2, true), (1, false)] {
+            let mut limits = crate::limits::ExecutionLimits::tiny();
+            limits.sync.merge_window = std::num::NonZeroUsize::new(window).unwrap();
+            let result = sync_with_limits(
+                &repo,
+                &SyncOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+                limits,
+            )
+            .unwrap();
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(result.recovered, 1);
+            assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+            assert_eq!(object.exists(), !dry_run);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_proven_copy_does_not_block_a_readable_sibling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        let entry = track(&repo, "a", b"shared");
+        track(&repo, "b", b"shared");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let object = evict(&repo, &entry);
+        std::fs::remove_dir_all(repo.resolved_cache_root().unwrap().display_path()).unwrap();
+        let unreadable = tmp.path().join("a");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&unreadable).is_ok() {
+            return; // A privileged test process can still read this file.
+        }
+        let worker = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for dry_run in [true, false] {
+            let result = worker
+                .install(|| {
+                    sync(
+                        &repo,
+                        &SyncOptions {
+                            dry_run,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap();
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(result.recovered, 1);
+            assert_eq!(object.exists(), !dry_run);
+        }
+    }
+
+    #[test]
+    fn proven_siblings_leave_a_worker_free_for_independent_recovery() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        let shared = track(&repo, "a", b"shared");
+        track(&repo, "b", b"shared");
+        let independent = track(&repo, "z", b"independent");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        evict(&repo, &shared);
+        evict(&repo, &independent);
+        std::fs::remove_dir_all(repo.resolved_cache_root().unwrap().display_path()).unwrap();
+
+        // Whichever sibling wins must not tie up the second worker.
+        let (ready, wait) = mpsc::channel();
+        let wait = Arc::new(Mutex::new(Some(wait)));
+        let _copies = ["a", "b"].map(|name| {
+            let wait = Arc::clone(&wait);
+            gat_io::cache_race_test_hooks::install(tmp.path().join(name), move |path| {
+                let Some(first) = wait.lock().unwrap().take() else {
+                    return;
+                };
+                first
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("an unrelated object should stage while the first read is pending");
+                // Force the deferred sibling to supply the bytes after all.
+                edit_preserving_stat(path, b"edited");
+            })
+        });
+        let _independent =
+            gat_io::cache_race_test_hooks::install(tmp.path().join("z"), move |_| {
+                ready.send(()).unwrap();
+            });
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let outcome = pool
+            .install(|| sync(&repo, &SyncOptions::default()))
+            .unwrap();
+        assert_eq!(outcome.recovered, 2);
+        assert!(outcome.missing.is_empty());
+        assert_eq!(outcome.conflicts.len(), 1);
+        let edit = tmp.path().join(outcome.conflicts[0].as_str());
+        assert_eq!(std::fs::read(edit).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn retrying_an_individual_eviction_does_not_reread_known_conflicts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        let seed = track(&repo, "z", b"shared");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        track(&repo, "a", b"shared");
+        track(&repo, "b", b"shared");
+        evict(&repo, &seed);
+        let edited = tmp.path().join("a");
+        std::fs::write(&edited, b"edited").unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&reads);
+        let _guard = gat_io::cache_race_test_hooks::install(edited, move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let result = sync(&repo, &SyncOptions::default()).unwrap();
+        assert_eq!(result.conflicts, [GatPath::parse_canonical("a").unwrap()]);
+        assert_eq!(result.recovered, 1);
+        assert!(result.missing.is_empty());
+        assert_eq!(std::fs::read(tmp.path().join("b")).unwrap(), b"shared");
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellation_during_sync_recovery_aborts_staging_and_later_windows() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entries = ["first", "last"].map(|name| {
+            let entry = track(&repo, name, name.as_bytes());
+            evict(&repo, &entry);
+            std::fs::write(tmp.path().join(name), name).unwrap();
+            entry
+        });
+        let token = repo.cancellation.clone();
+        let _first = gat_io::cache_race_test_hooks::install(tmp.path().join("first"), move |_| {
+            token.cancel();
+        });
+        let _last = gat_io::cache_race_test_hooks::install(tmp.path().join("last"), |_| {
+            panic!("later window started")
+        });
+        let mut limits = crate::limits::ExecutionLimits::tiny();
+        limits.sync.merge_window = std::num::NonZeroUsize::MIN;
+        let error = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            SyncErrorKind::MutationAuthority(crate::SyncMutationAuthorityFailureKind::Cancelled)
+        ));
+        assert_eq!(error.completed().unwrap().recovered, 0);
+        let cache = repo.resolved_cache_root().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !cache.presence().contains(&entry.oid))
+        );
+    }
+
+    #[test]
+    fn a_warm_copy_can_restore_another_selected_path_after_an_individual_eviction() {
+        for (absent, window) in [("a.bin", 1), ("c.bin", 1), ("b.bin", 3)] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let entry = track(&repo, "a.bin", b"shared");
+            track(&repo, "b.bin", b"shared");
+            track(&repo, "c.bin", b"shared");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let object = evict(&repo, &entry);
+            let path = tmp.path().join(absent);
+            std::fs::remove_file(&path).unwrap();
+            let mut limits = crate::limits::ExecutionLimits::tiny();
+            limits.sync.merge_window = std::num::NonZeroUsize::new(window).unwrap();
+
+            let selected = gat_core::selection::Selection::from_scope_patterns(
+                gat_core::lexical_path::GatSubpath::Path(GatPath::parse_canonical(absent).unwrap()),
+                vec![],
+                vec![],
+            );
+            let scoped = sync_with_limits(
+                &repo,
+                &SyncOptions {
+                    selection: selected,
+                    ..Default::default()
+                },
+                limits,
+            )
+            .unwrap();
+            assert_eq!(scoped.missing.len(), 1);
+            assert_eq!(scoped.recovered, 0);
+            assert!(!object.exists());
+
+            for dry_run in [true, false] {
+                let before = gat_io::worktree_test_support::status_probes();
+                let result = sync_with_limits(
+                    &repo,
+                    &SyncOptions {
+                        dry_run,
+                        ..Default::default()
+                    },
+                    limits,
+                )
+                .unwrap();
+                assert!(result.is_clean(), "{result:?}");
+                assert_eq!((result.recovered, result.materialized), (1, 1));
+                assert_eq!(
+                    gat_io::worktree_test_support::status_probes() - before,
+                    4 + usize::from(!dry_run),
+                    "three path checks, one source and only the executing retry revalidates the destination"
+                );
+                assert_eq!(object.exists(), !dry_run);
+                assert_eq!(path.exists(), !dry_run);
+            }
+            assert_eq!(std::fs::read(path).unwrap(), b"shared");
+        }
+    }
+
+    #[test]
+    fn only_a_destination_that_needs_bytes_triggers_alternate_recovery() {
+        for (force, absent) in [(false, false), (true, false), (false, true)] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let edited = track(&repo, "a", b"shared");
+            track(&repo, "z", b"shared");
+            if absent {
+                track(&repo, "b", b"shared");
+            }
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let object = evict(&repo, &edited);
+            std::fs::write(tmp.path().join("a"), b"local edit").unwrap();
+            if absent {
+                std::fs::remove_file(tmp.path().join("b")).unwrap();
+            }
+            let needed = force || absent;
+            let _guard = gat_io::cache_race_test_hooks::install(tmp.path().join("z"), move |_| {
+                assert!(
+                    needed,
+                    "a protected edit must not cause another copy to be read"
+                );
+            });
+            for dry_run in [true, false] {
+                let outcome = sync(
+                    &repo,
+                    &SyncOptions {
+                        force,
+                        dry_run,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(outcome.recovered, usize::from(needed));
+                assert_eq!(outcome.conflicts.len(), usize::from(!force));
+                assert_eq!(outcome.replaced, usize::from(force));
+                assert_eq!(outcome.materialized, usize::from(absent));
+                assert!(outcome.missing.is_empty());
+                assert_eq!(object.exists(), needed && !dry_run);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_never_publishes_an_edit_even_under_force() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entry = track(&repo, "a.bin", b"hello");
+        let object = evict(&repo, &entry);
+        let path = tmp.path().join("a.bin");
+        std::fs::write(&path, b"edits").unwrap();
+        for force in [false, true] {
+            let outcome = sync(
+                &repo,
+                &SyncOptions {
+                    force,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.recovered, 0);
+            assert_eq!(outcome.conflicts.len(), usize::from(!force));
+            assert_eq!(outcome.missing.len(), usize::from(force));
+            assert_eq!(std::fs::read(&path).unwrap(), b"edits");
+            assert!(!object.exists());
+            let actual = gat_core::oid::Oid::from_bytes(*blake3::hash(b"edits").as_bytes());
+            assert!(
+                !repo
+                    .resolved_cache_root()
+                    .unwrap()
+                    .object_path_for_test(&actual)
+                    .exists()
+            );
+            assert!(materialized_row(&repo, "a.bin").is_none());
+        }
+    }
+
+    #[test]
+    fn cold_adoption_does_not_replace_an_obstructed_cache_entry() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entry = track(&repo, "a.bin", b"hello");
+        let object = evict(&repo, &entry);
+        std::fs::create_dir(&object).unwrap();
+        std::fs::write(tmp.path().join("a.bin"), b"hello").unwrap();
+
+        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+        assert_eq!(outcome.corrupted, [(entry.path, entry.oid)]);
+        assert_eq!(outcome.recovered, 0);
+        assert!(object.is_dir());
+        assert!(materialized_row(&repo, "a.bin").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_matching_bytes_is_never_a_recovery_source() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let entry = track(&repo, "a.bin", b"hello");
+        let object = evict(&repo, &entry);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("unmanaged");
+        std::fs::write(&target, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("a.bin")).unwrap();
+
+        let outcome = sync(&repo, &SyncOptions::default()).unwrap();
+        assert_eq!(outcome.conflicts, [entry.path]);
+        assert_eq!(outcome.recovered, 0);
+        assert!(!object.exists());
+        assert_eq!(
+            std::fs::read_link(tmp.path().join("a.bin")).unwrap(),
+            target
+        );
     }
 
     #[test]
@@ -1203,13 +2273,7 @@ mod tests {
                 .is_symlink()
         );
 
-        // A validated re-sync must recognize the correct symlink
-        // materialization as a match, not a conflict: `WorktreeClient::file_status`
-        // validates a symlink leaf by checking that it points at the
-        // exact cache object for the desired oid, rather than either
-        // rejecting a non-regular leaf outright or dereferencing and
-        // hashing the target as though the symlink were the managed
-        // file.
+        // Only a link to the exact cache object is a valid materialization.
         let outcome = sync(&repo, &SyncOptions::default()).unwrap();
         assert_eq!(outcome.materialized, 0);
         assert_eq!(outcome.replaced, 0);
@@ -1220,6 +2284,33 @@ mod tests {
                 .is_symlink(),
             "a correct symlink materialization must not be touched by revalidation"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_managed_link_requires_its_object_even_on_a_warm_sync() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "symlink");
+        let entry = track(&repo, "a.bin", b"hello");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let object = evict(&repo, &entry);
+        for dry_run in [true, false] {
+            let outcome = sync(
+                &repo,
+                &SyncOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.missing, [(entry.path.clone(), entry.oid)]);
+            assert_eq!(outcome.recovered, 0);
+            assert_eq!(
+                std::fs::read_link(tmp.path().join("a.bin")).unwrap(),
+                object
+            );
+        }
     }
 
     #[test]
@@ -1387,13 +2478,14 @@ mod tests {
             &repo,
             &cache,
             &Default::default(),
+            &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout()).unwrap(), None),
             &mut store,
-            false,
             &mut outcome,
         )
         .run(|sink| {
-            sink.action(SyncAction::Remove(present.path))?;
-            sink.action(SyncAction::Forget(missing.path))
+            sink.action(SyncAction::remove(present.path))?;
+            sink.action(SyncAction::Forget(missing.path))?;
+            Ok(())
         })
         .unwrap_err();
         assert!(matches!(error.kind(), SyncErrorKind::State(_)));
@@ -1414,8 +2506,8 @@ mod tests {
             &repo,
             &cache,
             &gat_core::config::MaterializationMode::Copy.into(),
+            &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout()).unwrap(), None),
             &mut store,
-            false,
             &mut outcome,
         )
         .run(|sink| {
@@ -1476,7 +2568,6 @@ mod tests {
             &Default::default(),
             &mut store,
             plan,
-            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -1532,7 +2623,7 @@ mod tests {
         std::fs::set_permissions(tmp.path(), perms).unwrap();
 
         let plan = vec![
-            SyncAction::Remove(
+            SyncAction::remove(
                 gat_core::lexical_path::GatPath::parse_canonical("a/leaf.bin").unwrap(),
             ),
             SyncAction::materialize(bad_entry),
@@ -1544,7 +2635,6 @@ mod tests {
             &Default::default(),
             &mut store,
             plan,
-            false,
         )
         .unwrap_err();
         drop(store);
@@ -1589,7 +2679,6 @@ mod tests {
             &Default::default(),
             &mut store,
             setup,
-            false,
         )
         .unwrap();
         drop(store);
@@ -1600,7 +2689,7 @@ mod tests {
             .unwrap();
         let ab_entry = track(&repo, "a/b", b"new");
         let plan = vec![
-            SyncAction::Remove(gat_core::lexical_path::GatPath::parse_canonical("a").unwrap()),
+            SyncAction::remove(gat_core::lexical_path::GatPath::parse_canonical("a").unwrap()),
             SyncAction::materialize(ab_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
@@ -1610,7 +2699,6 @@ mod tests {
             &Default::default(),
             &mut store,
             plan,
-            false,
         )
         .unwrap();
         drop(store);
@@ -1647,7 +2735,6 @@ mod tests {
             &Default::default(),
             &mut store,
             setup,
-            false,
         )
         .unwrap();
         drop(store);
@@ -1658,7 +2745,7 @@ mod tests {
             .unwrap();
         let a_entry = track(&repo, "a", b"new");
         let plan = vec![
-            SyncAction::Remove(gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap()),
+            SyncAction::remove(gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap()),
             SyncAction::materialize(a_entry),
         ];
         let mut store = StateStore::open(repo.layout()).unwrap();
@@ -1668,7 +2755,6 @@ mod tests {
             &Default::default(),
             &mut store,
             plan,
-            false,
         )
         .unwrap();
         drop(store);
@@ -1746,6 +2832,8 @@ mod tests {
                 outcome.replaced,
                 outcome.rematerialized,
                 outcome.removed,
+                outcome.recovered,
+                outcome.missing.clone(),
                 outcome.conflicts.clone(),
                 outcome.obstructed.clone(),
             )
@@ -1833,6 +2921,333 @@ mod tests {
         assert_eq!((outcome.removed, outcome.materialized), (FILES, 1));
         assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"file");
         assert_eq!(materialized_paths(&repo), ["a"]);
+    }
+
+    #[test]
+    fn preview_tracks_planned_removals_while_waiting_for_a_later_recovery_source() {
+        for (old, new) in [("a/b", "a"), ("a", "a/b")] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, old, b"old version");
+            track(&repo, "middle", b"unrelated");
+            sync(&repo, &SyncOptions::default()).unwrap();
+
+            untrack(&repo, "a");
+            untrack(&repo, "middle");
+            let desired = track(&repo, new, b"shared");
+            track(&repo, "z", b"shared");
+            std::fs::write(tmp.path().join("z"), b"shared").unwrap();
+            evict(&repo, &desired);
+            let mut limits = crate::limits::ExecutionLimits::tiny();
+            limits.sync.merge_window = std::num::NonZeroUsize::new(1).unwrap();
+
+            let result = previewed_sync(&repo, &SyncOptions::default(), limits, new);
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(result.recovered, 1);
+            assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"shared");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_managed_link_can_precede_stale_children_in_the_same_checkout() {
+        for (policy, limits) in transition_cases() {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "symlink");
+            track(&repo, "data/item", b"before");
+            sync(&repo, &SyncOptions::default()).unwrap();
+
+            let data = tmp.path().join("data");
+            std::fs::remove_dir_all(&data).unwrap();
+            untrack(&repo, "data");
+            track(&repo, "data", b"after");
+            let opts = SyncOptions {
+                policy,
+                ..Default::default()
+            };
+            let result = previewed_sync(&repo, &opts, limits, "link above missing child");
+            assert!(result.is_clean());
+            assert_eq!(result.removed, 1);
+            assert_eq!(materialized_paths(&repo), ["data"]);
+            assert!(data.is_symlink());
+            assert_eq!(std::fs::read(data).unwrap(), b"after");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_link_checkout_leaves_only_a_ledger_removal_below_it() {
+        for policy in both_policies() {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "symlink");
+            track(&repo, "data/item", b"before");
+            sync(&repo, &SyncOptions::default()).unwrap();
+
+            let data = tmp.path().join("data");
+            std::fs::remove_dir_all(&data).unwrap();
+            untrack(&repo, "data");
+            track(&repo, "data", b"after");
+            let only_parent = SyncOptions {
+                selection: gat_core::selection::Selection::from_scope_patterns(
+                    gat_core::lexical_path::GatSubpath::Root,
+                    vec![gat_core::globs::GatGlobPattern::parse("data").unwrap()],
+                    Vec::new(),
+                ),
+                ..Default::default()
+            };
+            sync(&repo, &only_parent).unwrap();
+            assert_eq!(materialized_paths(&repo), ["data", "data/item"]);
+            let target = std::fs::read_link(&data).unwrap();
+
+            // Even a regular target is untrusted if the ledger doesn't own it.
+            let other = tempfile::NamedTempFile::new().unwrap();
+            std::fs::remove_file(&data).unwrap();
+            std::os::unix::fs::symlink(other.path(), &data).unwrap();
+            let opts = SyncOptions {
+                policy,
+                ..scoped_to("data/item")
+            };
+            let failure = sync(&repo, &opts).unwrap_err();
+            assert!(matches!(
+                failure.kind(),
+                SyncErrorKind::WorktreePath {
+                    kind: WorktreePathFailureKind::OutsideRepository,
+                    ..
+                }
+            ));
+            assert_eq!(materialized_paths(&repo), ["data", "data/item"]);
+
+            std::fs::remove_file(&data).unwrap();
+            std::os::unix::fs::symlink(&target, &data).unwrap();
+            // Eviction makes the managed link dangle. It still cannot
+            // contain a working file, and the child must never be followed.
+            let saved = tmp.path().join("evicted");
+            std::fs::rename(&target, &saved).unwrap();
+            let preview = sync(
+                &repo,
+                &SyncOptions {
+                    dry_run: true,
+                    ..opts
+                },
+            )
+            .unwrap();
+            assert_eq!(preview.removed, 1);
+            assert_eq!(materialized_paths(&repo), ["data", "data/item"]);
+            std::fs::rename(saved, &target).unwrap();
+            let result = previewed_sync(
+                &repo,
+                &SyncOptions {
+                    policy,
+                    ..Default::default()
+                },
+                crate::limits::ExecutionLimits::tiny(),
+                "stale child of managed symlink",
+            );
+            assert!(result.is_clean());
+            assert_eq!(result.removed, 1);
+            assert_eq!(materialized_paths(&repo), ["data"]);
+            assert_eq!(std::fs::read_link(&data).unwrap(), target);
+            assert_eq!(std::fs::read(&data).unwrap(), b"after");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_link_can_give_way_to_a_directory_within_or_across_windows() {
+        for (policy, limits) in transition_cases() {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "symlink");
+            track(&repo, "item", b"before");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            assert!(tmp.path().join("item").is_symlink());
+            untrack(&repo, "item");
+            track(&repo, "item-neighbor", b"sibling");
+            track(&repo, "item/child", b"after");
+            let options = SyncOptions {
+                policy,
+                ..Default::default()
+            };
+            let result = previewed_sync(&repo, &options, limits, "link to directory");
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(result.removed, 1);
+            assert_eq!(
+                std::fs::read(tmp.path().join("item/child")).unwrap(),
+                b"after"
+            );
+            assert_eq!(materialized_paths(&repo), ["item-neighbor", "item/child"]);
+        }
+    }
+
+    #[test]
+    fn interrupted_validation_rechecks_a_retiring_parent_under_either_spelling() {
+        for parent in ["item", "Item"] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            let old = track(&repo, "item", b"old");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            if !tmp.path().join(parent).exists() {
+                continue; // Two independent entries on this volume.
+            }
+            // Stop after opening the checkpoint, before checking the files.
+            let cache = repo.resolved_cache_root().unwrap().open_client();
+            let store = StateStore::open(repo.layout()).unwrap();
+            drop(
+                gat_io::WorktreeValidation::begin(
+                    &cache,
+                    Some(&store),
+                    gat_io::RecoveryMode::Publish,
+                    true,
+                )
+                .unwrap(),
+            );
+            drop(store);
+            let leaf = tmp.path().join("item");
+            edit_preserving_stat(&leaf, b"new");
+            untrack(&repo, "item");
+            track(&repo, &format!("{parent}/child"), b"child");
+            // Keep the ledger cursor open past the first window.
+            track(&repo, "z", b"later");
+            let result = previewed_sync(
+                &repo,
+                &SyncOptions::default(),
+                crate::limits::ExecutionLimits::for_test(8, 8, 2, 8, 4),
+                parent,
+            );
+            assert_eq!(result.conflicts, [old.path]);
+            assert_eq!(result.removed, 0);
+            assert_eq!(result.obstructed.len(), 1);
+            assert_eq!(std::fs::read(leaf).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_retiring_parent_is_recognized_in_either_spelling_order() {
+        for strategy in ["copy", "symlink"] {
+            for (old, child) in [("Item", "item/child"), ("item", "Item/child")] {
+                for (policy, limits) in transition_cases()
+                    .filter(|(policy, _)| policy.validation() == Validation::Validate)
+                {
+                    let tmp = git_repo();
+                    let repo = repository(tmp.path());
+                    set_strategy(&repo, strategy);
+                    track(&repo, old, b"before");
+                    #[cfg(windows)]
+                    if strategy == "symlink" {
+                        let probe = tmp.path().join("probe");
+                        if std::os::windows::fs::symlink_file("target", &probe).is_err() {
+                            return;
+                        }
+                        std::fs::remove_file(probe).unwrap();
+                    }
+                    sync(&repo, &SyncOptions::default()).unwrap();
+                    untrack(&repo, old);
+                    track(&repo, "between", b"sibling");
+                    track(&repo, child, b"after");
+                    let options = SyncOptions {
+                        policy,
+                        ..Default::default()
+                    };
+                    let result = previewed_sync(&repo, &options, limits, child);
+                    assert!(result.is_clean(), "{result:?}");
+                    assert_eq!((result.removed, result.materialized), (1, 2));
+                    assert_eq!(std::fs::read(tmp.path().join(child)).unwrap(), b"after");
+                    let mut paths = ["between", child];
+                    paths.sort_unstable();
+                    assert_eq!(materialized_paths(&repo), paths);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removing_one_hard_link_does_not_clear_a_distinct_parent() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "item", b"before");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let other = tmp.path().join("Item");
+        if other.exists() {
+            return; // Cannot create independent names on this volume.
+        }
+        std::fs::hard_link(tmp.path().join("item"), &other).unwrap();
+        untrack(&repo, "item");
+        track(&repo, "Item/child", b"after");
+        let outcome = previewed_sync(
+            &repo,
+            &SyncOptions {
+                force: true,
+                ..Default::default()
+            },
+            crate::limits::ExecutionLimits::default(),
+            "distinct link",
+        );
+        assert_eq!(
+            outcome.obstructed,
+            obstructed(&[("Item/child", Obstruction::Ancestor)])
+        );
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(std::fs::read(other).unwrap(), b"before");
+        assert!(!tmp.path().join("item").exists());
+    }
+
+    #[test]
+    fn only_a_selected_forced_removal_can_clear_a_foreign_link() {
+        for (policy, limits) in transition_cases() {
+            let tmp = git_repo();
+            let outside = tempfile::tempdir().unwrap();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, "item", b"before");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            let link = tmp.path().join("item");
+            std::fs::remove_file(&link).unwrap();
+            let protected = outside.path().join("child");
+            std::fs::create_dir(&protected).unwrap();
+            std::fs::write(protected.join("keep"), b"outside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            #[cfg(windows)]
+            if std::os::windows::fs::symlink_dir(outside.path(), &link).is_err() {
+                return;
+            }
+            untrack(&repo, "item");
+            track(&repo, "item-neighbor", b"sibling");
+            track(&repo, "item/child", b"after");
+            if policy.validation() == Validation::Validate {
+                for dry_run in [true, false] {
+                    for opts in [
+                        SyncOptions::default(),
+                        SyncOptions {
+                            force: true,
+                            ..scoped_to("item/child")
+                        },
+                    ] {
+                        assert!(
+                            sync_with_limits(&repo, &SyncOptions { dry_run, ..opts }, limits)
+                                .is_err()
+                        );
+                        assert!(link.is_symlink());
+                    }
+                }
+            }
+            let options = SyncOptions {
+                policy,
+                force: true,
+                ..Default::default()
+            };
+            let result = previewed_sync(&repo, &options, limits, "forced link removal");
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!(result.removed, 1);
+            assert!(!link.is_symlink());
+            assert_eq!(std::fs::read(link.join("child")).unwrap(), b"after");
+            assert_eq!(std::fs::read(protected.join("keep")).unwrap(), b"outside");
+        }
     }
 
     /// A branch switch from file `a` to nested `a/b` converges in one sync.
@@ -2264,7 +3679,6 @@ mod tests {
             &gat_core::config::MaterializationMode::Copy.into(),
             &mut store,
             planned.actions,
-            false,
         )
         .unwrap();
         drop(store);
@@ -2275,6 +3689,64 @@ mod tests {
             b"created after planning"
         );
         assert!(materialized_row(&repo, "a.bin").is_none());
+    }
+
+    #[test]
+    fn an_early_alias_retirement_does_not_close_a_pending_subtree() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let child = track(&repo, "AA/child", b"one");
+        let old = track(&repo, "aa-", b"two");
+        sync(&repo, &SyncOptions::default()).unwrap();
+
+        // Drive the same decisions on case-sensitive test volumes. The
+        // child of AA- sorts before AA/child, but aa- sorts after both.
+        let path = |name| GatPath::parse_canonical(name).unwrap();
+        let reconcile = |sink: &mut dyn PlanSink| {
+            let mut target = super::super::PlanTarget {
+                force: false,
+                sink,
+                progress: None,
+            };
+            target
+                .action(SyncAction::materialize(Entry {
+                    path: path("AA"),
+                    oid: child.oid,
+                }))
+                .unwrap();
+            target
+                .retire_alias(&path("AA-"), Some(SyncAction::remove(old.path.clone())))
+                .unwrap();
+            target
+                .action(SyncAction::materialize(Entry {
+                    path: path("AA-/child"),
+                    oid: old.oid,
+                }))
+                .unwrap();
+            target
+                .action(SyncAction::remove(child.path.clone()))
+                .unwrap();
+        };
+        let mut preview = DryRunPlanSink::new(&repo);
+        reconcile(&mut preview);
+        let preview = preview.finish().unwrap();
+
+        let cache = repo.resolved_cache_root().unwrap().open_client();
+        let mode = gat_core::config::MaterializationMode::Copy.into();
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let mut outcome = SyncOutcome::default();
+        let reader = StateStore::open(repo.layout()).unwrap();
+        let spellings = gat_io::CheckoutSpellings::new(&reader, None);
+        let mut sink =
+            ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
+        reconcile(&mut sink);
+        sink.finish(Ok(())).unwrap();
+        for result in [preview, outcome] {
+            assert!(result.is_clean(), "{result:?}");
+            assert_eq!((result.removed, result.materialized), (2, 2));
+        }
+        assert_eq!(std::fs::read(tmp.path().join("AA")).unwrap(), b"one");
+        assert_eq!(std::fs::read(tmp.path().join("AA-/child")).unwrap(), b"two");
     }
 
     /// Execution retries a directory-obstructed publication as soon as the
@@ -2302,10 +3774,13 @@ mod tests {
         let mode = gat_core::config::MaterializationMode::Copy.into();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let mut outcome = SyncOutcome::default();
-        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &mut store, false, &mut outcome);
+        let reader = StateStore::open(repo.layout()).unwrap();
+        let spellings = gat_io::CheckoutSpellings::new(&reader, None);
+        let mut sink =
+            ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
 
         sink.action(SyncAction::materialize(entry("a"))).unwrap();
-        sink.action(SyncAction::Remove(GatPath::parse_canonical("a/b").unwrap()))
+        sink.action(SyncAction::remove(GatPath::parse_canonical("a/b").unwrap()))
             .unwrap();
         assert_eq!(sink.held.len(), 1, "removals beneath `a` may still stream");
         sink.action(SyncAction::materialize(entry("b"))).unwrap();
@@ -2491,7 +3966,6 @@ mod tests {
             &Default::default(),
             &mut store,
             plan.actions,
-            false,
         );
         assert!(
             result.is_err(),
@@ -3040,17 +4514,13 @@ mod tests {
     }
 
     #[test]
-    fn rematerialize_leaves_the_file_untouched_when_the_cache_object_is_missing() {
+    fn rematerialize_recovers_the_missing_object_before_recreating_the_file() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         set_strategy(&repo, "copy");
         let entry = track(&repo, "a.bin", b"hello");
         sync(&repo, &SyncOptions::default()).unwrap();
-        let obj = repo
-            .resolved_cache_root()
-            .unwrap()
-            .object_path_for_test(&entry.oid);
-        std::fs::remove_file(&obj).unwrap();
+        let obj = evict(&repo, &entry);
 
         let outcome = sync(
             &repo,
@@ -3063,14 +4533,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome.rematerialized, 0);
-        assert_eq!(
-            outcome.missing,
-            vec![(
-                gat_core::lexical_path::GatPath::parse_canonical("a.bin").unwrap(),
-                entry.oid,
-            )]
-        );
+        assert_eq!(outcome.rematerialized, 1);
+        assert_eq!(outcome.recovered, 1);
+        assert!(outcome.is_clean());
+        assert_eq!(std::fs::read(obj).unwrap(), b"hello");
         assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"hello");
     }
 
