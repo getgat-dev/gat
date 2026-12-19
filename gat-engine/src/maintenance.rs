@@ -2,6 +2,7 @@
 
 use crate::gitignore::{self, GitIgnoreClean, GitIgnoreInspect};
 use crate::repository::Repository;
+use gat_core::progress::ProgressHandle;
 use gat_io::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, LockStore, PreparedReshapeStatus,
     ReshapeRecoveryChoice, ReshapeTransactionKind,
@@ -10,6 +11,7 @@ use gat_io::{
     StateDatabaseHealth, StateDatabaseUnreadable, StateStore, count_stale_sidecars,
     inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
+use rayon::prelude::*;
 
 pub use gat_io::{
     CandidateInvalidReason, LiveLockInvalidReason, LiveLockState, LockMaintenanceState,
@@ -20,6 +22,7 @@ pub use gat_io::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaintenanceErrorKind {
+    Cancelled,
     Configuration(
         Option<gat_core::config::ConfigScope>,
         crate::ConfigAccessFailureKind,
@@ -39,6 +42,7 @@ pub enum MaintenanceErrorKind {
 pub struct MaintenanceError {
     kind: MaintenanceErrorKind,
     source: Box<dyn std::error::Error + Send + Sync>,
+    completed_cache_repair: Option<CacheRepair>,
 }
 
 impl MaintenanceError {
@@ -49,6 +53,7 @@ impl MaintenanceError {
         Self {
             kind,
             source: Box::new(source),
+            completed_cache_repair: None,
         }
     }
 
@@ -62,6 +67,10 @@ impl MaintenanceError {
 
     fn cache(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::new(MaintenanceErrorKind::Cache, source)
+    }
+
+    fn cancelled(source: crate::RepositoryError) -> Self {
+        Self::new(MaintenanceErrorKind::Cancelled, source)
     }
 
     fn configuration(source: crate::RepositoryError) -> Self {
@@ -85,11 +94,17 @@ impl MaintenanceError {
     pub const fn kind(&self) -> &MaintenanceErrorKind {
         &self.kind
     }
+
+    /// Durable effects of a cache repair that failed partway through a batch.
+    pub const fn take_completed_cache_repair(&mut self) -> Option<CacheRepair> {
+        self.completed_cache_repair.take()
+    }
 }
 
 impl std::fmt::Display for MaintenanceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let domain = match self.kind {
+            MaintenanceErrorKind::Cancelled => return formatter.write_str("maintenance cancelled"),
             MaintenanceErrorKind::Configuration(..) => "repository configuration",
             MaintenanceErrorKind::Lock => "lock state",
             MaintenanceErrorKind::State => "state metadata",
@@ -201,9 +216,15 @@ pub struct CacheInspect {
 
 #[derive(Debug)]
 pub enum CacheRepair {
-    UnsupportedVersion { version: i64 },
-    AlreadyValid,
-    Rebuilt,
+    UnsupportedVersion {
+        version: i64,
+    },
+    Ready {
+        metadata_rebuilt: bool,
+        recovered: usize,
+        /// Some tracked content may intentionally be absent in a sparse checkout.
+        missing: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -403,19 +424,124 @@ impl MaintenanceService<'_> {
         Ok(CacheInspect { db, temporary })
     }
 
-    pub fn repair_cache(&self) -> Result<CacheRepair, MaintenanceError> {
+    /// Repair cache metadata and reconstruct missing objects from this
+    /// lock's regular working files. A usable ledger may contain stat
+    /// shortcuts to invalidate, but never decides which copies to try.
+    pub fn repair_cache(&self, progress: &ProgressHandle) -> Result<CacheRepair, MaintenanceError> {
+        self.repo
+            .check_cancelled()
+            .map_err(MaintenanceError::cancelled)?;
         let cache_root = self.cache_root()?;
         let cache = cache_root.maintenance();
-        match inspect_cache_db(&cache)? {
+        let metadata_rebuilt = match inspect_cache_db(&cache)? {
             CacheDbState::UnsupportedVersion(version) => {
-                Ok(CacheRepair::UnsupportedVersion { version })
+                return Ok(CacheRepair::UnsupportedVersion { version });
             }
-            CacheDbState::Healthy => Ok(CacheRepair::AlreadyValid),
-            CacheDbState::Absent | CacheDbState::Unreadable(_) => {
-                cache.rebuild_database().map_err(MaintenanceError::cache)?;
-                Ok(CacheRepair::Rebuilt)
-            }
+            CacheDbState::Healthy => false,
+            CacheDbState::Absent | CacheDbState::Unreadable(_) => true,
+        };
+        let mut lock =
+            LockStore::load_repository(self.repo.layout()).map_err(MaintenanceError::lock)?;
+        self.repo
+            .check_cancelled()
+            .map_err(MaintenanceError::cancelled)?;
+        if metadata_rebuilt {
+            cache.rebuild_database().map_err(MaintenanceError::cache)?;
         }
+
+        // Group the validated entries in place. Each object gets one
+        // presence check and can try every path that refers to it.
+        lock.entries
+            .par_sort_unstable_by(|a, b| a.oid.cmp(&b.oid).then_with(|| a.path.cmp(&b.path)));
+        let mut groups = lock.entries.chunk_by(|a, b| a.oid == b.oid);
+        let source = self.repo.recovery_source();
+        let presence = cache_root.presence();
+        let client = cache_root.deferred_client();
+        let mut recovered = 0;
+        let mut missing = 0;
+        let mut batch = Vec::new();
+        let mut absent = Vec::new();
+        loop {
+            batch.extend(groups.by_ref().take(gat_io::VERIFY_WINDOW));
+            if batch.is_empty() {
+                break;
+            }
+            let checks = batch
+                .par_iter()
+                .filter(|_| !self.repo.cancellation.is_cancelled())
+                .filter_map(|entries| match presence.inspect_regular(&entries[0].oid) {
+                    Ok(true) => {
+                        progress.inc(1);
+                        None
+                    }
+                    Ok(false) => Some(Ok(*entries)),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<Vec<_>>();
+            let mut failure = None;
+            for check in checks {
+                match check {
+                    Ok(entries) => absent.push(entries),
+                    Err(error) => {
+                        failure.get_or_insert_with(|| MaintenanceError::cache(error));
+                    }
+                }
+            }
+            if !absent.is_empty() {
+                let repair = match StateStore::open_for_cache_repair(self.repo.layout()) {
+                    Ok(prior) => {
+                        client.repair_files(source.clone(), &absent, prior.as_ref(), || {
+                            progress.inc(1);
+                        })
+                    }
+                    Err(error) => gat_io::CacheRepairBatch {
+                        state_error: Some(error),
+                        ..Default::default()
+                    },
+                };
+                for result in repair.results {
+                    match result {
+                        Ok(true) => recovered += 1,
+                        Ok(false) => missing += 1,
+                        Err(error) => {
+                            failure.get_or_insert_with(|| MaintenanceError::cache(error));
+                        }
+                    }
+                }
+                if let Some(error) = repair.state_error {
+                    failure = Some(MaintenanceError::state(error));
+                }
+                if let Err(error) = self
+                    .repo
+                    .invalidate_recovery_proofs(&repair.disproved, None)
+                {
+                    failure = Some(MaintenanceError::state(error));
+                }
+                absent.clear();
+            }
+            let failure = self
+                .repo
+                .check_cancelled()
+                .err()
+                .map(MaintenanceError::cancelled)
+                .or(failure);
+            if let Some(mut failure) = failure {
+                if metadata_rebuilt || recovered != 0 {
+                    failure.completed_cache_repair = Some(CacheRepair::Ready {
+                        metadata_rebuilt,
+                        recovered,
+                        missing,
+                    });
+                }
+                return Err(failure);
+            }
+            batch.clear();
+        }
+        Ok(CacheRepair::Ready {
+            metadata_rebuilt,
+            recovered,
+            missing,
+        })
     }
 
     pub fn clean_cache(
@@ -801,6 +927,154 @@ mod tests {
         )
         .unwrap();
         (tmp, repo)
+    }
+
+    #[test]
+    fn cache_repair_neither_requires_nor_rebuilds_an_absent_or_corrupt_ledger() {
+        for damaged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = crate::test_harness::repository(tmp.path());
+            let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+            let lock = Lock {
+                entries: ["a", "b"]
+                    .map(|name| Entry {
+                        path: GatPath::parse_canonical(name).unwrap(),
+                        oid,
+                    })
+                    .into(),
+            };
+            repo.publish_lock_fixture(&lock).unwrap();
+            fs::write(tmp.path().join("a"), b"changed").unwrap();
+            fs::write(tmp.path().join("b"), b"payload").unwrap();
+            let ledger = tmp.path().join(".gat/state/state.sqlite3");
+            fs::remove_file(&ledger).unwrap();
+            if damaged {
+                fs::write(&ledger, b"unreadable database").unwrap();
+            }
+
+            let result = repo
+                .maintenance()
+                .repair_cache(&ProgressHandle::default())
+                .unwrap();
+            assert!(matches!(
+                result,
+                CacheRepair::Ready {
+                    recovered: 1,
+                    missing: 0,
+                    ..
+                }
+            ));
+            assert!(
+                repo.resolved_cache_root()
+                    .unwrap()
+                    .presence()
+                    .contains(&oid)
+            );
+            if damaged {
+                assert_eq!(fs::read(&ledger).unwrap(), b"unreadable database");
+            } else {
+                assert!(!ledger.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn cache_repair_preserves_completed_metadata_work_when_the_ledger_cannot_be_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::test_harness::repository(tmp.path());
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let lock = Lock {
+            entries: vec![Entry {
+                path: GatPath::parse_canonical("file").unwrap(),
+                oid,
+            }],
+        };
+        repo.publish_lock_fixture(&lock).unwrap();
+        fs::write(tmp.path().join("file"), b"payload").unwrap();
+        let version = gat_io::state_current_schema_version_for_test() + 1;
+        gat_io::state_set_schema_version_for_test(repo.layout(), version).unwrap();
+        let error = repo
+            .maintenance()
+            .repair_cache(&ProgressHandle::default())
+            .unwrap_err();
+        assert_eq!(error.kind, MaintenanceErrorKind::State);
+        assert!(matches!(
+            error.completed_cache_repair,
+            Some(CacheRepair::Ready {
+                metadata_rebuilt: true,
+                recovered: 0,
+                missing: 0
+            })
+        ));
+        assert!(
+            !repo
+                .resolved_cache_root()
+                .unwrap()
+                .presence()
+                .contains(&oid)
+        );
+    }
+
+    #[test]
+    fn interrupted_cache_repair_preserves_completed_objects_and_stops_before_the_next_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut entries = ["one", "two"].map(|name| {
+            fs::write(tmp.path().join(name), name).unwrap();
+            Entry {
+                path: GatPath::parse_canonical(name).unwrap(),
+                oid: Oid::from_bytes(*blake3::hash(name.as_bytes()).as_bytes()),
+            }
+        });
+        entries.sort_by_key(|entry| entry.oid);
+        let fallback = Entry {
+            path: GatPath::parse_canonical("z").unwrap(),
+            oid: entries[1].oid,
+        };
+        fs::copy(
+            tmp.path().join(entries[1].path.as_str()),
+            tmp.path().join("z"),
+        )
+        .unwrap();
+        let mut lock = Lock {
+            entries: entries.to_vec(),
+        };
+        lock.entries.push(fallback);
+        lock.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        gat_io::StateStore::publish_repository_for_test(
+            repo.layout(),
+            &lock,
+            LockShardLevels::FLAT,
+        )
+        .unwrap();
+
+        let token = repo.cancellation.clone();
+        let _interrupt = gat_io::cache_race_test_hooks::install(
+            tmp.path().join(entries[1].path.as_str()),
+            move |_| token.cancel(),
+        );
+        let _fallback = gat_io::cache_race_test_hooks::install(tmp.path().join("z"), |_| {
+            panic!("tried another copy after cancellation")
+        });
+        let worker = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut error = worker
+            .install(|| repo.maintenance().repair_cache(&ProgressHandle::default()))
+            .unwrap_err();
+        assert_eq!(error.kind(), &MaintenanceErrorKind::Cancelled);
+        assert!(matches!(
+            error.take_completed_cache_repair(),
+            Some(CacheRepair::Ready {
+                recovered: 1,
+                missing: 0,
+                ..
+            })
+        ));
+        let presence = repo.resolved_cache_root().unwrap().presence();
+        assert!(presence.contains(&entries[0].oid));
+        assert!(!presence.contains(&entries[1].oid));
     }
 
     fn simulated_txn(root: &Path, repo: &Repository, target_levels: LockShardLevels) -> PathBuf {

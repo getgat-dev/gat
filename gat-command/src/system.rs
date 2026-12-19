@@ -1,6 +1,8 @@
 //! Use-case orchestration for `gat system`.
 
-use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit};
+use gat_core::progress::{
+    ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
+};
 use gat_engine::{LockRepairRequest, MaintenanceError, Repository};
 
 pub use gat_engine::{
@@ -178,7 +180,7 @@ fn inspect(
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
     let maintenance = repo.maintenance();
-    run_domains(scope, SystemVerb::Inspect, progress, |domain| {
+    run_domains(scope, SystemVerb::Inspect, progress, |domain, _| {
         Ok(match domain {
             Domain::Lock => DomainFact::Lock(LockFact::Inspect(maintenance.inspect_lock()?)),
             Domain::State => DomainFact::State(StateFact::Inspect(maintenance.inspect_state()?)),
@@ -198,13 +200,15 @@ fn repair(
         lock_request,
     } = request;
     let maintenance = repo.maintenance();
-    run_domains(scope, SystemVerb::Repair, progress, |domain| {
+    run_domains(scope, SystemVerb::Repair, progress, |domain, objects| {
         Ok(match domain {
             Domain::Lock => {
                 DomainFact::Lock(LockFact::Repair(maintenance.repair_lock(&lock_request)?))
             }
             Domain::State => DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
-            Domain::Cache => DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache()?)),
+            Domain::Cache => {
+                DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache(objects)?))
+            }
             Domain::Git => DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
         })
     })
@@ -221,7 +225,7 @@ fn clean(
         purge_objects,
     } = request;
     let maintenance = repo.maintenance();
-    run_domains(scope, SystemVerb::Clean, progress, |domain| {
+    run_domains(scope, SystemVerb::Clean, progress, |domain, _| {
         Ok(match domain {
             Domain::Lock => DomainFact::Lock(LockFact::Clean(maintenance.clean_lock()?)),
             Domain::State => DomainFact::State(StateFact::Clean(maintenance.clean_state()?)),
@@ -311,7 +315,7 @@ fn run_domains(
     scope: SystemScope,
     verb: SystemVerb,
     progress: &dyn ProgressReporter,
-    mut run: impl FnMut(Domain) -> Result<DomainFact, MaintenanceError>,
+    mut run: impl FnMut(Domain, &ProgressHandle) -> Result<DomainFact, MaintenanceError>,
 ) -> Result<SystemOutcome, SystemError> {
     let domains = resolve_domains(scope);
     let operation = match verb {
@@ -319,16 +323,27 @@ fn run_domains(
         SystemVerb::Repair => ProgressOperation::SystemRepair,
         SystemVerb::Clean => ProgressOperation::SystemClean,
     };
-    let task = progress.begin(ProgressSpec::items(
-        operation,
-        ProgressUnit::Domains,
-        Some(domains.len() as u64),
-    ));
+    // A standalone cache repair can cover many objects in one domain.
+    // Keep multi-domain commands on their single domain counter.
+    let count_objects = scope == SystemScope::Cache && verb == SystemVerb::Repair;
+    let task = progress.begin(if count_objects {
+        ProgressSpec::items(operation, ProgressUnit::Objects, None)
+    } else {
+        ProgressSpec::items(operation, ProgressUnit::Domains, Some(domains.len() as u64))
+    });
+    let objects = if count_objects {
+        task.handle()
+    } else {
+        ProgressHandle::default()
+    };
     let mut facts = Vec::with_capacity(domains.len());
     for &domain in domains {
-        let fact = match run(domain) {
+        let fact = match run(domain, &objects) {
             Ok(fact) => fact,
-            Err(source) => {
+            Err(mut source) => {
+                if let Some(repair) = source.take_completed_cache_repair() {
+                    facts.push(DomainFact::Cache(CacheFact::Repair(repair)));
+                }
                 return Err(SystemError::Maintenance {
                     source,
                     completed: if verb == SystemVerb::Inspect {
@@ -339,7 +354,9 @@ fn run_domains(
                 });
             }
         };
-        task.inc(1);
+        if !count_objects {
+            task.inc(1);
+        }
         let completion = fact.completion();
         facts.push(fact);
         if completion == Completion::UnresolvedLock {
@@ -568,6 +585,34 @@ mod tests {
             progress.only(ProgressOperation::SystemInspect),
             (Some(1), 1, 1)
         );
+    }
+
+    #[test]
+    fn standalone_cache_repair_counts_distinct_objects_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
+            .unwrap()
+            .repository_at(tmp.path().to_path_buf());
+        let entries = [("a", 1), ("b", 1), ("c", 2)].map(|(path, id)| gat_core::lock::Entry {
+            path: gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([id; 32]),
+        });
+        repo.publish_lock_fixture(&gat_core::lock::Lock {
+            entries: entries.into(),
+        })
+        .unwrap();
+        let progress = RecordingProgress::default();
+        system(
+            &repo,
+            SystemRequest::Repair {
+                scope: SystemScope::Cache,
+                transaction: None,
+                recovery: None,
+            },
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(progress.only(ProgressOperation::SystemRepair), (None, 2, 1));
     }
 
     #[test]
