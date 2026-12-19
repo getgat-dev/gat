@@ -4,6 +4,20 @@ use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 
+/// Simulate a same-size edit within a single filesystem timestamp tick.
+#[cfg(test)]
+pub(super) fn edit_preserving_stat(path: &std::path::Path, bytes: &[u8]) {
+    let metadata = std::fs::metadata(path).unwrap();
+    assert_eq!(metadata.len(), bytes.len() as u64);
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+}
+
 pub(super) fn ingest(repo: &Repo, content: impl std::io::Read) -> gat_io::Ingested {
     repo.resolved_cache_root()
         .unwrap()
