@@ -2606,7 +2606,9 @@ fn shared_content_credits_files_only_after_the_object_is_available() {
         gat_io::remote_file_url_for_test(remote.path()),
     )
     .unwrap();
-    for n in 0..1000 {
+    // Include a reference after the first scheduling window has retired.
+    let files = u64::try_from(ExecutionLimits::default().transfer.in_flight.get()).unwrap() + 1;
+    for n in 0..files {
         std::fs::write(tmp.path().join(format!("{n:04}.bin")), b"one object").unwrap();
     }
     add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
@@ -2626,19 +2628,27 @@ fn shared_content_credits_files_only_after_the_object_is_available() {
     let restored = pull_current(&repo, Selection::root(), None, &progress).unwrap();
     assert_eq!(restored.changes().recovered, 1);
     assert_eq!(restored.fetched, 0);
-    check(&progress, ProgressOperation::Pulling, 1000);
+    check(&progress, ProgressOperation::Pulling, files);
+
+    let progress = RecordingProgress::new();
+    let status =
+        gat_command::remote_status(&repo, gat_command::TransferRequest::default(), &progress)
+            .unwrap();
+    assert_eq!(status.checked, 1);
+    assert_eq!(status.missing.len(), 1);
+    check(&progress, ProgressOperation::RemoteStatus, files);
 
     let progress = RecordingProgress::new();
     let published = push(&repo, None, None, &progress).unwrap();
     assert_eq!(published.destinations["origin"].uploaded, 1);
-    check(&progress, ProgressOperation::Pushing, 1000);
+    check(&progress, ProgressOperation::Pushing, files);
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     for expected in [1, 0] {
         let progress = RecordingProgress::new();
         let result = fetch_current(&repo, &Selection::root(), None, &progress).unwrap();
         assert_eq!(result.fetched, expected);
-        check(&progress, ProgressOperation::Fetching, 1000);
+        check(&progress, ProgressOperation::Fetching, files);
     }
 }
 

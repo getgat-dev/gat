@@ -15,6 +15,7 @@
 use super::failure::{BatchFailure, LowestFailure};
 use super::in_flight::InFlight;
 use super::presence::{PresenceGroups, PresenceProbeError, RemotePresenceError, presence_stream};
+use super::selection::CopyRequest;
 use super::spawned::Spawned;
 use super::upload::{
     ExecutedUpload, PreparedUpload, UploadError, WorkerError, execute_upload, worker_error,
@@ -116,18 +117,7 @@ impl<'op> Publisher<'op> {
         self.0.services.routing()
     }
 
-    /// A duplicate path shares only its own destination's transfer.
-    pub fn share_path(
-        mut self,
-        oid: Oid,
-        destination: RemoteId,
-        retired: &mut impl FnMut(RemoteCopy, PublishStatus),
-    ) -> Result<Self, PublishError> {
-        self.0.share_path(oid, destination, retired)?;
-        Ok(self)
-    }
-
-    /// Admits `obligation`, returning the publisher once fewer than the
+    /// Admit a selected path and return the publisher once fewer than the
     /// in-flight limit remain admitted. `retired` receives every obligation
     /// whose status is final, in input order.
     ///
@@ -136,10 +126,10 @@ impl<'op> Publisher<'op> {
     /// request drained.
     pub fn publish(
         mut self,
-        obligation: RemoteCopy,
+        request: CopyRequest,
         retired: &mut impl FnMut(RemoteCopy, PublishStatus),
     ) -> Result<Self, PublishError> {
-        self.0.admit(obligation, retired)?;
+        self.0.admit(request, retired)?;
         Ok(self)
     }
 
@@ -171,28 +161,17 @@ impl<'op> PresenceCheck<'op> {
         self.0.services.routing()
     }
 
-    /// Credit another selected file when its destination check succeeds.
-    pub fn share_path(
-        mut self,
-        oid: Oid,
-        destination: RemoteId,
-        retired: &mut impl FnMut(RemoteCopy, bool),
-    ) -> Result<Self, RemotePresenceError> {
-        self.0.share_path(oid, destination, retired)?;
-        Ok(self)
-    }
-
-    /// Admits `obligation`; `retired` receives `(obligation, present)` in
+    /// Admit a selected path. The callback receives each distinct copy and its presence in
     /// input order.
     ///
     /// # Errors
     /// See [`Publisher::publish`].
     pub fn check(
         mut self,
-        obligation: RemoteCopy,
+        request: CopyRequest,
         retired: &mut impl FnMut(RemoteCopy, bool),
     ) -> Result<Self, RemotePresenceError> {
-        self.0.admit(obligation, retired)?;
+        self.0.admit(request, retired)?;
         Ok(self)
     }
 
@@ -758,27 +737,25 @@ impl<'op, M: Mode> Pipeline<'op, M> {
         }
     }
 
-    fn share_path(
-        &mut self,
-        oid: Oid,
-        destination: RemoteId,
-        retired: &mut impl FnMut(RemoteCopy, M::Status),
-    ) -> Result<(), M::Error> {
-        self.state.in_flight.share(&self.progress, |object| {
-            object.oid == oid && object.remote.id() == destination
-        });
-        let inflight = &self.state.in_flight;
-        if inflight.len() > inflight.keep(self.services.limits.transfer.in_flight) {
-            return self.make_room(retired);
-        }
-        Ok(())
-    }
-
     fn admit(
         &mut self,
-        obligation: RemoteCopy,
+        request: CopyRequest,
         retired: &mut impl FnMut(RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
+        let obligation = match request {
+            CopyRequest::First(object) => object,
+            CopyRequest::SharedPath { oid, destination } => {
+                if self.state.in_flight.share(
+                    self.services.limits.transfer.in_flight,
+                    &self.progress,
+                    |object| object.oid == oid && object.remote.id() == destination,
+                ) {
+                    return self.make_room(retired);
+                }
+                return Ok(());
+            }
+            CopyRequest::RepeatedHistory => return Ok(()),
+        };
         let index = self.state.in_flight.admit(obligation);
         if index == 0 {
             self.progress.set_activity(M::ACTIVITY);
@@ -1164,7 +1141,10 @@ mod tests {
         };
         for tag in 0..count {
             pipeline
-                .admit(publish_object(resolved.id(), tag), &mut record)
+                .admit(
+                    CopyRequest::First(publish_object(resolved.id(), tag)),
+                    &mut record,
+                )
                 .unwrap();
         }
         pipeline.conclude(&mut record).unwrap();

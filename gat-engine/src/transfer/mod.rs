@@ -29,7 +29,7 @@ pub use publish::{PresenceCheck, PublishError, PublishStatus, Publisher, RemoteC
 pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
 pub use repair::{RepairResult, repair};
-pub use selection::{ObjectDemand, TransferFiles};
+pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{
@@ -296,7 +296,7 @@ mod tests {
         assert!(matches!(
             operation
                 .presence_check(ProgressHandle::default())
-                .check(object.clone(), &mut |_, _| panic!(
+                .check(CopyRequest::First(object.clone()), &mut |_, _| panic!(
                     "foreign object reported"
                 )),
             Err(RemotePresenceError::Identity(
@@ -307,7 +307,9 @@ mod tests {
         assert!(matches!(
             operation
                 .publisher(ProgressHandle::default())
-                .publish(object, &mut |_, _| panic!("foreign object retired")),
+                .publish(CopyRequest::First(object), &mut |_, _| panic!(
+                    "foreign object retired"
+                )),
             Err(PublishError::Presence(RemotePresenceError::Identity(
                 RemoteIdentityError::ForeignOwner
             )))

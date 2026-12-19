@@ -1,7 +1,10 @@
 //! Streaming object selection for current desired state and Git history.
 
+use super::RemoteCopy;
 use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
+use crate::path_policy::ResolvedRemote;
+use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
@@ -51,7 +54,7 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
     /// Offer an eligible path in selection order. Resolve a previous
     /// path only on an indexed hit, using the same scope and routing as
     /// for the current one. Excluded paths have no destination.
-    pub fn admit<E: From<crate::RepositoryStateError>>(
+    fn admit<E: From<crate::RepositoryStateError>>(
         &mut self,
         object: &SelectedObject,
         destination: K,
@@ -94,6 +97,40 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
         }
         self.objects += usize::from(new_object);
         Ok(true)
+    }
+}
+
+/// A remote copy has one owner. Only current paths waiting for that
+/// copy contribute additional file credits. Historical walks count each
+/// distinct destination and object once across all revisions.
+#[derive(Debug)]
+pub enum CopyRequest {
+    First(RemoteCopy),
+    SharedPath { oid: Oid, destination: RemoteId },
+    RepeatedHistory,
+}
+
+impl ObjectDemand<'_, RemoteId> {
+    /// Resolve a current or historical entry to its destination's demand.
+    pub fn route<E: From<crate::RepositoryStateError>>(
+        &mut self,
+        object: SelectedObject,
+        remote: ResolvedRemote,
+        resolve: impl FnMut(&GatPath) -> Result<Option<RemoteId>, E>,
+    ) -> Result<CopyRequest, E> {
+        let oid = object.oid;
+        let destination = remote.id();
+        if self.admit(&object, destination, resolve)? {
+            Ok(CopyRequest::First(RemoteCopy::new(
+                oid,
+                object.representative_path,
+                remote,
+            )))
+        } else if self.earlier.is_some() {
+            Ok(CopyRequest::SharedPath { oid, destination })
+        } else {
+            Ok(CopyRequest::RepeatedHistory)
+        }
     }
 }
 

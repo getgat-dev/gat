@@ -233,12 +233,12 @@ pub use repository_mutation::{
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
-    DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand, PresenceCheck,
-    PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject, ReceiveRemoteFailureKind,
-    RemoteCopy, RemotePresenceError, RepairResult, Routing, SelectedObject, TransferCacheError,
-    TransferCacheOperation, TransferFiles, TransferRoute, UploadCacheFailureKind, UploadError,
-    UploadRemoteFailureKind, UploadWriteFailureKind, repair, visit_current_state_objects,
-    visit_history_objects,
+    CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
+    PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
+    ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
+    SelectedObject, TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
+    UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
+    visit_current_state_objects, visit_history_objects,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,

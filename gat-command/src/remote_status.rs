@@ -9,8 +9,8 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, RemoteCatalogError, RemoteCopy, RemoteId,
-    RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
+    CopyRequest, DesiredOperation, HistoryError, ObjectDemand, RemoteCatalogError, RemoteCopy,
+    RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::HashSet;
@@ -150,12 +150,12 @@ pub fn remote_status_with_desired_operation(
         let excluded = push_scope
             .excluded_by(&object.representative_path)
             .is_some();
-        let new = demand.admit(&object, remote.id(), |prior| {
+        let request = demand.route(object, remote, |prior| {
             routes
                 .resolve::<RemoteStatusError>(routing.policy, routing.remotes_catalog, prior)
                 .map(|route| Some(route.id()))
         })?;
-        if new {
+        if matches!(request, CopyRequest::First(_)) {
             checked += 1;
             if excluded {
                 pending.mount_only.insert(key);
@@ -163,16 +163,8 @@ pub fn remote_status_with_desired_operation(
         } else if !excluded {
             pending.mount_only.remove(&key);
         }
-        if !new && unit != ProgressUnit::Files {
-            return Ok(());
-        }
         let admitting = check.take().expect("a failed check ends the walk");
-        check = Some(if new {
-            let copy = RemoteCopy::new(object.oid, object.representative_path, remote);
-            admitting.check(copy, &mut pending.retire())?
-        } else {
-            admitting.share_path(object.oid, remote.id(), &mut pending.retire())?
-        });
+        check = Some(admitting.check(request, &mut pending.retire())?);
         Ok(())
     };
 

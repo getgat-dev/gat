@@ -187,7 +187,6 @@ pub fn push_with_desired_operation(
             publisher: Some(publisher),
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
-            unit,
             demand: ObjectDemand::new(
                 request.history.is_none().then_some(desired_view),
                 &selection,
@@ -268,7 +267,6 @@ struct PushWalk<'op, 'a> {
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
-    unit: ProgressUnit,
     demand: ObjectDemand<'a, RemoteId>,
     retired: Retired,
 }
@@ -276,7 +274,6 @@ struct PushWalk<'op, 'a> {
 impl PushWalk<'_, '_> {
     fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
         let path = &object.representative_path;
-        let oid = object.oid;
         if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {
@@ -298,7 +295,7 @@ impl PushWalk<'_, '_> {
             self.routing.remotes_catalog,
             path,
         )?;
-        let new = self.demand.admit(&object, remote.id(), |prior| {
+        let request = self.demand.route(object, remote, |prior| {
             if self.scope.excluded_by(prior).is_some() {
                 return Ok(None);
             }
@@ -306,20 +303,13 @@ impl PushWalk<'_, '_> {
                 .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
                 .map(|route| Some(route.id()))
         })?;
-        if !new && self.unit != ProgressUnit::Files {
-            return Ok(());
-        }
         let publisher = self
             .publisher
             .take()
             .expect("a failed publication ends the walk");
-        let mut retire = |obligation, status| self.retired.record(obligation, status);
-        self.publisher = Some(if new {
-            let obligation = RemoteCopy::new(oid, object.representative_path, remote);
-            publisher.publish(obligation, &mut retire)?
-        } else {
-            publisher.share_path(oid, remote.id(), &mut retire)?
-        });
+        self.publisher = Some(publisher.publish(request, &mut |obligation, status| {
+            self.retired.record(obligation, status);
+        })?);
         Ok(())
     }
 }

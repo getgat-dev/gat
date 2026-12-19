@@ -153,16 +153,16 @@ impl<'op> Downloader<'op> {
     }
 
     /// Credit another current path when its shared object is available.
+    ///
+    /// # Errors
+    /// Like a new download, a full window can surface the earliest failure.
     pub fn share_path(mut self, oid: Oid) -> Result<Self, Box<DownloadFailure>> {
         let pipeline = &mut self.0;
-        pipeline
-            .in_flight
-            .share(&pipeline.progress, |object| object.oid == oid);
-        if pipeline.in_flight.len()
-            > pipeline
-                .in_flight
-                .keep(pipeline.services.limits.transfer.in_flight)
-        {
+        if pipeline.in_flight.share(
+            pipeline.services.limits.transfer.in_flight,
+            &pipeline.progress,
+            |object| object.oid == oid,
+        ) {
             pipeline.make_room()?;
         }
         Ok(self)

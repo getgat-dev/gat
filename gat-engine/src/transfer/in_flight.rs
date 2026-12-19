@@ -74,20 +74,27 @@ impl<T, S> InFlight<T, S> {
     /// A later reference joins the same pending completion. Once complete
     /// (even before retirement), it can be credited immediately. Failed
     /// requests stop admission, so an absent request has already succeeded.
-    pub(crate) fn share(&mut self, progress: &ProgressHandle, matches: impl Fn(&T) -> bool) {
+    /// Returns whether the coordinator needs to retire work now.
+    #[must_use]
+    pub(crate) fn share(
+        &mut self,
+        limit: NonZeroUsize,
+        progress: &ProgressHandle,
+        matches: impl Fn(&T) -> bool,
+    ) -> bool {
         if !self.slots.is_empty() {
             self.shared += 1;
         }
-        if !progress.is_enabled() {
-            return;
+        if progress.is_enabled() {
+            if let Some(slot) = self.slots.iter_mut().rev().find(|slot| matches(&slot.item))
+                && slot.status.is_none()
+            {
+                slot.entries += 1;
+            } else {
+                progress.inc(1);
+            }
         }
-        if let Some(slot) = self.slots.iter_mut().rev().find(|slot| matches(&slot.item))
-            && slot.status.is_none()
-        {
-            slot.entries += 1;
-        } else {
-            progress.inc(1);
-        }
+        self.len() > self.keep(limit)
     }
 
     /// Records the terminal status of the obligation at `index`.
@@ -143,9 +150,9 @@ mod tests {
         let quiet = ProgressHandle::default();
         active.admit('a');
         active.admit('b');
-        active.share(&quiet, |item| *item == 'a');
+        assert!(!active.share(limit, &quiet, |item| *item == 'a'));
         assert_eq!(active.len(), active.keep(limit));
-        active.share(&quiet, |item| *item == 'b');
+        assert!(active.share(limit, &quiet, |item| *item == 'b'));
         assert_eq!(active.len(), 2);
         assert_eq!(active.keep(limit), 1);
         active.complete(0, ());
@@ -153,7 +160,7 @@ mod tests {
         assert_eq!(active.keep(limit), 3);
         active.complete(1, ());
         active.retire(|_, ()| {});
-        active.share(&quiet, |_| unreachable!());
+        assert!(!active.share(limit, &quiet, |_| unreachable!()));
         assert_eq!(active.keep(limit), 3);
     }
 
