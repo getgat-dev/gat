@@ -773,10 +773,7 @@ impl<'op, M: Mode> Pipeline<'op, M> {
         &mut self,
         retired: &mut impl FnMut(RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
-        let keep = self
-            .state
-            .in_flight
-            .keep(self.services.limits.transfer.in_flight);
+        let keep = self.services.limits.transfer.in_flight.get() - 1;
         self.advance(retired, keep);
         if self.stopping() {
             self.drain(retired);

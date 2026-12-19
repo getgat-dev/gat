@@ -163,7 +163,7 @@ impl<'op> Downloader<'op> {
             &pipeline.progress,
             |object| object.oid == oid,
         ) {
-            pipeline.make_room()?;
+            pipeline.make_room(true)?;
         }
         Ok(self)
     }
@@ -206,11 +206,14 @@ impl Pipeline<'_> {
             Ok(()) => self.unverified.push(index),
             Err(error) => self.record_error(index, ReceiveError::Identity(error)),
         }
-        self.make_room()
+        let flush = self
+            .in_flight
+            .take_shared_window(self.services.limits.transfer.in_flight);
+        self.make_room(flush)
     }
 
-    fn make_room(&mut self) -> Result<(), Box<DownloadFailure>> {
-        self.advance(self.in_flight.keep(self.services.limits.transfer.in_flight));
+    fn make_room(&mut self, flush: bool) -> Result<(), Box<DownloadFailure>> {
+        self.advance(self.services.limits.transfer.in_flight.get() - 1, flush);
         if self.stopping() {
             self.drain();
             return Err(Box::new(self.failure()));
@@ -238,7 +241,7 @@ impl Pipeline<'_> {
     /// Finishes every started download, then releases queued places and
     /// persists collected proofs.
     fn drain(&mut self) {
-        self.advance(0);
+        self.advance(0, true);
         self.release();
         self.services
             .cache_session
@@ -256,12 +259,15 @@ impl Pipeline<'_> {
     /// admission below the limit costs no runtime entry. Verification runs
     /// here, on the coordinator, because it can open a remote, whose
     /// readiness check blocks on the runtime.
-    fn advance(&mut self, keep: usize) {
+    fn advance(&mut self, keep: usize, flush: bool) {
+        // A long run of references should start any pending downloads.
+        // Keep walking while those downloads run and object slots remain.
+        let verification_limit = if flush { 0 } else { keep };
         loop {
             self.collect_ready();
             self.start_downloads();
             self.in_flight.retire(|_, ()| {});
-            if self.verification_due(keep) {
+            if self.verification_due(verification_limit) {
                 self.verify();
                 continue;
             }
@@ -747,9 +753,11 @@ mod tests {
         for _ in 1..limits.transfer.in_flight.get() {
             downloader = downloader.share_path(oid).unwrap();
         }
-        assert!(cached(&fixture.repo, &oid));
+        assert!(downloader.0.unverified.is_empty());
+        assert!(!downloader.0.spawned.is_idle() || cached(&fixture.repo, &oid));
         let outcome = downloader.share_path(oid).unwrap().finish().unwrap();
         assert_eq!(outcome.downloaded, 1);
+        assert!(cached(&fixture.repo, &oid));
     }
 
     /// Two failing remotes behind working ones: whatever the in-flight
@@ -1134,15 +1142,26 @@ mod tests {
                 .iter()
                 .map(|oid| object(&operation, "origin", *oid))
                 .collect();
-            let mut downloader = operation.downloader(ProgressHandle::default()).0;
+            let mut downloader = operation.downloader(ProgressHandle::default());
             // The oldest object's download is in flight and does not finish.
             let mut objects = objects.into_iter();
-            downloader.in_flight.admit(objects.next().unwrap());
+            let first = objects.next().unwrap();
+            let oid = first.oid;
+            downloader.0.in_flight.admit(first);
             let (_hold, held) = tokio::sync::oneshot::channel::<()>();
-            downloader.spawned.spawn(async move {
+            downloader.0.spawned.spawn(async move {
                 let _ = held.await;
                 (0, Err(WorkerError::Cancelled))
             });
+            // Inside the runtime a blocking wait would panic immediately.
+            // Filling a window of references must leave every other slot free.
+            let mut downloader = runtime.block_on(async move {
+                for _ in 1..in_flight {
+                    downloader = downloader.share_path(oid).unwrap();
+                }
+                downloader.0
+            });
+            assert_eq!(downloader.in_flight.len(), 1);
             for object in objects {
                 downloader
                     .unverified

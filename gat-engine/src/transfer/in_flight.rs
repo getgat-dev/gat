@@ -18,8 +18,7 @@ struct Slot<T, S> {
 pub(crate) struct InFlight<T, S> {
     first: usize,
     slots: VecDeque<Slot<T, S>>,
-    // Repeated paths cost no slot, but still count toward the amount of
-    // selection work allowed without retiring an obligation.
+    // Repeated paths can trigger a poll without reserving object slots.
     shared: usize,
 }
 
@@ -40,9 +39,14 @@ impl<T, S> InFlight<T, S> {
         self.slots.len()
     }
 
-    /// Once the window fills, make room for at least one more path.
-    pub(crate) const fn keep(&self, limit: NonZeroUsize) -> usize {
-        (limit.get() - 1).saturating_sub(self.shared)
+    /// Bound the walk between polls independently of the object limit.
+    /// Only actual object slots can require waiting for a completion.
+    pub(crate) fn take_shared_window(&mut self, limit: NonZeroUsize) -> bool {
+        if self.shared == 0 || self.len() + self.shared < limit.get() {
+            return false;
+        }
+        self.shared = 0;
+        true
     }
 
     /// Appends `item` and returns its input index.
@@ -74,7 +78,7 @@ impl<T, S> InFlight<T, S> {
     /// A later reference joins the same pending completion. Once complete
     /// (even before retirement), it can be credited immediately. Failed
     /// requests stop admission, so an absent request has already succeeded.
-    /// Returns whether the coordinator needs to retire work now.
+    /// Returns whether the coordinator needs to poll for work now.
     #[must_use]
     pub(crate) fn share(
         &mut self,
@@ -94,7 +98,7 @@ impl<T, S> InFlight<T, S> {
                 progress.inc(1);
             }
         }
-        self.len() > self.keep(limit)
+        self.take_shared_window(limit)
     }
 
     /// Records the terminal status of the obligation at `index`.
@@ -151,17 +155,20 @@ mod tests {
         active.admit('a');
         active.admit('b');
         assert!(!active.share(limit, &quiet, |item| *item == 'a'));
-        assert_eq!(active.len(), active.keep(limit));
         assert!(active.share(limit, &quiet, |item| *item == 'b'));
         assert_eq!(active.len(), 2);
-        assert_eq!(active.keep(limit), 1);
+        assert!(!active.take_shared_window(limit));
+        assert!(!active.share(limit, &quiet, |_| unreachable!()));
+        active.admit('c');
+        assert!(active.take_shared_window(limit));
         active.complete(0, ());
         active.retire(|_, ()| {});
-        assert_eq!(active.keep(limit), 3);
         active.complete(1, ());
+        active.complete(2, ());
         active.retire(|_, ()| {});
-        assert!(!active.share(limit, &quiet, |_| unreachable!()));
-        assert_eq!(active.keep(limit), 3);
+        for _ in 0..limit.get() {
+            assert!(!active.share(limit, &quiet, |_| unreachable!()));
+        }
     }
 
     #[test]
