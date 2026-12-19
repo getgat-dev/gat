@@ -133,8 +133,14 @@ impl<'op> Publisher<'op> {
     }
 
     /// A duplicate path shares only its own destination's transfer.
-    pub fn share_path(&mut self, oid: Oid, destination: RemoteId) {
-        self.0.share_path(oid, destination);
+    pub fn share_path(
+        mut self,
+        oid: Oid,
+        destination: RemoteId,
+        retired: &mut impl FnMut(PublishObject, PublishStatus),
+    ) -> Result<Self, PublishError> {
+        self.0.share_path(oid, destination, retired)?;
+        Ok(self)
     }
 
     /// Admits `obligation`, returning the publisher once fewer than the
@@ -182,8 +188,14 @@ impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
     }
 
     /// Credit another selected file when its destination check succeeds.
-    pub fn share_path(&mut self, oid: Oid, destination: RemoteId) {
-        self.0.share_path(oid, destination);
+    pub fn share_path(
+        mut self,
+        oid: Oid,
+        destination: RemoteId,
+        retired: &mut impl FnMut(T, bool),
+    ) -> Result<Self, RemotePresenceError> {
+        self.0.share_path(oid, destination, retired)?;
+        Ok(self)
     }
 
     /// Admits `obligation`; `retired` receives `(obligation, present)` in
@@ -764,10 +776,20 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
         }
     }
 
-    fn share_path(&mut self, oid: Oid, destination: RemoteId) {
+    fn share_path(
+        &mut self,
+        oid: Oid,
+        destination: RemoteId,
+        retired: &mut impl FnMut(T, M::Status),
+    ) -> Result<(), M::Error> {
         self.state.in_flight.share(&self.progress, |object| {
             object.oid() == oid && object.resolved_remote().id() == destination
         });
+        let inflight = &self.state.in_flight;
+        if inflight.len() > inflight.keep(self.services.limits.transfer.in_flight) {
+            return self.make_room(retired);
+        }
+        Ok(())
     }
 
     fn admit(
@@ -785,7 +807,15 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             Ok(()) => self.state.queue_presence(index),
             Err(error) => self.state.record_error(index, error.into()),
         }
-        self.advance(retired, self.services.limits.transfer.in_flight.get() - 1);
+        self.make_room(retired)
+    }
+
+    fn make_room(&mut self, retired: &mut impl FnMut(T, M::Status)) -> Result<(), M::Error> {
+        let keep = self
+            .state
+            .in_flight
+            .keep(self.services.limits.transfer.in_flight);
+        self.advance(retired, keep);
         if self.stopping() {
             self.drain(retired);
             return Err(self.stopped(retired));

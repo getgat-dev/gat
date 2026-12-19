@@ -200,12 +200,7 @@ pub(crate) fn fetch_selected(
                             checkout.is_some(),
                         )
                     } else {
-                        downloads
-                            .downloader
-                            .as_mut()
-                            .expect("a failed download ends the walk")
-                            .share_path(object.oid);
-                        Ok(())
+                        downloads.share(object.oid)
                     }
                 })?;
             }
@@ -302,6 +297,15 @@ impl<'op, 'a> Downloads<'op, 'a> {
             .unwrap_or_default();
         let value = walked.map_err(|error| error.after_publications(outcome))?;
         Ok((outcome, value))
+    }
+
+    fn share(&mut self, oid: Oid) -> Result<(), FetchError> {
+        let downloader = self
+            .downloader
+            .take()
+            .expect("a failed download ends the walk");
+        self.downloader = Some(downloader.share_path(oid)?);
+        Ok(())
     }
 
     fn admit(

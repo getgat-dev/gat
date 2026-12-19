@@ -8,15 +8,9 @@
 //! [`ACTIVE_VERIFY_BATCH`] objects are pending, so later misses join running
 //! downloads soon.
 //!
-//! With nothing downloading, verification waits for a full span (the
-//! in-flight limit) or for the caller to finish. Each verification call has
-//! a fixed cost of roughly 320 µs (a proof lookup and a parallel filesystem
-//! dispatch, measured on a file remote), which batches of 128 would pay
-//! eight times as often: a no-op fetch of 100k cached objects took 0.58 s
-//! instead of 0.33 s. The price is that the first miss of a sparse, slow walk
-//! starts only once the span fills or the walk ends; whether an object is a
-//! miss is unknown until it is verified, so no cheaper signal can start it
-//! earlier.
+//! While idle, amortize the proof lookup and worker dispatch over a full
+//! window. Count repeated paths toward that bound too, so a walk with
+//! few distinct objects cannot postpone all transfers until the end.
 
 use super::failure::{LowestFailure, Severity};
 use super::in_flight::InFlight;
@@ -155,9 +149,13 @@ impl<'op> Downloader<'op> {
     }
 
     /// Credit another current path when its shared object is available.
-    pub fn share_path(&mut self, oid: Oid) {
+    pub fn share_path(mut self, oid: Oid) -> Result<Self, Box<DownloadFailure>> {
         self.in_flight
             .share(&self.progress, |object| object.oid == oid);
+        if self.in_flight.len() > self.in_flight.keep(self.services.limits.transfer.in_flight) {
+            return self.make_room();
+        }
+        Ok(self)
     }
 
     /// Admits `object`, which callers deduplicate by OID, and returns the
@@ -182,7 +180,11 @@ impl<'op> Downloader<'op> {
             Ok(()) => self.unverified.push(index),
             Err(error) => self.record_error(index, ReceiveError::Identity(error)),
         }
-        self.advance(self.services.limits.transfer.in_flight.get() - 1);
+        self.make_room()
+    }
+
+    fn make_room(mut self) -> Result<Self, Box<DownloadFailure>> {
+        self.advance(self.in_flight.keep(self.services.limits.transfer.in_flight));
         if self.stopping() {
             self.drain();
             return Err(Box::new(self.failure()));
@@ -703,6 +705,30 @@ mod tests {
 
     fn cached(repo: &crate::Repository, oid: &Oid) -> bool {
         repo.resolved_cache_root().unwrap().presence().contains(oid)
+    }
+
+    #[test]
+    fn a_full_window_of_copies_downloads_before_the_walk_finishes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(1);
+        let oid = fixture.oids[0];
+        let limits = crate::ExecutionLimits::for_test(4, 1, 1, 1, 1);
+        let mut operation =
+            crate::DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                .unwrap()
+                .finish_selection();
+        let first = object(&operation, "origin", oid);
+        let mut downloader = operation
+            .downloader(ProgressHandle::default())
+            .download(first)
+            .unwrap();
+        for _ in 1..limits.transfer.in_flight.get() {
+            downloader = downloader.share_path(oid).unwrap();
+        }
+        assert!(cached(&fixture.repo, &oid));
+        let outcome = downloader.share_path(oid).unwrap().finish().unwrap();
+        assert_eq!(outcome.downloaded, 1);
     }
 
     /// Two failing remotes behind working ones: whatever the in-flight

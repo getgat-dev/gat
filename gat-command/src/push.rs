@@ -299,31 +299,28 @@ impl PushWalk<'_, '_> {
             self.routing.remotes_catalog,
             path,
         )?;
-        if !self.demand.admit(&object, remote.id(), |prior| {
+        let new = self.demand.admit(&object, remote.id(), |prior| {
             if self.scope.excluded_by(prior).is_some() {
                 return Ok(None);
             }
             self.routes
                 .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
                 .map(|route| Some(route.id()))
-        })? {
-            if self.unit == ProgressUnit::Files {
-                self.publisher
-                    .as_mut()
-                    .expect("a failed publication ends the walk")
-                    .share_path(oid, remote.id());
-            }
+        })?;
+        if !new && self.unit != ProgressUnit::Files {
             return Ok(());
         }
-        let obligation = PublishObject::new(oid, object.representative_path, remote);
-        let retired = &mut self.retired;
         let publisher = self
             .publisher
             .take()
             .expect("a failed publication ends the walk");
-        self.publisher = Some(publisher.publish(obligation, &mut |obligation, status| {
-            retired.record(obligation, status);
-        })?);
+        let mut retire = |obligation, status| self.retired.record(obligation, status);
+        self.publisher = Some(if new {
+            let obligation = PublishObject::new(oid, object.representative_path, remote);
+            publisher.publish(obligation, &mut retire)?
+        } else {
+            publisher.share_path(oid, remote.id(), &mut retire)?
+        });
         Ok(())
     }
 }

@@ -150,29 +150,29 @@ pub fn remote_status_with_desired_operation(
         let excluded = push_scope
             .excluded_by(&object.representative_path)
             .is_some();
-        if !demand.admit(&object, remote.id(), |prior| {
+        let new = demand.admit(&object, remote.id(), |prior| {
             routes
                 .resolve::<RemoteStatusError>(routing.policy, routing.remotes_catalog, prior)
                 .map(|route| Some(route.id()))
-        })? {
-            if !excluded {
-                pending.mount_only.remove(&key);
+        })?;
+        if new {
+            checked += 1;
+            if excluded {
+                pending.mount_only.insert(key);
             }
-            if unit == ProgressUnit::Files {
-                check
-                    .as_mut()
-                    .expect("a failed check ends the walk")
-                    .share_path(object.oid, remote.id());
-            }
+        } else if !excluded {
+            pending.mount_only.remove(&key);
+        }
+        if !new && unit != ProgressUnit::Files {
             return Ok(());
         }
-        checked += 1;
-        if excluded {
-            pending.mount_only.insert(key);
-        }
         let admitting = check.take().expect("a failed check ends the walk");
-        let copy = PublishObject::new(object.oid, object.representative_path, remote);
-        check = Some(admitting.check(copy, &mut pending.retire())?);
+        check = Some(if new {
+            let copy = PublishObject::new(object.oid, object.representative_path, remote);
+            admitting.check(copy, &mut pending.retire())?
+        } else {
+            admitting.share_path(object.oid, remote.id(), &mut pending.retire())?
+        });
         Ok(())
     };
 

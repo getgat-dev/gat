@@ -3,6 +3,7 @@
 
 use gat_core::progress::ProgressHandle;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 
 struct Slot<T, S> {
     item: T,
@@ -17,6 +18,9 @@ struct Slot<T, S> {
 pub(crate) struct InFlight<T, S> {
     first: usize,
     slots: VecDeque<Slot<T, S>>,
+    // Repeated paths cost no slot, but still count toward the amount of
+    // selection work allowed without retiring an obligation.
+    shared: usize,
 }
 
 impl<T, S> Default for InFlight<T, S> {
@@ -24,6 +28,7 @@ impl<T, S> Default for InFlight<T, S> {
         Self {
             first: 0,
             slots: VecDeque::new(),
+            shared: 0,
         }
     }
 }
@@ -33,6 +38,11 @@ impl<T, S> InFlight<T, S> {
     /// waiting behind an earlier unfinished obligation.
     pub(crate) fn len(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Once the window fills, make room for at least one more path.
+    pub(crate) const fn keep(&self, limit: NonZeroUsize) -> usize {
+        (limit.get() - 1).saturating_sub(self.shared)
     }
 
     /// Appends `item` and returns its input index.
@@ -65,6 +75,9 @@ impl<T, S> InFlight<T, S> {
     /// (even before retirement), it can be credited immediately. Failed
     /// requests stop admission, so an absent request has already succeeded.
     pub(crate) fn share(&mut self, progress: &ProgressHandle, matches: impl Fn(&T) -> bool) {
+        if !self.slots.is_empty() {
+            self.shared += 1;
+        }
         if !progress.is_enabled() {
             return;
         }
@@ -94,6 +107,7 @@ impl<T, S> InFlight<T, S> {
         while self.slots.front().is_some_and(|slot| slot.status.is_some()) {
             let slot = self.slots.pop_front().unwrap();
             self.first += 1;
+            self.shared = 0;
             retired(slot.item, slot.status.unwrap());
         }
     }
@@ -102,6 +116,7 @@ impl<T, S> InFlight<T, S> {
     /// unfinished ones, once a stopped coordinator will finish no more.
     pub(crate) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
         self.first += self.slots.len();
+        self.shared = 0;
         for slot in self.slots.drain(..) {
             if let Some(status) = slot.status {
                 retired(slot.item, status);
@@ -120,6 +135,27 @@ impl<T, S> InFlight<T, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_paths_fill_the_window_without_consuming_object_slots() {
+        let mut active = InFlight::default();
+        let limit = NonZeroUsize::new(4).unwrap();
+        let quiet = ProgressHandle::default();
+        active.admit('a');
+        active.admit('b');
+        active.share(&quiet, |item| *item == 'a');
+        assert_eq!(active.len(), active.keep(limit));
+        active.share(&quiet, |item| *item == 'b');
+        assert_eq!(active.len(), 2);
+        assert_eq!(active.keep(limit), 1);
+        active.complete(0, ());
+        active.retire(|_, ()| {});
+        assert_eq!(active.keep(limit), 3);
+        active.complete(1, ());
+        active.retire(|_, ()| {});
+        active.share(&quiet, |_| unreachable!());
+        assert_eq!(active.keep(limit), 3);
+    }
 
     #[test]
     fn retires_completed_prefix_in_input_order() {
