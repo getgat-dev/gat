@@ -1332,6 +1332,12 @@ impl CacheClient {
         rematerialize: bool,
         probe: impl Fn(&Oid) -> Option<StatProof> + Sync,
     ) -> Result<Vec<ObjectVerification>> {
+        // A missing namespace proves absence for this entire window. Do
+        // not memoize it. A recovery or transfer can populate the cache
+        // before the next window, even through a different client.
+        if oids.len() > 1 && self.memo.borrow().is_empty() && self.object_namespace_missing() {
+            return Ok(vec![ObjectVerification::Missing; oids.len()]);
+        }
         let mut statuses = Vec::with_capacity(oids.len());
         let collect = |_: &[Oid], window: &[ObjectVerification]| -> Result<()> {
             statuses.extend_from_slice(window);
@@ -1440,6 +1446,31 @@ mod tests {
             assert_eq!(verify_window_size(), 7);
         }
         assert_eq!(verify_window_size(), VERIFY_WINDOW);
+    }
+
+    #[test]
+    fn an_absent_namespace_does_not_hide_publication_between_checkout_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let cache = root.open_client();
+        let bytes = b"first publication";
+        let hit = Oid::from_bytes(*blake3::hash(bytes).as_bytes());
+        let miss = Oid::from_bytes([7; 32]);
+        let oids = [hit, miss, hit];
+        let absent = cache
+            .verify_checkout(&oids, false, |_| panic!("unexpected lookup"))
+            .unwrap();
+        assert_eq!(absent, [ObjectVerification::Missing; 3]);
+        assert!(cache.memo.borrow().is_empty());
+        assert_eq!(root.writer().ingest(&bytes[..]).unwrap().0.oid, hit);
+        assert_eq!(
+            cache.verify_checkout(&oids, false, |_| None).unwrap(),
+            [
+                ObjectVerification::Valid,
+                ObjectVerification::Missing,
+                ObjectVerification::Valid,
+            ]
+        );
     }
 
     #[test]
