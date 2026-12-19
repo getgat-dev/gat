@@ -244,8 +244,8 @@ pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
-    SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
-    sync_from_snapshot, sync_unresolved,
+    SyncOutcome, SyncPass, SyncTransfers, Validation,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,
