@@ -1119,7 +1119,7 @@ fn apply_shard_refresh_tx(
     if scope == RefreshScope::Complete
         && let Some(import) = BulkImport::plan(tx, changed.iter().map(|s| s.entries.len()).sum())?
     {
-        import.run(tx, || import_ordered(tx, changed))?;
+        import.run(tx, changed.len(), || import_ordered(tx, changed))?;
     } else {
         for removed in removed_shards {
             clear_shard_desired_tx(tx, removed.shard_id)?;

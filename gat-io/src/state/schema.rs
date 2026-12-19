@@ -233,13 +233,17 @@ impl BulkImport {
     pub(super) fn run(
         self,
         tx: &rusqlite::Transaction<'_>,
+        shards: usize,
         import: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        tx.execute_batch(
-            "DROP INDEX state_by_oid_prefix;
-             DROP INDEX state_by_desired_shard;",
-        )
-        .state_context("deferring unordered indexes during import")?;
+        tx.execute_batch("DROP INDEX state_by_oid_prefix")
+            .state_context("deferring the content index during import")?;
+        // A single shard already arrives in (shard, path) order. For a
+        // flat lock its index stays empty, saving an extra full table scan.
+        if self == Self::Replace || shards > 1 {
+            tx.execute_batch("DROP INDEX state_by_desired_shard")
+                .state_context("deferring the shard index during import")?;
+        }
         if self == Self::Replace {
             tx.execute_batch(
                 "DROP INDEX state_desired_path;
@@ -384,7 +388,7 @@ mod tests {
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Fresh));
-        let failure = BulkImport::Fresh.run(&tx, || {
+        let failure = BulkImport::Fresh.run(&tx, 2, || {
             assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
             tx.execute_batch(row)?;
@@ -396,8 +400,8 @@ mod tests {
 
         let tx = conn.transaction().unwrap();
         BulkImport::Fresh
-            .run(&tx, || {
-                assert_eq!(indexes(&tx), 2);
+            .run(&tx, 1, || {
+                assert_eq!(indexes(&tx), 3);
                 tx.execute_batch(row)?;
                 Ok(())
             })
