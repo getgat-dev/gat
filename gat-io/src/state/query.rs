@@ -9,8 +9,8 @@
 //! `matches()` remains the semantic authority. This module owns the
 //! `IN (...)` chunking, the lexical range bounds, the ordering guarantee,
 //! and whether a caller streams rows through a cursor or collects them
-//! into a `Vec` containing all matches. A path-only walk reuses these range
-//! predicates to seek past the subtrees its visitor skips ([`DesiredWalk`]).
+//! into a `Vec` containing all matches. A path-only walk can skip covered
+//! subtrees before decoding their paths ([`DesiredWalk`]).
 //!
 //! Two rules keep that split honest:
 //!
@@ -25,7 +25,15 @@
 //!   [`StateStore::desired_any`] are thin wrappers over it for
 //!   callers that need all matching rows or a mere existence answer.
 
+mod checkout;
+mod copies;
+pub(super) use checkout::CheckoutScan;
+pub use checkout::{CheckoutRow, RecoveryBlock};
+pub(crate) use copies::CopyQuery;
+pub use copies::RecoveryHints;
+
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use super::{
     Connection, DesiredRow, DesiredStateWrite, Entry, Result, StateResultExt, StateStore,
@@ -110,7 +118,7 @@ impl DesiredWalk {
 
     /// Walk the paths of a loaded `lock` in their order, passing over what
     /// `visit` skips. [`StateStore::walk_desired_paths`] is the same walk
-    /// over the store, which never reads what is skipped.
+    /// over the store. Skipped paths are never decoded.
     pub fn over_lock<E>(
         lock: &gat_core::lock::Lock,
         mut visit: impl FnMut(&GatPath) -> std::result::Result<Self, E>,
@@ -206,24 +214,26 @@ impl<'a> DesiredQuery<'a> {
     }
 }
 
-fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
+pub(super) fn include_bounds(selection: &Selection) -> impl Iterator<Item = CandidateBound<'_>> {
     let scope = selection.scope_path();
-    let includes = selection.include_globs();
-    if includes.is_empty() {
-        return DesiredQuery::in_scope(scope);
-    }
-    let qualify = |path| match scope {
+    let qualify = move |path| match scope {
         Some(scope) => Cow::Owned(join_scope(scope.as_str(), path)),
         None => Cow::Borrowed(path),
     };
-    let query =
-        DesiredQuery::from_candidate_bounds(includes.iter().map(|include| match include.bound() {
+    selection
+        .include_globs()
+        .iter()
+        .map(move |include| match include.bound() {
             GlobBound::Any => CandidateBound::Any,
             GlobBound::Exact(path) => CandidateBound::Exact(qualify(path)),
             GlobBound::Prefix(prefix) => CandidateBound::Prefix(qualify(prefix)),
-        }));
-    if matches!(query.span, DesiredSpan::All) {
-        return DesiredQuery::in_scope(scope);
+        })
+}
+
+fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
+    let query = DesiredQuery::from_candidate_bounds(include_bounds(selection));
+    if matches!(query.span, DesiredSpan::All | DesiredSpan::Empty) {
+        return DesiredQuery::in_scope(selection.scope_path());
     }
     query
 }
@@ -233,6 +243,85 @@ fn join_scope(scope: &str, rel: &str) -> String {
         scope.to_string()
     } else {
         format!("{scope}/{rel}")
+    }
+}
+
+/// A path-ordered scan needs only the next excluded interval. A seek past
+/// an outer directory also retires any nested or redundant exclusions.
+#[derive(Clone, Default)]
+pub(super) struct ExcludedRanges(VecDeque<(String, String)>);
+
+impl ExcludedRanges {
+    pub(super) fn new(selection: &Selection) -> Self {
+        let mut ranges: Vec<_> = selection
+            .excluded_subtrees()
+            .map(|directory| match selection.scope_path() {
+                Some(scope) => descendant_range(&join_scope(scope.as_str(), directory)),
+                None => descendant_range(directory),
+            })
+            .collect();
+        ranges.sort_unstable();
+        Self(ranges.into())
+    }
+
+    pub(super) fn prefixes(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(start, _)| start.as_str())
+    }
+
+    /// Compare all live names with the retirement ranges the selection
+    /// can visit. Raw bounds estimate cost only. A folded owner outside
+    /// those bounds must still participate in the spelling lookup.
+    pub(super) fn sparse_desired(
+        &self,
+        conn: &Connection,
+        selection: Option<&Selection>,
+    ) -> Result<bool> {
+        let Some(selection) = selection else {
+            return sparse_desired(conn);
+        };
+        if !conn
+            .prepare_cached("SELECT 1 FROM state WHERE desired_shard_id IS NULL LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(false);
+        }
+        // A point lookup never justifies reading the entire live set.
+        let ranges = match query_for_selection(selection).span {
+            DesiredSpan::Exact(_) | DesiredSpan::Empty => return Ok(false),
+            DesiredSpan::Union(plan) => plan.ranges,
+            span => span.into_ranges(),
+        };
+        let mut excluded = self.0.iter().peekable();
+        'range: for range in &ranges {
+            let mut lower = range.lower.as_str();
+            let upper = range.upper.as_deref();
+            while let Some((start, end)) = excluded.peek().copied() {
+                if upper.is_some_and(|upper| start.as_str() >= upper) {
+                    break;
+                }
+                if lower < start.as_str() && sparse_in_range(conn, lower, Some(start))? {
+                    return Ok(true);
+                }
+                lower = lower.max(end);
+                if upper.is_some_and(|upper| lower >= upper) {
+                    continue 'range;
+                }
+                excluded.next();
+            }
+            if sparse_in_range(conn, lower, upper)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Calls must follow binary path order, including across seeks.
+    pub(super) fn skip(&mut self, path: &str) -> Option<&str> {
+        while self.0.front().is_some_and(|(_, end)| path >= end.as_str()) {
+            self.0.pop_front();
+        }
+        let (start, end) = self.0.front()?;
+        (path >= start.as_str()).then_some(end)
     }
 }
 
@@ -274,7 +363,50 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
     DesiredSpan::Union(UnionPlan { ranges, exact })
 }
 
+impl DesiredSpan<'_> {
+    /// Disjoint path intervals for a walk that can seek past subtrees.
+    /// Appending NUL makes an exclusive upper bound for a single key.
+    fn into_ranges(self) -> Vec<LexicalRange> {
+        let exact = |path: String| LexicalRange {
+            upper: Some(format!("{path}\0")),
+            lower: path,
+        };
+        match self {
+            Self::All => vec![LexicalRange {
+                lower: String::new(),
+                upper: None,
+            }],
+            Self::Empty => Vec::new(),
+            Self::Scope(path) => {
+                let (lower, upper) = descendant_range(path.as_str());
+                vec![
+                    exact(path.as_str().to_owned()),
+                    LexicalRange {
+                        lower,
+                        upper: Some(upper),
+                    },
+                ]
+            }
+            Self::Exact(paths) => paths.into_iter().map(|s| exact(s.to_owned())).collect(),
+            Self::Union(UnionPlan {
+                mut ranges,
+                exact: paths,
+            }) => {
+                ranges.extend(paths.into_iter().map(exact));
+                ranges.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
+                ranges
+            }
+        }
+    }
+}
+
 impl LexicalRange {
+    /// NUL is forbidden in a path and sorts before every suffix.
+    fn resume_after(&mut self, path: &str) {
+        path.clone_into(&mut self.lower);
+        self.lower.push('\0');
+    }
+
     fn for_prefix(prefix: impl Into<String>) -> Self {
         let lower = prefix.into();
         let upper = lexical_prefix_upper(&lower);
@@ -284,7 +416,7 @@ impl LexicalRange {
 
 /// Exclusive upper bound for a UTF-8 prefix, or none when it is unbounded.
 /// Only trailing maximum scalars require examining an earlier character.
-fn lexical_prefix_upper(prefix: &str) -> Option<String> {
+pub(super) fn lexical_prefix_upper(prefix: &str) -> Option<String> {
     for (index, last) in prefix.char_indices().rev() {
         if let Some(next) = next_scalar(last) {
             let mut upper = String::with_capacity(index + next.len_utf8());
@@ -359,43 +491,207 @@ fn retain_uncovered_exacts(exact: &mut Vec<String>, ranges: &[LexicalRange]) {
     });
 }
 
-const DESIRED_SCOPE_SQL: &str =
-    ordered_scope_sql!("SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL");
-
-/// One bounded, keyset-paginated fetch of a [`LexicalRange`]: `path`
-/// strictly after `frontier` (or `>= lower` for the first fetch), below
-/// `upper` if bounded, at most `limit` rows. A union plan opens one such
-/// chunk at a time per range rather than folding every range into one
-/// `OR`-of-ranges clause, so a candidate set with many disjoint ranges
-/// never grows a single statement's parameter/clause count unbounded.
-fn range_chunk_sql(
-    lower: &str,
-    upper: Option<&str>,
-    frontier: Option<&str>,
-    limit: usize,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let mut sql = String::from("SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL");
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(after) = frontier {
-        sql.push_str(" AND path > ?");
-        params.push(after.to_string().into());
-    } else {
-        sql.push_str(" AND path >= ?");
-        params.push(lower.to_string().into());
-    }
-    if let Some(upper) = upper {
-        sql.push_str(" AND path < ?");
-        params.push(upper.to_string().into());
-    }
-    sql.push_str(" ORDER BY path LIMIT ?");
-    params.push((limit as i64).into());
-    (sql, params)
+/// A large removal can leave the ledger almost entirely materialized-only.
+/// Probe both sides of the shard index in increasing steps. Prefer sorting
+/// the live subset only when it is substantially smaller. The total probe
+/// cost scales with the smaller side and is constant on a clean checkout.
+pub(super) fn sparse_desired(conn: &Connection) -> Result<bool> {
+    sparse_in_range(conn, "", None)
 }
 
-/// The desired paths from a lower bound on, in order: the one statement a
-/// [`StateStore::walk_desired_paths`] seeks with.
-const DESIRED_PATHS_FROM: &str =
-    "SELECT path FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 ORDER BY path";
+// Only inspect the live shard IDs if this range contains a retired path.
+// IS also treats an entirely retired ledger (two NULLs) as a flat lock.
+const RETIRED_SCOPE_SQL: &str =
+    "SELECT (SELECT min(desired_shard_id) FROM state) IS (SELECT max(desired_shard_id) FROM state)
+     FROM state WHERE desired_shard_id IS NULL AND path >= ?1 AND path < ?2 LIMIT 1";
+
+// This probe only chooses the access path. Both statements read their own
+// snapshot, so a change between the probe and the cursor cannot omit rows.
+fn scope_plan(conn: &Connection, lower: &str, upper: &str) -> Result<ScopePlan> {
+    use rusqlite::OptionalExtension as _;
+
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record_sql_statement_prepared();
+    let Some(flat) = conn
+        .prepare_cached(RETIRED_SCOPE_SQL)?
+        .query_row((lower, upper), |row| row.get::<_, bool>(0))
+        .optional()
+        .state_context("checking scoped retirements")?
+    else {
+        return Ok(DENSE_SCOPE);
+    };
+    // The shard index covers paths, but reading each live OID through
+    // it costs another lookup. A small hole still favors a primary scan.
+    if prefer_live_index(conn, lower, Some(upper), flat)? {
+        Ok(INDEXED_SCOPE)
+    } else {
+        Ok(DENSE_SCOPE)
+    }
+}
+
+// Compare retired rows *in this range* with the cost of walking all live
+// shards. A small scope should not trigger a scan of unrelated live rows.
+fn sparse_in_range(conn: &Connection, lower: &str, upper: Option<&str>) -> Result<bool> {
+    prefer_live_index(conn, lower, upper, false)
+}
+
+// Only a single-shard scope can seek directly to the live interval.
+// Global scans and shard merges must charge for unrelated live paths too.
+fn prefer_live_index(
+    conn: &Connection,
+    lower: &str,
+    upper: Option<&str>,
+    scoped: bool,
+) -> Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record_sql_statement_prepared();
+    let mut probe = conn.prepare_cached(
+        "SELECT CASE WHEN NOT EXISTS(
+            SELECT 1 FROM state WHERE desired_shard_id IS NULL
+            AND path >= ?1 AND path < ifnull(?2, (SELECT max(path) FROM state) || char(0))
+            LIMIT 1 OFFSET ?3
+         ) THEN 0 WHEN ?5 THEN CASE WHEN NOT EXISTS(
+            SELECT 1 FROM state WHERE desired_shard_id = (SELECT min(desired_shard_id) FROM state)
+            AND path >= ?1 AND path < ?2 LIMIT 1 OFFSET ?4
+         ) THEN 1 END WHEN NOT EXISTS(
+            SELECT 1 FROM state WHERE desired_shard_id IS NOT NULL LIMIT 1 OFFSET ?4
+         ) THEN 1 END",
+    )?;
+    let mut live = 256_i64;
+    loop {
+        let retired = live.saturating_mul(4);
+        let decision: Option<bool> = probe
+            .query_row((lower, upper, retired - 1, live, scoped), |row| row.get(0))
+            .state_context("checking desired path density")?;
+        if let Some(sparse) = decision {
+            return Ok(sparse);
+        }
+        live = live.saturating_mul(2);
+    }
+}
+
+// A flat lock can lose a whole prefix or suffix at once. Equal shard
+// IDs are ordered by path, so both live endpoints take one seek each.
+// No row means the requested range should be used unchanged. A row
+// with NULL endpoints means the entire ledger is retired.
+// LIMIT 1 keeps SQLite from flattening EXISTS into a loop over every
+// retired row when the outer query rejects a multi-shard interval.
+macro_rules! live_paths_sql {
+    ($($query:expr),+ $(,)?) => {
+        concat!("WITH shards AS (
+            SELECT (SELECT min(desired_shard_id) FROM state) AS first,
+                   (SELECT max(desired_shard_id) FROM state) AS last
+            WHERE EXISTS(SELECT 1 FROM state WHERE desired_shard_id IS NULL LIMIT 1)
+        ), bounds AS (
+            SELECT first AS shard,
+                   (SELECT min(path) FROM state WHERE desired_shard_id = first) AS lo,
+                   (SELECT max(path) FROM state WHERE desired_shard_id = last) AS hi
+            FROM shards WHERE first IS last
+        ) ", $($query),+)
+    };
+}
+
+const LIVE_INTERVAL_SQL: &str = live_paths_sql!(
+    "SELECT lo, hi FROM bounds WHERE lo IS NOT NULL AND NOT EXISTS(
+         SELECT 1 FROM state WHERE desired_shard_id IS NULL AND path BETWEEN lo AND hi
+     )"
+);
+
+// The shard index orders equal shard IDs by path. Stream the first shard
+// directly and merge any others in the same snapshot. For a flat lock the
+// second seek is empty, so no live rows need sorting or buffering.
+macro_rules! sparse_sql {
+    ($columns:literal, $bounds:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM state INDEXED BY state_by_desired_shard
+             WHERE desired_shard_id = (SELECT min(desired_shard_id) FROM state) ",
+            $bounds,
+            " UNION ALL SELECT ",
+            $columns,
+            " FROM state INDEXED BY state_by_desired_shard
+              WHERE desired_shard_id > (SELECT min(desired_shard_id) FROM state) ",
+            $bounds
+        )
+    };
+}
+
+const DESIRED_SPARSE_SQL: &str = concat!(sparse_sql!("path, desired_oid", ""), " ORDER BY path");
+
+// A flat lock streams from the shard index. Otherwise a single bounded
+// primary-key page reveals whether this range even contains retirements.
+// A dense range never needs a separate planning query.
+const DESIRED_RANGE_SQL: &str = live_paths_sql!(
+    ", request(upper) AS (
+        SELECT ifnull(?2, (SELECT max(path) FROM state) || char(0))
+    )
+    SELECT path, desired_oid FROM state WHERE desired_shard_id = (SELECT shard FROM bounds)
+       AND path >= ?1 AND path < (SELECT upper FROM request)
+    UNION ALL SELECT path, desired_oid FROM state
+       WHERE path >= (SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM bounds))
+       AND path < (SELECT upper FROM request)
+    ORDER BY path LIMIT ?3"
+);
+
+const DENSE_RANGE_SQL: &str = "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL
+       AND path >= ?1 AND path < ifnull(?2, (SELECT max(path) FROM state) || char(0))
+     ORDER BY path LIMIT ?3";
+
+// The exact path and its descendants are disjoint. The ordered cursor and
+// the count share a plan, but only the cursor needs to load object IDs.
+struct ScopePlan {
+    rows: &'static str,
+    count: &'static str,
+}
+
+macro_rules! scope_sql {
+    (dense, $columns:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            " FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 AND path < ?2",
+            scope_sql!(exact, $columns)
+        )
+    };
+    (indexed, $columns:literal) => {
+        concat!(
+            sparse_sql!($columns, "AND path >= ?1 AND path < ?2"),
+            scope_sql!(exact, $columns)
+        )
+    };
+    (exact, $columns:literal) => {
+        concat!(
+            " UNION ALL SELECT ",
+            $columns,
+            " FROM state WHERE path = ?3 AND desired_oid IS NOT NULL"
+        )
+    };
+}
+
+const DENSE_SCOPE: ScopePlan = ScopePlan {
+    rows: concat!(scope_sql!(dense, "path, desired_oid"), " ORDER BY path"),
+    count: concat!("SELECT count(*) FROM (", scope_sql!(dense, "path"), ")"),
+};
+
+const INDEXED_SCOPE: ScopePlan = ScopePlan {
+    rows: concat!(scope_sql!(indexed, "path, desired_oid"), " ORDER BY path"),
+    count: concat!("SELECT count(*) FROM (", scope_sql!(indexed, "path"), ")"),
+};
+
+/// A path-only walk can use the covering shard index for a flat lock.
+/// Otherwise seek by primary key so skipping a subtree never sorts or
+/// buffers the rows under it. Only one branch has a non-NULL seek key.
+const DESIRED_PATHS_FROM: &str = live_paths_sql!(
+    "SELECT path FROM state WHERE desired_shard_id = (SELECT shard FROM bounds) AND path >= ?1
+     UNION ALL SELECT path FROM state WHERE desired_oid IS NOT NULL
+         AND path >= (SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM bounds))
+     ORDER BY path"
+);
+
+const MULTIPLE_LIVE_SHARDS: &str = live_paths_sql!("SELECT 1 FROM shards WHERE first IS NOT last");
+const SPARSE_PATHS: &str = "SELECT path FROM state INDEXED BY state_by_desired_shard
+     WHERE desired_shard_id IS NOT NULL AND path >= ?1 ORDER BY path";
 
 /// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`, ordered
 /// so the concatenation of chunks over a globally sorted path list stays
@@ -414,12 +710,12 @@ fn exact_chunk_sql(chunk_len: usize) -> String {
 /// time and already residual-filtered; nothing beyond one chunk of an
 /// exact lookup is ever held in memory, so a full traversal streams
 /// rather than materializing a `Vec<Entry>`/[`gat_core::lock::Lock`] first.
-pub struct DesiredRows<'a> {
-    source: RowSource<'a>,
+pub struct DesiredRows<'a, 'conn> {
+    source: RowSource<'a, 'conn>,
     residual: Option<&'a Selection>,
 }
 
-enum RowSource<'a> {
+enum RowSource<'a, 'conn> {
     Empty,
     /// A single prepared statement's live result set (`All`/`Scope`).
     Range(rusqlite::Rows<'a>),
@@ -431,10 +727,10 @@ enum RowSource<'a> {
     Exact(ExactCursor<'a, &'a str>),
     /// A [`DesiredSpan::Union`]'s coalesced ranges and exact chunks,
     /// merged across multiple bounded statements (see [`UnionCursor`]).
-    Union(Box<UnionCursor<'a>>),
+    Union(Box<UnionCursor<'a, 'conn>>),
 }
 
-impl<'a> RowSource<'a> {
+impl<'a> RowSource<'a, '_> {
     fn range(
         statement: &'a mut rusqlite::Statement<'_>,
         params: impl rusqlite::Params,
@@ -508,91 +804,173 @@ fn decode_page(mut rows: rusqlite::Rows<'_>) -> Result<Vec<DesiredRow>> {
 /// Page size for one bounded fetch of a union plan's range stream --
 /// deliberately independent of [`sql_chunk_size`]'s bind-variable
 /// transport budget. A range fetch always binds a small, fixed number
-/// of parameters (lower/upper/frontier plus the limit) no
+/// of parameters (lower and upper bounds plus the limit) no
 /// matter how many rows `LIMIT` returns, so the bind budget gives no
 /// reason to buffer tens of thousands of rows per page; this is purely
 /// a memory/laziness knob bounding how much of the *current* range
 /// [`RangeStream::fill`] may hold before the caller (or the union
 /// cursor's other stream) is given a chance to run.
-const RANGE_STREAM_PAGE_ROWS: usize = 512;
+pub(super) const RANGE_STREAM_PAGE_ROWS: usize = 512;
 
-/// The range half of a [`DesiredSpan::Union`] plan: [`span_from_bounds`]
-/// has already sorted and coalesced `ranges` into a globally ordered,
-/// disjoint sequence, so walking them in order and keyset-paginating
-/// only the *current* range yields a globally `path`-ordered stream
-/// without ever holding more than one range's current page in memory.
-struct RangeStream<'a> {
-    conn: &'a Connection,
-    ranges: Vec<LexicalRange>,
-    range_idx: usize,
-    /// The last path yielded from the current range (`ranges[range_idx]`),
-    /// so the next fetch resumes strictly after it. Reset to `None` when
-    /// moving to a new range, so that range's first fetch uses its
-    /// `lower` bound inclusively.
-    frontier: Option<GatPath>,
-    buffer: std::vec::IntoIter<DesiredRow>,
+/// Page dense ranges independently. If a probe finds a sparse range, keep
+/// the ordered live cursor open across all remaining ranges. The statement
+/// belongs to the enclosing read so its rows can borrow it until that read ends.
+#[derive(Default)]
+enum RangeAccess<'stmt, 'conn> {
+    Paged {
+        sparse: &'stmt mut Option<rusqlite::CachedStatement<'conn>>,
+        filter_retired: bool,
+    },
+    Live(rusqlite::Rows<'stmt>),
+    #[default]
+    Done,
 }
 
-impl RangeStream<'_> {
+struct RangeStream<'stmt, 'conn> {
+    conn: &'conn Connection,
+    ranges: VecDeque<LexicalRange>,
+    buffer: VecDeque<DesiredRow>,
+    access: RangeAccess<'stmt, 'conn>,
+}
+
+impl<'stmt, 'conn> RangeStream<'stmt, 'conn> {
     fn lower_bound(&self) -> Option<&str> {
         self.buffer
-            .as_slice()
-            .first()
+            .front()
             .map(|row| row.path.as_str())
-            .or_else(|| {
-                self.ranges
-                    .get(self.range_idx)
-                    .map(|range| range.lower.as_str())
-            })
+            .or_else(|| self.ranges.front().map(|range| range.lower.as_str()))
     }
 
     fn fill(&mut self) -> Result<()> {
-        let range = &self.ranges[self.range_idx];
-        let (sql, params) = range_chunk_sql(
-            &range.lower,
-            range.upper.as_deref(),
-            self.frontier.as_ref().map(GatPath::as_str),
-            RANGE_STREAM_PAGE_ROWS,
-        );
+        self.access = match std::mem::take(&mut self.access) {
+            RangeAccess::Paged {
+                sparse,
+                filter_retired,
+            } => self.seek(sparse, filter_retired)?,
+            RangeAccess::Live(mut rows) => {
+                self.merge(&mut rows)?;
+                RangeAccess::Live(rows)
+            }
+            RangeAccess::Done => {
+                self.ranges.clear();
+                return Ok(());
+            }
+        };
+        Ok(())
+    }
+
+    /// The remaining ranges are ordered and disjoint. Only decode live
+    /// entries inside them, leaving points in the gaps to the exact cursor.
+    fn merge(&mut self, rows: &mut rusqlite::Rows<'_>) -> Result<()> {
+        while self.buffer.len() < RANGE_STREAM_PAGE_ROWS {
+            let Some(row) = rows.next().state_context("reading live shards")? else {
+                self.ranges.clear();
+                break;
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            test_support::record_candidate_row_visited();
+            let path = super::text_column(row, 0).state_context("reading live path")?;
+            while self
+                .ranges
+                .front()
+                .and_then(|range| range.upper.as_deref())
+                .is_some_and(|end| path >= end)
+            {
+                self.ranges.pop_front();
+            }
+            let Some(range) = self.ranges.front() else {
+                break;
+            };
+            if path >= range.lower.as_str() {
+                self.buffer.push_back(decode_desired_row(row)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn seek(
+        &mut self,
+        sparse: &'stmt mut Option<rusqlite::CachedStatement<'conn>>,
+        mut filter_retired: bool,
+    ) -> Result<RangeAccess<'stmt, 'conn>> {
+        let range = &mut self.ranges[0];
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_sql_statement_prepared();
         let mut stmt = self
             .conn
-            .prepare_cached(&sql)
+            .prepare_cached(if filter_retired {
+                DENSE_RANGE_SQL
+            } else {
+                DESIRED_RANGE_SQL
+            })
             .state_context("preparing desired-state union range cursor")?;
-        let rows = stmt
-            .query(params_from_iter(params.iter()))
+        let mut rows = stmt
+            .query((&range.lower, &range.upper, RANGE_STREAM_PAGE_ROWS as i64))
             .state_context("querying desired-state union range rows")?;
-        let decoded = decode_page(rows)?;
-        // A short page proves exhaustion. Only a full page needs a
-        // continuation key and another query against this range.
-        if decoded.len() == RANGE_STREAM_PAGE_ROWS {
-            self.frontier = Some(decoded[RANGE_STREAM_PAGE_ROWS - 1].path.clone());
-        } else {
-            self.range_idx += 1;
-            self.frontier = None;
+        while let Some(row) = rows.next().state_context("reading desired range")? {
+            #[cfg(any(test, feature = "test-support"))]
+            test_support::record_candidate_row_visited();
+            if row.get_ref(1)?.data_type() == rusqlite::types::Type::Null {
+                // Retry only the unconsumed suffix. The buffered prefix
+                // remains available even if the caller stops on this page.
+                if let Some(last) = self.buffer.back() {
+                    range.resume_after(last.path.as_str());
+                }
+                if sparse_in_range(self.conn, &range.lower, range.upper.as_deref())? {
+                    #[cfg(any(test, feature = "test-support"))]
+                    test_support::record_sql_statement_prepared();
+                    let statement = self
+                        .conn
+                        .prepare_cached(DESIRED_SPARSE_SQL)
+                        .state_context("preparing live shards")?;
+                    let rows = sparse
+                        .insert(statement)
+                        .query([])
+                        .state_context("opening live shards")?;
+                    return Ok(RangeAccess::Live(rows));
+                }
+                return Ok(RangeAccess::Paged {
+                    sparse,
+                    filter_retired: true,
+                });
+            }
+            self.buffer.push_back(decode_desired_row(row)?);
         }
-        self.buffer = decoded.into_iter();
-        Ok(())
+        if self.buffer.len() == RANGE_STREAM_PAGE_ROWS {
+            range.resume_after(self.buffer[RANGE_STREAM_PAGE_ROWS - 1].path.as_str());
+        } else {
+            self.ranges.pop_front();
+            filter_retired = false;
+        }
+        Ok(RangeAccess::Paged {
+            sparse,
+            filter_retired,
+        })
     }
 }
 
 /// Merges disjoint range and exact results in path order. A stream's lower
 /// bound lets the cursor yield a buffered row without fetching from a
 /// stream that can only contain later paths.
-pub(crate) struct UnionCursor<'a> {
-    ranges: RangeStream<'a>,
-    exact: ExactCursor<'a, String>,
+struct UnionCursor<'stmt, 'conn> {
+    ranges: RangeStream<'stmt, 'conn>,
+    exact: ExactCursor<'conn, String>,
 }
 
-impl<'a> UnionCursor<'a> {
-    fn open(conn: &'a Connection, plan: UnionPlan) -> Self {
+impl<'stmt, 'conn> UnionCursor<'stmt, 'conn> {
+    fn open(
+        conn: &'conn Connection,
+        plan: UnionPlan,
+        sparse: &'stmt mut Option<rusqlite::CachedStatement<'conn>>,
+    ) -> Self {
         let ranges = RangeStream {
             conn,
-            ranges: plan.ranges,
-            range_idx: 0,
-            frontier: None,
-            buffer: Vec::new().into_iter(),
+            ranges: plan.ranges.into(),
+            buffer: VecDeque::new(),
+            access: RangeAccess::Paged {
+                sparse,
+                filter_retired: false,
+            },
         };
         let exact = ExactCursor::new(conn, plan.exact);
         Self { ranges, exact }
@@ -608,7 +986,7 @@ impl<'a> UnionCursor<'a> {
                 .lower_bound()
                 .is_some_and(|range| exact.is_none_or(|key| range <= key))
             {
-                if let Some(row) = self.ranges.buffer.next() {
+                if let Some(row) = self.ranges.buffer.pop_front() {
                     return Ok(Some(row));
                 }
                 self.ranges.fill()?;
@@ -624,7 +1002,7 @@ impl<'a> UnionCursor<'a> {
     }
 }
 
-impl DesiredRows<'_> {
+impl DesiredRows<'_, '_> {
     /// Decode and return the next selected desired row in `path` order, or
     /// `None` once the cursor is exhausted. Rows the residual
     /// [`Selection`] rejects are skipped here rather than being handed to
@@ -679,7 +1057,7 @@ impl DesiredRows<'_> {
 pub(super) fn with_desired_rows_on<T, E>(
     conn: &Connection,
     query: DesiredQuery<'_>,
-    f: impl FnOnce(DesiredRows<'_>) -> std::result::Result<T, E>,
+    f: impl FnOnce(DesiredRows<'_, '_>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E>
 where
     E: From<StateStoreError>,
@@ -692,21 +1070,50 @@ where
         conn.prepare_cached(sql)
             .state_context("preparing desired-state cursor")
     };
+    let prepare_scope = |lower: &str, upper: &str| prepare(scope_plan(conn, lower, upper)?.rows);
     let mut statement;
+    let mut sparse = None;
+    let (mut probe, mut interval);
     let source = match query.span {
         DesiredSpan::Empty => RowSource::Empty,
         DesiredSpan::Exact(paths) => RowSource::Exact(ExactCursor::new(conn, paths)),
-        DesiredSpan::Union(plan) => RowSource::Union(Box::new(UnionCursor::open(conn, plan))),
+        DesiredSpan::Union(ref plan)
+            if let [range] = plan.ranges.as_slice()
+                && let Some(upper) = range.upper.as_deref()
+                && plan.exact.is_empty() =>
+        {
+            statement = prepare_scope(&range.lower, upper)?;
+            RowSource::range(&mut statement, (&range.lower, upper, None::<&str>))?
+        }
+        DesiredSpan::Union(plan) => {
+            RowSource::Union(Box::new(UnionCursor::open(conn, plan, &mut sparse)))
+        }
         DesiredSpan::All => {
-            statement = prepare(
-                "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path",
-            )?;
-            RowSource::range(&mut statement, [])?
+            // Hold the probe row until the cursor closes. This pins the
+            // same snapshot for bounds and data even outside a transaction.
+            probe = prepare(LIVE_INTERVAL_SQL)?;
+            interval = probe.query([]).state_context("checking live interval")?;
+            if let Some(bounds) = interval.next().state_context("reading live interval")? {
+                let lo = super::text_column(bounds, 0).state_context("reading first live path")?;
+                let hi = super::text_column(bounds, 1).state_context("reading last live path")?;
+                statement = prepare(
+                    "SELECT path, desired_oid FROM state WHERE path BETWEEN ?1 AND ?2
+                     AND desired_oid IS NOT NULL ORDER BY path",
+                )?;
+                RowSource::range(&mut statement, (lo, hi))?
+            } else {
+                statement = prepare(if sparse_desired(conn)? {
+                    DESIRED_SPARSE_SQL
+                } else {
+                    "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path"
+                })?;
+                RowSource::range(&mut statement, [])?
+            }
         }
         DesiredSpan::Scope(scope) => {
             let (lower, upper) = descendant_range(scope.as_str());
-            statement = prepare(DESIRED_SCOPE_SQL)?;
-            RowSource::range(&mut statement, (scope.as_str(), lower, upper))?
+            statement = prepare_scope(&lower, &upper)?;
+            RowSource::range(&mut statement, (lower, upper, scope.as_str()))?
         }
     };
     f(DesiredRows {
@@ -748,15 +1155,12 @@ fn count_scope_rows(conn: &Connection, scope: Option<&GatPath>) -> Result<u64> {
     };
     if let Some(scope) = scope {
         let (lower, upper) = descendant_range(scope.as_str());
-        conn.query_row(
-            "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL
-             AND (path = ?1 OR (path >= ?2 AND path < ?3))",
-            (scope.as_str(), lower, upper),
-            decode,
-        )
+        let sql = scope_plan(conn, &lower, &upper)?.count;
+        conn.prepare_cached(sql)?
+            .query_row((lower, upper, scope.as_str()), decode)
     } else {
         conn.query_row(
-            "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL",
+            "SELECT COUNT(*) FROM state WHERE desired_shard_id IS NOT NULL",
             [],
             decode,
         )
@@ -787,8 +1191,8 @@ pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Re
 }
 
 impl StateStore {
-    /// Walk the desired paths in lexical order, seeking past each subtree
-    /// `visit` skips instead of reading its rows.
+    /// Walk desired paths in lexical order. Skip covered subtrees by seeking
+    /// or, on a sparse sharded ledger, by advancing the ordered live keys.
     /// One read transaction keeps every seek on a coherent snapshot.
     /// The callback must not write through this store or open another transaction.
     /// Callback failures stop the walk and release the snapshot.
@@ -805,22 +1209,38 @@ impl StateStore {
             .state_context("opening desired-path walk snapshot")
             .map_err(E::from)?;
         {
-            // One statement serves every seek; only its lower bound moves.
+            // A sparse multi-shard checkout sorts only live keys, once.
+            // Reopening that cursor on a skip would repeat the entire sort.
+            let sparse = snapshot
+                .prepare_cached(MULTIPLE_LIVE_SHARDS)
+                .and_then(|mut probe| probe.exists([]))
+                .state_context("checking live shards")?
+                && sparse_desired(&snapshot)?;
             let mut statement = snapshot
-                .prepare_cached(DESIRED_PATHS_FROM)
+                .prepare_cached(if sparse {
+                    SPARSE_PATHS
+                } else {
+                    DESIRED_PATHS_FROM
+                })
                 .state_context("preparing desired-path walk")
                 .map_err(E::from)?;
             let mut lower = String::new();
             'seek: loop {
-                let rows = statement
+                let mut rows = statement
                     .query([lower.as_str()])
                     .state_context("seeking in desired-path walk")
                     .map_err(E::from)?;
-                let mut paths = super::DesiredPaths { rows };
-                while let Some(path) = paths.next().map_err(E::from)? {
+                while let Some(row) = rows.next().state_context("reading desired path")? {
+                    let raw = super::text_column(row, 0).state_context("reading desired path")?;
+                    if sparse && raw < lower.as_str() {
+                        continue;
+                    }
+                    let path = super::decode_path(raw.to_owned(), "desired-state row")?;
                     if let Some(directory) = visit(&path)?.skipped_ancestor(&path) {
                         lower = descendant_range(directory.as_str()).1;
-                        continue 'seek;
+                        if !sparse {
+                            continue 'seek;
+                        }
                     }
                 }
                 break;
@@ -839,7 +1259,7 @@ impl StateStore {
     pub fn with_desired_rows<T, E>(
         &self,
         query: DesiredQuery<'_>,
-        f: impl FnOnce(DesiredRows<'_>) -> std::result::Result<T, E>,
+        f: impl FnOnce(DesiredRows<'_, '_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
     where
         E: From<StateStoreError>,
@@ -870,13 +1290,6 @@ impl StateStore {
 
 impl DesiredStateWrite<'_> {
     /// The transaction-scoped counterpart of
-    /// [`StateStore::desired_rows`]: same query model, same access
-    /// plans, but reading this transaction's uncommitted view.
-    pub fn desired_rows(&self, query: DesiredQuery<'_>) -> Result<Vec<Entry>> {
-        desired_rows_on(&self.tx, query)
-    }
-
-    /// The transaction-scoped counterpart of
     /// [`StateStore::with_desired_rows`]: streams this
     /// transaction's uncommitted view through `f` without collecting a
     /// `Vec` first. Used by flat-shape streaming publication
@@ -886,7 +1299,7 @@ impl DesiredStateWrite<'_> {
     pub(crate) fn with_desired_rows<T, E>(
         &self,
         query: DesiredQuery<'_>,
-        f: impl FnOnce(DesiredRows<'_>) -> std::result::Result<T, E>,
+        f: impl FnOnce(DesiredRows<'_, '_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
     where
         E: From<StateStoreError>,
@@ -1353,6 +1766,18 @@ mod tests {
 
         // The file `data` is no descendant of the directory `data`.
         assert_eq!(visited, ["a", "data", "data/00000", "data0", "z"]);
+        // A path-only walk also skips retired rows inside SQLite, even
+        // when they lie between two live keys.
+        let mut stmt = store.conn.prepare(DESIRED_PATHS_FROM).unwrap();
+        let names = stmt
+            .query_map(["data0"], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(names, ["data0", "z"]);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 1000, "{steps} steps for two live paths");
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
         assert!(
             after.3 - before.3 < 100,
             "the walk must seek past both large trees, not read and filter them"
@@ -1368,8 +1793,69 @@ mod tests {
             .collect();
         assert!(
             plan.iter()
-                .any(|line| line.contains("SEARCH") && line.contains("state_desired_path")),
+                .any(|line| line.contains("SEARCH") && line.contains("PRIMARY KEY")),
             "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_shards_share_one_ordered_scan_across_ranges_and_skips() {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+
+        let (_tmp, store) = store_with(&[
+            "aaa",
+            "cat/first",
+            "cat/last",
+            "data/z",
+            "gap",
+            "omit",
+            "zzz/tail",
+        ]);
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO state(path, materialized_oid) VALUES ('cat/gone', zeroblob(32));
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+             INSERT INTO state(path, desired_oid, desired_shard_id)
+             SELECT printf('data/%05d', i), zeroblob(32), printf('%02x', i % 256) FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<39999)
+             INSERT INTO state(path, materialized_oid)
+             SELECT printf('data/old-%05d', i), zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        let status = |sql, kind| store.conn.prepare_cached(sql).unwrap().get_status(kind);
+        let selected = selection(
+            None,
+            &["cat/**", "data/**", "aaa", "gap", "zzz/**"],
+            &["data/00001"],
+        );
+        let rows = store
+            .desired_rows(DesiredQuery::for_selection(&selected))
+            .unwrap();
+        assert_eq!(rows.len(), 2054);
+        assert_eq!(rows[0].path, gp("aaa"));
+        assert_eq!(rows[1].path, gp("cat/first"));
+        assert_eq!(rows[2].path, gp("cat/last"));
+        assert_eq!(rows[3].path, gp("data/00000"));
+        assert_eq!(rows[4].path, gp("data/00002"));
+        assert_eq!(rows[2051].path, gp("data/z"));
+        assert_eq!(rows[2052].path, gp("gap"));
+        assert_eq!(rows.last().unwrap().path, gp("zzz/tail"));
+        assert!(rows.windows(2).all(|pair| pair[0].path < pair[1].path));
+        let steps = status(DESIRED_RANGE_SQL, VmStep) + status(DENSE_RANGE_SQL, VmStep);
+        assert!(steps < 40_000, "{steps} steps paging through retired paths");
+        assert_eq!(status(DESIRED_SPARSE_SQL, Sort), 1);
+        assert_eq!(
+            walk_skipping(&store, &["cat", "data"]),
+            ["aaa", "cat/first", "data/00000", "gap", "omit", "zzz/tail"]
+        );
+        assert_eq!(status(SPARSE_PATHS, Sort), 1);
+        assert_eq!(walk_skipping(&store, &[]).len(), 2056);
+        assert_eq!(status(SPARSE_PATHS, Sort), 2);
+        let steps = status(DESIRED_PATHS_FROM, VmStep);
+        assert!(
+            steps < 40_000,
+            "{steps} steps seeking through retired paths"
         );
     }
 
@@ -1393,39 +1879,287 @@ mod tests {
              SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;",
             )
             .unwrap();
-        let mut stmt = store.conn.prepare(DESIRED_SCOPE_SQL).unwrap();
+        // A retirement outside the scope must not impose a shard merge
+        // on all 10,000 rows or a linear probe before returning the first.
+        store
+            .conn
+            .execute(
+                "INSERT INTO state(path, materialized_oid) VALUES ('outside', zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        let mut probe = store.conn.prepare(RETIRED_SCOPE_SQL).unwrap();
+        assert!(!probe.exists(("data/", "data0")).unwrap());
+        assert!(probe.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+        let plan = scope_plan(&store.conn, "data/", "data0").unwrap();
+        assert_eq!(plan.rows, DENSE_SCOPE.rows);
+        let mut stmt = store.conn.prepare(plan.rows).unwrap();
         let first: String = stmt
-            .query_row(("data", "data/", "data0"), |row| row.get(0))
+            .query_row(("data/", "data0", "data"), |row| row.get(0))
             .unwrap();
         assert_eq!(first, "data/00000");
         assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
         assert!(stmt.get_status(rusqlite::StatementStatus::VmStep) < 1000);
     }
 
+    fn scoped_query_steps(store: &StateStore, sql: &str) -> i32 {
+        let mut stmt = store.conn.prepare(sql).unwrap();
+        {
+            let mut rows = if sql == DESIRED_RANGE_SQL {
+                stmt.query(("data/", "data0", RANGE_STREAM_PAGE_ROWS as i64))
+            } else {
+                stmt.query(("data/", "data0", "data"))
+            }
+            .unwrap();
+            while rows.next().unwrap().is_some() {}
+        }
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    }
+
+    #[test]
+    fn scoped_reads_seek_past_retired_prefixes_and_suffixes_in_one_statement() {
+        let (_tmp, store) = store_with(&["data/m", "data/more", "data/n"]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO state(path, materialized_oid)
+             SELECT printf('data/a%05d', i), zeroblob(32) FROM n UNION ALL
+             SELECT printf('data/z%05d', i), zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        let scope = gp("data");
+        let selected = selection(None, &["data/**"], &[]);
+        for expected in [vec!["data/m", "data/more", "data/n"], vec![]] {
+            for query in [
+                DesiredQuery::scope(&scope),
+                DesiredQuery::for_selection(&selected),
+            ] {
+                assert_eq!(paths(store.desired_rows(query).unwrap()), expected);
+            }
+            assert_eq!(
+                store.desired_count(DesiredQuery::scope(&scope)).unwrap(),
+                expected.len() as u64
+            );
+            let plan = scope_plan(&store.conn, "data/", "data0").unwrap();
+            for sql in [plan.rows, DESIRED_RANGE_SQL, plan.count] {
+                let steps = scoped_query_steps(&store, sql);
+                assert!(steps < 1000, "{steps} steps for {sql}");
+            }
+            store
+                .conn
+                .execute("DELETE FROM state WHERE desired_oid IS NOT NULL", [])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_few_retirements_keep_a_dense_flat_scope_on_the_primary_cursor() {
+        let (_tmp, store) = store_with(&["outside"]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4095)
+             INSERT INTO state(path, desired_oid, desired_shard_id)
+             SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;
+             INSERT INTO state(path, materialized_oid) VALUES ('data/00000.old', zeroblob(32));",
+            )
+            .unwrap();
+        let selection = gp("data");
+        for retired in [1, 1024] {
+            if retired > 1 {
+                store
+                    .conn
+                    .execute_batch(
+                        "UPDATE state SET materialized_oid=desired_oid, desired_oid=NULL,
+                     desired_shard_id=NULL WHERE path >= 'data/00001' AND path < 'data/01024';",
+                    )
+                    .unwrap();
+            }
+            let plan = scope_plan(&store.conn, "data/", "data0").unwrap();
+            assert_eq!(plan.rows, DENSE_SCOPE.rows);
+            assert_eq!(
+                store
+                    .desired_count(DesiredQuery::scope(&selection))
+                    .unwrap(),
+                4097 - retired
+            );
+        }
+    }
+
+    #[test]
+    fn a_scope_inside_a_retired_gap_in_a_flat_lock_only_needs_index_seeks() {
+        let (_tmp, store) = store_with(&["before", "end"]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO state(path, materialized_oid)
+             SELECT printf('data/%05d', i), zeroblob(32) FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO state(path, desired_oid, desired_shard_id)
+             SELECT printf('elsewhere/%05d', i), zeroblob(32), 'gat.lock' FROM n;",
+            )
+            .unwrap();
+        let scope = gp("data");
+        let include = selection(None, &["data/**"], &[]);
+        for query in [
+            DesiredQuery::scope(&scope),
+            DesiredQuery::for_selection(&include),
+        ] {
+            assert!(store.desired_rows(query).unwrap().is_empty());
+        }
+        assert_eq!(store.desired_count(DesiredQuery::scope(&scope)).unwrap(), 0);
+        let plan = scope_plan(&store.conn, "data/", "data0").unwrap();
+        for sql in [plan.rows, plan.count] {
+            let steps = scoped_query_steps(&store, sql);
+            assert!(steps < 1000, "{steps} steps for {sql}");
+        }
+    }
+
+    #[test]
+    fn scoped_reads_skip_retired_gaps_and_merge_interleaved_shards() {
+        let (_tmp, store) = store_with(&["data", "data/a", "data/c", "data/z", "other/z"]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+                 INSERT INTO state(path, materialized_oid)
+                 SELECT printf('data/b%05d', i), zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        let selected = selection(None, &["data/**"], &[]);
+        let scope = gp("data");
+        for sharded in [false, true] {
+            if sharded {
+                store.conn.execute(
+                    "UPDATE state SET desired_shard_id = substr(path, -1) WHERE desired_oid IS NOT NULL",
+                    [],
+                ).unwrap();
+            }
+            let mut probe = store.conn.prepare(RETIRED_SCOPE_SQL).unwrap();
+            assert!(probe.exists(("data/", "data0")).unwrap());
+            let steps = probe.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 1000, "{steps} probe steps, sharded={sharded}");
+            assert_eq!(
+                scope_plan(&store.conn, "data/", "data0").unwrap().rows,
+                INDEXED_SCOPE.rows
+            );
+            assert_eq!(
+                scope_plan(&store.conn, "data/c", "data0").unwrap().rows,
+                DENSE_SCOPE.rows
+            );
+            assert_eq!(
+                paths(store.desired_rows(DesiredQuery::scope(&scope)).unwrap()),
+                ["data", "data/a", "data/c", "data/z"]
+            );
+            assert_eq!(store.desired_count(DesiredQuery::scope(&scope)).unwrap(), 4);
+            assert_eq!(
+                paths(
+                    store
+                        .desired_rows(DesiredQuery::for_selection(&selected))
+                        .unwrap()
+                ),
+                ["data/a", "data/c", "data/z"]
+            );
+            for other in ["zzz/**", "zzz.txt"] {
+                let pair = selection(None, &["data/**", other], &[]);
+                assert_eq!(
+                    paths(
+                        store
+                            .desired_rows(DesiredQuery::for_selection(&pair))
+                            .unwrap()
+                    ),
+                    ["data/a", "data/c", "data/z"]
+                );
+            }
+            for sql in [INDEXED_SCOPE.rows, INDEXED_SCOPE.count, DESIRED_RANGE_SQL] {
+                let steps = scoped_query_steps(&store, sql);
+                // The sharded range may probe one retired page. Even a
+                // single step per retired row would exceed this budget.
+                let budget = if sharded && sql == DESIRED_RANGE_SQL {
+                    16 * i32::try_from(RANGE_STREAM_PAGE_ROWS).unwrap()
+                } else {
+                    1000
+                };
+                assert!(
+                    steps < budget,
+                    "{steps} steps, sharded={sharded}, sql={sql}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn dirty_pages_seek_past_the_exact_key_and_skipped_siblings() {
         let (_tmp, mut store) = store_with(&["a", "data.bin", "data/a", "data/b", "data0", "z"]);
         store.upsert_many(&[entry("data", 1)]).unwrap();
-        let scope = gp("data");
-        for (after, expected) in [
-            (None, Some("data")),
-            (Some("a"), Some("data")),
-            (Some("data"), Some("data/a")),
-            (Some("data.bin"), Some("data/a")),
-            (Some("data/a"), Some("data/b")),
-            (Some("data/b"), None),
-            (Some("z"), None),
-        ] {
-            let rows = store
-                .dirty_rows_in_scope_after(Some(&scope), after.map(gp).as_ref(), 1)
+        let selected = selection(Some("data"), &[], &[]);
+        let mut paths = Vec::new();
+        store
+            .visit_dirty_pages(
+                &selected,
+                std::num::NonZeroUsize::MIN,
+                |rows| -> Result<()> {
+                    assert_eq!(rows.len(), 1);
+                    paths.push(rows.into_iter().next().unwrap().path);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(paths, ["data", "data/a", "data/b"].map(gp));
+    }
+
+    #[test]
+    fn trusted_and_preview_pages_agree_on_overlapping_scoped_includes() {
+        let (_tmp, mut store) = store_with(&[]);
+        let entries = [
+            "data",
+            "data/a",
+            "data/a.bin",
+            "data/a/n",
+            "data/a0",
+            "data/b/1",
+            "data/b/2",
+            "data/b/ignored/file",
+            "data/b/skip",
+            "elsewhere/a",
+        ]
+        .map(|path| entry(path, 1));
+        store.upsert_many(&entries).unwrap();
+        let selected = selection(
+            Some("data"),
+            &["b/**", "a/n", "b/1", "a", "a/**"],
+            &["b/skip", "b/ignored/**"],
+        );
+        let expected = ["data/a", "data/a/n", "data/b/1", "data/b/2"].map(gp);
+        let visited = candidate_rows_visited_delta(|| {
+            let mut dirty = Vec::new();
+            store
+                .visit_dirty_pages(
+                    &selected,
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    |rows| -> Result<()> {
+                        assert_eq!(rows.len(), 2);
+                        dirty.extend(rows.into_iter().map(|row| row.path));
+                        Ok(())
+                    },
+                )
                 .unwrap();
-            assert!(rows.len() <= 1);
-            assert_eq!(
-                rows.first().map(|row| row.path.as_str()),
-                expected,
-                "{after:?}"
-            );
-        }
+            assert_eq!(dirty, expected);
+            let mut prior = Vec::new();
+            store
+                .with_materialized_rows(&selected, |mut rows| -> Result<()> {
+                    while let Some(row) = rows.next()? {
+                        prior.push(row.path().clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(prior, expected);
+        });
+        // Both readers see the four matches and two excluded names.
+        assert_eq!(visited, 12);
     }
 
     #[test]
@@ -1501,6 +2235,31 @@ mod tests {
             paths(store.desired_rows(query).unwrap()),
             vec!["data/a.bin"]
         );
+    }
+
+    #[test]
+    fn an_unbounded_last_range_includes_the_last_key_across_pages() {
+        let last = '\u{10ffff}';
+        let mut keys = vec!["a".to_owned()];
+        keys.extend((0..=RANGE_STREAM_PAGE_ROWS).map(|i| format!("{last}/{i:04}")));
+        let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+        let (_tmp, store) = store_with(&refs);
+        for retired in [false, true] {
+            if retired {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO state(path, materialized_oid) VALUES ('old', zeroblob(32))",
+                        [],
+                    )
+                    .unwrap();
+            }
+            let query = DesiredQuery::from_candidate_bounds([
+                CandidateBound::exact("a"),
+                CandidateBound::prefix("\u{10ffff}"),
+            ]);
+            assert_eq!(paths(store.desired_rows(query).unwrap()), keys);
+        }
     }
 
     #[test]
@@ -1869,6 +2628,40 @@ mod tests {
     }
 
     #[test]
+    fn checkout_seeks_over_excluded_descendants_preserving_the_directory_name() {
+        let (_tmp, store) = store_with(&[
+            "a/drop",
+            "a/drop/.hidden",
+            "a/drop/one",
+            "a/drop/sub/two",
+            "a/drop0",
+            "a/keep",
+            "a/x/ignored",
+            "a/x/keep",
+            "b/drop/one",
+        ]);
+        let selection = selection(
+            Some("a"),
+            &["d*", "drop/**", "x/**", "keep"],
+            &["drop/sub/**", "drop/**", "x/i*", "drop/**"],
+        );
+        let mut paths = Vec::new();
+        let visited = candidate_rows_visited_delta(|| {
+            store
+                .visit_checkout(&selection, |row| -> Result<()> {
+                    let CheckoutRow::Desired { entry, .. } = row else {
+                        unreachable!()
+                    };
+                    paths.push(entry.path);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(paths, ["a/drop", "a/drop0", "a/keep", "a/x/keep"].map(gp));
+        assert_eq!(visited, 6);
+    }
+
+    #[test]
     fn selection_excludes_remain_residual_filters() {
         let (_tmp, store) =
             store_with(&["models/keep/a.onnx", "models/skip/b.onnx", "other/c.onnx"]);
@@ -1964,6 +2757,55 @@ mod tests {
         );
         let paths = vec![gp("data/a.bin"), gp("other.bin")];
         assert_eq!(store.desired_count(DesiredQuery::exact(&paths)).unwrap(), 2);
+    }
+
+    #[test]
+    fn sparse_cursor_streams_a_flat_lock_and_merges_interleaved_shards() {
+        let (_tmp, store) = store_with(&[]);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<2047)
+                 INSERT INTO state(path, desired_oid, desired_shard_id)
+                 SELECT printf('file/%04d', i), zeroblob(32), 'gat.lock' FROM n;
+                 WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<8191)
+                 INSERT INTO state(path, materialized_oid)
+                 SELECT printf('old/%04d', i), zeroblob(32) FROM n;",
+            )
+            .unwrap();
+        assert!(sparse_desired(&store.conn).unwrap());
+        let mut bounds = store.conn.prepare(LIVE_INTERVAL_SQL).unwrap();
+        let span: (String, String) = bounds
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        assert_eq!(span, ("file/0000".to_owned(), "file/2047".to_owned()));
+        assert!(bounds.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+        let flat = store.desired_rows(DesiredQuery::all()).unwrap();
+        assert_eq!(flat.len(), 2048);
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO state(path, materialized_oid) VALUES ('file/0000.old', zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        assert!(bounds.query([]).unwrap().next().unwrap().is_none());
+        let mut stmt = store.conn.prepare(DESIRED_SPARSE_SQL).unwrap();
+        let first: String = stmt.query_row([], |row| row.get(0)).unwrap();
+        assert_eq!(first, "file/0000");
+        assert!(stmt.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+
+        assert_eq!(store.desired_rows(DesiredQuery::all()).unwrap(), flat);
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM state WHERE path = 'file/0000.old';
+                 UPDATE state SET desired_shard_id = substr(path, -1) WHERE desired_oid IS NOT NULL",
+            )
+            .unwrap();
+        assert!(bounds.query([]).unwrap().next().unwrap().is_none());
+        assert_eq!(store.desired_rows(DesiredQuery::all()).unwrap(), flat);
     }
 
     #[test]

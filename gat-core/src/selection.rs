@@ -96,6 +96,13 @@ impl Selection {
         self.filter.include_globs()
     }
 
+    /// Literal directories whose descendants are all excluded by a
+    /// trailing recursive glob. Names are relative to this selection's
+    /// scope. The directory itself may still be a selected file.
+    pub fn excluded_subtrees(&self) -> impl Iterator<Item = &str> {
+        self.filter.excluded_subtrees()
+    }
+
     /// The scope path when no include/exclude glob narrows it, so the scope
     /// alone decides which rows are selected.
     #[must_use]
