@@ -438,6 +438,7 @@ mod git;
 mod journal;
 mod local_directory;
 mod lock;
+mod oid_filter;
 mod remote;
 mod repository_layout;
 mod sql;
