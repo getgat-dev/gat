@@ -157,7 +157,7 @@ pub use self::query::test_support;
 pub(crate) use self::query::{CandidateBound, CopyQuery};
 pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]
-use self::reconciliation::{ChangedShard, ShardIdentity};
+use self::reconciliation::{ChangedShard, RefreshScope, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
 pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
@@ -921,8 +921,11 @@ impl StateStore {
 }
 
 #[cfg(test)]
-fn fixture_rows(entries: Vec<Entry>) -> gat_core::lock::validated::ValidatedLockFile<'static> {
-    gat_core::lock::validated::ValidatedLockFile::from_owned(Lock { entries }.to_string()).unwrap()
+fn fixture_rows(entries: Vec<Entry>) -> crate::lock::EvidenceRows<'static> {
+    crate::lock::EvidenceRows::Validated(
+        gat_core::lock::validated::ValidatedLockFile::from_owned(Lock { entries }.to_string())
+            .unwrap(),
+    )
 }
 
 #[cfg(test)]
@@ -1046,7 +1049,8 @@ mod tests {
         ));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id,
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([byte; 32]),
@@ -2504,7 +2508,8 @@ mod tests {
         let e = entry("a.bin", 1, 1);
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
@@ -2530,7 +2535,8 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(0, 0, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
@@ -2548,7 +2554,8 @@ mod tests {
         // flip dirty; resharding is semantic, not physical.
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([2u8; 32]),
@@ -2568,7 +2575,8 @@ mod tests {
         let changed = entry("a.bin", 9, 9);
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
                     prior_identity: Some(ShardIdentity::from_bytes([2u8; 32])),
                     identity: ShardIdentity::from_bytes([3u8; 32]),
@@ -2590,7 +2598,8 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(0, 0, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
@@ -2656,7 +2665,9 @@ mod tests {
         blocker.pragma_update(None, "busy_timeout", 50).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
-        store.apply_shard_refresh(&[], &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, vec![], &[], &[])
+            .unwrap();
 
         blocker.execute_batch("ROLLBACK;").unwrap();
     }
@@ -2667,7 +2678,7 @@ mod tests {
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
         let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
-        let initial: Vec<ChangedShard> = (0..1_000usize)
+        let initial: Vec<ChangedShard<'_>> = (0..1_000usize)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
                 prior_identity: None,
@@ -2680,9 +2691,11 @@ mod tests {
                 )]),
             })
             .collect();
-        store.apply_shard_refresh(&initial, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, initial, &[], &[])
+            .unwrap();
 
-        let changed: Vec<ChangedShard> = (0..500usize)
+        let changed: Vec<ChangedShard<'_>> = (0..500usize)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
                 prior_identity: Some(ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32])),
@@ -2701,7 +2714,9 @@ mod tests {
                 prior_identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
             })
             .collect();
-        store.apply_shard_refresh(&changed, &[], &removed).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, changed, &[], &removed)
+            .unwrap();
 
         assert_eq!(store.all_shard_ids().unwrap().len(), 500);
         assert_eq!(store.load_desired_as_lock().unwrap().entries.len(), 500);
@@ -2725,7 +2740,8 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(10, 1, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
@@ -2742,14 +2758,20 @@ mod tests {
         // A stat-only refresh (identity unchanged) must not perturb the
         // fingerprint at all.
         store
-            .apply_shard_refresh(&[], &[(sid("gat.lock/aa.tsv"), stat)], &[])
+            .apply_shard_refresh(
+                RefreshScope::Incremental,
+                vec![],
+                &[(sid("gat.lock/aa.tsv"), stat)],
+                &[],
+            )
             .unwrap();
         assert_eq!(store.desired_fingerprint().unwrap(), after_first);
 
         // Changing the shard's content identity changes the fingerprint.
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: Some(ShardIdentity::from_bytes([1u8; 32])),
                     identity: ShardIdentity::from_bytes([2u8; 32]),
@@ -2767,7 +2789,8 @@ mod tests {
         // deterministic empty identity element this test started with.
         store
             .apply_shard_refresh(
-                &[],
+                RefreshScope::Incremental,
+                vec![],
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
@@ -2794,7 +2817,7 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
 
         // Seed three shards.
-        let seed: Vec<ChangedShard> = (0..3u8)
+        let seed: Vec<ChangedShard<'_>> = (0..3u8)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::from(i)),
                 prior_identity: None,
@@ -2803,12 +2826,14 @@ mod tests {
                 entries: fixture_rows(vec![entry(&format!("path-{i}.bin"), i, u64::from(i))]),
             })
             .collect();
-        store.apply_shard_refresh(&seed, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, seed, &[], &[])
+            .unwrap();
 
         // One mixed refresh: shard-0 changes content, shard-1 gets a
         // stat-only touch (identity unchanged), shard-2 is removed, and
         // shard-3 is brand new.
-        let changed_or_new: Vec<ChangedShard> = vec![
+        let changed_or_new: Vec<ChangedShard<'_>> = vec![
             ChangedShard {
                 shard_id: nsid(0),
                 prior_identity: Some(ShardIdentity::from_bytes([0u8; 32])),
@@ -2830,7 +2855,12 @@ mod tests {
             prior_identity: ShardIdentity::from_bytes([2u8; 32]),
         }];
         store
-            .apply_shard_refresh(&changed_or_new, &stat_only_updates, &removed)
+            .apply_shard_refresh(
+                RefreshScope::Incremental,
+                changed_or_new,
+                &stat_only_updates,
+                &removed,
+            )
             .unwrap();
 
         let persisted = store.desired_fingerprint().unwrap();
@@ -2859,7 +2889,7 @@ mod tests {
 
         // A catalog much larger than the two shards this test actually
         // touches.
-        let seed: Vec<ChangedShard> = (0..50u32)
+        let seed: Vec<ChangedShard<'_>> = (0..50u32)
             .map(|i| ChangedShard {
                 shard_id: nsid(i),
                 prior_identity: None,
@@ -2868,7 +2898,9 @@ mod tests {
                 entries: fixture_rows(vec![]),
             })
             .collect();
-        store.apply_shard_refresh(&seed, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, seed, &[], &[])
+            .unwrap();
 
         let touched: std::collections::BTreeSet<LockShardId> =
             [nsid(0), nsid(1)].into_iter().collect();

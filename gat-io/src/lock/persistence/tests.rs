@@ -495,9 +495,9 @@ fn large_flat_and_sharded_writes_stream_canonical_bytes_and_borrow_rows() {
         let bytes = std::fs::read(&files[0].full_path).unwrap();
         assert_eq!(bytes, canonical.as_bytes());
         assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
-        let mut rows = shard.rows();
+        let mut rows = shard.entries.rows();
         let (borrowed, oid) = rows.next().unwrap();
-        assert_eq!(borrowed, path);
+        assert_eq!(borrowed.as_str(), path);
         assert_eq!(oid, lock.entries[0].oid);
         assert_eq!(borrowed.as_ptr(), lock.entries[0].path.as_str().as_ptr());
         assert!(rows.next().is_none());
@@ -513,10 +513,10 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
     let evidence =
         save_with_publication(lock.ordered_entries(), root.path(), LockShardLevels::FLAT).unwrap();
     let shard = evidence.into_shards().pop().unwrap();
-    let mut rows = shard.rows();
+    let mut rows = shard.entries.rows();
     for entry in lock.entries.iter().rev() {
         let (path, oid) = rows.next().unwrap();
-        assert_eq!((path, oid), (entry.path.as_str(), entry.oid));
+        assert_eq!((path, oid), (entry.path.as_borrowed(), entry.oid));
         assert_eq!(path.as_ptr(), entry.path.as_str().as_ptr());
     }
     assert!(rows.next().is_none());
@@ -2477,9 +2477,9 @@ fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
     let bytes = std::fs::read(temp.path().join("gat.lock")).unwrap();
     assert_eq!(shard.shard_id(), LockShardId::flat());
     assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
-    let rows: Vec<_> = shard.rows().collect();
+    let rows: Vec<_> = shard.entries.rows().collect();
     let entry = &replacement.entries[0];
-    assert_eq!(rows, [(entry.path.as_str(), entry.oid)]);
+    assert_eq!(rows, [(entry.path.as_borrowed(), entry.oid)]);
 }
 
 /// The unproven writers used by the merge driver and reshape staging must

@@ -5,9 +5,9 @@ use super::{
 };
 use crate::atomic::{AtomicError, RepoLock};
 use crate::file_state::StatProof;
+use crate::lock::EvidenceRows;
 use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, ShardObservationChange};
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{CanonicalDesiredIdentity, LockDomainError};
 
 /// Failures while coherently observing the live desired lock and applying
@@ -41,13 +41,20 @@ impl DesiredRefresh {
     }
 }
 
+/// Only a refresh containing every live shard may replace the whole mirror.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshScope {
+    Incremental,
+    Complete,
+}
+
 /// Coherently observed contents of one new or changed shard.
-pub(crate) struct ChangedShard {
+pub(crate) struct ChangedShard<'a> {
     pub shard_id: LockShardId,
     pub prior_identity: Option<ShardIdentity>,
     pub identity: ShardIdentity,
     pub proof: Option<StatProof>,
-    pub entries: ValidatedLockFile<'static>,
+    pub entries: EvidenceRows<'a>,
 }
 
 /// Catalog delta shared by refresh and publication. The prior identity
@@ -59,8 +66,8 @@ pub(crate) struct ChangedShardMeta {
     pub proof: Option<StatProof>,
 }
 
-impl From<&ChangedShard> for ChangedShardMeta {
-    fn from(shard: &ChangedShard) -> Self {
+impl From<&ChangedShard<'_>> for ChangedShardMeta {
+    fn from(shard: &ChangedShard<'_>) -> Self {
         Self {
             shard_id: shard.shard_id,
             prior_identity: shard.prior_identity,
@@ -335,7 +342,7 @@ impl StateStore {
                         prior_identity,
                         identity,
                         proof: Some(proof),
-                        entries,
+                        entries: EvidenceRows::Validated(entries),
                     });
                 }
             }
@@ -350,8 +357,14 @@ impl StateStore {
             })
             .collect();
 
-        self.check_sharded_lock_invariants(&changed_or_new, &removed_ids, current_ids.len())?;
-        self.apply_shard_refresh(&changed_or_new, &stat_only_updates, &removed_ids)?;
+        let scope = if changed_or_new.len() == current_ids.len() {
+            RefreshScope::Complete
+        } else {
+            RefreshScope::Incremental
+        };
+        self.check_sharded_lock_invariants(&changed_or_new, &removed_ids, scope)?;
+        let changed =
+            self.apply_shard_refresh(scope, changed_or_new, &stat_only_updates, &removed_ids)?;
 
         let identity = CanonicalDesiredIdentity::from_bytes(self.desired_fingerprint()?);
         if pin_snapshot {
@@ -366,7 +379,7 @@ impl StateStore {
                 stored.proof = proof;
             }
         }
-        for changed in changed_or_new {
+        for changed in changed {
             catalog.insert(
                 changed.shard_id,
                 StoredShard {
@@ -399,9 +412,9 @@ impl StateStore {
     /// and directory-prefix invariants without loading the whole lock.
     fn check_sharded_lock_invariants(
         &self,
-        changed_or_new: &[ChangedShard],
+        changed_or_new: &[ChangedShard<'_>],
         removed_ids: &[RemovedShard],
-        live_shards: usize,
+        scope: RefreshScope,
     ) -> std::result::Result<(), DesiredRefreshError> {
         // A flat lock is already a completely validated single file.
         if changed_or_new.is_empty() || changed_or_new[0].shard_id.is_flat() {
@@ -421,7 +434,7 @@ impl StateStore {
         }
 
         let paths = || {
-            crate::lock::merged_rows(changed_or_new.iter().map(|shard| &shard.entries))
+            crate::lock::merged_rows(changed_or_new.iter().map(|shard| shard.entries.rows()))
                 .map(|(path, _, _)| path)
         };
         if changed_or_new.len() > 1 {
@@ -429,7 +442,7 @@ impl StateStore {
                 .map_err(LockError::from)?;
         }
         // Every live row was just checked. No untouched shard can conflict.
-        if changed_or_new.len() == live_shards {
+        if scope == RefreshScope::Complete {
             return Ok(());
         }
         let mut exclude: std::collections::HashSet<LockShardId> =
@@ -668,41 +681,20 @@ impl StateStore {
             .collect()
     }
 
-    /// Apply one refresh cycle's worth of shard changes atomically:
-    /// replace the desired rows for every changed/new shard in
-    /// `changed_or_new` and record their new identity/stat, refresh only
-    /// the cached stat fingerprint (never touching `state`) for shards in
-    /// `stat_only_updates` whose content identity didn't change, and drop
-    /// the desired rows (and catalog entry) for every shard in
-    /// `removed_shard_ids` absent from the new catalog. See
-    /// `desired_index::refresh` for the identity comparisons that decide
-    /// what belongs in each list.
-    ///
-    /// If all three lists are empty -- every shard's local stat cache
-    /// proved its identity unchanged and safe to trust (see
-    /// `desired_index`'s tier-1 cache) -- this
-    /// returns without ever opening a write transaction: a fully clean
-    /// refresh is a handful of `stat()` calls, not a durable commit.
-    ///
-    /// This never has to fully re-derive `dirty` from a
-    /// `desired`/`materialized` table diff: `dirty` lives on the
-    /// same row each of these statements writes, as a `GENERATED ALWAYS`
-    /// column, so touching only the shards that actually changed is
-    /// always enough to keep it correct -- including for paths whose
-    /// materialized half was changed by `gat add`/`mv`/`rm --cached`,
-    /// since those write through the very same `state` row.
-    pub(crate) fn apply_shard_refresh(
+    /// Commit rows and catalog together. Unchanged checkouts open no writer.
+    pub(super) fn apply_shard_refresh(
         &mut self,
-        changed_or_new: &[ChangedShard],
+        scope: RefreshScope,
+        changed: Vec<ChangedShard<'_>>,
         stat_only_updates: &[(LockShardId, Option<StatProof>)],
         removed_shards: &[RemovedShard],
-    ) -> Result<()> {
-        if changed_or_new.is_empty() && stat_only_updates.is_empty() && removed_shards.is_empty() {
-            return Ok(());
+    ) -> Result<Vec<ChangedShardMeta>> {
+        if changed.is_empty() && stat_only_updates.is_empty() && removed_shards.is_empty() {
+            return Ok(Vec::new());
         }
 
         self.desired_write(|write| {
-            apply_shard_refresh_tx(&write.tx, changed_or_new, stat_only_updates, removed_shards)
+            apply_shard_refresh_tx(&write.tx, scope, changed, stat_only_updates, removed_shards)
         })
     }
 
@@ -1117,61 +1109,58 @@ fn decode_optional_oid(oid: Option<&[u8]>) -> Result<Option<Oid>> {
 
 fn apply_shard_refresh_tx(
     tx: &rusqlite::Transaction<'_>,
-    changed_or_new: &[ChangedShard],
+    scope: RefreshScope,
+    changed: Vec<ChangedShard<'_>>,
     stat_only_updates: &[(LockShardId, Option<StatProof>)],
     removed_shards: &[RemovedShard],
-) -> Result<()> {
+) -> Result<Vec<ChangedShardMeta>> {
+    let meta: Vec<_> = changed.iter().map(ChangedShardMeta::from).collect();
+    if scope == RefreshScope::Complete && !changed.is_empty() {
+        debug_assert!(stat_only_updates.is_empty());
+    }
     for removed in removed_shards {
         clear_shard_desired_tx(tx, removed.shard_id)?;
     }
-    super::schema::import_shards(tx, changed_or_new.len(), || {
-        changed_or_new.iter().try_for_each(|shard| {
+    super::schema::import_shards(tx, changed.len(), || {
+        for shard in changed {
             apply_shard_rows_tx(tx, shard.shard_id, || {
                 shard.entries.rows().map(|(path, oid)| (path.as_str(), oid))
-            })
-        })
+            })?;
+        }
+        Ok(())
     })?;
-    let meta: Vec<ChangedShardMeta> = changed_or_new.iter().map(ChangedShardMeta::from).collect();
-    apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)
+    apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)?;
+    Ok(meta)
 }
 
 pub(super) fn apply_full_lock_evidence_tx(
     tx: &rusqlite::Transaction<'_>,
     evidence: crate::lock::FullLockEvidence<'_>,
 ) -> Result<()> {
-    let prior_catalog = shard_identities_query(tx, None)?;
-    let shards = evidence.into_shards();
-    let mut touched = std::collections::HashSet::with_capacity(shards.len());
-    for shard in &shards {
-        touched.insert(shard.shard_id());
-    }
-    let removed_shards: Vec<_> = prior_catalog
-        .iter()
-        .filter(|(id, _)| !touched.contains(id))
-        .map(|(&shard_id, stored)| RemovedShard {
+    let mut prior = shard_identities_query(tx, None)?;
+    let changed = evidence
+        .into_shards()
+        .into_iter()
+        .map(|shard| {
+            let shard_id = shard.shard_id();
+            ChangedShard {
+                shard_id,
+                prior_identity: prior.remove(&shard_id).map(|stored| stored.identity),
+                identity: shard.identity(),
+                proof: Some(shard.proof()),
+                entries: shard.into_rows(),
+            }
+        })
+        .collect();
+    let removed: Vec<_> = prior
+        .into_iter()
+        .map(|(shard_id, stored)| RemovedShard {
             shard_id,
             prior_identity: stored.identity,
         })
         .collect();
-    for removed in &removed_shards {
-        clear_shard_desired_tx(tx, removed.shard_id)?;
-    }
-
-    let mut meta = Vec::with_capacity(shards.len());
-    super::schema::import_shards(tx, shards.len(), || {
-        for shard in shards {
-            let shard_id = shard.shard_id();
-            meta.push(ChangedShardMeta {
-                shard_id,
-                prior_identity: prior_catalog.get(&shard_id).map(|stored| stored.identity),
-                identity: shard.identity(),
-                proof: Some(shard.proof()),
-            });
-            apply_shard_rows_tx(tx, shard_id, || shard.rows())?;
-        }
-        Ok(())
-    })?;
-    apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)
+    apply_shard_refresh_tx(tx, RefreshScope::Complete, changed, &[], &removed)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1209,7 +1198,8 @@ mod tests {
         ));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id,
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([byte; 32]),
@@ -1314,7 +1304,7 @@ mod tests {
         // conflict this test expects to find.
         let stat = Some(StatProof::for_test(1, 0, 0));
         let excluded_real_shard = sid("gat.lock/aa.tsv");
-        let shards: Vec<ChangedShard> = vec![
+        let shards: Vec<ChangedShard<'_>> = vec![
             ChangedShard {
                 shard_id: excluded_real_shard,
                 prior_identity: None,
@@ -1330,7 +1320,9 @@ mod tests {
                 entries: fixture_rows(vec![entry("foo/bar", 250)]),
             },
         ];
-        store.apply_shard_refresh(&shards, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, shards, &[], &[])
+            .unwrap();
 
         // Pad the exclude set, entirely in memory, with synthetic shard
         // ids that never exist in the database, past one SQL
