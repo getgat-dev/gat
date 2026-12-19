@@ -722,7 +722,7 @@ impl PreparedCacheVerification {
             pending,
         } = self;
         if let Some(batch) = &mut ticket.recovery {
-            for (slot, result) in batch.run(Some(&ticket.writer), None, || {}) {
+            for (slot, result) in batch.run(Some(&ticket.writer), None, |_| {}) {
                 let entry = &mut ticket.results[slot];
                 let Some(file) = result.map_err(|source| CacheVerificationFailure::Recover {
                     oid: entry.oid,

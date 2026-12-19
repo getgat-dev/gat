@@ -559,7 +559,7 @@ impl RecoveryBatch {
         &mut self,
         writer: Option<&CacheWriter>,
         sources: Option<&mut RecoverySources<'_>>,
-        on_complete: impl Fn() + Sync,
+        on_complete: impl Fn(usize) + Sync,
     ) -> Vec<SearchResult> {
         let mut results = Vec::with_capacity(self.pending.len());
         let mut read = |pending: &mut [Search]| {
@@ -569,7 +569,7 @@ impl RecoveryBatch {
                     return None;
                 }
                 if result.is_ok() {
-                    on_complete();
+                    on_complete(slot);
                 }
                 Some((slot, result))
             }));
@@ -1084,7 +1084,7 @@ impl CacheClient {
             oids.iter().copied().enumerate(),
             mode,
             accept,
-            || {},
+            |_| {},
             |slot, result| results[slot] = result,
         );
         if mode == RecoveryMode::Preview {
@@ -1099,14 +1099,14 @@ impl CacheClient {
 
     /// Restore absent objects from path-ordered groups in the current
     /// lock. Each nonempty group contains the copies of one distinct object.
-    /// Report completed searches only, including after cancellation.
+    /// Report the file count of each completed search, even after cancellation.
     #[must_use]
     pub fn repair_files(
         &self,
         source: WorktreeSource,
         groups: &[&[Entry]],
         prior: Option<&StateStore>,
-        on_complete: impl Fn() + Sync,
+        on_complete: impl Fn(usize) + Sync,
     ) -> CacheRepairBatch {
         let mut repair = CacheRepairBatch {
             results: Vec::with_capacity(groups.len()),
@@ -1122,7 +1122,7 @@ impl CacheClient {
             requests,
             RecoveryMode::Publish,
             |_, _| true,
-            on_complete,
+            |slot| on_complete(groups[slot].len()),
             |_, result| match result {
                 Err(crate::CacheError::WorktreeState(error)) => {
                     repair.state_error.get_or_insert(*error);
@@ -1140,7 +1140,7 @@ impl CacheClient {
         requests: impl Iterator<Item = (usize, Oid)>,
         mode: RecoveryMode,
         mut accept: impl FnMut(&Oid, &GatPath) -> bool,
-        on_complete: impl Fn() + Sync,
+        on_complete: impl Fn(usize) + Sync,
         mut report: impl FnMut(usize, CacheResult<bool>),
     ) {
         let writer = mode.writer(self);
@@ -1639,7 +1639,7 @@ mod tests {
                 repo.worktree_client().source(),
                 &[std::slice::from_ref(&entry)],
                 Some(&store),
-                || {},
+                |_| {},
             )
         };
         let failed = repair();
@@ -1698,7 +1698,7 @@ mod tests {
             repo.worktree_client().source(),
             &groups,
             Some(&store),
-            || {},
+            |_| {},
         );
         assert!(state_error.is_none());
         assert_eq!(results.len(), entries.len());
@@ -1750,7 +1750,7 @@ mod tests {
                 repo.worktree_client().source(),
                 &[&copies],
                 None,
-                || {},
+                |_| {},
             );
             (batch.results, hash_file_call_count())
         });

@@ -200,15 +200,13 @@ fn repair(
         lock_request,
     } = request;
     let maintenance = repo.maintenance();
-    run_domains(scope, SystemVerb::Repair, progress, |domain, objects| {
+    run_domains(scope, SystemVerb::Repair, progress, |domain, files| {
         Ok(match domain {
             Domain::Lock => {
                 DomainFact::Lock(LockFact::Repair(maintenance.repair_lock(&lock_request)?))
             }
             Domain::State => DomainFact::State(StateFact::Repair(maintenance.repair_state()?)),
-            Domain::Cache => {
-                DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache(objects)?))
-            }
+            Domain::Cache => DomainFact::Cache(CacheFact::Repair(maintenance.repair_cache(files)?)),
             Domain::Git => DomainFact::Git(GitFact::Repair(maintenance.repair_git()?)),
         })
     })
@@ -323,22 +321,22 @@ fn run_domains(
         SystemVerb::Repair => ProgressOperation::SystemRepair,
         SystemVerb::Clean => ProgressOperation::SystemClean,
     };
-    // A standalone cache repair can cover many objects in one domain.
+    // A standalone cache repair can cover many files in one domain.
     // Keep multi-domain commands on their single domain counter.
-    let count_objects = scope == SystemScope::Cache && verb == SystemVerb::Repair;
-    let task = progress.begin(if count_objects {
-        ProgressSpec::items(operation, ProgressUnit::Objects, None)
+    let count_files = scope == SystemScope::Cache && verb == SystemVerb::Repair;
+    let task = progress.begin(if count_files {
+        ProgressSpec::items(operation, ProgressUnit::Files, None)
     } else {
         ProgressSpec::items(operation, ProgressUnit::Domains, Some(domains.len() as u64))
     });
-    let objects = if count_objects {
+    let files = if count_files {
         task.handle()
     } else {
         ProgressHandle::default()
     };
     let mut facts = Vec::with_capacity(domains.len());
     for &domain in domains {
-        let fact = match run(domain, &objects) {
+        let fact = match run(domain, &files) {
             Ok(fact) => fact,
             Err(mut source) => {
                 if let Some(repair) = source.take_completed_cache_repair() {
@@ -354,7 +352,7 @@ fn run_domains(
                 });
             }
         };
-        if !count_objects {
+        if !count_files {
             task.inc(1);
         }
         let completion = fact.completion();
@@ -588,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_cache_repair_counts_distinct_objects_once() {
+    fn standalone_cache_repair_counts_each_referring_path_once() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
             .unwrap()
@@ -612,7 +610,7 @@ mod tests {
             &progress,
         )
         .unwrap();
-        assert_eq!(progress.only(ProgressOperation::SystemRepair), (None, 2, 1));
+        assert_eq!(progress.only(ProgressOperation::SystemRepair), (None, 3, 1));
     }
 
     #[test]

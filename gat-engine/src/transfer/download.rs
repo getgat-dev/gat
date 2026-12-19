@@ -24,6 +24,7 @@ use super::receive::{ReceiveObject, Received, WorkerError, start_receives};
 use super::spawned::Spawned;
 use super::{ReceiveError, Routing, TransferCacheOperation, TransferFiles, TransferServices};
 use crate::remote_executor::TransferQueue;
+use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{CachePublication, CacheWriter, ObjectVerification, RemoteClient};
 
@@ -153,6 +154,12 @@ impl<'op> Downloader<'op> {
         self.services.routing()
     }
 
+    /// Credit another current path when its shared object is available.
+    pub fn share_path(&mut self, oid: Oid) {
+        self.in_flight
+            .share(&self.progress, |object| object.oid == oid);
+    }
+
     /// Admits `object`, which callers deduplicate by OID, and returns the
     /// downloader once fewer than the in-flight limit remain admitted.
     ///
@@ -161,7 +168,8 @@ impl<'op> Downloader<'op> {
     /// cancellation, once started downloads drained and received objects
     /// were published.
     pub fn download(mut self, object: ReceiveObject) -> Result<Self, Box<DownloadFailure>> {
-        let index = self.in_flight.admit(object);
+        let entries = object.entries;
+        let index = self.in_flight.admit_for(object, entries);
         if index == 0 {
             self.progress.set_activity(ProgressActivity::Working);
         }
@@ -312,8 +320,7 @@ impl<'op> Downloader<'op> {
             &oids,
             |slot| {
                 self.in_flight
-                    .get(indices[slot])
-                    .credit(&self.progress, self.files);
+                    .credit(indices[slot], &self.progress, self.files);
             },
             &mut statuses,
         );
@@ -432,7 +439,7 @@ impl<'op> Downloader<'op> {
             Ok(Some(receipt)) => {
                 self.publications.push(receipt);
                 self.completed.recovered += 1;
-                self.in_flight.get(index).credit(&self.progress, self.files);
+                self.in_flight.credit(index, &self.progress, self.files);
                 self.in_flight.complete(index, ());
             }
             Ok(None) => return DownloadStep::Download,
@@ -472,7 +479,7 @@ impl<'op> Downloader<'op> {
             Ok(publication) => {
                 self.publications.push(publication);
                 self.completed.downloaded += 1;
-                self.in_flight.get(index).credit(&self.progress, self.files);
+                self.in_flight.credit(index, &self.progress, self.files);
                 self.in_flight.complete(index, ());
             }
             Err(source) => {
@@ -512,12 +519,12 @@ impl<'op> Downloader<'op> {
     }
 }
 
-impl ReceiveObject {
-    fn credit(&self, progress: &ProgressHandle, files: Option<&TransferFiles<'_>>) {
+impl InFlight<ReceiveObject, ()> {
+    fn credit(&self, index: usize, progress: &ProgressHandle, files: Option<&TransferFiles<'_>>) {
         if let Some(files) = files {
-            files.credit(&self.oid);
+            files.credit(&self.get(index).oid);
         }
-        progress.inc(self.entries);
+        progress.inc(self.entries(index));
     }
 }
 
@@ -535,7 +542,6 @@ mod tests {
     use super::*;
     use crate::transfer::fixtures::{remote_objects, repository, resolved};
     use gat_core::lexical_path::GatPath;
-    use gat_core::oid::Oid;
     use gat_core::progress::NoopProgress;
 
     /// Ingests `count` distinct objects into the cache with proofs.

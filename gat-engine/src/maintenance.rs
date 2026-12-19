@@ -471,7 +471,7 @@ impl MaintenanceService<'_> {
                 .filter(|_| !self.repo.cancellation.is_cancelled())
                 .filter_map(|entries| match presence.inspect_regular(&entries[0].oid) {
                     Ok(true) => {
-                        progress.inc(1);
+                        progress.inc(entries.len() as u64);
                         None
                     }
                     Ok(false) => Some(Ok(*entries)),
@@ -490,8 +490,8 @@ impl MaintenanceService<'_> {
             if !absent.is_empty() {
                 let repair = match StateStore::open_for_cache_repair(self.repo.layout()) {
                     Ok(prior) => {
-                        client.repair_files(source.clone(), &absent, prior.as_ref(), || {
-                            progress.inc(1);
+                        client.repair_files(source.clone(), &absent, prior.as_ref(), |paths| {
+                            progress.inc(paths as u64);
                         })
                     }
                     Err(error) => gat_io::CacheRepairBatch {

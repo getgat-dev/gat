@@ -968,7 +968,7 @@ mod tests {
             repo.worktree_client().source(),
             &[&entries],
             Some(&store),
-            || panic!("a failed query cannot complete a search"),
+            |_| panic!("a failed query cannot complete a search"),
         );
         assert!(matches!(
             batch.state_error,

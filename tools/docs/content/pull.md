@@ -1,7 +1,8 @@
 Pull checks the local cache for the selected objects. For the current lock, Gat
 can recover a missing object from a matching regular working file. It downloads
-the remaining objects before updating working files. The progress counter
-includes cached, recovered and downloaded objects once each.
+the remaining objects before updating working files. The counter advances
+once per selected file in the current lock, including files that share an
+object. Prefetching history and updating the checkout add no extra credits.
 
 [History selectors](/concepts/history-selection) prefetch additional objects.
 Check out an older revision with Git first to restore it.

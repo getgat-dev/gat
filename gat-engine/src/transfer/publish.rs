@@ -132,6 +132,13 @@ impl<'op> Publisher<'op> {
         self.0.services.routing()
     }
 
+    /// A duplicate path shares only its own destination's transfer.
+    pub fn share_path(&mut self, oid: Oid, destination: RemoteId) {
+        self.0.state.in_flight.share(&self.0.progress, |object| {
+            object.oid == oid && object.remote.id() == destination
+        });
+    }
+
     /// Admits `obligation`, returning the publisher once fewer than the
     /// in-flight limit remain admitted. `retired` receives every obligation
     /// whose status is final, in input order.
@@ -936,7 +943,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
 
     fn complete(&mut self, index: usize, status: M::Status) {
         self.state.in_flight.complete(index, status);
-        self.progress.inc(1);
+        self.progress.inc(self.state.in_flight.entries(index));
     }
 }
 

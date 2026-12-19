@@ -14,8 +14,8 @@ use gat_core::progress::{
 use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
-    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
+    visit_current_state_objects, visit_history_objects,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +129,11 @@ pub fn fetch_with_desired_operation(
     let history = request.history.as_ref();
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
-        ProgressUnit::Objects,
+        if history.is_some() {
+            ProgressUnit::Objects
+        } else {
+            ProgressUnit::Files
+        },
         None,
     ));
     let fetched = fetch_selected(
@@ -192,12 +196,36 @@ pub(crate) fn fetch_selected(
         let mut walk = || -> Result<bool, FetchError> {
             if current {
                 visit_current_state_objects(desired_view, selection, |object| {
-                    downloads.record(&mut demand, object, checkout.is_some())
+                    if demand.request(&object)? {
+                        downloads.admit(
+                            object.oid,
+                            object.representative_path,
+                            1,
+                            checkout.is_some(),
+                        )
+                    } else {
+                        downloads
+                            .downloader
+                            .as_mut()
+                            .expect("a failed download ends the walk")
+                            .share_path(object.oid);
+                        Ok(())
+                    }
                 })?;
             }
             history.map_or(Ok(false), |history| {
                 visit_history_objects(repo, history, selection, |object| {
-                    downloads.record(&mut demand, object, false)
+                    // A pull counts current paths only. A history-only
+                    // fetch has no checkout and counts distinct objects.
+                    if demand.request(&object)? {
+                        downloads.admit(
+                            object.oid,
+                            object.representative_path,
+                            u64::from(!current),
+                            false,
+                        )?;
+                    }
+                    Ok(())
                 })
             })
         };
@@ -278,18 +306,6 @@ impl<'op, 'a> Downloads<'op, 'a> {
             .unwrap_or_default();
         let value = walked.map_err(|error| error.after_publications(outcome))?;
         Ok((outcome, value))
-    }
-
-    fn record(
-        &mut self,
-        demand: &mut ObjectDemand<'_, ()>,
-        object: SelectedObject,
-        recover: bool,
-    ) -> Result<(), FetchError> {
-        if !demand.admit(&object, (), |_| Ok::<_, FetchError>(Some(())))? {
-            return Ok(());
-        }
-        self.admit(object.oid, object.representative_path, 1, recover)
     }
 
     fn admit(

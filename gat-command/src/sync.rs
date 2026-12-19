@@ -227,11 +227,11 @@ pub fn pull_with_desired_operation(
 ) -> Result<SyncOutcome, SyncError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), desired.operation().config())?;
-    // Current and historical objects share one deduplicated counter. The
-    // checkout updates its activity without starting a second file count.
+    // Current paths receive one credit each. Historical prefetch and
+    // checkout can update the activity without counting files again.
     let pulling = progress.begin(ProgressSpec::items(
         ProgressOperation::Pulling,
-        ProgressUnit::Objects,
+        ProgressUnit::Files,
         None,
     ));
     let checkout = ReconciliationRequest::configured(

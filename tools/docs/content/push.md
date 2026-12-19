@@ -4,8 +4,9 @@ before content is <Tooltip tip="Selected paths with identical content IDs need o
 
 A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and lists
 each skipped mount. With routes to several remotes, each remote receives the
-objects its paths need. The counter advances once per object at each destination,
-whether the object was already there or Gat uploaded it. If a push fails partway,
+objects its paths need. The counter advances once per eligible file, including
+files that share an object or already have a remote copy. With a history
+selector, it counts each object once per destination. If a push fails partway,
 completed uploads stay in place and you can run it again.
 
 <Accordion title="Content is missing or corrupt in the local cache">

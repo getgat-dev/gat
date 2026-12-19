@@ -164,11 +164,12 @@ pub fn push_with_desired_operation(
     // A cache skip can repeat only if the object needs multiple copies.
     let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
-    let pushing = progress.begin(ProgressSpec::items(
-        ProgressOperation::Pushing,
-        ProgressUnit::Entries,
-        None,
-    ));
+    let unit = if request.history.is_some() {
+        ProgressUnit::Entries
+    } else {
+        ProgressUnit::Files
+    };
+    let pushing = progress.begin(ProgressSpec::items(ProgressOperation::Pushing, unit, None));
     let task = pushing.handle();
     task.set_activity(ProgressActivity::selection_or_state(
         request.history.is_some(),
@@ -191,6 +192,7 @@ pub fn push_with_desired_operation(
             publisher: Some(publisher),
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
+            unit,
             demand: ObjectDemand::new(desired_view, &selection, request.history.as_ref()),
             retired: Retired {
                 skipped: Vec::new(),
@@ -268,6 +270,7 @@ struct PushWalk<'op, 'a> {
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
+    unit: ProgressUnit,
     demand: ObjectDemand<'a, RemoteId>,
     retired: Retired,
 }
@@ -305,6 +308,12 @@ impl PushWalk<'_, '_> {
                 .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
                 .map(|route| Some(route.id()))
         })? {
+            if self.unit == ProgressUnit::Files {
+                self.publisher
+                    .as_mut()
+                    .expect("a failed publication ends the walk")
+                    .share_path(oid, remote.id());
+            }
             return Ok(());
         }
         let obligation = PublishObject::new(oid, object.representative_path, remote);

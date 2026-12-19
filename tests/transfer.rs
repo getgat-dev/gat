@@ -1200,7 +1200,7 @@ fn selected_copies_can_supply_an_earlier_missing_path_across_transfer_windows() 
             assert_eq!(outcome.changes().recovered, 2);
             assert_eq!(outcome.fetched, 0);
             assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"shared");
-            assert_eq!(progress.only(ProgressOperation::Pulling).position, 2);
+            assert_eq!(progress.only(ProgressOperation::Pulling).position, 3);
         } else {
             let outcome = push_selected(desired, None, &progress).unwrap();
             assert!(outcome.skipped.is_empty());
@@ -1210,7 +1210,7 @@ fn selected_copies_can_supply_an_earlier_missing_path_across_transfer_windows() 
                 b"shared"
             );
             assert!(!tmp.path().join("a.bin").exists());
-            assert_eq!(progress.only(ProgressOperation::Pushing).position, 2);
+            assert_eq!(progress.only(ProgressOperation::Pushing).position, 3);
         }
     }
 }
@@ -2316,10 +2316,9 @@ fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
     );
 }
 
-/// One object routed to two remotes is one unique object but two remote
-/// publication obligations, and push progress counts obligations.
+/// Four paths, two obligations and one unique object.
 #[test]
-fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() {
+fn push_credits_every_path_once_across_duplicate_routes() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -2384,8 +2383,8 @@ fn push_counts_one_progress_step_per_remote_obligation_of_a_fanned_out_object() 
         );
     }
     let task = progress.only(ProgressOperation::Pushing);
-    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
-    assert_eq!(task.position, 2, "one step per remote obligation");
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+    assert_eq!(task.position, 4);
 }
 
 /// Push must only open a remote operator for
@@ -2585,6 +2584,54 @@ fn historical_push_selects_the_old_object_not_current_state() {
             .exists(),
         "current state should not be pushed by an explicit historical selection"
     );
+}
+
+#[test]
+fn shared_content_credits_files_only_after_the_object_is_available() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let remote = tempfile::tempdir().unwrap();
+    remote_add_with_default(
+        &repo,
+        "origin",
+        gat_io::remote_file_url_for_test(remote.path()),
+    )
+    .unwrap();
+    for n in 0..1000 {
+        std::fs::write(tmp.path().join(format!("{n:04}.bin")), b"one object").unwrap();
+    }
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+
+    let check = |progress: &RecordingProgress, operation, position| {
+        let task = progress.only(operation);
+        assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+        assert_eq!(task.position, position);
+        assert_eq!(progress.max_active_tasks(), 1);
+    };
+    let progress = RecordingProgress::new();
+    assert!(fetch_current(&repo, &Selection::root(), None, &progress).is_err());
+    check(&progress, ProgressOperation::Fetching, 0);
+
+    let progress = RecordingProgress::new();
+    let restored = pull_current(&repo, Selection::root(), None, &progress).unwrap();
+    assert_eq!(restored.changes().recovered, 1);
+    assert_eq!(restored.fetched, 0);
+    check(&progress, ProgressOperation::Pulling, 1000);
+
+    let progress = RecordingProgress::new();
+    let published = push(&repo, None, None, &progress).unwrap();
+    assert_eq!(published.destinations["origin"].uploaded, 1);
+    check(&progress, ProgressOperation::Pushing, 1000);
+
+    std::fs::remove_dir_all(cache_path(&repo)).unwrap();
+    for expected in [1, 0] {
+        let progress = RecordingProgress::new();
+        let result = fetch_current(&repo, &Selection::root(), None, &progress).unwrap();
+        assert_eq!(result.fetched, expected);
+        check(&progress, ProgressOperation::Fetching, 1000);
+    }
 }
 
 #[test]
@@ -2893,15 +2940,19 @@ fn history_aware_pull_still_materializes_current_desired_state() {
         ..Default::default()
     };
     let desired_op = DesiredOperation::acquire(&repo, &NoopProgress).unwrap();
+    let progress = RecordingProgress::new();
     let outcome = pull_selected(
         desired_op,
         Selection::root(),
         None,
         Some(selection),
-        &NoopProgress,
+        &progress,
     )
     .unwrap();
     assert!(outcome.outcome.is_clean());
+    let task = progress.only(ProgressOperation::Pulling);
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
+    assert_eq!(task.position, 1, "history does not count the path twice");
 
     // The historically selected object was prefetched...
     assert!(cache_root(&repo).presence().contains(&oid_a));
@@ -3565,7 +3616,7 @@ fn push_global_dedup_pushes_a_repeated_oid_exactly_once_beyond_the_in_flight_lim
     assert_eq!(outcome.total, in_flight * 2 + 1);
     assert_eq!(
         progress.only(ProgressOperation::Pushing).position,
-        (in_flight * 2 + 1) as u64
+        paths.len() as u64
     );
 
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
@@ -3585,10 +3636,8 @@ fn push_global_dedup_pushes_a_repeated_oid_exactly_once_beyond_the_in_flight_lim
 /// One oid selected through paths routed to two
 /// distinct remotes must retain two publication obligations (one per
 /// remote), while local cache verification for that oid is shared. The
-/// `Pushing` position therefore counts processed (remote, oid) obligations
-/// in `Entries`, not unique objects: it advances twice, on the first push
-/// (uploads) and on a repeat push (already present) alike, even though
-/// `PushOutcome.total` reports the one oid.
+/// file counter advances twice on both the initial upload and a repeat
+/// push, even though `PushOutcome.total` reports one OID.
 #[test]
 fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
     common::enter_remote_runtime!();
@@ -3635,7 +3684,7 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
     let progress = RecordingProgress::new();
     let outcome = push(&repo, None, None, &progress).unwrap();
     let task = progress.only(ProgressOperation::Pushing);
-    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Entries));
+    assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
     assert_eq!(task.position, 2);
 
     let progress = RecordingProgress::new();

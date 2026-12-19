@@ -1,7 +1,14 @@
 //! The admitted transfer obligations, completed in any order and retired
 //! in input order.
 
+use gat_core::progress::ProgressHandle;
 use std::collections::VecDeque;
+
+struct Slot<T, S> {
+    item: T,
+    status: Option<S>,
+    entries: u64,
+}
 
 /// Admitted obligations in input order. Each obligation is addressed by its
 /// operation-wide input index and retires once it and every earlier
@@ -9,7 +16,7 @@ use std::collections::VecDeque;
 /// coordinator's in-flight limit while results stay in input order.
 pub(crate) struct InFlight<T, S> {
     first: usize,
-    slots: VecDeque<(T, Option<S>)>,
+    slots: VecDeque<Slot<T, S>>,
 }
 
 impl<T, S> Default for InFlight<T, S> {
@@ -30,7 +37,15 @@ impl<T, S> InFlight<T, S> {
 
     /// Appends `item` and returns its input index.
     pub(crate) fn admit(&mut self, item: T) -> usize {
-        self.slots.push_back((item, None));
+        self.admit_for(item, 1)
+    }
+
+    pub(crate) fn admit_for(&mut self, item: T, entries: u64) -> usize {
+        self.slots.push_back(Slot {
+            item,
+            status: None,
+            entries,
+        });
         self.first + self.slots.len() - 1
     }
 
@@ -39,7 +54,27 @@ impl<T, S> InFlight<T, S> {
     /// # Panics
     /// Panics if `index` was retired or never admitted.
     pub(crate) fn get(&self, index: usize) -> &T {
-        &self.slots[self.offset(index)].0
+        &self.slots[self.offset(index)].item
+    }
+
+    pub(crate) fn entries(&self, index: usize) -> u64 {
+        self.slots[self.offset(index)].entries
+    }
+
+    /// A later reference joins the same pending completion. Once complete
+    /// (even before retirement), it can be credited immediately. Failed
+    /// requests stop admission, so an absent request has already succeeded.
+    pub(crate) fn share(&mut self, progress: &ProgressHandle, matches: impl Fn(&T) -> bool) {
+        if !progress.is_enabled() {
+            return;
+        }
+        if let Some(slot) = self.slots.iter_mut().rev().find(|slot| matches(&slot.item))
+            && slot.status.is_none()
+        {
+            slot.entries += 1;
+        } else {
+            progress.inc(1);
+        }
     }
 
     /// Records the terminal status of the obligation at `index`.
@@ -49,21 +84,17 @@ impl<T, S> InFlight<T, S> {
     pub(crate) fn complete(&mut self, index: usize, status: S) {
         let offset = self.offset(index);
         assert!(
-            self.slots[offset].1.replace(status).is_none(),
+            self.slots[offset].status.replace(status).is_none(),
             "transfer obligation completed more than once"
         );
     }
 
     /// Retires the completed prefix in input order.
     pub(crate) fn retire(&mut self, mut retired: impl FnMut(T, S)) {
-        while self
-            .slots
-            .front()
-            .is_some_and(|(_, status)| status.is_some())
-        {
-            let (item, status) = self.slots.pop_front().unwrap();
+        while self.slots.front().is_some_and(|slot| slot.status.is_some()) {
+            let slot = self.slots.pop_front().unwrap();
             self.first += 1;
-            retired(item, status.unwrap());
+            retired(slot.item, slot.status.unwrap());
         }
     }
 
@@ -71,9 +102,9 @@ impl<T, S> InFlight<T, S> {
     /// unfinished ones, once a stopped coordinator will finish no more.
     pub(crate) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
         self.first += self.slots.len();
-        for (item, status) in self.slots.drain(..) {
-            if let Some(status) = status {
-                retired(item, status);
+        for slot in self.slots.drain(..) {
+            if let Some(status) = slot.status {
+                retired(slot.item, status);
             }
         }
     }

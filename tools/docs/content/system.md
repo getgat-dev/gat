@@ -24,6 +24,7 @@ Use `gat system repair cache` to rebuild cache metadata when needed and look
 for missing objects across the current lock. Gat can recover each missing
 object from any matching regular working file, even without local state.
 This operation leaves working files and the lock alone and uses no remote.
+Progress counts each tracked file once. The summary counts distinct objects.
 Missing objects can be normal in a partial checkout.
 
 If the local state database is busy or access is denied, Gat stops before

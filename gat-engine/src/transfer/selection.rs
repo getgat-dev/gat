@@ -101,6 +101,16 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
     }
 }
 
+impl ObjectDemand<'_, ()> {
+    /// All selected paths share one local cache, regardless of route.
+    pub fn request(
+        &mut self,
+        object: &SelectedObject,
+    ) -> Result<bool, crate::RepositoryStateError> {
+        self.admit(object, (), |_| Ok(Some(())))
+    }
+}
+
 /// Streams selected desired-state rows through an engine-owned error surface.
 pub fn visit_current_state_objects<E>(
     view: DesiredView<'_>,
