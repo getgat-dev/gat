@@ -2654,6 +2654,104 @@ mod tests {
     }
 
     #[test]
+    fn bulk_refresh_rolls_back_on_failure_and_preserves_materialized_evidence_on_retry() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let initial: Vec<_> = (0..4096)
+            .map(|n| entry(&format!("data/{n:04}"), 1, 0))
+            .collect();
+        seed_published_desired(&repo, &mut store, initial.clone(), LockShardLevels::FLAT);
+        let materialized: Vec<_> = initial[..3]
+            .iter()
+            .map(|e| MaterializedRow {
+                path: e.path.clone(),
+                oid: e.oid,
+                proof: Some(stat_proof(42, 1000)),
+            })
+            .collect();
+        store.upsert_rows(&materialized).unwrap();
+        let fingerprint = store.desired_fingerprint().unwrap();
+        let target = Lock {
+            entries: vec![
+                initial[0].clone(),
+                entry("data/0001", 2, 0),
+                entry("new", 3, 0),
+            ],
+        };
+        crate::lock::LockStore::publish_complete_with_evidence(
+            &repo,
+            &target,
+            LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_import BEFORE INSERT ON state WHEN new.path = 'new'
+             BEGIN SELECT RAISE(ABORT, 'stop import'); END;",
+            )
+            .unwrap();
+        let failure = store.refresh_desired_state(&repo).unwrap_err();
+        assert!(
+            matches!(failure,
+                DesiredRefreshError::State(StateStoreError::QueryFailed { ref source, .. })
+                if source.to_string().contains("stop import")
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(store.desired_fingerprint().unwrap(), fingerprint);
+        assert_eq!(store.load_desired_as_lock().unwrap().entries, initial);
+        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_import")
+            .unwrap();
+
+        store.refresh_desired_state(&repo).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), target);
+        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
+        let dirty = store.dirty_rows().unwrap();
+        assert_eq!(
+            dirty
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["data/0001", "data/0002", "new"]
+        );
+        assert_eq!(dirty[0].materialized, Some(initial[1].oid));
+        assert_eq!(dirty[0].desired, Some(target.entries[1].oid));
+        assert_eq!(dirty[1].desired, None);
+        assert_eq!(dirty[2].materialized, None);
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn a_small_shard_update_cannot_replace_the_other_live_shards() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut lock = Lock {
+            entries: (0..4096)
+                .map(|n| entry(&format!("data/{n:04}"), 1, 0))
+                .collect(),
+        };
+        seed_published_desired(&repo, &mut store, lock.entries.clone(), levels);
+        lock.entries[0].oid = Oid::from_bytes([2; 32]);
+        crate::lock::LockStore::publish_complete_with_evidence(&repo, &lock, levels).unwrap();
+        store.refresh_desired_state(&repo).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), lock);
+    }
+
+    #[test]
     fn apply_shard_refresh_is_a_no_op_when_nothing_changed() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());

@@ -192,34 +192,67 @@ fn create_schema(conn: &Connection) -> Result<()> {
     install_indexes(conn)
 }
 
-/// Import into an empty mirror in one transaction. Each shard is sorted
-/// by path, but the complete stream loses that order across shards. Build
-/// indexes in bulk only for the keys that arrive out of order. Shard
-/// lookups are needed throughout the import to detect stale paths.
-pub(super) fn import_shards<T>(
-    tx: &rusqlite::Transaction<'_>,
-    count: usize,
-    import: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if count == 0
-        || tx
+/// When the whole new lock is available, import it in primary-key order.
+/// Incremental changes always retain their shard index and existing rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BulkImport {
+    Fresh,
+    Replace,
+}
+
+impl BulkImport {
+    pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
+        if !tx
             .prepare_cached("SELECT 1 FROM state LIMIT 1")?
             .exists([])?
-    {
-        return import();
+        {
+            return Ok(Some(Self::Fresh));
+        }
+
+        // Rebuilding is worthwhile for large contractions. Probe only the
+        // narrow indexes and leave sparse checkouts with large retirement
+        // backlogs alone, since a rebuild would revisit all those rows.
+        let threshold = i64::try_from(incoming.saturating_mul(2).max(4096)).unwrap_or(i64::MAX);
+        if tx
+            .prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?
+            .exists([threshold - 1])?
+            && !tx
+                .prepare_cached(
+                    "SELECT 1 FROM state WHERE desired_shard_id IS NULL LIMIT 1 OFFSET ?1",
+                )?
+                .exists([threshold / 2])?
+        {
+            Ok(Some(Self::Replace))
+        } else {
+            Ok(None)
+        }
     }
-    tx.execute_batch("DROP INDEX state_by_oid_prefix")
-        .state_context("deferring the content index for an empty checkout")?;
-    if count > 1 {
+
+    /// The caller's transaction owns both DDL and data. A failed write
+    /// rolls back the original rows and indexes together.
+    pub(super) fn run(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        import: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         tx.execute_batch(
-            "DROP INDEX state_desired_path;
-             DROP INDEX state_dirty_path;",
+            "DROP INDEX state_by_oid_prefix;
+             DROP INDEX state_by_desired_shard;",
         )
-        .state_context("deferring path indexes for a sharded import")?;
+        .state_context("deferring unordered indexes during import")?;
+        if self == Self::Replace {
+            tx.execute_batch(
+                "DROP INDEX state_desired_path;
+                 DROP INDEX state_dirty_path;
+                 DELETE FROM state WHERE materialized_oid IS NULL;
+                 UPDATE state SET desired_oid = NULL, desired_shard_id = NULL
+                 WHERE desired_oid IS NOT NULL;",
+            )
+            .state_context("retiring the previous desired state")?;
+        }
+        import()?;
+        install_indexes(tx)
     }
-    let result = import()?;
-    install_indexes(tx)?;
-    Ok(result)
 }
 
 fn install_indexes(conn: &Connection) -> Result<()> {
@@ -350,10 +383,9 @@ mod tests {
         let row = "INSERT INTO state(path, desired_oid, desired_shard_id)
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
-        assert_eq!(import_shards(&tx, 0, || Ok(indexes(&tx))).unwrap(), 4);
-        assert_eq!(import_shards(&tx, 1, || Ok(indexes(&tx))).unwrap(), 3);
-        let failure = import_shards(&tx, 2, || {
-            assert_eq!(indexes(&tx), 1);
+        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Fresh));
+        let failure = BulkImport::Fresh.run(&tx, || {
+            assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
             tx.execute_batch(row)?;
             Ok(())
@@ -363,15 +395,34 @@ mod tests {
         assert_eq!(indexes(&conn), 4);
 
         let tx = conn.transaction().unwrap();
-        import_shards(&tx, 2, || {
-            assert_eq!(indexes(&tx), 1);
-            tx.execute_batch(row)?;
-            Ok(())
-        })
-        .unwrap();
+        BulkImport::Fresh
+            .run(&tx, || {
+                assert_eq!(indexes(&tx), 2);
+                tx.execute_batch(row)?;
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(indexes(&tx), 4);
-        assert_eq!(import_shards(&tx, 2, || Ok(indexes(&tx))).unwrap(), 4);
+        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn bulk_replacement_requires_a_large_contraction_and_few_prior_retirements() {
+        let mut conn = database();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(
+            "WITH RECURSIVE items(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM items WHERE n < 8192)
+             INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
+             SELECT printf('file-%05d', n), zeroblob(32), 'gat.lock', zeroblob(32) FROM items;",
+        )
+        .unwrap();
+        assert_eq!(BulkImport::plan(&tx, 8191).unwrap(), None);
+        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Replace));
+        tx.execute_batch(
+            "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL WHERE path <= 'file-04096'",
+        ).unwrap();
+        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
     }
 
     #[test]

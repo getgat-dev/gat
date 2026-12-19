@@ -305,23 +305,40 @@ impl DesiredStateWrite<'_> {
         entries: &[Entry],
         shard_levels: crate::lock::LockShardLevels,
     ) -> Result<()> {
-        let chunk_size = sql_chunk_size(3);
-        let mut shards = Vec::with_capacity(entries.len().min(chunk_size));
-        for chunk in entries.chunks(chunk_size) {
-            shards.clear();
-            shards.extend(chunk.iter().map(|entry| {
-                CanonicalShardIdBuf::encode(LockShardId::for_path(&entry.path, shard_levels))
-            }));
-            let params = chunk.iter().zip(&shards).flat_map(|(entry, shard)| {
-                [
-                    ValueRef::from(shard.as_str()),
-                    ValueRef::from(entry.path.as_str()),
-                    ValueRef::Blob(entry.oid.as_bytes()),
-                ]
-            });
-            upsert_desired_chunk(&self.tx, "(?, ?, ?)", chunk.len(), params)?;
+        upsert_rows(
+            &self.tx,
+            entries.iter().map(|entry| {
+                (
+                    LockShardId::for_path(&entry.path, shard_levels),
+                    entry.path.as_str(),
+                    entry.oid,
+                )
+            }),
+        )
+    }
+}
+
+/// Write a path-ordered stream whose rows can belong to different shards.
+pub(super) fn upsert_rows<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    rows: impl Iterator<Item = (LockShardId, &'a str, super::Oid)>,
+) -> Result<()> {
+    let mut rows = rows.map(|(shard, path, oid)| (CanonicalShardIdBuf::encode(shard), path, oid));
+    let mut chunk = Vec::new();
+    loop {
+        chunk.clear();
+        chunk.extend(rows.by_ref().take(sql_chunk_size(3)));
+        if chunk.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let params = chunk.iter().flat_map(|(shard, path, oid)| {
+            [
+                ValueRef::from(shard.as_str()),
+                ValueRef::from(*path),
+                ValueRef::Blob(oid.as_bytes()),
+            ]
+        });
+        upsert_desired_chunk(tx, "(?, ?, ?)", chunk.len(), params)?;
     }
 }
 
@@ -650,9 +667,16 @@ where
         clear_desired_exact_tx(tx, &stale)?;
     }
 
+    upsert_shard_rows(tx, shard_id, rows())
+}
+
+pub(super) fn upsert_shard_rows<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    shard_id: LockShardId,
+    mut rows: impl Iterator<Item = (&'a str, super::Oid)>,
+) -> Result<()> {
     let shard_buf = CanonicalShardIdBuf::encode(shard_id);
     let chunk_size = sql_chunk_size_with_shared_binds(2, 1);
-    let mut rows = rows();
     let mut chunk = Vec::new();
     loop {
         chunk.clear();
