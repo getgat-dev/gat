@@ -361,22 +361,24 @@ const fn shard_predicate(shard: LockShardId) -> &'static str {
 }
 
 /// Paths currently attributed to `shard_id` that are absent from `paths`,
-/// the shard's replacement content. The replacement-path set is built
-/// lazily so importing a new shard skips it.
+/// the shard's ordered replacement content. Both inputs are in canonical
+/// path order, so only rows that actually leave the shard need storage.
 fn stale_shard_paths_tx<'rows>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
-    mut paths: impl Iterator<Item = &'rows str>,
+    paths: impl Iterator<Item = &'rows str>,
 ) -> Result<Vec<GatPath>> {
     let predicate = shard_predicate(shard_id);
     let shard_id = CanonicalShardIdBuf::encode(shard_id);
     let mut statement = tx
-        .prepare_cached(&format!("SELECT path FROM state WHERE {predicate}"))
+        .prepare_cached(&format!(
+            "SELECT path FROM state WHERE {predicate} ORDER BY path"
+        ))
         .state_context("preparing desired-shard path query")?;
     let mut rows = statement
         .query([shard_id.as_str()])
         .state_context("querying desired-shard paths")?;
-    let mut new_paths = None;
+    let mut incoming = paths.peekable();
     let mut stale = Vec::new();
     while let Some(row) = rows.next().state_context("reading desired-shard paths")? {
         let path = row
@@ -385,10 +387,11 @@ fn stale_shard_paths_tx<'rows>(
             .as_str()
             .map_err(rusqlite::Error::from)
             .state_context("reading desired-shard paths")?;
-        let new_paths: &std::collections::HashSet<&str> =
-            new_paths.get_or_insert_with(|| paths.by_ref().collect());
+        while incoming.peek().is_some_and(|next| *next < path) {
+            incoming.next();
+        }
         // A matching path was already validated by the replacement shard.
-        if !new_paths.contains(path) {
+        if incoming.next_if_eq(&path).is_none() {
             stale.push(super::decode_path(path.to_owned(), "desired-shard row")?);
         }
     }
@@ -632,7 +635,7 @@ pub(super) fn apply_shard_entries_tx(
 /// even for an unchanged OID and leaves the OID-derived `dirty` flag intact.
 ///
 /// `rows` is called up to twice (stale-path detection, then the upsert) and
-/// must yield the same sequence each time.
+/// must yield the same strictly path-ordered sequence each time.
 pub(super) fn apply_shard_rows_tx<'rows, I>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
@@ -1056,6 +1059,32 @@ mod tests {
             .query_row("SELECT count(*) FROM state", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn stale_paths_merge_stops_at_the_last_existing_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        for shard in [
+            LockShardId::flat(),
+            LockShardId::parse_canonical("gat.lock/01.tsv").unwrap(),
+        ] {
+            let tx = store.conn.transaction().unwrap();
+            let rows = ["a", "a!", "b", "c", "d"];
+            apply_shard_rows_tx(&tx, shard, || {
+                rows.map(|path| (path, gat_core::oid::Oid::from_bytes([1; 32])))
+                    .into_iter()
+            })
+            .unwrap();
+            let incoming = ["0", "a!", "a-", "b", "d"]
+                .into_iter()
+                .chain(std::iter::once_with(|| {
+                    panic!("read past the comparison range")
+                }));
+            let stale = stale_shard_paths_tx(&tx, shard, incoming).unwrap();
+            assert_eq!(stale, ["a", "c"]);
+        }
     }
 
     #[test]
