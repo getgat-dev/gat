@@ -435,7 +435,10 @@ impl<'a> ExecutePlanSink<'a> {
         let result = result.and_then(|()| self.release_held(None));
         sort_unresolved(self.outcome);
         match result {
-            Ok(()) => self.flush_pending(),
+            Ok(()) => {
+                self.flush_pending()?;
+                self.checkout.finish_aliases(self.store)
+            }
             Err(primary) if self.flush_failed => Err(primary),
             Err(primary) => Err(flush_after_failure(primary, self.flush_pending())),
         }
@@ -1222,6 +1225,108 @@ mod tests {
                 assert_eq!(std::fs::read(&file).unwrap(), b"new");
             }
         }
+    }
+
+    #[test]
+    fn case_only_directory_renames_include_every_managed_child_across_windows() {
+        for (old, new) in [("data", "Data"), ("Data", "data")] {
+            for rematerialize in [false, true] {
+                let tmp = git_repo();
+                let repo = repository(tmp.path());
+                set_strategy(&repo, "copy");
+                let children = ["a", "b", "nested/c", "nested/d"];
+                for child in children {
+                    track(&repo, &format!("{old}/{child}"), child.as_bytes());
+                }
+                sync(&repo, &SyncOptions::default()).unwrap();
+                for child in children {
+                    untrack(&repo, &format!("{old}/{child}"));
+                    track(&repo, &format!("{new}/{child}"), child.as_bytes());
+                }
+                let options = SyncOptions {
+                    policy: crate::ReconciliationPolicy::Validate { rematerialize },
+                    ..Default::default()
+                };
+                let mut limits = crate::limits::ExecutionLimits::tiny();
+                limits.sync.merge_window = std::num::NonZeroUsize::MIN;
+                let outcome = previewed_sync(&repo, &options, limits, new);
+                assert!(outcome.is_clean(), "{outcome:?}");
+                let names: Vec<_> = std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert!(names.iter().any(|name| name == new), "{names:?}");
+                assert!(names.iter().all(|name| name != old), "{names:?}");
+                for child in children {
+                    assert_eq!(
+                        std::fs::read(tmp.path().join(new).join(child)).unwrap(),
+                        child.as_bytes()
+                    );
+                }
+                assert_eq!(
+                    materialized_paths(&repo),
+                    children.map(|child| format!("{new}/{child}"))
+                );
+                assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_sibling_keeps_the_physical_parent_spelling() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        for child in ["a", "b"] {
+            track(&repo, &format!("data/{child}"), child.as_bytes());
+        }
+        sync(&repo, &SyncOptions::default()).unwrap();
+        for child in ["a", "b"] {
+            untrack(&repo, &format!("data/{child}"));
+            track(&repo, &format!("Data/{child}"), child.as_bytes());
+        }
+        let result = previewed_sync(&repo, &scoped_to("Data/a"), Default::default(), "Data/a");
+        assert!(result.is_clean(), "{result:?}");
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .any(|item| item.unwrap().file_name() == "data")
+        );
+        assert_eq!(std::fs::read(tmp.path().join("data/b")).unwrap(), b"b");
+
+        let result = sync(&repo, &SyncOptions::default()).unwrap();
+        assert!(result.is_clean(), "{result:?}");
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .all(|item| item.unwrap().file_name() != "data")
+        );
+    }
+
+    #[test]
+    fn a_directory_spelling_change_includes_newly_placed_siblings() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        for child in ["a", "b"] {
+            track(&repo, &format!("models/{child}"), child.as_bytes());
+        }
+        sync(&repo, &SyncOptions::default()).unwrap();
+        untrack(&repo, "models/a");
+        untrack(&repo, "models/b");
+        track(&repo, "Models/a", b"a");
+        track(&repo, "Models/nested/z", b"b");
+        let result = sync(&repo, &SyncOptions::default()).unwrap();
+        assert!(result.is_clean(), "{result:?}");
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .all(|item| item.unwrap().file_name() != "models")
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("Models/nested/z")).unwrap(),
+            b"b"
+        );
     }
 
     #[test]

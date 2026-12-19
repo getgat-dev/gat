@@ -350,6 +350,31 @@ impl<'a> CheckoutSpellings<'a> {
         self
     }
 
+    /// The spelling cursor may predate a commit. Consult the writer for
+    /// newly placed siblings and files settled by a previous scoped sync.
+    pub(crate) fn owns_child(
+        &self,
+        committed: &StateStore,
+        path: &str,
+        directory: bool,
+    ) -> Result<bool> {
+        if directory {
+            let (start, end) = super::descendant_range(path);
+            return Ok(committed.conn.prepare_cached(
+                "SELECT 1 FROM state WHERE path >= ?1 AND path < ?2 AND desired_oid IS NOT NULL LIMIT 1",
+            )?.exists([start, end])?);
+        }
+        if self.selection.is_some_and(|scope| !scope.matches_str(path)) {
+            return Ok(false);
+        }
+        Ok(committed
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM state WHERE path = ?1 AND desired_oid = materialized_oid",
+            )?
+            .exists([path])?)
+    }
+
     /// An excluded subtree can still own a selected file or one of its
     /// parents under another spelling. Find just the live names outside
     /// the raw exclusions that fold into them. Seek over the rest.

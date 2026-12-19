@@ -1,9 +1,10 @@
 //! A folded spelling is a search key. Only the filesystem can establish
 //! that the two paths name the very same directory entry.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization as _;
 
 /// An intentionally broad candidate key, shared with the state index.
@@ -45,7 +46,9 @@ fn fold_decomposed(chars: impl Iterator<Item = char>) -> String {
 /// listing current. Physical identities are always checked afresh.
 pub struct WorktreeCheckout<'root> {
     pub(super) root: &'root Path,
-    #[cfg(unix)]
+    // A directory may have children in several validation or commit
+    // windows. Conflicting requests for its spelling block the rename.
+    parents: BTreeMap<PathBuf, Option<PathBuf>>,
     spellings: Option<&'root crate::CheckoutSpellings<'root>>,
     #[cfg(unix)]
     links: Vec<DirectoryLinks>,
@@ -57,7 +60,7 @@ impl<'root> WorktreeCheckout<'root> {
     pub(super) const fn new(root: &'root Path) -> Self {
         Self {
             root,
-            #[cfg(unix)]
+            parents: BTreeMap::new(),
             spellings: None,
             #[cfg(unix)]
             links: Vec::new(),
@@ -66,21 +69,77 @@ impl<'root> WorktreeCheckout<'root> {
         }
     }
 
-    /// Limit Unix directory listings to possible ownership handoffs in
-    /// this checkout. Other platforms resolve the opened name directly.
+    pub(super) fn claim_parents(&mut self, old: &Path, new: &Path) {
+        for (from, to) in old.ancestors().zip(new.ancestors()).skip(1) {
+            if from == to {
+                break;
+            }
+            if from.file_name() == to.file_name() {
+                continue;
+            }
+            self.parents
+                .entry(from.to_owned())
+                .and_modify(|name| {
+                    if name.as_deref() != Some(to) {
+                        *name = None;
+                    }
+                })
+                .or_insert_with(|| Some(to.to_owned()));
+        }
+    }
+
+    /// Check the final, committed spelling of every child before changing
+    /// its parent. Descendants sort after ancestors, so visit in reverse.
+    /// No list of sibling files needs to survive a commit boundary.
+    pub fn finish_aliases<E>(self, committed: &crate::StateStore) -> Result<(), E>
+    where
+        E: From<super::WorktreeMutationError>
+            + From<super::WorktreePathError>
+            + From<crate::StateStoreError>,
+    {
+        let Some(spellings) = self.spellings else {
+            return Ok(());
+        };
+        for (from, destination) in self.parents.into_iter().rev() {
+            let Some(to) = destination else {
+                continue;
+            };
+            let Some(relative) = to
+                .strip_prefix(self.root)
+                .ok()
+                .and_then(|path| super::GatPath::normalize(path).ok())
+            else {
+                continue;
+            };
+            if super::check_ancestors(self.root, &from, super::Access::Mutate)?
+                != super::Ancestry::Directories
+                || super::entry_kind(&from)? != super::EntryKind::Directory
+                || !same_directory(&from, &to).unwrap_or(false)
+                || !super::directory_matches::<E>(&from, relative.as_str(), &mut |path, kind| {
+                    Ok(spellings.owns_child(committed, path, kind.is_dir())?)
+                })?
+            {
+                continue;
+            }
+            fs::rename(&from, &to).map_err(|source| super::WorktreeMutationError::Io {
+                operation: "renaming",
+                path: from
+                    .strip_prefix(self.root)
+                    .unwrap_or(&from)
+                    .display()
+                    .to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Limit spelling changes and physical name lookups to this checkout.
     #[must_use]
     pub fn with_spellings(self, spellings: &'root crate::CheckoutSpellings<'root>) -> Self {
-        #[cfg(unix)]
-        {
-            Self {
-                spellings: Some(spellings),
-                ..self
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = spellings;
-            self
+        Self {
+            spellings: Some(spellings),
+            ..self
         }
     }
 

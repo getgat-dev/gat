@@ -167,9 +167,11 @@ impl<'root> WorktreeClient<'root> {
         if removed.is_empty() {
             return Ok(false);
         }
-        let removed = removed.iter().map(GatPath::as_str).collect();
+        let removed: HashSet<_> = removed.iter().map(GatPath::as_str).collect();
         let dest = resolve_worktree_path(self.root, path)?;
-        directory_clears(&dest, path.as_str(), &removed)
+        directory_matches(&dest, path.as_str(), &mut |child, kind| {
+            Ok(kind.is_dir() || removed.contains(child))
+        })
     }
 
     /// Remove a managed file. A receipt is returned only when a file was
@@ -248,34 +250,26 @@ impl WorktreeCheckout<'_> {
         Ok(true)
     }
 
-    /// Both names denote the same physical entry. Normalize from the
-    /// leaf up, stopping at the first directory with any other children.
-    /// A file selection cannot authorize renaming unrelated siblings.
+    /// Both names denote the same physical entry. Only the leaf is
+    /// authorized here. Directory changes need all siblings to agree.
     fn rename_alias(
         &mut self,
         old: &Path,
         new: &Path,
         prior: &GatPath,
     ) -> Result<(), WorktreeMutationError> {
-        let mut child = None;
-        for (from, to) in old.ancestors().zip(new.ancestors()) {
-            if from == to || child.is_some_and(|name| !sole_child(from, name)) {
-                break;
-            }
-            child = to.file_name();
-            if from.file_name() == to.file_name() {
-                continue;
-            }
+        if old.file_name() != new.file_name() {
             #[cfg(unix)]
-            self.before_mutation(from);
-            std::fs::rename(from, to).map_err(|source| WorktreeMutationError::Io {
+            self.before_mutation(old);
+            std::fs::rename(old, new).map_err(|source| WorktreeMutationError::Io {
                 operation: "renaming",
                 path: prior.to_string(),
                 source,
             })?;
             #[cfg(unix)]
-            self.update_link(from, identity::LinkChange::Renamed(to));
+            self.update_link(old, identity::LinkChange::Renamed(new));
         }
+        self.claim_parents(old, new);
         Ok(())
     }
 
@@ -342,16 +336,6 @@ impl WorktreeCheckout<'_> {
         }
         Ok(Retirement::Retired(receipt))
     }
-}
-
-/// The confined path supplied the entry. Require an exact, complete
-/// listing before changing the spelling of its containing directory.
-fn sole_child(parent: &Path, name: &std::ffi::OsStr) -> bool {
-    let Ok(mut entries) = std::fs::read_dir(parent) else {
-        return false;
-    };
-    matches!(entries.next(), Some(Ok(child)) if child.file_name() == name)
-        && entries.next().is_none()
 }
 
 /// The result of publishing one desired file.
@@ -1108,10 +1092,13 @@ fn obstruction(root: &Path, path: &GatPath) -> PathResult<Option<Obstruction>> {
     }
 }
 
-/// Whether removing `removed` and pruning would empty `dir` (named `rel`) and
-/// then remove it: every entry beneath must be a removed file or a directory
-/// that clears the same way, and at least one removal must touch it.
-fn directory_clears(dir: &Path, rel: &str, removed: &HashSet<&str>) -> PathResult<bool> {
+/// Every directory must contain at least one authorized leaf. Never
+/// follow symlinks or descend through an unauthorized directory.
+fn directory_matches<E: From<WorktreePathError>>(
+    dir: &Path,
+    rel: &str,
+    matches: &mut impl FnMut(&str, std::fs::FileType) -> Result<bool, E>,
+) -> Result<bool, E> {
     let io_error = |path: &Path| {
         let path = path.to_path_buf();
         move |source| WorktreePathError::Io {
@@ -1124,17 +1111,15 @@ fn directory_clears(dir: &Path, rel: &str, removed: &HashSet<&str>) -> PathResul
     for entry in std::fs::read_dir(dir).map_err(io_error(dir))? {
         let entry = entry.map_err(io_error(dir))?;
         let name = entry.file_name();
-        // A name gat cannot track is never a removed managed file.
+        // An unrepresentable name can never be a managed file.
         let Some(name) = name.to_str() else {
             return Ok(false);
         };
         let child = format!("{rel}/{name}");
-        let cleared = if entry.file_type().map_err(io_error(&entry.path()))?.is_dir() {
-            directory_clears(&entry.path(), &child, removed)?
-        } else {
-            removed.contains(child.as_str())
-        };
-        if !cleared {
+        let kind = entry.file_type().map_err(io_error(&entry.path()))?;
+        if !matches(&child, kind)?
+            || (kind.is_dir() && !directory_matches(&entry.path(), &child, matches)?)
+        {
             return Ok(false);
         }
         touched = true;
