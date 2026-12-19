@@ -9,7 +9,7 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishObject, RemoteCatalogError, RemoteId,
+    DesiredOperation, HistoryError, ObjectDemand, RemoteCatalogError, RemoteCopy, RemoteId,
     RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
@@ -35,14 +35,14 @@ pub struct RemoteStatusOutcome {
 
 #[derive(Default)]
 struct PendingCopies {
-    missing: Vec<PublishObject>,
+    missing: Vec<RemoteCopy>,
     mount_only: HashSet<(RemoteId, Oid)>,
 }
 
 impl PendingCopies {
     // Checks complete in selection order. A later path may still change
     // the mount requirement for a missing object, never for a present one.
-    fn retire(&mut self) -> impl FnMut(PublishObject, bool) {
+    fn retire(&mut self) -> impl FnMut(RemoteCopy, bool) {
         |copy, present| {
             if present {
                 self.mount_only.remove(&(copy.remote.id(), copy.oid));
@@ -168,7 +168,7 @@ pub fn remote_status_with_desired_operation(
         }
         let admitting = check.take().expect("a failed check ends the walk");
         check = Some(if new {
-            let copy = PublishObject::new(object.oid, object.representative_path, remote);
+            let copy = RemoteCopy::new(object.oid, object.representative_path, remote);
             admitting.check(copy, &mut pending.retire())?
         } else {
             admitting.share_path(object.oid, remote.id(), &mut pending.retire())?

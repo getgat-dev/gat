@@ -147,10 +147,10 @@ impl<'repo> Operation<'repo> {
     }
 
     /// Starts this operation's streaming remote-presence check.
-    pub fn presence_check<T: crate::RemotePresenceObligation>(
+    pub fn presence_check(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
-    ) -> crate::PresenceCheck<'_, T> {
+    ) -> crate::PresenceCheck<'_> {
         crate::PresenceCheck::new(self.transfer_services(), progress)
     }
 

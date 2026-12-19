@@ -10,10 +10,9 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishObject, PublishStatus,
-    RemoteCatalogError, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
-    SelectedObject, UnknownRemoteOverrideError, UploadError, visit_current_state_objects,
-    visit_history_objects,
+    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
+    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
+    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -316,7 +315,7 @@ impl PushWalk<'_, '_> {
             .expect("a failed publication ends the walk");
         let mut retire = |obligation, status| self.retired.record(obligation, status);
         self.publisher = Some(if new {
-            let obligation = PublishObject::new(oid, object.representative_path, remote);
+            let obligation = RemoteCopy::new(oid, object.representative_path, remote);
             publisher.publish(obligation, &mut retire)?
         } else {
             publisher.share_path(oid, remote.id(), &mut retire)?
@@ -333,7 +332,7 @@ struct Retired {
 }
 
 impl Retired {
-    fn record(&mut self, object: PublishObject, status: PublishStatus) {
+    fn record(&mut self, object: RemoteCopy, status: PublishStatus) {
         let counts = self.destinations.entry(object.remote.id()).or_default();
         let reason = match status {
             PublishStatus::AlreadyPresent => {

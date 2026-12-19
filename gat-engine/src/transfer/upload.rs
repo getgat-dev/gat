@@ -1,4 +1,4 @@
-use super::{RemotePresenceObligation, TransferCacheError, diagnostic_remote};
+use super::{RemoteCopy, TransferCacheError, diagnostic_remote};
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_executor::RemoteExecutor;
@@ -210,13 +210,13 @@ impl UploadWriteFailureKind {
 pub(crate) fn worker_error(
     catalog: &RemoteCatalog,
     policy: &EffectivePathPolicy,
-    object: &impl RemotePresenceObligation,
+    object: &RemoteCopy,
     source: WorkerError,
 ) -> UploadError {
     match source {
         WorkerError::Cancelled => UploadError::Cancelled,
         WorkerError::FileWrite(source) => {
-            let (remote_name, route) = diagnostic_remote(catalog, policy, object.resolved_remote());
+            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::FileWrite {
                 kind: UploadWriteFailureKind::from_io(source.source.kind()),
                 state: if source.is_published() {
@@ -228,7 +228,7 @@ pub(crate) fn worker_error(
                 },
                 remote_name,
                 route,
-                path: object.representative_path().clone(),
+                path: object.representative_path.clone(),
                 source: Box::new(source),
             }
         }
@@ -242,47 +242,47 @@ pub(crate) fn worker_error(
         },
         WorkerError::CacheOpen(source) => UploadError::CacheOpen {
             kind: io_cache_kind(source.io_kind()),
-            path: object.representative_path().clone(),
+            path: object.representative_path.clone(),
             source,
         },
         WorkerError::CacheRead(source) => UploadError::CacheRead {
             kind: io_cache_kind(source.kind()),
-            path: object.representative_path().clone(),
+            path: object.representative_path.clone(),
             source,
         },
         WorkerError::WriterOpen(source) => {
             let kind = UploadRemoteFailureKind::from_remote(&source);
-            let (remote_name, route) = diagnostic_remote(catalog, policy, object.resolved_remote());
+            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::WriterOpen {
                 kind,
                 remote_name,
                 route,
-                path: object.representative_path().clone(),
+                path: object.representative_path.clone(),
                 source: Box::new(source),
             }
         }
         WorkerError::WriterWrite(source) => {
             let kind = UploadWriteFailureKind::from_io(source.kind());
-            let (remote_name, route) = diagnostic_remote(catalog, policy, object.resolved_remote());
+            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::WriterWrite {
                 kind,
                 remote_name,
                 route,
-                path: object.representative_path().clone(),
+                path: object.representative_path.clone(),
                 source,
             }
         }
         WorkerError::WriterFinalize(source) => {
-            let (remote_name, route) = diagnostic_remote(catalog, policy, object.resolved_remote());
+            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::WriterFinalize {
                 remote_name,
                 route,
-                path: object.representative_path().clone(),
+                path: object.representative_path.clone(),
                 source,
             }
         }
         WorkerError::Task(source) => UploadError::TaskFailed {
-            path: object.representative_path().clone(),
+            path: object.representative_path.clone(),
             source,
         },
     }

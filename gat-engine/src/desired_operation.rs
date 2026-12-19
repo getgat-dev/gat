@@ -90,10 +90,10 @@ impl<'repo> SelectionOperation<'_, 'repo> {
         self.operation.publisher(progress)
     }
     /// Starts the operation's streaming remote-presence check.
-    pub fn presence_check<T: crate::RemotePresenceObligation>(
+    pub fn presence_check(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
-    ) -> crate::PresenceCheck<'_, T> {
+    ) -> crate::PresenceCheck<'_> {
         self.operation.presence_check(progress)
     }
     /// Starts the operation's streaming download pipeline.

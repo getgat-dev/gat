@@ -24,8 +24,8 @@ pub struct Routing<'op> {
 }
 pub use cache_error::{TransferCacheError, TransferCacheOperation};
 pub use download::{DownloadFailure, DownloadOutcome, Downloader};
-pub use presence::{RemotePresenceError, RemotePresenceObligation};
-pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Publisher};
+pub use presence::RemotePresenceError;
+pub use publish::{PresenceCheck, PublishError, PublishStatus, Publisher, RemoteCopy};
 pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
 pub use repair::{RepairResult, repair};
@@ -292,7 +292,7 @@ mod tests {
             })
         ));
 
-        let object = PublishObject::new(oid, path.clone(), remote);
+        let object = RemoteCopy::new(oid, path.clone(), remote);
         assert!(matches!(
             operation
                 .presence_check(ProgressHandle::default())
