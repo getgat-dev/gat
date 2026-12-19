@@ -371,7 +371,7 @@ mod tests {
             vec![GatGlobPattern::parse("skip/**").unwrap()],
         );
         let mut earlier = EarlierCopies::new(&store, &selection);
-        earlier.remember([&oid].into_iter());
+        earlier.remember(std::iter::once(&oid));
         assert!(earlier.evicted.may_contain(&other));
         let before = crate::state::test_support::snapshot().3;
         let mut found = Vec::new();

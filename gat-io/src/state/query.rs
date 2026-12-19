@@ -314,10 +314,9 @@ impl ExcludedRanges {
                 }
                 if range.lower < *start {
                     included.push(LexicalRange {
-                        lower: range.lower,
+                        lower: std::mem::replace(&mut range.lower, end.clone()),
                         upper: Some(start.clone()),
                     });
-                    range.lower = end.clone();
                 } else if range.lower < *end {
                     range.lower.clone_from(end);
                 }

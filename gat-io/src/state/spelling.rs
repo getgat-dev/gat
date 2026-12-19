@@ -359,10 +359,9 @@ impl<'a> CheckoutSpellings<'a> {
         directory: bool,
     ) -> Result<bool> {
         if directory {
-            let (start, end) = super::descendant_range(path);
             return Ok(committed.conn.prepare_cached(
                 "SELECT 1 FROM state WHERE path >= ?1 AND path < ?2 AND desired_oid IS NOT NULL LIMIT 1",
-            )?.exists([start, end])?);
+            )?.exists(super::descendant_range(path))?);
         }
         if self.selection.is_some_and(|scope| !scope.matches_str(path)) {
             return Ok(false);

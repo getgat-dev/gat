@@ -284,7 +284,7 @@ struct Downloads<'op, 'a> {
 }
 
 impl<'op, 'a> Downloads<'op, 'a> {
-    fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
+    const fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
         Self {
             routing: downloader.routing(),
             downloader: Some(downloader),
