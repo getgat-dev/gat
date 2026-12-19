@@ -159,6 +159,25 @@ impl MountOwnership {
             .longest_prefix(path)
             .map(|(target, name)| MountOwner { name, target })
     }
+
+    /// Whether a recursive selection could include a mount-owned file.
+    /// Ignore rules and actual contents are resolved by discovery.
+    #[must_use]
+    pub fn overlaps_selection(
+        &self,
+        directory: Option<&gat_core::lexical_path::GatPath>,
+        glob: Option<&gat_core::globs::GatGlobPattern>,
+    ) -> bool {
+        if directory.is_some_and(|path| self.owner_for_path(path).is_some()) {
+            return true;
+        }
+        self.mounts.entries.keys().any(|target| {
+            directory.is_none_or(|dir| target.is_or_under(dir))
+                && glob.is_none_or(|glob| {
+                    glob.matches(target.as_str()) || glob.can_match_descendant(target.as_str())
+                })
+        })
+    }
 }
 
 /// Compiled, operation-scoped path policy: mount ownership and path-based

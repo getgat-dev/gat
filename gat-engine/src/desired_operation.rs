@@ -18,21 +18,19 @@
 //! `DesiredOperation` is a *read capability*, not a mutation-phase-only
 //! object: its underlying `SQLite` read transaction/WAL pin may legitimately
 //! stay alive for the entire duration of a read-only streaming transfer.
-//! Read-only `push`, `fetch`, and `status --remote` hold it (via
+//! `push`, `fetch`, and `status --remote` hold it (via
 //! [`DesiredOperation::split_for_selection`]) across their whole bounded
 //! streaming transfer -- selection, remote I/O, and completion all
 //! interleave with the desired cursor still pinned -- rather than being
 //! required to finish selection and release the desired reader before
 //! any network I/O starts.
 //!
-//! [`DesiredOperation::finish_selection`] is the one mandatory consuming boundary, but
-//! it is required only immediately *before* a composite operation enters
-//! mutating worktree/materialized-state reconciliation (`pull`'s
-//! transition into the command's sync-with-operation boundary, `gat hook`'s
-//! implicit-fetch transition into the same). A command that never mutates through this
-//! `DesiredOperation` at all (plain `push`/`fetch`/`status --remote`) may
-//! simply let it drop at the end of the command; there is no requirement
-//! to call `finish_selection` first.
+//! Transfer commands with local recovery consume the reader through
+//! [`DesiredOperation::finish_recovery`], even after failure. Recovery retires
+//! conflicting stats before retrying an object. Completion drains remaining
+//! evidence and rechecks the selected generation. Other commands
+//! use [`DesiredOperation::finish_selection`] before reconciliation or drop
+//! the reader when there are no mutations.
 
 use crate::desired_view::DesiredView;
 use crate::operation::Operation;
@@ -203,6 +201,21 @@ impl<'repo> DesiredOperation<'repo> {
     pub fn finish_selection(self) -> Operation<'repo> {
         drop(self.desired);
         self.operation
+    }
+
+    /// Release the pinned generation and finish any outstanding invalidations,
+    /// including on a failed or cancelled transfer.
+    ///
+    /// # Errors
+    /// Returns an error if the repository changed or the ledger cannot be updated.
+    pub fn finish_recovery(self) -> std::result::Result<Operation<'repo>, crate::SyncError> {
+        let mut operation = self.finish_selection();
+        let (repo, snapshot, session) = operation.split_for_sync();
+        let evidence = session.cache_session_mut().take_recovery_evidence();
+        if !evidence.is_empty() {
+            repo.invalidate_recovery_proofs(evidence.pending(), Some(snapshot.desired_revision()))?;
+        }
+        Ok(operation)
     }
 }
 

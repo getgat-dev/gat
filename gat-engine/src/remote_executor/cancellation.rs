@@ -41,6 +41,17 @@ impl TransferCancellation {
         self.state.interrupt.load(Ordering::Acquire)
     }
 
+    /// Local recovery belongs to the invocation even when no remote is opened.
+    pub(crate) fn recovery_source(
+        &self,
+        worktree: gat_io::WorktreeClient<'_>,
+    ) -> gat_io::WorktreeSource {
+        let cancellation = self.clone();
+        worktree
+            .source()
+            .with_cancellation(move || cancellation.is_cancelled())
+    }
+
     pub(crate) fn git_interrupt(&self) -> &AtomicBool {
         &self.state.interrupt
     }

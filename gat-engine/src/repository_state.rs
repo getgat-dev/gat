@@ -14,7 +14,9 @@
 //! must prove -- via [`crate::repository::Repository::revalidate_desired_revision`] -- that the
 //! desired revision it is about to mutate the working tree/materialized
 //! state under still matches the revision its policy/selection were
-//! derived from, before performing that mutation.
+//! derived from, before performing that mutation. Retiring an exact stat
+//! proof disproved by recovery is independent of the desired revision.
+//! It can neither adopt a file nor replace a newer proof.
 //!
 //! Desired-revision acquisition and revalidation are repository behavior
 //! with their own I/O (reading `gat.lock`,
