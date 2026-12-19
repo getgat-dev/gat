@@ -9,8 +9,6 @@ use crate::file_state::StatProof;
 use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, ShardObservationChange};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, LockDomainError};
-#[cfg(any(test, feature = "test-support"))]
-use rusqlite::OptionalExtension;
 
 /// Failures while coherently observing the live desired lock and applying
 /// its incremental mirror refresh.
@@ -738,15 +736,9 @@ impl StateStore {
             return Ok(());
         }
 
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning desired-state transaction")?;
-
-        apply_shard_refresh_tx(&tx, changed_or_new, stat_only_updates, removed_shards)?;
-
-        tx.commit()
-            .state_context("committing desired-state refresh")
+        self.desired_write(|write| {
+            apply_shard_refresh_tx(&write.tx, changed_or_new, stat_only_updates, removed_shards)
+        })
     }
 
     /// Rebuild the desired mirror and shard catalog from certified lock evidence.
@@ -754,13 +746,7 @@ impl StateStore {
         &mut self,
         evidence: crate::lock::FullLockEvidence<'_>,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning desired-state transaction")?;
-        apply_full_lock_evidence_tx(&tx, evidence)?;
-        tx.commit()
-            .state_context("committing desired-state refresh")
+        self.desired_write(|write| apply_full_lock_evidence_tx(&write.tx, evidence))
     }
 
     /// The current whole-desired-lock-set [`crate::lock::CanonicalDesiredIdentity`]
@@ -840,66 +826,47 @@ impl StateStore {
         Ok(())
     }
 
-    /// Whether any path is currently flagged dirty. Only used by tests;
-    /// production code queries [`Self::dirty_rows_in_scope`] directly
-    /// (an empty result already means "nothing is dirty").
-    #[cfg(any(test, feature = "test-support"))]
+    /// One seek in the partial index tells validation whether the lock
+    /// could be replacing a previously materialized version.
     pub fn has_dirty(&self) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT 1 FROM state WHERE dirty = 1 LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .state_context("checking dirty state")?
-            .is_some())
+        self.conn
+            .prepare_cached("SELECT 1 FROM state WHERE dirty = 1 LIMIT 1")
+            .and_then(|mut probe| probe.exists([]))
+            .state_context("checking dirty state")
     }
 
-    /// Every dirty path, in sorted order, with its current desired/
-    /// materialized halves. Only used by tests; production planning
-    /// calls [`Self::dirty_rows_in_scope_after`] directly so path scope
-    /// and keyset pagination can be pushed into the same indexed query.
+    /// Every dirty path in order, for tests of the ledger.
     #[cfg(any(test, feature = "test-support"))]
     pub fn dirty_rows(&self) -> Result<Vec<DirtyRow>> {
         self.dirty_rows_in_scope(None)
     }
 
-    /// Like [`Self::dirty_rows`], but restricted to exactly `scope` plus
-    /// everything nested under it (same lexical byte-range semantics as
-    /// `descendant_range`/[`Self::with_rows_in_scope`]), or every dirty
-    /// row when `scope` is `None`. Kept for tests that assert scoping in
-    /// isolation from pagination; production planning calls
-    /// [`Self::dirty_rows_in_scope_after`] directly.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn dirty_rows_in_scope(
-        &self,
-        scope: Option<&gat_core::lexical_path::GatPath>,
-    ) -> Result<Vec<DirtyRow>> {
-        query_dirty_rows(&self.conn, scope, None, -1)
+    pub fn dirty_rows_in_scope(&self, scope: Option<&GatPath>) -> Result<Vec<DirtyRow>> {
+        let mut pages = super::query::CheckoutScan::new(super::DesiredQuery::in_scope(scope));
+        pages.read(&self.conn, DIRTY_ROWS, usize::MAX, decode_dirty_row)
     }
 
-    /// Visit dirty rows in the exact-or-descendant scope using keyset pagination: only
-    /// rows with `path > after` are returned (`after` is the last path
-    /// seen in the previous page, or `None` for the first page), and at
-    /// most `limit` rows are returned. Lets a fresh/large sync stream
-    /// dirty rows in bounded chunks -- fetch a chunk, materialize/persist
-    /// it, then fetch the next -- instead of loading every dirty row (and
-    /// building every corresponding action) into memory at once. `path`
-    /// order is stable and strictly increasing across pages because the
-    /// underlying query is `ORDER BY path`, and processed rows
-    /// stop being `dirty = 1` once their state is persisted, so this
-    /// keyset walk never re-visits or skips a row even though the dirty
-    /// set shrinks as pagination proceeds.
-    pub fn dirty_rows_in_scope_after(
+    /// Stream selected dirty paths in order, closing the index cursor before
+    /// the caller can apply each bounded batch.
+    pub fn visit_dirty_pages<E>(
         &self,
-        scope: Option<&gat_core::lexical_path::GatPath>,
-        after: Option<&gat_core::lexical_path::GatPath>,
-        limit: usize,
-    ) -> Result<Vec<DirtyRow>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        query_dirty_rows(&self.conn, scope, after, limit)
+        selection: &gat_core::selection::Selection,
+        limit: std::num::NonZeroUsize,
+        mut visit: impl FnMut(Vec<DirtyRow>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StateStoreError>,
+    {
+        let mut pages =
+            super::query::CheckoutScan::new(super::DesiredQuery::for_selection(selection));
+        loop {
+            let rows = pages.read(&self.conn, DIRTY_ROWS, limit.get(), decode_dirty_row)?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            visit(rows)?;
+        }
     }
 }
 
@@ -1032,7 +999,7 @@ fn read_desired_identity_tx(
     read_desired_fingerprint(tx).map(crate::lock::CanonicalDesiredIdentity::from_bytes)
 }
 
-fn read_desired_fingerprint(conn: &Connection) -> Result<[u8; 32]> {
+pub(super) fn read_desired_fingerprint(conn: &Connection) -> Result<[u8; 32]> {
     conn.prepare_cached("SELECT desired_fingerprint FROM reconciliation_meta WHERE id = 1")
         .state_context("preparing desired fingerprint query")?
         .query_row([], |row| {
@@ -1148,7 +1115,7 @@ pub(super) fn apply_shard_catalog_tx(
 }
 
 /// A dirty path with its current desired/materialized halves, as
-/// produced by [`StateStore::dirty_rows_in_scope_after`]. Reconciliation identity
+/// produced by [`StateStore::visit_dirty_pages`]. Reconciliation identity
 /// is OID-only, so a dirty row carries just the desired/materialized OIDs
 /// (no size); the optional stat proof is a worktree acceleration recorded
 /// per-path in `materialized_proof` and consulted during full planning,
@@ -1160,108 +1127,15 @@ pub struct DirtyRow {
     pub materialized: Option<Oid>,
 }
 
-fn collect_dirty_rows(
-    stmt: &mut rusqlite::Statement<'_>,
-    params: impl rusqlite::Params,
-    query_context: &str,
-    read_context: &str,
-) -> Result<Vec<DirtyRow>> {
-    let mut rows = stmt.query(params).state_context(query_context)?;
-    let mut decoded = Vec::new();
-    while let Some(row) = rows.next().state_context(read_context)? {
-        let path = row.get(0).state_context(read_context)?;
-        let desired = super::optional_blob_column(row, 1).state_context(read_context)?;
-        let materialized = super::optional_blob_column(row, 2).state_context(read_context)?;
-        decoded.push(DirtyRow {
-            path: super::decode_path(path, "dirty-row join")?,
-            desired: decode_optional_oid(desired)?,
-            materialized: decode_optional_oid(materialized)?,
-        });
-    }
-    Ok(decoded)
-}
+const DIRTY_ROWS: (&str, &str) =
+    ordered_range_sql!("path, desired_oid, materialized_oid", "dirty = 1");
 
-/// Shared query behind `StateStore::dirty_rows_in_scope` and
-/// [`StateStore::dirty_rows_in_scope_after`]: dirty rows in
-/// `scope` (or every dirty row when `scope` is `None`), optionally
-/// keyset-paginated past `after`, capped at `limit` (`-1` for no cap --
-/// `SQLite` treats a negative `LIMIT` as unbounded).
-fn query_dirty_rows(
-    conn: &Connection,
-    scope: Option<&gat_core::lexical_path::GatPath>,
-    after: Option<&gat_core::lexical_path::GatPath>,
-    limit: i64,
-) -> Result<Vec<DirtyRow>> {
-    match scope {
-        Some(scope) => {
-            let (lower, upper) = descendant_range(scope.as_str());
-            if let Some(after) = after.filter(|path| *path >= scope) {
-                // The exact key has already been passed. Seek straight to the
-                // frontier, even if earlier dirty rows remain unprocessed.
-                let start = lower.as_str().max(after.as_str());
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT path, desired_oid, materialized_oid
-                         FROM state WHERE dirty = 1
-                           AND path >= ?1 AND path < ?2 AND path != ?3
-                         ORDER BY path LIMIT ?4",
-                    )
-                    .state_context("preparing scoped dirty-rows page query")?;
-                collect_dirty_rows(
-                    &mut stmt,
-                    (start, &upper, after.as_str(), limit),
-                    "querying scoped dirty rows page",
-                    "reading scoped dirty rows page",
-                )
-            } else {
-                let mut stmt = conn
-                    .prepare_cached(ordered_scope_sql!(
-                        "SELECT path, desired_oid, materialized_oid FROM state WHERE dirty = 1",
-                        " LIMIT ?4"
-                    ))
-                    .state_context("preparing scoped dirty-rows query")?;
-                collect_dirty_rows(
-                    &mut stmt,
-                    (scope.as_str(), &lower, &upper, limit),
-                    "querying scoped dirty rows",
-                    "reading scoped dirty rows",
-                )
-            }
-        }
-        None => {
-            if let Some(after) = after {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT path, desired_oid, materialized_oid
-                     FROM state WHERE dirty = 1 AND path > ?1
-                     ORDER BY path
-                     LIMIT ?2",
-                    )
-                    .state_context("preparing dirty-rows page query")?;
-                collect_dirty_rows(
-                    &mut stmt,
-                    (after.as_str(), limit),
-                    "querying dirty rows page",
-                    "reading dirty rows page",
-                )
-            } else {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT path, desired_oid, materialized_oid
-                     FROM state WHERE dirty = 1
-                     ORDER BY path
-                     LIMIT ?1",
-                    )
-                    .state_context("preparing dirty-rows query")?;
-                collect_dirty_rows(
-                    &mut stmt,
-                    (limit,),
-                    "querying dirty rows",
-                    "reading dirty rows",
-                )
-            }
-        }
-    }
+fn decode_dirty_row(row: &rusqlite::Row<'_>) -> Result<DirtyRow> {
+    Ok(DirtyRow {
+        path: super::decode_path(row.get(0)?, "dirty-row join")?,
+        desired: decode_optional_oid(super::optional_blob_column(row, 1)?)?,
+        materialized: decode_optional_oid(super::optional_blob_column(row, 2)?)?,
+    })
 }
 
 fn decode_optional_oid(oid: Option<&[u8]>) -> Result<Option<Oid>> {
@@ -1294,7 +1168,10 @@ fn apply_shard_refresh_tx(
     // ignore an owned `Vec<Entry>` clone per shard.
     let meta: Vec<ChangedShardMeta> = changed_or_new.iter().map(ChangedShardMeta::from).collect();
     apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)?;
-    Ok(())
+    super::duplicates::DuplicateSummary::save_shards(
+        tx,
+        changed_or_new.iter().map(|shard| shard.entries.as_slice()),
+    )
 }
 
 pub(super) fn apply_full_lock_evidence_tx(
@@ -1320,6 +1197,7 @@ pub(super) fn apply_full_lock_evidence_tx(
     }
 
     let mut meta = Vec::with_capacity(shards.len());
+    let mut summary = super::duplicates::DuplicateSummary::default();
     for shard in shards {
         let shard_id = shard.shard_id();
         meta.push(ChangedShardMeta {
@@ -1328,9 +1206,10 @@ pub(super) fn apply_full_lock_evidence_tx(
             identity: shard.identity(),
             proof: Some(shard.proof()),
         });
-        apply_shard_rows_tx(tx, shard_id, || shard.rows())?;
+        apply_shard_rows_tx(tx, shard_id, || shard.rows(), |oid| summary.observe(oid))?;
     }
-    apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)
+    apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)?;
+    summary.save(tx)
 }
 
 #[cfg(test)]

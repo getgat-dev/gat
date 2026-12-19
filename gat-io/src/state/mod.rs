@@ -60,7 +60,6 @@
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
 //! CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
-//! CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
 //! ```
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
@@ -104,30 +103,34 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
+use std::cell::RefCell;
 use std::path::Path;
 
-// A single OR predicate makes SQLite sort the entire scope before yielding
-// its first row. The exact key and descendant interval are disjoint, so
-// UNION ALL can merge two ordered index searches without a temporary tree.
-macro_rules! ordered_scope_sql {
-    ($select:literal $(, $tail:literal)?) => {
-        concat!(
-            $select, " AND path = ?1 UNION ALL ",
-            $select, " AND path >= ?2 AND path < ?3 ORDER BY path"
-            $(, $tail)?
+// Keep both constraints indexable when the range has an upper bound.
+macro_rules! ordered_range_sql {
+    ($columns:literal $(, $predicate:literal)?) => {
+        (
+            concat!("SELECT ",$columns," FROM state WHERE path >= ?1",
+                    $(" AND ", $predicate,)? " ORDER BY path"),
+            concat!("SELECT ",$columns," FROM state WHERE path >= ?1 AND path < ?2",
+                    $(" AND ", $predicate,)? " ORDER BY path"),
         )
     };
 }
 
 mod desired;
+mod duplicates;
 mod error;
 mod maintenance;
 mod materialized;
 mod movement;
 mod query;
 mod reconciliation;
+mod recovery;
 mod repository;
 mod schema;
+mod spelling;
+pub use self::spelling::CheckoutSpellings;
 
 pub use self::desired::DesiredRemoval;
 use self::error::{Result, StateResultExt};
@@ -143,14 +146,15 @@ pub use self::maintenance::{
 };
 use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_version};
 
-pub(crate) use self::query::CandidateBound;
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
-pub use self::query::{DesiredQuery, DesiredWalk};
+pub(crate) use self::query::{CandidateBound, CopyQuery};
+pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk, RecoveryBlock, RecoveryHints};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
+pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
@@ -283,6 +287,9 @@ pub struct StateStore {
     /// so the normal sync path consults an in-memory value instead of
     /// querying on every sync.
     validation_required: bool,
+    // The ordered planner borrows the store for its entire walk. Only the
+    // owner of the mutation lock advances this checkpoint, between reads.
+    pending_recovery: RefCell<PendingRecovery>,
 }
 
 /// One already-succeeded filesystem mutation pending persistence via
@@ -297,8 +304,16 @@ pub struct StateMutation(StateMutationKind);
 #[derive(Clone)]
 enum StateMutationKind {
     Upsert(MaterializedRow),
-    RefreshStat { path: GatPath, proof: StatProof },
+    RefreshStat {
+        path: GatPath,
+        proof: StatProof,
+    },
     RemoveExact(GatPath),
+    Rename {
+        old: GatPath,
+        new: GatPath,
+        spelling_applied: bool,
+    },
 }
 
 impl StateMutation {
@@ -314,6 +329,25 @@ impl StateMutation {
     pub const fn remove_exact(path: GatPath) -> Self {
         Self(StateMutationKind::RemoveExact(path))
     }
+
+    /// Transfer the last managed identity to another spelling of the same
+    /// file. Only validation at the destination can certify its current stat.
+    #[must_use]
+    pub const fn transfer_ownership(old: GatPath, new: GatPath) -> Self {
+        Self(StateMutationKind::Rename {
+            old,
+            new,
+            spelling_applied: false,
+        })
+    }
+
+    pub(crate) const fn renamed(old: GatPath, new: GatPath) -> Self {
+        Self(StateMutationKind::Rename {
+            old,
+            new,
+            spelling_applied: true,
+        })
+    }
 }
 
 impl std::fmt::Debug for StateMutation {
@@ -322,6 +356,7 @@ impl std::fmt::Debug for StateMutation {
             StateMutationKind::Upsert(_) => "upsert",
             StateMutationKind::RefreshStat { .. } => "refresh-stat",
             StateMutationKind::RemoveExact(_) => "remove-exact",
+            StateMutationKind::Rename { .. } => "rename",
         };
         formatter
             .debug_struct("StateMutation")
@@ -495,10 +530,10 @@ fn optional_blob_column<'row>(
     row: &'row rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<Option<&'row [u8]>> {
-    match row.get_ref(index)? {
-        rusqlite::types::ValueRef::Null => Ok(None),
-        _ => blob_column(row, index).map(Some),
-    }
+    let value = row.get_ref(index)?;
+    value
+        .as_blob_or_null()
+        .map_err(|_| invalid_column_type(row, index, value.data_type()))
 }
 
 fn decode_materialized_row(row: &rusqlite::Row<'_>) -> Result<MaterializedRow> {
@@ -537,7 +572,7 @@ fn load_materialized_rows<P: rusqlite::Params>(
     params: P,
 ) -> Result<Vec<MaterializedRow>> {
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .state_context("preparing materialized-state load query")?;
     let mut rows = stmt
         .query(params)
@@ -550,24 +585,6 @@ fn load_materialized_rows<P: rusqlite::Params>(
         entries.push(decode_materialized_row(row)?);
     }
     Ok(entries)
-}
-
-/// A `path`-ordered cursor over materialized-state rows, produced by
-/// [`StateStore::with_rows_in_scope`]. Borrows the
-/// `rusqlite::Statement`/`Rows` that back it, so it (and any closure
-/// holding it) cannot outlive the call that created it -- the planner
-/// consumes rows one at a time through [`Self::next`] instead of requiring
-/// a fully materialized `Vec<MaterializedRow>` up front.
-pub struct MaterializedRows<'a> {
-    rows: rusqlite::Rows<'a>,
-}
-
-/// A `path`-ordered cursor over exactly the desired-state `path` column,
-/// behind [`StateStore::walk_desired_paths`]. Unlike
-/// [`StateStore::load_desired_as_lock`], it never decodes a `desired_oid`
-/// into an [`Entry`] only to throw the oid away.
-struct DesiredPaths<'a> {
-    rows: rusqlite::Rows<'a>,
 }
 
 /// One decoded desired-state row: a canonical path and a native [`Oid`].
@@ -592,25 +609,6 @@ impl DesiredRow {
     }
 }
 
-impl DesiredPaths<'_> {
-    /// The next desired path in lexical order, or `None` once exhausted.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<GatPath>> {
-        match self
-            .rows
-            .next()
-            .state_context("reading desired-state row")?
-        {
-            None => Ok(None),
-            Some(row) => {
-                let raw: String = row.get(0).state_context("reading desired-state row")?;
-                let path = decode_path(raw, "desired-state row")?;
-                Ok(Some(path))
-            }
-        }
-    }
-}
-
 /// One explicit desired-state write transaction, used by sharded `gat rm` and
 /// `gat mv` to keep `SQLite`'s desired mirror and the touched on-disk shard files
 /// in lockstep: mutate/query the desired rows, publish exactly the touched
@@ -618,25 +616,6 @@ impl DesiredPaths<'_> {
 /// only if the filesystem publish succeeded.
 pub(crate) struct DesiredStateWrite<'a> {
     tx: rusqlite::Transaction<'a>,
-}
-
-impl MaterializedRows<'_> {
-    /// Decode and return the next row in `path` order, or `None` once the
-    /// cursor is exhausted. A malformed stored row (bad OID length/size)
-    /// fails loudly with the same context [`decode_row_raw`] always gives,
-    /// exactly as it would if every row had first been collected into a
-    /// `Vec`.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<MaterializedRow>> {
-        match self
-            .rows
-            .next()
-            .state_context("reading materialized-state row")?
-        {
-            None => Ok(None),
-            Some(row) => decode_materialized_row(row).map(Some),
-        }
-    }
 }
 
 /// The half-open byte range `[path/, path0)` that contains exactly
@@ -714,11 +693,7 @@ impl StateStore {
         })?;
         configure(&conn)?;
         check_schema_version(&conn, db_path)?;
-        let validation_required = read_validation_required(&conn)?;
-        Ok(Self {
-            conn,
-            validation_required,
-        })
+        Self::from_connection(conn)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -787,8 +762,47 @@ impl StateStore {
     /// is first protected by its self-ignore file because even read-only
     /// connections can create WAL coordination files.
     pub fn open_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    /// Cache repair can work without a ledger, including a database that
+    /// SQLite identifies as corrupt. If the ledger is healthy, check that
+    /// we can retire disproved shortcuts before reading any working files.
+    /// Never hold a write transaction across hashing or cache publication.
+    pub fn open_for_cache_repair(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        let opened = Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_WRITE);
+        match opened {
+            Err(
+                StateStoreError::OpenFailed { source, .. }
+                | StateStoreError::QueryFailed { source, .. },
+            ) if source.kind() == StateSqlErrorKind::Corrupt => Ok(None),
+            Ok(Some(store)) => {
+                store.check_writable()?;
+                Ok(Some(store))
+            }
+            other => other,
+        }
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        // SQLite can silently fall back to a read-only connection and
+        // even allow BEGIN IMMEDIATE in WAL mode. A zero-row write checks
+        // the actual operation and releases the writer immediately.
+        self.conn
+            .execute("UPDATE state SET materialized_proof = NULL WHERE 0", [])
+            .map(|_| ())
+            .state_context("checking write access to materialized state")
+    }
+
+    fn open_existing(repo: &RepositoryLayout, flags: OpenFlags) -> Result<Option<Self>> {
         let db_path = repo.materialized_db_path();
-        if !db_path.is_file() {
+        if !db_path
+            .try_exists()
+            .map_err(|source| StateStoreError::DirectoryUnavailable {
+                path: db_path.clone(),
+                source,
+            })?
+        {
             return Ok(None);
         }
         // Read-only SQLite connections can create WAL coordination files.
@@ -799,11 +813,24 @@ impl StateStore {
                 path: error.path,
                 source: error.source,
             })?;
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|source| StateStoreError::OpenFailed {
+        let conn = Connection::open_with_flags(&db_path, flags).map_err(|source| {
+            StateStoreError::OpenFailed {
                 path: db_path.clone(),
                 source: StateSqlError::from_sqlite(source),
-            })?;
+            }
+        })?;
+        // Check before configuring WAL. A read-only fallback can otherwise
+        // create read-only sidecars that outlive the access problem.
+        if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
+            && conn
+                .is_readonly(rusqlite::MAIN_DB)
+                .state_context("checking state access mode")?
+        {
+            return Err(StateStoreError::DirectoryUnavailable {
+                path: db_path,
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            });
+        }
         configure(&conn)?;
         match schema_version(&conn)? {
             0 => return Ok(None),
@@ -816,11 +843,16 @@ impl StateStore {
                 });
             }
         }
-        let validation_required = read_validation_required(&conn)?;
-        Ok(Some(Self {
+        Self::from_connection(conn).map(Some)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        let (validation_required, pending) = PendingRecovery::load(&conn)?;
+        Ok(Self {
             conn,
             validation_required,
-        }))
+            pending_recovery: RefCell::new(pending),
+        })
     }
 
     /// Whether `gat system repair state` destructively rebuilt this
@@ -872,19 +904,6 @@ impl StateStore {
     }
 }
 
-/// Read `reconciliation_meta.validation_required` from the single metadata
-/// row schema initialization inserts.
-fn read_validation_required(conn: &Connection) -> Result<bool> {
-    let value: i64 = conn
-        .query_row(
-            "SELECT validation_required FROM reconciliation_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .state_context("reading materialized-state validation-required flag")?;
-    Ok(value != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +911,65 @@ mod tests {
 
     fn git_repo() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn cache_repair_checks_for_a_busy_writer_without_holding_a_transaction() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        let mut writer = StateStore::open(&repo).unwrap();
+        let repair = StateStore::open_for_cache_repair(&repo).unwrap().unwrap();
+        repair.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let tx = writer
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(matches!(
+            repair.check_writable(),
+            Err(StateStoreError::QueryFailed { source, .. }) if source.kind() == StateSqlErrorKind::Busy
+        ));
+        tx.rollback().unwrap();
+        repair.check_writable().unwrap();
+        assert!(repair.conn.is_autocommit());
+    }
+
+    #[test]
+    fn cache_repair_rejects_sqlite_read_only_fallback() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        StateStore::open(&repo).unwrap();
+        let readonly = StateStore::open_if_exists(&repo).unwrap().unwrap();
+        assert!(matches!(
+            readonly.check_writable(),
+            Err(StateStoreError::QueryFailed { source, .. })
+                if source.kind() == StateSqlErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn cache_repair_never_publishes_files_with_unknown_priors_after_a_query_error() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        let store = StateStore::open(&repo).unwrap();
+        store.conn.execute_batch("DROP TABLE state").unwrap();
+        let entries = [Entry {
+            path: gp("copy"),
+            oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+        }];
+        std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
+        let root = repo.resolve_cache_root(None);
+        let batch = root.deferred_client().repair_files(
+            repo.worktree_client().source(),
+            &[&entries],
+            Some(&store),
+            || panic!("a failed query cannot complete a search"),
+        );
+        assert!(matches!(
+            batch.state_error,
+            Some(StateStoreError::QueryFailed { .. })
+        ));
+        assert!(batch.results.is_empty());
+        assert!(!root.presence().contains(&entries[0].oid));
     }
 
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
@@ -1308,12 +1386,12 @@ mod tests {
     }
 
     /// Characterization: streaming every row through
-    /// [`StateStore::with_rows_in_scope`] (`scope = None`) yields
+    /// [`StateStore::with_materialized_rows`] with the root selection yields
     /// the exact same rows, in the exact same order, as collecting the
     /// whole table via [`StateStore::load_all_raw`] -- the cursor
     /// path is not a second, divergent read implementation.
     #[test]
-    fn with_rows_in_scope_full_scan_matches_load_all_raw() {
+    fn with_materialized_rows_full_scan_matches_load_all_raw() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -1327,23 +1405,26 @@ mod tests {
 
         let expected = store.load_all_raw().unwrap();
         let streamed = store
-            .with_rows_in_scope(None, |mut rows| -> Result<Vec<MaterializedRow>> {
-                let mut collected = Vec::new();
-                while let Some(row) = rows.next()? {
-                    collected.push(row);
-                }
-                Ok(collected)
-            })
+            .with_materialized_rows(
+                &gat_core::selection::Selection::root(),
+                |mut rows| -> Result<Vec<MaterializedRow>> {
+                    let mut collected = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        collected.push(row);
+                    }
+                    Ok(collected)
+                },
+            )
             .unwrap();
         assert_eq!(streamed, expected);
     }
 
     /// Same equivalence as
-    /// [`with_rows_in_scope_full_scan_matches_load_all_raw`], but for a
+    /// [`with_materialized_rows_full_scan_matches_load_all_raw`], but for a
     /// scoped scan against [`StateStore::load_scope_raw`], across
     /// exact-file, subtree, and no-match scopes.
     #[test]
-    fn with_rows_in_scope_scoped_scan_matches_load_scope_raw() {
+    fn with_materialized_rows_scoped_scan_matches_load_scope_raw() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -1359,8 +1440,12 @@ mod tests {
         for scope in ["data", "data/", "data.bin", "missing"] {
             let expected = store.load_scope_raw(scope).unwrap();
             let streamed = store
-                .with_rows_in_scope(
-                    Some(&gp(scope)),
+                .with_materialized_rows(
+                    &gat_core::selection::Selection::from_scope_patterns(
+                        gat_core::lexical_path::GatSubpath::Path(gp(scope)),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
                     |mut rows| -> Result<Vec<MaterializedRow>> {
                         let mut collected = Vec::new();
                         while let Some(row) = rows.next()? {
@@ -1443,19 +1528,22 @@ mod tests {
     /// `Vec` path -- the streaming path is not allowed to silently skip or
     /// truncate at the bad row.
     #[test]
-    fn with_rows_in_scope_propagates_a_malformed_row_error() {
+    fn with_materialized_rows_propagates_a_malformed_row_error() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let store = StateStore::open(&repo).unwrap();
         test_support::insert_raw_materialized_row(&repo.materialized_db_path(), "a.bin", &[0; 31]);
 
-        let result = store.with_rows_in_scope(None, |mut rows| -> Result<usize> {
-            let mut seen = 0usize;
-            while rows.next()?.is_some() {
-                seen += 1;
-            }
-            Ok(seen)
-        });
+        let result = store.with_materialized_rows(
+            &gat_core::selection::Selection::root(),
+            |mut rows| -> Result<usize> {
+                let mut seen = 0usize;
+                while rows.next()?.is_some() {
+                    seen += 1;
+                }
+                Ok(seen)
+            },
+        );
         assert!(
             result.is_err(),
             "a malformed row must fail the whole scan rather than being skipped"
@@ -2238,6 +2326,7 @@ mod tests {
             for result in [
                 StateStore::open(&repo).map(|_| ()),
                 StateStore::open_if_exists(&repo).map(|_| ()),
+                StateStore::open_for_cache_repair(&repo).map(|_| ()),
             ] {
                 assert!(
                     matches!(

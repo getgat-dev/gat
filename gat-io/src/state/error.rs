@@ -31,7 +31,9 @@ impl StateSqlError {
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
                     StateSqlErrorKind::Corrupt
                 }
-                rusqlite::ErrorCode::PermissionDenied => StateSqlErrorKind::PermissionDenied,
+                rusqlite::ErrorCode::PermissionDenied | rusqlite::ErrorCode::ReadOnly => {
+                    StateSqlErrorKind::PermissionDenied
+                }
                 rusqlite::ErrorCode::DiskFull => StateSqlErrorKind::StorageExhausted,
                 _ => StateSqlErrorKind::Unavailable,
             },

@@ -150,7 +150,12 @@ impl DesiredStateWrite<'_> {
         )
         .map_err(E::from)?;
         self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)
+            .map_err(E::from)?;
+        super::duplicates::DuplicateSummary::save_shards(
+            &self.tx,
+            rows_by_shard.values().map(Vec::as_slice),
+        )
+        .map_err(E::from)
     }
 
     /// Stream the complete post-mutation desired state into one flat
@@ -165,17 +170,22 @@ impl DesiredStateWrite<'_> {
     {
         let touched = std::collections::BTreeSet::from([LockShardId::flat()]);
         let priors = self.shard_identities(&touched).map_err(E::from)?;
+        let mut summary = super::duplicates::DuplicateSummary::default();
         let SparseShardPublish { published, removed } =
             self.with_desired_rows(DesiredQuery::all(), |mut rows| {
                 LockStore::publish_flat_streaming(layout, || match rows.next() {
-                    Ok(Some(row)) => Ok(Some(row.into_entry())),
+                    Ok(Some(row)) => {
+                        summary.observe(&row.oid);
+                        Ok(Some(row.into_entry()))
+                    }
                     Ok(None) => Ok(None),
                     Err(source) => Err(LockError::RowSource(Box::new(source))),
                 })
                 .map_err(E::from)
             })?;
         self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)
+            .map_err(E::from)?;
+        summary.save(&self.tx).map_err(E::from)
     }
 
     fn sparse_publish_priors(
@@ -305,55 +315,48 @@ impl DesiredStateWrite<'_> {
         entries: &[Entry],
         shard_levels: crate::lock::LockShardLevels,
     ) -> Result<()> {
-        upsert_desired_entries_tx(&self.tx, entries, shard_levels, "upserting")
+        let chunk_size = sql_chunk_size(3);
+        let mut shards = Vec::with_capacity(entries.len().min(chunk_size));
+        for chunk in entries.chunks(chunk_size) {
+            shards.clear();
+            shards.extend(chunk.iter().map(|entry| {
+                CanonicalShardIdBuf::encode(LockShardId::for_path(&entry.path, shard_levels))
+            }));
+            let params = chunk.iter().zip(&shards).flat_map(|(entry, shard)| {
+                [
+                    ValueRef::from(shard.as_str()),
+                    ValueRef::from(entry.path.as_str()),
+                    ValueRef::Blob(entry.oid.as_bytes()),
+                ]
+            });
+            upsert_desired_chunk(&self.tx, "(?, ?, ?)", chunk.len(), params)?;
+        }
+        Ok(())
     }
 }
 
-/// Upsert desired rows inside `tx`, deriving shard IDs from `shard_levels`.
-/// Paths and OIDs are borrowed;
-/// encoded shard IDs use a reusable chunk buffer. Parameters stream into
-/// `SQLite` without a second collection. `verb` identifies the operation
-/// in technical error context.
-fn upsert_desired_entries_tx(
+/// A shard refresh shares the first bind. A sparse mutation supplies a
+/// shard per row. Both skip unchanged rows and their secondary indexes.
+fn upsert_desired_chunk<'a>(
     tx: &rusqlite::Transaction<'_>,
-    entries: &[Entry],
-    shard_levels: crate::lock::LockShardLevels,
-    verb: &str,
+    tuple: &'static str,
+    count: usize,
+    params: impl Iterator<Item = ValueRef<'a>>,
 ) -> Result<()> {
-    let chunk_size = sql_chunk_size(3);
-    let mut shard_bufs: Vec<CanonicalShardIdBuf> =
-        Vec::with_capacity(entries.len().min(chunk_size));
-    for chunk in entries.chunks(chunk_size) {
-        let placeholders = sql_placeholders("(?, ?, ?)", chunk.len());
-        let sql = format!(
-            "INSERT INTO state (path, desired_oid, desired_shard_id)
-             VALUES {placeholders}
-             ON CONFLICT(path) DO UPDATE SET
-                 desired_oid = excluded.desired_oid,
-                 desired_shard_id = excluded.desired_shard_id"
-        );
-        // A row's shard ID can differ from its neighbors' (unlike
-        // `apply_shard_entries_tx`'s single shared shard), so each row
-        // still needs its own bind -- but as a reused, fixed-capacity
-        // buffer rather than an owned `String` allocated per row.
-        shard_bufs.clear();
-        shard_bufs.extend(
-            chunk
-                .iter()
-                .map(|e| CanonicalShardIdBuf::encode(LockShardId::for_path(&e.path, shard_levels))),
-        );
-        let params = chunk.iter().zip(&shard_bufs).flat_map(|(entry, shard)| {
-            [
-                ValueRef::Text(entry.path.as_str().as_bytes()),
-                ValueRef::Blob(entry.oid.as_bytes()),
-                ValueRef::Text(shard.as_str().as_bytes()),
-            ]
-        });
-        tx.prepare_cached(&sql)
-            .state_context("preparing desired-state upsert")?
-            .execute(params_from_iter(params))
-            .with_state_context(|| format!("{verb} desired-state rows ({})", chunk.len()))?;
-    }
+    let placeholders = sql_placeholders(tuple, count);
+    let sql = format!(
+        "INSERT INTO state (desired_shard_id, path, desired_oid)
+         VALUES {placeholders}
+         ON CONFLICT(path) DO UPDATE SET
+             desired_oid = excluded.desired_oid,
+             desired_shard_id = excluded.desired_shard_id
+         WHERE state.desired_oid IS NOT excluded.desired_oid
+            OR state.desired_shard_id IS NOT excluded.desired_shard_id"
+    );
+    tx.prepare_cached(&sql)
+        .state_context("preparing desired-state upsert")?
+        .execute(params_from_iter(params))
+        .with_state_context(|| format!("upserting desired-state rows ({count})"))?;
     Ok(())
 }
 
@@ -608,9 +611,12 @@ pub(super) fn apply_shard_entries_tx(
     shard_id: LockShardId,
     entries: &[Entry],
 ) -> Result<()> {
-    apply_shard_rows_tx(tx, shard_id, || {
-        entries.iter().map(|entry| (entry.path.as_str(), entry.oid))
-    })
+    apply_shard_rows_tx(
+        tx,
+        shard_id,
+        || entries.iter().map(|entry| (entry.path.as_str(), entry.oid)),
+        |_| {},
+    )
 }
 
 /// Reconcile one shard's desired rows in `state` against `rows` (that
@@ -626,6 +632,7 @@ pub(super) fn apply_shard_rows_tx<'rows, I>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
     rows: impl Fn() -> I,
+    mut observe: impl FnMut(&super::Oid),
 ) -> Result<()>
 where
     I: Iterator<Item = (&'rows str, super::Oid)>,
@@ -637,7 +644,7 @@ where
 
     let shard_buf = CanonicalShardIdBuf::encode(shard_id);
     let chunk_size = sql_chunk_size_with_shared_binds(2, 1);
-    let mut rows = rows();
+    let mut rows = rows().inspect(|(_, oid)| observe(oid));
     let mut chunk = Vec::new();
     loop {
         chunk.clear();
@@ -650,28 +657,12 @@ where
         // lower-numbered parameters, causing quadratic statement preparation.
         // Anonymous row parameters advance monotonically; repeated ?1 lookups
         // always find the first variable.
-        let placeholders = sql_placeholders("(?1, ?, ?)", chunk.len());
-        let sql = format!(
-            "INSERT INTO state (desired_shard_id, path, desired_oid)
-             VALUES {placeholders}
-             ON CONFLICT(path) DO UPDATE SET
-                 desired_oid = excluded.desired_oid,
-                 desired_shard_id = excluded.desired_shard_id
-             WHERE state.desired_oid IS NOT excluded.desired_oid
-                OR state.desired_shard_id IS NOT excluded.desired_shard_id"
+        let params = std::iter::once(ValueRef::from(shard_buf.as_str())).chain(
+            chunk
+                .iter()
+                .flat_map(|(path, oid)| [ValueRef::from(*path), ValueRef::Blob(oid.as_bytes())]),
         );
-        let params = std::iter::once(ValueRef::Text(shard_buf.as_str().as_bytes())).chain(
-            chunk.iter().flat_map(|(path, oid)| {
-                [
-                    ValueRef::Text(path.as_bytes()),
-                    ValueRef::Blob(oid.as_bytes()),
-                ]
-            }),
-        );
-        tx.prepare_cached(&sql)
-            .state_context("preparing desired-state shard upsert")?
-            .execute(params_from_iter(params))
-            .with_state_context(|| format!("upserting desired-state rows ({})", chunk.len()))?;
+        upsert_desired_chunk(tx, "(?1, ?, ?)", chunk.len(), params)?;
     }
 }
 
@@ -733,29 +724,13 @@ impl StateStore {
         self.desired_write(|desired| {
             let mut touched = std::collections::BTreeSet::new();
             for window in entries.chunks(4096) {
-                let mut paths = window
-                    .iter()
-                    .filter(|entry| !entry.unchanged_desired())
-                    .map(|entry| &entry.entry().path)
-                    .peekable();
-                if paths.peek().is_none() {
-                    continue;
-                }
-                let existing = desired
-                    .desired_rows(DesiredQuery::exact(paths))
-                    .map_err(E::from)?;
-                let existing: std::collections::HashMap<_, _> =
-                    existing.iter().map(|entry| (&entry.path, entry)).collect();
+                // Preparation compared each final ID with the pinned desired
+                // row. The transition to a mutation session already checked
+                // that the lock still describes that snapshot.
                 let batch: Vec<_> = window
                     .iter()
                     .filter(|entry| !entry.unchanged_desired())
-                    .map(super::repository::PreparedMaterialization::entry)
-                    .filter(|entry| {
-                        existing
-                            .get(&entry.path)
-                            .is_none_or(|prior| *prior != *entry)
-                    })
-                    .cloned()
+                    .map(|entry| entry.entry().clone())
                     .collect();
                 if batch.is_empty() {
                     continue;
