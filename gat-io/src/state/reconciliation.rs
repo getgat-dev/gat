@@ -1167,11 +1167,7 @@ fn apply_shard_refresh_tx(
     // metadata-only view rather than requiring the catalog updater to
     // ignore an owned `Vec<Entry>` clone per shard.
     let meta: Vec<ChangedShardMeta> = changed_or_new.iter().map(ChangedShardMeta::from).collect();
-    apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)?;
-    super::duplicates::DuplicateSummary::save_shards(
-        tx,
-        changed_or_new.iter().map(|shard| shard.entries.as_slice()),
-    )
+    apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)
 }
 
 pub(super) fn apply_full_lock_evidence_tx(
@@ -1197,7 +1193,6 @@ pub(super) fn apply_full_lock_evidence_tx(
     }
 
     let mut meta = Vec::with_capacity(shards.len());
-    let mut summary = super::duplicates::DuplicateSummary::default();
     for shard in shards {
         let shard_id = shard.shard_id();
         meta.push(ChangedShardMeta {
@@ -1206,10 +1201,9 @@ pub(super) fn apply_full_lock_evidence_tx(
             identity: shard.identity(),
             proof: Some(shard.proof()),
         });
-        apply_shard_rows_tx(tx, shard_id, || shard.rows(), |oid| summary.observe(oid))?;
+        apply_shard_rows_tx(tx, shard_id, || shard.rows())?;
     }
-    apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)?;
-    summary.save(tx)
+    apply_shard_catalog_tx(tx, &meta, &[], &removed_shards)
 }
 
 #[cfg(test)]

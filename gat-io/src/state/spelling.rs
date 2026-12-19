@@ -84,6 +84,7 @@ impl SpellingBounds {
         self.0.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn skip_prefix(&self, path: &str) -> Option<String> {
         match self.classify(path) {
             Candidate::Seek(next) => Some(next),

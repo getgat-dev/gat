@@ -60,6 +60,7 @@
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
 //! CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+//! CREATE INDEX state_by_oid_prefix ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;
 //! ```
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
@@ -119,7 +120,6 @@ macro_rules! ordered_range_sql {
 }
 
 mod desired;
-mod duplicates;
 mod error;
 mod maintenance;
 mod materialized;
@@ -149,7 +149,7 @@ use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_versi
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
 pub(crate) use self::query::{CandidateBound, CopyQuery};
-pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk, RecoveryBlock, RecoveryHints};
+pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};

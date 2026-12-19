@@ -10,7 +10,7 @@ pub(crate) struct OidFilter<const BYTES: usize> {
 
 impl<const BYTES: usize> OidFilter<BYTES> {
     // BLAKE3 already supplies independent, uniformly distributed bits.
-    // The byte order and number of words also define the on-disk summary.
+    // The byte order and number of words also define the recovery checkpoint.
     fn positions(oid: &Oid) -> impl Iterator<Item = (usize, u8)> {
         let (words, _) = oid.as_bytes().as_chunks::<4>();
         words.iter().take(4).map(|word| {

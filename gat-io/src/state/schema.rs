@@ -185,15 +185,22 @@ fn create_schema(conn: &Connection) -> Result<()> {
              validation_required      INTEGER NOT NULL DEFAULT 0 CHECK (validation_required IN (0, 1)),
              pending_recovery         INTEGER NOT NULL DEFAULT 0 CHECK (pending_recovery IN (0, 1, 2)),
              pending_replacements     BLOB,
-             duplicate_summary        BLOB,
              CHECK ((gitignore_fingerprint IS NULL) = (gitignore_block_identity IS NULL)),
              CHECK (gitignore_fingerprint IS NOT NULL OR gitignore_count = 0)
          );
 
          INSERT OR IGNORE INTO reconciliation_meta (id, desired_fingerprint)
          VALUES (1, zeroblob(32));",
+    )?;
+    install_indexes(conn)
+}
+
+fn install_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS state_by_oid_prefix
+         ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;",
     )
-    .state_context("creating materialized-state schema")
+    .state_context("indexing desired content IDs")
 }
 
 /// Older version 2 stores have the same path keys and proof encoding.
@@ -211,7 +218,11 @@ fn upgrade_metadata(conn: &Connection) -> Result<()> {
     if legacy
         || !conn.column_exists(None, "reconciliation_meta", "pending_recovery")?
         || !conn.column_exists(None, "reconciliation_meta", "pending_replacements")?
-        || !conn.column_exists(None, "reconciliation_meta", "duplicate_summary")?
+        || !conn
+            .prepare(
+                "SELECT 1 FROM sqlite_schema WHERE name='state_by_oid_prefix' AND type='index'",
+            )?
+            .exists([])?
     {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -238,10 +249,7 @@ fn upgrade_metadata(conn: &Connection) -> Result<()> {
                 "ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB",
             )?;
         }
-        if !tx.column_exists(None, "reconciliation_meta", "duplicate_summary")? {
-            tx.execute_batch("ALTER TABLE reconciliation_meta ADD COLUMN duplicate_summary BLOB")?;
-            super::duplicates::DuplicateSummary::backfill(&tx)?;
-        }
+        install_indexes(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -286,9 +294,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upgrading_preserves_interrupted_validation_and_summarizes_existing_duplicates() {
-        use crate::state::{PendingRecovery, StateStore, duplicates::DuplicateSummary};
-        use gat_core::oid::Oid;
+    fn upgrading_preserves_interrupted_validation_and_indexes_existing_rows() {
+        use crate::state::{PendingRecovery, StateStore};
 
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
@@ -296,7 +303,7 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "ALTER TABLE reconciliation_meta DROP COLUMN duplicate_summary;
+                "DROP INDEX state_by_oid_prefix;
                  ALTER TABLE reconciliation_meta DROP COLUMN pending_replacements;
                  UPDATE reconciliation_meta SET pending_recovery = 2;
                  INSERT INTO state(path, desired_oid, desired_shard_id)
@@ -307,9 +314,9 @@ mod tests {
         let store = StateStore::open(&repo).unwrap();
         assert_eq!(store.pending_recovery(), PendingRecovery::Files);
         store.set_pending_recovery(PendingRecovery::None).unwrap();
-        let repeats = DuplicateSummary::load(&store).unwrap();
-        assert!(repeats.may_contain(&Oid::from_bytes([0; 32])));
-        assert!(!repeats.may_contain(&Oid::from_bytes([1; 32])));
+        let count: i64 = store.conn.query_row(
+            "SELECT count(*) FROM state INDEXED BY state_by_oid_prefix WHERE desired_oid = zeroblob(32)", [], |r|r.get(0)).unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -406,7 +413,14 @@ mod tests {
                 "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'state' ORDER BY name",
             ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert_eq!(indexes, ["state_by_desired_shard", "state_dirty_path"]);
+            assert_eq!(
+                indexes,
+                [
+                    "state_by_desired_shard",
+                    "state_by_oid_prefix",
+                    "state_dirty_path"
+                ]
+            );
             assert!(conn.prepare(
                 "SELECT 1 FROM state WHERE path = 'café' AND desired_oid = materialized_oid
                  AND desired_shard_id = 'gat.lock' AND materialized_proof = zeroblob(21) AND dirty = 0",

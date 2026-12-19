@@ -453,9 +453,6 @@ trait PlanSink {
     /// The physical ancestor is being retired under a different name.
     fn retiring_alias(&mut self, _parent: &GatPath) {}
 
-    /// A proven working copy skipped its cache check.
-    fn skipped_cache(&mut self, _entry: &Entry, _block: gat_io::RecoveryBlock) {}
-
     /// Only the ordered cursor can close a subtree. A later alias can
     /// be retired early without advancing past intervening removals.
     fn advance(&mut self, _next: &GatPath) -> Result<()> {

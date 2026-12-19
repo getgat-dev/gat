@@ -648,6 +648,7 @@ impl WorktreeSource {
             .collect_into_vec(&mut validation.results);
 
         let mut publications = WindowPublications::default();
+        let mut matches = cache.matches.borrow_mut();
         let mut retained =
             (mode == RecoveryMode::PrepareCheckout).then(|| cache.worktree_proofs.borrow_mut());
         let files = validation
@@ -670,6 +671,12 @@ impl WorktreeSource {
                     if let Some(publication) = read.publication {
                         publications.push(index, publication);
                     }
+                }
+                if mode == RecoveryMode::Publish
+                    && status.kind() == WorktreeStatusKind::Matches
+                    && let WorktreeCheck::Desired { entry, .. } = checks[index]
+                {
+                    matches.insert(&entry.oid);
                 }
                 if mode != RecoveryMode::Preview
                     && let Some(row) = status.disproved_stat(checks[index])

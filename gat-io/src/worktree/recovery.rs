@@ -3,10 +3,7 @@
 //! Workers try independent objects in parallel, one source at a time per object.
 
 use super::verification::{Stage, WorktreeValidation};
-use super::{
-    Access, Ancestry, FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeClient,
-    check_ancestors, resolve_worktree_path,
-};
+use super::{FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeClient};
 use crate::cache::object::LocalPublication;
 use crate::cache::{CacheClient, CachePublication, CacheWriter, ObjectVerification, VERIFY_WINDOW};
 use crate::file_state::CoherentObservation;
@@ -18,8 +15,7 @@ use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use rayon::prelude::*;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,96 +55,6 @@ impl WorktreeSource {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.as_ref().is_some_and(|check| check())
-    }
-
-    /// Locate the nearest existing parent without listing it. Multiple
-    /// missing subtrees can share that same physical directory.
-    pub(crate) fn probe_directory<'a>(&self, name: &'a str) -> Option<DirectoryProbe<'a>> {
-        let path = GatPath::parse_canonical(name).ok()?;
-        let full = resolve_worktree_path(&self.root, &path).ok()?;
-        let missing = match check_ancestors(&self.root, &full, Access::Read).ok()? {
-            Ancestry::Directories => None,
-            Ancestry::Missing(dir) | Ancestry::Obstructed(dir) => Some(dir),
-        };
-        // A populated leaf is common during repair. Avoid listing each
-        // directory in an otherwise dense checkout.
-        if missing.is_none() && std::fs::symlink_metadata(&full).is_ok() {
-            return None;
-        }
-        let subtree = missing.is_some();
-        let mut parent = missing.unwrap_or(full);
-        parent.pop();
-        let depth = parent.strip_prefix(&self.root).ok()?.components().count();
-        let mut prefixes = name.match_indices('/').map(|(i, _)| &name[..=i]);
-        let prefix = prefixes.by_ref().take(depth).last().unwrap_or_default();
-        Some(DirectoryProbe {
-            prefix,
-            missing: if subtree { prefixes.next() } else { None },
-            parent,
-        })
-    }
-}
-
-pub(crate) struct DirectoryProbe<'a> {
-    pub(crate) prefix: &'a str,
-    pub(crate) missing: Option<&'a str>,
-    parent: std::path::PathBuf,
-}
-
-impl DirectoryProbe<'_> {
-    pub(crate) fn children(&self) -> Option<DirectoryScan> {
-        Some(DirectoryScan {
-            entries: std::fs::read_dir(&self.parent).ok()?,
-            keys: HashSet::new(),
-            width: usize::MAX,
-        })
-    }
-}
-
-/// Read a wide directory incrementally. A short selection should never pay
-/// to enumerate an unrelated directory of arbitrary size. Only a completed
-/// listing can rule out a child.
-pub(crate) struct DirectoryScan {
-    entries: std::fs::ReadDir,
-    keys: HashSet<Vec<u8>>,
-    width: usize,
-}
-
-impl DirectoryScan {
-    pub(crate) fn advance(&mut self) -> Option<ControlFlow<HashSet<Vec<u8>>>> {
-        for _ in 0..VERIFY_WINDOW {
-            let Some(entry) = self.entries.next() else {
-                return Some(ControlFlow::Break(std::mem::take(&mut self.keys)));
-            };
-            let name = entry.ok()?.file_name();
-            let Some(name) = name.to_str() else {
-                // Unix names are bytes. No canonical lock path can name
-                // this entry. On other platforms an alias may still match.
-                #[cfg(unix)]
-                continue;
-                #[cfg(not(unix))]
-                return None;
-            };
-            let mut key = super::spelling_literal(name).into_bytes();
-            key.truncate(self.width);
-            self.keys.insert(key);
-            // Once exact names fill a window, retain successively shorter
-            // folded prefixes. Coarsening can only add candidates. At one
-            // byte even a completely full alphabet fits. Byte prefixes
-            // never collapse a multibyte initial to the empty prefix.
-            if self.keys.len() > VERIFY_WINDOW {
-                self.width = (self.width / 2).min(8);
-                self.keys = self
-                    .keys
-                    .drain()
-                    .map(|mut key| {
-                        key.truncate(self.width);
-                        key
-                    })
-                    .collect();
-            }
-        }
-        Some(ControlFlow::Continue(()))
     }
 }
 
@@ -484,14 +390,20 @@ impl RecoveryBatch {
                 // preparing a lookup for alternate sources.
                 if let Some(path) = representative
                     && let Index::Store(query) = &sources.index
-                    && query.may_contain(&oid)
                     && (sources.eligible)(&path)
                     && let Ok(Some((path, prior))) = query.direct(oid, path)
                 {
-                    // A singleton has no other destination to protect.
-                    // A first checkout can skip the writer altogether.
-                    if query.is_singleton(&oid) {
-                        search.may_replace = prior.is_some_and(|file| file.oid != oid);
+                    // With a clean ledger, defer the reverse lookup until
+                    // this file fails. For dirty generations only a proven
+                    // singleton can elide the replacement checkpoint.
+                    if prior.is_none_or(|file| file.oid == oid)
+                        && matches!(
+                            sources.replacements.required(|| query.has_dirty()),
+                            Ok(true)
+                        )
+                        && matches!(query.has_alternate(oid, &path), Ok(false))
+                    {
+                        search.may_replace = false;
                     } else {
                         search.continuation = Continuation::NextPage;
                     }
@@ -800,23 +712,6 @@ impl<'a> RecoverySources<'a> {
         )
     }
 
-    /// Reuse a completed validation pass for deferred working copies.
-    #[must_use]
-    pub fn with_hints(mut self, hints: crate::RecoveryHints) -> Self {
-        if let Index::Store(query) = &mut self.index {
-            query.restrict(hints);
-        }
-        self
-    }
-
-    #[must_use]
-    pub fn may_contain(&self, oid: &Oid) -> bool {
-        match &self.index {
-            Index::Store(query) => query.may_contain(oid),
-            Index::Lock { .. } | Index::Repair { .. } => true,
-        }
-    }
-
     /// Reuse coherent reads during an upcoming validating checkout. Other
     /// consumers discard candidate data at the end of each bounded page.
     #[must_use]
@@ -977,7 +872,7 @@ impl<'a> RecoverySources<'a> {
                 // The main cursor owns selection errors. An unavailable
                 // optional lookup cannot authorize publication or adoption.
                 if query
-                    .visit(&self.source, oid, search.preferred.as_ref(), after, visit)
+                    .visit(oid, search.preferred.as_ref(), after, visit)
                     .is_err()
                 {
                     page.clear();
@@ -1110,6 +1005,14 @@ pub struct CacheRepairBatch {
 }
 
 impl CacheClient {
+    /// After an ordered checkout pass, rule out objects with no matching
+    /// working file before querying the ledger. A hit still requires an
+    /// eligible source and a verified read.
+    #[must_use]
+    pub fn may_have_working_copy(&self, oid: &Oid) -> bool {
+        self.matches.borrow().may_contain(oid)
+    }
+
     /// Hand off observations for checkout. The caller must retire disproved
     /// stat shortcuts even if a failed transfer prevents checkout.
     pub fn prepare_checkout(&self, sources: RecoverySources<'_>) -> RecoveryEvidence {
@@ -1473,7 +1376,8 @@ mod tests {
             assert_eq!(replies, [(17, !winner.is_empty())]);
             assert_eq!(status_probes() - before, probes);
             let scanned = crate::state::test_support::snapshot().3 - visited;
-            assert_eq!(scanned, if winner == "b" { 0 } else { entries.len() });
+            // The alternate query excludes the representative in SQL.
+            assert_eq!(scanned, if winner == "b" { 0 } else { entries.len() - 1 });
         }
     }
 

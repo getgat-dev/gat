@@ -27,10 +27,9 @@
 
 mod checkout;
 mod copies;
+pub use checkout::CheckoutRow;
 pub(super) use checkout::CheckoutScan;
-pub use checkout::{CheckoutRow, RecoveryBlock};
 pub(crate) use copies::CopyQuery;
-pub use copies::RecoveryHints;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;

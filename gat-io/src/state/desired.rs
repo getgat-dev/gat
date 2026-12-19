@@ -150,12 +150,7 @@ impl DesiredStateWrite<'_> {
         )
         .map_err(E::from)?;
         self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)?;
-        super::duplicates::DuplicateSummary::save_shards(
-            &self.tx,
-            rows_by_shard.values().map(Vec::as_slice),
-        )
-        .map_err(E::from)
+            .map_err(E::from)
     }
 
     /// Stream the complete post-mutation desired state into one flat
@@ -170,22 +165,17 @@ impl DesiredStateWrite<'_> {
     {
         let touched = std::collections::BTreeSet::from([LockShardId::flat()]);
         let priors = self.shard_identities(&touched).map_err(E::from)?;
-        let mut summary = super::duplicates::DuplicateSummary::default();
         let SparseShardPublish { published, removed } =
             self.with_desired_rows(DesiredQuery::all(), |mut rows| {
                 LockStore::publish_flat_streaming(layout, || match rows.next() {
-                    Ok(Some(row)) => {
-                        summary.observe(&row.oid);
-                        Ok(Some(row.into_entry()))
-                    }
+                    Ok(Some(row)) => Ok(Some(row.into_entry())),
                     Ok(None) => Ok(None),
                     Err(source) => Err(LockError::RowSource(Box::new(source))),
                 })
                 .map_err(E::from)
             })?;
         self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)?;
-        summary.save(&self.tx).map_err(E::from)
+            .map_err(E::from)
     }
 
     fn sparse_publish_priors(
@@ -611,12 +601,9 @@ pub(super) fn apply_shard_entries_tx(
     shard_id: LockShardId,
     entries: &[Entry],
 ) -> Result<()> {
-    apply_shard_rows_tx(
-        tx,
-        shard_id,
-        || entries.iter().map(|entry| (entry.path.as_str(), entry.oid)),
-        |_| {},
-    )
+    apply_shard_rows_tx(tx, shard_id, || {
+        entries.iter().map(|entry| (entry.path.as_str(), entry.oid))
+    })
 }
 
 /// Reconcile one shard's desired rows in `state` against `rows` (that
@@ -632,7 +619,6 @@ pub(super) fn apply_shard_rows_tx<'rows, I>(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
     rows: impl Fn() -> I,
-    mut observe: impl FnMut(&super::Oid),
 ) -> Result<()>
 where
     I: Iterator<Item = (&'rows str, super::Oid)>,
@@ -644,7 +630,7 @@ where
 
     let shard_buf = CanonicalShardIdBuf::encode(shard_id);
     let chunk_size = sql_chunk_size_with_shared_binds(2, 1);
-    let mut rows = rows().inspect(|(_, oid)| observe(oid));
+    let mut rows = rows();
     let mut chunk = Vec::new();
     loop {
         chunk.clear();

@@ -16,7 +16,6 @@ use std::num::NonZeroUsize;
 /// an earlier approval to overwrite a working file into the retry.
 #[derive(Debug, Default)]
 pub(super) struct LocalRecovery {
-    skipped: gat_io::RecoveryHints,
     // Index unresolved objects lazily. A wholly empty checkout receives no
     // local publications and never needs a second copy of the missing IDs.
     indexed: usize,
@@ -30,10 +29,6 @@ struct LocalRetries {
 }
 
 impl LocalRecovery {
-    pub(super) fn skipped(&mut self, entry: &gat_core::lock::Entry, block: gat_io::RecoveryBlock) {
-        self.skipped.record(entry, block);
-    }
-
     pub(super) fn record(&mut self, missing: &[(GatPath, Oid)], oid: Oid) {
         if missing.is_empty() {
             return;
@@ -61,7 +56,7 @@ impl LocalRecovery {
         progress: Option<SyncProgress<'_>>,
         outcome: &mut SyncOutcome,
     ) -> Result<Option<FileCredits>> {
-        if outcome.missing.is_empty() || (self.skipped.is_empty() && self.pending.is_empty()) {
+        if outcome.missing.is_empty() {
             return Ok(None);
         }
         let (repo, snapshot, session) = operation.split_for_sync();
@@ -117,7 +112,13 @@ impl LocalRecovery {
         let mut retries = LocalRetries::default();
         // Unchanged files normally need no cache access. Only seek out
         // their bytes if another selected path needs the same object.
-        if !self.skipped.is_empty() {
+        let mut missing: Vec<_> = outcome
+            .missing
+            .iter()
+            .map(|(_, oid)| oid)
+            .filter(|oid| cache.may_have_working_copy(oid) && !self.recovered(oid))
+            .collect();
+        if !missing.is_empty() {
             let mut sources = RecoverySources::from_store(
                 repo.recovery_source(),
                 store,
@@ -126,14 +127,7 @@ impl LocalRecovery {
                 // known edit cannot be the unchecked warm copy we seek.
                 |path| outcome.conflicts.binary_search(path).is_err(),
             )
-            .with_hints(std::mem::take(&mut self.skipped))
             .for_validation();
-            let mut missing: Vec<_> = outcome
-                .missing
-                .iter()
-                .map(|(_, oid)| oid)
-                .filter(|oid| sources.may_contain(oid) && !self.recovered(oid))
-                .collect();
             missing.sort_unstable();
             missing.dedup();
             let result: Result<()> = missing.chunks(gat_io::VERIFY_WINDOW).try_for_each(|chunk| {
@@ -504,28 +498,37 @@ mod tests {
     fn a_warm_file_does_not_trigger_lookups_for_unrelated_misses() {
         let tmp = crate::test_harness::git_repo();
         let repo = crate::test_harness::repository(tmp.path());
-        let mut lock = gat_core::lock::Lock::default();
-        for index in 1_u8..=128 {
-            lock.upsert(
-                path(&format!("absent/{index:03}")),
-                Oid::from_bytes([index; 32]),
-            );
-        }
-        repo.publish_lock_fixture(&lock).unwrap();
+        let warm = track(&repo, "existing", b"unrelated");
+        crate::workspace::sync::sync(&repo, &SyncOptions::default()).unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let cache = repo.resolved_cache_root().unwrap().open_client();
+        let prior = store.materialized_rows_for([&warm.path]).unwrap();
+        let batch = repo.recovery_source().verify_files(
+            &cache,
+            &[gat_io::WorktreeCheck::Desired {
+                entry: &warm,
+                prior: Some(&prior[0]),
+            }],
+            RecoveryMode::Publish,
+            &mut gat_io::WorktreeValidation::default(),
+            || {},
+        );
+        assert!(batch.files[0].is_ok());
+        assert!(cache.may_have_working_copy(&warm.oid));
+        let local = LocalRecovery::default();
+        let absent: Vec<_> = (1_u8..=128)
+            .map(|index| gat_core::lock::Entry {
+                path: path(&format!("absent/{index:03}")),
+                oid: Oid::from_bytes([index; 32]),
+            })
+            .collect();
+        store
+            .upsert_desired_for_test(&absent, gat_core::lock::LockShardLevels::FLAT)
+            .unwrap();
         let mut outcome = SyncOutcome {
-            missing: lock.entries.into_iter().map(|e| (e.path, e.oid)).collect(),
+            missing: absent.into_iter().map(|e| (e.path, e.oid)).collect(),
             ..Default::default()
         };
-        let mut local = LocalRecovery::default();
-        local.skipped(
-            &gat_core::lock::Entry {
-                path: path("existing"),
-                oid: Oid::from_bytes([0; 32]),
-            },
-            gat_io::RecoveryBlock::default(),
-        );
         let before = gat_io::state_test_support::snapshot().3;
         let paths = local
             .resolved_paths(

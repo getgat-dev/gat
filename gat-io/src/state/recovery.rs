@@ -5,7 +5,7 @@ use super::{Result, StateResultExt, StateStore, StateStoreError};
 use crate::oid_filter::OidFilter;
 use rusqlite::Connection;
 
-// Fits alongside the duplicate summary in the singleton metadata page.
+// Keep the replacement checkpoint within one SQLite metadata page.
 // A false positive only asks checkout to read an additional older version.
 pub(crate) type ReplacementTargets = OidFilter<1024>;
 const TARGETS: &[u8] = b"pending replacements";

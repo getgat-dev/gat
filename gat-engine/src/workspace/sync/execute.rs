@@ -595,10 +595,6 @@ impl super::PlanSink for ExecutePlanSink<'_> {
         self.local.record(&self.outcome.missing, oid);
     }
 
-    fn skipped_cache(&mut self, entry: &gat_core::lock::Entry, block: gat_io::RecoveryBlock) {
-        self.local.skipped(entry, block);
-    }
-
     fn advance(&mut self, next: &GatPath) -> Result<()> {
         self.release_held(Some(next))
     }

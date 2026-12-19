@@ -318,6 +318,9 @@ pub struct CacheClient {
     pub(crate) worktree_proofs: std::cell::RefCell<crate::worktree::WorktreeProofs>,
     /// Operation-wide, including recovery during a transfer before checkout.
     pub(crate) published: std::cell::RefCell<RecoveryHistory>,
+    // A partial checkout can have many missing files but only a handful
+    // of usable sources. Keep negative evidence bounded to one operation.
+    pub(crate) matches: std::cell::RefCell<crate::oid_filter::OidFilter<{ 1 << 19 }>>,
     /// Only failed speculative writes survive the checkout window. New
     /// candidates for these objects need a matching digest before staging.
     pub(crate) rejected_staging: std::cell::RefCell<HashSet<Oid>>,
@@ -764,6 +767,7 @@ impl CacheClient {
             root,
             worktree_proofs: std::cell::RefCell::default(),
             published: std::cell::RefCell::default(),
+            matches: std::cell::RefCell::default(),
             rejected_staging: std::cell::RefCell::default(),
             index: std::cell::OnceCell::new(),
             verification_generation: std::cell::RefCell::default(),

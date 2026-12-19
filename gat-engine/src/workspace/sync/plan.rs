@@ -16,8 +16,8 @@ use gat_core::lock::{Entry, Lock};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
-    CacheClient, CheckoutRow, ObjectVerification, RecoveryBlock, RecoveryMode, VERIFY_WINDOW,
-    WorktreeCheck, WorktreeFileStatus, WorktreeStatusKind as FileStatus, WorktreeValidation,
+    CacheClient, CheckoutRow, ObjectVerification, RecoveryMode, VERIFY_WINDOW, WorktreeCheck,
+    WorktreeFileStatus, WorktreeStatusKind as FileStatus, WorktreeValidation,
 };
 use gat_io::{DesiredQuery, DirtyRow, MaterializedRow, StateMutation, StateStore};
 
@@ -410,7 +410,6 @@ enum MergeRow<'a> {
     Desired {
         entry: Cow<'a, Entry>,
         prior: Option<MaterializedRow>,
-        block: Option<RecoveryBlock>,
     },
     Removed(MaterializedRow),
 }
@@ -471,12 +470,8 @@ impl MergeRow<'_> {
             }
         }
         let force = buffer.target.force;
-        let (entry, prior, block) = match self {
-            Self::Desired {
-                entry,
-                prior,
-                block,
-            } => (entry, prior, block),
+        let (entry, prior) = match self {
+            Self::Desired { entry, prior } => (entry, prior),
             Self::Removed(prior) => {
                 let action = retirement(prior.into_entry().path, &file, force);
                 if let SyncAction::Remove { path, .. } = &action
@@ -502,11 +497,6 @@ impl MergeRow<'_> {
             FileStatus::Matches => {
                 if let Some(change) = file.into_state_change() {
                     return buffer.target.sink.unchanged(Some(change));
-                }
-                if let Some(block) = block
-                    && !recovered.contains(&entry.oid)
-                {
-                    buffer.target.sink.skipped_cache(&entry, block);
                 }
                 return Ok(());
             }
@@ -763,14 +753,9 @@ pub(super) fn plan_into_sink(
         DesiredSource::Store(checkout) => plan_ordered_rows(repo, policy, &mut buffer, |emit| {
             checkout.store.visit_checkout(selection, |row| {
                 emit(match row {
-                    CheckoutRow::Desired {
-                        entry,
-                        prior,
-                        block,
-                    } => MergeRow::Desired {
+                    CheckoutRow::Desired { entry, prior } => MergeRow::Desired {
                         entry: Cow::Owned(entry),
                         prior,
-                        block: Some(block),
                     },
                     CheckoutRow::Removed(prior) => MergeRow::Removed(prior),
                 })
@@ -863,7 +848,6 @@ fn merge_desired_with_prior<'a>(
                     MergeRow::Desired {
                         entry,
                         prior: Some(previous),
-                        block: None,
                     }
                 }
                 (Some(entry), previous)
@@ -871,11 +855,7 @@ fn merge_desired_with_prior<'a>(
                 {
                     desired = next_desired()?;
                     prior = previous;
-                    MergeRow::Desired {
-                        entry,
-                        prior: None,
-                        block: None,
-                    }
+                    MergeRow::Desired { entry, prior: None }
                 }
                 (entry, Some(previous)) => {
                     desired = entry;
@@ -962,7 +942,6 @@ fn replay_disproved_matches(
                 .map(|prior| MergeRow::Desired {
                     entry: Cow::Owned(prior.clone().into_entry()),
                     prior: Some(prior),
-                    block: None,
                 }),
         );
         process_window(&mut rows, buffer, repo)?;
