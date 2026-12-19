@@ -155,7 +155,7 @@ use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_versi
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
 pub(crate) use self::query::{CandidateBound, CopyQuery};
-pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk, EarlierCopies};
+pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
@@ -748,6 +748,16 @@ impl StateStore {
             .and_then(|mut stmt| stmt.exists([]))
             .state_context("pinning the desired-state snapshot")?;
         Ok(())
+    }
+
+    /// Keep a paged read on one generation, sharing an existing transaction
+    /// when the caller already pinned the operation's desired snapshot.
+    fn read_snapshot(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
+        self.conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()
+            .state_context("beginning a checkout snapshot")
     }
 
     /// Open the materialized-state database for `repo` if it already

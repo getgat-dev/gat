@@ -3,13 +3,14 @@
 
 use super::{DesiredQuery, ExcludedRanges, LexicalRange};
 use crate::state::{
-    Connection, MaterializedRow, Result, StateResultExt, StateStore, StateStoreError, decode_oid,
-    decode_path, materialized::prior_identity, optional_blob_column, text_column,
+    Connection, MaterializedRow, Result, StateResultExt, StateStore, decode_oid, decode_path,
+    materialized::prior_identity, optional_blob_column, text_column,
 };
 use crate::worktree::FileIdentity;
 use gat_core::lock::Entry;
 use gat_core::selection::Selection;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 struct SelectedRow<'a> {
@@ -37,19 +38,33 @@ pub enum CheckoutRow {
     Removed(MaterializedRow),
 }
 
+/// A resumable scan of a single desired and materialized generation.
+/// The reader can step ahead independently of the connection applying changes.
+pub struct CheckoutRows<'a> {
+    conn: &'a Connection,
+    scan: CheckoutScan<'a>,
+    _snapshot: Option<rusqlite::Transaction<'a>>,
+}
+
 impl StateStore {
-    /// Stream one refreshed checkout, including retired paths, in primary
-    /// key order. Apply the predicate before decoding identities or proofs.
-    pub fn visit_checkout<E>(
-        &self,
-        selection: &Selection,
-        mut visit: impl FnMut(CheckoutRow) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError>,
-    {
-        CheckoutScan::new(DesiredQuery::for_selection(selection)).visit(
-            &self.conn,
+    /// Keep a single snapshot until the cursor is dropped. Use another
+    /// connection for publications while traversing the selected rows.
+    pub fn checkout_rows<'a>(&'a self, selection: &'a Selection) -> Result<CheckoutRows<'a>> {
+        Ok(CheckoutRows {
+            conn: &self.conn,
+            scan: CheckoutScan::new(DesiredQuery::for_selection(selection)),
+            _snapshot: self.read_snapshot()?,
+        })
+    }
+}
+
+impl CheckoutRows<'_> {
+    /// Emit at most one window in primary-key order. No statement or row
+    /// crosses the window boundary, even when the selection has exclusions.
+    pub fn read(&mut self, limit: NonZeroUsize, mut emit: impl FnMut(CheckoutRow)) -> Result<()> {
+        let mut left = limit.get();
+        self.scan.visit(
+            self.conn,
             ordered_range_sql!("path, desired_oid, materialized_oid, materialized_proof"),
             |item| {
                 let path = decode_path(item.name()?.to_owned(), "checkout path")?;
@@ -65,14 +80,21 @@ impl StateStore {
                 if let Some(bytes) = desired {
                     let oid = decode_oid(bytes, &path, "desired-state row")?;
                     let prior = prior.map(|identity| materialized(path.clone(), identity));
-                    visit(CheckoutRow::Desired {
+                    emit(CheckoutRow::Desired {
                         entry: Entry { path, oid },
                         prior,
-                    })?;
+                    });
                 } else if let Some(identity) = prior {
-                    visit(CheckoutRow::Removed(materialized(path, identity)))?;
+                    emit(CheckoutRow::Removed(materialized(path, identity)));
+                } else {
+                    return Ok(ControlFlow::Continue(()));
                 }
-                Ok(ControlFlow::Continue(()))
+                left -= 1;
+                Ok(if left == 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
             },
         )
     }
@@ -113,15 +135,12 @@ impl<'a> CheckoutScan<'a> {
         Ok(page)
     }
 
-    fn visit<E>(
+    fn visit(
         &mut self,
         conn: &Connection,
         (unbounded, bounded): (&str, &str),
-        mut visit: impl FnMut(&mut SelectedRow<'_>) -> std::result::Result<ControlFlow<()>, E>,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError>,
-    {
+        mut visit: impl FnMut(&mut SelectedRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         while let Some(range) = self.ranges.front_mut() {
             let mut statement = conn
                 .prepare_cached(if range.upper.is_some() {

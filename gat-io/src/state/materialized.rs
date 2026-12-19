@@ -401,12 +401,7 @@ impl StateStore {
     where
         E: From<StateStoreError>,
     {
-        let _snapshot = self
-            .conn
-            .is_autocommit()
-            .then(|| self.conn.unchecked_transaction())
-            .transpose()
-            .state_context("beginning a materialized-state snapshot")?;
+        let _snapshot = self.read_snapshot()?;
         f(MaterializedRows {
             conn: &self.conn,
             pages: super::query::CheckoutScan::new(super::DesiredQuery::for_selection(selection)),

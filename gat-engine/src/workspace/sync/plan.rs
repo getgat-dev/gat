@@ -368,6 +368,20 @@ impl<'a> MergeBuffer<'a> {
         self.flush_if_full()
     }
 
+    fn trusted_rows(&mut self, rows: &mut Vec<MergeRow<'_>>) -> Result<()> {
+        for row in rows.drain(..) {
+            match row {
+                MergeRow::Desired { entry, prior } => {
+                    self.trusted(entry, prior.as_ref().map(MaterializedRow::oid))?;
+                }
+                MergeRow::Removed(prior) => {
+                    self.push_ready(SyncAction::remove(prior.into_entry().path))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Dirty-row lookups and trusted full merges make the same decision
     /// solely from the desired and recorded object IDs.
     fn trusted(&mut self, entry: Cow<'_, Entry>, prior: Option<Oid>) -> Result<()> {
@@ -439,6 +453,18 @@ enum MergeRow<'a> {
         prior: Option<MaterializedRow>,
     },
     Removed(MaterializedRow),
+}
+
+impl From<CheckoutRow> for MergeRow<'_> {
+    fn from(row: CheckoutRow) -> Self {
+        match row {
+            CheckoutRow::Desired { entry, prior } => Self::Desired {
+                entry: Cow::Owned(entry),
+                prior,
+            },
+            CheckoutRow::Removed(prior) => Self::Removed(prior),
+        }
+    }
 }
 
 impl MergeRow<'_> {
@@ -552,6 +578,7 @@ fn process_window(
     rows: &mut Vec<MergeRow<'_>>,
     buffer: &mut MergeBuffer<'_>,
     repo: &Repo,
+    prefetch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let worktree = repo.worktree_client();
     let checks = rows.iter().map(MergeRow::check).collect::<Vec<_>>();
@@ -567,13 +594,19 @@ fn process_window(
             progress.inc(1);
         }
     };
-    let batch = match &mut buffer.preview {
-        Some(preview) => preview
-            .sources
-            .preview_files(&checks, &mut buffer.validation, on_match),
-        None => buffer
-            .validation
-            .verify_files(&repo.recovery_source(), &checks, on_match),
+    let (batch, next) = match &mut buffer.preview {
+        Some(preview) => (
+            preview
+                .sources
+                .preview_files(&checks, &mut buffer.validation, on_match),
+            prefetch(),
+        ),
+        None => buffer.validation.verify_files_while(
+            &repo.recovery_source(),
+            &checks,
+            on_match,
+            prefetch,
+        ),
     };
     for &oid in &batch.recovered {
         buffer.target.sink.recovered(oid);
@@ -617,7 +650,10 @@ fn process_window(
         };
         row.classify(&mut checkout, file, buffer, &batch.recovered)?;
     }
-    buffer.flush()
+    // A read failure belongs to the next window. Earlier actions and
+    // errors take precedence regardless of when the workers finished.
+    buffer.flush()?;
+    next
 }
 
 /// Plans the whole repository from the on-disk `gat.lock` and collects the
@@ -770,17 +806,12 @@ pub(super) fn plan_into_sink(
     let mut buffer = MergeBuffer::checkout(cache, merge_window, sink, policy, checkout)?;
     buffer.retirements = Some(Retirements::default());
     match desired {
-        DesiredSource::Store(checkout) => plan_ordered_rows(repo, policy, &mut buffer, |emit| {
-            checkout.store.visit_checkout(selection, |row| {
-                emit(match row {
-                    CheckoutRow::Desired { entry, prior } => MergeRow::Desired {
-                        entry: Cow::Owned(entry),
-                        prior,
-                    },
-                    CheckoutRow::Removed(prior) => MergeRow::Removed(prior),
-                })
+        DesiredSource::Store(checkout) => {
+            let mut cursor = checkout.store.checkout_rows(selection)?;
+            plan_ordered_rows(repo, policy, &mut buffer, |rows, limit| {
+                Ok(cursor.read(limit, |row| rows.push(row.into()))?)
             })
-        }),
+        }
         DesiredSource::Lock { lock, store } => {
             if policy.validation() == Validation::Validate {
                 buffer.preview = Some(PreviewRecovery {
@@ -857,10 +888,10 @@ fn merge_desired_with_prior<'a>(
     next_prior: &mut dyn FnMut() -> Result<Option<MaterializedRow>>,
     buffer: &mut MergeBuffer<'_>,
 ) -> Result<()> {
-    plan_ordered_rows(repo, policy, buffer, |emit| {
-        let mut desired = next_desired()?;
-        let mut prior = next_prior()?;
-        loop {
+    let mut desired = next_desired()?;
+    let mut prior = next_prior()?;
+    plan_ordered_rows(repo, policy, buffer, |rows, limit| {
+        while rows.len() < limit.get() {
             let row = match (desired.take(), prior.take()) {
                 (Some(entry), Some(previous)) if entry.path == *previous.path() => {
                     desired = next_desired()?;
@@ -884,7 +915,7 @@ fn merge_desired_with_prior<'a>(
                 }
                 (_, None) => break,
             };
-            emit(row)?;
+            rows.push(row);
         }
         Ok(())
     })
@@ -896,15 +927,18 @@ fn plan_ordered_rows<'a>(
     repo: &Repo,
     policy: crate::ReconciliationPolicy,
     buffer: &mut MergeBuffer<'_>,
-    produce: impl FnOnce(&mut dyn FnMut(MergeRow<'a>) -> Result<()>) -> Result<()>,
+    mut fill: impl FnMut(&mut Vec<MergeRow<'a>>, NonZeroUsize) -> Result<()>,
 ) -> Result<()> {
-    let mut rows = Vec::new();
     let validating = policy.validation() == Validation::Validate;
+    let limit = buffer.merge_window;
+    let mut rows = Vec::new();
+    let mut next = Vec::new();
+    fill(&mut rows, limit)?;
     #[cfg(debug_assertions)]
     let mut last: Option<GatPath> = None;
-    produce(&mut |row| {
+    while !rows.is_empty() {
         #[cfg(debug_assertions)]
-        {
+        for row in &rows {
             let path = row.path();
             debug_assert!(
                 last.as_ref().is_none_or(|last| last < path),
@@ -912,28 +946,19 @@ fn plan_ordered_rows<'a>(
             );
             last = Some(path.clone());
         }
+
+        let more = rows.len() == limit.get();
+        let mut read_next = || if more { fill(&mut next, limit) } else { Ok(()) };
         if validating {
-            rows.push(row);
-            if rows.len() == buffer.merge_window.get() {
-                process_window(&mut rows, buffer, repo)?;
-            }
+            process_window(&mut rows, buffer, repo, read_next)?;
         } else {
-            match row {
-                MergeRow::Desired { entry, prior, .. } => {
-                    buffer.trusted(entry, prior.as_ref().map(MaterializedRow::oid))?;
-                }
-                MergeRow::Removed(prior) => {
-                    buffer.push_ready(SyncAction::remove(prior.into_entry().path))?;
-                }
-            }
+            buffer.trusted_rows(&mut rows)?;
+            read_next()?;
         }
-        Ok(())
-    })?;
+        std::mem::swap(&mut rows, &mut next);
+    }
     if !validating {
         return buffer.flush();
-    }
-    if !rows.is_empty() {
-        process_window(&mut rows, buffer, repo)?;
     }
     if !buffer.validation.checks_proven_files() {
         replay_disproved_matches(repo, buffer, rows)?;
@@ -964,7 +989,7 @@ fn replay_disproved_matches(
                     prior: Some(prior),
                 }),
         );
-        process_window(&mut rows, buffer, repo)?;
+        process_window(&mut rows, buffer, repo, || Ok(()))?;
     }
     Ok(())
 }
@@ -1637,6 +1662,38 @@ mod tests {
     /// materialized-state cursor must fail the whole `plan()` call rather
     /// than silently returning whatever partial plan had been built
     /// up to that point -- planning stays read-only and all-or-nothing.
+    #[test]
+    fn a_failed_lookahead_retires_the_current_window_even_with_one_worker() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "a.bin", b"first");
+        track(&repo, "z.bin", b"last");
+        let opts = SyncOptions::default();
+        sync(&repo, &opts).unwrap();
+        let first = tmp.path().join("a.bin");
+        std::fs::remove_file(&first).unwrap();
+        gat_io::state_test_support::replace_raw_materialized_oid(
+            &tmp.path().join(".gat/state/state.sqlite3"),
+            "z.bin",
+            &[0u8; 31],
+        );
+        let worker = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let limits = crate::limits::ExecutionLimits::for_test(1, 1, 1, 1, 1);
+        let err = worker
+            .install(|| sync_with_limits(&repo, &opts, limits))
+            .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            crate::workspace::sync::SyncErrorKind::State(_)
+        ));
+        assert_eq!(err.completed().unwrap().materialized, 1);
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+    }
+
     #[test]
     fn malformed_row_mid_scan_fails_the_whole_plan_instead_of_a_partial_result() {
         let tmp = git_repo();

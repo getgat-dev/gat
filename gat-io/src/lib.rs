@@ -505,7 +505,7 @@ pub use git::{
     test_support as git_test_support,
 };
 pub use state::{
-    CheckoutRow, CheckoutSpellings, DesiredMutationOpenError, DesiredMutationSession,
+    CheckoutRow, CheckoutRows, CheckoutSpellings, DesiredMutationOpenError, DesiredMutationSession,
     DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
     DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
     GitIgnoreProof, GitIgnoreState, MaterializationPreparationError, MaterializedRow,

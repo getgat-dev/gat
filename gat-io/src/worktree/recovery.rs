@@ -883,7 +883,7 @@ impl<'a> RecoverySources<'a> {
             .observations
             .as_mut()
             .map_or_else(Vec::new, |proofs| proofs.take(root, checks));
-        let batch = validation.verify_window(
+        let (batch, ()) = validation.verify_window(
             &self.source,
             checks,
             super::verification::WindowProofs {
@@ -891,6 +891,7 @@ impl<'a> RecoverySources<'a> {
                 preview: Some(&self.preview),
             },
             on_match,
+            || (),
         );
         self.preview_publications(batch.recovered.iter().copied());
         batch

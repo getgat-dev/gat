@@ -619,6 +619,19 @@ impl WorktreeValidation<'_> {
         checks: &[WorktreeCheck<'_>],
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
+        self.verify_files_while(source, checks, on_match, || ()).0
+    }
+
+    /// The caller can advance its own cursor while workers verify these
+    /// files. Only the current window may publish or change the ledger.
+    #[must_use]
+    pub fn verify_files_while<T>(
+        &mut self,
+        source: &WorktreeSource,
+        checks: &[WorktreeCheck<'_>],
+        on_match: impl Fn() + Sync,
+        prefetch: impl FnOnce() -> T,
+    ) -> (WorktreeBatch, T) {
         let proofs = WindowProofs {
             // The preparation pass produces observations for the following
             // checkout. Its own ordered windows never repeat a destination.
@@ -632,16 +645,17 @@ impl WorktreeValidation<'_> {
             },
             preview: None,
         };
-        self.verify_window(source, checks, proofs, on_match)
+        self.verify_window(source, checks, proofs, on_match, prefetch)
     }
 
-    pub(super) fn verify_window(
+    pub(super) fn verify_window<T>(
         &mut self,
         source: &WorktreeSource,
         checks: &[WorktreeCheck<'_>],
         proofs: WindowProofs<'_>,
         on_match: impl Fn() + Sync,
-    ) -> WorktreeBatch {
+        prefetch: impl FnOnce() -> T,
+    ) -> (WorktreeBatch, T) {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_status_probes(checks.len());
 
@@ -677,10 +691,15 @@ impl WorktreeValidation<'_> {
             }
             Ok(result)
         };
-        (0..checks.len())
-            .into_par_iter()
-            .map(verify)
-            .collect_into_vec(&mut self.results);
+        let next = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                (0..checks.len())
+                    .into_par_iter()
+                    .map(verify)
+                    .collect_into_vec(&mut self.results);
+            });
+            prefetch()
+        });
 
         let mut publications = WindowPublications::default();
         let mut matches = cache.matches.borrow_mut();
@@ -748,7 +767,7 @@ impl WorktreeValidation<'_> {
                 objects,
             }
         });
-        batch
+        (batch, next)
     }
 }
 

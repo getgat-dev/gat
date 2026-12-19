@@ -27,8 +27,8 @@
 
 mod checkout;
 mod copies;
-pub use checkout::CheckoutRow;
 pub(super) use checkout::CheckoutScan;
+pub use checkout::{CheckoutRow, CheckoutRows};
 pub(crate) use copies::CopyQuery;
 pub use copies::EarlierCopies;
 
@@ -2344,6 +2344,39 @@ mod tests {
     }
 
     #[test]
+    fn checkout_windows_read_one_generation_across_concurrent_commits() {
+        let (tmp, reader) = store_with(&["a", "z"]);
+        let selection = Selection::root();
+        let mut cursor = reader.checkout_rows(&selection).unwrap();
+        let mut writer = StateStore::open(&Repo::at(tmp.path().to_path_buf())).unwrap();
+        let mut seen = Vec::new();
+        let mut collect = |row| {
+            let CheckoutRow::Desired { entry, prior } = row else {
+                unreachable!()
+            };
+            assert!(prior.is_none());
+            seen.push(entry);
+        };
+        cursor
+            .read(std::num::NonZeroUsize::MIN, &mut collect)
+            .unwrap();
+        writer.upsert_many(&[entry("z", 2)]).unwrap();
+        writer
+            .desired_write(|write| {
+                write.upsert_entries(
+                    &[entry("m", 3), entry("z", 4)],
+                    LockShardLevels::new(0).unwrap(),
+                )
+            })
+            .unwrap();
+        cursor.read(std::num::NonZeroUsize::MAX, collect).unwrap();
+        assert_eq!(seen, [entry("a", 1), entry("z", 2)]);
+        drop(cursor);
+        assert!(reader.conn.is_autocommit());
+        assert_eq!(reader.load_all().unwrap().entries, [entry("z", 2)]);
+    }
+
+    #[test]
     fn checkout_seeks_over_excluded_descendants_preserving_the_directory_name() {
         let (_tmp, store) = store_with(&[
             "a/drop",
@@ -2363,15 +2396,17 @@ mod tests {
         );
         let mut paths = Vec::new();
         let visited = candidate_rows_visited_delta(|| {
-            store
-                .visit_checkout(&selection, |row| -> Result<()> {
-                    let CheckoutRow::Desired { entry, .. } = row else {
-                        unreachable!()
-                    };
-                    paths.push(entry.path);
-                    Ok(())
-                })
-                .unwrap();
+            let mut cursor = store.checkout_rows(&selection).unwrap();
+            for _ in 0..5 {
+                cursor
+                    .read(std::num::NonZeroUsize::MIN, |row| {
+                        let CheckoutRow::Desired { entry, .. } = row else {
+                            unreachable!()
+                        };
+                        paths.push(entry.path);
+                    })
+                    .unwrap();
+            }
         });
         assert_eq!(paths, ["a/drop", "a/drop0", "a/keep", "a/x/keep"].map(gp));
         assert_eq!(visited, 6);
