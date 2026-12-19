@@ -20,6 +20,7 @@ use gat_io::{
     DesiredStateOpenError, DesiredStateSession, MaterializationPreparationError,
     PreparedMaterialization,
 };
+use std::sync::OnceLock;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -38,6 +39,11 @@ impl MaterializedEntry {
     #[must_use]
     pub const fn entry(&self) -> &Entry {
         self.0.entry()
+    }
+
+    #[must_use]
+    pub const fn reused(&self) -> bool {
+        self.0.reused()
     }
 }
 
@@ -128,7 +134,15 @@ impl RepositoryStateError {
         }
     }
 
-    fn discover(source: gat_io::GitDiscoveryError) -> Self {
+    fn ingest(source: MaterializationPreparationError) -> Self {
+        Self::Ingest {
+            source: Box::new(preparation_failure(source)),
+        }
+    }
+}
+
+impl From<gat_io::GitDiscoveryError> for RepositoryStateError {
+    fn from(source: gat_io::GitDiscoveryError) -> Self {
         if let gat_io::GitDiscoveryErrorKind::InvalidPath { path } = source.kind() {
             Self::UnrepresentablePath {
                 path: path.clone(),
@@ -138,12 +152,6 @@ impl RepositoryStateError {
             Self::Discover {
                 source: Box::new(source),
             }
-        }
-    }
-
-    fn ingest(source: MaterializationPreparationError) -> Self {
-        Self::Ingest {
-            source: Box::new(preparation_failure(source)),
         }
     }
 }
@@ -242,8 +250,8 @@ fn publication_failure(source: DesiredPublicationError) -> SyncError {
 fn preparation_failure(source: MaterializationPreparationError) -> SyncError {
     match source {
         MaterializationPreparationError::State(source) => source.into(),
-        MaterializationPreparationError::Worktree(source) => source.into(),
-        MaterializationPreparationError::Cache(source) => source.into(),
+        MaterializationPreparationError::Worktree(source)
+        | MaterializationPreparationError::Ingest(source) => source.into(),
     }
 }
 
@@ -252,6 +260,7 @@ fn preparation_failure(source: MaterializationPreparationError) -> SyncError {
 pub struct DesiredState<'repo, 'config> {
     repo: &'repo Repository,
     config: &'config Config,
+    cache_root: gat_io::CacheRoot,
     gatignore: GatIgnore,
     session: DesiredStateSession<'repo>,
 }
@@ -274,69 +283,53 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok(Self {
             repo,
             config,
+            cache_root: repo.resolved_cache_root_from(config),
             gatignore,
             session,
         })
     }
 
-    /// Create the side-effect-free cache capability shared by every
-    /// materialization batch in one add invocation.
+    /// Share a lazy proof client across all batches of this add.
     pub fn materialization_session(&self) -> MaterializationSession<'_, 'repo, 'config> {
         MaterializationSession {
             desired: self,
-            cache_root: self.repo.resolved_cache_root_from(self.config),
             cache: CacheSession::default(),
+            used_strategy: OnceLock::new(),
         }
-    }
-
-    pub fn ingest_strategy(&self) -> IngestStrategy {
-        self.config.cache.ingest_strategy()
     }
 
     pub fn is_gatignored(&self, path: &GatPath) -> bool {
         self.gatignore.is_ignored(path)
     }
 
-    /// Splits candidates into entries whose worktree identity is unchanged and
-    /// paths that must be hashed, without consulting the object cache.
-    pub fn partition_reusable(
+    pub fn inspect_add_path(
         &self,
-        candidates: Vec<GatPath>,
-    ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        self.partition_reusable_with(candidates, None)
+        path: &GatPath,
+    ) -> Result<crate::EntryKind, crate::WorktreePathError> {
+        self.session.inspect_add_path(&self.cache_root, path)
     }
 
-    fn partition_reusable_with(
-        &self,
-        candidates: Vec<GatPath>,
-        presence: Option<&gat_io::CachePresence>,
-    ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        let (reused, to_hash) = self
-            .session
-            .partition_reusable(candidates, presence)
-            .map_err(RepositoryStateError::verify)?;
-        Ok((reused.into_iter().map(MaterializedEntry).collect(), to_hash))
-    }
-
-    /// The files an add of `dir` (or of the root) would track, narrowed to
-    /// those `residual` selects. `progress` counts each file as it is found.
-    pub fn discover_add_candidates(
+    /// Visit selected files in order so preparation can run between subtrees.
+    pub fn visit_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
         exclusions: &mut Vec<crate::AddExclusion>,
-        progress: &gat_core::progress::ProgressHandle,
-    ) -> Result<Vec<GatPath>, RepositoryStateError> {
-        self.session
-            .discover_add_candidates(dir, residual, &self.gatignore, exclusions, progress)
-            .map_err(RepositoryStateError::discover)
+        visit: impl FnMut(GatPath) -> Result<(), RepositoryStateError>,
+    ) -> Result<(), RepositoryStateError> {
+        self.session.visit_add_candidates(
+            dir,
+            residual,
+            &self.gatignore,
+            &self.cache_root,
+            exclusions,
+            visit,
+        )
     }
 
     /// Whether Git itself tracks `path`.
     pub fn is_git_tracked(&self, path: &GatPath) -> Result<bool, RepositoryStateError> {
-        self.session
-            .is_git_tracked(path)
-            .map_err(RepositoryStateError::discover)
+        Ok(self.session.is_git_tracked(path)?)
     }
 
     pub fn into_mutation(self) -> Result<DesiredMutation<'repo, 'config>, RepositoryMutationError> {
@@ -350,41 +343,45 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
 
 /// Add-scoped proof-client ownership.
 ///
-/// Construction only resolves the effective cache location. Proof-database
-/// opening remains lazy until the first batch that needs hashing.
+/// The proof database stays closed until a batch needs hashing.
 pub struct MaterializationSession<'state, 'repo, 'config> {
     desired: &'state DesiredState<'repo, 'config>,
-    cache_root: gat_io::CacheRoot,
     cache: CacheSession,
+    used_strategy: OnceLock<IngestStrategy>,
 }
 
 impl MaterializationSession<'_, '_, '_> {
-    /// Reuse requires both unchanged worktree identity and a present cache object.
-    /// Presence checks neither open the proof database nor register byte access.
-    pub fn partition_reusable(
-        &self,
-        candidates: Vec<GatPath>,
-    ) -> Result<(Vec<MaterializedEntry>, Vec<GatPath>), RepositoryStateError> {
-        self.desired
-            .partition_reusable_with(candidates, Some(&self.cache_root.presence()))
+    /// Staging can use the configured strategy even when the resulting
+    /// digest allows us to discard the staged file and reuse the object.
+    #[must_use]
+    pub fn used_strategy(&self) -> Option<IngestStrategy> {
+        self.used_strategy.get().copied()
     }
 
-    pub fn ingest_materialized_entries(
+    /// Prepare a window in input order. Each file contributes exactly once
+    /// to the same counter, whether reused or newly ingested.
+    pub fn prepare(
         &mut self,
-        files: &[GatPath],
-        strategy: IngestStrategy,
+        files: Vec<GatPath>,
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<MaterializedEntry>, RepositoryStateError> {
+        let strategy = self.desired.config.cache.ingest_strategy();
         self.cache
-            .ingest_materializations(
+            .prepare_materializations(
                 &self.desired.session,
-                &self.cache_root,
+                &self.desired.cache_root,
                 files,
-                strategy,
+                |size| {
+                    let selected = *self.used_strategy.get_or_init(|| strategy);
+                    (size > LARGE_FILE_INGEST_THRESHOLD).then_some(selected)
+                },
                 progress,
             )
             .map(|entries| entries.into_iter().map(MaterializedEntry).collect())
-            .map_err(RepositoryStateError::ingest)
+            .map_err(|error| match error {
+                MaterializationPreparationError::Ingest(_) => RepositoryStateError::ingest(error),
+                _ => RepositoryStateError::verify(error),
+            })
     }
 }
 

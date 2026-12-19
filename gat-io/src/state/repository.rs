@@ -10,18 +10,19 @@ use super::{
     CandidateBound, DesiredQuery, DesiredRefreshError, MaterializedRow, StateStore, StateStoreError,
 };
 use crate::GatIgnore;
-use crate::cache::{CacheClient, CacheError, IngestStrategy};
+use crate::cache::client::CacheReuse;
 use crate::git::{AddExclusion, GitDiscovery, GitDiscoveryError, GitIgnoreVerification};
 use crate::lock::{LockError, LockShardLevels, LockStore, LockWriteGuard};
 use crate::repository_layout::RepositoryLayout;
-use crate::worktree::{self, WorktreeMutationError};
+use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod add;
 
 /// Failure while opening and refreshing an unlocked desired-state session.
 #[derive(Debug, thiserror::Error)]
@@ -82,8 +83,8 @@ pub enum MaterializationPreparationError {
     State(#[from] StateStoreError),
     #[error("worktree identity preparation failed")]
     Worktree(#[from] WorktreeMutationError),
-    #[error("object cache preparation failed")]
-    Cache(#[from] CacheError),
+    #[error("could not ingest the selected file")]
+    Ingest(#[source] WorktreeMutationError),
 }
 
 /// An entry paired with the private filesystem proof established for exactly
@@ -94,7 +95,17 @@ pub enum MaterializationPreparationError {
 pub struct PreparedMaterialization {
     entry: Entry,
     proof: Option<crate::file_state::StatProof>,
-    unchanged_desired: bool,
+    preparation: Preparation,
+}
+
+/// Reconstructing an evicted object uses the ingest strategy but leaves
+/// the desired ID unchanged. Only a new or edited entry needs publication.
+enum Preparation {
+    Reused,
+    Recached,
+    /// Matched the desired bytes while a sibling checked or staged the object.
+    Shared,
+    Changed,
 }
 
 impl std::fmt::Debug for PreparedMaterialization {
@@ -116,12 +127,28 @@ impl PreparedMaterialization {
         Self {
             entry,
             proof,
-            unchanged_desired: false,
+            preparation: Preparation::Changed,
         }
     }
 
-    pub(crate) const fn unchanged_desired(&self) -> bool {
-        self.unchanged_desired
+    const fn matched(entry: Entry, proof: crate::file_state::StatProof, reuse: CacheReuse) -> Self {
+        Self {
+            entry,
+            proof: Some(proof),
+            preparation: match reuse {
+                CacheReuse::Existing => Preparation::Reused,
+                CacheReuse::Pending => Preparation::Shared,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn reused(&self) -> bool {
+        matches!(self.preparation, Preparation::Reused)
+    }
+
+    pub(super) const fn unchanged_desired(&self) -> bool {
+        !matches!(self.preparation, Preparation::Changed)
     }
 
     fn into_row(self) -> MaterializedRow {
@@ -138,6 +165,7 @@ impl PreparedMaterialization {
 pub struct DesiredStateSession<'repo> {
     layout: &'repo RepositoryLayout,
     store: StateStore,
+    replacements: ReplacementCheckpoint,
     git: std::cell::OnceCell<GitDiscovery>,
     identity: crate::lock::CanonicalDesiredIdentity,
     catalog: HashMap<crate::lock::LockShardId, super::StoredShard>,
@@ -152,6 +180,7 @@ impl<'repo> DesiredStateSession<'repo> {
         Ok(Self {
             layout,
             store,
+            replacements: ReplacementCheckpoint::default(),
             git: std::cell::OnceCell::new(),
             identity: refresh.identity(),
             catalog,
@@ -171,191 +200,35 @@ impl<'repo> DesiredStateSession<'repo> {
         Ok(self.git()?.is_tracked(path))
     }
 
-    /// Check the desired ID and materialized proof together for just the
-    /// selected paths. Preserve input order for both outputs and failures.
-    pub fn partition_reusable(
+    /// Inspect explicit add inputs under the same storage policy as a walk.
+    pub fn inspect_add_path(
         &self,
-        candidates: Vec<GatPath>,
-        presence: Option<&crate::CachePresence>,
-    ) -> Result<(Vec<PreparedMaterialization>, Vec<GatPath>), MaterializationPreparationError> {
-        let reusable = self.store.reuse_candidates(&candidates)?;
-        if reusable.is_empty() {
-            return Ok((Vec::new(), candidates));
+        cache: &crate::CacheRoot,
+        path: &GatPath,
+    ) -> Result<crate::WorktreeEntryKind, crate::WorktreePathError> {
+        let kind = self.layout.worktree_client().inspect(path)?;
+        if kind == crate::WorktreeEntryKind::File && cache.owns_path(self.layout.root_path(), path)
+        {
+            return Err(crate::WorktreePathError::ForbiddenInfrastructurePath {
+                path: path.to_string(),
+            });
         }
-        let results = candidates
-            .par_iter()
-            .map(|path| {
-                let Some(candidate) = reusable.get(path) else {
-                    return Ok(None);
-                };
-                let Some(identity) = worktree::check_regular_file(
-                    self.layout.root_path(),
-                    path,
-                    &candidate.oid,
-                    candidate.proof.as_ref(),
-                )?
-                else {
-                    return Ok(None);
-                };
-                let proof = match identity {
-                    crate::file_state::IdentityCheck::Proven => candidate.proof,
-                    crate::file_state::IdentityCheck::Hashed {
-                        matches: true,
-                        proof,
-                        ..
-                    } => Some(proof),
-                    crate::file_state::IdentityCheck::SizeMismatch
-                    | crate::file_state::IdentityCheck::Hashed { matches: false, .. } => {
-                        return Ok(None);
-                    }
-                };
-                Ok(Some((candidate.oid, proof)))
-            })
-            .collect::<Vec<Result<_, MaterializationPreparationError>>>();
-
-        // Check shared objects once. Keep only exceptions, then report any
-        // error at the first affected path in the original input order.
-        let mut unavailable = if let Some(presence) = presence {
-            let oids: HashSet<_> = results
-                .iter()
-                .filter_map(|result| {
-                    result
-                        .as_ref()
-                        .ok()
-                        .and_then(|entry| entry.as_ref())
-                        .map(|(oid, _)| *oid)
-                })
-                .collect();
-            oids.into_par_iter()
-                .filter_map(|oid| match presence.inspect_regular(&oid) {
-                    Ok(true) => None,
-                    Ok(false) => Some((oid, None)),
-                    Err(error) => Some((oid, Some(error))),
-                })
-                .collect::<HashMap<_, _>>()
-        } else {
-            HashMap::new()
-        };
-        let mut reused = Vec::new();
-        let mut to_hash = Vec::new();
-        for (path, result) in candidates.into_iter().zip(results) {
-            if let Some((oid, proof)) = result? {
-                if let Some(failure) = unavailable.get_mut(&oid) {
-                    if let Some(error) = failure.take() {
-                        return Err(error.into());
-                    }
-                    to_hash.push(path);
-                    continue;
-                }
-                let mut entry = PreparedMaterialization::new(Entry { path, oid }, proof);
-                entry.unchanged_desired = true;
-                reused.push(entry);
-            } else {
-                to_hash.push(path);
-            }
-        }
-        Ok((reused, to_hash))
-    }
-
-    /// Ingest worktree files in one parallel pass.
-    ///
-    /// On failure, hashing stops soon after and the error of the failing
-    /// file with the lowest input index is returned. Proofs of every file
-    /// ingested before that are still recorded.
-    ///
-    /// Cache-publication receipts are consumed here and never cross the I/O
-    /// boundary. The caller supplies its operation-scoped cache client so
-    /// repeated batches share one proof connection. Proof-index persistence
-    /// remains best-effort, matching cache correctness's existing
-    /// graceful-degradation contract.
-    pub fn ingest_materializations(
-        &self,
-        cache: &CacheClient,
-        files: &[GatPath],
-        strategy: IngestStrategy,
-        large_file_threshold: u64,
-        progress: &gat_core::progress::ProgressHandle,
-    ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
-        if !files.is_empty() {
-            cache.prepare_write()?;
-        }
-        let objects_dir = cache.objects_dir();
-        // The lowest input index known to have failed. Files after it are
-        // skipped, so hashing stops soon after a failure, while every file
-        // before it still runs: the reported error is always the
-        // lowest-index failure, independent of scheduling.
-        let first_failure = AtomicUsize::new(usize::MAX);
-        let results = files
-            .par_iter()
-            .enumerate()
-            .map(|(index, path)| {
-                if index > first_failure.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let result = worktree::ingest_file(
-                    self.layout.root_path(),
-                    objects_dir,
-                    path,
-                    strategy,
-                    large_file_threshold,
-                );
-                match result {
-                    Ok(result) => {
-                        progress.inc(1);
-                        Some(Ok((
-                            PreparedMaterialization::new(
-                                Entry {
-                                    path: path.clone(),
-                                    oid: result.ingested.oid,
-                                },
-                                Some(result.proof),
-                            ),
-                            result.receipt,
-                        )))
-                    }
-                    Err(error) => {
-                        first_failure.fetch_min(index, Ordering::Relaxed);
-                        Some(Err(error))
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let mut entries = Vec::with_capacity(results.len());
-        let mut receipts = Vec::with_capacity(results.len());
-        let mut failure = None;
-        for result in results.into_iter().flatten() {
-            match result {
-                Ok((entry, receipt)) => {
-                    entries.push(entry);
-                    receipts.push(receipt);
-                }
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        // Every successful file published its object, failure or not, so its
-        // proof is worth recording. `record_publications` bounds transactions.
-        cache.record_publications(&receipts);
-        match failure {
-            Some(error) => Err(error.into()),
-            None => Ok(entries),
-        }
+        Ok(kind)
     }
 
     /// Discover eligible files without reading state. The bounded preparation
     /// batch looks up only paths that survived selection and deduplication.
-    pub fn discover_add_candidates(
+    pub fn visit_add_candidates<E: From<GitDiscoveryError>>(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
         gatignore: &GatIgnore,
+        cache: &crate::CacheRoot,
         exclusions: &mut Vec<AddExclusion>,
-        progress: &gat_core::progress::ProgressHandle,
-    ) -> Result<Vec<GatPath>, GitDiscoveryError> {
+        visit: impl FnMut(GatPath) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.git()?
-            .discover_files(dir, residual, gatignore, exclusions, progress)
+            .visit_files(dir, residual, gatignore, cache, exclusions, visit)
     }
 
     pub fn into_mutation(
@@ -933,10 +806,12 @@ pub fn record_materialized_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CacheClient;
     use crate::lock::{self, LockShardId};
     use crate::state::test_support;
     use gat_core::oid::Oid;
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn repeated_publication_records_every_pending_batch() {
@@ -965,11 +840,10 @@ mod tests {
         let cache = CacheClient::open(temp.path().join("objects"));
         DesiredStateSession::open(layout)
             .unwrap()
-            .ingest_materializations(
+            .prepare_materializations(
                 &cache,
-                files,
-                crate::cache::DEFAULT_INGEST_STRATEGY,
-                u64::MAX,
+                files.to_vec(),
+                |_| None,
                 &gat_core::progress::ProgressHandle::default(),
             )
     }
@@ -997,6 +871,199 @@ mod tests {
             files
         );
         assert_eq!(after.proof_mutation_rows - before.proof_mutation_rows, 64);
+    }
+
+    #[test]
+    fn new_paths_with_the_same_content_publish_one_cache_object() {
+        let (temp, layout) = layout();
+        let paths = (0..64)
+            .map(|index| {
+                let path = format!("file-{index:02}");
+                std::fs::write(temp.path().join(&path), b"shared").unwrap();
+                gp(&path)
+            })
+            .collect::<Vec<_>>();
+
+        let before = crate::cache::proof_test_support::snapshot();
+        let entries = ingest(&temp, &layout, &paths).unwrap();
+        let after = crate::cache::proof_test_support::snapshot();
+        let oid = Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+        assert_eq!(entries.len(), paths.len());
+        for (prepared, path) in entries.iter().zip(paths) {
+            assert_eq!(prepared.entry().oid, oid);
+            assert_eq!(prepared.entry().path, path);
+            assert!(!prepared.unchanged_desired());
+            assert!(prepared.proof.is_some());
+        }
+        assert_eq!(after.proof_deltas - before.proof_deltas, 1);
+        assert_eq!(after.proof_mutation_rows - before.proof_mutation_rows, 1);
+    }
+
+    fn stale_add_copy(
+        tracked_source: bool,
+    ) -> (tempfile::TempDir, RepositoryLayout, std::path::PathBuf) {
+        let (temp, layout) = layout();
+        let oid = Oid::from_bytes(*blake3::hash(b"old").as_bytes());
+        let object = crate::cache::object::cache_path_oid(&temp.path().join("objects"), &oid);
+        let mut lock = Lock {
+            entries: vec![Entry {
+                path: gp("edit"),
+                oid,
+            }],
+        };
+        if tracked_source {
+            lock.entries.push(Entry {
+                path: gp("source"),
+                oid,
+            });
+        }
+        StateStore::publish_repository_for_test(&layout, &lock, LockShardLevels::FLAT).unwrap();
+        std::fs::write(temp.path().join("edit"), b"new").unwrap();
+        std::fs::write(temp.path().join("source"), b"old").unwrap();
+        // Model an edit that kept the exact stat of the previous checkout.
+        record_materialized_for_test(&layout, &lock.entries).unwrap();
+        assert!(edit_has_proof(&layout));
+        (temp, layout, object)
+    }
+
+    fn edit_has_proof(layout: &RepositoryLayout) -> bool {
+        StateStore::open(layout)
+            .unwrap()
+            .load_scope_raw("edit")
+            .unwrap()[0]
+            .proof()
+            .is_some()
+    }
+
+    #[test]
+    fn add_retires_disproved_stats_before_a_selected_copy_becomes_visible() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for tracked_source in [false, true] {
+            for source_first in [false, true] {
+                let (temp, layout, object) = stale_add_copy(tracked_source);
+                let objects = temp.path().join("objects");
+                std::fs::write(temp.path().join("last"), b"probe").unwrap();
+                let mut paths = [gp("edit"), gp("source"), gp("last")];
+                if source_first {
+                    paths.swap(0, 1);
+                }
+                pool.install(|| {
+                    let cache = CacheClient::open(objects);
+                    DesiredStateSession::open(&layout)
+                        .unwrap()
+                        .prepare_materializations(
+                            &cache,
+                            paths.into(),
+                            |size| {
+                                // The last file starts after both copies have run, while
+                                // an independent reader can still inspect the ledger.
+                                if size == 5 {
+                                    assert!(!object.exists() || !edit_has_proof(&layout));
+                                }
+                                None
+                            },
+                            &gat_core::progress::ProgressHandle::default(),
+                        )
+                        .unwrap();
+                });
+                assert_eq!(std::fs::read(&object).unwrap(), b"old");
+                assert!(!edit_has_proof(&layout));
+            }
+        }
+    }
+
+    #[test]
+    fn add_drops_pending_objects_if_the_ledger_cannot_retire_a_proof() {
+        let (temp, layout, object) = stale_add_copy(true);
+        rusqlite::Connection::open(layout.materialized_db_path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_update BEFORE UPDATE OF materialized_proof ON state
+                 BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+            )
+            .unwrap();
+        let error = ingest(&temp, &layout, &[gp("edit"), gp("source")]).unwrap_err();
+        assert!(matches!(
+            error,
+            MaterializationPreparationError::Worktree(WorktreeMutationError::Cache(
+                crate::CacheError::WorktreeState(_)
+            ))
+        ));
+        assert!(edit_has_proof(&layout));
+        assert!(!object.exists());
+        assert_eq!(std::fs::read(temp.path().join("edit")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn add_keeps_a_refutation_if_staging_the_edit_fails() {
+        let (temp, layout, object) = stale_add_copy(true);
+        let file = temp.path().join("edit");
+        let aside = temp.path().join("aside");
+        let result = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let cache = CacheClient::open(temp.path().join("objects"));
+                let calls = AtomicUsize::new(0);
+                DesiredStateSession::open(&layout)
+                    .unwrap()
+                    .prepare_materializations(
+                        &cache,
+                        vec![gp("source"), gp("edit")],
+                        |_| {
+                            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                                // The sibling has already disproved its metadata by hashing.
+                                std::fs::rename(&file, &aside).unwrap();
+                            }
+                            None
+                        },
+                        &gat_core::progress::ProgressHandle::default(),
+                    )
+            });
+        assert!(matches!(
+            result,
+            Err(MaterializationPreparationError::Ingest(_))
+        ));
+        std::fs::rename(aside, file).unwrap();
+        assert!(!edit_has_proof(&layout));
+        assert_eq!(std::fs::read(object).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_later_reuse_failure_does_not_block_preparation_of_an_earlier_new_file() {
+        let (temp, layout) = layout();
+        let tracked = Entry {
+            path: gp("tracked"),
+            oid: Oid::from_bytes(*blake3::hash(b"old").as_bytes()),
+        };
+        let lock = Lock {
+            entries: vec![tracked.clone()],
+        };
+        StateStore::publish_repository_for_test(&layout, &lock, LockShardLevels::FLAT).unwrap();
+        std::fs::write(temp.path().join("fresh"), b"new").unwrap();
+        std::fs::write(temp.path().join("tracked"), b"old").unwrap();
+        let objects = temp.path().join("objects");
+        let invalid = crate::cache::object::cache_path_oid(&objects, &tracked.oid);
+        std::fs::create_dir_all(&invalid).unwrap();
+
+        let error = ingest(&temp, &layout, &[gp("fresh"), tracked.path]).unwrap_err();
+        assert!(matches!(
+            error,
+            MaterializationPreparationError::Worktree(WorktreeMutationError::Cache(
+                crate::CacheError::EntryUnreadable { path, .. }
+            ))
+                if path == invalid
+        ));
+        let fresh = Oid::from_bytes(*blake3::hash(b"new").as_bytes());
+        assert_eq!(
+            CacheClient::open(objects).verify(&fresh).unwrap(),
+            crate::ObjectVerification::Valid
+        );
+        assert_eq!(LockStore::load_repository(&layout).unwrap(), lock);
     }
 
     #[test]
@@ -1238,25 +1305,29 @@ mod tests {
         }
         std::fs::write(temp.path().join("changed"), b"local edits").unwrap();
         let session = DesiredStateSession::open(&layout).unwrap();
-        let (reused, to_hash) = session
-            .partition_reusable(
+        let cache = CacheClient::open(temp.path().join("objects"));
+        cache.writer().ingest(&content[..]).unwrap();
+        let prepared = session
+            .prepare_materializations(
+                &cache,
                 vec![gp("looked-up"), gp("new"), gp("known"), gp("changed")],
-                None,
+                |_| None,
+                &gat_core::progress::ProgressHandle::default(),
             )
             .unwrap();
+        let actual: Vec<_> = prepared
+            .iter()
+            .map(|entry| (entry.entry().path.as_str(), entry.unchanged_desired()))
+            .collect();
         assert_eq!(
-            reused
-                .iter()
-                .map(|entry| entry.entry().path.as_str())
-                .collect::<Vec<_>>(),
-            ["looked-up", "known"]
+            actual,
+            [
+                ("looked-up", true),
+                ("new", false),
+                ("known", true),
+                ("changed", false)
+            ]
         );
-        assert!(
-            reused
-                .iter()
-                .all(PreparedMaterialization::unchanged_desired)
-        );
-        assert_eq!(to_hash, [gp("new"), gp("changed")]);
     }
 
     #[test]
@@ -1326,22 +1397,42 @@ mod tests {
         ] {
             let glob = GatGlobPattern::parse(pattern).unwrap();
             let before = test_support::snapshot();
-            let candidates = session
-                .discover_add_candidates(
-                    None,
-                    Some(&glob),
-                    &GatIgnore::default(),
-                    &mut Vec::new(),
-                    &gat_core::progress::ProgressHandle::default(),
-                )
-                .unwrap();
+            let candidates = discover(
+                &session,
+                Some(&glob),
+                &GatIgnore::default(),
+                &mut Vec::new(),
+            );
             assert_eq!(candidates, expected);
             assert_eq!(test_support::snapshot(), before);
-            session.partition_reusable(candidates, None).unwrap();
+            session.store.reuse_candidates(&candidates).unwrap();
             let after = test_support::snapshot();
             assert_eq!(after.0 - before.0, 1, "{pattern}");
             assert_eq!(after.3 - before.3, stored, "{pattern}");
         }
+    }
+
+    fn discover(
+        session: &DesiredStateSession<'_>,
+        glob: Option<&GatGlobPattern>,
+        ignore: &GatIgnore,
+        exclusions: &mut Vec<AddExclusion>,
+    ) -> Vec<GatPath> {
+        let mut files = Vec::new();
+        session
+            .visit_add_candidates::<GitDiscoveryError>(
+                None,
+                glob,
+                ignore,
+                &session.layout.resolve_cache_root(None),
+                exclusions,
+                |path| {
+                    files.push(path);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        files
     }
 
     #[test]
@@ -1373,15 +1464,7 @@ mod tests {
         let glob = GatGlobPattern::parse("**/*.bin").unwrap();
         let mut exclusions = Vec::new();
         let before = test_support::snapshot();
-        let candidates = session
-            .discover_add_candidates(
-                None,
-                Some(&glob),
-                &ignore,
-                &mut exclusions,
-                &gat_core::progress::ProgressHandle::default(),
-            )
-            .unwrap();
+        let candidates = discover(&session, Some(&glob), &ignore, &mut exclusions);
         let after = test_support::snapshot();
         assert!(candidates.is_empty());
         assert_eq!(after, before, "an empty walk needs no desired-state query");
@@ -1407,15 +1490,7 @@ mod tests {
         let session = DesiredStateSession::open(&layout).unwrap();
         let mut exclusions = Vec::new();
 
-        let candidates = session
-            .discover_add_candidates(
-                None,
-                None,
-                &GatIgnore::default(),
-                &mut exclusions,
-                &gat_core::progress::ProgressHandle::default(),
-            )
-            .unwrap();
+        let candidates = discover(&session, None, &GatIgnore::default(), &mut exclusions);
 
         let paths: Vec<_> = candidates.iter().map(GatPath::as_str).collect();
         assert_eq!(paths, ["c.bin", "data/a.bin", "more/b.txt"]);
