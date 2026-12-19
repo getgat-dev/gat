@@ -1,6 +1,8 @@
 //! Shared cache capabilities and lazy local-storage ownership resolution.
 
 use crate::local_directory::PreparationError;
+use crate::worktree::{same_object, spelling_key};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -20,8 +22,35 @@ pub(crate) struct CacheRootInner {
     local_directory: Option<Arc<crate::local_directory::LocalDirectory>>,
     local_membership: OnceLock<bool>,
     membership_resolution: Mutex<()>,
+    namespace_alias: OnceLock<Option<NamespaceAlias>>,
     #[cfg(test)]
     resolutions: std::sync::atomic::AtomicUsize,
+}
+
+/// A symlink at the hash namespace can point to an arbitrary directory
+/// inside the checkout. Resolve it once, before a streaming add fills it.
+#[derive(Debug)]
+struct NamespaceAlias {
+    target: PathBuf,
+    key: String,
+}
+
+impl NamespaceAlias {
+    fn resolve(objects: &Path) -> Option<Self> {
+        let namespace = objects.join(super::OBJECT_HASH_NAMESPACE);
+        std::fs::read_link(&namespace).ok()?;
+        let target = namespace.canonicalize().ok()?;
+        let key = spelling_key(target.file_name()?.to_str()?);
+        Some(Self { target, key })
+    }
+
+    fn could_match(&self, name: &str) -> bool {
+        if name.is_ascii() {
+            self.key.eq_ignore_ascii_case(name)
+        } else {
+            self.key == spelling_key(name)
+        }
+    }
 }
 
 /// Evidence that this cache's repository protection has been prepared.
@@ -57,6 +86,7 @@ impl CacheRootInner {
             local_directory,
             local_membership,
             membership_resolution: Mutex::new(()),
+            namespace_alias: OnceLock::new(),
             #[cfg(test)]
             resolutions: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -167,9 +197,69 @@ impl CacheRoot {
         }
     }
 
+    /// An explicit file or a glob's literal prefix may start *inside*
+    /// storage, bypassing the normal walk from the repository root.
+    pub(crate) fn owns_path(&self, root: &Path, path: &gat_core::lexical_path::GatPath) -> bool {
+        path.ancestors().any(|entry| {
+            let name = entry.as_str();
+            let (parent, name) = name.rsplit_once('/').unwrap_or(("", name));
+            self.protected_entry(name, || root.join(parent).into())
+        })
+    }
+
+    /// Local membership determines which directory to protect. Even the
+    /// default cache can point through a link into a later part of the walk.
+    pub(crate) fn owns_entry(&self, parent: &Path, name: &std::ffi::OsStr) -> bool {
+        name.to_str()
+            .is_some_and(|name| self.protected_entry(name, || parent.into()))
+    }
+
+    fn protected_entry<'a>(&self, name: &str, parent: impl FnOnce() -> Cow<'a, Path>) -> bool {
+        let alias = self
+            .inner
+            .namespace_alias
+            .get_or_init(|| NamespaceAlias::resolve(&self.inner.objects_dir))
+            .as_ref()
+            .filter(|alias| alias.could_match(name));
+        let reserved = storage_name(name);
+        // A link at either fan-out level may redirect a publication into
+        // a directory we have yet to walk. Resolve only the shard named
+        // by a plausible object leaf, never enumerate the cache.
+        let object = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if !reserved && !object && alias.is_none() {
+            return false;
+        }
+        let parent = parent();
+        if alias.is_some_and(|alias| same_object(&parent.join(name), &alias.target)) {
+            return true;
+        }
+        let canonical = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let storage = if reserved {
+            Cow::Borrowed(self.inner.objects_dir.as_path())
+        } else if object && let Ok(oid) = gat_core::oid::Oid::from_hex(&canonical) {
+            let mut shard = super::layout::object_path(&self.inner.objects_dir, &oid);
+            shard.pop();
+            Cow::Owned(shard)
+        } else {
+            return false;
+        };
+        storage_entry(&storage, &parent, name, &canonical)
+    }
+
     #[must_use]
     pub fn open_client(&self) -> crate::CacheClient {
         crate::CacheClient::open_shared(Arc::clone(&self.inner))
+    }
+
+    /// Reuse-only batches need neither a proof database nor a writable
+    /// cache. Defer opening the index until the first verification or write.
+    #[must_use]
+    pub fn deferred_client(&self) -> crate::CacheClient {
+        crate::CacheClient::deferred(Arc::clone(&self.inner))
     }
 
     #[must_use]
@@ -217,6 +307,36 @@ impl CacheRoot {
     }
 }
 
+/// Compare directories first. A working copy can be a hardlink to the
+/// object and even share its name in a different directory.
+fn storage_entry(storage: &Path, parent: &Path, name: &str, canonical: &str) -> bool {
+    if parent != storage
+        && !storage
+            .canonicalize()
+            .is_ok_and(|location| location == parent || same_object(parent, &location))
+    {
+        return false;
+    }
+    // Alternate spellings can coexist on case-sensitive volumes.
+    name == canonical || same_object(&parent.join(name), &parent.join(canonical))
+}
+
+/// Fast lexical filter before testing the physical identity of a possible
+/// cache directory or an alternate spelling of one of its entries.
+fn storage_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(super::OBJECT_HASH_NAMESPACE) {
+        return true;
+    }
+    let database = super::proof::CACHE_DB_FILENAME;
+    let Some((base, suffix)) = name.split_at_checked(database.len()) else {
+        return false;
+    };
+    base.eq_ignore_ascii_case(database)
+        && ["", "-shm", "-wal", "-journal"]
+            .iter()
+            .any(|s| suffix.eq_ignore_ascii_case(s))
+}
+
 /// A logical descendant still needs its parent ignored when its final cache
 /// directory is a symlink pointing elsewhere. Parent components need physical
 /// resolution; a textual prefix alone must not classify those paths as local.
@@ -230,6 +350,37 @@ fn lexically_within(path: &Path, directory: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn walks_and_direct_inputs_agree_on_cache_storage_and_sqlite_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let location = std::path::PathBuf::from("storage").try_into().unwrap();
+        let cache = layout.resolve_cache_root(Some(&location));
+        let parent = tmp.path().join("storage");
+        std::fs::create_dir(&parent).unwrap();
+        for (name, owned) in [
+            ("blake3", true),
+            ("cache.sqlite3", true),
+            ("cache.sqlite3-shm", true),
+            ("cache.sqlite3-wal", true),
+            ("cache.sqlite3-journal", true),
+            ("cache.sqlite3-backup", false),
+            ("blake3.txt", false),
+        ] {
+            std::fs::write(parent.join(name), b"").unwrap();
+            let path = gat_core::lexical_path::GatPath::parse_canonical(&format!("storage/{name}"))
+                .unwrap();
+            assert_eq!(cache.owns_path(tmp.path(), &path), owned, "{name}");
+            assert_eq!(cache.owns_entry(&parent, name.as_ref()), owned, "{name}");
+            assert!(!cache.owns_entry(tmp.path(), name.as_ref()));
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(
+                cache.owns_entry(&parent, upper.as_ref()),
+                owned && parent.join(&upper).exists(),
+                "{upper}",
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
