@@ -56,10 +56,10 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
         ProgressOperation::WaitingForRepository => "waiting for repository",
         ProgressOperation::ComparingState => "comparing tracked state",
         ProgressOperation::LoadingState => "loading tracked state",
-        ProgressOperation::DiscoveringFiles => "discovering files",
+        ProgressOperation::Adding => "adding",
         ProgressOperation::ResolvingSelection => "resolving selection",
-        ProgressOperation::Hashing => "hashing",
         ProgressOperation::Fetching => "fetching",
+        ProgressOperation::Pulling => "pulling",
         ProgressOperation::Pushing => "pushing",
         ProgressOperation::RemoteStatus => "checking remote",
         ProgressOperation::Synchronizing => "syncing",
@@ -69,7 +69,6 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
         ProgressOperation::Repairing => "repairing",
         ProgressOperation::GarbageCollecting => "collecting garbage",
         ProgressOperation::ComputingReachability => "computing reachability",
-        ProgressOperation::ListingRemoteObjects => "listing remote objects",
         ProgressOperation::SystemInspect => "inspecting",
         ProgressOperation::SystemRepair => "repairing",
         ProgressOperation::SystemClean => "cleaning",
@@ -113,7 +112,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
             UserLine::authored("recording materialized state")
         }
         ProgressActivity::ReconcilingGitIgnore => UserLine::authored("updating .gitignore"),
-        ProgressActivity::CheckingReuseStatus => UserLine::authored("checking reuse status"),
         ProgressActivity::ListingRemoteObjects => UserLine::authored("listing remote objects"),
         ProgressActivity::ReconcilingWorkingTree => {
             UserLine::authored("validating and applying changes")
@@ -125,6 +123,8 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ]),
         ProgressActivity::ResolvingDeltas => UserLine::authored("resolving deltas"),
         ProgressActivity::CheckingOutFiles => UserLine::authored("checking out files"),
+        ProgressActivity::FetchingObjects => UserLine::authored("fetching missing objects"),
+        ProgressActivity::RepairingObjects => UserLine::authored("repairing corrupt objects"),
         ProgressActivity::Connecting => UserLine::authored("connecting"),
         ProgressActivity::ResolvingSelection => UserLine::authored("resolving selection"),
         ProgressActivity::LoadingState => UserLine::authored("loading state"),
@@ -561,9 +561,9 @@ mod tests {
         // must never shorten a message on its own.
         let raw = "a".repeat(500);
         assert_eq!(
-            compose_message(ProgressOperation::Hashing, Some(UserLine::identifier(&raw))).as_str(),
+            compose_message(ProgressOperation::Adding, Some(UserLine::identifier(&raw))).as_str(),
             {
-                let mut expected = operation_line(ProgressOperation::Hashing)
+                let mut expected = operation_line(ProgressOperation::Adding)
                     .as_str()
                     .to_string();
                 expected.push_str(" · ");
@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn composed_progress_message_preserves_user_line_boundary() {
         let activity = UserLine::identifier("path\ninjected");
-        let line = compose_message(ProgressOperation::Hashing, Some(activity));
+        let line = compose_message(ProgressOperation::Adding, Some(activity));
 
         assert!(!line.as_str().contains('\n'));
         assert!(line.as_str().contains("\\n"));
@@ -686,11 +686,11 @@ mod tests {
         ] {
             for total in [None, Some(3)] {
                 let spec =
-                    ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, total);
+                    ProgressSpec::items(ProgressOperation::Adding, ProgressUnit::Files, total);
                 let (_task, term) = draw_frame(spec, counter, 2);
                 let line = &term.lines()[0];
                 let start = line.find('2').unwrap();
-                let end = line.find(" · hashing").unwrap();
+                let end = line.find(" · adding").unwrap();
                 for (column, (byte, _)) in line.char_indices().enumerate() {
                     assert_eq!(
                         term.dimmed_at(u16::try_from(column).unwrap()),
@@ -712,7 +712,7 @@ mod tests {
             (ProgressUnit::Entries, None, 2, "2 entries ·"),
             (ProgressUnit::Domains, None, 0, "0 domains ·"),
         ] {
-            let spec = ProgressSpec::items(ProgressOperation::Hashing, unit, total);
+            let spec = ProgressSpec::items(ProgressOperation::Adding, unit, total);
             let (_task, term) = draw_frame(spec, anstyle::Style::new(), position);
             assert!(term.lines()[0].contains(expected), "{:?}", term.lines());
         }
@@ -742,7 +742,7 @@ mod tests {
     fn hidden_targets_disable_worker_updates_and_task_registration() {
         let progress = TerminalProgress::default();
         let task = progress.begin_on(
-            ProgressSpec::indeterminate(ProgressOperation::Hashing),
+            ProgressSpec::indeterminate(ProgressOperation::Adding),
             ProgressDrawTarget::hidden(),
         );
         assert!(!task.handle().is_enabled());
@@ -755,7 +755,7 @@ mod tests {
         let term = FakeTerminal::new(60);
         let begin = || {
             progress.begin_on(
-                ProgressSpec::items(ProgressOperation::Hashing, ProgressUnit::Files, Some(2)),
+                ProgressSpec::items(ProgressOperation::Adding, ProgressUnit::Files, Some(2)),
                 ProgressDrawTarget::term_like(Box::new(term.clone())),
             )
         };
@@ -800,7 +800,7 @@ mod tests {
         ));
         bar.set_message(
             compose_message(
-                ProgressOperation::Hashing,
+                ProgressOperation::Adding,
                 Some(UserLine::identifier(long_message)),
             )
             .as_str()
@@ -927,7 +927,7 @@ mod tests {
         let bar = ProgressBar::with_draw_target(None, draw_target);
         let task = TerminalTask {
             bar: bar.clone(),
-            operation: ProgressOperation::Hashing,
+            operation: ProgressOperation::Adding,
             finished: Arc::default(),
         };
         bar.set_style(style_for(

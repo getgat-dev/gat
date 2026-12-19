@@ -229,13 +229,11 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
-    progress: &ProgressHandle,
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
         repo.visit_history_lock_entries::<GcError>(selection, |_, oid| {
             keep.insert(oid);
-            progress.inc(1);
             Ok(())
         })?
         .shallow
@@ -244,7 +242,6 @@ fn mark_repository(
     };
     gat_io::LockStore::visit_repository_oids(repo.layout(), |oid| {
         keep.insert(oid);
-        progress.inc(1);
     })
     .map_err(crate::RepoError::from)?;
     Ok((keep, shallow))
@@ -271,7 +268,6 @@ fn inspect_additional_repository(
     location: &GitLocationSpec,
     selection: &HistorySelection,
     cancellation: &crate::TransferCancellation,
-    progress: &ProgressHandle,
 ) -> std::result::Result<HashSet<Oid>, GcRepositoryIssue> {
     let parsed = gat_io::parse_location(location).map_err(|error| {
         GcRepositoryIssue::new(
@@ -289,10 +285,7 @@ fn inspect_additional_repository(
             )
         },
     )?;
-    complete_repository_inspection(
-        location.clone(),
-        mark_bare_repository(&prepared, selection, progress),
-    )
+    complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
 }
 
 /// Run `inspect` on at most `concurrency` Rayon workers, handing each result
@@ -332,12 +325,10 @@ fn inspect_concurrently<T, R>(
 fn mark_bare_repository(
     repo: &gat_io::PreparedBareGitRepository,
     selection: &HistorySelection,
-    progress: &ProgressHandle,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
     let stats = repo.visit_history_lock_entries::<PeerMarkError>(selection, |_, oid| {
         keep.insert(oid);
-        progress.inc(1);
         Ok(())
     })?;
     Ok((keep, stats.shallow))
@@ -350,7 +341,6 @@ fn additional_repositories(
     options: &GcOptions<'_>,
     keep: &mut HashSet<Oid>,
     cancellation: &crate::TransferCancellation,
-    progress: &ProgressHandle,
 ) -> Vec<GcRepositoryIssue> {
     let mut issues = Vec::new();
     let tips = HistorySelection {
@@ -368,7 +358,7 @@ fn additional_repositories(
     inspect_concurrently(
         candidates,
         REPOSITORY_CONCURRENCY,
-        |location| inspect_additional_repository(location, selection, cancellation, progress),
+        |location| inspect_additional_repository(location, selection, cancellation),
         |index, result| match result {
             Ok(marked) => merge_keep_set(keep, marked),
             Err(issue) => issues.push((index, issue)),
@@ -382,16 +372,15 @@ fn compute_keep_set(
     repo: &Repository,
     options: &GcOptions<'_>,
     scope: &'static str,
-    progress: &ProgressHandle,
 ) -> Result<(HashSet<Oid>, GcReport)> {
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
     }
-    let (mut keep, shallow) = mark_repository(repo, options.history, progress)?;
+    let (mut keep, shallow) = mark_repository(repo, options.history)?;
     if shallow && !options.dry_run && !options.unsafe_override {
         return Err(GcError::ShallowHistory { scope });
     }
-    let issues = additional_repositories(options, &mut keep, &repo.cancellation, progress);
+    let issues = additional_repositories(options, &mut keep, &repo.cancellation);
     // Even an unsafe override must never sweep from an interrupted keep set.
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
@@ -418,12 +407,8 @@ fn gc_local(
     let cache = cache_root.maintenance();
     let (keep, mut report) = with_progress(
         progress,
-        ProgressSpec::items(
-            ProgressOperation::ComputingReachability,
-            ProgressUnit::Entries,
-            None,
-        ),
-        |task| compute_keep_set(repo, options, "local cache", &task.handle()),
+        ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
+        |_| compute_keep_set(repo, options, "local cache"),
     )?;
     let task = progress.begin(ProgressSpec::items(
         ProgressOperation::GarbageCollecting,
@@ -459,30 +444,25 @@ fn gc_local(
     Ok(report)
 }
 
-/// Only unreachable OIDs need buffering. The set also deduplicates backend
-/// inventory entries before counting or submitting deletion candidates.
-#[derive(Default)]
-struct RemoteCandidates {
-    oids: HashSet<Oid>,
-    listed: usize,
-}
-
-impl RemoteCandidates {
-    fn record(&mut self, keep: &HashSet<Oid>, oid: Oid) {
-        self.listed += 1;
-        if !keep.contains(&oid) {
-            self.oids.insert(oid);
-        }
-    }
-}
-
+/// Retained objects and previewed candidates finish as they are listed.
+/// Objects scheduled for deletion only count once deletion is confirmed.
+/// A failed inventory never exposes candidates to the deletion phase.
 fn collect_remote_candidates(
     keep: &HashSet<Oid>,
+    preview: bool,
+    progress: &ProgressHandle,
     list: impl FnOnce(&mut dyn FnMut(Oid)) -> Result<()>,
-) -> Result<RemoteCandidates> {
-    let mut candidates = RemoteCandidates::default();
-    list(&mut |oid| candidates.record(keep, oid))?;
-    // A failed or incomplete listing never exposes candidates to the sweep.
+) -> Result<HashSet<Oid>> {
+    let mut candidates = HashSet::new();
+    list(&mut |oid| {
+        let retained = keep.contains(&oid);
+        if !retained && !candidates.insert(oid) {
+            return;
+        }
+        if retained || preview {
+            progress.inc(1);
+        }
+    })?;
     Ok(candidates)
 }
 
@@ -512,7 +492,6 @@ fn visit_remote_oids(
                 };
                 for oid in batch {
                     record(oid);
-                    progress.inc(1);
                 }
             }
         } else {
@@ -531,7 +510,6 @@ fn visit_remote_oids(
                         .map_err(|source| failure(GcFailureKind::RemoteListing, source))?
                         .oid(),
                 );
-                progress.inc(1);
             }
         }
         Ok(())
@@ -555,15 +533,11 @@ fn gc_remote(
     }
     let (keep, mut report) = with_progress(
         progress,
-        ProgressSpec::items(
-            ProgressOperation::ComputingReachability,
-            ProgressUnit::Entries,
-            None,
-        ),
-        |task| compute_keep_set(repo, options, "remote", &task.handle()),
+        ProgressSpec::indeterminate(ProgressOperation::ComputingReachability),
+        |_| compute_keep_set(repo, options, "remote"),
     )?;
-    let listing = progress.begin(ProgressSpec::items(
-        ProgressOperation::ListingRemoteObjects,
+    let task = progress.begin(ProgressSpec::items(
+        ProgressOperation::GarbageCollecting,
         ProgressUnit::Objects,
         None,
     ));
@@ -574,28 +548,22 @@ fn gc_remote(
         repo.cancellation.clone(),
     );
     let (remotes, executor, _, _) = session.split_mut();
-    let remote = remotes
-        .open(&catalog, remote_id, &listing.handle())
-        .map_err(|error| match error {
-            crate::remote_session::OpenError::Cancelled => GcError::Cancelled,
-            crate::remote_session::OpenError::Failed(source) => GcError::RemoteOpen(source),
-        })?;
-    let candidates = collect_remote_candidates(&keep, |record| {
-        visit_remote_oids(&remote, executor, &listing.handle(), record)
+    let remote =
+        remotes
+            .open(&catalog, remote_id, &task.handle())
+            .map_err(|error| match error {
+                crate::remote_session::OpenError::Cancelled => GcError::Cancelled,
+                crate::remote_session::OpenError::Failed(source) => GcError::RemoteOpen(source),
+            })?;
+    let preview = options.dry_run || report.decision() == GcDecision::ProtectUncertain;
+    let candidates = collect_remote_candidates(&keep, preview, &task.handle(), |record| {
+        visit_remote_oids(&remote, executor, &task.handle(), record)
     })?;
     drop(keep);
-    listing.finish();
-    let task = progress.begin(ProgressSpec::items(
-        ProgressOperation::GarbageCollecting,
-        ProgressUnit::Objects,
-        Some(candidates.listed as u64),
-    ));
-    report.candidates = if options.dry_run || report.decision() == GcDecision::ProtectUncertain {
-        task.inc(candidates.listed as u64);
-        candidates.oids.len()
+    report.candidates = if preview {
+        candidates.len()
     } else {
-        task.inc((candidates.listed - candidates.oids.len()) as u64);
-        delete_remote_candidates(&remote, executor, candidates.oids, &task.handle())?
+        delete_remote_candidates(&remote, executor, candidates, &task.handle())?
     };
     Ok(report)
 }
@@ -742,29 +710,49 @@ mod tests {
     fn remote_candidates_deduplicate_and_filter_unordered_inventory() {
         let mut keep = HashSet::from([oid(1), oid(5)]);
         merge_keep_set(&mut keep, HashSet::from([oid(3), oid(5)]));
-        let candidates = collect_remote_candidates(&keep, |record| {
-            for value in [5, 4, 1, 4, 2, 3, 1, 2] {
-                record(oid(value));
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(candidates.oids, HashSet::from([oid(2), oid(4)]));
-        assert_eq!(candidates.listed, 8);
+        let candidates =
+            collect_remote_candidates(&keep, false, &ProgressHandle::default(), |record| {
+                for value in [5, 4, 1, 4, 2, 3, 1, 2] {
+                    record(oid(value));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(candidates, HashSet::from([oid(2), oid(4)]));
         assert_eq!(keep, HashSet::from([oid(1), oid(3), oid(5)]));
     }
 
     #[test]
-    fn failed_listing_discards_candidates_even_after_a_full_deletion_window() {
-        let result = collect_remote_candidates(&HashSet::new(), |record| {
-            for value in 0..10_001 {
+    fn previews_count_candidates_during_listing_and_ignore_repeated_candidates() {
+        let progress = Arc::new(DeletionProgress(AtomicUsize::new(0)));
+        let task = gat_core::progress::ProgressTask::from_backend(progress.clone());
+        let keep = HashSet::from([oid(1)]);
+        collect_remote_candidates(&keep, true, &task.handle(), |record| {
+            for (value, count) in [(2, 1), (2, 1), (1, 2), (3, 3)] {
                 record(oid(value));
+                assert_eq!(progress.0.load(Ordering::Relaxed), count);
             }
-            Err(failure(
-                GcFailureKind::RemoteListing,
-                std::io::Error::other("listing failed"),
-            ))
-        });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_listing_discards_candidates_even_after_a_full_deletion_window() {
+        let result = collect_remote_candidates(
+            &HashSet::new(),
+            false,
+            &ProgressHandle::default(),
+            |record| {
+                for value in 0..10_001 {
+                    record(oid(value));
+                }
+                Err(failure(
+                    GcFailureKind::RemoteListing,
+                    std::io::Error::other("listing failed"),
+                ))
+            },
+        );
         let Err(GcError::Failure(error)) = result else {
             panic!("an incomplete inventory must not yield deletion candidates");
         };
@@ -775,15 +763,15 @@ mod tests {
     fn empty_and_fully_reachable_inventories_retain_no_candidates() {
         for values in [vec![], vec![1, 3, 1]] {
             let keep = HashSet::from([oid(1), oid(3)]);
-            let candidates = collect_remote_candidates(&keep, |record| {
-                for value in &values {
-                    record(oid(*value));
-                }
-                Ok(())
-            })
-            .unwrap();
-            assert!(candidates.oids.is_empty());
-            assert_eq!(candidates.listed, values.len());
+            let candidates =
+                collect_remote_candidates(&keep, false, &ProgressHandle::default(), |record| {
+                    for value in &values {
+                        record(oid(*value));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(candidates.is_empty());
         }
     }
 
@@ -799,7 +787,7 @@ mod tests {
         executor.cancellation().cancel();
         let progress = Arc::new(DeletionProgress(AtomicUsize::new(0)));
         let task = gat_core::progress::ProgressTask::from_backend(progress.clone());
-        let result = collect_remote_candidates(&HashSet::new(), |record| {
+        let result = collect_remote_candidates(&HashSet::new(), false, &task.handle(), |record| {
             visit_remote_oids(handles[0].client(), &executor, &task.handle(), record)
         });
         assert!(matches!(result, Err(GcError::Cancelled)));
@@ -930,6 +918,7 @@ mod tests {
         let task = gat_core::progress::ProgressTask::from_backend(backend);
         let mut seen = Vec::new();
         visit_remote_oids(handles[0].client(), &executor, &task.handle(), &mut |oid| {
+            task.inc(1);
             seen.push(oid);
         })
         .unwrap();
@@ -955,21 +944,20 @@ mod tests {
         );
         let progress = Arc::new(DeletionProgress(AtomicUsize::new(0)));
         let task = gat_core::progress::ProgressTask::from_backend(progress.clone());
-        let candidates = collect_remote_candidates(&HashSet::new(), |record| {
-            visit_remote_oids(remote, &executor, &task.handle(), record)
-        })
-        .unwrap();
-        assert_eq!(candidates.listed, 257);
+        let candidates =
+            collect_remote_candidates(&HashSet::new(), false, &task.handle(), |record| {
+                visit_remote_oids(remote, &executor, &task.handle(), record)
+            })
+            .unwrap();
         assert_eq!(
             executor.local_submissions(),
             4,
             "three pages plus EOF, not a worker per object"
         );
-        assert_eq!(candidates.oids, (0..257).map(oid).collect::<HashSet<_>>());
-        assert_eq!(progress.0.load(Ordering::Relaxed), 257);
-        progress.0.store(0, Ordering::Relaxed);
+        assert_eq!(candidates, (0..257).map(oid).collect::<HashSet<_>>());
+        assert_eq!(progress.0.load(Ordering::Relaxed), 0);
         let deleted =
-            delete_remote_candidates(remote, &executor, candidates.oids, &task.handle()).unwrap();
+            delete_remote_candidates(remote, &executor, candidates, &task.handle()).unwrap();
         assert_eq!(deleted, 257);
         assert_eq!(progress.0.load(Ordering::Relaxed), 257);
         assert_eq!(
@@ -1217,7 +1205,6 @@ mod tests {
             &location,
             &HistorySelection::conservative_default(),
             &crate::TransferCancellation::default(),
-            &ProgressHandle::default(),
         ) else {
             panic!("missing remote clone should fail")
         };
@@ -1246,7 +1233,6 @@ mod tests {
             &location,
             &HistorySelection::conservative_default(),
             &crate::TransferCancellation::default(),
-            &ProgressHandle::default(),
         )
         .unwrap();
 
