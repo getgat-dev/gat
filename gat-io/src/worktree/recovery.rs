@@ -62,16 +62,24 @@ impl WorktreeSource {
 
     fn absent(&self, path: &GatPath) -> Option<DesiredWalk> {
         let full = resolve_worktree_path(&self.root, path).ok()?;
-        match check_ancestors(&self.root, &full, Access::Read).ok()? {
-            Ancestry::Missing(parent) => {
-                let relative = parent.strip_prefix(&self.root).ok()?;
-                Some(DesiredWalk::SkipBelow(GatPath::normalize(relative).ok()?))
-            }
+        let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
+        let directory = match &ancestry {
+            Ancestry::Missing(parent) => parent.as_path(),
             Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
-                Some(DesiredWalk::Next)
+                let parent = full.parent()?;
+                // Empty directories are common after clearing a checkout.
+                // Any entry or enumeration error leaves sibling paths open.
+                if parent == self.root.as_ref()
+                    || !std::fs::read_dir(parent).is_ok_and(|mut dir| dir.next().is_none())
+                {
+                    return Some(DesiredWalk::Next);
+                }
+                parent
             }
-            Ancestry::Directories | Ancestry::Obstructed(_) => None,
-        }
+            Ancestry::Directories | Ancestry::Obstructed(_) => return None,
+        };
+        let relative = directory.strip_prefix(&self.root).ok()?;
+        Some(DesiredWalk::SkipBelow(GatPath::normalize(relative).ok()?))
     }
 }
 
@@ -1217,6 +1225,16 @@ mod tests {
             |_| true,
         );
         assert!(!sources.may_have_sources());
+        let empty = tmp.path().join("data/missing");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!sources.may_have_sources());
+        let untracked = empty.join("untracked");
+        std::fs::write(&untracked, b"unrelated").unwrap();
+        assert!(
+            sources.may_have_sources(),
+            "a nonempty directory is inconclusive"
+        );
+        std::fs::remove_file(untracked).unwrap();
         let requests = || [(2, oid, entries[0].path.clone())];
         let mut replies = Vec::new();
         let before = super::super::test_support::status_probes();
