@@ -507,12 +507,12 @@ pub use git::{
 pub use state::{
     CheckoutRow, CheckoutSpellings, DesiredMutationOpenError, DesiredMutationSession,
     DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
-    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, GitIgnoreProof,
-    GitIgnoreState, MaterializationPreparationError, MaterializedRow, MountMutationSession,
-    MountReplayResult, PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth,
-    StateDatabaseUnreadable, StateMaintenanceError, StateMutation, StateSqlError,
-    StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars, inspect_database,
-    rebuild_atomically, remove_stale_sidecars,
+    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
+    GitIgnoreProof, GitIgnoreState, MaterializationPreparationError, MaterializedRow,
+    MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
+    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
+    StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,
+    inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
     CacheRepairBatch, DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,

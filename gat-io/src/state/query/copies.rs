@@ -2,7 +2,9 @@
 //! short prefix, checks the entire digest and yields rows in path order.
 //! The selection and the caller's ownership policy still decide eligibility.
 
-use super::{DESIRED_PATHS_FROM, DesiredQuery, DesiredWalk, LexicalRange, descendant_range};
+use super::{
+    DESIRED_PATHS_FROM, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange, descendant_range,
+};
 use crate::state::{Result, StateStore, decode_path, materialized::prior_identity, text_column};
 use crate::worktree::FileIdentity;
 use gat_core::lexical_path::GatPath;
@@ -30,7 +32,8 @@ impl<'a> CopyQuery<'a> {
         Self {
             store,
             selection,
-            ranges: DesiredQuery::for_selection(selection).span.into_ranges(),
+            ranges: ExcludedRanges::new(selection)
+                .included(DesiredQuery::for_selection(selection).span.into_ranges()),
         }
     }
 
@@ -119,6 +122,20 @@ impl<'a> CopyQuery<'a> {
         after: Option<&GatPath>,
         mut visit: impl FnMut(GatPath, Option<FileIdentity>) -> bool,
     ) -> Result<()> {
+        self.visit_rows(oid, preferred, after, |name, row| {
+            let path = decode_path(name.to_owned(), "worktree copy")?;
+            let prior = prior_identity(row, &path)?;
+            Ok(visit(path, prior))
+        })
+    }
+
+    fn visit_rows(
+        &self,
+        oid: Oid,
+        preferred: Option<&GatPath>,
+        after: Option<&GatPath>,
+        mut visit: impl FnMut(&str, &rusqlite::Row<'_>) -> Result<bool>,
+    ) -> Result<()> {
         let mut stmt = self.store.conn.prepare_cached(CANDIDATES)?;
         let resume = after.map(|path| format!("{path}\0"));
         let mut lower = resume.as_deref().unwrap_or_default();
@@ -144,15 +161,52 @@ impl<'a> CopyQuery<'a> {
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 super::test_support::record_candidate_row_visited();
-                if self.selection.matches_str(name) {
-                    let path = decode_path(name.to_owned(), "worktree copy")?;
-                    let prior = prior_identity(row, &path)?;
-                    if !visit(path, prior) {
-                        return Ok(());
-                    }
+                if self.selection.matches_str(name) && !visit(name, row)? {
+                    return Ok(());
                 }
             }
         }
+    }
+}
+
+/// Earlier paths in a single ordered walk of the current selection.
+/// The filter only rules out lookups. A hit always requires a full OID
+/// match and a selected, strictly earlier path in the pinned generation.
+pub struct EarlierCopies<'a> {
+    query: CopyQuery<'a>,
+    evicted: crate::oid_filter::OidFilter<{ 4 * 1024 * 1024 }>,
+}
+
+impl<'a> EarlierCopies<'a> {
+    #[must_use]
+    pub fn new(store: &'a StateStore, selection: &'a Selection) -> Self {
+        Self {
+            query: CopyQuery::new(store, selection),
+            evicted: Default::default(),
+        }
+    }
+
+    /// Remember the objects leaving the exact, in-flight demand table.
+    pub fn remember<'b>(&mut self, oids: impl Iterator<Item = &'b Oid>) {
+        for oid in oids {
+            self.evicted.insert(oid);
+        }
+    }
+
+    /// The caller applies any additional eligibility and routing policy.
+    /// No materialization data is decoded for a transfer selection.
+    pub fn visit(
+        &self,
+        oid: Oid,
+        before: &GatPath,
+        mut visit: impl FnMut(&GatPath) -> bool,
+    ) -> Result<()> {
+        if !self.evicted.may_contain(&oid) {
+            return Ok(());
+        }
+        self.query.visit_rows(oid, None, None, |name, _| {
+            Ok(name < before.as_str() && visit(&decode_path(name.to_owned(), "selected copy")?))
+        })
     }
 }
 
@@ -272,6 +326,65 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn previous_copies_skip_excluded_subtrees_and_never_trust_filter_hits() {
+        use gat_core::globs::GatGlobPattern;
+        use gat_core::lexical_path::GatSubpath;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let oid = Oid::from_bytes([7; 32]);
+        // Identical prefix and filter positions, distinct full identity.
+        let mut bytes = *oid.as_bytes();
+        bytes[31] ^= 1;
+        let other = Oid::from_bytes(bytes);
+        let path = |name| GatPath::parse_canonical(name).unwrap();
+        let mut entries = (0..256)
+            .map(|n| Entry {
+                path: GatPath::parse_canonical(&format!("skip/{n:03}")).unwrap(),
+                oid,
+            })
+            .collect::<Vec<_>>();
+        entries.extend([
+            Entry {
+                path: path("skip0"),
+                oid,
+            },
+            Entry {
+                path: path("y"),
+                oid: other,
+            },
+            Entry {
+                path: path("z"),
+                oid,
+            },
+        ]);
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        let selection = Selection::from_scope_patterns(
+            GatSubpath::Root,
+            Vec::new(),
+            vec![GatGlobPattern::parse("skip/**").unwrap()],
+        );
+        let mut earlier = EarlierCopies::new(&store, &selection);
+        earlier.remember([&oid].into_iter());
+        assert!(earlier.evicted.may_contain(&other));
+        let before = crate::state::test_support::snapshot().3;
+        let mut found = Vec::new();
+        for id in [oid, other] {
+            earlier
+                .visit(id, &path(if id == oid { "z" } else { "y" }), |name| {
+                    found.push(name.clone());
+                    true
+                })
+                .unwrap();
+        }
+        assert_eq!(found, [path("skip0")]);
+        assert!(crate::state::test_support::snapshot().3 - before <= 3);
     }
 
     #[test]

@@ -30,6 +30,10 @@ impl<'a> DesiredView<'a> {
         Self { store }
     }
 
+    pub(crate) fn earlier_copies(self, selection: &'a Selection) -> gat_io::EarlierCopies<'a> {
+        gat_io::EarlierCopies::new(self.store, selection)
+    }
+
     pub(crate) fn recovery_sources(
         self,
         worktree: gat_io::WorktreeSource,

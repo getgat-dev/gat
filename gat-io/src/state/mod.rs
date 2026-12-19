@@ -155,7 +155,7 @@ use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_versi
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
 pub(crate) use self::query::{CandidateBound, CopyQuery};
-pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk};
+pub use self::query::{CheckoutRow, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]
 use self::reconciliation::{ChangedShard, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};

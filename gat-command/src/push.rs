@@ -10,11 +10,12 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, PublishError, PublishObject, PublishStatus, RemoteCatalogError,
-    RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishObject, PublishStatus,
+    RemoteCatalogError, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
+    SelectedObject, UnknownRemoteOverrideError, UploadError, visit_current_state_objects,
+    visit_history_objects,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 
 /// A broad push excludes every lock entry owned by a mount, including
@@ -190,8 +191,7 @@ pub fn push_with_desired_operation(
             publisher: Some(publisher),
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
-            first_destinations: HashMap::new(),
-            extra_copies: HashSet::new(),
+            demand: ObjectDemand::new(desired_view, &selection, request.history.as_ref()),
             retired: Retired {
                 skipped: Vec::new(),
                 cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
@@ -210,7 +210,7 @@ pub fn push_with_desired_operation(
         (
             walked,
             walk.publisher,
-            walk.first_destinations.len(),
+            walk.demand.objects(),
             walk.excluded_mounts,
             walk.retired,
         )
@@ -268,18 +268,15 @@ struct PushWalk<'op, 'a> {
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
-    // One entry per object also gives the unique total. Only objects that
-    // actually need another destination occupy a second table.
-    first_destinations: HashMap<Oid, RemoteId>,
-    extra_copies: HashSet<(RemoteId, Oid)>,
+    demand: ObjectDemand<'a, RemoteId>,
     retired: Retired,
 }
 
 impl PushWalk<'_, '_> {
     fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
-        let path = object.representative_path;
+        let path = &object.representative_path;
         let oid = object.oid;
-        if let Some(owner) = self.scope.excluded_by(&path) {
+        if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {
                 exclusion.entries += 1;
@@ -298,19 +295,19 @@ impl PushWalk<'_, '_> {
         let remote = self.routes.resolve::<PushError>(
             self.routing.policy,
             self.routing.remotes_catalog,
-            &path,
+            path,
         )?;
-        match self.first_destinations.entry(oid) {
-            Entry::Vacant(first) => {
-                first.insert(remote.id());
+        if !self.demand.admit(&object, remote.id(), |prior| {
+            if self.scope.excluded_by(prior).is_some() {
+                return Ok(None);
             }
-            Entry::Occupied(first) => {
-                if *first.get() == remote.id() || !self.extra_copies.insert((remote.id(), oid)) {
-                    return Ok(());
-                }
-            }
+            self.routes
+                .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
+                .map(|route| Some(route.id()))
+        })? {
+            return Ok(());
         }
-        let obligation = PublishObject::new(oid, path, remote);
+        let obligation = PublishObject::new(oid, object.representative_path, remote);
         let retired = &mut self.retired;
         let publisher = self
             .publisher

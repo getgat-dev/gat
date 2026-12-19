@@ -29,7 +29,7 @@ pub use publish::{PresenceCheck, PublishError, PublishObject, PublishStatus, Pub
 pub use receive::ReceiveObject;
 pub use receive_error::ReceiveError;
 pub use repair::{RepairResult, repair};
-pub use selection::TransferFiles;
+pub use selection::{ObjectDemand, TransferFiles};
 #[doc(hidden)]
 pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
 pub use upload::{

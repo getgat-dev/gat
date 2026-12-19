@@ -13,11 +13,10 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadFailure, Downloader, HistoryError, Operation, ReceiveObject,
-    RemoteCatalogError, RemoteSessionError, Repository, SelectedObject, UnknownRemoteOverrideError,
-    visit_current_state_objects, visit_history_objects,
+    DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
+    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, SelectedObject,
+    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
 };
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchOutcome {
@@ -189,20 +188,22 @@ pub(crate) fn fetch_selected(
             downloader = downloader.with_worktree_recovery(desired_view, selection, policy);
         }
         let mut downloads = Downloads::new(downloader, remote);
+        let mut demand = ObjectDemand::new(desired_view, selection, history);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
                 visit_current_state_objects(desired_view, selection, |object| {
-                    downloads.record(object, checkout.is_some())
+                    downloads.record(&mut demand, object, checkout.is_some())
                 })?;
             }
             history.map_or(Ok(false), |history| {
                 visit_history_objects(repo, history, selection, |object| {
-                    downloads.record(object, false)
+                    downloads.record(&mut demand, object, false)
                 })
             })
         };
         let walked = walk();
-        let saw_any = !downloads.seen.is_empty();
+        let saw_any = demand.objects() != 0;
+        drop(demand);
         (downloads.finish(walked), saw_any)
     };
     let (outcome, shallow) = result?;
@@ -246,13 +247,12 @@ pub(crate) fn fetch_objects(
     })
 }
 
-/// Routes and globally deduplicates streamed objects into one downloader.
+/// Routes admitted objects into one downloader.
 struct Downloads<'op, 'a> {
     /// Taken while admitting; absent once a failed download ended the walk.
     downloader: Option<Downloader<'op>>,
     routing: gat_engine::Routing<'op>,
     routes: TransferRoutes<'a>,
-    seen: HashSet<Oid>,
 }
 
 impl<'op, 'a> Downloads<'op, 'a> {
@@ -261,7 +261,6 @@ impl<'op, 'a> Downloads<'op, 'a> {
             routing: downloader.routing(),
             downloader: Some(downloader),
             routes: TransferRoutes::new(remote),
-            seen: HashSet::new(),
         }
     }
 
@@ -272,7 +271,6 @@ impl<'op, 'a> Downloads<'op, 'a> {
         self,
         walked: Result<T, FetchError>,
     ) -> Result<(gat_engine::DownloadOutcome, T), FetchError> {
-        drop(self.seen);
         let outcome = self
             .downloader
             .map(Downloader::finish)
@@ -282,8 +280,13 @@ impl<'op, 'a> Downloads<'op, 'a> {
         Ok((outcome, value))
     }
 
-    fn record(&mut self, object: SelectedObject, recover: bool) -> Result<(), FetchError> {
-        if !self.seen.insert(object.oid) {
+    fn record(
+        &mut self,
+        demand: &mut ObjectDemand<'_, ()>,
+        object: SelectedObject,
+        recover: bool,
+    ) -> Result<(), FetchError> {
+        if !demand.admit(&object, (), |_| Ok::<_, FetchError>(Some(())))? {
             return Ok(());
         }
         self.admit(object.oid, object.representative_path, 1, recover)

@@ -30,6 +30,7 @@ mod copies;
 pub use checkout::CheckoutRow;
 pub(super) use checkout::CheckoutScan;
 pub(crate) use copies::CopyQuery;
+pub use copies::EarlierCopies;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -290,28 +291,48 @@ impl ExcludedRanges {
             DesiredSpan::Union(plan) => plan.ranges,
             span => span.into_ranges(),
         };
-        let mut excluded = self.0.iter().peekable();
-        'range: for range in &ranges {
-            let mut lower = range.lower.as_str();
-            let upper = range.upper.as_deref();
-            while let Some((start, end)) = excluded.peek().copied() {
-                if upper.is_some_and(|upper| start.as_str() >= upper) {
-                    break;
-                }
-                if lower < start.as_str() && sparse_in_range(conn, lower, Some(start))? {
-                    return Ok(true);
-                }
-                lower = lower.max(end);
-                if upper.is_some_and(|upper| lower >= upper) {
-                    continue 'range;
-                }
-                excluded.next();
-            }
-            if sparse_in_range(conn, lower, upper)? {
+        for range in self.included(ranges) {
+            if sparse_in_range(conn, &range.lower, range.upper.as_deref())? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Subtract only whole subtrees. Keeping exact directory names and
+    /// adjacent punctuation in the ranges preserves binary path order.
+    fn included(&self, ranges: Vec<LexicalRange>) -> Vec<LexicalRange> {
+        if self.0.is_empty() {
+            return ranges;
+        }
+        let mut included = Vec::new();
+        let mut excluded = self.0.iter().peekable();
+        'range: for mut range in ranges {
+            while let Some((start, end)) = excluded.peek().copied() {
+                if range.upper.as_ref().is_some_and(|upper| start >= upper) {
+                    break;
+                }
+                if range.lower < *start {
+                    included.push(LexicalRange {
+                        lower: range.lower,
+                        upper: Some(start.clone()),
+                    });
+                    range.lower = end.clone();
+                } else if range.lower < *end {
+                    range.lower.clone_from(end);
+                }
+                if range
+                    .upper
+                    .as_ref()
+                    .is_some_and(|upper| &range.lower >= upper)
+                {
+                    continue 'range;
+                }
+                excluded.next();
+            }
+            included.push(range);
+        }
+        included
     }
 
     /// Calls must follow binary path order, including across seeks.

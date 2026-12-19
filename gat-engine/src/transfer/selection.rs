@@ -18,6 +18,89 @@ pub struct SelectedObject {
     pub representative_path: GatPath,
 }
 
+/// One demand per destination and OID. Current selections arrive in
+/// strictly increasing path order, so the pinned ledger can answer
+/// questions about paths that have already left the window. Historical
+/// snapshots have no such index and can revisit paths in any order.
+pub struct ObjectDemand<'a, K> {
+    earlier: Option<gat_io::EarlierCopies<'a>>,
+    first: HashMap<Oid, K>,
+    other: HashSet<(Oid, K)>,
+    objects: usize,
+}
+
+impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
+    const WINDOW: usize = 4096;
+
+    #[must_use]
+    pub fn new(
+        view: DesiredView<'a>,
+        selection: &'a Selection,
+        history: Option<&HistorySelection>,
+    ) -> Self {
+        Self {
+            earlier: history.is_none().then(|| view.earlier_copies(selection)),
+            first: HashMap::new(),
+            other: HashSet::new(),
+            objects: 0,
+        }
+    }
+
+    /// The number of distinct admitted objects, independent of routing.
+    #[must_use]
+    pub const fn objects(&self) -> usize {
+        self.objects
+    }
+
+    /// Offer an eligible path in selection order. Resolve a previous
+    /// path only on an indexed hit, using the same scope and routing as
+    /// for the current one. Excluded paths have no destination.
+    pub fn admit<E: From<crate::RepositoryStateError>>(
+        &mut self,
+        object: &SelectedObject,
+        destination: K,
+        mut resolve: impl FnMut(&GatPath) -> Result<Option<K>, E>,
+    ) -> Result<bool, E> {
+        if self.first.len() + self.other.len() >= Self::WINDOW
+            && let Some(earlier) = &mut self.earlier
+        {
+            earlier.remember(self.first.keys());
+            self.first.clear();
+            self.other.clear();
+        }
+        let oid = object.oid;
+        let mut new_object = match self.first.entry(oid) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(destination);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(first) => {
+                if *first.get() == destination || !self.other.insert((oid, destination)) {
+                    return Ok(false);
+                }
+                false
+            }
+        };
+        if let Some(earlier) = &self.earlier {
+            let mut admit = Ok(true);
+            earlier
+                .visit(oid, &object.representative_path, |path| {
+                    admit = resolve(path).map(|key| {
+                        new_object &= key.is_none();
+                        key != Some(destination)
+                    });
+                    matches!(admit, Ok(true))
+                })
+                .map_err(crate::RepositoryStateError::read)?;
+            if !admit? {
+                return Ok(false);
+            }
+        }
+        self.objects += usize::from(new_object);
+        Ok(true)
+    }
+}
+
 /// Streams selected desired-state rows through an engine-owned error surface.
 pub fn visit_current_state_objects<E>(
     view: DesiredView<'_>,
@@ -132,5 +215,62 @@ impl<'a> TransferFiles<'a> {
                 .iter()
                 .map(|(_, oid)| groups[oid].pending.load(Ordering::Relaxed) == 0)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gat_core::lock::{Entry, LockShardLevels};
+    use gat_io::StateStore;
+
+    #[test]
+    fn current_demand_is_bounded_and_rechecks_eligibility_and_routes_after_eviction() {
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let oid = |n: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            Oid::from_bytes(bytes)
+        };
+        let row = |name: &str, id| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: oid(id),
+        };
+        let mut entries = vec![row("a/mounted", 0), row("b/first", 0)];
+        let window = ObjectDemand::<u8>::WINDOW;
+        for i in 1..=window {
+            entries.push(row(&format!("c/{i:05}"), u32::try_from(i).unwrap()));
+        }
+        entries.extend([row("d/second", 0), row("e/first", 0), row("f/second", 0)]);
+        store
+            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
+            .unwrap();
+
+        let view = DesiredView::new(&store);
+        let scope = Selection::root();
+        let mut demand = ObjectDemand::new(view, &scope, None);
+        let route = |path: &GatPath| match path.as_str() {
+            "a/mounted" => None,
+            "d/second" | "f/second" => Some(2_u8),
+            _ => Some(1_u8),
+        };
+        let mut admitted = Vec::new();
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            let Some(destination) = route(&object.representative_path) else {
+                return Ok(());
+            };
+            let first = demand
+                .admit::<crate::RepositoryStateError>(&object, destination, |p| Ok(route(p)))?;
+            if object.oid == oid(0) && first {
+                admitted.push(object.representative_path);
+            }
+            assert!(demand.first.len() + demand.other.len() <= window);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(demand.objects(), window + 1);
+        assert_eq!(admitted, ["b/first", "d/second"]);
     }
 }
