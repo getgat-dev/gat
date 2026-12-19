@@ -192,6 +192,20 @@ impl<'a> EarlierCopies<'a> {
         }
     }
 
+    /// Once the current selection has finished, a historical request
+    /// can match any selected path, even one after its historical name.
+    pub fn contains(&self, oid: Oid) -> Result<bool> {
+        if !self.evicted.may_contain(&oid) {
+            return Ok(false);
+        }
+        let mut found = false;
+        self.query.visit_rows(oid, None, None, |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
     /// The caller applies any additional eligibility and routing policy.
     /// No materialization data is decoded for a transfer selection.
     pub fn visit(

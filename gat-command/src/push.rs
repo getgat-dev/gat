@@ -193,7 +193,10 @@ pub fn push_with_desired_operation(
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
             unit,
-            demand: ObjectDemand::new(desired_view, &selection, request.history.as_ref()),
+            demand: ObjectDemand::new(
+                request.history.is_none().then_some(desired_view),
+                &selection,
+            ),
             retired: Retired {
                 skipped: Vec::new(),
                 cache_skips: can_route_to_multiple_remotes.then(HashSet::new),

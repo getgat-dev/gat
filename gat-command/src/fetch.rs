@@ -192,7 +192,7 @@ pub(crate) fn fetch_selected(
             downloader = downloader.with_worktree_recovery(desired_view, selection, policy);
         }
         let mut downloads = Downloads::new(downloader, remote);
-        let mut demand = ObjectDemand::new(desired_view, selection, history);
+        let mut demand = ObjectDemand::new(current.then_some(desired_view), selection);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
                 visit_current_state_objects(desired_view, selection, |object| {
@@ -217,7 +217,7 @@ pub(crate) fn fetch_selected(
                 visit_history_objects(repo, history, selection, |object| {
                     // A pull counts current paths only. A history-only
                     // fetch has no checkout and counts distinct objects.
-                    if demand.request(&object)? {
+                    if demand.request_historical(object.oid)? {
                         downloads.admit(
                             object.oid,
                             object.representative_path,

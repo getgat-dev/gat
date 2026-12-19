@@ -33,13 +33,9 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
     const WINDOW: usize = 4096;
 
     #[must_use]
-    pub fn new(
-        view: DesiredView<'a>,
-        selection: &'a Selection,
-        history: Option<&HistorySelection>,
-    ) -> Self {
+    pub fn new(current: Option<DesiredView<'a>>, selection: &'a Selection) -> Self {
         Self {
-            earlier: history.is_none().then(|| view.earlier_copies(selection)),
+            earlier: current.map(|view| view.earlier_copies(selection)),
             first: HashMap::new(),
             other: HashSet::new(),
             objects: 0,
@@ -108,6 +104,25 @@ impl ObjectDemand<'_, ()> {
         object: &SelectedObject,
     ) -> Result<bool, crate::RepositoryStateError> {
         self.admit(object, (), |_| Ok(Some(())))
+    }
+
+    /// Walk history only after all current paths. An object evicted during
+    /// the current walk can still be found in the pinned selection. Retain
+    /// only additional historical objects, whose names have no such index.
+    pub fn request_historical(&mut self, oid: Oid) -> Result<bool, crate::RepositoryStateError> {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.first.entry(oid) else {
+            return Ok(false);
+        };
+        if let Some(earlier) = &self.earlier
+            && earlier
+                .contains(oid)
+                .map_err(crate::RepositoryStateError::read)?
+        {
+            return Ok(false);
+        }
+        slot.insert(());
+        self.objects += 1;
+        Ok(true)
     }
 }
 
@@ -260,7 +275,7 @@ mod tests {
 
         let view = DesiredView::new(&store);
         let scope = Selection::root();
-        let mut demand = ObjectDemand::new(view, &scope, None);
+        let mut demand = ObjectDemand::new(Some(view), &scope);
         let route = |path: &GatPath| match path.as_str() {
             "a/mounted" => None,
             "d/second" | "f/second" => Some(2_u8),
@@ -282,5 +297,53 @@ mod tests {
         .unwrap();
         assert_eq!(demand.objects(), window + 1);
         assert_eq!(admitted, ["b/first", "d/second"]);
+    }
+
+    #[test]
+    fn historical_fetch_recognizes_evicted_current_objects_and_unselected_copies() {
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let scope = Selection::from_scope_patterns(
+            gat_core::lexical_path::GatSubpath::Path(GatPath::parse_canonical("data").unwrap()),
+            Vec::new(),
+            Vec::new(),
+        );
+        let row = |i: usize| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&u32::try_from(i).unwrap().to_le_bytes());
+            Entry {
+                path: GatPath::parse_canonical(&format!("data/{i:05}")).unwrap(),
+                oid: Oid::from_bytes(bytes),
+            }
+        };
+        let window = ObjectDemand::<()>::WINDOW;
+        let mut entries: Vec<_> = (0..=window).map(row).collect();
+        let historical = Oid::from_bytes({
+            let mut bytes = [0; 32];
+            bytes[31] = 1; // Shares the prefix and all filter positions with data/00000.
+            bytes
+        });
+        entries.push(Entry {
+            path: GatPath::parse_canonical("outside").unwrap(),
+            oid: historical,
+        });
+        store
+            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
+            .unwrap();
+        let view = DesiredView::new(&store);
+        let mut demand = ObjectDemand::new(Some(view), &scope);
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            assert!(demand.request(&object)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(demand.first.len(), 1);
+        assert!(!demand.request_historical(entries[0].oid).unwrap());
+        assert!(!demand.request_historical(entries[window].oid).unwrap());
+        assert!(demand.request_historical(historical).unwrap());
+        assert!(!demand.request_historical(historical).unwrap());
+        assert_eq!(demand.objects(), window + 2);
+        assert_eq!(demand.first.len(), 2);
     }
 }

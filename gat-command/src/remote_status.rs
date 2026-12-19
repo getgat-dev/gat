@@ -111,7 +111,10 @@ pub fn remote_status_with_desired_operation(
     let mut check = Some(check);
     let mut routes = TransferRoutes::new(request.remote.as_ref());
     let mut push_scope = selection::PushScope::new(&selection, routing.policy);
-    let mut demand = ObjectDemand::new(desired_view, &selection, request.history.as_ref());
+    let mut demand = ObjectDemand::new(
+        request.history.is_none().then_some(desired_view),
+        &selection,
+    );
     let mut checked = 0;
     let mut mount_only = HashSet::new();
     // Obligations retire in selection order, so `missing` is ordered.
