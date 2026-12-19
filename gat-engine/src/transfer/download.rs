@@ -75,7 +75,11 @@ pub struct DownloadFailure {
 /// caller) aborts its downloads and publishes the proofs it already
 /// collected. Aborting does not undo blocking work already running: a
 /// received object can still land in the cache without a proof.
-pub struct Downloader<'op> {
+pub struct Downloader<'op>(Box<Pipeline<'op>>);
+
+// Keep the running pipeline in one place. Every admission hands the
+// caller back ownership of only the handle, even for a repeated path.
+struct Pipeline<'op> {
     services: TransferServices<'op>,
     cache_writer: CacheWriter,
     sources: Option<gat_io::RecoverySources<'op>>,
@@ -105,7 +109,7 @@ enum DownloadStep {
 
 impl<'op> Downloader<'op> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
-        Self {
+        Self(Box::new(Pipeline {
             cache_writer: services.cache_root.writer(),
             sources: None,
             services,
@@ -118,14 +122,14 @@ impl<'op> Downloader<'op> {
             error: LowestFailure::default(),
             progress,
             files: None,
-        }
+        }))
     }
 
     /// Track which objects have already contributed their paths to a
     /// shared counter. Hits can be reported by the verification workers.
     #[must_use]
-    pub(crate) const fn for_files(mut self, files: &'op TransferFiles<'op>) -> Self {
-        self.files = Some(files);
+    pub(crate) fn for_files(mut self, files: &'op TransferFiles<'op>) -> Self {
+        self.0.files = Some(files);
         self
     }
 
@@ -137,23 +141,29 @@ impl<'op> Downloader<'op> {
         selection: &'op gat_core::selection::Selection,
         policy: crate::ReconciliationPolicy,
     ) -> Self {
-        self.sources =
-            Some(view.checkout_sources(self.services.recovery_source(), selection, policy));
+        self.0.sources =
+            Some(view.checkout_sources(self.0.services.recovery_source(), selection, policy));
         self
     }
 
     /// How objects resolve to remotes in this operation.
     #[must_use]
     pub const fn routing(&self) -> Routing<'op> {
-        self.services.routing()
+        self.0.services.routing()
     }
 
     /// Credit another current path when its shared object is available.
     pub fn share_path(mut self, oid: Oid) -> Result<Self, Box<DownloadFailure>> {
-        self.in_flight
-            .share(&self.progress, |object| object.oid == oid);
-        if self.in_flight.len() > self.in_flight.keep(self.services.limits.transfer.in_flight) {
-            return self.make_room();
+        let pipeline = &mut self.0;
+        pipeline
+            .in_flight
+            .share(&pipeline.progress, |object| object.oid == oid);
+        if pipeline.in_flight.len()
+            > pipeline
+                .in_flight
+                .keep(pipeline.services.limits.transfer.in_flight)
+        {
+            pipeline.make_room()?;
         }
         Ok(self)
     }
@@ -166,6 +176,22 @@ impl<'op> Downloader<'op> {
     /// cancellation, once started downloads drained and received objects
     /// were published.
     pub fn download(mut self, object: ReceiveObject) -> Result<Self, Box<DownloadFailure>> {
+        self.0.admit(object)?;
+        Ok(self)
+    }
+
+    /// Downloads every admitted object.
+    ///
+    /// # Errors
+    /// Returns the [reported failure](Self#reported-failure), or
+    /// cancellation; objects received before it are still published.
+    pub fn finish(mut self) -> Result<DownloadOutcome, Box<DownloadFailure>> {
+        self.0.finish()
+    }
+}
+
+impl Pipeline<'_> {
+    fn admit(&mut self, object: ReceiveObject) -> Result<(), Box<DownloadFailure>> {
         let entries = object.entries;
         let index = self.in_flight.admit_for(object, entries);
         if index == 0 {
@@ -183,21 +209,16 @@ impl<'op> Downloader<'op> {
         self.make_room()
     }
 
-    fn make_room(mut self) -> Result<Self, Box<DownloadFailure>> {
+    fn make_room(&mut self) -> Result<(), Box<DownloadFailure>> {
         self.advance(self.in_flight.keep(self.services.limits.transfer.in_flight));
         if self.stopping() {
             self.drain();
             return Err(Box::new(self.failure()));
         }
-        Ok(self)
+        Ok(())
     }
 
-    /// Downloads every admitted object.
-    ///
-    /// # Errors
-    /// Returns the [reported failure](Self#reported-failure), or
-    /// cancellation; objects received before it are still published.
-    pub fn finish(mut self) -> Result<DownloadOutcome, Box<DownloadFailure>> {
+    fn finish(&mut self) -> Result<DownloadOutcome, Box<DownloadFailure>> {
         self.drain();
         if self.stopping() {
             return Err(Box::new(self.failure()));
@@ -207,7 +228,7 @@ impl<'op> Downloader<'op> {
     }
 
     /// Capture the count after draining, including concurrently completed work.
-    fn failure(mut self) -> DownloadFailure {
+    fn failure(&mut self) -> DownloadFailure {
         DownloadFailure {
             completed: self.completed,
             source: self.error.take_or(|| ReceiveError::Cancelled),
@@ -530,7 +551,7 @@ impl InFlight<ReceiveObject, ()> {
     }
 }
 
-impl Drop for Downloader<'_> {
+impl Drop for Pipeline<'_> {
     /// Reached without draining only while a panic unwinds: spawned
     /// downloads are aborted (see `Spawned`), uncollected completions are
     /// lost, and proofs collected so far are persisted.
@@ -625,7 +646,7 @@ mod tests {
                 object(&operation, "origin", oid)
             })
             .collect();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         for object in objects {
             downloader
                 .unverified
@@ -806,7 +827,7 @@ mod tests {
         let objects: Vec<_> = [0x01, 0x02]
             .map(|tag| object(&operation, "origin", Oid::from_bytes([tag; 32])))
             .into();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         let mut releases = Vec::new();
         for (object, failure) in objects.into_iter().zip(failures) {
             let index = downloader.in_flight.admit(object);
@@ -886,7 +907,7 @@ mod tests {
             .iter()
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         for object in objects {
             downloader
                 .unverified
@@ -917,7 +938,7 @@ mod tests {
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
         let rows = proof_rows();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         for object in objects {
             downloader
                 .unverified
@@ -956,6 +977,7 @@ mod tests {
         for object in objects {
             downloader = downloader.download(object).unwrap();
         }
+        let mut downloader = downloader.0;
         assert_eq!(downloader.unverified.len(), 3, "a partial batch waits");
         let lookups = gat_io::cache_proof_test_support::snapshot().proof_lookup_requests;
         downloader.services.remote_executor.cancellation().cancel();
@@ -1017,7 +1039,7 @@ mod tests {
                 })
                 .collect();
             let broken_path = objects[1].representative_path.clone();
-            let mut downloader = operation.downloader(ProgressHandle::default());
+            let mut downloader = operation.downloader(ProgressHandle::default()).0;
             for object in objects {
                 downloader
                     .unverified
@@ -1072,7 +1094,7 @@ mod tests {
             .map(|oid| object(&operation, "origin", *oid))
             .collect();
         let rows = proof_rows();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         for object in objects {
             downloader
                 .unverified
@@ -1112,7 +1134,7 @@ mod tests {
                 .iter()
                 .map(|oid| object(&operation, "origin", *oid))
                 .collect();
-            let mut downloader = operation.downloader(ProgressHandle::default());
+            let mut downloader = operation.downloader(ProgressHandle::default()).0;
             // The oldest object's download is in flight and does not finish.
             let mut objects = objects.into_iter();
             downloader.in_flight.admit(objects.next().unwrap());
@@ -1155,7 +1177,7 @@ mod tests {
         let fixture = fixture(0);
         let mut operation =
             crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
-        let mut downloader = operation.downloader(ProgressHandle::default());
+        let mut downloader = operation.downloader(ProgressHandle::default()).0;
         let (_, publication) = downloader
             .cache_writer
             .ingest(std::io::Cursor::new("downloaded"))

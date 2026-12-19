@@ -105,11 +105,11 @@ pub enum PublishError {
 /// finished afterward. Otherwise call
 /// [`Self::finish`] once the walk ends, even when the walk itself failed, so
 /// an earlier object's failure takes precedence and nothing is abandoned.
-pub struct Publisher<'op>(Pipeline<'op, PublishObject, Publish>);
+pub struct Publisher<'op>(Box<Pipeline<'op, PublishObject, Publish>>);
 
 impl<'op> Publisher<'op> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
-        Self(Pipeline::new(services, progress))
+        Self(Box::new(Pipeline::new(services, progress)))
     }
 
     /// Allow a current-state obligation missing on the remote and in the
@@ -174,11 +174,11 @@ impl<'op> Publisher<'op> {
 /// Streams obligations into one presence-only pipeline that reports, in
 /// input order, whether each object exists on its remote. Admission, errors
 /// and finishing follow [`Publisher`].
-pub struct PresenceCheck<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Check>);
+pub struct PresenceCheck<'op, T: RemotePresenceObligation>(Box<Pipeline<'op, T, Check>>);
 
 impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
-        Self(Pipeline::new(services, progress))
+        Self(Box::new(Pipeline::new(services, progress)))
     }
 
     /// How obligations resolve to remotes in this operation.
