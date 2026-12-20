@@ -1,5 +1,6 @@
 use super::query::DesiredQuery;
 use super::reconciliation::{apply_shard_catalog_tx, shard_identities_for_tx};
+use super::repository::PreparedMaterialization;
 use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
@@ -7,8 +8,11 @@ use super::{
     descendant_range, params_from_iter, sql_chunk_size, sql_chunk_size_with_shared_binds,
     sql_placeholders,
 };
-use crate::lock::{LockError, LockShardId, LockStore, LockWriteGuard, SparseShardPublish};
+use crate::lock::{
+    LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
+};
 use rusqlite::types::ValueRef;
+use std::collections::BTreeSet;
 
 /// One semantic desired-state removal to apply before publishing the
 /// resulting touched lock shards.
@@ -20,48 +24,10 @@ pub enum DesiredRemoval<'a> {
 }
 
 impl DesiredStateWrite<'_> {
-    fn incremental_shard_levels(shape_lock: &LockWriteGuard) -> crate::lock::LockShardLevels {
+    fn incremental_shard_levels(shape_lock: &LockWriteGuard) -> LockShardLevels {
         shape_lock
             .shard_levels()
             .expect("desired sparse publication requires an incremental LockWriteGuard")
-    }
-
-    fn upsert_and_publish<E>(
-        &self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        entries: &[Entry],
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let mut touched = std::collections::BTreeSet::new();
-        self.upsert_collect_shards(
-            entries,
-            Self::incremental_shard_levels(shape_lock),
-            &mut touched,
-        )
-        .map_err(E::from)?;
-        self.publish_touched(layout, shape_lock, &touched)
-    }
-
-    fn upsert_collect_shards(
-        &self,
-        entries: &[Entry],
-        shard_levels: crate::lock::LockShardLevels,
-        touched: &mut std::collections::BTreeSet<LockShardId>,
-    ) -> Result<()> {
-        touched.extend(self.desired_shard_ids_for_paths(entries.iter().map(|entry| &entry.path))?);
-        self.upsert_entries(entries, shard_levels)?;
-        touched.extend(
-            entries
-                .iter()
-                .map(|entry| LockShardId::for_path(&entry.path, shard_levels)),
-        );
-        Ok(())
     }
 
     fn remove_and_publish<E>(
@@ -73,7 +39,7 @@ impl DesiredStateWrite<'_> {
     where
         E: From<StateStoreError> + From<LockError>,
     {
-        let mut touched = std::collections::BTreeSet::new();
+        let mut touched = BTreeSet::new();
         for removal in removals {
             match removal {
                 DesiredRemoval::Exact(paths) => {
@@ -101,7 +67,7 @@ impl DesiredStateWrite<'_> {
         &self,
         layout: &crate::RepositoryLayout,
         shape_lock: &LockWriteGuard,
-        touched: std::collections::BTreeSet<LockShardId>,
+        touched: BTreeSet<LockShardId>,
         window_size: usize,
     ) -> std::result::Result<(), E>
     where
@@ -110,7 +76,7 @@ impl DesiredStateWrite<'_> {
         assert!(window_size > 0);
         let mut shards = touched.into_iter();
         loop {
-            let group: std::collections::BTreeSet<_> = shards.by_ref().take(window_size).collect();
+            let group: BTreeSet<_> = shards.by_ref().take(window_size).collect();
             if group.is_empty() {
                 return Ok(());
             }
@@ -126,7 +92,7 @@ impl DesiredStateWrite<'_> {
         &self,
         layout: &crate::RepositoryLayout,
         shape_lock: &LockWriteGuard,
-        touched_shard_ids: &std::collections::BTreeSet<LockShardId>,
+        touched_shard_ids: &BTreeSet<LockShardId>,
     ) -> std::result::Result<(), E>
     where
         E: From<StateStoreError> + From<LockError>,
@@ -164,7 +130,7 @@ impl DesiredStateWrite<'_> {
     where
         E: From<StateStoreError> + From<LockError>,
     {
-        let touched = std::collections::BTreeSet::from([LockShardId::flat()]);
+        let touched = BTreeSet::from([LockShardId::flat()]);
         let priors = self.shard_identities(&touched).map_err(E::from)?;
         let SparseShardPublish { published, removed } =
             self.with_desired_rows(DesiredQuery::all(), |mut rows| {
@@ -219,7 +185,7 @@ impl DesiredStateWrite<'_> {
     pub fn desired_shard_ids_for_paths<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a GatPath>,
-    ) -> Result<std::collections::BTreeSet<LockShardId>> {
+    ) -> Result<BTreeSet<LockShardId>> {
         desired_shard_ids_for_paths_inner(&self.tx, paths)
     }
 
@@ -230,7 +196,7 @@ impl DesiredStateWrite<'_> {
     /// potentially rewritten.
     pub(crate) fn desired_rows_by_shard_ids(
         &self,
-        shard_ids: &std::collections::BTreeSet<LockShardId>,
+        shard_ids: &BTreeSet<LockShardId>,
     ) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
         desired_rows_by_shard_ids_inner(&self.tx, shard_ids)
     }
@@ -292,7 +258,7 @@ impl DesiredStateWrite<'_> {
     /// for both, rather than querying twice.
     pub(crate) fn shard_identities(
         &self,
-        shard_ids: &std::collections::BTreeSet<LockShardId>,
+        shard_ids: &BTreeSet<LockShardId>,
     ) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
         shard_identities_for_tx(&self.tx, shard_ids)
     }
@@ -302,9 +268,9 @@ impl DesiredStateWrite<'_> {
     /// enters the indexes. An unchanged path keeps its canonical shard.
     pub(super) fn stage_add(
         &self,
-        entries: &[super::repository::PreparedMaterialization],
-        levels: crate::lock::LockShardLevels,
-    ) -> Result<std::collections::BTreeSet<LockShardId>> {
+        entries: &[PreparedMaterialization],
+        levels: LockShardLevels,
+    ) -> Result<BTreeSet<LockShardId>> {
         let write = || self.upsert_prepared(entries, levels);
         // An add can be scoped. Only an empty ledger makes it a complete
         // import, and small batches are cheaper with the indexes in place.
@@ -317,10 +283,10 @@ impl DesiredStateWrite<'_> {
 
     fn upsert_prepared(
         &self,
-        entries: &[super::repository::PreparedMaterialization],
-        levels: crate::lock::LockShardLevels,
-    ) -> Result<std::collections::BTreeSet<LockShardId>> {
-        let mut touched = std::collections::BTreeSet::new();
+        entries: &[PreparedMaterialization],
+        levels: LockShardLevels,
+    ) -> Result<BTreeSet<LockShardId>> {
+        let mut touched = BTreeSet::new();
         for chunk in entries.chunks(sql_chunk_size(4)) {
             let placeholders = sql_placeholders("(?, ?, ?, X'', ?)", chunk.len());
             let sql = format!(
@@ -370,23 +336,28 @@ impl DesiredStateWrite<'_> {
         Ok(touched)
     }
 
-    /// Upsert only the desired half, computing the canonical shard for
-    /// each entry. Mount replay retains the previous checkout.
-    pub fn upsert_entries(
+    /// The write guard pins a layout whose paths have already passed
+    /// shard validation. The old and new shard of a path are the same,
+    /// so collect affected shards as we bind each desired row.
+    fn stage_entries(
         &self,
         entries: &[Entry],
-        shard_levels: crate::lock::LockShardLevels,
+        levels: LockShardLevels,
+        touched: &mut BTreeSet<LockShardId>,
     ) -> Result<()> {
         upsert_rows(
             &self.tx,
             entries.iter().map(|entry| {
-                (
-                    LockShardId::for_path(&entry.path, shard_levels),
-                    entry.path.as_str(),
-                    entry.oid,
-                )
+                let shard = LockShardId::for_path(&entry.path, levels);
+                touched.insert(shard);
+                (shard, entry.path.as_str(), entry.oid)
             }),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn upsert_entries(&self, entries: &[Entry], levels: LockShardLevels) -> Result<()> {
+        self.stage_entries(entries, levels, &mut BTreeSet::new())
     }
 }
 
@@ -553,11 +524,11 @@ fn clear_desired_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Re
 fn desired_shard_ids_for_paths_inner<'a>(
     conn: &Connection,
     paths: impl IntoIterator<Item = &'a GatPath>,
-) -> Result<std::collections::BTreeSet<LockShardId>> {
+) -> Result<BTreeSet<LockShardId>> {
     let mut paths = paths.into_iter();
     let chunk_size = sql_chunk_size(1);
     let mut chunk = Vec::with_capacity(paths.size_hint().0.min(chunk_size));
-    let mut shard_ids = std::collections::BTreeSet::new();
+    let mut shard_ids = BTreeSet::new();
     loop {
         chunk.clear();
         chunk.extend(paths.by_ref().take(chunk_size));
@@ -584,7 +555,7 @@ fn desired_shard_ids_for_paths_inner<'a>(
 pub(super) fn desired_shard_ids_for_scope_inner(
     conn: &Connection,
     scope: &GatPath,
-) -> Result<std::collections::BTreeSet<LockShardId>> {
+) -> Result<BTreeSet<LockShardId>> {
     let (lower, upper) = descendant_range(scope.as_str());
     let mut stmt = conn
         .prepare(
@@ -593,7 +564,7 @@ pub(super) fn desired_shard_ids_for_scope_inner(
              AND (path = ?1 OR (path >= ?2 AND path < ?3))",
         )
         .state_context("preparing desired-shard-id lookup")?;
-    let mut shard_ids = std::collections::BTreeSet::new();
+    let mut shard_ids = BTreeSet::new();
     query_shard_ids(&mut stmt, (scope.as_str(), lower, upper), &mut shard_ids)?;
     Ok(shard_ids)
 }
@@ -601,7 +572,7 @@ pub(super) fn desired_shard_ids_for_scope_inner(
 fn query_shard_ids(
     stmt: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
-    shard_ids: &mut std::collections::BTreeSet<LockShardId>,
+    shard_ids: &mut BTreeSet<LockShardId>,
 ) -> Result<()> {
     let mut rows = stmt
         .query(params)
@@ -615,7 +586,7 @@ fn query_shard_ids(
 
 fn desired_rows_by_shard_ids_inner(
     conn: &Connection,
-    shard_ids: &std::collections::BTreeSet<LockShardId>,
+    shard_ids: &BTreeSet<LockShardId>,
 ) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
     let mut rows_by_shard: std::collections::BTreeMap<LockShardId, Vec<Entry>> =
         std::collections::BTreeMap::new();
@@ -771,7 +742,7 @@ impl StateStore {
     pub fn upsert_desired_for_test(
         &mut self,
         entries: &[Entry],
-        shard_levels: crate::lock::LockShardLevels,
+        shard_levels: LockShardLevels,
     ) -> Result<()> {
         self.desired_write(|write| write.upsert_entries(entries, shard_levels))
     }
@@ -783,7 +754,7 @@ impl StateStore {
         &mut self,
         layout: &crate::RepositoryLayout,
         lock: &Lock,
-        shard_levels: crate::lock::LockShardLevels,
+        shard_levels: LockShardLevels,
     ) -> std::result::Result<(), E>
     where
         E: From<StateStoreError> + From<LockError> + From<crate::atomic::AtomicError>,
@@ -794,8 +765,8 @@ impl StateStore {
         self.apply_full_lock_evidence(evidence).map_err(E::from)
     }
 
-    /// Upsert semantic desired entries and publish exactly the old and new
-    /// shards affected by their paths in one `SQLite` transaction.
+    /// Publish the affected shards from one window of desired entries.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn publish_desired_upsert<E>(
         &mut self,
         layout: &crate::RepositoryLayout,
@@ -805,7 +776,14 @@ impl StateStore {
     where
         E: From<StateStoreError> + From<LockError>,
     {
-        self.desired_write(|desired| desired.upsert_and_publish(layout, shape_lock, entries))
+        self.desired_write(|desired| {
+            let levels = DesiredStateWrite::incremental_shard_levels(shape_lock);
+            let mut touched = BTreeSet::new();
+            desired
+                .stage_entries(entries, levels, &mut touched)
+                .map_err(E::from)?;
+            desired.publish_touched(layout, shape_lock, &touched)
+        })
     }
 
     /// Apply exact and indexed-prefix desired removals, then publish the
@@ -903,27 +881,15 @@ impl StateStore {
             let levels = DesiredStateWrite::incremental_shard_levels(shape_lock);
             let mut count = 0usize;
             let mut publication_window = 0usize;
-            let mut touched = std::collections::BTreeSet::new();
+            let mut touched = BTreeSet::new();
             while let Some(batch) = next_window()? {
                 if batch.is_empty() {
                     continue;
                 }
                 publication_window = publication_window.max(batch.len());
-                if shape_lock.is_flat() {
-                    touched.insert(LockShardId::flat());
-                } else {
-                    touched.extend(
-                        desired
-                            .desired_shard_ids_for_paths(batch.iter().map(|entry| &entry.path))
-                            .map_err(E::from)?,
-                    );
-                    touched.extend(
-                        batch
-                            .iter()
-                            .map(|entry| LockShardId::for_path(&entry.path, levels)),
-                    );
-                }
-                desired.upsert_entries(&batch, levels).map_err(E::from)?;
+                desired
+                    .stage_entries(&batch, levels, &mut touched)
+                    .map_err(E::from)?;
                 count += batch.len();
             }
             if count == 0 {
@@ -973,7 +939,7 @@ impl StateStore {
     pub fn desired_shard_ids_for_paths<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a GatPath>,
-    ) -> Result<std::collections::BTreeSet<LockShardId>> {
+    ) -> Result<BTreeSet<LockShardId>> {
         desired_shard_ids_for_paths_inner(&self.conn, paths)
     }
 
@@ -984,7 +950,7 @@ impl StateStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn desired_rows_by_shard_ids(
         &self,
-        shard_ids: &std::collections::BTreeSet<LockShardId>,
+        shard_ids: &BTreeSet<LockShardId>,
     ) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
         desired_rows_by_shard_ids_inner(&self.conn, shard_ids)
     }
