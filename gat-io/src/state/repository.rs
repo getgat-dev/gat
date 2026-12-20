@@ -249,12 +249,17 @@ impl<'repo> DesiredStateSession<'repo> {
                     .map(|stored| (stored.identity, stored.proof))
             })
             .map_err(DesiredMutationOpenError::Acquire)?;
-        if current != self.identity {
+        // A checkout can restore the original lock after another command
+        // refreshed the ledger. Check both generations under the publication
+        // lock, reading the ledger only after dropping the pinned snapshot.
+        let ledger = self
+            .store
+            .release_snapshot()
+            .and_then(|()| self.store.desired_fingerprint())
+            .map_err(DesiredMutationOpenError::Open)?;
+        if current != self.identity || ledger != *self.identity.as_bytes() {
             return Err(DesiredMutationOpenError::Stale);
         }
-        self.store
-            .release_snapshot()
-            .map_err(DesiredMutationOpenError::Open)?;
         Ok(DesiredMutationSession {
             layout: self.layout,
             store: self.store,
@@ -1938,6 +1943,43 @@ mod tests {
         });
 
         assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), lock);
+    }
+
+    #[test]
+    fn add_rejects_an_intervening_refresh_even_if_the_lock_was_restored() {
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let (temp, layout) = layout();
+            let original = Lock {
+                entries: vec![Entry {
+                    path: gp("tracked"),
+                    oid: Oid::from_bytes(*blake3::hash(b"original").as_bytes()),
+                }],
+            };
+            StateStore::publish_repository_for_test(&layout, &original, levels).unwrap();
+            std::fs::write(temp.path().join("tracked"), b"original").unwrap();
+            std::fs::write(temp.path().join("new"), b"added").unwrap();
+            let session = DesiredStateSession::open(&layout).unwrap();
+            let entries = session
+                .prepare_materializations(
+                    &CacheClient::open(temp.path().join("objects")),
+                    vec![gp("tracked"), gp("new")],
+                    |_| None,
+                    &gat_core::progress::ProgressHandle::default(),
+                )
+                .unwrap();
+            assert!(matches!(entries[0].preparation, Preparation::Recached));
+
+            // Another command refreshed the ledger between two Git checkouts.
+            let mut other = original.clone();
+            other.entries[0].oid = oid('b');
+            StateStore::publish_repository_for_test(&layout, &other, levels).unwrap();
+            lock::test_support::write_lock_externally(&layout, &original, levels).unwrap();
+            assert!(matches!(
+                session.into_mutation(levels),
+                Err(DesiredMutationOpenError::Stale)
+            ));
+            assert_eq!(LockStore::load_all(temp.path()).unwrap(), original);
+        }
     }
 
     #[test]
