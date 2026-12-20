@@ -76,26 +76,35 @@ impl WorktreeSource {
         })
     }
 
-    fn absent(&self, path: &GatPath) -> Option<DesiredWalk> {
-        let full = resolve_worktree_path(&self.root, path).ok()?;
-        let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
-        let directory = match &ancestry {
-            Ancestry::Missing(parent) => parent.as_path(),
-            Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
-                let parent = full.parent()?;
-                // Empty directories are common after clearing a checkout.
-                // Any entry or enumeration error leaves sibling paths open.
-                if parent == self.root.as_ref()
-                    || !std::fs::read_dir(parent).is_ok_and(|mut dir| dir.next().is_none())
-                {
-                    return Some(DesiredWalk::Next);
-                }
-                parent
+    /// Share a directory check only across siblings within a single
+    /// probe. An existing leaf, obstruction or error defers to the normal
+    /// reader, which checks the full ancestry before opening any file.
+    fn absence_probe(&self) -> impl FnMut(&GatPath) -> Option<DesiredWalk> + '_ {
+        let mut occupied = None;
+        move |path| {
+            let full = resolve_worktree_path(&self.root, path).ok()?;
+            let parent = full.parent()?;
+            if occupied.as_deref() == Some(parent) {
+                return (entry_kind(&full).ok()? == EntryKind::Missing)
+                    .then_some(DesiredWalk::Next);
             }
-            Ancestry::Directories | Ancestry::Obstructed(_) => return None,
-        };
-        let relative = directory.strip_prefix(&self.root).ok()?;
-        Some(DesiredWalk::SkipBelow(GatPath::normalize(relative).ok()?))
+            let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
+            let directory = match &ancestry {
+                Ancestry::Missing(parent) => parent.as_path(),
+                Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
+                    if parent == self.root.as_ref()
+                        || std::fs::read_dir(parent).ok()?.next().is_some()
+                    {
+                        occupied = Some(parent.to_owned());
+                        return Some(DesiredWalk::Next);
+                    }
+                    parent
+                }
+                Ancestry::Directories | Ancestry::Obstructed(_) => return None,
+            };
+            let relative = directory.strip_prefix(&self.root).ok()?;
+            Some(DesiredWalk::SkipBelow(GatPath::normalize(relative).ok()?))
+        }
     }
 }
 
@@ -758,11 +767,26 @@ impl<'a> RecoverySources<'a> {
             Index::Store(query) => {
                 !self.source.empty_checkout()
                     && !query
-                        .all_absent(|path| self.source.absent(path))
+                        .all_absent(self.source.absence_probe())
                         .unwrap_or(false)
             }
             Index::Lock { .. } | Index::Repair { .. } => true,
         }
+    }
+
+    /// The selection may include an occupied directory. Rule out just
+    /// this window when every request names its only eligible source and
+    /// every such source is absent. A stale representative proves nothing.
+    fn missing_representatives(&self, requests: &[(usize, Oid, GatPath)]) -> bool {
+        let Index::Store(query) = &self.index else {
+            return false;
+        };
+        let mut absent = self.source.absence_probe();
+        requests.len() > 1
+            && query.proves_unique_oids()
+            && requests.iter().all(|(_, oid, path)| {
+                matches!(query.preferred(*oid, path, false), Ok(Some(_))) && absent(path).is_some()
+            })
     }
 
     /// Report each object's publication, final miss or error as soon as
@@ -772,10 +796,11 @@ impl<'a> RecoverySources<'a> {
     pub fn recover_selected(
         &mut self,
         writer: &CacheWriter,
-        requests: impl IntoIterator<Item = (usize, Oid, GatPath)>,
+        requests: impl Into<Vec<(usize, Oid, GatPath)>>,
         mut complete: impl FnMut(usize, CacheResult<Option<CachePublication>>) -> Option<usize>,
     ) {
-        if !self.may_have_sources() {
+        let requests = requests.into();
+        if !self.may_have_sources() || self.missing_representatives(&requests) {
             let mut frontier = usize::MAX;
             for (slot, _, _) in requests {
                 if self.source.is_cancelled() {
@@ -1214,6 +1239,58 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_batch_requires_current_representatives_and_no_selected_alternates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let selection = Selection::root();
+        let levels = crate::lock::LockShardLevels::FLAT;
+        let [a, b] = ["data/a", "data/b"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes(*blake3::hash(name.as_bytes()).as_bytes()),
+        });
+        let requests = [(0, a.oid, a.path.clone()), (1, b.oid, b.path.clone())];
+        let mut alternate = a.clone();
+        alternate.path = GatPath::parse_canonical("data/z").unwrap();
+        store.upsert_desired_for_test(&[a, b], levels).unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("untracked"), b"unrelated").unwrap();
+        {
+            let sources = RecoverySources::from_store(
+                repo.worktree_client().source(),
+                &store,
+                &selection,
+                |_| true,
+            );
+            assert!(sources.missing_representatives(&requests));
+            let mut stale = requests.clone();
+            stale[0].2 = alternate.path.clone();
+            assert!(!sources.missing_representatives(&stale));
+            std::fs::write(data.join("b"), b"data/b").unwrap();
+            assert!(!sources.missing_representatives(&requests));
+            std::fs::remove_file(data.join("b")).unwrap();
+        }
+
+        store.upsert_desired_for_test(&[alternate], levels).unwrap();
+        std::fs::write(data.join("z"), b"data/a").unwrap();
+        let mut sources = RecoverySources::from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            |_| true,
+        );
+        assert!(!sources.missing_representatives(&requests));
+        let mut outcomes = [None; 2];
+        let root = repo.resolve_cache_root(None);
+        sources.recover_selected(&root.writer(), requests, |slot, result| {
+            outcomes[slot] = Some(result.unwrap().is_some());
+            None
+        });
+        assert_eq!(outcomes, [Some(true), Some(false)]);
+    }
+
+    #[test]
     fn empty_subtrees_skip_recovery_until_a_selected_source_appears() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = RepositoryLayout::at(tmp.path().to_owned());
@@ -1226,6 +1303,7 @@ mod tests {
         let mut entries: Vec<_> = (0..4096)
             .map(|n| entry(&format!("data/missing/{n:04}")))
             .collect();
+        entries.extend((0..10).map(|n| entry(&format!("data/missing-{n}/copy"))));
         entries.push(entry("other/copy"));
         let mut store = StateStore::open(&repo).unwrap();
         store
@@ -1345,7 +1423,8 @@ mod tests {
                 let requests = entries
                     .iter()
                     .enumerate()
-                    .map(|(slot, entry)| (slot, entry.oid, entry.path.clone()));
+                    .map(|(slot, entry)| (slot, entry.oid, entry.path.clone()))
+                    .collect::<Vec<_>>();
                 let mut replies = Vec::new();
                 sources.recover_selected(&root.writer(), requests, |slot, result| {
                     replies.push((slot, result.unwrap().is_some()));

@@ -3,13 +3,15 @@
 //! The selection and the caller's ownership policy still decide eligibility.
 
 use super::{
-    DESIRED_PATHS_FROM, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange, descendant_range,
+    DESIRED_PATHS_FROM, DESIRED_RANGE_SQL, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
+    descendant_range,
 };
 use crate::state::{Result, StateStore, decode_path, materialized::prior_identity, text_column};
 use crate::worktree::FileIdentity;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
+use std::cell::OnceCell;
 
 // A clean generation needs only the primary-key seek. For a dirty one
 // also check whether another destination could require a replacement.
@@ -36,6 +38,7 @@ pub(crate) struct CopyQuery<'a> {
     store: &'a StateStore,
     selection: &'a Selection,
     ranges: Vec<LexicalRange>,
+    unique: OnceCell<bool>,
 }
 
 impl<'a> CopyQuery<'a> {
@@ -43,6 +46,7 @@ impl<'a> CopyQuery<'a> {
         Self {
             store,
             selection,
+            unique: OnceCell::new(),
             ranges: ExcludedRanges::new(selection)
                 .included(DesiredQuery::for_selection(selection).span.into_ranges()),
         }
@@ -66,7 +70,7 @@ impl<'a> CopyQuery<'a> {
         &self,
         mut absent: impl FnMut(&GatPath) -> Option<DesiredWalk>,
     ) -> Result<bool> {
-        const SEEK_LIMIT: usize = 8;
+        const SEEK_LIMIT: usize = 32;
         let mut stmt = self.store.conn.prepare_cached(DESIRED_PATHS_FROM)?;
         let mut lower = String::new();
         for _ in 0..SEEK_LIMIT {
@@ -96,6 +100,34 @@ impl<'a> CopyQuery<'a> {
             lower.push('\0');
         }
         Ok(false)
+    }
+
+    /// A short, occupied subtree can still have no usable copies. If all
+    /// identities are unique, a verified representative is the only file
+    /// worth probing for its object. Retain the answer for this generation,
+    /// never the filesystem observations.
+    pub(crate) fn proves_unique_oids(&self) -> bool {
+        *self
+            .unique
+            .get_or_init(|| self.unique_in_span().unwrap_or(false))
+    }
+
+    fn unique_in_span(&self) -> Result<bool> {
+        const MAX_ROWS: i64 = 1024;
+        let (Some(first), Some(last)) = (self.ranges.first(), self.ranges.last()) else {
+            return Ok(true);
+        };
+        // The extra row distinguishes a complete span from a truncated
+        // one. Unselected rows in gaps can only force the indexed search.
+        let sql = format!(
+            "SELECT count(*) < ?3 AND count(*) = count(DISTINCT desired_oid)
+             FROM ({DESIRED_RANGE_SQL})"
+        );
+        Ok(self
+            .store
+            .conn
+            .prepare_cached(&sql)?
+            .query_row((&first.lower, &last.upper, MAX_ROWS + 1), |row| row.get(0))?)
     }
 
     /// Match the preferred path within the selection. The replacement
@@ -234,6 +266,48 @@ impl<'a> EarlierCopies<'a> {
 mod tests {
     use super::*;
     use gat_core::lock::Entry;
+
+    #[test]
+    fn uniqueness_requires_a_complete_bounded_span_and_compares_full_oids() {
+        use gat_core::lexical_path::GatSubpath;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&repo).unwrap();
+        let mut entries: Vec<_> = (0_u32..1025)
+            .map(|n| {
+                let mut bytes = [0; 32];
+                bytes[28..].copy_from_slice(&n.to_be_bytes());
+                Entry {
+                    path: GatPath::parse_canonical(&format!("data/{n:04}")).unwrap(),
+                    oid: Oid::from_bytes(bytes),
+                }
+            })
+            .collect();
+        let levels = crate::lock::LockShardLevels::FLAT;
+        let mut extra = entries.pop().unwrap();
+        extra.path = GatPath::parse_canonical("other").unwrap();
+        let data = Selection::from_scope_patterns(
+            GatSubpath::Path(GatPath::parse_canonical("data").unwrap()),
+            Vec::new(),
+            Vec::new(),
+        );
+        store.upsert_desired_for_test(&entries, levels).unwrap();
+        store
+            .upsert_desired_for_test(std::slice::from_ref(&extra), levels)
+            .unwrap();
+        assert!(CopyQuery::new(&store, &data).proves_unique_oids());
+        assert!(!CopyQuery::new(&store, &Selection::root()).proves_unique_oids());
+
+        extra.oid = entries[0].oid;
+        store
+            .upsert_desired_for_test(std::slice::from_ref(&extra), levels)
+            .unwrap();
+        assert!(CopyQuery::new(&store, &data).proves_unique_oids());
+        extra.path = entries.last().unwrap().path.clone();
+        store.upsert_desired_for_test(&[extra], levels).unwrap();
+        assert!(!CopyQuery::new(&store, &data).proves_unique_oids());
+    }
 
     #[test]
     fn an_inconclusive_probe_does_not_walk_the_selection_or_rule_out_recovery() {
