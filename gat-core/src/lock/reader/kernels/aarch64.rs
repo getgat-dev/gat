@@ -2,7 +2,7 @@
 //! only byte alignment) and bounded by the fixed digest width or by an
 //! explicit remaining-length check on `path`.
 
-use super::{DecodedRow, finish, tail};
+use super::{RowScan, finish, tail};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::aarch64::{
     uint8x16_t, vaddq_u8, vandq_u8, vbslq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
@@ -45,7 +45,7 @@ fn pack(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn row_neon(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
+pub(super) unsafe fn row_neon(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     // SAFETY: the four digest loads read `hash[0..64]` exactly; the two
     // stores write the 32-byte `oid` exactly. The `indices` load reads the
     // 16-byte array temporary, which lives until the end of its statement.

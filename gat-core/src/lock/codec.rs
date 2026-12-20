@@ -8,7 +8,9 @@
 //! Flat/sharded persistence, crash-safe reshape, and stat-proven identity
 //! observation are owned by `gat-io`.
 
-use crate::lock::error::{LockDomainError, Result};
+use crate::lock::error::{LockDomainError, MalformedRowReason, Result};
+use std::cmp::Ordering;
+
 pub const VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
 /// Canonical control-only escaping for an unquoted lock path.
@@ -90,6 +92,14 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
         && path.starts_with(ancestor)
 }
 
+// Compare through the end of the shorter name. A tie proves one name is
+// a prefix of the other. The byte span may split a UTF-8 character in the
+// longer name, so it cannot be sliced as a string.
+fn compare_prefix(left: &str, right: &str) -> Ordering {
+    let len = left.len().min(right.len());
+    left.as_bytes()[..len].cmp(&right.as_bytes()[..len])
+}
+
 /// Whether `path >= format!("{ancestor}0")` -- i.e. `path` has reached or
 /// passed `ancestor`'s exclusive directory-descendant upper bound (see
 /// [`validate_sorted_paths`]) -- computed by comparing
@@ -98,13 +108,13 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
 /// candidates during ordered directory-conflict checks.
 #[must_use]
 pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
-    let a = ancestor.as_bytes();
-    let p = path.as_bytes();
-    let common = a.len().min(p.len());
-    match p[..common].cmp(&a[..common]) {
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => p.get(a.len()).is_some_and(|&next| next >= b'0'),
+    match compare_prefix(path, ancestor) {
+        Ordering::Less => false,
+        Ordering::Greater => true,
+        Ordering::Equal => path
+            .as_bytes()
+            .get(ancestor.len())
+            .is_some_and(|&next| next >= b'0'),
     }
 }
 
@@ -140,37 +150,83 @@ pub fn visit_rows_validated(
 ///
 /// If `paths` is not in `str` order, which would let conflicts go undetected.
 pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
-    let mut previous: Option<&str> = None;
-    let mut candidates: Vec<&str> = Vec::new();
+    let mut previous = None;
+    let mut order = PathOrder::default();
     for path in paths {
         if let Some(previous) = previous {
-            if previous == path {
-                return Err(LockDomainError::DuplicatePath {
-                    path: path.to_owned(),
-                    line: None,
-                }
-                .into());
-            }
-            assert!(previous < path, "paths must be in `str` order");
-            while candidates.last().is_some_and(|p| !path.starts_with(p)) {
-                candidates.pop();
-            }
-            if previous.len() < path.len() && path.starts_with(previous) {
-                candidates.push(previous);
-            }
-            if let Some(&ancestor) = candidates.last()
-                && path.as_bytes().get(ancestor.len()) == Some(&b'/')
-            {
-                return Err(LockDomainError::DirectoryPrefixConflict {
-                    ancestor: ancestor.to_owned(),
-                    descendant: path.to_owned(),
-                }
-                .into());
-            }
+            order.check_next(previous, path, None)?;
         }
         previous = Some(path);
     }
     Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct PathOrder {
+    // Every candidate is a prefix of the previous path. Its byte length
+    // suffices even when the reader's escape arena moves between rows.
+    prefixes: Vec<usize>,
+}
+
+impl PathOrder {
+    /// Check consecutive paths. File input has a line number and can be
+    /// unordered. Resident callers guarantee sorted input.
+    #[allow(
+        clippy::inline_always,
+        reason = "keep the common case of unrelated names in the row loop"
+    )]
+    #[inline(always)]
+    pub(super) fn check_next(
+        &mut self,
+        previous: &str,
+        path: &str,
+        line: Option<usize>,
+    ) -> Result<()> {
+        let prefix_order = compare_prefix(previous, path);
+        match prefix_order.then_with(|| previous.len().cmp(&path.len())) {
+            Ordering::Equal => {
+                return Err(LockDomainError::DuplicatePath {
+                    path: path.to_owned(),
+                    line,
+                }
+                .into());
+            }
+            Ordering::Greater => {
+                let line = line.expect("paths must be in `str` order");
+                return Err(LockDomainError::MalformedRow {
+                    line,
+                    reason: MalformedRowReason::UnorderedPath {
+                        path: path.to_owned(),
+                    },
+                }
+                .into());
+            }
+            Ordering::Less => {}
+        }
+        if prefix_order.is_eq() {
+            // Everything on the stack is already a prefix of this path.
+            self.prefixes.push(previous.len());
+        } else {
+            // Keep possible ancestors across intervening siblings such as a, a-, a/b.
+            while self
+                .prefixes
+                .last()
+                .is_some_and(|&len| !path.starts_with(&previous[..len]))
+            {
+                self.prefixes.pop();
+            }
+        }
+        if let Some(&len) = self.prefixes.last()
+            && path.as_bytes().get(len) == Some(&b'/')
+        {
+            return Err(LockDomainError::DirectoryPrefixConflict {
+                ancestor: path[..len].to_owned(),
+                descendant: path.to_owned(),
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// A reusable path-ordered view. Only unordered input needs a reference
