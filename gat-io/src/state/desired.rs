@@ -1,5 +1,6 @@
 use super::query::DesiredQuery;
 use super::reconciliation::{apply_shard_catalog_tx, shard_identities_for_tx};
+use super::schema::RETIRE_DESIRED;
 use super::{
     CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
     StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw, decode_shard_id,
@@ -352,12 +353,13 @@ fn upsert_desired_chunk<'a>(
 ) -> Result<()> {
     let placeholders = sql_placeholders(tuple, count);
     let sql = format!(
-        "INSERT INTO state (desired_shard_id, path, desired_oid)
+        "INSERT INTO state (desired_shard_id, path, target_oid)
          VALUES {placeholders}
          ON CONFLICT(path) DO UPDATE SET
-             desired_oid = excluded.desired_oid,
+             stored_oid = iif(state.materialized_oid = excluded.target_oid, X'', state.materialized_oid),
+             target_oid = excluded.target_oid,
              desired_shard_id = excluded.desired_shard_id
-         WHERE state.desired_oid IS NOT excluded.desired_oid
+         WHERE state.desired_oid IS NOT excluded.target_oid
             OR state.desired_shard_id IS NOT excluded.desired_shard_id"
     );
     tx.prepare_cached(&sql)
@@ -422,8 +424,7 @@ fn clear_desired_exact_tx(tx: &rusqlite::Transaction<'_>, paths: &[GatPath]) -> 
         tx,
         paths,
         "DELETE FROM state WHERE path = ?1 AND materialized_oid IS NULL",
-        "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL
-         WHERE path = ?1 AND desired_oid IS NOT NULL",
+        &format!("{RETIRE_DESIRED} AND path = ?1"),
     )
 }
 
@@ -471,11 +472,7 @@ fn clear_desired_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Re
     )
     .state_context("pruning emptied state rows")?;
     tx.execute(
-        "UPDATE state
-         SET desired_oid = NULL,
-             desired_shard_id = NULL
-         WHERE desired_oid IS NOT NULL
-           AND (path = ?1 OR (path >= ?2 AND path < ?3))",
+        &format!("{RETIRE_DESIRED} AND (path = ?1 OR (path >= ?2 AND path < ?3))"),
         (path, &lower, &upper),
     )
     .state_context("clearing desired-state rows")?;
@@ -624,12 +621,10 @@ pub(super) fn clear_shard_desired_tx(
     .state_context("preparing desired-shard row pruning")?
     .execute([shard_id.as_str()])
     .state_context("pruning desired-shard rows")?;
-    tx.prepare_cached(&format!(
-        "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL WHERE {predicate}"
-    ))
-    .state_context("preparing desired-shard row cleanup")?
-    .execute([shard_id.as_str()])
-    .state_context("clearing desired-shard rows")?;
+    tx.prepare_cached(&format!("{RETIRE_DESIRED} AND {predicate}"))
+        .state_context("preparing desired-shard row cleanup")?
+        .execute([shard_id.as_str()])
+        .state_context("clearing desired-shard rows")?;
     Ok(())
 }
 

@@ -313,7 +313,7 @@ mod tests {
         store
             .conn
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES ('old',?1)",
+                "INSERT INTO state(path, stored_oid) VALUES ('old',?1)",
                 [target.as_bytes()],
             )
             .unwrap();

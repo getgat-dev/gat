@@ -1,14 +1,9 @@
 use super::{BUSY_TIMEOUT_MS, Connection, Path, Result, StateResultExt, StateStoreError};
 
-/// The schema version this build of `gat` writes and requires.
-/// `PRAGMA user_version` is stamped with this value only once the schema
-/// has been created (see [`check_schema_version`]), so a reader never
-/// sees a version claiming more than what's actually there.
-///
-/// A version-`0` database is initialized to this schema. Any other
-/// unsupported version fails closed instead of being migrated or discarded
-/// and rebuilt; see [`check_schema_version`].
-pub const SCHEMA_VERSION: i64 = 2;
+/// Writable stores use compact materializations. Version 2 has the same
+/// logical columns and can still be read without upgrading the database.
+pub const SCHEMA_VERSION: i64 = 3;
+pub(super) const LEGACY_VERSION: i64 = 2;
 
 /// Per-connection pragmas, applied on every open since (aside from
 /// `journal_mode`) none of these persist in the database file itself.
@@ -73,32 +68,48 @@ fn set_journal_mode_wal(conn: &Connection, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_schema(conn: &Connection) -> Result<()> {
+/// Only matching OIDs share storage. A zero-length blob refers to the
+/// desired OID in this row. NULL means Gat owns no working file, even
+/// when a desired OID is present. Both logical OID columns are read-only.
+/// This also prevents a v2 writer already open during migration from
+/// changing the target underneath a shared materialization.
+fn create_state(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS state (
-             path              TEXT PRIMARY KEY,
-             desired_oid       BLOB CHECK (
-                 desired_oid IS NULL OR (typeof(desired_oid) = 'blob' AND length(desired_oid) = 32)
+        "CREATE TABLE state (
+             path TEXT PRIMARY KEY,
+             target_oid BLOB CHECK (
+                 target_oid IS NULL OR (typeof(target_oid) = 'blob' AND length(target_oid) = 32)
              ),
-             desired_shard_id  TEXT,
-             materialized_oid  BLOB CHECK (
-                 materialized_oid IS NULL OR (typeof(materialized_oid) = 'blob' AND length(materialized_oid) = 32)
+             desired_oid BLOB GENERATED ALWAYS AS (target_oid) VIRTUAL,
+             desired_shard_id TEXT,
+             stored_oid BLOB CHECK (
+                 stored_oid IS NULL OR
+                 (stored_oid = X'' AND target_oid IS NOT NULL) OR
+                 (typeof(stored_oid) = 'blob' AND length(stored_oid) = 32 AND stored_oid IS NOT target_oid)
              ),
+             materialized_oid BLOB GENERATED ALWAYS AS (
+                 iif(stored_oid = X'', target_oid, stored_oid)
+             ) VIRTUAL,
              materialized_proof BLOB CHECK (
                  materialized_proof IS NULL OR materialized_oid IS NOT NULL
              ),
-             dirty INTEGER GENERATED ALWAYS AS (
-                 CASE
-                   WHEN desired_oid IS NULL AND materialized_oid IS NULL THEN 0
-                   WHEN desired_oid IS NULL OR materialized_oid IS NULL THEN 1
-                   WHEN desired_oid != materialized_oid THEN 1
-                   ELSE 0
-                 END
-             ) STORED,
+             dirty INTEGER GENERATED ALWAYS AS (desired_oid IS NOT materialized_oid) STORED,
              CHECK ((desired_oid IS NULL) = (desired_shard_id IS NULL))
-         ) WITHOUT ROWID;
+         ) WITHOUT ROWID;",
+    )
+    .state_context("creating repository state")
+}
 
-         -- Content-identity catalog for each shard file currently backing
+/// SQLite evaluates every right-hand side against the original row.
+/// Expand a shared OID before retiring the desired half in any write path.
+pub(super) const RETIRE_DESIRED: &str =
+    "UPDATE state SET stored_oid = materialized_oid, target_oid = NULL, desired_shard_id = NULL
+     WHERE desired_oid IS NOT NULL";
+
+fn create_schema(conn: &Connection) -> Result<()> {
+    create_state(conn)?;
+    conn.execute_batch(
+        "-- Content-identity catalog for each shard file currently backing
          -- `gat.lock` (`shard_id` is `\"gat.lock\"` for the flat case, or a
          -- shard's path relative to the repo root when sharded). Used to
          -- decide whether a shard needs reparsing at all: an unchanged
@@ -248,13 +259,12 @@ impl BulkImport {
                 .state_context("deferring the shard index during import")?;
         }
         if self == Self::Replace {
-            tx.execute_batch(
+            tx.execute_batch(&format!(
                 "DROP INDEX state_desired_path;
                  DROP INDEX state_dirty_path;
                  DELETE FROM state WHERE materialized_oid IS NULL;
-                 UPDATE state SET desired_oid = NULL, desired_shard_id = NULL
-                 WHERE desired_oid IS NOT NULL;",
-            )
+                 {RETIRE_DESIRED};",
+            ))
             .state_context("retiring the previous desired state")?;
         }
         import()?;
@@ -274,52 +284,59 @@ fn install_indexes(conn: &Connection) -> Result<()> {
     .state_context("indexing active paths and content IDs")
 }
 
-/// Version 2 stores share the same path keys and proof encoding. Keep
-/// their data and checkpoints when updating derived lookup structures.
-fn upgrade_metadata(conn: &Connection) -> Result<()> {
-    // Older writers can recreate individual indexes on an existing store.
-    // Only take a write lock if this store needs an upgrade.
-    let indexes_current: bool = conn.query_row(
-        "SELECT count(*) FILTER (WHERE partial AND name IN (
-                    'state_desired_path', 'state_by_oid_prefix',
-                    'state_by_desired_shard', 'state_dirty_path')) = 4
-            AND count(*) FILTER (WHERE name IN (
-                    'state_by_desired_oid', 'state_by_path_spelling',
-                    'state_missing_spelling_key')) = 0
-         FROM pragma_index_list('state')",
-        [],
-        |row| row.get(0),
-    )?;
-    if indexes_current
-        && conn.column_exists(None, "reconciliation_meta", "pending_recovery")?
-        && conn.column_exists(None, "reconciliation_meta", "pending_replacements")?
-        && !conn.column_exists(None, "reconciliation_meta", "duplicate_summary")?
-    {
-        return Ok(());
-    }
+/// Rows per insert during an upgrade. Each batch frees its source pages
+/// for the next one without committing a partially migrated database.
+const MIGRATION_ROWS: u16 = 32_768;
 
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Drop the large indexes first. Adding the checked column before
-    // retiring them increases peak memory on large version 2 stores.
+fn compact_v2_rows(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    // All other invalid OIDs fail the new table's constraints. An empty
+    // v2 OID must never acquire the meaning "matches the desired file".
+    if tx
+        .prepare("SELECT 1 FROM state WHERE materialized_oid = X'' LIMIT 1")?
+        .exists([])?
+    {
+        return Err(StateStoreError::InvalidRow {
+            detail: "empty materialized OID in version 2 state".to_owned(),
+        });
+    }
+    // Free index pages before copying the table. Dropping the indexes
+    // also makes retiring each old range a single primary-key walk.
     tx.execute_batch(
         "DROP INDEX IF EXISTS state_by_desired_oid;
          DROP INDEX IF EXISTS state_by_path_spelling;
-         DROP INDEX IF EXISTS state_missing_spelling_key;",
+         DROP INDEX IF EXISTS state_missing_spelling_key;
+         DROP INDEX IF EXISTS state_by_desired_shard;
+         DROP INDEX IF EXISTS state_by_oid_prefix;
+         DROP INDEX IF EXISTS state_desired_path;
+         DROP INDEX IF EXISTS state_dirty_path;
+         ALTER TABLE state RENAME TO state_v2;",
+    )
+    .state_context("retiring version 2 state indexes")?;
+    create_state(tx)?;
+    let mut copy = tx.prepare(
+        "INSERT INTO state(path, target_oid, desired_shard_id, stored_oid, materialized_proof)
+         SELECT path, desired_oid, desired_shard_id,
+                iif(materialized_oid = desired_oid, X'', materialized_oid), materialized_proof
+         FROM state_v2 ORDER BY path LIMIT ?1",
     )?;
-    // The previous index has the same name but also stores the flat sentinel.
-    let full_shard_index = tx
-        .prepare(
-            "SELECT 1 FROM pragma_index_list('state')
-             WHERE name = 'state_by_desired_shard' AND NOT partial",
-        )?
-        .exists([])?;
-    if full_shard_index {
-        tx.execute_batch("DROP INDEX state_by_desired_shard")?;
+    let mut recycle =
+        tx.prepare("DELETE FROM state_v2 WHERE path <= (SELECT max(path) FROM state)")?;
+    while copy
+        .execute([MIGRATION_ROWS])
+        .state_context("compacting materialized state")?
+        == usize::from(MIGRATION_ROWS)
+    {
+        recycle
+            .execute([])
+            .state_context("releasing old state pages")?;
     }
-    if tx.column_exists(None, "state", "unicode_key")? {
-        tx.execute_batch("ALTER TABLE state DROP COLUMN unicode_key")?;
-    }
-    // Another opener may have changed these columns while we waited.
+    Ok(())
+}
+
+/// Keep the lock catalog, fingerprints and pending validation in place.
+fn upgrade_v2(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    compact_v2_rows(tx)?;
+    tx.execute_batch("DROP TABLE state_v2")?;
     if tx.column_exists(None, "reconciliation_meta", "duplicate_summary")? {
         tx.execute_batch("ALTER TABLE reconciliation_meta DROP COLUMN duplicate_summary")?;
     }
@@ -332,9 +349,7 @@ fn upgrade_metadata(conn: &Connection) -> Result<()> {
     if !tx.column_exists(None, "reconciliation_meta", "pending_replacements")? {
         tx.execute_batch("ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB")?;
     }
-    install_indexes(&tx)?;
-    tx.commit()
-        .state_context("committing state metadata upgrade")
+    install_indexes(tx)
 }
 
 /// Read `PRAGMA user_version`: `0` for a database file whose schema has
@@ -344,36 +359,57 @@ pub(super) fn schema_version(conn: &Connection) -> Result<i64> {
         .state_context("reading materialized-state schema version")
 }
 
-/// Initialize a version-`0` database in place; reject any other version
-/// that is not exactly [`SCHEMA_VERSION`] rather than migrating,
-/// discarding, rebuilding, or silently reinterpreting it.
+/// Publish the entire schema and version in one durable commit. Another
+/// opener can finish an upgrade while this connection waits for the writer.
 pub(super) fn check_schema_version(conn: &Connection, db_path: &Path) -> Result<()> {
+    let unsupported = |found| StateStoreError::UnsupportedSchemaVersion {
+        path: db_path.to_path_buf(),
+        found,
+        expected: SCHEMA_VERSION,
+    };
     match schema_version(conn)? {
-        0 => {
-            set_journal_mode_wal(conn, db_path)?;
-            // Publish the entire schema and its version in one durable commit.
-            // WAL selection must happen before entering the transaction.
-            let tx = conn
-                .unchecked_transaction()
-                .state_context("beginning materialized-state schema initialization")?;
-            create_schema(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .state_context("stamping materialized-state schema version")?;
-            tx.commit()
-                .state_context("committing materialized-state schema initialization")
-        }
-        SCHEMA_VERSION => upgrade_metadata(conn),
-        found => Err(StateStoreError::UnsupportedSchemaVersion {
-            path: db_path.to_path_buf(),
-            found,
-            expected: SCHEMA_VERSION,
-        }),
+        SCHEMA_VERSION => return Ok(()),
+        0 => set_journal_mode_wal(conn, db_path)?,
+        LEGACY_VERSION => {}
+        found => return Err(unsupported(found)),
     }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .state_context("beginning state schema update")?;
+    match schema_version(&tx)? {
+        0 => create_schema(&tx)?,
+        LEGACY_VERSION => upgrade_v2(&tx)?,
+        SCHEMA_VERSION => return Ok(()),
+        found => return Err(unsupported(found)),
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .state_context("stamping materialized-state schema version")?;
+    tx.commit().state_context("committing state schema update")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{PendingRecovery, StateStore};
+
+    fn legacy_store(repo: &crate::RepositoryLayout) -> StateStore {
+        let store = StateStore::open(repo).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE state;
+                 CREATE TABLE state (
+                     path TEXT PRIMARY KEY, desired_oid BLOB, desired_shard_id TEXT,
+                     materialized_oid BLOB, materialized_proof BLOB,
+                     dirty INTEGER AS (desired_oid IS NOT materialized_oid) STORED
+                 ) WITHOUT ROWID;
+                 CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
+                 CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
+                 CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        store
+    }
 
     #[test]
     fn a_fresh_import_builds_indexes_in_key_order_and_rolls_them_back_with_the_data() {
@@ -387,7 +423,7 @@ mod tests {
             )
             .unwrap()
         };
-        let row = "INSERT INTO state(path, desired_oid, desired_shard_id)
+        let row = "INSERT INTO state(path, target_oid, desired_shard_id)
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Fresh));
@@ -420,15 +456,14 @@ mod tests {
         let tx = conn.transaction().unwrap();
         tx.execute_batch(
             "WITH RECURSIVE items(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM items WHERE n < 8192)
-             INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
-             SELECT printf('file-%05d', n), zeroblob(32), 'gat.lock', zeroblob(32) FROM items;",
+             INSERT INTO state(path, target_oid, desired_shard_id, stored_oid)
+             SELECT printf('file-%05d', n), zeroblob(32), 'gat.lock', X'' FROM items;",
         )
         .unwrap();
         assert_eq!(BulkImport::plan(&tx, 8191).unwrap(), None);
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Replace));
-        tx.execute_batch(
-            "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL WHERE path <= 'file-04096'",
-        ).unwrap();
+        tx.execute_batch(&format!("{RETIRE_DESIRED} AND path <= 'file-04096'"))
+            .unwrap();
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
     }
 
@@ -446,15 +481,16 @@ mod tests {
             .unwrap()
         };
         conn.execute_batch(
-            "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
-             VALUES ('file', zeroblob(32), 'gat.lock', zeroblob(32))",
+            "INSERT INTO state(path, target_oid, desired_shard_id, stored_oid)
+             VALUES ('file', zeroblob(32), 'gat.lock', X'')",
         )
         .unwrap();
         assert_eq!(indexed(), 0);
         for shard in [Some("gat.lock/ab.tsv"), None, Some("gat.lock")] {
             conn.execute(
                 "UPDATE state SET desired_shard_id = ?1,
-                 desired_oid = CASE WHEN ?1 IS NOT NULL THEN materialized_oid END",
+                 stored_oid = iif(?1 IS NULL, materialized_oid, X''),
+                 target_oid = CASE WHEN ?1 IS NOT NULL THEN materialized_oid END",
                 [shard],
             )
             .unwrap();
@@ -464,18 +500,13 @@ mod tests {
 
     #[test]
     fn upgrading_preserves_interrupted_validation_and_indexes_existing_rows() {
-        use crate::state::{PendingRecovery, StateStore};
-
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
-        let store = StateStore::open(&repo).unwrap();
+        let store = legacy_store(&repo);
         store
             .conn
             .execute_batch(
-                "DROP INDEX state_by_desired_shard;
-                 CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
-                 DROP INDEX state_by_oid_prefix;
-                 ALTER TABLE reconciliation_meta ADD COLUMN duplicate_summary BLOB;
+                "ALTER TABLE reconciliation_meta ADD COLUMN duplicate_summary BLOB;
                  ALTER TABLE reconciliation_meta DROP COLUMN pending_replacements;
                  UPDATE reconciliation_meta SET pending_recovery = 2, duplicate_summary = zeroblob(2080);
                  INSERT INTO state(path, desired_oid, desired_shard_id)
@@ -517,15 +548,16 @@ mod tests {
 
     #[test]
     fn a_legacy_store_gains_a_recovery_checkpoint_only_on_writable_open() {
-        use crate::state::{PendingRecovery, StateStore};
-
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
-        let mut store = StateStore::open(&repo).unwrap();
+        let mut store = legacy_store(&repo);
         store.set_validation_required(true).unwrap();
         store
             .conn
-            .execute_batch("ALTER TABLE reconciliation_meta DROP COLUMN pending_recovery")
+            .execute_batch(
+                "ALTER TABLE reconciliation_meta DROP COLUMN pending_recovery;
+                 ALTER TABLE reconciliation_meta DROP COLUMN pending_replacements",
+            )
             .unwrap();
         drop(store);
 
@@ -560,11 +592,11 @@ mod tests {
     }
 
     #[test]
-    fn old_lookup_indexes_are_retired_without_rebuilding_the_checkout() {
+    fn upgrading_replaces_old_lookup_indexes_and_preserves_materialized_proofs() {
         for (path_index, with_spelling_keys) in [(true, false), (true, true), (false, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
-            let store = crate::StateStore::open(&repo).unwrap();
+            let store = legacy_store(&repo);
             store.conn.execute_batch(
                 "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid, materialized_proof)
                     VALUES('café', zeroblob(32), 'gat.lock', zeroblob(32), zeroblob(21));",
@@ -619,11 +651,115 @@ mod tests {
                     "state_dirty_path"
                 ]
             );
-            assert!(conn.prepare(
-                "SELECT 1 FROM state WHERE path = 'café' AND desired_oid = materialized_oid
-                 AND desired_shard_id = 'gat.lock' AND materialized_proof = zeroblob(21) AND dirty = 0",
-            ).unwrap().exists([]).unwrap());
+            assert!(
+                conn.prepare(
+                    "SELECT 1 FROM state WHERE path = 'café' AND desired_oid = materialized_oid
+                 AND desired_shard_id = 'gat.lock' AND materialized_proof = zeroblob(21)
+                 AND stored_oid = X'' AND dirty = 0",
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+            );
         }
+    }
+
+    #[test]
+    fn a_failed_upgrade_preserves_the_legacy_snapshot_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let old = legacy_store(&repo);
+        old.conn.execute_batch(
+            "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid, materialized_proof)
+             VALUES ('current', zeroblob(32), 'gat.lock', zeroblob(32), NULL),
+                    ('changed', cast(hex(zeroblob(16)) AS BLOB), 'gat.lock', zeroblob(32), X'12'),
+                    ('added', zeroblob(32), 'gat.lock', NULL, NULL),
+                    ('retired', NULL, NULL, zeroblob(32), X'34');
+             CREATE TABLE state_by_oid_prefix (sentinel TEXT);",
+        ).unwrap();
+        old.set_pending_recovery(PendingRecovery::Cache).unwrap();
+        let rows = |store: &StateStore| {
+            use rusqlite::types::Value;
+            type Row = (String, Value, Value, Value, Value, bool);
+            let mut query = store.conn.prepare(
+                "SELECT path, desired_oid, desired_shard_id, materialized_oid, materialized_proof, dirty
+                 FROM state ORDER BY path",
+            ).unwrap();
+            query
+                .query_map([], |row| Row::try_from(row))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let original = rows(&old);
+        // The name collision fails the last index build after the old
+        // table has been dropped. The entire transaction must roll back.
+        assert!(StateStore::open(&repo).is_err());
+        assert_eq!(schema_version(&old.conn).unwrap(), LEGACY_VERSION);
+        assert_eq!(rows(&old), original);
+        old.conn
+            .execute_batch("DROP TABLE state_by_oid_prefix")
+            .unwrap();
+        old.pin_snapshot().unwrap();
+        let current = StateStore::open_for_cache_repair(&repo).unwrap().unwrap();
+        assert_eq!(schema_version(&current.conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(current.pending_recovery(), PendingRecovery::Cache);
+        assert_eq!(rows(&current), original);
+        assert_eq!(schema_version(&old.conn).unwrap(), LEGACY_VERSION);
+        assert_eq!(rows(&old), original);
+        old.release_snapshot().unwrap();
+        assert_eq!(rows(&old), original);
+        for sql in [
+            "UPDATE state SET materialized_oid = NULL WHERE path = 'current'",
+            "UPDATE state SET desired_oid = zeroblob(32) WHERE path = 'changed'",
+        ] {
+            assert!(old.conn.execute(sql, []).is_err());
+        }
+    }
+
+    #[test]
+    fn multi_batch_upgrade_preserves_every_row_and_compacts_only_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let old = legacy_store(&repo);
+        let count = u32::from(MIGRATION_ROWS) * 2 + 1;
+        old.conn.execute(
+            "WITH RECURSIVE items(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM items WHERE n < ?1)
+             INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
+             SELECT printf('p%05d', n), zeroblob(32), 'gat.lock',
+                    CASE WHEN n % 2 = 0 THEN zeroblob(32) ELSE cast(hex(zeroblob(16)) AS BLOB) END
+             FROM items",
+            [count],
+        ).unwrap();
+        drop(old);
+        let upgraded = StateStore::open(&repo).unwrap();
+        let actual: (u32, u32, u32) = upgraded
+            .conn
+            .query_row(
+                "SELECT count(*), sum(stored_oid = X''), sum(dirty) FROM state",
+                [],
+                |row| row.try_into(),
+            )
+            .unwrap();
+        assert_eq!(actual, (count, count / 2, count.div_ceil(2)));
+    }
+
+    #[test]
+    fn an_empty_legacy_identity_cannot_become_a_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let old = legacy_store(&repo);
+        old.conn
+            .execute_batch(
+                "INSERT INTO state(path, desired_oid, desired_shard_id, materialized_oid)
+             VALUES ('broken', zeroblob(32), 'gat.lock', X'')",
+            )
+            .unwrap();
+        assert!(matches!(
+            StateStore::open(&repo),
+            Err(StateStoreError::InvalidRow { .. })
+        ));
+        assert_eq!(schema_version(&old.conn).unwrap(), LEGACY_VERSION);
     }
 
     #[test]
@@ -690,13 +826,16 @@ mod tests {
     fn state_rejects_invalid_oid_types_widths_and_unpaired_columns() {
         let conn = database();
         for sql in [
-            "INSERT INTO state(path, desired_oid, desired_shard_id) VALUES('a', zeroblob(31), 'gat.lock')",
-            "INSERT INTO state(path, desired_oid, desired_shard_id) VALUES('a', zeroblob(33), 'gat.lock')",
-            "INSERT INTO state(path, desired_oid, desired_shard_id) VALUES('a', '01234567890123456789012345678901', 'gat.lock')",
-            "INSERT INTO state(path, materialized_oid) VALUES('a', zeroblob(31))",
-            "INSERT INTO state(path, materialized_oid) VALUES('a', zeroblob(33))",
-            "INSERT INTO state(path, materialized_oid) VALUES('a', '01234567890123456789012345678901')",
-            "INSERT INTO state(path, desired_oid) VALUES('a', zeroblob(32))",
+            "INSERT INTO state(path, target_oid, desired_shard_id) VALUES('a', zeroblob(31), 'gat.lock')",
+            "INSERT INTO state(path, target_oid, desired_shard_id) VALUES('a', zeroblob(33), 'gat.lock')",
+            "INSERT INTO state(path, target_oid, desired_shard_id) VALUES('a', '01234567890123456789012345678901', 'gat.lock')",
+            "INSERT INTO state(path, stored_oid) VALUES('a', zeroblob(31))",
+            "INSERT INTO state(path, stored_oid) VALUES('a', zeroblob(33))",
+            "INSERT INTO state(path, stored_oid) VALUES('a', X'')",
+            "INSERT INTO state(path, target_oid, desired_shard_id, stored_oid) VALUES('a', zeroblob(32), 'gat.lock', zeroblob(32))",
+            "INSERT INTO state(path, target_oid, desired_shard_id, stored_oid) VALUES('a', zeroblob(32), 'gat.lock', '')",
+            "INSERT INTO state(path, stored_oid) VALUES('a', '01234567890123456789012345678901')",
+            "INSERT INTO state(path, target_oid) VALUES('a', zeroblob(32))",
             "INSERT INTO state(path, desired_shard_id) VALUES('a', 'gat.lock')",
             "INSERT INTO state(path, materialized_proof) VALUES('a', zeroblob(25))",
         ] {
@@ -707,24 +846,22 @@ mod tests {
     #[test]
     fn state_allows_valid_partial_states_and_atomic_clearing() {
         let conn = database();
-        conn.execute_batch("INSERT INTO state(path, desired_oid, desired_shard_id) VALUES('a', zeroblob(32), 'gat.lock');
-            INSERT INTO state(path, materialized_oid) VALUES('b', zeroblob(32));
-            UPDATE state SET materialized_oid = zeroblob(32), materialized_proof = zeroblob(25) WHERE path = 'a';").unwrap();
+        conn.execute_batch("INSERT INTO state(path, target_oid, desired_shard_id) VALUES('a', zeroblob(32), 'gat.lock');
+            INSERT INTO state(path, stored_oid) VALUES('b', zeroblob(32));
+            UPDATE state SET stored_oid = X'', materialized_proof = zeroblob(25) WHERE path = 'a';").unwrap();
         let dirty: i64 = conn
             .query_row("SELECT dirty FROM state WHERE path = 'a'", [], |row| {
                 row.get(0)
             })
             .unwrap();
         assert_eq!(dirty, 0);
+        rejects_check(&conn, "UPDATE state SET target_oid = NULL WHERE path = 'a'");
         rejects_check(
             &conn,
-            "UPDATE state SET desired_oid = NULL WHERE path = 'a'",
+            "UPDATE state SET target_oid = NULL, desired_shard_id = NULL WHERE path = 'a'",
         );
-        rejects_check(
-            &conn,
-            "UPDATE state SET materialized_oid = NULL WHERE path = 'a'",
-        );
-        conn.execute_batch("UPDATE state SET desired_oid = NULL, desired_shard_id = NULL, materialized_oid = NULL, materialized_proof = NULL WHERE path = 'a';").unwrap();
+        rejects_check(&conn, "UPDATE state SET stored_oid = NULL WHERE path = 'a'");
+        conn.execute_batch("UPDATE state SET target_oid = NULL, desired_shard_id = NULL, stored_oid = NULL, materialized_proof = NULL WHERE path = 'a';").unwrap();
     }
 
     #[test]

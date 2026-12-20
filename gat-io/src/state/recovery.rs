@@ -35,15 +35,17 @@ impl PendingRecovery {
         }
     }
 
-    pub(super) fn load(conn: &Connection) -> Result<(bool, Self)> {
-        // A preview can precede the first writable open of a legacy store.
-        let query = if !conn.column_exists(None, "reconciliation_meta", "pending_recovery")? {
+    pub(super) fn load(conn: &Connection, version: i64) -> Result<(bool, Self)> {
+        // Only a preview can precede the first writable open of a v2 store.
+        let legacy = version == super::schema::LEGACY_VERSION;
+        let has = |column| conn.column_exists(None, "reconciliation_meta", column);
+        let query = if legacy && !has("pending_recovery")? {
             "SELECT validation_required, 0, NULL FROM reconciliation_meta WHERE id = 1"
-        } else if conn.column_exists(None, "reconciliation_meta", "pending_replacements")? {
+        } else if legacy && !has("pending_replacements")? {
+            "SELECT validation_required, pending_recovery, NULL FROM reconciliation_meta WHERE id = 1"
+        } else {
             "SELECT validation_required, pending_recovery, pending_replacements
              FROM reconciliation_meta WHERE id = 1"
-        } else {
-            "SELECT validation_required, pending_recovery, NULL FROM reconciliation_meta WHERE id = 1"
         };
         let (required, pending, targets): (bool, i64, Option<Vec<u8>>) = conn
             .query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))

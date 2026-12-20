@@ -131,6 +131,14 @@ local bookkeeping stay out of Git.
     Gat records what it last put in the working tree. Sync compares this record
     with the current lock and files on disk to plan changes.
 
+    The first command that opens a version 2 state database for writing upgrades
+    it to version 3. Matching entries now store one content ID. Large upgrades
+    can take extra time and temporary disk space. Gat reuses freed pages for
+    later changes, so the file may keep its original size.
+
+    The upgrade leaves `gat.lock` and cached objects unchanged. Use a
+    version of Gat that supports state version 3 for this checkout afterward.
+
     For maintenance and recovery, see the experimental
     [gat system](/commands/system) commands.
   </Accordion>

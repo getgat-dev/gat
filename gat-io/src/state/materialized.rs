@@ -80,13 +80,13 @@ fn bulk_upsert_materialized<T>(
         let sql = format!(
             "INSERT INTO state (
                  path,
-                 materialized_oid,
+                 stored_oid,
                  materialized_proof
              ) VALUES {placeholders}
              ON CONFLICT(path) DO UPDATE SET
-                 materialized_oid = excluded.materialized_oid,
+                 stored_oid = iif(state.desired_oid = excluded.stored_oid, X'', excluded.stored_oid),
                  materialized_proof = excluded.materialized_proof
-             WHERE state.materialized_oid IS NOT excluded.materialized_oid
+             WHERE state.materialized_oid IS NOT excluded.stored_oid
                 OR state.materialized_proof IS NOT excluded.materialized_proof"
         );
         // Borrow paths and OIDs; only encoded proofs need temporary storage.
@@ -169,7 +169,7 @@ fn clear_materialized_exact_tx<'path>(
         tx,
         paths,
         "DELETE FROM state WHERE path = ?1 AND desired_oid IS NULL",
-        "UPDATE state SET materialized_oid = NULL, materialized_proof = NULL
+        "UPDATE state SET stored_oid = NULL, materialized_proof = NULL
          WHERE path = ?1 AND materialized_oid IS NOT NULL",
     )
 }
@@ -190,7 +190,7 @@ fn clear_materialized_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) 
     .state_context("pruning emptied state rows")?;
     tx.execute(
         "UPDATE state
-         SET materialized_oid = NULL,
+         SET stored_oid = NULL,
              materialized_proof = NULL
          WHERE materialized_oid IS NOT NULL
            AND (path = ?1 OR (path >= ?2 AND path < ?3))",
@@ -566,7 +566,8 @@ impl StateStore {
                     // have been materialized in this very transaction.
                     let mut transfer = tx.prepare_cached(
                         "UPDATE state AS dest SET
-                            materialized_oid = (SELECT materialized_oid FROM state WHERE path = ?1)
+                            stored_oid = (SELECT iif(materialized_oid = dest.desired_oid, X'', materialized_oid)
+                                          FROM state WHERE path = ?1)
                          WHERE dest.path = ?2 AND dest.materialized_oid IS NULL",
                     )?;
                     let mut retired = Vec::with_capacity(run.len());

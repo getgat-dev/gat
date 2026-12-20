@@ -1163,16 +1163,17 @@ mod tests {
         let conn = &store.conn;
         conn.execute_batch(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
-             INSERT INTO state(path, desired_oid, desired_shard_id)
+             INSERT INTO state(path, target_oid, desired_shard_id)
              SELECT printf('file-%05d', i), zeroblob(32), 'gat.lock' FROM n",
         )
         .unwrap();
         let mut retired = conn.prepare(RETIRED).unwrap();
         assert!(!retired.exists([""]).unwrap());
         conn.execute_batch(
-            "UPDATE state SET desired_oid = NULL, desired_shard_id = NULL, materialized_oid = zeroblob(32)
+            "UPDATE state SET target_oid = NULL, desired_shard_id = NULL, stored_oid = zeroblob(32)
              WHERE path = 'file-08192'",
-        ).unwrap();
+        )
+        .unwrap();
         let path: String = retired.query_row([""], |row| row.get(0)).unwrap();
         assert_eq!(path, "file-08192");
         assert_eq!(retired.get_status(Sort), 0);

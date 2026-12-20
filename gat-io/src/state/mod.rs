@@ -20,39 +20,18 @@
 //!
 //! ## Schema and versioning
 //!
-//! ```sql
-//! CREATE TABLE state (
-//!     path              TEXT PRIMARY KEY,
+//! Each row contains the desired and last materialized identities for
+//! one path. `target_oid` holds the desired OID. `stored_oid` holds the
+//! previous 32-byte OID, an empty blob when the two identities agree,
+//! or NULL for an unmaterialized path. The virtual `desired_oid` and
+//! `materialized_oid` columns expose full identities to readers.
+//! Changing or retiring a desired OID must preserve the previous identity.
+//! `dirty` is generated from the two logical identities using SQLite's
+//! null-safe `IS NOT`. Removing the last half prunes the row.
 //!
-//!     desired_oid       BLOB,
-//!     desired_shard_id  TEXT,
-//!
-//!     materialized_oid   BLOB,
-//!     materialized_proof BLOB,
-//!
-//!     dirty INTEGER GENERATED ALWAYS AS (
-//!         CASE
-//!           WHEN desired_oid IS NULL AND materialized_oid IS NULL THEN 0
-//!           WHEN desired_oid IS NULL OR materialized_oid IS NULL THEN 1
-//!           WHEN desired_oid != materialized_oid THEN 1
-//!           ELSE 0
-//!         END
-//!     ) STORED
-//! ) WITHOUT ROWID;
-//! ```
-//!
-//! One row per path, not three independently synchronized tables: a
-//! path's desired half (mirrored from `gat.lock` by
-//! [`StateStore::refresh_desired_state`]) and materialized half (the
-//! ownership ledger `gat add`/`mv`/`rm --cached`/sync all write through)
-//! live in the same row, and `dirty` is a `GENERATED ALWAYS ... STORED`
-//! column recomputed by `SQLite` itself whenever either half changes.
-//! There is no separate `dirty` table that anything could forget to
-//! update or have to rebuild from scratch -- `SELECT ... WHERE dirty = 1`
-//! (backed by the partial index below) is correct by construction, not by
-//! a periodic full re-derivation. A row whose desired and materialized
-//! halves are *both* `NULL` carries no information and is deleted rather
-//! than kept around as a permanent tombstone.
+//! The first writable open upgrades a version 2 table and all its indexes
+//! in a single transaction. Read-only opens keep using the logical columns
+//! in the original file and leave the upgrade to a writer.
 //!
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
@@ -703,7 +682,7 @@ impl StateStore {
         })?;
         configure(&conn)?;
         check_schema_version(&conn, db_path)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, SCHEMA_VERSION)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -852,9 +831,13 @@ impl StateStore {
             });
         }
         configure(&conn)?;
-        match schema_version(&conn)? {
+        let version = match schema_version(&conn)? {
             0 => return Ok(None),
-            SCHEMA_VERSION => {}
+            schema::LEGACY_VERSION if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) => {
+                check_schema_version(&conn, &db_path)?;
+                SCHEMA_VERSION
+            }
+            version @ (schema::LEGACY_VERSION | SCHEMA_VERSION) => version,
             found => {
                 return Err(StateStoreError::UnsupportedSchemaVersion {
                     path: db_path,
@@ -862,12 +845,12 @@ impl StateStore {
                     expected: SCHEMA_VERSION,
                 });
             }
-        }
-        Self::from_connection(conn).map(Some)
+        };
+        Self::from_connection(conn, version).map(Some)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self> {
-        let (validation_required, pending) = PendingRecovery::load(&conn)?;
+    fn from_connection(conn: Connection, version: i64) -> Result<Self> {
+        let (validation_required, pending) = PendingRecovery::load(&conn, version)?;
         Ok(Self {
             conn,
             validation_required,
@@ -2331,12 +2314,9 @@ mod tests {
         assert_eq!(loaded, vec![entry("a.bin", 1, 0)]);
     }
 
-    /// Any version other than `0` (uninitialized) and `SCHEMA_VERSION`
-    /// fails closed on both the writable and the read-only open, rather
-    /// than being migrated, discarded and rebuilt, or treated as empty.
     #[test]
     fn unsupported_schema_versions_fail_closed() {
-        for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, -1] {
+        for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, 1, -1] {
             let tmp = git_repo();
             let repo = Repo::at(tmp.path().to_path_buf());
             StateStore::open(&repo)
@@ -2412,7 +2392,7 @@ mod tests {
         blocker
             .execute_batch(
                 "BEGIN IMMEDIATE; \
-                 INSERT INTO state (path, materialized_oid, materialized_proof) \
+                 INSERT INTO state (path, stored_oid, materialized_proof) \
                  VALUES ('x', zeroblob(32), NULL);",
             )
             .unwrap();
@@ -2531,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_reflects_a_size_or_oid_mismatch_but_not_shard_id_alone() {
+    fn a_reshard_or_new_desired_oid_preserves_the_previous_checkout() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -2592,6 +2572,17 @@ mod tests {
             )
             .unwrap();
         assert!(store.has_dirty().unwrap());
+        assert_eq!(
+            store.load_all().unwrap().entries.as_slice(),
+            std::slice::from_ref(&e)
+        );
+
+        // A reverted lock can share storage again even without a proof.
+        store
+            .upsert_desired_for_test(std::slice::from_ref(&e), LockShardLevels::FLAT)
+            .unwrap();
+        assert!(!store.has_dirty().unwrap());
+        assert_eq!(store.load_all().unwrap().entries, [e]);
     }
 
     #[test]

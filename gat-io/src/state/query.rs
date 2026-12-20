@@ -1258,7 +1258,7 @@ pub mod test_support {
             .expect("allow deliberate state corruption in fixture");
         connection
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES (?1, ?2)",
+                "INSERT INTO state(path, stored_oid) VALUES (?1, ?2)",
                 rusqlite::params![gat_path, oid],
             )
             .expect("insert raw materialized row");
@@ -1275,7 +1275,7 @@ pub mod test_support {
             .expect("allow deliberate state corruption in fixture");
         connection
             .execute(
-                "UPDATE state SET materialized_oid = ?1 WHERE path = ?2",
+                "UPDATE state SET stored_oid = ?1 WHERE path = ?2",
                 rusqlite::params![oid, gat_path],
             )
             .expect("replace raw materialized oid");
@@ -1503,9 +1503,9 @@ mod tests {
     fn walk_seeks_past_a_skipped_subtree_and_materialized_only_rows() {
         let (_tmp, store) = store_with(&["a", "data", "data0", "z"]);
         store.conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-            INSERT INTO state(path, desired_oid, desired_shard_id) SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;
+            INSERT INTO state(path, target_oid, desired_shard_id) SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;
             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-            INSERT INTO state(path, materialized_oid) SELECT printf('old/%05d', i), zeroblob(32) FROM n;").unwrap();
+            INSERT INTO state(path, stored_oid) SELECT printf('old/%05d', i), zeroblob(32) FROM n;").unwrap();
 
         let before = test_support::snapshot();
         let visited = walk_skipping(&store, &["data"]);
@@ -1561,12 +1561,12 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "INSERT INTO state(path, materialized_oid) VALUES ('cat/gone', zeroblob(32));
+                "INSERT INTO state(path, stored_oid) VALUES ('cat/gone', zeroblob(32));
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<2048)
-             INSERT INTO state(path, desired_oid, desired_shard_id)
+             INSERT INTO state(path, target_oid, desired_shard_id)
              SELECT printf('data/%05d', i), zeroblob(32), printf('%02x', i % 256) FROM n;
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<39999)
-             INSERT INTO state(path, materialized_oid)
+             INSERT INTO state(path, stored_oid)
              SELECT printf('data/old-%05d', i), zeroblob(32) FROM n;",
             )
             .unwrap();
@@ -1622,7 +1622,7 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-             INSERT INTO state(path, desired_oid, desired_shard_id)
+             INSERT INTO state(path, target_oid, desired_shard_id)
              SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;",
             )
             .unwrap();
@@ -1631,7 +1631,7 @@ mod tests {
         store
             .conn
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES ('outside', zeroblob(32))",
+                "INSERT INTO state(path, stored_oid) VALUES ('outside', zeroblob(32))",
                 [],
             )
             .unwrap();
@@ -1665,7 +1665,7 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-             INSERT INTO state(path, materialized_oid)
+             INSERT INTO state(path, stored_oid)
              SELECT printf('data/a%05d', i), zeroblob(32) FROM n UNION ALL
              SELECT printf('data/z%05d', i), zeroblob(32) FROM n;",
             )
@@ -1701,9 +1701,9 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4095)
-             INSERT INTO state(path, desired_oid, desired_shard_id)
+             INSERT INTO state(path, target_oid, desired_shard_id)
              SELECT printf('data/%05d', i), zeroblob(32), 'gat.lock' FROM n;
-             INSERT INTO state(path, materialized_oid) VALUES ('data/00000.old', zeroblob(32));",
+             INSERT INTO state(path, stored_oid) VALUES ('data/00000.old', zeroblob(32));",
             )
             .unwrap();
         let selection = gp("data");
@@ -1712,7 +1712,7 @@ mod tests {
                 store
                     .conn
                     .execute_batch(
-                        "UPDATE state SET materialized_oid=desired_oid, desired_oid=NULL,
+                        "UPDATE state SET stored_oid=desired_oid, target_oid=NULL,
                      desired_shard_id=NULL WHERE path >= 'data/00001' AND path < 'data/01024';",
                     )
                     .unwrap();
@@ -1733,10 +1733,10 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-             INSERT INTO state(path, materialized_oid)
+             INSERT INTO state(path, stored_oid)
              SELECT printf('data/%05d', i), zeroblob(32) FROM n;
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-             INSERT INTO state(path, desired_oid, desired_shard_id)
+             INSERT INTO state(path, target_oid, desired_shard_id)
              SELECT printf('elsewhere/%05d', i), zeroblob(32), 'gat.lock' FROM n;",
             )
             .unwrap();
@@ -1762,7 +1762,7 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
-                 INSERT INTO state(path, materialized_oid)
+                 INSERT INTO state(path, stored_oid)
                  SELECT printf('data/b%05d', i), zeroblob(32) FROM n;",
             )
             .unwrap();
@@ -1965,7 +1965,7 @@ mod tests {
                 store
                     .conn
                     .execute(
-                        "INSERT INTO state(path, materialized_oid) VALUES ('old', zeroblob(32))",
+                        "INSERT INTO state(path, stored_oid) VALUES ('old', zeroblob(32))",
                         [],
                     )
                     .unwrap();
@@ -2514,7 +2514,7 @@ mod tests {
     fn only_a_bounded_set_of_retirements_can_use_the_primary_scan() {
         let (_tmp, store) = store_with(&["cat", "data/z"]);
         let insert = "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
-                      INSERT INTO state(path, materialized_oid)
+                      INSERT INTO state(path, stored_oid)
                       SELECT printf('data/old-%05d', i), zeroblob(32) FROM n";
         store
             .conn
@@ -2525,7 +2525,7 @@ mod tests {
         store
             .conn
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES('more',zeroblob(32))",
+                "INSERT INTO state(path, stored_oid) VALUES('more',zeroblob(32))",
                 [],
             )
             .unwrap();
@@ -2564,10 +2564,10 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<2047)
-                 INSERT INTO state(path, desired_oid, desired_shard_id)
+                 INSERT INTO state(path, target_oid, desired_shard_id)
                  SELECT printf('file/%04d', i), zeroblob(32), 'gat.lock' FROM n;
                  WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<8191)
-                 INSERT INTO state(path, materialized_oid)
+                 INSERT INTO state(path, stored_oid)
                  SELECT printf('old/%04d', i), zeroblob(32) FROM n;",
             )
             .unwrap();
@@ -2577,7 +2577,7 @@ mod tests {
         store
             .conn
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES ('file/0000.old', zeroblob(32))",
+                "INSERT INTO state(path, stored_oid) VALUES ('file/0000.old', zeroblob(32))",
                 [],
             )
             .unwrap();
@@ -2706,7 +2706,7 @@ mod tests {
             .conn
             .execute_batch(
                 "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
-             INSERT INTO state(path, materialized_oid)
+             INSERT INTO state(path, stored_oid)
              SELECT printf('old-%05d', i), zeroblob(32) FROM n",
             )
             .unwrap();
