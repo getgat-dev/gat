@@ -311,6 +311,7 @@ impl WorktreeCheckout<'_> {
             // A trusted checkout skips validation. A missing file has
             // no physical owner to transfer, even under another spelling.
             if guard.is_none()
+                && spellings.needs_owner_scan()
                 && matches!(entry_kind(&old)?, EntryKind::Missing | EntryKind::Directory)
             {
                 return Ok(Retirement::Retired(None));

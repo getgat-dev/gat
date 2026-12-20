@@ -323,6 +323,12 @@ impl<'a> CheckoutSpellings<'a> {
         })
     }
 
+    /// Once the lookup exists an absent leaf is cheaper to discover
+    /// through the ordinary unlink than through a separate stat.
+    pub(crate) fn needs_owner_scan(&self) -> bool {
+        self.desired.get().is_none()
+    }
+
     /// The desired names that might take over a retiring file. Include
     /// clean owners outside the selection too. A scoped sync may have
     /// already published one. Only retain names that match a retirement.
