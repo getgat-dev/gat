@@ -228,6 +228,10 @@ impl<'a> CheckoutSpellings<'a> {
         self
     }
 
+    pub(crate) fn selected(&self, path: &str) -> bool {
+        self.selection.is_none_or(|scope| scope.matches_str(path))
+    }
+
     /// The spelling cursor may predate a commit. Consult the writer for
     /// newly placed siblings and files settled by a previous scoped sync.
     pub(crate) fn owns_child(
@@ -241,7 +245,7 @@ impl<'a> CheckoutSpellings<'a> {
                 "SELECT 1 FROM state WHERE path >= ?1 AND path < ?2 AND desired_oid IS NOT NULL LIMIT 1",
             )?.exists(super::descendant_range(path))?);
         }
-        if self.selection.is_some_and(|scope| !scope.matches_str(path)) {
+        if !self.selected(path) {
             return Ok(false);
         }
         Ok(committed
@@ -332,7 +336,7 @@ impl<'a> CheckoutSpellings<'a> {
     /// The desired names that might take over a retiring file. Include
     /// clean owners outside the selection too. A scoped sync may have
     /// already published one. Only retain names that match a retirement.
-    pub fn desired(&self, path: &GatPath) -> Result<Vec<GatPath>> {
+    pub(crate) fn desired(&self, path: &GatPath) -> Result<Vec<GatPath>> {
         let retired = self.retired()?;
         if retired.is_empty() {
             return Ok(Vec::new());
@@ -346,9 +350,13 @@ impl<'a> CheckoutSpellings<'a> {
     /// Prior identities whose former names have left the lock. An exact
     /// hit can be a handoff already committed by an earlier window.
     pub fn previous(&self, path: &GatPath) -> Result<Vec<MaterializedRow>> {
-        let candidates = self.retired()?.candidates(path)?;
+        let candidates = self.retiring_candidates(path)?;
         self.store
             .materialized_rows_for(candidates.iter().chain([path]))
+    }
+
+    pub(crate) fn retiring_candidates(&self, path: &GatPath) -> Result<Vec<GatPath>> {
+        self.retired()?.candidates(path)
     }
 
     /// Once the ledger has identified a possible handoff, the physical
@@ -433,28 +441,26 @@ impl<'a> CheckoutSpellings<'a> {
     }
 
     /// Retire the former owners of newly claimed files atomically with
-    /// publication. A failed physical check leaves the batch unchanged.
+    /// publication. Return the number of selected removals added to the
+    /// batch. A failed physical check leaves the batch unchanged.
     pub fn retire_aliases<E>(
         &self,
         changes: &mut Vec<StateMutation>,
         mut adopt: impl FnMut(&GatPath, &GatPath) -> std::result::Result<bool, E>,
-    ) -> std::result::Result<(), E>
+    ) -> std::result::Result<usize, E>
     where
         E: From<StateStoreError>,
     {
         let mut claims = changes
             .iter()
-            .filter_map(|op| match &op.0 {
-                StateMutationKind::Upsert(row) => Some(row.path()),
-                _ => None,
-            })
+            .filter_map(StateMutation::claimed_path)
             .peekable();
         if claims.peek().is_none() {
-            return Ok(());
+            return Ok(0);
         }
         let candidates = self.retired()?;
         if candidates.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let retired: HashMap<_, _> = changes
             .iter()
@@ -469,6 +475,7 @@ impl<'a> CheckoutSpellings<'a> {
             })
             .collect();
         let mut owners = Vec::new();
+        let mut count = 0;
         for path in claims {
             for old in candidates.candidates(path)? {
                 // A logical transfer preserves a possible local edit. Only
@@ -478,12 +485,13 @@ impl<'a> CheckoutSpellings<'a> {
                     continue;
                 }
                 if adopt(path, &old)? && placement.is_none() {
+                    count += usize::from(self.selected(old.as_str()));
                     owners.push(StateMutation::remove_exact(old));
                 }
             }
         }
         changes.extend(owners);
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -559,14 +567,23 @@ mod tests {
             claim(note.clone()),
         ];
         let names = CheckoutSpellings::new(&store, None);
-        names
+        let counted = names
             .retire_aliases(&mut changes, |new, prior| -> Result<_> {
                 assert_eq!(new, &note.path);
                 assert_eq!(prior, &old[1].path);
                 Ok(true)
             })
             .unwrap();
+        assert_eq!(counted, 1);
         assert_eq!(changes.len(), 4);
+        let selection = scoped(&note.path);
+        let limited = CheckoutSpellings::new(&store, None).in_selection(&selection);
+        let mut selected = vec![claim(note)];
+        let counted = limited
+            .retire_aliases(&mut selected, |_, _| -> Result<_> { Ok(true) })
+            .unwrap();
+        assert_eq!(counted, 0);
+        assert_eq!(selected.len(), 2, "retire the alias outside the count");
         let redundant = |_: &GatPath, _: &GatPath| -> Result<bool> {
             panic!("both old names are already retired")
         };

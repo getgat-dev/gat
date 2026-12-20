@@ -242,6 +242,33 @@ impl WorktreeCheckout<'_> {
         Ok(self.alias(&selected, other)?.is_some())
     }
 
+    /// The selected owner will either claim the entry or leave it in
+    /// place for a retry. Other owners still require explicit retirement.
+    pub fn has_selected_owner(&mut self, path: &GatPath) -> Result<bool, WorktreeMutationError> {
+        if let Some(spellings) = self.spellings {
+            for name in spellings.desired(path)? {
+                if spellings.selected(name.as_str()) && self.same_entry(path, &name)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Count the former spellings this claim would retire, leaving the
+    /// working tree and ledger intact.
+    pub fn preview_retirements(&mut self, path: &GatPath) -> Result<usize, WorktreeMutationError> {
+        let mut count = 0;
+        if let Some(spellings) = self.spellings {
+            for name in spellings.retiring_candidates(path)? {
+                if spellings.selected(name.as_str()) && self.same_entry(path, &name)? {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     /// Adopt an existing entry under the spelling recorded by the lock.
     /// A later directory walk (for example, add) must find that same name.
     pub fn adopt_alias(

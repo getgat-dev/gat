@@ -308,6 +308,15 @@ enum StateMutationKind {
 }
 
 impl StateMutation {
+    /// Only a new materialization claims the physical entry at a path.
+    #[must_use]
+    pub const fn claimed_path(&self) -> Option<&GatPath> {
+        match &self.0 {
+            StateMutationKind::Upsert(row) => Some(row.path()),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn upsert(row: MaterializedRow) -> Self {
         Self(StateMutationKind::Upsert(row))
     }
@@ -324,7 +333,7 @@ impl StateMutation {
     /// Transfer the last managed identity to another spelling of the same
     /// file. Only validation at the destination can certify its current stat.
     #[must_use]
-    pub const fn transfer_ownership(old: GatPath, new: GatPath) -> Self {
+    pub(crate) const fn transfer_ownership(old: GatPath, new: GatPath) -> Self {
         Self(StateMutationKind::Rename {
             old,
             new,

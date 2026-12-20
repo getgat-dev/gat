@@ -485,38 +485,6 @@ impl MergeRow<'_> {
         }
     }
 
-    /// The two spellings can arrive in either order and in separate
-    /// windows. Only a mismatch can need the other name's identity.
-    fn recognize_alias(
-        &self,
-        checkout: &mut gat_io::WorktreeCheckout<'_>,
-        view: &Checkout<'_>,
-        cache: &CacheClient,
-        file: &mut WorktreeFileStatus,
-    ) -> Result<Option<SyncAction>> {
-        match self {
-            Self::Desired { entry, prior: None } => {
-                for prior in view.spellings.previous(&entry.path)? {
-                    if file.recognize_prior(checkout, cache, &entry.path, &prior)? {
-                        break;
-                    }
-                }
-            }
-            Self::Removed(prior) => {
-                for name in view.spellings.desired(prior.path())? {
-                    if view.selection.matches(&name) && checkout.same_entry(prior.path(), &name)? {
-                        return Ok(Some(SyncAction::TransferEdited {
-                            old: prior.path().clone(),
-                            new: name,
-                        }));
-                    }
-                }
-            }
-            Self::Desired { prior: Some(_), .. } => {}
-        }
-        Ok(None)
-    }
-
     fn classify(
         self,
         checkout: &mut gat_io::WorktreeCheckout<'_>,
@@ -524,17 +492,16 @@ impl MergeRow<'_> {
         buffer: &mut MergeBuffer<'_>,
         recovered: &HashSet<Oid>,
     ) -> Result<()> {
-        if file.kind() == FileStatus::Differs
-            && let Some(view) = buffer.checkout
-            && let Some(action) =
-                self.recognize_alias(checkout, view, buffer.validation.cache(), &mut file)?
-        {
-            return buffer.push_ready(action);
-        }
         let force = buffer.target.force;
         let (entry, prior) = match self {
             Self::Desired { entry, prior } => (entry, prior),
             Self::Removed(prior) => {
+                // Both spellings refer to one occupied entry. Let the desired
+                // path decide in either merge order. Only adoption retires the
+                // old name, so a conflict leaves it available for a retry.
+                if file.kind() != FileStatus::Absent && checkout.has_selected_owner(prior.path())? {
+                    return buffer.target.unchanged(None);
+                }
                 let action = retirement(prior.into_entry().path, &file, force);
                 if let SyncAction::Remove { path, .. } = &action
                     && let Some(retirements) = &mut buffer.retirements
@@ -544,6 +511,16 @@ impl MergeRow<'_> {
                 return buffer.push_ready(action);
             }
         };
+        if prior.is_none()
+            && file.kind() == FileStatus::Differs
+            && let Some(view) = buffer.checkout
+        {
+            for old in view.spellings.previous(&entry.path)? {
+                if file.recognize_prior(checkout, buffer.validation.cache(), &entry.path, &old)? {
+                    break;
+                }
+            }
+        }
         let credited = file.kind() == FileStatus::Matches;
         let intent = MaterializationIntent::observed(
             file,
@@ -677,6 +654,9 @@ pub(super) fn plan_with_force(
     let policy = crate::ReconciliationPolicy::from(validation)
         .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
     let desired_lock = gat_io::LockStore::load_repository(repo.layout())?;
+    let checkout = store
+        .as_ref()
+        .map(|store| Checkout::with_lock(store, selection, Some(&desired_lock)));
     let cache_root = repo.resolved_cache_root()?;
     let cache = cache_root.open_client();
     let mut sink = CollectPlanSink::default();
@@ -684,7 +664,7 @@ pub(super) fn plan_with_force(
         repo,
         &cache,
         DesiredSource::Lock {
-            store: store.as_ref(),
+            checkout: checkout.as_ref(),
             lock: &desired_lock,
         },
         selection,
@@ -741,7 +721,11 @@ impl<'a> Checkout<'a> {
         Self::with_lock(store, selection, None)
     }
 
-    fn with_lock(store: &'a StateStore, selection: &'a Selection, lock: Option<&'a Lock>) -> Self {
+    pub(super) fn with_lock(
+        store: &'a StateStore,
+        selection: &'a Selection,
+        lock: Option<&'a Lock>,
+    ) -> Self {
         Self {
             store,
             spellings: gat_io::CheckoutSpellings::new(store, lock).in_selection(selection),
@@ -755,7 +739,7 @@ pub(super) enum DesiredSource<'a> {
     /// Use a freshly loaded lock when the desired mirror may be stale or absent.
     Lock {
         lock: &'a Lock,
-        store: Option<&'a StateStore>,
+        checkout: Option<&'a Checkout<'a>>,
     },
     /// Stream desired and materialized rows from an already refreshed store.
     Store(&'a Checkout<'a>),
@@ -793,13 +777,9 @@ pub(super) fn plan_into_sink(
     merge_window: NonZeroUsize,
     sink: &mut PlanTarget<'_>,
 ) -> Result<HashSet<Oid>> {
-    let preview;
     let checkout = match desired {
         DesiredSource::Store(checkout) => Some(checkout),
-        DesiredSource::Lock { lock, store } => {
-            preview = store.map(|store| Checkout::with_lock(store, selection, Some(lock)));
-            preview.as_ref()
-        }
+        DesiredSource::Lock { checkout, .. } => checkout,
     };
     let mut buffer = MergeBuffer::checkout(cache, merge_window, sink, policy, checkout)?;
     buffer.retirements = Some(Retirements::default());
@@ -810,7 +790,8 @@ pub(super) fn plan_into_sink(
                 Ok(cursor.read(limit, |row| rows.push(row.into()))?)
             })
         }
-        DesiredSource::Lock { lock, store } => {
+        DesiredSource::Lock { lock, checkout } => {
+            let store = checkout.map(|view| view.store);
             if policy.validation() == Validation::Validate {
                 buffer.preview = Some(PreviewRecovery {
                     sources: gat_io::RecoverySources::from_lock(
@@ -850,12 +831,11 @@ pub(super) fn plan_paths_into_sink(
     cache: &CacheClient,
     checkout: &Checkout<'_>,
     paths: super::follow_up::RetryPaths<'_>,
-    opts: &super::SyncOptions,
+    policy: crate::ReconciliationPolicy,
     merge_window: NonZeroUsize,
     sink: &mut PlanTarget<'_>,
 ) -> Result<()> {
     let store = checkout.store;
-    let policy = opts.policy.for_ledger(store.validation_required());
     let mut buffer = MergeBuffer::checkout(cache, merge_window, sink, policy, Some(checkout))?;
     paths.for_each_window(merge_window, |window| {
         debug_assert!(window.is_sorted_by(|a, b| a < b));

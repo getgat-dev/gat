@@ -214,9 +214,6 @@ enum SyncAction {
     /// the working tree is never touched, so a file created after planning
     /// survives. Counted as removed.
     Forget(GatPath),
-    /// The edited file still has a desired name. Move its managed identity
-    /// there without touching the file or blessing the edit.
-    TransferEdited { old: GatPath, new: GatPath },
     /// A decision sync reports instead of changing the path.
     Unresolved(Unresolved),
 }
@@ -259,9 +256,7 @@ impl SyncAction {
     const fn path(&self) -> &GatPath {
         match self {
             Self::Publish(publication) => publication.path(),
-            Self::Remove { path, .. }
-            | Self::Forget(path)
-            | Self::TransferEdited { old: path, .. } => path,
+            Self::Remove { path, .. } | Self::Forget(path) => path,
             Self::Unresolved(unresolved) => unresolved.path(),
         }
     }
@@ -723,7 +718,15 @@ fn plan_dry_run(
     set_phase(progress, ProgressActivity::ValidatingWorkingTree);
     // Tally while streaming: collecting a plan would retain one action per
     // selected path (every path under `--rematerialize`) just to count it.
+    let checkout = store
+        .as_ref()
+        .map(|store| plan::Checkout::with_lock(store, &opts.selection, Some(&desired_lock)));
     let mut sink = execute::DryRunPlanSink::new(repo);
+    if policy.validation() == Validation::Validate
+        && let Some(view) = &checkout
+    {
+        sink = sink.with_spellings(&view.spellings);
+    }
     session
         .cache_session_mut()
         .sync_scoped_cache(cache_root, |cache| {
@@ -731,7 +734,7 @@ fn plan_dry_run(
                 repo,
                 cache,
                 plan::DesiredSource::Lock {
-                    store: store.as_ref(),
+                    checkout: checkout.as_ref(),
                     lock: &desired_lock,
                 },
                 &opts.selection,
@@ -805,6 +808,7 @@ fn execute_mutating_sync(
         execute_plan(
             operation,
             &checkout,
+            policy.validation(),
             opts.force,
             outcome,
             counting,
@@ -825,6 +829,7 @@ fn execute_mutating_sync(
         let resolved = execute_plan(
             operation,
             &checkout,
+            policy.validation(),
             opts.force,
             outcome,
             counting,
@@ -870,6 +875,7 @@ fn execute_mutating_sync(
 fn execute_plan<T>(
     operation: &mut crate::Operation<'_>,
     checkout: &plan::Checkout<'_>,
+    validation: Validation,
     force: bool,
     outcome: &mut SyncOutcome,
     progress: Option<SyncProgress<'_>>,
@@ -889,6 +895,7 @@ fn execute_plan<T>(
                 &mut write_store,
                 outcome,
             )
+            .with_validation(validation)
             .run(|sink| {
                 produce(
                     cache,
