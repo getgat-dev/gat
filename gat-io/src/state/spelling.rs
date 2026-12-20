@@ -654,6 +654,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_trusted_removals_never_build_the_spelling_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let client = layout.resolve_cache_root(None).open_client();
+        let store = StateStore::open(&layout).unwrap();
+        let names = CheckoutSpellings::new(&store, None);
+        let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
+        std::fs::create_dir(temp.path().join("existing")).unwrap();
+        for name in ["missing/file", "file", "existing/file", "existing"] {
+            let path = GatPath::parse_canonical(name).unwrap();
+            assert!(matches!(
+                checkout.retire(&client, &path, None).unwrap(),
+                crate::WorktreeRetirement::Retired(None)
+            ));
+        }
+        assert!(names.retired.get().is_none());
+        assert!(names.desired.get().is_none());
+    }
+
+    #[test]
     fn only_owners_outside_the_pending_batch_need_physical_checks() {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_owned());

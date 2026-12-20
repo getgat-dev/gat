@@ -89,7 +89,7 @@ fn guarded_retirement_leaves_an_already_vacated_leaf_alone() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, &[], Some(guard))
+                .retire(&client, &entry.path, Some(guard))
                 .unwrap(),
             gat_io::WorktreeRetirement::Retired(None)
         ));
@@ -178,7 +178,7 @@ fn retirement_checks_the_exact_link_target_again_before_unlinking() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, &[], Some(status.guard()))
+                .retire(&client, &entry.path, Some(status.guard()))
                 .unwrap(),
             gat_io::WorktreeRetirement::Changed
         ));

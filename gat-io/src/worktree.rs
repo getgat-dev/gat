@@ -301,17 +301,25 @@ impl WorktreeCheckout<'_> {
         &mut self,
         cache: &crate::CacheClient,
         path: &GatPath,
-        spellings: &[GatPath],
         guard: Option<WorktreeGuard>,
     ) -> Result<Retirement, WorktreeMutationError> {
         let Some(old) = removal_destination(self.root, path)? else {
             return Ok(Retirement::Retired(None));
         };
         let mut alias = None;
-        for spelling in spellings {
-            if let Some(new) = self.alias(&old, spelling)? {
-                alias = Some((spelling, new));
-                break;
+        if let Some(spellings) = self.spellings {
+            // A trusted checkout skips validation. A missing file has
+            // no physical owner to transfer, even under another spelling.
+            if guard.is_none()
+                && matches!(entry_kind(&old)?, EntryKind::Missing | EntryKind::Directory)
+            {
+                return Ok(Retirement::Retired(None));
+            }
+            for spelling in spellings.desired(path)? {
+                if let Some(new) = self.alias(&old, &spelling)? {
+                    alias = Some((spelling, new));
+                    break;
+                }
             }
         }
         if guard.is_some_and(|guard| !guard.matches(&old, cache.objects_dir())) {
@@ -321,7 +329,7 @@ impl WorktreeCheckout<'_> {
             return Ok(if let Some((spelling, _)) = alias {
                 Retirement::Renamed(crate::StateMutation::transfer_ownership(
                     path.clone(),
-                    spelling.clone(),
+                    spelling,
                 ))
             } else if matches!(entry_kind(&old)?, EntryKind::Missing | EntryKind::Directory) {
                 Retirement::Retired(None)
@@ -333,7 +341,7 @@ impl WorktreeCheckout<'_> {
             self.rename_alias(&old, &new, path)?;
             return Ok(Retirement::Renamed(crate::StateMutation::renamed(
                 path.clone(),
-                spelling.clone(),
+                spelling,
             )));
         }
         #[cfg(unix)]
@@ -967,6 +975,8 @@ pub enum WorktreeMutationError {
     Cancelled,
     #[error(transparent)]
     Path(#[from] WorktreePathError),
+    #[error(transparent)]
+    State(#[from] crate::StateStoreError),
     #[error(transparent)]
     Cache(#[from] CacheError),
     #[error(transparent)]

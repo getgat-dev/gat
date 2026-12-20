@@ -452,9 +452,8 @@ impl ExecutePlanSink<'_> {
                 ),
             },
             SyncAction::Remove { path, guard } => {
-                let spellings = self.spellings.desired(&path)?;
                 // Trusted checkouts do not run the planner's worktree probes.
-                let retirement = match self.checkout.retire(self.cache, &path, &spellings, guard) {
+                let retirement = match self.checkout.retire(self.cache, &path, guard) {
                     Err(error)
                         if self.worktree.stale_descendant(
                             &error,

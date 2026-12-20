@@ -49,7 +49,7 @@ pub struct WorktreeCheckout<'root> {
     // A directory may have children in several validation or commit
     // windows. Conflicting requests for its spelling block the rename.
     parents: BTreeMap<PathBuf, Option<PathBuf>>,
-    spellings: Option<&'root crate::CheckoutSpellings<'root>>,
+    pub(super) spellings: Option<&'root crate::CheckoutSpellings<'root>>,
     #[cfg(unix)]
     links: Vec<DirectoryLinks>,
     #[cfg(all(unix, test))]
@@ -585,23 +585,40 @@ mod tests {
             }
             fs::hard_link(&seed, new).unwrap();
         }
-        let mut checkout = layout.worktree_client().checkout();
+        let entry = |path: &Path| Entry {
+            path: GatPath::parse_canonical(leaf(path)).unwrap(),
+            oid: replacement.oid,
+        };
+        let mut store = crate::StateStore::open(&layout).unwrap();
+        store
+            .upsert_rows(
+                &pairs
+                    .each_ref()
+                    .map(|(old, _)| crate::MaterializedRow::from_entry(entry(old), None)),
+            )
+            .unwrap();
+        store
+            .upsert_desired_for_test(
+                &pairs.each_ref().map(|(_, new)| entry(new)),
+                crate::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+        let names = crate::CheckoutSpellings::new(&store, None);
+        let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
         for (old, new) in pairs {
-            let old = GatPath::parse_canonical(leaf(&old)).unwrap();
-            let entry = Entry {
-                path: GatPath::parse_canonical(leaf(&new)).unwrap(),
-                oid: replacement.oid,
-            };
-            let retired = checkout
-                .retire(&client, &old, std::slice::from_ref(&entry.path), None)
-                .unwrap();
+            let retired = checkout.retire(&client, &entry(&old).path, None).unwrap();
             assert!(matches!(
                 retired,
                 super::super::Retirement::Retired(Some(_))
             ));
             assert_eq!(fs::read(&new).unwrap(), b"tracked");
             let published = checkout
-                .materialize(&client, &entry, &MaterializationMode::Hardlink.into(), None)
+                .materialize(
+                    &client,
+                    &entry(&new),
+                    &MaterializationMode::Hardlink.into(),
+                    None,
+                )
                 .unwrap();
             assert!(matches!(
                 published,

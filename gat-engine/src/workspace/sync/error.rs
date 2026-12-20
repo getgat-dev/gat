@@ -264,6 +264,7 @@ fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
             let (kind, path) = classify_worktree_path(source);
             SyncErrorKind::WorktreePath { kind, path }
         }
+        WorktreeMutationError::State(source) => SyncErrorKind::State(classify_state(source)),
         WorktreeMutationError::Cache(source) => SyncErrorKind::Cache(classify_cache(source)),
         WorktreeMutationError::FileState(source) => {
             SyncErrorKind::FileState(classify_file_state(source))
