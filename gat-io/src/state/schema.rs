@@ -215,11 +215,14 @@ pub(super) enum BulkImport {
 }
 
 impl BulkImport {
-    pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
-        if !tx
+    pub(super) fn is_empty(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+        Ok(!tx
             .prepare_cached("SELECT 1 FROM state LIMIT 1")?
-            .exists([])?
-        {
+            .exists([])?)
+    }
+
+    pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
+        if Self::is_empty(tx)? {
             return Ok(Some(Self::Fresh));
         }
 
@@ -244,17 +247,17 @@ impl BulkImport {
 
     /// The caller's transaction owns both DDL and data. A failed write
     /// rolls back the original rows and indexes together.
-    pub(super) fn run(
+    pub(super) fn run<T>(
         self,
         tx: &rusqlite::Transaction<'_>,
-        shards: usize,
-        import: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        multiple_shards: bool,
+        import: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         tx.execute_batch("DROP INDEX state_by_oid_prefix")
             .state_context("deferring the content index during import")?;
         // A single shard already arrives in (shard, path) order. For a
         // flat lock its index stays empty, saving an extra full table scan.
-        if self == Self::Replace || shards > 1 {
+        if self == Self::Replace || multiple_shards {
             tx.execute_batch("DROP INDEX state_by_desired_shard")
                 .state_context("deferring the shard index during import")?;
         }
@@ -267,8 +270,9 @@ impl BulkImport {
             ))
             .state_context("retiring the previous desired state")?;
         }
-        import()?;
-        install_indexes(tx)
+        let result = import()?;
+        install_indexes(tx)?;
+        Ok(result)
     }
 }
 
@@ -427,7 +431,7 @@ mod tests {
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Fresh));
-        let failure = BulkImport::Fresh.run(&tx, 2, || {
+        let failure = BulkImport::Fresh.run(&tx, true, || {
             assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
             tx.execute_batch(row)?;
@@ -439,7 +443,7 @@ mod tests {
 
         let tx = conn.transaction().unwrap();
         BulkImport::Fresh
-            .run(&tx, 1, || {
+            .run(&tx, false, || {
                 assert_eq!(indexes(&tx), 3);
                 tx.execute_batch(row)?;
                 Ok(())

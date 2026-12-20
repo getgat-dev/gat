@@ -1068,16 +1068,18 @@ mod tests {
 
     #[test]
     fn failed_add_rolls_back_both_halves_before_publishing_the_lock() {
-        for target in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+        let flat = LockShardLevels::FLAT;
+        let sharded = LockShardLevels::new(1).unwrap();
+        for (target, fresh) in [(flat, false), (sharded, false), (sharded, true)] {
             let (_temp, layout) = layout();
-            let original = Lock {
-                entries: vec![Entry {
+            let mut original = Lock::default();
+            if !fresh {
+                original.entries.push(Entry {
                     path: gp("old"),
                     oid: oid('a'),
-                }],
-            };
-            StateStore::publish_repository_for_test(&layout, &original, LockShardLevels::FLAT)
-                .unwrap();
+                });
+                StateStore::publish_repository_for_test(&layout, &original, flat).unwrap();
+            }
             let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
             let entries = || {
                 (0..8200)
@@ -1105,7 +1107,11 @@ mod tests {
             assert!(session.publish_upserts(entries()).is_err());
             assert_eq!(session.store.load_desired_as_lock().unwrap(), original);
             assert!(session.store.load_all().unwrap().entries.is_empty());
-            assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), original);
+            if fresh {
+                assert!(!LockStore::repository_lock_present(&layout).unwrap());
+            } else {
+                assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), original);
+            }
 
             session
                 .store
@@ -1115,7 +1121,7 @@ mod tests {
             session.publish_upserts(entries()).unwrap();
             assert_eq!(session.store.load_all().unwrap().entries.len(), 8200);
             let lock = LockStore::load_all(layout.root_path()).unwrap();
-            assert_eq!(lock.entries.len(), 8201);
+            assert_eq!(lock.entries.len(), 8200 + original.entries.len());
             let desired = session.store.load_desired_as_lock().unwrap();
             assert!(desired.entries.iter().eq(lock.ordered_entries().rows()));
         }

@@ -1,6 +1,6 @@
 use super::query::DesiredQuery;
 use super::reconciliation::{apply_shard_catalog_tx, shard_identities_for_tx};
-use super::schema::RETIRE_DESIRED;
+use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
     StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw, decode_shard_id,
@@ -301,6 +301,21 @@ impl DesiredStateWrite<'_> {
     /// both halves together, so no transient dirty path or duplicate OID
     /// enters the indexes. An unchanged path keeps its canonical shard.
     pub(super) fn stage_add(
+        &self,
+        entries: &[super::repository::PreparedMaterialization],
+        levels: crate::lock::LockShardLevels,
+    ) -> Result<std::collections::BTreeSet<LockShardId>> {
+        let write = || self.upsert_prepared(entries, levels);
+        // An add can be scoped. Only an empty ledger makes it a complete
+        // import, and small batches are cheaper with the indexes in place.
+        if entries.len() > sql_chunk_size(4) && BulkImport::is_empty(&self.tx)? {
+            BulkImport::Fresh.run(&self.tx, !levels.is_flat(), write)
+        } else {
+            write()
+        }
+    }
+
+    fn upsert_prepared(
         &self,
         entries: &[super::repository::PreparedMaterialization],
         levels: crate::lock::LockShardLevels,
