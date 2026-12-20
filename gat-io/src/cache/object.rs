@@ -913,6 +913,40 @@ impl LocalPublication {
     }
 }
 
+/// Keep receipts for every successful worker and delay only objects
+/// that could make a sibling's stale proof usable. A coordinator can
+/// drain several groups before recording their proofs in a single write.
+#[derive(Default)]
+pub(crate) struct LocalPublications {
+    published: Vec<CachePublication>,
+    pending: Vec<(usize, FinalizedObject)>,
+}
+
+impl LocalPublications {
+    pub(crate) fn push(&mut self, index: usize, publication: Option<LocalPublication>) {
+        match publication {
+            Some(LocalPublication::Published(receipt)) => self.published.push(receipt),
+            Some(LocalPublication::AfterValidation(object)) => self.pending.push((index, object)),
+            None => {}
+        }
+    }
+
+    /// The caller has made invalidations and any required checkpoint
+    /// durable. A failure at one input must not lose other receipts.
+    pub(crate) fn publish_pending(&mut self, mut failed: impl FnMut(usize, CacheError)) {
+        for (index, object) in self.pending.drain(..) {
+            match object.publish_local() {
+                Ok(receipt) => self.published.push(receipt),
+                Err(error) => failed(index, error),
+            }
+        }
+    }
+
+    pub(crate) fn into_receipts(self) -> Vec<CachePublication> {
+        self.published
+    }
+}
+
 /// All filesystem work except the atomic rename is complete. A batch can
 /// safely discard this object if it cannot retire a conflicting proof.
 pub(crate) struct FinalizedObject {

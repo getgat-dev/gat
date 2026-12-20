@@ -8,7 +8,7 @@ use super::{
     managed_link_matches, resolve_worktree_path,
 };
 use crate::cache::client::{CacheReuse, RecoveryHistory, ReuseChecks, VerificationGeneration};
-use crate::cache::object::{self, CacheProbe, CheckedIngest, FinalizedObject, LocalPublication};
+use crate::cache::object::{self, CacheProbe, CheckedIngest, LocalPublication, LocalPublications};
 use crate::cache::{CacheClient, CachePresence, CachePublication, CacheWriter, ObjectVerification};
 use crate::file_state::{
     CoherentObservation, StatCheck, StatProof, check_stat, coherent_observation,
@@ -478,19 +478,11 @@ pub struct WorktreeBatch {
 /// coordinator once all contradictions in this window are durable.
 #[derive(Default)]
 struct WindowPublications {
-    published: Vec<CachePublication>,
-    shared: Vec<(usize, FinalizedObject)>,
+    objects: LocalPublications,
     disproved: Vec<MaterializedRow>,
 }
 
 impl WindowPublications {
-    fn push(&mut self, index: usize, publication: LocalPublication) {
-        match publication {
-            LocalPublication::Published(receipt) => self.published.push(receipt),
-            LocalPublication::AfterValidation(object) => self.shared.push((index, object)),
-        }
-    }
-
     fn finish(
         mut self,
         root: &Path,
@@ -504,15 +496,12 @@ impl WindowPublications {
             super::DisprovedStats::commit(&layout, &self.disproved).err()
         };
         if state_error.is_none() {
-            for (index, object) in self.shared {
-                match object.publish_local() {
-                    Ok(receipt) => self.published.push(receipt),
-                    Err(error) => files[index] = Err(error.into()),
-                }
-            }
+            self.objects
+                .publish_pending(|index, error| files[index] = Err(error.into()));
         }
-        cache.record_publications(&self.published);
-        let recovered = self.published.iter().map(CachePublication::oid).collect();
+        let receipts = self.objects.into_receipts();
+        cache.record_publications(&receipts);
+        let recovered = receipts.iter().map(CachePublication::oid).collect();
         WorktreeBatch {
             files,
             recovered,
@@ -751,9 +740,7 @@ impl WorktreeValidation<'_> {
                     if let Some(proofs) = &mut retained {
                         checks[index].remember(proofs, &source.root, &read);
                     }
-                    if let Some(publication) = read.publication {
-                        publications.push(index, publication);
-                    }
+                    publications.objects.push(index, read.publication);
                 }
                 if mode == RecoveryMode::Publish
                     && status.kind() == WorktreeStatusKind::Matches
