@@ -212,7 +212,7 @@ impl<'a> CopyQuery<'a> {
 /// match and a selected, strictly earlier path in the pinned generation.
 pub struct EarlierCopies<'a> {
     query: CopyQuery<'a>,
-    evicted: crate::oid_filter::OidFilter<{ 4 * 1024 * 1024 }>,
+    recorded: crate::oid_filter::OidFilter<{ 4 * 1024 * 1024 }>,
 }
 
 impl<'a> EarlierCopies<'a> {
@@ -220,21 +220,19 @@ impl<'a> EarlierCopies<'a> {
     pub fn new(store: &'a StateStore, selection: &'a Selection) -> Self {
         Self {
             query: CopyQuery::new(store, selection),
-            evicted: Default::default(),
+            recorded: Default::default(),
         }
     }
 
-    /// Remember the objects leaving the exact, in-flight demand table.
-    pub fn remember<'b>(&mut self, oids: impl Iterator<Item = &'b Oid>) {
-        for oid in oids {
-            self.evicted.insert(oid);
-        }
+    /// Record an object whose earlier destinations may require an index lookup.
+    pub fn remember(&mut self, oid: &Oid) {
+        self.recorded.insert(oid);
     }
 
     /// Once the current selection has finished, a historical request
     /// can match any selected path, even one after its historical name.
     pub fn contains(&self, oid: Oid) -> Result<bool> {
-        if !self.evicted.may_contain(&oid) {
+        if !self.recorded.may_contain(&oid) {
             return Ok(false);
         }
         let mut found = false;
@@ -253,7 +251,7 @@ impl<'a> EarlierCopies<'a> {
         before: &GatPath,
         mut visit: impl FnMut(&GatPath) -> bool,
     ) -> Result<()> {
-        if !self.evicted.may_contain(&oid) {
+        if !self.recorded.may_contain(&oid) {
             return Ok(());
         }
         self.query.visit_rows(oid, None, None, |name, _| {
@@ -468,8 +466,8 @@ mod tests {
             vec![GatGlobPattern::parse("skip/**").unwrap()],
         );
         let mut earlier = EarlierCopies::new(&store, &selection);
-        earlier.remember(std::iter::once(&oid));
-        assert!(earlier.evicted.may_contain(&other));
+        earlier.remember(&oid);
+        assert!(earlier.recorded.may_contain(&other));
         let before = crate::state::test_support::snapshot().3;
         let mut found = Vec::new();
         for id in [oid, other] {

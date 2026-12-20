@@ -11,6 +11,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::LockError;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,29 +29,31 @@ pub struct SelectedObject {
 pub struct ObjectDemand<'a, K> {
     earlier: Option<gat_io::EarlierCopies<'a>>,
     first: HashMap<Oid, K>,
-    other: HashSet<(Oid, K)>,
-    objects: usize,
+    recent: HashSet<(Oid, K)>,
+    overflow_objects: usize,
 }
 
 impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
-    // Keep repeated selections local up to 3 MiB of OID payload. Beyond
-    // that, the same storage is reused and SQLite resolves older copies.
+    // Keep the first destinations stable. Clearing them all at once makes
+    // a second pass over the same IDs pay for an index seek per object.
+    // Reserve room for nearby repeats even after that table fills.
     const WINDOW: usize = 96 * 1024;
+    const FIRST_LIMIT: usize = Self::WINDOW - 4096;
 
     #[must_use]
     pub fn new(current: Option<DesiredView<'a>>, selection: &'a Selection) -> Self {
         Self {
             earlier: current.map(|view| view.earlier_copies(selection)),
             first: HashMap::new(),
-            other: HashSet::new(),
-            objects: 0,
+            recent: HashSet::new(),
+            overflow_objects: 0,
         }
     }
 
     /// The number of distinct admitted objects, independent of routing.
     #[must_use]
-    pub const fn objects(&self) -> usize {
-        self.objects
+    pub fn objects(&self) -> usize {
+        self.first.len() + self.overflow_objects
     }
 
     /// Offer an eligible path in selection order. Resolve a previous
@@ -62,27 +65,28 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
         destination: K,
         mut resolve: impl FnMut(&GatPath) -> Result<Option<K>, E>,
     ) -> Result<bool, E> {
-        if self.first.len() + self.other.len() >= Self::WINDOW
+        if self.first.len() + self.recent.len() >= Self::WINDOW
             && let Some(earlier) = &mut self.earlier
         {
-            earlier.remember(self.first.keys());
-            self.first.clear();
-            self.other.clear();
+            for (oid, _) in self.recent.drain() {
+                earlier.remember(&oid);
+            }
         }
         let oid = object.oid;
+        let retain = self.earlier.is_none() || self.first.len() < Self::FIRST_LIMIT;
         let mut new_object = match self.first.entry(oid) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
+            Entry::Vacant(slot) if retain => {
                 slot.insert(destination);
-                true
+                return Ok(true);
             }
-            std::collections::hash_map::Entry::Occupied(first) => {
-                if *first.get() == destination || !self.other.insert((oid, destination)) {
-                    return Ok(false);
-                }
-                false
-            }
+            Entry::Occupied(first) if *first.get() == destination => return Ok(false),
+            Entry::Occupied(_) => false,
+            Entry::Vacant(_) => true,
         };
-        if let Some(earlier) = &self.earlier {
+        if !self.recent.insert((oid, destination)) {
+            return Ok(false);
+        }
+        if let Some(earlier) = &mut self.earlier {
             let mut admit = Ok(true);
             earlier
                 .visit(oid, &object.representative_path, |path| {
@@ -96,8 +100,13 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
             if !admit? {
                 return Ok(false);
             }
+            // A different destination can request this object before the
+            // next eviction. Only the index can find its first route.
+            if new_object {
+                earlier.remember(&oid);
+                self.overflow_objects += 1;
+            }
         }
-        self.objects += usize::from(new_object);
         Ok(true)
     }
 }
@@ -149,9 +158,12 @@ impl ObjectDemand<'_, ()> {
     /// the current walk can still be found in the pinned selection. Retain
     /// only additional historical objects, whose names have no such index.
     pub fn request_historical(&mut self, oid: Oid) -> Result<bool, crate::RepositoryStateError> {
-        let std::collections::hash_map::Entry::Vacant(slot) = self.first.entry(oid) else {
+        let Entry::Vacant(slot) = self.first.entry(oid) else {
             return Ok(false);
         };
+        if self.recent.contains(&(oid, ())) {
+            return Ok(false);
+        }
         if let Some(earlier) = &self.earlier
             && earlier
                 .contains(oid)
@@ -160,7 +172,6 @@ impl ObjectDemand<'_, ()> {
             return Ok(false);
         }
         slot.insert(());
-        self.objects += 1;
         Ok(true)
     }
 }
@@ -285,6 +296,7 @@ impl<'a> TransferFiles<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_harness::{TestRepo, git_repo, repository};
     use gat_core::lock::{Entry, LockShardLevels};
     use gat_io::StateStore;
 
@@ -294,35 +306,46 @@ mod tests {
         Oid::from_bytes(bytes)
     }
 
+    fn ledger<const N: usize>(tmp: &TestRepo, rows: [(&str, Oid); N]) -> StateStore {
+        let repo = repository(tmp.path());
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let entries = rows.map(|(name, oid)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
+        store
+            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
+            .unwrap();
+        store
+    }
+
     // Leave room for one real request before eviction. The filler IDs
     // never recur, so only the paths under test need ledger rows.
     fn prime_window<K: Copy + Eq + std::hash::Hash>(demand: &mut ObjectDemand<'_, K>, key: K) {
         let window = ObjectDemand::<K>::WINDOW;
-        demand.first.extend((1..window).map(|id| (oid(id), key)));
-        demand.objects = window - 1;
+        let first = ObjectDemand::<K>::FIRST_LIMIT;
+        demand.first.extend((1..=first).map(|id| (oid(id), key)));
+        demand
+            .recent
+            .extend((first + 1..window).map(|id| (oid(id), key)));
+        demand.overflow_objects = demand.recent.len();
     }
 
     #[test]
     fn current_demand_is_bounded_and_rechecks_eligibility_and_routes_after_eviction() {
-        let tmp = crate::test_harness::git_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut store = StateStore::open(repo.layout()).unwrap();
-        let row = |name: &str, id| Entry {
-            path: GatPath::parse_canonical(name).unwrap(),
-            oid: oid(id),
-        };
+        let tmp = git_repo();
         let window = ObjectDemand::<u8>::WINDOW;
-        let entries = [
-            row("a/mounted", 0),
-            row("b/first", 0),
-            row("c/other", window),
-            row("d/second", 0),
-            row("e/first", 0),
-            row("f/second", 0),
-        ];
-        store
-            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
-            .unwrap();
+        let store = ledger(
+            &tmp,
+            [
+                ("a/mounted", oid(0)),
+                ("b/first", oid(0)),
+                ("c/other", oid(window)),
+                ("d/second", oid(0)),
+                ("e/first", oid(0)),
+                ("f/second", oid(0)),
+            ],
+        );
 
         let view = DesiredView::new(&store);
         let scope = Selection::root();
@@ -343,7 +366,7 @@ mod tests {
             if object.oid == oid(0) && first {
                 admitted.push(object.representative_path);
             }
-            assert!(demand.first.len() + demand.other.len() <= window);
+            assert!(demand.first.len() + demand.recent.len() <= window);
             Ok(())
         })
         .unwrap();
@@ -352,10 +375,51 @@ mod tests {
     }
 
     #[test]
+    fn first_routes_survive_eviction_and_overflow_routes_share_one_object() {
+        let tmp = git_repo();
+        let window = ObjectDemand::<u8>::WINDOW;
+        let store = ledger(
+            &tmp,
+            [
+                ("a", oid(0)),      // Last retained first route.
+                ("b", oid(0)),      // Second route fills the remaining space.
+                ("c", oid(window)), // First overflow route after eviction.
+                ("d", oid(0)),      // Still retained.
+                ("e", oid(0)),      // Second route needs the index.
+                ("f", oid(window)), // Same overflow object on another route.
+                ("g", oid(window)),
+            ],
+        );
+        let view = DesiredView::new(&store);
+        let scope = Selection::root();
+        let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, 1_u8);
+        demand.first.remove(&oid(1));
+
+        let route = |p: &GatPath| match p.as_str() {
+            "b" | "e" | "f" | "g" => 2,
+            _ => 1,
+        };
+        let mut admitted = Vec::new();
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            let path = &object.representative_path;
+            if demand.admit::<crate::RepositoryStateError>(&object, route(path), |previous| {
+                assert_ne!(path.as_str(), "d", "the first route should still be local");
+                Ok(Some(route(previous)))
+            })? {
+                admitted.push(object.representative_path);
+            }
+            assert!(demand.first.len() + demand.recent.len() <= window);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(admitted, ["a", "b", "c", "f"]);
+        assert_eq!(demand.objects(), window);
+    }
+
+    #[test]
     fn historical_fetch_recognizes_evicted_current_objects_and_unselected_copies() {
-        let tmp = crate::test_harness::git_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut store = StateStore::open(repo.layout()).unwrap();
+        let tmp = git_repo();
         let scope = Selection::from_scope_patterns(
             gat_core::lexical_path::GatSubpath::Path(GatPath::parse_canonical("data").unwrap()),
             Vec::new(),
@@ -367,18 +431,14 @@ mod tests {
             bytes[31] = 1; // Shares the prefix and all filter positions with data/a.
             bytes
         });
-        let entries = [
-            ("data/a", oid(0)),
-            ("data/b", oid(window)),
-            ("outside", historical),
-        ]
-        .map(|(name, oid)| Entry {
-            path: GatPath::parse_canonical(name).unwrap(),
-            oid,
-        });
-        store
-            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
-            .unwrap();
+        let store = ledger(
+            &tmp,
+            [
+                ("data/a", oid(0)),
+                ("data/b", oid(window)),
+                ("outside", historical),
+            ],
+        );
         let view = DesiredView::new(&store);
         let mut demand = ObjectDemand::new(Some(view), &scope);
         prime_window(&mut demand, ());
@@ -387,12 +447,12 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(demand.first.len(), 1);
-        assert!(!demand.request_historical(entries[0].oid).unwrap());
-        assert!(!demand.request_historical(entries[1].oid).unwrap());
+        assert_eq!(demand.recent.len(), 1);
+        assert!(!demand.request_historical(oid(0)).unwrap());
+        assert!(!demand.request_historical(oid(window)).unwrap());
         assert!(demand.request_historical(historical).unwrap());
         assert!(!demand.request_historical(historical).unwrap());
         assert_eq!(demand.objects(), window + 2);
-        assert_eq!(demand.first.len(), 2);
+        assert_eq!(demand.first.len(), ObjectDemand::<()>::FIRST_LIMIT + 1);
     }
 }
