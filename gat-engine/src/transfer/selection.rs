@@ -33,7 +33,9 @@ pub struct ObjectDemand<'a, K> {
 }
 
 impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
-    const WINDOW: usize = 4096;
+    // Keep repeated selections local up to 3 MiB of OID payload. Beyond
+    // that, the same storage is reused and SQLite resolves older copies.
+    const WINDOW: usize = 96 * 1024;
 
     #[must_use]
     pub fn new(current: Option<DesiredView<'a>>, selection: &'a Selection) -> Self {
@@ -286,26 +288,38 @@ mod tests {
     use gat_core::lock::{Entry, LockShardLevels};
     use gat_io::StateStore;
 
+    fn oid(n: usize) -> Oid {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+        Oid::from_bytes(bytes)
+    }
+
+    // Leave room for one real request before eviction. The filler IDs
+    // never recur, so only the paths under test need ledger rows.
+    fn prime_window<K: Copy + Eq + std::hash::Hash>(demand: &mut ObjectDemand<'_, K>, key: K) {
+        let window = ObjectDemand::<K>::WINDOW;
+        demand.first.extend((1..window).map(|id| (oid(id), key)));
+        demand.objects = window - 1;
+    }
+
     #[test]
     fn current_demand_is_bounded_and_rechecks_eligibility_and_routes_after_eviction() {
         let tmp = crate::test_harness::git_repo();
         let repo = crate::test_harness::repository(tmp.path());
         let mut store = StateStore::open(repo.layout()).unwrap();
-        let oid = |n: u32| {
-            let mut bytes = [0; 32];
-            bytes[..4].copy_from_slice(&n.to_le_bytes());
-            Oid::from_bytes(bytes)
-        };
         let row = |name: &str, id| Entry {
             path: GatPath::parse_canonical(name).unwrap(),
             oid: oid(id),
         };
-        let mut entries = vec![row("a/mounted", 0), row("b/first", 0)];
         let window = ObjectDemand::<u8>::WINDOW;
-        for i in 1..=window {
-            entries.push(row(&format!("c/{i:05}"), u32::try_from(i).unwrap()));
-        }
-        entries.extend([row("d/second", 0), row("e/first", 0), row("f/second", 0)]);
+        let entries = [
+            row("a/mounted", 0),
+            row("b/first", 0),
+            row("c/other", window),
+            row("d/second", 0),
+            row("e/first", 0),
+            row("f/second", 0),
+        ];
         store
             .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
             .unwrap();
@@ -313,6 +327,7 @@ mod tests {
         let view = DesiredView::new(&store);
         let scope = Selection::root();
         let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, 1_u8);
         let route = |path: &GatPath| match path.as_str() {
             "a/mounted" => None,
             "d/second" | "f/second" => Some(2_u8),
@@ -346,30 +361,27 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let row = |i: usize| {
-            let mut bytes = [0; 32];
-            bytes[..4].copy_from_slice(&u32::try_from(i).unwrap().to_le_bytes());
-            Entry {
-                path: GatPath::parse_canonical(&format!("data/{i:05}")).unwrap(),
-                oid: Oid::from_bytes(bytes),
-            }
-        };
         let window = ObjectDemand::<()>::WINDOW;
-        let mut entries: Vec<_> = (0..=window).map(row).collect();
         let historical = Oid::from_bytes({
             let mut bytes = [0; 32];
-            bytes[31] = 1; // Shares the prefix and all filter positions with data/00000.
+            bytes[31] = 1; // Shares the prefix and all filter positions with data/a.
             bytes
         });
-        entries.push(Entry {
-            path: GatPath::parse_canonical("outside").unwrap(),
-            oid: historical,
+        let entries = [
+            ("data/a", oid(0)),
+            ("data/b", oid(window)),
+            ("outside", historical),
+        ]
+        .map(|(name, oid)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
         });
         store
             .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
             .unwrap();
         let view = DesiredView::new(&store);
         let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, ());
         visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
             assert!(demand.request(&object)?);
             Ok(())
@@ -377,7 +389,7 @@ mod tests {
         .unwrap();
         assert_eq!(demand.first.len(), 1);
         assert!(!demand.request_historical(entries[0].oid).unwrap());
-        assert!(!demand.request_historical(entries[window].oid).unwrap());
+        assert!(!demand.request_historical(entries[1].oid).unwrap());
         assert!(demand.request_historical(historical).unwrap());
         assert!(!demand.request_historical(historical).unwrap());
         assert_eq!(demand.objects(), window + 2);
