@@ -413,17 +413,25 @@ pub(crate) enum CacheReuse {
 }
 
 impl ReuseChecks<'_> {
+    /// A new or edited file can supply a different path's object. Leave
+    /// those publications private until sibling validation is durable.
+    pub(crate) fn waits_for_validation(&self, expected: Option<Oid>, actual: Oid) -> bool {
+        self.checks.get(&actual).is_some_and(|check| {
+            (check.shared || expected != Some(actual))
+                && !matches!(check.result().state, ReuseState::Claimed)
+        })
+    }
+
     /// Elect one publisher per digest without holding a lock across I/O.
     /// If that worker fails the whole batch fails. Siblings can discard
     /// their duplicate staging files without waiting on the rename.
     pub(crate) fn prepare_once(
         &self,
-        expected: Option<Oid>,
         object: super::object::HashedObject,
-        checkpoint: bool,
+        defer: bool,
     ) -> Result<Option<LocalPublication>> {
         let oid = object.oid();
-        let defer = if let Some(check) = self.checks.get(&oid) {
+        if let Some(check) = self.checks.get(&oid) {
             // Announce the publication before the object becomes visible.
             // A sibling must never mistake it for a warm cache hit.
             let mut result = check.result();
@@ -431,8 +439,6 @@ impl ReuseChecks<'_> {
                 return Ok(None);
             }
             result.state = ReuseState::Claimed;
-            // A new or edited file can also supply another path's object.
-            check.shared || expected != Some(oid)
         } else {
             let mut other = self
                 .other_publications
@@ -441,12 +447,8 @@ impl ReuseChecks<'_> {
             if !other.insert(oid) {
                 return Ok(None);
             }
-            false
-        };
-        object
-            .finalize(self.objects_dir)?
-            .prepare(defer || checkpoint)
-            .map(Some)
+        }
+        object.finalize(self.objects_dir)?.prepare(defer).map(Some)
     }
 
     /// Only consulted for planned candidates after all workers succeeded.
@@ -528,14 +530,10 @@ impl ReuseChecks<'_> {
         Ok((false, proof))
     }
 
-    /// The caller has retired all disproved stats. Record every successful
-    /// publication, including those from a batch with a later failure. The
-    /// receipts must supersede any pre-ingestion corruption observations.
-    pub(crate) fn finish(
-        self,
-        cache: &CacheClient,
-        publications: Vec<LocalPublication>,
-    ) -> Result<()> {
+    /// One proof write for the whole add window. Receipts from every
+    /// successful publication supersede earlier corruption observations,
+    /// even if a later file or checkpoint failed.
+    pub(crate) fn finish(self, cache: &CacheClient, published: Vec<CachePublication>) {
         let mut receipts: Vec<_> = self
             .checks
             .into_values()
@@ -547,17 +545,13 @@ impl ReuseChecks<'_> {
                     .proof
             })
             .collect();
-        let observations = receipts.len();
-        let mut result = Ok(());
-        for publication in publications {
-            match publication.finish() {
-                Ok(receipt) => receipts.push(receipt),
-                Err(error) if result.is_ok() => result = Err(error),
-                Err(_) => {}
-            }
+        if receipts.is_empty() {
+            cache.record_publications(&published);
+        } else {
+            let observations = receipts.len();
+            receipts.extend(published);
+            cache.record_updates(&receipts, observations);
         }
-        cache.record_updates(&receipts, observations);
-        result
     }
 }
 

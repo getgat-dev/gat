@@ -898,13 +898,6 @@ pub(crate) enum LocalPublication {
 }
 
 impl LocalPublication {
-    pub(crate) const fn oid(&self) -> Oid {
-        match self {
-            Self::Published(receipt) => receipt.oid(),
-            Self::AfterValidation(object) => object.oid,
-        }
-    }
-
     pub(crate) fn finish(self) -> Result<CachePublication> {
         match self {
             Self::Published(receipt) => Ok(receipt),
@@ -929,6 +922,10 @@ impl LocalPublications {
             Some(LocalPublication::AfterValidation(object)) => self.pending.push((index, object)),
             None => {}
         }
+    }
+
+    pub(crate) fn pending(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.pending.iter().map(|(_, object)| object.oid)
     }
 
     /// The caller has made invalidations and any required checkpoint

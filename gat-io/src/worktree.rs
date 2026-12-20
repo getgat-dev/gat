@@ -957,14 +957,19 @@ pub(crate) fn stage_file(
     path: &GatPath,
     strategy: impl FnOnce(u64) -> Option<cache::IngestStrategy>,
     staging: cache::object::Staging,
+    admit: impl FnOnce(u64) -> bool,
 ) -> Result<
-    crate::file_state::CoherentObservation<cache::object::HashedObject>,
+    crate::file_state::CoherentObservation<Option<cache::object::HashedObject>>,
     WorktreeMutationError,
 > {
     let full = confine_read(root, path)?;
     crate::file_state::coherent_observation(&full, |before| {
+        if !admit(before.size) {
+            return Ok(None);
+        }
         writer
             .stage_file(&full, before.size, strategy(before.size), staging)
+            .map(Some)
             .map_err(WorktreeMutationError::from)
     })
 }
