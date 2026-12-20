@@ -993,7 +993,8 @@ mod tests {
         };
         let mut old = Vec::new();
         let mut current = Vec::new();
-        for i in 0..=names::MEMORY_LIMIT {
+        let last = 2 * names::MEMORY_LIMIT;
+        for i in 0..=last {
             old.push(entry(&format!("dir/{i:05}.OLD")));
             current.push(entry(&format!("dir/{i:05}.old")));
         }
@@ -1024,12 +1025,7 @@ mod tests {
             assert!(spellings.previous(&entry("added").path).unwrap().is_empty());
             assert!(matches!(spellings.retired.get(), Some(Names::Scratch(_))));
             assert!(matches!(spellings.desired.get(), Some(Names::Scratch(_))));
-            for i in [
-                0,
-                names::MEMORY_LIMIT,
-                names::MEMORY_LIMIT + 1,
-                names::MEMORY_LIMIT + 2,
-            ] {
+            for i in [0, names::MEMORY_LIMIT, last, last + 1, last + 2] {
                 let (prior, next) = (&old[i].path, &current[i].path);
                 assert_eq!(
                     spellings.desired(prior).unwrap(),

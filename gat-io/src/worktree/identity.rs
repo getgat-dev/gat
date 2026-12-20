@@ -159,7 +159,12 @@ impl<'root> WorktreeCheckout<'root> {
                 return Ok(false);
             }
         }
-        let (Some(left), Some(right)) = (entry(selected)?, entry(candidate)?) else {
+        // A folded spelling is often absent on a case-sensitive volume.
+        // Rule it out before opening the selected file again.
+        let Some(right) = entry(candidate)? else {
+            return Ok(false);
+        };
+        let Some(left) = entry(selected)? else {
             return Ok(false);
         };
         if left.kind.is_dir() || left.kind != right.kind || left.id != right.id {

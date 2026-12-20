@@ -26,6 +26,59 @@ pub(super) enum Names {
     Scratch(Box<Connection>),
 }
 
+/// Keep the first window as the index for small lookups. Once it
+/// overflows, reuse that allocation to batch the remaining inserts.
+#[derive(Default)]
+struct NameBuffer {
+    names: Vec<Name>,
+    scratch: Option<Box<Connection>>,
+}
+
+impl NameBuffer {
+    fn push(&mut self, path: GatPath) -> Result<()> {
+        if self.names.len() == MEMORY_LIMIT {
+            let db = if let Some(db) = &self.scratch {
+                db
+            } else {
+                // SQLite NOCASE folds ASCII only. Normalize Unicode in
+                // Rust for the same ordering as the in-memory lookup.
+                let db = crate::sql::scratch_database(
+                    "CREATE TABLE names (
+                        key TEXT COLLATE NOCASE, path TEXT, PRIMARY KEY (key, path)
+                     ) WITHOUT ROWID;",
+                )
+                .state_context("creating temporary checkout spelling index")?;
+                self.scratch.insert(Box::new(db))
+            };
+            Self::write(db, &self.names)?;
+            self.names.clear();
+        }
+        self.names.push((folded(path.as_str()), path));
+        Ok(())
+    }
+
+    fn write(db: &Connection, names: &[Name]) -> Result<()> {
+        // Keep the compiled statement small even at the spill boundary.
+        for chunk in names.chunks(128) {
+            let values = crate::sql::sql_placeholders("(?, ?)", chunk.len());
+            let mut insert = db.prepare_cached(&format!("INSERT INTO names VALUES {values}"))?;
+            let fields = chunk
+                .iter()
+                .flat_map(|name| [key(name).into_inner(), name.1.as_str()]);
+            insert.execute(rusqlite::params_from_iter(fields))?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Names> {
+        let Some(db) = self.scratch else {
+            return Ok(Names::sorted(self.names));
+        };
+        Self::write(&db, &self.names)?;
+        Ok(Names::Scratch(db))
+    }
+}
+
 impl Names {
     pub(super) fn single(path: &GatPath) -> Self {
         Self::Memory(vec![(folded(path.as_str()), path.clone())])
@@ -35,43 +88,9 @@ impl Names {
         matches!(self, Self::Memory(names) if names.is_empty())
     }
 
-    fn push(&mut self, path: GatPath) -> Result<()> {
-        const INSERT: &str = "INSERT INTO names VALUES (?1, ?2)";
-        let fold = folded(path.as_str());
-        if let Self::Memory(names) = self {
-            if names.len() < MEMORY_LIMIT {
-                names.push((fold, path));
-                return Ok(());
-            }
-            // NOCASE folds ASCII only. Normalize Unicode in Rust on both
-            // sides of every lookup, just as for the in-memory ordering.
-            let db = crate::sql::scratch_database(
-                "CREATE TABLE names (
-                    key TEXT COLLATE NOCASE, path TEXT, PRIMARY KEY (key, path)
-                 ) WITHOUT ROWID;",
-            )
-            .state_context("creating temporary checkout spelling index")?;
-            {
-                let mut insert = db.prepare_cached(INSERT)?;
-                for name in names {
-                    insert.execute((key(name).as_ref(), name.1.as_str()))?;
-                }
-            }
-            *self = Self::Scratch(Box::new(db));
-        }
-        if let Self::Scratch(db) = self {
-            let path = path.as_str();
-            db.prepare_cached(INSERT)?
-                .execute((fold.as_deref().unwrap_or(path), path))?;
-        }
-        Ok(())
-    }
-
-    fn sorted(mut self) -> Self {
-        if let Self::Memory(names) = &mut self {
-            names.sort_unstable_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(&b.1)));
-        }
-        self
+    fn sorted(mut names: Vec<Name>) -> Self {
+        names.sort_unstable_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(&b.1)));
+        Self::Memory(names)
     }
 
     /// The sparse-side optimization is useful only while the live
@@ -91,15 +110,12 @@ impl Names {
                 }
             }
         }
-        Some(
-            Self::Memory(
-                related
-                    .into_iter()
-                    .map(|p| (folded(p.as_str()), p.to_owned()))
-                    .collect(),
-            )
-            .sorted(),
-        )
+        Some(Self::sorted(
+            related
+                .into_iter()
+                .map(|p| (folded(p.as_str()), p.to_owned()))
+                .collect(),
+        ))
     }
 
     pub(super) fn load(
@@ -111,7 +127,7 @@ impl Names {
             .conn
             .prepare_cached(sql)
             .state_context("preparing checkout spelling lookup")?;
-        let mut names = Self::Memory(Vec::new());
+        let mut names = NameBuffer::default();
         let mut lower = String::new();
         'seek: loop {
             let mut rows = statement.query([&lower])?;
@@ -132,20 +148,20 @@ impl Names {
             }
             break;
         }
-        Ok(names.sorted())
+        names.finish()
     }
 
     pub(super) fn from_lock(
         lock: &Lock,
         mut keep: impl FnMut(&str) -> Result<bool>,
     ) -> Result<Self> {
-        let mut names = Self::Memory(Vec::new());
+        let mut names = NameBuffer::default();
         for entry in &lock.entries {
             if keep(entry.path.as_str())? {
                 names.push(entry.path.clone())?;
             }
         }
-        Ok(names.sorted())
+        names.finish()
     }
 
     /// The primary key is binary. If a byte prefix cannot match even
