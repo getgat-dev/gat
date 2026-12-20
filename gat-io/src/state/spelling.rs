@@ -1,17 +1,19 @@
 //! Temporary spelling candidates for one checkout. Folded names only
 //! narrow the search. The worktree confirms each physical directory entry.
 
+mod names;
+
 use super::query::{DESIRED_PATHS_FROM, ExcludedRanges};
 use super::{
-    DesiredQuery, GatPath, MaterializedRow, Result, StateMutation, StateMutationKind,
-    StateResultExt, StateStore, StateStoreError, decode_path, text_column,
+    DesiredQuery, GatPath, MaterializedRow, Result, StateMutation, StateMutationKind, StateStore,
+    StateStoreError,
 };
 use crate::worktree::{spelling_key, spelling_literal, spelling_prefix};
 use gat_core::lock::{Entry, Lock};
 use gat_core::selection::Selection;
+use names::Names;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
-use unicase::Ascii;
+use std::collections::HashMap;
 
 const RETIRED: &str = "SELECT path FROM state
     WHERE desired_shard_id IS NULL AND materialized_oid IS NOT NULL AND path >= ?1 ORDER BY path";
@@ -120,9 +122,6 @@ fn neighbours<T>(items: &[T], before: impl FnMut(&T) -> bool) -> &[T] {
     &items[at.saturating_sub(1)..(at + 1).min(items.len())]
 }
 
-/// ASCII uses the path's own storage. Only Unicode names need a normalized key.
-pub(super) struct Names(Vec<(Option<String>, GatPath)>);
-
 fn folded(name: &str) -> Option<String> {
     (!name.is_ascii()).then(|| spelling_key(name))
 }
@@ -175,133 +174,6 @@ fn stable_mismatch_prefix(component: &str, shared: usize) -> Option<usize> {
         }
     }
     (hi < component.len() || spelling_prefix(component).len() > shared).then_some(hi)
-}
-
-impl FromIterator<GatPath> for Names {
-    fn from_iter<T: IntoIterator<Item = GatPath>>(iter: T) -> Self {
-        Self::sorted(iter.into_iter().map(|p| (folded(p.as_str()), p)).collect())
-    }
-}
-
-impl Names {
-    pub(super) const fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn with_parents(&self) -> Self {
-        let mut related = HashSet::with_capacity(self.0.len());
-        for (_, name) in &self.0 {
-            for path in name.ancestors() {
-                if !related.insert(path) {
-                    // Its entire ancestor chain was already inserted.
-                    break;
-                }
-            }
-        }
-        related
-            .into_iter()
-            .map(gat_core::lexical_path::GatPathRef::to_owned)
-            .collect()
-    }
-
-    fn load(
-        store: &StateStore,
-        sql: &str,
-        mut select: impl FnMut(&str) -> Result<Candidate>,
-    ) -> Result<Self> {
-        let mut statement = store
-            .conn
-            .prepare_cached(sql)
-            .state_context("preparing checkout spelling lookup")?;
-        let mut names = Vec::new();
-        let mut lower = String::new();
-        'seek: loop {
-            let mut rows = statement.query([&lower])?;
-            while let Some(row) = rows.next()? {
-                #[cfg(any(test, feature = "test-support"))]
-                super::query::test_support::record_candidate_row_visited();
-                let path = text_column(row, 0)?;
-                match select(path)? {
-                    Candidate::Keep => {
-                        names.push((folded(path), decode_path(path.to_owned(), "checkout path")?));
-                    }
-                    Candidate::Skip => {}
-                    Candidate::Seek(next) => {
-                        lower = next;
-                        continue 'seek;
-                    }
-                }
-            }
-            break;
-        }
-        Ok(Self::sorted(names))
-    }
-
-    /// The primary key is binary. If a byte prefix cannot match even
-    /// after folding, seek past every row with that exact spelling.
-    fn skip_prefix(&self, path: &str) -> Option<String> {
-        let folded = folded(path);
-        let key = folded.as_deref().unwrap_or(path);
-        // A longest common prefix always has a sorted neighbour.
-        let shared = neighbours(&self.0, |entry| Self::key(entry) < Ascii::new(key))
-            .iter()
-            .map(|name| common_prefix(Self::key(name).as_ref().as_bytes(), key.as_bytes()))
-            .max()?;
-        seek_after_mismatch(path, key, shared)
-    }
-
-    fn matching(&self, store: &StateStore, source: Counterparts<'_>) -> Result<Self> {
-        if self.is_empty() {
-            return Ok(Self(Vec::new()));
-        }
-        let keys: HashSet<_> = self.0.iter().map(Self::key).collect();
-        let matches = |s: &str| keys.contains(&Ascii::new(folded(s).as_deref().unwrap_or(s)));
-        let sql = match source {
-            Counterparts::Desired(Some(lock)) => {
-                return Ok(lock
-                    .entries
-                    .iter()
-                    .filter(|entry| matches(entry.path.as_str()))
-                    .map(|entry| entry.path.clone())
-                    .collect());
-            }
-            Counterparts::Desired(None) => DESIRED_PATHS_FROM,
-            Counterparts::Retired => RETIRED,
-            Counterparts::Owner => ALL,
-        };
-        let mut rejected = 0usize;
-        Self::load(store, sql, |path| {
-            if matches(path) {
-                return Ok(Candidate::Keep);
-            }
-            // Amortize the search when many names share long prefixes.
-            rejected += 1;
-            if rejected.is_multiple_of(16)
-                && let Some(next) = self.skip_prefix(path)
-            {
-                return Ok(Candidate::Seek(next));
-            }
-            Ok(Candidate::Skip)
-        })
-    }
-
-    fn sorted(mut names: Vec<(Option<String>, GatPath)>) -> Self {
-        names.sort_unstable_by(|a, b| Self::key(a).cmp(&Self::key(b)).then_with(|| a.1.cmp(&b.1)));
-        Self(names)
-    }
-
-    fn key((key, path): &(Option<String>, GatPath)) -> Ascii<&str> {
-        Ascii::new(key.as_deref().unwrap_or_else(|| path.as_str()))
-    }
-
-    fn candidates(&self, path: &GatPath) -> impl Iterator<Item = &GatPath> {
-        let folded = folded(path.as_str());
-        let key = Ascii::new(folded.as_deref().unwrap_or(path.as_str()));
-        let start = self.0.partition_point(|name| Self::key(name) < key);
-        let tail = &self.0[start..];
-        let count = tail.partition_point(|name| Self::key(name) == key);
-        tail[..count].iter().map(|(_, path)| path)
-    }
 }
 
 fn lookup(cell: &OnceCell<Names>, build: impl FnOnce() -> Result<Names>) -> Result<&Names> {
@@ -393,17 +265,12 @@ impl<'a> CheckoutSpellings<'a> {
             folded.classify(path)
         };
         if let Some(lock) = self.lock {
-            return Ok(lock
-                .entries
-                .iter()
-                .filter(|entry| matches!(candidate(entry.path.as_str()), Candidate::Keep))
-                .map(|entry| entry.path.clone())
-                .collect());
+            return Names::from_lock(lock, |path| Ok(matches!(candidate(path), Candidate::Keep)));
         }
         Names::load(self.store, DESIRED_PATHS_FROM, |path| Ok(candidate(path)))
     }
 
-    fn scoped(&self, sql: &str, keep: impl Fn(&str) -> bool) -> Result<Names> {
+    fn scoped(&self, sql: &str, mut keep: impl FnMut(&str) -> bool) -> Result<Names> {
         let bounds = self.selection.map(SpellingBounds::new).unwrap_or_default();
         let mut excluded = self.excluded.clone();
         let owners = OnceCell::new();
@@ -439,20 +306,20 @@ impl<'a> CheckoutSpellings<'a> {
                     let desired = lookup(&self.desired, || {
                         Names::load(self.store, DESIRED_PATHS_FROM, |_| Ok(Candidate::Keep))
                     })?;
-                    return desired
-                        .with_parents()
-                        .matching(self.store, Counterparts::Retired);
+                    if let Some(related) = desired.with_parents() {
+                        return related.matching(self.store, Counterparts::Retired);
+                    }
                 }
                 // A seek into the existing shard index is normally empty.
                 return self.scoped(RETIRED, |_| true);
             };
             // A read-only preview can have an out-of-date desired mirror.
-            let keep: HashSet<_> = lock
-                .entries
-                .iter()
-                .map(|entry| entry.path.as_str())
-                .collect();
-            self.scoped(MATERIALIZED, |path| !keep.contains(path))
+            let ordered = lock.ordered_entries();
+            let mut keep = ordered.rows().peekable();
+            self.scoped(MATERIALIZED, |path| {
+                while keep.next_if(|entry| entry.path.as_str() < path).is_some() {}
+                keep.peek().is_none_or(|entry| entry.path.as_str() != path)
+            })
         })
     }
 
@@ -467,37 +334,27 @@ impl<'a> CheckoutSpellings<'a> {
         let names = lookup(&self.desired, || {
             retired.matching(self.store, Counterparts::Desired(self.lock))
         })?;
-        Ok(names.candidates(path).cloned().collect())
+        names.candidates(path)
     }
 
     /// Prior identities whose former names have left the lock. An exact
     /// hit can be a handoff already committed by an earlier window.
     pub fn previous(&self, path: &GatPath) -> Result<Vec<MaterializedRow>> {
+        let candidates = self.retired()?.candidates(path)?;
         self.store
-            .materialized_rows_for(self.retired()?.candidates(path).chain([path]))
+            .materialized_rows_for(candidates.iter().chain([path]))
     }
 
     /// Once the ledger has identified a possible handoff, the physical
     /// directory scan only needs names that could take part in one.
     #[cfg(unix)]
-    pub(crate) fn retiring_leaves(&self, parent: &str) -> impl Iterator<Item = &str> {
-        let names = self
-            .retired
+    pub(crate) fn retiring_leaves(&self, parent: &str, first: &str) -> Vec<String> {
+        // This is only read-ahead for directory scans. A failed prefetch
+        // still checks the requested name against every physical entry.
+        self.retired
             .get()
-            .map_or(&[][..], |names| names.0.as_slice());
-        let (names, offset) = if parent.is_empty() {
-            (names, 0)
-        } else {
-            let prefix = spelling_literal(parent);
-            let upper = super::query::lexical_prefix_upper(&prefix).expect("slash has a successor");
-            let start = names.partition_point(|entry| Names::key(entry) < Ascii::new(&prefix));
-            let end = names.partition_point(|entry| Names::key(entry) < Ascii::new(&upper));
-            (&names[start..end], prefix.len())
-        };
-        names.iter().filter_map(move |(folded, path)| {
-            let leaf = &folded.as_deref().unwrap_or_else(|| path.as_str())[offset..];
-            (!leaf.contains('/')).then_some(leaf)
-        })
+            .and_then(|names| names.leaves(parent, first).ok())
+            .unwrap_or_default()
     }
 
     /// A managed symlink can obstruct old children after a scoped sync.
@@ -543,19 +400,16 @@ impl<'a> CheckoutSpellings<'a> {
         }
         let mut cached = self.parent_aliases.borrow_mut();
         if cached.as_ref().is_none_or(|names| names.parent != *path) {
-            let parent = std::iter::once(path.clone()).collect::<Names>();
+            let parent = Names::single(path);
             let owners = parent.matching(self.store, Counterparts::Owner)?;
-            let ledger = owners
-                .0
-                .into_iter()
-                .map(|(_, p)| p)
-                .filter(|p| p != path)
-                .collect();
+            let mut ledger = owners.candidates(path)?;
+            ledger.retain(|p| p != path);
+            let spelling = spelling_key(path.as_str());
             let preview = self
                 .lock
                 .into_iter()
                 .flat_map(|lock| &lock.entries)
-                .filter(|entry| parent.candidates(&entry.path).next().is_some())
+                .filter(|entry| spelling_key(entry.path.as_str()) == spelling)
                 .cloned()
                 .collect();
             *cached = Some(ParentAliases {
@@ -610,15 +464,15 @@ impl<'a> CheckoutSpellings<'a> {
             .collect();
         let mut owners = Vec::new();
         for path in claims {
-            for old in candidates.candidates(path) {
+            for old in candidates.candidates(path)? {
                 // A logical transfer preserves a possible local edit. Only
                 // the new owner's successful claim authorizes a rename.
-                let placement = retired.get(old);
+                let placement = retired.get(&old);
                 if matches!(placement, Some(true)) {
                     continue;
                 }
-                if adopt(path, old)? && placement.is_none() {
-                    owners.push(StateMutation::remove_exact(old.clone()));
+                if adopt(path, &old)? && placement.is_none() {
+                    owners.push(StateMutation::remove_exact(old));
                 }
             }
         }
@@ -889,7 +743,7 @@ mod tests {
             );
             let visited = super::super::query::test_support::snapshot().3 - before;
             assert!(visited < 128, "{visited} rows visited");
-            assert_eq!(names.retired().unwrap().0.len(), 4);
+            assert_eq!(names.retired().unwrap().len(), 4);
         }
     }
 
@@ -927,7 +781,7 @@ mod tests {
         let selection = scoped(&scope);
         let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
         assert_eq!(names.desired(&scope).unwrap(), [path("README")]);
-        assert_eq!(names.retired().unwrap().0.len(), 1);
+        assert_eq!(names.retired().unwrap().len(), 1);
         let scope = path("models/one");
         let selection = scoped(&scope);
         let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
@@ -947,7 +801,7 @@ mod tests {
             let before = super::super::query::test_support::snapshot().3;
             let selection = including(None, patterns);
             let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
-            assert_eq!(names.retired().unwrap().0.len(), count);
+            assert_eq!(names.retired().unwrap().len(), count);
             assert_eq!(names.desired(&path("Readme")).unwrap(), [path("README")]);
             let visited = super::super::query::test_support::snapshot().3 - before;
             assert!(visited < 128, "{patterns:?} visited {visited} rows");
@@ -989,7 +843,7 @@ mod tests {
                 names.previous(&path("DATA/models")).unwrap()[0].path(),
                 &path("data/Models")
             );
-            assert_eq!(names.retired().unwrap().0.len(), 2);
+            assert_eq!(names.retired().unwrap().len(), 2);
             let visited = super::super::query::test_support::snapshot().3 - before;
             assert!(visited < 256, "{visited} rows visited");
         }
@@ -1027,14 +881,14 @@ mod tests {
             names.desired(&prior.path).unwrap(),
             std::slice::from_ref(&active.path)
         );
-        assert_eq!(names.retired().unwrap().0.len(), 1);
+        assert_eq!(names.retired().unwrap().len(), 1);
         let selected = including(
             Some(GatPath::parse_canonical("donne\u{301}es").unwrap()),
             &["STRASSE/mod*", "unknown/**"],
         );
         let names = CheckoutSpellings::new(&store, None).in_selection(&selected);
         assert_eq!(names.desired(&prior.path).unwrap(), [active.path]);
-        assert_eq!(names.retired().unwrap().0.len(), 1);
+        assert_eq!(names.retired().unwrap().len(), 1);
         let visited = super::super::query::test_support::snapshot().3 - before;
         assert!(visited < 128, "{visited} rows visited");
     }
@@ -1083,6 +937,83 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_removals_and_owners_share_a_bounded_spelling_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let mut store = StateStore::open(&layout).unwrap();
+        let entry = |name: &str| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([7; 32]),
+        };
+        let mut old = Vec::new();
+        let mut current = Vec::new();
+        for i in 0..=names::MEMORY_LIMIT {
+            old.push(entry(&format!("dir/{i:05}.OLD")));
+            current.push(entry(&format!("dir/{i:05}.old")));
+        }
+        old.extend(["straße", "É", "retired"].map(entry));
+        current.extend(["STRASSE", "E\u{301}", "added"].map(entry));
+        let saved: Vec<_> = old
+            .iter()
+            .cloned()
+            .map(|entry| MaterializedRow::from_entry(entry, None))
+            .collect();
+        store.upsert_rows(&saved).unwrap();
+        store
+            .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        // An unordered preview uses the lock, not the desired mirror.
+        let mut lock = Lock {
+            entries: current.clone(),
+        };
+        lock.entries.reverse();
+        for preview in [None, Some(&lock)] {
+            let spellings = CheckoutSpellings::new(&store, preview);
+            assert!(
+                spellings
+                    .desired(&entry("retired").path)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(spellings.previous(&entry("added").path).unwrap().is_empty());
+            assert!(matches!(spellings.retired.get(), Some(Names::Scratch(_))));
+            assert!(matches!(spellings.desired.get(), Some(Names::Scratch(_))));
+            for i in [
+                0,
+                names::MEMORY_LIMIT,
+                names::MEMORY_LIMIT + 1,
+                names::MEMORY_LIMIT + 2,
+            ] {
+                let (prior, next) = (&old[i].path, &current[i].path);
+                assert_eq!(
+                    spellings.desired(prior).unwrap(),
+                    std::slice::from_ref(next)
+                );
+                assert_eq!(spellings.previous(next).unwrap()[0].path(), prior);
+                let mut changes = vec![StateMutation::upsert(MaterializedRow::from_entry(
+                    current[i].clone(),
+                    None,
+                ))];
+                spellings
+                    .retire_aliases(&mut changes, |new, old| -> Result<_> {
+                        assert_eq!((new, old), (next, prior));
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(&changes[1].0, StateMutationKind::RemoveExact(path) if path == prior)
+                );
+            }
+            #[cfg(unix)]
+            {
+                let leaves = spellings.retiring_leaves("DIR", "00000.old");
+                assert_eq!(leaves.len(), names::MEMORY_LIMIT);
+                assert_eq!(leaves[0], "00000.old");
+            }
+        }
+    }
+
+    #[test]
     fn large_retirements_keep_only_possible_owners_and_obstructing_parents() {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_owned());
@@ -1119,7 +1050,7 @@ mod tests {
             names.previous(&path("models")).unwrap()[0].path(),
             &path("Models")
         );
-        assert_eq!(names.retired().unwrap().0.len(), 2);
+        assert_eq!(names.retired().unwrap().len(), 2);
         let visited = super::super::query::test_support::snapshot().3 - before;
         assert!(visited < 64, "{visited} rows visited");
 

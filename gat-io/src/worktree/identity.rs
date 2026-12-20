@@ -295,19 +295,19 @@ impl DirectoryStamp {
 
 #[cfg(unix)]
 impl DirectoryLinks {
-    fn read<'a>(
+    fn read(
         parent: &Path,
         stamp: DirectoryStamp,
         key: &str,
         inode: u64,
-        candidates: Option<impl Iterator<Item = &'a str>>,
+        candidates: Option<Vec<String>>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::DirEntryExt;
         let mut names = std::collections::HashMap::<_, Vec<_>>::new();
         let restricted = candidates.is_some();
         if let Some(leaves) = candidates {
             for name in leaves {
-                names.entry(name.to_ascii_lowercase()).or_default();
+                names.entry(name).or_default();
             }
             names.entry(key.to_owned()).or_default();
         }
@@ -411,7 +411,7 @@ impl WorktreeCheckout<'_> {
         }
         let candidates = self.spellings.and_then(|spellings| {
             let relative = parent.strip_prefix(self.root).ok()?.to_str()?;
-            Some(spellings.retiring_leaves(relative))
+            Some(spellings.retiring_leaves(relative, &key))
         });
         let links = DirectoryLinks::read(parent, stamp, &key, inode, candidates)?;
         let same = links.same_link(leaf(a), leaf(b), inode);

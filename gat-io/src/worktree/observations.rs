@@ -106,18 +106,12 @@ impl WorktreeProofs {
     }
 }
 
-// SQLite chooses a private temporary file and removes it on close. Nothing
-// is committed or attached to the repository. Only the coordinator uses it.
 fn open_scratch() -> rusqlite::Result<Connection> {
-    let db = Connection::open("")?;
-    db.execute_batch(
-        "PRAGMA cache_size = -1024;
-         BEGIN;
-         CREATE TABLE matches (
+    crate::sql::scratch_database(
+        "CREATE TABLE matches (
              path TEXT PRIMARY KEY, target BLOB NOT NULL, previous BLOB, proof BLOB NOT NULL
          ) WITHOUT ROWID;",
-    )?;
-    Ok(db)
+    )
 }
 
 fn save_match(

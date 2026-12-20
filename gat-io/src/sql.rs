@@ -1,4 +1,13 @@
-//! Statement sizing shared by the state and cache proof databases.
+//! Shared SQLite scratch storage and statement sizing.
+
+/// Private to one operation. SQLite can spill beyond the page cache and
+/// removes the temporary file on close. Nothing is attached to the repository.
+pub(crate) fn scratch_database(schema: &str) -> rusqlite::Result<rusqlite::Connection> {
+    let db = rusqlite::Connection::open("")?;
+    db.execute_batch("PRAGMA cache_size = -1024; BEGIN;")?;
+    db.execute_batch(schema)?;
+    Ok(db)
+}
 
 /// Leave headroom below the bundled SQLite limit of 32,766 variables.
 /// Transaction and application window sizes are independent of this limit.
