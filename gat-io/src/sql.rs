@@ -16,6 +16,26 @@ pub(crate) const fn sql_chunk_size_with_shared_binds(
     (SQL_BIND_BUDGET - shared_binds) / binds_per_row
 }
 
+/// Pack an iterator into full statements and at most one short tail.
+/// This keeps the statement cache small even for a sparse filtered input.
+pub(crate) fn for_sql_chunks<T, E>(
+    rows: impl IntoIterator<Item = T>,
+    size: usize,
+    mut visit: impl FnMut(&[T]) -> Result<(), E>,
+) -> Result<(), E> {
+    assert!(size > 0, "a SQL chunk must hold at least one row");
+    let mut rows = rows.into_iter().fuse();
+    let mut chunk = Vec::with_capacity(rows.size_hint().0.min(size));
+    loop {
+        chunk.clear();
+        chunk.extend(rows.by_ref().take(size));
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        visit(&chunk)?;
+    }
+}
+
 /// Expand one placeholder or VALUES tuple without building a temporary
 /// vector of up to 30,000 string slices for every statement.
 pub(crate) fn sql_placeholders(unit: &str, n: usize) -> String {
@@ -33,6 +53,22 @@ pub(crate) fn sql_placeholders(unit: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_chunks_pack_filtered_rows_and_stop_at_the_first_error() {
+        let rows = (0..21).filter(|n| n % 3 == 0);
+        let mut chunks = Vec::new();
+        for_sql_chunks(rows, 3, |chunk| {
+            chunks.push(chunk.to_vec());
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(chunks, [vec![0, 3, 6], vec![9, 12, 15], vec![18]]);
+
+        let mut inputs = 0..10;
+        assert_eq!(for_sql_chunks(&mut inputs, 3, |_| Err("stop")), Err("stop"));
+        assert_eq!(inputs.next(), Some(3));
+    }
 
     #[test]
     fn placeholders_preserve_shared_parameters_and_separators() {

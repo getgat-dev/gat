@@ -1067,6 +1067,53 @@ mod tests {
     }
 
     #[test]
+    fn mixed_add_records_matches_without_reindexing_and_rolls_back_as_one() {
+        let (temp, layout) = layout();
+        let files = [gp("new"), gp("tracked")];
+        let original = Lock {
+            entries: vec![Entry {
+                path: files[1].clone(),
+                oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+            }],
+        };
+        let flat = LockShardLevels::FLAT;
+        StateStore::publish_repository_for_test(&layout, &original, flat).unwrap();
+        for path in &files {
+            std::fs::write(temp.path().join(path.as_str()), b"payload").unwrap();
+        }
+        let first = ingest(&temp, &layout, &files).unwrap();
+        let retry = ingest(&temp, &layout, &files).unwrap();
+        let mut session = DesiredMutationSession::acquire(&layout, flat).unwrap();
+        session
+            .store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_reindex BEFORE UPDATE OF target_oid, desired_shard_id ON state
+                 WHEN OLD.path = 'tracked'
+                 BEGIN SELECT RAISE(ABORT, 'unexpected target assignment'); END;
+                 CREATE TEMP TRIGGER reject_new BEFORE INSERT ON state
+                 WHEN NEW.path = 'new'
+                 BEGIN SELECT RAISE(ABORT, 'injected add failure'); END;",
+            )
+            .unwrap();
+        assert!(session.publish_upserts(first).is_err());
+        assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), original);
+        assert_eq!(session.store.load_desired_as_lock().unwrap(), original);
+        assert!(session.store.load_all().unwrap().entries.is_empty());
+
+        session
+            .store
+            .conn
+            .execute_batch("DROP TRIGGER reject_new")
+            .unwrap();
+        session.publish_upserts(retry).unwrap();
+        let published = LockStore::load_all(layout.root_path()).unwrap();
+        assert_eq!(published.entries.len(), files.len());
+        assert_eq!(session.store.load_all().unwrap(), published);
+        assert_eq!(session.store.load_desired_as_lock().unwrap(), published);
+    }
+
+    #[test]
     fn failed_add_rolls_back_both_halves_before_publishing_the_lock() {
         let flat = LockShardLevels::FLAT;
         let sharded = LockShardLevels::new(1).unwrap();

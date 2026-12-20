@@ -8,7 +8,8 @@ use super::Entry;
 use super::{
     Connection, GatPath, Lock, MaterializedRow, Result, StatProof, StateMutation,
     StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
-    encode_stat_proof, load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
+    encode_stat_proof, for_sql_chunks, load_materialized_rows, params_from_iter, sql_chunk_size,
+    sql_placeholders,
 };
 
 /// A bounded cursor over the selected ledger entries of a single snapshot.
@@ -65,17 +66,23 @@ pub(super) fn prior_identity(
     }))
 }
 
+impl MaterializedRow {
+    const fn values(&self) -> (&GatPath, &Oid, Option<&StatProof>) {
+        (&self.path, &self.oid, self.proof.as_ref())
+    }
+}
+
 /// Insert or update the *materialized* half of `rows` inside `tx`
 /// using chunked, multi-row `INSERT ... ON CONFLICT DO UPDATE` statements
 /// instead of one prepared-statement `execute()` per row. Never touches
 /// `desired_oid`/`desired_shard_id` -- a fresh row gets them as `NULL`, an
 /// existing row keeps whatever it already had.
-fn bulk_upsert_materialized<T>(
+pub(super) fn bulk_upsert_materialized<'a>(
     tx: &rusqlite::Transaction<'_>,
-    rows: &[T],
-    row: impl Fn(&T) -> &MaterializedRow,
+    rows: impl Iterator<Item = (&'a GatPath, &'a Oid, Option<&'a StatProof>)>,
 ) -> Result<()> {
-    for chunk in rows.chunks(sql_chunk_size(3)) {
+    let rows = rows.map(|(path, oid, proof)| (path, oid, proof.map(encode_stat_proof)));
+    for_sql_chunks(rows, sql_chunk_size(3), |chunk| {
         let placeholders = sql_placeholders("(?, ?, ?)", chunk.len());
         let sql = format!(
             "INSERT INTO state (
@@ -89,17 +96,10 @@ fn bulk_upsert_materialized<T>(
              WHERE state.materialized_oid IS NOT excluded.stored_oid
                 OR state.materialized_proof IS NOT excluded.materialized_proof"
         );
-        // Borrow paths and OIDs; only encoded proofs need temporary storage.
-        // Keep those fixed-size values together instead of allocating per row.
-        let rows = chunk.iter().map(&row);
-        let proofs: Vec<_> = rows
-            .clone()
-            .map(|row| row.proof.as_ref().map(encode_stat_proof))
-            .collect();
-        let params = rows.zip(&proofs).flat_map(|(row, proof)| {
+        let params = chunk.iter().flat_map(|(path, oid, proof)| {
             [
-                ValueRef::Text(row.path.as_str().as_bytes()),
-                ValueRef::Blob(row.oid.as_bytes()),
+                ValueRef::from(path.as_str()),
+                ValueRef::Blob(oid.as_bytes()),
                 proof
                     .as_ref()
                     .map_or(ValueRef::Null, |proof| ValueRef::Blob(proof)),
@@ -108,11 +108,9 @@ fn bulk_upsert_materialized<T>(
         tx.prepare_cached(&sql)
             .state_context("preparing materialized-state upsert")?
             .execute(params_from_iter(params))
-            .with_state_context(|| {
-                format!("upserting materialized-state rows ({})", chunk.len())
-            })?;
-    }
-    Ok(())
+            .with_state_context(|| format!("upserting materialized-state rows ({})", chunk.len()))
+            .map(|_| ())
+    })
 }
 
 /// Refresh only `materialized_proof` for already-materialized rows, in
@@ -432,7 +430,7 @@ impl StateStore {
             .conn
             .transaction()
             .state_context("beginning materialized-state transaction")?;
-        bulk_upsert_materialized(&tx, rows, |row| row)?;
+        bulk_upsert_materialized(&tx, rows.iter().map(MaterializedRow::values))?;
         tx.commit()
             .state_context("committing materialized-state upsert")
     }
@@ -547,12 +545,15 @@ impl StateStore {
         });
         for run in runs {
             match &run[0].0 {
-                StateMutationKind::Upsert(_) => bulk_upsert_materialized(&tx, run, |op| {
-                    let StateMutationKind::Upsert(row) = &op.0 else {
-                        unreachable!("run contains only upserts");
-                    };
-                    row
-                })?,
+                StateMutationKind::Upsert(_) => bulk_upsert_materialized(
+                    &tx,
+                    run.iter().map(|op| {
+                        let StateMutationKind::Upsert(row) = &op.0 else {
+                            unreachable!("run contains only upserts");
+                        };
+                        row.values()
+                    }),
+                )?,
                 StateMutationKind::RefreshStat { .. } => {
                     bulk_refresh_materialized_proofs(&tx, run, |op| {
                         let StateMutationKind::RefreshStat { path, proof } = &op.0 else {
