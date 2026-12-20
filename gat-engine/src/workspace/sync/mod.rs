@@ -790,11 +790,10 @@ fn execute_mutating_sync(
     let repo = operation.repo();
     let sync_window = operation.limits().sync.dirty_window;
     let merge_window = operation.limits().sync.merge_window;
-    let checkout = plan::Checkout::new(&store, &opts.selection);
-
     // Same rebuilt-ledger downgrade as the dry-run path; the flag was loaded
     // when the store opened.
     let policy = opts.policy.for_ledger(store.validation_required());
+    let checkout = plan::Checkout::new(&store, &opts.selection, policy.validation());
 
     let credits = if policy.validation() == Validation::TrustState {
         // Plan only the dirty rows of the desired mirror. The path scope is a
@@ -808,7 +807,6 @@ fn execute_mutating_sync(
         execute_plan(
             operation,
             &checkout,
-            policy.validation(),
             opts.force,
             outcome,
             counting,
@@ -829,7 +827,6 @@ fn execute_mutating_sync(
         let resolved = execute_plan(
             operation,
             &checkout,
-            policy.validation(),
             opts.force,
             outcome,
             counting,
@@ -875,7 +872,6 @@ fn execute_mutating_sync(
 fn execute_plan<T>(
     operation: &mut crate::Operation<'_>,
     checkout: &plan::Checkout<'_>,
-    validation: Validation,
     force: bool,
     outcome: &mut SyncOutcome,
     progress: Option<SyncProgress<'_>>,
@@ -895,7 +891,6 @@ fn execute_plan<T>(
                 &mut write_store,
                 outcome,
             )
-            .with_validation(validation)
             .run(|sink| {
                 produce(
                     cache,

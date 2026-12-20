@@ -496,10 +496,12 @@ impl MergeRow<'_> {
         let (entry, prior) = match self {
             Self::Desired { entry, prior } => (entry, prior),
             Self::Removed(prior) => {
-                // Both spellings refer to one occupied entry. Let the desired
-                // path decide in either merge order. Only adoption retires the
-                // old name, so a conflict leaves it available for a retry.
-                if file.kind() != FileStatus::Absent && checkout.has_selected_owner(prior.path())? {
+                // A conflict has no removal action. Only here must the
+                // planner check whether the desired owner will handle it.
+                if file.kind() == FileStatus::Differs
+                    && !force
+                    && checkout.delegates_retirement(prior.path())?
+                {
                     return buffer.target.unchanged(None);
                 }
                 let action = retirement(prior.into_entry().path, &file, force);
@@ -717,8 +719,16 @@ pub(super) struct Checkout<'a> {
 }
 
 impl<'a> Checkout<'a> {
-    pub(super) fn new(store: &'a StateStore, selection: &'a Selection) -> Self {
-        Self::with_lock(store, selection, None)
+    pub(super) fn new(
+        store: &'a StateStore,
+        selection: &'a Selection,
+        validation: Validation,
+    ) -> Self {
+        let mut checkout = Self::with_lock(store, selection, None);
+        if validation == Validation::TrustState {
+            checkout.spellings = checkout.spellings.dirty_only();
+        }
+        checkout
     }
 
     pub(super) fn with_lock(

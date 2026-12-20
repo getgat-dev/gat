@@ -190,6 +190,7 @@ pub struct CheckoutSpellings<'a> {
     store: &'a StateStore,
     lock: Option<&'a Lock>,
     selection: Option<&'a Selection>,
+    dirty_only: bool,
     excluded: ExcludedRanges,
     retired: OnceCell<Names>,
     desired: OnceCell<Names>,
@@ -211,6 +212,7 @@ impl<'a> CheckoutSpellings<'a> {
             store,
             lock,
             selection: None,
+            dirty_only: false,
             excluded: ExcludedRanges::default(),
             retired: OnceCell::new(),
             desired: OnceCell::new(),
@@ -230,6 +232,27 @@ impl<'a> CheckoutSpellings<'a> {
 
     pub(crate) fn selected(&self, path: &str) -> bool {
         self.selection.is_none_or(|scope| scope.matches_str(path))
+    }
+
+    /// Dirty-only checkouts cannot rely on visiting every desired owner.
+    #[must_use]
+    pub const fn dirty_only(mut self) -> Self {
+        self.dirty_only = true;
+        self
+    }
+
+    /// An existing owner can validate without writing any state. Only
+    /// delegate retirement to a new owner that must claim the entry.
+    /// Call after confirming that the two paths alias on this volume.
+    pub(crate) fn delegates(&self, old: &GatPath, owner: &GatPath) -> Result<bool> {
+        if self.dirty_only || !self.selected(old.as_str()) || !self.selected(owner.as_str()) {
+            return Ok(false);
+        }
+        Ok(!self
+            .store
+            .conn
+            .prepare_cached("SELECT 1 FROM state WHERE path = ?1 AND materialized_oid IS NOT NULL")?
+            .exists([owner.as_str()])?)
     }
 
     /// The spelling cursor may predate a commit. Consult the writer for
@@ -485,7 +508,7 @@ impl<'a> CheckoutSpellings<'a> {
                     continue;
                 }
                 if adopt(path, &old)? && placement.is_none() {
-                    count += usize::from(self.selected(old.as_str()));
+                    count += usize::from(self.delegates(&old, path)?);
                     owners.push(StateMutation::remove_exact(old));
                 }
             }

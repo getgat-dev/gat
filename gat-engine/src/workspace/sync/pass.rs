@@ -231,7 +231,11 @@ fn prepare_cache(
             plan::plan_into_sink(
                 repo,
                 cache,
-                plan::DesiredSource::Store(&plan::Checkout::new(&store, &opts.selection)),
+                plan::DesiredSource::Store(&plan::Checkout::new(
+                    &store,
+                    &opts.selection,
+                    opts.policy.validation(),
+                )),
                 &opts.selection,
                 opts.policy,
                 window,

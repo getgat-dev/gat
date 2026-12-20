@@ -297,12 +297,11 @@ fn apply_paths(
 ) -> Result<()> {
     let repo = operation.repo();
     let merge_window = operation.limits().sync.merge_window;
-    let checkout = plan::Checkout::new(store, &opts.selection);
     let policy = opts.policy.for_ledger(store.validation_required());
+    let checkout = plan::Checkout::new(store, &opts.selection, policy.validation());
     super::execute_plan(
         operation,
         &checkout,
-        policy.validation(),
         opts.force,
         outcome,
         progress,

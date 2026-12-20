@@ -59,9 +59,6 @@ const BATCH_SIZE: usize = 10000;
 struct PendingBatch {
     ops: Vec<StateMutation>,
     removals: Vec<RemovalReceipt>,
-    /// A validating checkout delegates selected aliases to their new owner.
-    /// Trusted checkouts retire each dirty path explicitly.
-    count_aliases: bool,
     /// State-only removals have no effect until the ledger commits.
     forgotten: usize,
 }
@@ -121,9 +118,7 @@ impl PendingBatch {
             checkout.adopt_alias(path, old).map_err(SyncError::from)
         })?;
         store.apply_batch(&self.ops)?;
-        if self.count_aliases {
-            outcome.removed += aliases;
-        }
+        outcome.removed += aliases;
         outcome.removed += std::mem::take(&mut self.forgotten);
         self.ops.clear();
         if !self.removals.is_empty() {
@@ -365,6 +360,9 @@ impl super::PlanSink for DryRunPlanSink<'_> {
         match action {
             SyncAction::Publish(publication) => self.preview_publication(publication)?,
             SyncAction::Remove { path, .. } => {
+                if self.checkout.delegates_retirement(&path)? {
+                    return Ok(PathDisposition::Complete);
+                }
                 for blocked in &mut self.blocked {
                     if is_beneath(&path, blocked.publication.path()) {
                         blocked.removed.push(path.clone());
@@ -412,11 +410,6 @@ pub(crate) struct ExecutePlanSink<'a> {
 }
 
 impl<'a> ExecutePlanSink<'a> {
-    pub(super) fn with_validation(mut self, validation: super::Validation) -> Self {
-        self.pending.count_aliases = validation == super::Validation::Validate;
-        self
-    }
-
     pub(crate) fn new(
         repo: &'a Repo,
         cache: &'a CacheClient,
@@ -500,6 +493,7 @@ impl ExecutePlanSink<'_> {
                     WorktreeRetirement::Renamed(change) => {
                         self.pending.push_removal(change, None, self.outcome);
                     }
+                    WorktreeRetirement::Delegated => {}
                     WorktreeRetirement::Changed => self.outcome.conflicts.push(path),
                 }
             }
@@ -1131,6 +1125,33 @@ mod tests {
                 assert_eq!(materialized_paths(&repo), [new]);
                 assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
             }
+        }
+    }
+
+    #[test]
+    fn retiring_a_duplicate_spelling_keeps_an_already_materialized_owner() {
+        for (old, new) in [("Model.bin", "model.bin"), ("model.bin", "Model.bin")] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, old, b"model");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            track(&repo, new, b"model");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            assert_eq!(materialized_paths(&repo).len(), 2);
+
+            untrack(&repo, old);
+            let options = SyncOptions::default();
+            let result = previewed_sync(&repo, &options, Default::default(), new);
+            assert_eq!(result.removed, 1);
+            assert_eq!(materialized_paths(&repo), [new]);
+            assert!(
+                std::fs::read_dir(tmp.path())
+                    .unwrap()
+                    .any(|entry| entry.unwrap().file_name() == new)
+            );
+            assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"model");
+            assert!(sync(&repo, &options).unwrap().did_nothing());
         }
     }
 

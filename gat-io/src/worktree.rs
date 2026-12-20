@@ -242,14 +242,15 @@ impl WorktreeCheckout<'_> {
         Ok(self.alias(&selected, other)?.is_some())
     }
 
-    /// The selected owner will either claim the entry or leave it in
-    /// place for a retry. Other owners still require explicit retirement.
-    pub fn has_selected_owner(&mut self, path: &GatPath) -> Result<bool, WorktreeMutationError> {
-        if let Some(spellings) = self.spellings {
-            for name in spellings.desired(path)? {
-                if spellings.selected(name.as_str()) && self.same_entry(path, &name)? {
-                    return Ok(true);
-                }
+    /// Resolve a conflicting removal or preview without touching the
+    /// directory. Ordinary removals do this once, at publication.
+    pub fn delegates_retirement(&mut self, path: &GatPath) -> Result<bool, WorktreeMutationError> {
+        let Some(spellings) = self.spellings else {
+            return Ok(false);
+        };
+        for owner in spellings.desired(path)? {
+            if self.same_entry(path, &owner)? && spellings.delegates(path, &owner)? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -261,7 +262,7 @@ impl WorktreeCheckout<'_> {
         let mut count = 0;
         if let Some(spellings) = self.spellings {
             for name in spellings.retiring_candidates(path)? {
-                if spellings.selected(name.as_str()) && self.same_entry(path, &name)? {
+                if self.same_entry(path, &name)? && spellings.delegates(&name, path)? {
                     count += 1;
                 }
             }
@@ -345,6 +346,9 @@ impl WorktreeCheckout<'_> {
             }
             for spelling in spellings.desired(path)? {
                 if let Some(new) = self.alias(&old, &spelling)? {
+                    if spellings.delegates(path, &spelling)? {
+                        return Ok(Retirement::Delegated);
+                    }
                     alias = Some((spelling, new));
                     break;
                 }
@@ -399,6 +403,9 @@ pub enum Materialization {
 #[must_use]
 pub enum Retirement {
     Retired(Option<RemovalReceipt>),
+    /// A selected owner claims this entry. On conflict the old name
+    /// stays pending so a retry can still normalize the spelling.
+    Delegated,
     /// Transfer ownership only if a newer publication has not claimed the name.
     Renamed(crate::StateMutation),
     Changed,
