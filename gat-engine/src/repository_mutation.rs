@@ -182,11 +182,6 @@ pub enum RepositoryMutationError {
         #[source]
         source: Box<SyncError>,
     },
-    #[error("could not record materialized repository state")]
-    RecordMaterialized {
-        #[source]
-        source: Box<SyncError>,
-    },
     #[error("could not forget materialized repository state")]
     ForgetMaterialized {
         #[source]
@@ -207,9 +202,7 @@ impl RepositoryMutationError {
     pub const fn is_after_publication(&self) -> bool {
         matches!(
             self,
-            Self::RecordMaterialized { .. }
-                | Self::ForgetMaterialized { .. }
-                | Self::ReconcileGitIgnore { .. }
+            Self::ForgetMaterialized { .. } | Self::ReconcileGitIgnore { .. }
         )
     }
 
@@ -431,14 +424,6 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
             .map_err(RepositoryMutationError::publish)
     }
 
-    pub fn record_published_materialized(&mut self) -> Result<(), RepositoryMutationError> {
-        self.session
-            .record_published_materialized()
-            .map_err(|source| RepositoryMutationError::RecordMaterialized {
-                source: Box::new(source.into()),
-            })
-    }
-
     pub fn prepare_move(
         &mut self,
         src: &GatPath,
@@ -518,11 +503,8 @@ pub fn record_materialized_for_test(
     repo: &Repository,
     entries: &[Entry],
 ) -> Result<(), RepositoryMutationError> {
-    gat_io::state_record_materialized_for_test(repo.layout(), entries).map_err(|source| {
-        RepositoryMutationError::RecordMaterialized {
-            source: Box::new(publication_failure(source)),
-        }
-    })
+    gat_io::state_record_materialized_for_test(repo.layout(), entries)
+        .map_err(RepositoryMutationError::publish)
 }
 
 /// A repository-locked move, consumed when its prepared state is published.

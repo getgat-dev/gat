@@ -297,10 +297,66 @@ impl DesiredStateWrite<'_> {
         shard_identities_for_tx(&self.tx, shard_ids)
     }
 
-    /// Upsert the desired half (`oid/shard_id`) for the given entries,
-    /// computing `desired_shard_id` from the configured shard depth. Used
-    /// by `gat add`'s sparse sharded path to write only the changed/new
-    /// desired rows instead of rebuilding the full lock.
+    /// Add has already verified the content and the lock generation. Write
+    /// both halves together, so no transient dirty path or duplicate OID
+    /// enters the indexes. An unchanged path keeps its canonical shard.
+    pub(super) fn stage_add(
+        &self,
+        entries: &[super::repository::PreparedMaterialization],
+        levels: crate::lock::LockShardLevels,
+    ) -> Result<std::collections::BTreeSet<LockShardId>> {
+        let mut touched = std::collections::BTreeSet::new();
+        for chunk in entries.chunks(sql_chunk_size(4)) {
+            let placeholders = sql_placeholders("(?, ?, ?, X'', ?)", chunk.len());
+            let sql = format!(
+                "INSERT INTO state (path, target_oid, desired_shard_id, stored_oid, materialized_proof)
+                 VALUES {placeholders}
+                 ON CONFLICT(path) DO UPDATE SET
+                    target_oid = excluded.target_oid,
+                    desired_shard_id = excluded.desired_shard_id,
+                    stored_oid = excluded.stored_oid,
+                    materialized_proof = excluded.materialized_proof
+                 WHERE state.target_oid IS NOT excluded.target_oid
+                    OR state.desired_shard_id IS NOT excluded.desired_shard_id
+                    OR state.stored_oid IS NOT excluded.stored_oid
+                    OR state.materialized_proof IS NOT excluded.materialized_proof"
+            );
+            let rows: Vec<_> = chunk
+                .iter()
+                .map(|file| {
+                    let entry = file.entry();
+                    let shard = LockShardId::for_path(&entry.path, levels);
+                    if !file.unchanged_desired() {
+                        touched.insert(shard);
+                    }
+                    (
+                        entry,
+                        CanonicalShardIdBuf::encode(shard),
+                        file.proof().map(super::encode_stat_proof),
+                    )
+                })
+                .collect();
+            let params = rows.iter().flat_map(|(entry, shard, proof)| {
+                [
+                    ValueRef::from(entry.path.as_str()),
+                    ValueRef::Blob(entry.oid.as_bytes()),
+                    ValueRef::from(shard.as_str()),
+                    proof
+                        .as_ref()
+                        .map_or(ValueRef::Null, |value| ValueRef::Blob(value)),
+                ]
+            });
+            self.tx
+                .prepare_cached(&sql)
+                .state_context("preparing add state rows")?
+                .execute(params_from_iter(params))
+                .state_context("recording desired and materialized add rows")?;
+        }
+        Ok(touched)
+    }
+
+    /// Upsert only the desired half, computing the canonical shard for
+    /// each entry. Mount replay retains the previous checkout.
     pub fn upsert_entries(
         &self,
         entries: &[Entry],
@@ -735,43 +791,6 @@ impl StateStore {
         E: From<StateStoreError> + From<LockError>,
     {
         self.desired_write(|desired| desired.upsert_and_publish(layout, shape_lock, entries))
-    }
-
-    /// Apply prepared add windows in one transaction, then publish each touched
-    /// shard once. The caller retains proofs until publication has succeeded.
-    pub(crate) fn publish_prepared_add<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        entries: &[super::repository::PreparedMaterialization],
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        self.desired_write(|desired| {
-            let mut touched = std::collections::BTreeSet::new();
-            for window in entries.chunks(4096) {
-                // Preparation compared each final ID with the pinned desired
-                // row. The transition to a mutation session already checked
-                // that the lock still describes that snapshot.
-                let batch: Vec<_> = window
-                    .iter()
-                    .filter(|entry| !entry.unchanged_desired())
-                    .map(|entry| entry.entry().clone())
-                    .collect();
-                if batch.is_empty() {
-                    continue;
-                }
-                desired
-                    .upsert_collect_shards(
-                        &batch,
-                        DesiredStateWrite::incremental_shard_levels(shape_lock),
-                        &mut touched,
-                    )
-                    .map_err(E::from)?;
-            }
-            desired.publish_touched(layout, shape_lock, &touched)
-        })
     }
 
     /// Apply exact and indexed-prefix desired removals, then publish the

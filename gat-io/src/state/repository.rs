@@ -7,12 +7,13 @@
 //! publication evidence, and materialized proof rows.
 
 use super::{
-    CandidateBound, DesiredQuery, DesiredRefreshError, MaterializedRow, StateStore, StateStoreError,
+    CandidateBound, DesiredQuery, DesiredRefreshError, DesiredStateWrite, StateStore,
+    StateStoreError,
 };
 use crate::GatIgnore;
 use crate::cache::client::CacheReuse;
 use crate::git::{AddExclusion, GitDiscovery, GitDiscoveryError, GitIgnoreVerification};
-use crate::lock::{LockError, LockShardLevels, LockStore, LockWriteGuard};
+use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard};
 use crate::repository_layout::RepositoryLayout;
 use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
@@ -20,7 +21,7 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod add;
 
@@ -151,8 +152,8 @@ impl PreparedMaterialization {
         !matches!(self.preparation, Preparation::Changed)
     }
 
-    fn into_row(self) -> MaterializedRow {
-        MaterializedRow::from_entry(self.entry, self.proof)
+    pub(super) const fn proof(&self) -> Option<&crate::file_state::StatProof> {
+        self.proof.as_ref()
     }
 }
 
@@ -260,7 +261,6 @@ impl<'repo> DesiredStateSession<'repo> {
             shape_lock,
             target,
             full_lock: None,
-            pending_materialized: Vec::new(),
         })
     }
 }
@@ -277,7 +277,6 @@ pub struct DesiredMutationSession<'repo> {
     shape_lock: LockWriteGuard,
     target: LockShardLevels,
     full_lock: Option<Lock>,
-    pending_materialized: Vec<MaterializedRow>,
 }
 
 /// A move bound to the session whose repository lock protects its source rows.
@@ -323,20 +322,7 @@ impl PreparedRepositoryMove<'_, '_> {
                 })
                 .collect();
         }
-        session.store.desired_write(|desired| {
-            let touched = movement.apply(desired, session.target)?;
-            if let Some(lock) = &session.full_lock {
-                let evidence = LockStore::publish_complete_with_evidence(
-                    session.layout,
-                    lock,
-                    session.target,
-                )?;
-                super::reconciliation::apply_full_lock_evidence_tx(&desired.tx, evidence)?;
-                Ok(())
-            } else {
-                desired.publish_touched(session.layout, &session.shape_lock, &touched)
-            }
-        })
+        session.publish_rows(|write, levels| movement.apply(write, levels))
     }
 }
 
@@ -357,7 +343,6 @@ impl<'repo> DesiredMutationSession<'repo> {
             shape_lock,
             target,
             full_lock: None,
-            pending_materialized: Vec::new(),
         })
     }
 
@@ -365,46 +350,39 @@ impl<'repo> DesiredMutationSession<'repo> {
         self.store.desired_any(DesiredQuery::scope(path))
     }
 
+    /// Stage both halves before publishing the lock. A failed state write
+    /// leaves the old lock intact. A failed publication rolls back the rows.
+    fn publish_rows(
+        &mut self,
+        stage: impl FnOnce(
+            &DesiredStateWrite<'_>,
+            LockShardLevels,
+        ) -> Result<BTreeSet<LockShardId>, StateStoreError>,
+    ) -> Result<(), DesiredPublicationError> {
+        self.store.desired_write(|write| {
+            let touched = stage(write, self.target)?;
+            if let Some(lock) = &self.full_lock {
+                let evidence =
+                    LockStore::publish_complete_with_evidence(self.layout, lock, self.target)?;
+                super::reconciliation::apply_full_lock_evidence_tx(&write.tx, evidence)?;
+                Ok(())
+            } else {
+                write.publish_touched(self.layout, &self.shape_lock, &touched)
+            }
+        })
+    }
+
     pub fn publish_upserts(
         &mut self,
         entries: Vec<PreparedMaterialization>,
     ) -> Result<(), DesiredPublicationError> {
-        if self.shape_lock.can_publish_incrementally() {
-            self.store.publish_prepared_add::<DesiredPublicationError>(
-                self.layout,
-                &self.shape_lock,
-                &entries,
-            )?;
-        } else {
-            let semantic_entries = entries.iter().map(|entry| entry.entry.clone());
+        if !self.shape_lock.can_publish_incrementally() {
             let mut lock = self.store.load_desired_as_lock()?;
-            lock.upsert_many(semantic_entries);
-            self.store
-                .publish_desired_complete::<DesiredPublicationError>(
-                    self.layout,
-                    &lock,
-                    self.target,
-                )?;
+            lock.upsert_many(entries.iter().map(|item| item.entry.clone()));
             self.full_lock = Some(lock);
         }
-        self.pending_materialized
-            .extend(entries.into_iter().map(PreparedMaterialization::into_row));
-        Ok(())
-    }
-
-    /// Record all pending publications. A failed write retains its window and
-    /// the untouched tail for retry; previously committed windows stay settled.
-    pub fn record_published_materialized(&mut self) -> Result<(), StateStoreError> {
-        let mut committed = 0;
-        let result = self.pending_materialized.chunks(4096).try_for_each(|rows| {
-            self.store.upsert_rows(rows)?;
-            committed += rows.len();
-            Ok(())
-        });
-        // Drop only committed rows. A failed transaction and its untouched tail
-        // retain their paths and proofs in the same buffer for the next attempt.
-        self.pending_materialized.drain(..committed);
-        result
+        // Release the preparation window before rendering the new lock.
+        self.publish_rows(move |write, levels| write.stage_add(&entries, levels))
     }
 
     /// Prepare a tracked move while retaining exclusive access to this session.
@@ -807,14 +785,14 @@ pub fn record_materialized_for_test(
 mod tests {
     use super::*;
     use crate::CacheClient;
-    use crate::lock::{self, LockShardId};
+    use crate::lock;
+    use crate::state::MaterializedRow;
     use crate::state::test_support;
     use gat_core::oid::Oid;
-    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn repeated_publication_records_every_pending_batch() {
+    fn repeated_publication_records_each_batch_with_its_lock() {
         let (_temp, layout) = layout();
         let mut session = DesiredMutationSession::acquire(&layout, LockShardLevels::FLAT).unwrap();
         for path in ["first", "second"] {
@@ -828,7 +806,6 @@ mod tests {
                 )])
                 .unwrap();
         }
-        session.record_published_materialized().unwrap();
         assert_eq!(session.store.load_all().unwrap().entries.len(), 2);
     }
 
@@ -1090,50 +1067,57 @@ mod tests {
     }
 
     #[test]
-    fn failed_recording_retains_the_failed_window_and_tail_for_retry() {
-        for fail_at in [0, 4097] {
-            let (temp, layout) = layout();
-            let mut session =
-                DesiredMutationSession::acquire(&layout, LockShardLevels::FLAT).unwrap();
-            let entries = (0..8200)
-                .map(|i| {
-                    PreparedMaterialization::new(
-                        Entry {
-                            path: gp(&format!("file-{i:05}")),
-                            oid: Oid::from_bytes([1; 32]),
-                        },
-                        None,
-                    )
-                })
-                .collect();
-            session.publish_upserts(entries).unwrap();
-            let db =
-                rusqlite::Connection::open(temp.path().join(".gat/state/state.sqlite3")).unwrap();
-            db.execute_batch(&format!(
-                "CREATE TRIGGER reject_recording BEFORE INSERT ON state
-                 WHEN NEW.path = 'file-{fail_at:05}'
-                 BEGIN SELECT RAISE(ABORT, 'injected recording failure'); END;"
-            ))
-            .unwrap();
-            assert!(session.record_published_materialized().is_err());
-            let committed = (fail_at / 4096) * 4096;
-            assert_eq!(session.store.load_all().unwrap().entries.len(), committed);
-            db.execute_batch(&format!(
-                "DROP TRIGGER reject_recording;
-                 CREATE TRIGGER reject_repeated_recording BEFORE INSERT ON state
-                 WHEN NEW.path < 'file-{committed:05}'
-                 BEGIN SELECT RAISE(ABORT, 'committed window was replayed'); END;"
-            ))
-            .unwrap();
-            session.record_published_materialized().unwrap();
+    fn failed_add_rolls_back_both_halves_before_publishing_the_lock() {
+        for target in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let (_temp, layout) = layout();
+            let original = Lock {
+                entries: vec![Entry {
+                    path: gp("old"),
+                    oid: oid('a'),
+                }],
+            };
+            StateStore::publish_repository_for_test(&layout, &original, LockShardLevels::FLAT)
+                .unwrap();
+            let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
+            let entries = || {
+                (0..8200)
+                    .map(|i| {
+                        PreparedMaterialization::new(
+                            Entry {
+                                path: gp(&format!("file-{i:05}")),
+                                oid: oid('b'),
+                            },
+                            None,
+                        )
+                    })
+                    .collect()
+            };
+            // The late failure occurs after an entire SQL batch succeeded.
+            session
+                .store
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER reject_recording BEFORE INSERT ON state
+                     WHEN NEW.path = 'file-08199' AND NEW.materialized_oid IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'injected recording failure'); END;",
+                )
+                .unwrap();
+            assert!(session.publish_upserts(entries()).is_err());
+            assert_eq!(session.store.load_desired_as_lock().unwrap(), original);
+            assert!(session.store.load_all().unwrap().entries.is_empty());
+            assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), original);
+
+            session
+                .store
+                .conn
+                .execute_batch("DROP TRIGGER reject_recording")
+                .unwrap();
+            session.publish_upserts(entries()).unwrap();
             assert_eq!(session.store.load_all().unwrap().entries.len(), 8200);
-            db.execute_batch(
-                "CREATE TRIGGER reject_any_recording BEFORE INSERT ON state
-                 BEGIN SELECT RAISE(ABORT, 'settled publication was replayed'); END;",
-            )
-            .unwrap();
-            session.record_published_materialized().unwrap();
-            assert_eq!(session.store.load_all().unwrap().entries.len(), 8200);
+            let lock = LockStore::load_all(layout.root_path()).unwrap();
+            assert_eq!(lock.entries.len(), 8201);
+            let desired = session.store.load_desired_as_lock().unwrap();
+            assert!(desired.entries.iter().eq(lock.ordered_entries().rows()));
         }
     }
 
@@ -2049,7 +2033,6 @@ mod tests {
                 None,
             )])
             .unwrap();
-        mutation.record_published_materialized().unwrap();
         drop(mutation);
 
         let rows = StateStore::open(&layout)
@@ -2128,7 +2111,6 @@ mod add_snapshot_tests {
                 crate::lock::test_support::render_entries_calls() - before,
                 1
             );
-            mutation.record_published_materialized().unwrap();
             assert_eq!(LockStore::load_all(tmp.path()).unwrap().entries.len(), 4098);
         });
     }

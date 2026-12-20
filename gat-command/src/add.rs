@@ -187,8 +187,6 @@ fn add_with_limits(
         let mut desired = desired.into_mutation()?;
         adding.set_activity(ProgressActivity::PublishingDesiredState);
         let published = desired.publish_upserts(added)?;
-        adding.set_activity(ProgressActivity::RecordingMaterializedState);
-        desired.record_published_materialized()?;
         adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
         desired.reconcile_gitignore(published, &proposed)?;
         adding.finish();

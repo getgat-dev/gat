@@ -242,7 +242,6 @@ fn add_keeps_the_file_count_visible_during_publication() {
     assert_eq!(task.position, 1);
     assert!(task.activities.ends_with(&[
         ProgressActivity::PublishingDesiredState,
-        ProgressActivity::RecordingMaterializedState,
         ProgressActivity::ReconcilingGitIgnore,
     ]));
 }

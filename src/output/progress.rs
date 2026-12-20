@@ -108,9 +108,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::DeletingOwnedRows => UserLine::authored("deleting owned rows"),
         ProgressActivity::DeletingRemoteObjects => UserLine::authored("deleting remote objects"),
         ProgressActivity::PublishingDesiredState => UserLine::authored("publishing desired state"),
-        ProgressActivity::RecordingMaterializedState => {
-            UserLine::authored("recording materialized state")
-        }
         ProgressActivity::ReconcilingGitIgnore => UserLine::authored("updating .gitignore"),
         ProgressActivity::ListingRemoteObjects => UserLine::authored("listing remote objects"),
         ProgressActivity::ReconcilingWorkingTree => {

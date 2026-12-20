@@ -144,8 +144,6 @@ pub enum ProgressActivity {
     DeletingRemoteObjects,
     /// Publishing updated desired state.
     PublishingDesiredState,
-    /// Recording newly materialized state.
-    RecordingMaterializedState,
     /// Reconciling Gat's block in `.gitignore`.
     ReconcilingGitIgnore,
     /// Walking a directory to discover candidate files.

@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn metadata_failure_reports_completed_tracking_and_preserves_state_classification() {
         let failure: Failure = AddError::RepositoryMutation(Box::new(
-            gat_engine::RepositoryMutationError::RecordMaterialized {
+            gat_engine::RepositoryMutationError::ReconcileGitIgnore {
                 source: Box::new(
                     gat_io::StateStoreError::InvalidRow {
                         detail: "SENTINEL".into(),
