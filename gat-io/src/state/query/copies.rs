@@ -11,11 +11,22 @@ use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 
-const FIRST: &str = "SELECT path, desired_oid, materialized_oid, materialized_proof
+// A clean generation needs only the primary-key seek. For a dirty one
+// also check whether another destination could require a replacement.
+// CASE keeps the reverse seek out of the clean and known-replacement paths.
+const PREFERRED: &str = "SELECT path, desired_oid, materialized_oid, materialized_proof,
+    CASE WHEN ?3 AND (materialized_oid IS NULL OR materialized_oid = ?1)
+         THEN NOT EXISTS (
+             SELECT 1 FROM state WHERE substr(desired_oid,1,6) = substr(?1,1,6)
+             AND path <> ?2 AND desired_oid = ?1
+         ) ELSE 0 END
     FROM state WHERE path = ?2 AND desired_oid = ?1";
 
-const ALTERNATE: &str = "SELECT 1 FROM state WHERE substr(desired_oid,1,6) = substr(?1,1,6)
-    AND path <> ?2 AND desired_oid = ?1 LIMIT 1";
+pub(crate) struct PreferredCopy {
+    pub prior: Option<FileIdentity>,
+    /// This path is the only destination and has no older checkout.
+    pub standalone: bool,
+}
 
 const CANDIDATES: &str = "SELECT path, desired_oid, materialized_oid, materialized_proof
     FROM state WHERE substr(desired_oid,1,6) = substr(?1,1,6)
@@ -87,30 +98,26 @@ impl<'a> CopyQuery<'a> {
         Ok(false)
     }
 
-    pub(crate) fn direct(
+    /// Match the preferred path within the selection. The replacement
+    /// check covers the whole generation, including unselected copies.
+    pub(crate) fn preferred(
         &self,
         oid: Oid,
-        path: GatPath,
-    ) -> Result<Option<(GatPath, Option<FileIdentity>)>> {
-        if !self.selection.matches(&path) {
+        path: &GatPath,
+        check_replacements: bool,
+    ) -> Result<Option<PreferredCopy>> {
+        if !self.selection.matches(path) {
             return Ok(None);
         }
-        let mut stmt = self.store.conn.prepare_cached(FIRST)?;
-        let mut rows = stmt.query((oid.as_bytes(), path.as_str()))?;
+        let mut stmt = self.store.conn.prepare_cached(PREFERRED)?;
+        let mut rows = stmt.query((oid.as_bytes(), path.as_str(), check_replacements))?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let prior = prior_identity(row, &path)?;
-        Ok(Some((path, prior)))
-    }
-
-    /// Check the entire generation, including destinations outside the selection.
-    pub(crate) fn has_alternate(&self, oid: Oid, path: &GatPath) -> Result<bool> {
-        Ok(self
-            .store
-            .conn
-            .prepare_cached(ALTERNATE)?
-            .exists((oid.as_bytes(), path.as_str()))?)
+        Ok(Some(PreferredCopy {
+            prior: prior_identity(row, path)?,
+            standalone: row.get(4)?,
+        }))
     }
 
     /// Stop stepping the statement as soon as the caller fills a page.
@@ -261,7 +268,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
         let store = StateStore::open(&repo).unwrap();
-        for sql in [CANDIDATES, ALTERNATE] {
+        for sql in [CANDIDATES, PREFERRED] {
             let mut explain = store
                 .conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -321,8 +328,11 @@ mod tests {
         for (oid, expected) in [(collision, false), (target, true), (collision, false)] {
             update(&mut store, oid);
             let query = CopyQuery::new(&store, &selection);
-            let (first, _) = query.direct(target, path("a")).unwrap().unwrap();
-            assert_eq!(query.has_alternate(target, &first).unwrap(), expected);
+            let first = path("a");
+            let copy = query.preferred(target, &first, true).unwrap().unwrap();
+            assert_eq!(copy.standalone, !expected);
+            let unchecked = query.preferred(target, &first, false).unwrap().unwrap();
+            assert!(!unchecked.standalone);
             let mut copies = Vec::new();
             query
                 .visit(target, Some(&first), None, |name, _| {

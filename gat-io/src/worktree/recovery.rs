@@ -199,6 +199,7 @@ pub(crate) struct RecoveredFile {
 pub(crate) struct RecoveryBatch {
     reader: RecoveryReader,
     pending: Vec<Search>,
+    started: bool,
 }
 
 pub(crate) struct RecoveryFailure {
@@ -322,7 +323,6 @@ struct Search {
     stage: Stage,
     candidates: Vec<Candidate>,
     preferred: Option<GatPath>,
-    may_replace: bool,
     after: Option<GatPath>,
     continuation: Continuation,
     #[cfg(any(test, feature = "test-support"))]
@@ -400,62 +400,30 @@ impl Search {
 
 impl RecoveryBatch {
     pub(crate) fn transfer(
-        sources: &mut RecoverySources<'_>,
+        sources: &RecoverySources<'_>,
         requests: impl IntoIterator<Item = (usize, Oid, Option<GatPath>)>,
     ) -> Self {
         Self::new(sources, RecoveryScope::Transfer, requests)
     }
 
     fn new(
-        sources: &mut RecoverySources<'_>,
+        sources: &RecoverySources<'_>,
         scope: RecoveryScope,
         requests: impl IntoIterator<Item = (usize, Oid, Option<GatPath>)>,
     ) -> Self {
         let pending = requests
             .into_iter()
-            .map(|(slot, oid, representative)| {
-                let mut search = Search {
-                    slot,
-                    oid,
-                    stage: Stage::default(),
-                    preferred: None,
-                    may_replace: true,
-                    after: None,
-                    // Nearly every object has a single selected copy.
-                    candidates: Vec::with_capacity(1),
-                    continuation: Continuation::Done,
-                    #[cfg(any(test, feature = "test-support"))]
-                    checked: 0,
-                };
-                // A transfer already has one selected path. Try it before
-                // preparing a lookup for alternate sources.
-                if let Some(path) = representative
-                    && let Index::Store(query) = &sources.index
-                    && (sources.eligible)(&path)
-                    && let Ok(Some((path, prior))) = query.direct(oid, path)
-                {
-                    // With a clean ledger, defer the reverse lookup until
-                    // this file fails. For dirty generations only a proven
-                    // singleton can elide the replacement checkpoint.
-                    if prior.is_none_or(|file| file.oid == oid)
-                        && matches!(
-                            sources.replacements.required(|| query.has_dirty()),
-                            Ok(true)
-                        )
-                        && matches!(query.has_alternate(oid, &path), Ok(false))
-                    {
-                        search.may_replace = false;
-                    } else {
-                        search.continuation = Continuation::NextPage;
-                    }
-                    search.preferred = Some(path.clone());
-                    search.candidates.push(Candidate {
-                        path,
-                        prior,
-                        observation: None,
-                    });
-                }
-                search
+            .map(|(slot, oid, preferred)| Search {
+                slot,
+                oid,
+                stage: Stage::default(),
+                preferred,
+                after: None,
+                // Nearly every object has a single selected copy.
+                candidates: Vec::with_capacity(1),
+                continuation: Continuation::NextPage,
+                #[cfg(any(test, feature = "test-support"))]
+                checked: 0,
             })
             .collect();
         Self {
@@ -466,6 +434,7 @@ impl RecoveryBatch {
                 remember: sources.observations.is_some(),
             },
             pending,
+            started: false,
         }
     }
 
@@ -486,16 +455,16 @@ impl RecoveryBatch {
         if self.pending.is_empty() || self.reader.source.is_cancelled() {
             return Ok(false);
         }
-        sources
-            .checkpoint(self.reader.scope, &self.pending)
-            .map_err(|source| {
-                let first = &self.pending[0];
-                RecoveryFailure {
-                    slot: first.slot,
-                    oid: first.oid,
+        if !self.started {
+            sources
+                .start(self.reader.scope, &mut self.pending)
+                .map_err(|source| RecoveryFailure {
+                    slot: self.pending[0].slot,
+                    oid: self.pending[0].oid,
                     source,
-                }
-            })?;
+                })?;
+            self.started = true;
+        }
         let limit = (VERIFY_WINDOW / self.pending.len()).clamp(1, 32);
         if let Some(first) = self
             .pending
@@ -846,23 +815,48 @@ impl<'a> RecoverySources<'a> {
         }
     }
 
-    fn checkpoint(&self, scope: RecoveryScope, pending: &[Search]) -> CacheResult<()> {
-        let needed = self
-            .replacements
-            .required(|| match (&self.index, scope) {
-                (Index::Store(query), RecoveryScope::Transfer) => query.has_dirty(),
-                // Repair follows the current lock, even with an out-of-date mirror.
-                (Index::Repair { prior, .. }, RecoveryScope::Repair) => Ok(prior.is_some()),
-                // Checkout has a pass checkpoint. Preview never publishes.
-                _ => Ok(false),
-            })
-            .map_err(|error| crate::CacheError::WorktreeState(Box::new(error)))?;
-        if needed {
-            let targets = pending.iter().filter(|search| search.may_replace);
-            self.replacements
-                .protect(&self.source.root, targets.map(|search| search.oid))?;
+    /// Select preferred copies and protect the affected destinations once,
+    /// before workers start. Later pages only narrow these same searches.
+    fn start(&mut self, scope: RecoveryScope, pending: &mut [Search]) -> CacheResult<()> {
+        match (&self.index, scope) {
+            (Index::Store(query), RecoveryScope::Transfer) => {
+                let protect = self
+                    .replacements
+                    .required(|| query.has_dirty())
+                    .map_err(|error| crate::CacheError::WorktreeState(Box::new(error)))?;
+                for search in pending.iter_mut() {
+                    // Without a verified representative, search all eligible
+                    // copies in path order, retaining the checkpoint.
+                    if let Some(path) = search.preferred.take()
+                        && (self.eligible)(&path)
+                        && let Ok(Some(copy)) = query.preferred(search.oid, &path, protect)
+                    {
+                        if copy.standalone {
+                            search.continuation = Continuation::Done;
+                        } else {
+                            search.preferred = Some(path.clone());
+                        }
+                        search.candidates.push(Candidate {
+                            path,
+                            prior: copy.prior,
+                            observation: None,
+                        });
+                    }
+                }
+                if !protect {
+                    return Ok(());
+                }
+            }
+            // Repair follows the current lock, even with an out-of-date mirror.
+            (Index::Repair { prior: Some(_), .. }, RecoveryScope::Repair) => {}
+            // Checkout has a pass checkpoint. Preview never publishes.
+            _ => return Ok(()),
         }
-        Ok(())
+        let targets = pending
+            .iter()
+            .filter(|search| search.continuation == Continuation::NextPage)
+            .map(|search| search.oid);
+        self.replacements.protect(&self.source.root, targets)
     }
 
     fn retire_proofs(&mut self, scope: RecoveryScope) -> CacheResult<()> {
@@ -1475,7 +1469,13 @@ mod tests {
                 )
                 .unwrap();
             assert!(store.has_dirty().unwrap());
-            let selection = Selection::root();
+            // A transfer for a alone still makes the same object available
+            // to a subsequent checkout of z outside this selection.
+            let selection = Selection::from_scope_patterns(
+                gat_core::lexical_path::GatSubpath::Path(path.clone()),
+                Vec::new(),
+                Vec::new(),
+            );
             let mut sources = RecoverySources::from_store(
                 repo.worktree_client().source(),
                 &store,
