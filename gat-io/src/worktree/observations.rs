@@ -1,10 +1,9 @@
-//! Single-use observations between recovery and checkout. Keep discrepancies
-//! for replay, but bound the working set when recovering an entire checkout
-//! whose materialized state is missing.
+//! Single-use observations between recovery and checkout. Only edits and
+//! refuted proofs need to survive losing the optional scratch database.
 
 use super::{FileIdentity, WorktreeCheck};
 use crate::cache::VERIFY_WINDOW;
-use crate::file_state::{CoherentObservation, StatProof, decode_stat_proof, encode_stat_proof};
+use crate::file_state::{CoherentObservation, decode_stat_proof, encode_stat_proof};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OptionalExtension};
@@ -16,8 +15,14 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct WorktreeProofs {
     root: Option<Arc<Path>>,
-    files: HashMap<GatPath, (Oid, CoherentObservation<Oid>)>,
+    files: HashMap<GatPath, Observation>,
     overflow: OnceCell<Option<Box<Connection>>>,
+}
+
+struct Observation {
+    target: Oid,
+    read: CoherentObservation<Oid>,
+    edited: bool,
 }
 
 impl WorktreeProofs {
@@ -35,14 +40,22 @@ impl WorktreeProofs {
                 ..Self::default()
             };
         }
-        // Never evict a mismatch or a refutation of an old
-        // checkout. These can change a decision that needs to be replayed.
+        // A confirmed previous version is as safe to reread as a target
+        // match. Neither should turn a large checkout into a list of edits.
+        let edited = read.value != oid && prior.is_none_or(|file| file.oid != read.value);
         if self.files.len() < VERIFY_WINDOW
-            || read.value != oid
+            || edited
             || prior.is_some_and(|file| file.contradicted_by(read.value, read.proof))
             || self.files.contains_key(&path)
         {
-            self.files.insert(path, (oid, read));
+            self.files.insert(
+                path,
+                Observation {
+                    target: oid,
+                    read,
+                    edited,
+                },
+            );
             return;
         }
 
@@ -51,7 +64,7 @@ impl WorktreeProofs {
         if let Some(db) = self
             .overflow
             .get_or_init(|| open_scratch().ok().map(Box::new))
-            && save_match(db, &path, &oid, &read.proof).is_err()
+            && save_match(db, &path, &oid, &read).is_err()
         {
             self.overflow = OnceCell::from(None);
         }
@@ -60,7 +73,7 @@ impl WorktreeProofs {
     pub(super) fn mismatches(&self) -> impl Iterator<Item = &GatPath> {
         self.files
             .iter()
-            .filter_map(|(path, (oid, read))| (*oid != read.value).then_some(path))
+            .filter_map(|(path, observation)| observation.edited.then_some(path))
     }
 
     pub(super) fn needs_replay(&self, path: &GatPath) -> bool {
@@ -84,9 +97,9 @@ impl WorktreeProofs {
         }
         for (check, slot) in checks.iter().zip(&mut files) {
             if let WorktreeCheck::Desired { entry, .. } = check
-                && let Some((oid, read)) = self.files.remove(&entry.path)
+                && let Some(observation) = self.files.remove(&entry.path)
             {
-                *slot = (oid == entry.oid).then_some(read);
+                *slot = (observation.target == entry.oid).then_some(observation.read);
             }
         }
         files
@@ -101,7 +114,7 @@ fn open_scratch() -> rusqlite::Result<Connection> {
         "PRAGMA cache_size = -1024;
          BEGIN;
          CREATE TABLE matches (
-             path TEXT PRIMARY KEY, oid BLOB NOT NULL, proof BLOB NOT NULL
+             path TEXT PRIMARY KEY, target BLOB NOT NULL, previous BLOB, proof BLOB NOT NULL
          ) WITHOUT ROWID;",
     )?;
     Ok(db)
@@ -111,10 +124,16 @@ fn save_match(
     db: &Connection,
     path: &GatPath,
     oid: &Oid,
-    proof: &StatProof,
+    read: &CoherentObservation<Oid>,
 ) -> rusqlite::Result<()> {
-    db.prepare_cached("INSERT OR REPLACE INTO matches VALUES (?1, ?2, ?3)")?
-        .execute((path.as_str(), oid.as_bytes(), encode_stat_proof(proof)))?;
+    let previous = (read.value != *oid).then_some(read.value.as_bytes());
+    db.prepare_cached("INSERT OR REPLACE INTO matches VALUES (?1, ?2, ?3, ?4)")?
+        .execute((
+            path.as_str(),
+            oid.as_bytes(),
+            previous,
+            encode_stat_proof(&read.proof),
+        ))?;
     Ok(())
 }
 
@@ -125,17 +144,20 @@ fn take_matches(
     checks: &[WorktreeCheck<'_>],
     files: &mut [Option<CoherentObservation<Oid>>],
 ) -> rusqlite::Result<()> {
-    let mut stmt = db.prepare_cached("DELETE FROM matches WHERE path=?1 RETURNING oid, proof")?;
+    let mut stmt = db.prepare_cached(
+        "DELETE FROM matches WHERE path=?1 RETURNING target, coalesce(previous, target), proof",
+    )?;
     for (check, slot) in checks.iter().zip(files) {
         if let WorktreeCheck::Desired { entry, .. } = check {
             *slot = stmt
                 .query_row([entry.path.as_str()], |row| {
-                    let oid: [u8; 32] = row.get(0)?;
-                    let bytes: [u8; crate::file_state::ENCODED_LEN] = row.get(1)?;
+                    let target: [u8; 32] = row.get(0)?;
+                    let actual = Oid::from_bytes(row.get(1)?);
+                    let bytes: [u8; crate::file_state::ENCODED_LEN] = row.get(2)?;
                     Ok(decode_stat_proof(&bytes)
-                        .filter(|_| &oid == entry.oid.as_bytes())
+                        .filter(|_| &target == entry.oid.as_bytes())
                         .map(|proof| CoherentObservation {
-                            value: entry.oid,
+                            value: actual,
                             proof,
                         }))
                 })
@@ -149,7 +171,40 @@ fn take_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_state::StatProof;
     use gat_core::lock::Entry;
+
+    #[test]
+    fn confirmed_previous_versions_remain_bounded_and_keep_their_actual_digest() {
+        let root: Arc<Path> = Path::new("repo").into();
+        let target = Oid::from_bytes([1; 32]);
+        let previous = Oid::from_bytes([2; 32]);
+        let prior = FileIdentity {
+            oid: previous,
+            proof: Some(StatProof::for_test(10, 4, 0)),
+        };
+        let read = CoherentObservation {
+            value: previous,
+            proof: StatProof::for_test(10, 5, 0),
+        };
+        let mut proofs = WorktreeProofs::default();
+        let entry = |index| Entry {
+            path: GatPath::parse_canonical(&format!("data/{index}")).unwrap(),
+            oid: target,
+        };
+        for i in 0..2 * VERIFY_WINDOW {
+            proofs.record(&root, entry(i).path, target, Some(prior), read);
+        }
+        assert_eq!(proofs.files.len(), VERIFY_WINDOW);
+        assert_eq!(proofs.mismatches().count(), 0);
+
+        let sample = [entry(0), entry(VERIFY_WINDOW)];
+        let checks = sample
+            .each_ref()
+            .map(|entry| WorktreeCheck::Desired { entry, prior: None });
+        assert_eq!(proofs.take(&root, &checks), [Some(read); 2]);
+        assert_eq!(proofs.take(&root, &checks), [None; 2]);
+    }
 
     #[test]
     fn large_rebuilds_retain_one_use_matches_and_keep_conflicts_available_for_replay() {
