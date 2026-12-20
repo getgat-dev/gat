@@ -32,8 +32,8 @@ enum Counterparts<'a> {
 }
 
 /// A folded prefix is only a candidate, even if it matches exactly.
-/// Keep possible owners above and below each selected path. An appended
-/// slash distinguishes a literal file or scope from a partial glob prefix.
+/// Keep possible owners at each selected path and its ancestors. Only
+/// scopes and glob prefixes can also select descendants.
 /// Directory samples may end inside a UTF-8 character. Only the original
 /// path is used to construct a seek key.
 #[derive(Default)]
@@ -49,8 +49,14 @@ impl SpellingBounds {
                     keys.clear();
                     break;
                 }
-                CandidateBound::Scope(path) | CandidateBound::Exact(path) => {
-                    spelling_literal(&path)
+                CandidateBound::Scope(path) => spelling_literal(&path),
+                CandidateBound::Exact(path) => {
+                    // NUL cannot occur in a path. Unlike a scope's slash
+                    // it matches only the end of the name and keeps any
+                    // separately selected descendants distinct in the union.
+                    let mut key = spelling_key(&path);
+                    key.push('\0');
+                    key
                 }
                 CandidateBound::Prefix(prefix) => spelling_prefix(&prefix),
             };
@@ -914,6 +920,8 @@ mod tests {
 
         for (patterns, count) in [
             (&["Readme", "absent"][..], 1),
+            (&["Readme", "old"][..], 1),
+            (&["Readme", "old", "OLD/2178", "models/one"][..], 3),
             (&["Models/**", "Rea*", "Readme"][..], 2),
         ] {
             let before = super::super::query::test_support::snapshot().3;
