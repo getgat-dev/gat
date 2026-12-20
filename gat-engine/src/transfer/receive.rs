@@ -23,6 +23,14 @@ pub struct ReceiveObject {
     pub(super) entries: u64,
 }
 
+impl super::in_flight::Transfer for ReceiveObject {
+    type Key = Oid;
+
+    fn key(&self) -> Oid {
+        self.oid
+    }
+}
+
 impl ReceiveObject {
     #[must_use]
     pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {

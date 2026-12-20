@@ -2,8 +2,15 @@
 //! in input order.
 
 use gat_core::progress::ProgressHandle;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
+
+/// Identity used by selection to admit one transfer for several paths.
+pub(super) trait Transfer {
+    type Key: Eq + std::hash::Hash;
+
+    fn key(&self) -> Self::Key;
+}
 
 struct Slot<T, S> {
     item: T,
@@ -15,33 +22,37 @@ struct Slot<T, S> {
 /// operation-wide input index and retires once it and every earlier
 /// obligation have completed, so retained metadata spans at most the
 /// coordinator's in-flight limit while results stay in input order.
-pub(crate) struct InFlight<T, S> {
+pub(super) struct InFlight<T: Transfer, S> {
     first: usize,
     slots: VecDeque<Slot<T, S>>,
+    // Built only for non-adjacent repeats with visible progress. Once
+    // populated, this covers exactly the live slots until the queue drains.
+    positions: HashMap<T::Key, usize>,
     // Repeated paths can trigger a poll without reserving object slots.
     shared: usize,
 }
 
-impl<T, S> Default for InFlight<T, S> {
+impl<T: Transfer, S> Default for InFlight<T, S> {
     fn default() -> Self {
         Self {
             first: 0,
             slots: VecDeque::new(),
+            positions: HashMap::new(),
             shared: 0,
         }
     }
 }
 
-impl<T, S> InFlight<T, S> {
+impl<T: Transfer, S> InFlight<T, S> {
     /// Admitted obligations not yet retired, including completed ones
     /// waiting behind an earlier unfinished obligation.
-    pub(crate) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.slots.len()
     }
 
     /// Bound the walk between polls independently of the object limit.
     /// Only actual object slots can require waiting for a completion.
-    pub(crate) fn take_shared_window(&mut self, limit: NonZeroUsize) -> bool {
+    pub(super) fn take_shared_window(&mut self, limit: NonZeroUsize) -> bool {
         if self.shared == 0 || self.len() + self.shared < limit.get() {
             return false;
         }
@@ -50,28 +61,32 @@ impl<T, S> InFlight<T, S> {
     }
 
     /// Appends `item` and returns its input index.
-    pub(crate) fn admit(&mut self, item: T) -> usize {
+    pub(super) fn admit(&mut self, item: T) -> usize {
         self.admit_for(item, 1)
     }
 
-    pub(crate) fn admit_for(&mut self, item: T, entries: u64) -> usize {
+    pub(super) fn admit_for(&mut self, item: T, entries: u64) -> usize {
+        let index = self.first + self.slots.len();
+        if !self.positions.is_empty() {
+            self.positions.insert(item.key(), index);
+        }
         self.slots.push_back(Slot {
             item,
             status: None,
             entries,
         });
-        self.first + self.slots.len() - 1
+        index
     }
 
     /// The admitted, not yet retired obligation at `index`.
     ///
     /// # Panics
     /// Panics if `index` was retired or never admitted.
-    pub(crate) fn get(&self, index: usize) -> &T {
+    pub(super) fn get(&self, index: usize) -> &T {
         &self.slots[self.offset(index)].item
     }
 
-    pub(crate) fn entries(&self, index: usize) -> u64 {
+    pub(super) fn entries(&self, index: usize) -> u64 {
         self.slots[self.offset(index)].entries
     }
 
@@ -80,17 +95,17 @@ impl<T, S> InFlight<T, S> {
     /// requests stop admission, so an absent request has already succeeded.
     /// Returns whether the coordinator needs to poll for work now.
     #[must_use]
-    pub(crate) fn share(
+    pub(super) fn share(
         &mut self,
         limit: NonZeroUsize,
         progress: &ProgressHandle,
-        matches: impl Fn(&T) -> bool,
+        key: T::Key,
     ) -> bool {
         if !self.slots.is_empty() {
             self.shared += 1;
         }
         if progress.is_enabled() {
-            if let Some(slot) = self.slots.iter_mut().rev().find(|slot| matches(&slot.item))
+            if let Some(slot) = self.shared_slot(key)
                 && slot.status.is_none()
             {
                 slot.entries += 1;
@@ -101,11 +116,27 @@ impl<T, S> InFlight<T, S> {
         self.take_shared_window(limit)
     }
 
+    fn shared_slot(&mut self, key: T::Key) -> Option<&mut Slot<T, S>> {
+        if self.slots.back()?.item.key() == key {
+            return self.slots.back_mut();
+        }
+        if self.positions.is_empty() {
+            self.positions.extend(
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| (slot.item.key(), self.first + i)),
+            );
+        }
+        let index = *self.positions.get(&key)?;
+        self.slots.get_mut(index - self.first)
+    }
+
     /// Records the terminal status of the obligation at `index`.
     ///
     /// # Panics
     /// Panics if `index` is not in flight or already completed.
-    pub(crate) fn complete(&mut self, index: usize, status: S) {
+    pub(super) fn complete(&mut self, index: usize, status: S) {
         let offset = self.offset(index);
         assert!(
             self.slots[offset].status.replace(status).is_none(),
@@ -114,9 +145,12 @@ impl<T, S> InFlight<T, S> {
     }
 
     /// Retires the completed prefix in input order.
-    pub(crate) fn retire(&mut self, mut retired: impl FnMut(T, S)) {
+    pub(super) fn retire(&mut self, mut retired: impl FnMut(T, S)) {
         while self.slots.front().is_some_and(|slot| slot.status.is_some()) {
             let slot = self.slots.pop_front().unwrap();
+            if !self.positions.is_empty() {
+                self.positions.remove(&slot.item.key());
+            }
             self.first += 1;
             self.shared = 0;
             retired(slot.item, slot.status.unwrap());
@@ -125,9 +159,10 @@ impl<T, S> InFlight<T, S> {
 
     /// Retires every completed obligation in input order and drops the
     /// unfinished ones, once a stopped coordinator will finish no more.
-    pub(crate) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
+    pub(super) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
         self.first += self.slots.len();
         self.shared = 0;
+        self.positions.clear();
         for slot in self.slots.drain(..) {
             if let Some(status) = slot.status {
                 retired(slot.item, status);
@@ -147,19 +182,56 @@ impl<T, S> InFlight<T, S> {
 mod tests {
     use super::*;
 
+    impl Transfer for &'static str {
+        type Key = Self;
+
+        fn key(&self) -> Self {
+            self
+        }
+    }
+
+    #[test]
+    fn distant_repeats_index_only_the_current_window() {
+        let mut active = InFlight::default();
+        for item in ["a", "b", "c"] {
+            active.admit(item);
+        }
+        assert_eq!(active.shared_slot("c").unwrap().item, "c");
+        assert!(active.positions.is_empty());
+        for _ in 0..5 {
+            active.shared_slot("a").unwrap().entries += 1;
+            active.shared_slot("b").unwrap().entries += 1;
+        }
+        assert_eq!(active.entries(0), 6);
+        assert_eq!(active.positions.len(), active.len());
+        active.complete(0, ());
+        active.retire(|_, ()| {});
+        active.admit("d");
+        active.admit("e");
+        assert!(active.shared_slot("a").is_none());
+        assert_eq!(active.shared_slot("b").unwrap().entries, 6);
+        assert_eq!(active.shared_slot("d").unwrap().item, "d");
+        assert_eq!(active.positions.len(), active.len());
+        active.abandon(|_, ()| {});
+        assert!(active.positions.is_empty());
+        active.admit("f");
+        assert!(active.shared_slot("d").is_none());
+    }
+
     #[test]
     fn shared_paths_fill_the_window_without_consuming_object_slots() {
         let mut active = InFlight::default();
         let limit = NonZeroUsize::new(4).unwrap();
         let quiet = ProgressHandle::default();
-        active.admit('a');
-        active.admit('b');
-        assert!(!active.share(limit, &quiet, |item| *item == 'a'));
-        assert!(active.share(limit, &quiet, |item| *item == 'b'));
+        active.admit("a");
+        active.admit("b");
+        assert!(!active.share(limit, &quiet, "a"));
+        assert!(active.share(limit, &quiet, "b"));
+        assert!(active.positions.is_empty());
         assert_eq!(active.len(), 2);
         assert!(!active.take_shared_window(limit));
-        assert!(!active.share(limit, &quiet, |_| unreachable!()));
-        active.admit('c');
+        assert!(!active.share(limit, &quiet, "a"));
+        active.admit("c");
         assert!(active.take_shared_window(limit));
         active.complete(0, ());
         active.retire(|_, ()| {});
@@ -167,7 +239,7 @@ mod tests {
         active.complete(2, ());
         active.retire(|_, ()| {});
         for _ in 0..limit.get() {
-            assert!(!active.share(limit, &quiet, |_| unreachable!()));
+            assert!(!active.share(limit, &quiet, "a"));
         }
     }
 
@@ -199,7 +271,7 @@ mod tests {
     #[should_panic(expected = "transfer obligation completed more than once")]
     fn completing_twice_is_rejected() {
         let mut in_flight = InFlight::default();
-        in_flight.admit(());
+        in_flight.admit("a");
         in_flight.complete(0, ());
         in_flight.complete(0, ());
     }
@@ -223,9 +295,9 @@ mod tests {
     #[should_panic(expected = "transfer obligation is in flight")]
     fn retired_indices_are_no_longer_addressable() {
         let mut in_flight = InFlight::default();
-        in_flight.admit(());
+        in_flight.admit("a");
         in_flight.complete(0, ());
-        in_flight.retire(|(), ()| {});
+        in_flight.retire(|_, ()| {});
         in_flight.get(0);
     }
 }

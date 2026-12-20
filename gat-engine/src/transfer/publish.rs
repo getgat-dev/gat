@@ -50,6 +50,14 @@ pub struct RemoteCopy {
     pub remote: ResolvedRemote,
 }
 
+impl super::in_flight::Transfer for RemoteCopy {
+    type Key = (Oid, RemoteId);
+
+    fn key(&self) -> Self::Key {
+        (self.oid, self.remote.id())
+    }
+}
+
 impl RemoteCopy {
     #[must_use]
     pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {
@@ -748,7 +756,7 @@ impl<'op, M: Mode> Pipeline<'op, M> {
                 if self.state.in_flight.share(
                     self.services.limits.transfer.in_flight,
                     &self.progress,
-                    |object| object.oid == oid && object.remote.id() == destination,
+                    (oid, destination),
                 ) {
                     return self.make_room(retired);
                 }

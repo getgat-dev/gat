@@ -161,7 +161,7 @@ impl<'op> Downloader<'op> {
         if pipeline.in_flight.share(
             pipeline.services.limits.transfer.in_flight,
             &pipeline.progress,
-            |object| object.oid == oid,
+            oid,
         ) {
             pipeline.make_room(true)?;
         }
