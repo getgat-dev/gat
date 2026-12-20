@@ -1,7 +1,9 @@
 //! Single-pass v1 decoding and complete single-file certification.
 mod kernels;
 
+use super::codec::PathOrder;
 use super::{InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
+use crate::lexical_path::GatPathRef;
 use crate::oid::Oid;
 use std::borrow::Cow;
 
@@ -37,18 +39,24 @@ impl<'a> ValidatedLockFile<'a> {
         kernels::Kernel::selected().decode(Cow::Owned(source))
     }
 
-    // Keep the row loop in the feature-enabled caller: ordinary inline hints
+    // Keep the row loop in the feature-enabled caller. Ordinary inline hints
     // leave this large body out of line and force a per-row SIMD call boundary.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn decode_with(
         source: Cow<'a, str>,
-        row: impl Fn(&[u8; 64], &[u8]) -> Option<([u8; 32], usize, bool)>,
+        row: impl Fn(&[u8; 64], &[u8]) -> Option<kernels::RowScan>,
     ) -> Result<Self> {
+        let mut result = Self {
+            source,
+            arena: String::new(),
+            rows: Vec::new(),
+        };
+        let source = &result.source;
         if source.is_empty() {
             return Err(LockDomainError::Empty.into());
         }
-        let Some(header) = source
+        let Some(body) = source
             .strip_prefix(VERSION)
             .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
         else {
@@ -58,29 +66,22 @@ impl<'a> ValidatedLockFile<'a> {
             }
             .into());
         };
-        let mut pos = source.len() - header.len();
-        let mut result = Self {
-            source,
-            arena: String::new(),
-            rows: Vec::new(),
-        };
-        let mut stack: Vec<usize> = Vec::new();
-        while pos < result.source.len() {
+        let mut bytes = body.as_bytes();
+        let mut order = PathOrder::default();
+        while !bytes.is_empty() {
             let line = result.rows.len() + 2;
-            let bytes = result.source.as_bytes();
             let malformed = |reason| LockDomainError::MalformedRow { line, reason };
-            if bytes.get(pos + 64) != Some(&b'\t') {
+            let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
                 return Err(malformed(MalformedRowReason::InvalidSeparator).into());
-            }
-            let hash: &[u8; 64] = bytes[pos..pos + 64].try_into().expect("fixed hash width");
-            let start = pos + 65;
-            let Some((oid, len, has_special)) = row(hash, &bytes[start..]) else {
+            };
+            let start = source.len() - rest.len();
+            let Some(scan) = row(hash, rest) else {
                 // Only the cold error path distinguishes digest errors from truncation.
                 if crate::hex::decode::<32>(hash).is_none() {
                     return Err(LockDomainError::InvalidOid {
                         line,
                         // `lines` also drops a framing CR.
-                        path: result.source[start..]
+                        path: source[start..]
                             .lines()
                             .next()
                             .unwrap_or_default()
@@ -91,79 +92,37 @@ impl<'a> ValidatedLockFile<'a> {
                 }
                 return Err(malformed(MalformedRowReason::MissingLineFeed).into());
             };
-            let field = &result.source[start..start + len];
+            let field = &source[start..start + scan.end];
             let field = field.strip_suffix('\r').unwrap_or(field);
-            let arena_start = result.arena.len();
-            let arena = has_special && field.contains('\\');
-            let path = if arena {
+            let (path, offset) = if scan.has_special {
+                let start = result.arena.len();
+                // This also rejects raw controls, including a bare CR.
                 decode_escaped(field, &mut result.arena).ok_or_else(|| {
                     LockDomainError::NonCanonicalPath {
                         line,
                         path: field.to_owned(),
                     }
                 })?;
-                &result.arena[arena_start..]
+                (&result.arena[start..], source.len() + start)
             } else {
-                field
+                (field, start)
             };
-            if !arena && has_special {
-                return Err(LockDomainError::NonCanonicalPath {
-                    line,
-                    path: path.to_owned(),
-                }
-                .into());
+            if scan.components_valid {
+                // All backslashes have been decoded or rejected. Keep the
+                // SIMD proof in sync with the canonical path grammar.
+                debug_assert!(GatPathRef::parse_canonical(path).is_ok());
+            } else {
+                super::codec::validate_path(path, line)?;
             }
-            super::codec::validate_path(path, line)?;
             if let Some(previous) = result.rows.last() {
-                let previous = result.path(previous);
-                match previous.cmp(path) {
-                    std::cmp::Ordering::Equal => {
-                        return Err(LockDomainError::DuplicatePath {
-                            path: path.to_owned(),
-                            line: Some(line),
-                        }
-                        .into());
-                    }
-                    std::cmp::Ordering::Greater => {
-                        return Err(malformed(MalformedRowReason::UnorderedPath {
-                            path: path.to_owned(),
-                        })
-                        .into());
-                    }
-                    std::cmp::Ordering::Less => {}
-                }
-                // Retain possible ancestors across intervening siblings such
-                // as `a`, `a-`, `a/b`. Most rows never enter the stack.
-                while stack
-                    .last()
-                    .is_some_and(|&i| !path.starts_with(result.path(&result.rows[i])))
-                {
-                    stack.pop();
-                }
-                if previous.len() < path.len() && path.starts_with(previous) {
-                    stack.push(result.rows.len() - 1);
-                }
-                if let Some(&i) = stack.last()
-                    && path.as_bytes().get(result.rows[i].len) == Some(&b'/')
-                {
-                    return Err(LockDomainError::DirectoryPrefixConflict {
-                        ancestor: result.path(&result.rows[i]).to_owned(),
-                        descendant: path.to_owned(),
-                    }
-                    .into());
-                }
+                order.check_next(result.path(previous), path, Some(line))?;
             }
-            let row = Row {
-                start: if arena {
-                    result.source.len() + arena_start
-                } else {
-                    start
-                },
+            result.rows.push(Row {
+                start: offset,
                 len: path.len(),
-                oid: Oid::from_bytes(oid),
-            };
-            result.rows.push(row);
-            pos = start + len + 1;
+                oid: Oid::from_bytes(scan.oid),
+            });
+            bytes = &rest[scan.end + 1..];
         }
         #[cfg(any(test, feature = "test-support"))]
         test_probes::record_file_validation_parse();
@@ -179,15 +138,13 @@ impl<'a> ValidatedLockFile<'a> {
     }
 
     /// Iterate borrowed semantic rows after complete certification.
-    pub fn rows(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (crate::lexical_path::GatPathRef<'_>, Oid)> + '_ {
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + '_ {
         self.rows.iter().map(|row| self.borrow_row(row))
     }
 
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
-    pub fn find(&self, path: &str) -> Option<(crate::lexical_path::GatPathRef<'_>, Oid)> {
+    pub fn find(&self, path: &str) -> Option<(GatPathRef<'_>, Oid)> {
         let index = self
             .rows
             .binary_search_by(|row| self.path(row).cmp(path))
@@ -195,39 +152,26 @@ impl<'a> ValidatedLockFile<'a> {
         Some(self.borrow_row(&self.rows[index]))
     }
 
-    fn borrow_row(&self, row: &Row) -> (crate::lexical_path::GatPathRef<'_>, Oid) {
-        (
-            crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-            row.oid,
-        )
+    fn borrow_row(&self, row: &Row) -> (GatPathRef<'_>, Oid) {
+        (GatPathRef::from_validated(self.path(row)), row.oid)
     }
 }
 
-pub(super) fn decode_escaped(field: &str, arena: &mut String) -> Option<()> {
-    let bytes = field.as_bytes();
-    let mut start = 0;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] < 32 {
+fn decode_escaped(mut field: &str, arena: &mut String) -> Option<()> {
+    while let Some(pos) = field.bytes().position(|b| b < 32 || b == b'\\') {
+        let (plain, escape) = field.split_at(pos);
+        let [b'\\', b'x', high, low, ..] = *escape.as_bytes() else {
             return None;
-        }
-        if bytes[pos] != b'\\' {
-            pos += 1;
-            continue;
-        }
-        arena.push_str(&field[start..pos]);
-        if bytes.get(pos + 1) != Some(&b'x') {
-            return None;
-        }
-        let value = crate::hex::decode_pair(*bytes.get(pos + 2)?, *bytes.get(pos + 3)?)?;
+        };
+        let value = crate::hex::decode_pair(high, low)?;
         if value >= 32 {
             return None;
         }
+        arena.push_str(plain);
         arena.push(char::from(value));
-        pos += 4;
-        start = pos;
+        field = &escape[4..];
     }
-    arena.push_str(&field[start..]);
+    arena.push_str(field);
     Some(())
 }
 
@@ -374,56 +318,13 @@ mod tests {
             owned.rows().collect::<Vec<_>>(),
             view.rows().collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn ordered_prefix_stack_agrees_with_pairwise_reference() {
-        let names = [
-            "a",
-            "a.b",
-            "a/b",
-            "a/b/c",
-            "a/b.c",
-            "a0",
-            "b",
-            "b/c",
-            "é",
-            "日本語",
-            "C:foo",
-            "a\0",
-            "a\t",
-            "a\"",
-            " space ",
-        ];
-        for a in names {
-            for b in names {
-                for c in names {
-                    let mut paths = [a, b, c];
-                    paths.sort_unstable();
-                    let conflict = (0..3).any(|i| {
-                        ((i + 1)..3).any(|j| {
-                            paths[i] == paths[j]
-                                || super::super::codec::is_directory_prefix(paths[i], paths[j])
-                        })
-                    });
-                    let lock = Lock {
-                        entries: paths
-                            .iter()
-                            .map(|p| Entry {
-                                path: GatPath::parse_canonical(p).unwrap(),
-                                oid: Oid::from_bytes([0; 32]),
-                            })
-                            .collect(),
-                    };
-                    assert_eq!(
-                        ValidatedLockFile::parse(&lock.to_string()).is_err(),
-                        conflict,
-                        "{paths:?}"
-                    );
-                }
-            }
-        }
-        assert!(ValidatedLockFile::parse(&document(&["z", "a"])).is_err());
+        let materialized = Lock::parse(&text).unwrap();
+        assert!(
+            view.rows().eq(materialized
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+        );
     }
 
     // Row-level kernel equivalence (every digest byte, every special position,

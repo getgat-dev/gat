@@ -1,15 +1,16 @@
-//! SSE2 and AVX2 row kernels. Every load is unaligned and bounded by the
-//! fixed digest width or by an explicit remaining-length check on `path`.
+//! SSE2 and AVX2 row kernels. Loads and stores are unaligned and bounded by
+//! fixed-size digest arrays and path blocks.
 
-use super::{DecodedRow, finish, tail};
+use super::{RowScan, tail};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_min_epu8,
-    _mm_movemask_epi8, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16,
+    __m128i, __m256i, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128,
+    _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16,
     _mm_slli_epi16, _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8,
-    _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_min_epu8,
-    _mm256_movemask_epi8, _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
+    _mm256_adds_epu8, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+    _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16,
+    _mm256_storeu_si256, _mm256_sub_epi8,
 };
 use std::borrow::Cow;
 
@@ -35,18 +36,26 @@ pub(super) unsafe fn decode_sse2(source: Cow<'_, str>) -> Result<ValidatedLockFi
     ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_sse2(hash, path) })
 }
 
+// After wrapping subtraction, only 0..=9 and 0..=5 are valid in the
+// respective ranges. Unsigned saturating addition sets the top bit for
+// every value outside the range, including bytes below its lower bound.
+// AND the two flags to reject bytes outside both ranges.
+const DIGIT_BIAS: i8 = i8::MAX - 9;
+const LETTER_BIAS: i8 = i8::MAX - 5;
+
 #[inline]
 #[target_feature(enable = "avx2")]
 fn hex32(x: __m256i) -> (__m256i, __m256i) {
-    let d = _mm256_sub_epi8(x, _mm256_set1_epi8(b'0' as i8));
-    let a = _mm256_sub_epi8(x, _mm256_set1_epi8(b'a' as i8));
-    let digits = _mm256_cmpeq_epi8(_mm256_min_epu8(d, _mm256_set1_epi8(9)), d);
-    let letters = _mm256_cmpeq_epi8(_mm256_min_epu8(a, _mm256_set1_epi8(5)), a);
-    let nibbles = _mm256_add_epi8(
-        _mm256_and_si256(x, _mm256_set1_epi8(15)),
-        _mm256_and_si256(letters, _mm256_set1_epi8(9)),
+    let digit = _mm256_sub_epi8(x, _mm256_set1_epi8(b'0' as i8));
+    let letter = _mm256_sub_epi8(x, _mm256_set1_epi8(b'a' as i8));
+    let invalid = _mm256_and_si256(
+        _mm256_adds_epu8(digit, _mm256_set1_epi8(DIGIT_BIAS)),
+        _mm256_adds_epu8(letter, _mm256_set1_epi8(LETTER_BIAS)),
     );
-    (nibbles, _mm256_or_si256(digits, letters))
+    // For digits the letter offset wrapped high. For letters the digit
+    // offset is at least 49. The smaller value is the decoded nibble.
+    let nibbles = _mm256_min_epu8(digit, _mm256_add_epi8(letter, _mm256_set1_epi8(10)));
+    (nibbles, invalid)
 }
 
 /// # Safety
@@ -55,113 +64,62 @@ fn hex32(x: __m256i) -> (__m256i, __m256i) {
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn row_avx2(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    // SAFETY: the two digest loads read `hash[0..32]` and `hash[32..64]`.
-    // The prologue path load runs only when `path.len() >= 32`; the loop's
-    // runs only when `path.len() - pos >= 32`, where `pos` (0 or 32 after
-    // the prologue, then +32 per iteration) never exceeds `path.len()`, so
-    // the subtraction cannot wrap. The store writes exactly the 32-byte
-    // `oid`. `scan_sse2` receives that same `pos <= path.len()`, and SSE2
-    // is implied by this function's AVX2 precondition.
+pub(super) unsafe fn row_avx2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
+    // SAFETY: the two loads cover exactly the 64-byte digest, the store
+    // covers the 32-byte OID, and each path load reads one complete array.
     unsafe {
-        let (n0, v0) = hex32(_mm256_loadu_si256(hash.as_ptr().cast()));
-        // Expose independent path and digest work in a fixed prologue; the
-        // compiler chooses the actual instruction order.
-        // Even an immediate LF must wait for validation of the second hash block.
-        let first_path = if path.len() >= 32 {
-            let x = _mm256_loadu_si256(path.as_ptr().cast());
-            let ends =
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(10))).cast_unsigned();
-            let controls = _mm256_cmpeq_epi8(_mm256_min_epu8(x, _mm256_set1_epi8(31)), x);
-            let special = _mm256_movemask_epi8(_mm256_or_si256(
-                controls,
-                _mm256_cmpeq_epi8(x, _mm256_set1_epi8(92)),
-            ))
-            .cast_unsigned();
-            Some((ends, special))
-        } else {
-            None
-        };
-        let (n1, v1) = hex32(_mm256_loadu_si256(hash.as_ptr().add(32).cast()));
-        if _mm256_movemask_epi8(_mm256_and_si256(v0, v1)) != -1 {
+        let (n0, bad0) = hex32(_mm256_loadu_si256(hash.as_ptr().cast()));
+        let (n1, bad1) = hex32(_mm256_loadu_si256(hash.as_ptr().add(32).cast()));
+        if _mm256_movemask_epi8(_mm256_or_si256(bad0, bad1)) != 0 {
             return None;
         }
-        // Adjacent nibbles become 16*high + low; values cannot saturate.
+        // Adjacent nibbles become 16*high + low. Values cannot saturate.
         let weights = _mm256_set1_epi16(0x0110);
         let packed = _mm256_packus_epi16(
             _mm256_maddubs_epi16(n0, weights),
             _mm256_maddubs_epi16(n1, weights),
         );
-        // packus is lane-local: restore groups [0, 2, 1, 3].
+        // packus is lane-local. Restore groups [0, 2, 1, 3].
         let packed = _mm256_permute4x64_epi64::<0xD8>(packed);
         let mut oid = [0; 32];
         _mm256_storeu_si256(oid.as_mut_ptr().cast(), packed);
-        let mut pos = 0;
-        let mut first_special = None;
-        if let Some((ends, special)) = first_path {
-            if ends != 0 {
-                let n = ends.trailing_zeros() as usize;
-                let special = special & ((1u32 << n) - 1);
-                if special != 0 {
-                    first_special = Some(special.trailing_zeros() as usize);
-                }
-                return Some(finish(oid, path, n, first_special));
+        scan(oid, path, |block: &[u8; 32]| {
+            let x = _mm256_loadu_si256(block.as_ptr().cast());
+            let slash = _mm256_set1_epi8(b'/' as i8);
+            let mask = |v| _mm256_movemask_epi8(v).cast_unsigned();
+            Masks {
+                controls: mask(_mm256_cmpeq_epi8(
+                    _mm256_min_epu8(x, _mm256_set1_epi8(31)),
+                    x,
+                )),
+                backslashes: mask(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'\\' as i8))),
+                slashes: mask(_mm256_cmpeq_epi8(x, slash)),
+                dots_or_slashes: mask(_mm256_cmpeq_epi8(
+                    _mm256_or_si256(x, _mm256_set1_epi8(1)),
+                    slash,
+                )),
             }
-            if special != 0 {
-                first_special = Some(special.trailing_zeros() as usize);
-            }
-            pos = 32;
-        }
-        while path.len() - pos >= 32 {
-            let x = _mm256_loadu_si256(path.as_ptr().add(pos).cast());
-            let ends =
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(10))).cast_unsigned();
-            let controls = _mm256_cmpeq_epi8(_mm256_min_epu8(x, _mm256_set1_epi8(31)), x);
-            let special = _mm256_movemask_epi8(_mm256_or_si256(
-                controls,
-                _mm256_cmpeq_epi8(x, _mm256_set1_epi8(92)),
-            ))
-            .cast_unsigned();
-            if ends != 0 {
-                let n = ends.trailing_zeros() as usize;
-                let special = special & ((1u32 << n) - 1);
-                if first_special.is_none() && special != 0 {
-                    first_special = Some(pos + special.trailing_zeros() as usize);
-                }
-                return Some(finish(oid, path, pos + n, first_special));
-            }
-            if first_special.is_none() && special != 0 {
-                first_special = Some(pos + special.trailing_zeros() as usize);
-            }
-            pos += 32;
-        }
-        // A 16-byte cleanup avoids scalar work for medium-sized final fragments.
-        scan_sse2(oid, path, pos, first_special)
+        })
     }
 }
 
 #[inline]
 #[target_feature(enable = "sse2")]
 fn hex16(x: __m128i) -> (__m128i, __m128i) {
-    let digits = _mm_and_si128(
-        _mm_cmpgt_epi8(x, _mm_set1_epi8(47)),
-        _mm_cmpgt_epi8(_mm_set1_epi8(58), x),
+    let digit = _mm_sub_epi8(x, _mm_set1_epi8(b'0' as i8));
+    let letter = _mm_sub_epi8(x, _mm_set1_epi8(b'a' as i8));
+    let invalid = _mm_and_si128(
+        _mm_adds_epu8(digit, _mm_set1_epi8(DIGIT_BIAS)),
+        _mm_adds_epu8(letter, _mm_set1_epi8(LETTER_BIAS)),
     );
-    let letters = _mm_and_si128(
-        _mm_cmpgt_epi8(x, _mm_set1_epi8(96)),
-        _mm_cmpgt_epi8(_mm_set1_epi8(103), x),
-    );
-    let nibbles = _mm_or_si128(
-        _mm_and_si128(digits, _mm_sub_epi8(x, _mm_set1_epi8(48))),
-        _mm_and_si128(letters, _mm_sub_epi8(x, _mm_set1_epi8(87))),
-    );
+    let nibbles = _mm_min_epu8(digit, _mm_add_epi8(letter, _mm_set1_epi8(10)));
     // Even bytes hold high nibbles, odd bytes low nibbles. Convert to words
     // before packing, using SSE2 only (no SSSE3 multiply-add dependency).
     let pairs = _mm_or_si128(
         _mm_slli_epi16::<4>(_mm_and_si128(nibbles, _mm_set1_epi16(15))),
         _mm_srli_epi16::<8>(nibbles),
     );
-    (pairs, _mm_or_si128(digits, letters))
+    (pairs, invalid)
 }
 
 /// # Safety
@@ -170,62 +128,96 @@ fn hex16(x: __m128i) -> (__m128i, __m128i) {
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn row_sse2(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
-    // SAFETY: the four 16-byte loads read `hash[0..64]` exactly; the two
-    // 16-byte stores write the 32-byte `oid` exactly. `scan_sse2` starts at
-    // `pos == 0 <= path.len()`, and SSE2 is this function's precondition.
+pub(super) unsafe fn row_sse2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
+    // SAFETY: the four loads cover exactly the 64-byte digest, the two stores
+    // cover the 32-byte OID, and each path load reads one complete array.
     unsafe {
-        let (p0, v0) = hex16(_mm_loadu_si128(hash.as_ptr().cast()));
-        let (p1, v1) = hex16(_mm_loadu_si128(hash.as_ptr().add(16).cast()));
-        let (p2, v2) = hex16(_mm_loadu_si128(hash.as_ptr().add(32).cast()));
-        let (p3, v3) = hex16(_mm_loadu_si128(hash.as_ptr().add(48).cast()));
-        let valid = _mm_and_si128(_mm_and_si128(v0, v1), _mm_and_si128(v2, v3));
-        if _mm_movemask_epi8(valid) != 65535 {
+        let (p0, bad0) = hex16(_mm_loadu_si128(hash.as_ptr().cast()));
+        let (p1, bad1) = hex16(_mm_loadu_si128(hash.as_ptr().add(16).cast()));
+        let (p2, bad2) = hex16(_mm_loadu_si128(hash.as_ptr().add(32).cast()));
+        let (p3, bad3) = hex16(_mm_loadu_si128(hash.as_ptr().add(48).cast()));
+        let invalid = _mm_or_si128(_mm_or_si128(bad0, bad1), _mm_or_si128(bad2, bad3));
+        if _mm_movemask_epi8(invalid) != 0 {
             return None;
         }
         let mut oid = [0; 32];
         _mm_storeu_si128(oid.as_mut_ptr().cast(), _mm_packus_epi16(p0, p1));
         _mm_storeu_si128(oid.as_mut_ptr().add(16).cast(), _mm_packus_epi16(p2, p3));
-        scan_sse2(oid, path, 0, None)
+        scan(oid, path, |block: &[u8; 16]| {
+            let x = _mm_loadu_si128(block.as_ptr().cast());
+            let slash = _mm_set1_epi8(b'/' as i8);
+            let mask = |v| _mm_movemask_epi8(v).cast_unsigned();
+            Masks {
+                controls: mask(_mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x)),
+                backslashes: mask(_mm_cmpeq_epi8(x, _mm_set1_epi8(b'\\' as i8))),
+                slashes: mask(_mm_cmpeq_epi8(x, slash)),
+                dots_or_slashes: mask(_mm_cmpeq_epi8(_mm_or_si128(x, _mm_set1_epi8(1)), slash)),
+            }
+        })
     }
 }
 
-/// Continue a scan at `pos` in 16-byte blocks, then bytewise.
-///
-/// # Safety
-///
-/// The running CPU must support SSE2, and `pos <= path.len()`.
-#[allow(unsafe_code)]
-#[inline]
-#[target_feature(enable = "sse2")]
-unsafe fn scan_sse2(
+struct Masks {
+    controls: u32,
+    backslashes: u32,
+    slashes: u32,
+    // ASCII '.' and '/' differ only in the low bit.
+    dots_or_slashes: u32,
+}
+
+// Inline into the feature-enabled caller so classification stays in the loop.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn scan<const N: usize>(
     oid: [u8; 32],
     path: &[u8],
-    mut pos: usize,
-    mut first_special: Option<usize>,
-) -> DecodedRow {
-    // `pos <= path.len()` holds on entry and after each 16-byte step taken
-    // while at least 16 bytes remain, so the subtraction never wraps.
-    while path.len() - pos >= 16 {
-        // SAFETY: the loop condition leaves 16 bytes of `path` at `pos`.
-        let x = unsafe { _mm_loadu_si128(path.as_ptr().add(pos).cast()) };
-        let ends = _mm_movemask_epi8(_mm_cmpeq_epi8(x, _mm_set1_epi8(10))).cast_unsigned();
-        let controls = _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x);
-        let special =
-            _mm_movemask_epi8(_mm_or_si128(controls, _mm_cmpeq_epi8(x, _mm_set1_epi8(92))))
-                .cast_unsigned();
-        if ends != 0 {
-            let n = ends.trailing_zeros() as usize;
-            let special = special & ((1u32 << n) - 1);
-            if first_special.is_none() && special != 0 {
-                first_special = Some(pos + special.trailing_zeros() as usize);
-            }
-            return Some(finish(oid, path, pos + n, first_special));
+    classify: impl Fn(&[u8; N]) -> Masks,
+) -> Option<RowScan> {
+    let mut rest = path;
+    let mut carry = 1;
+    let mut suspect = 0;
+    let mut escapes = 0;
+    loop {
+        let mut padded;
+        let block = if let Some(block) = rest.first_chunk::<N>() {
+            block
+        } else {
+            // Only the final fragment needs a copy. The first padded zero
+            // stops the scan, and path.get below rejects a missing LF.
+            padded = [0; N];
+            padded[..rest.len()].copy_from_slice(rest);
+            &padded
+        };
+        let masks = classify(block);
+
+        // Every empty, "." or ".." component ends at a slash or terminator
+        // immediately after the field start, a slash or a dot. Carry that
+        // predecessor across blocks. A name ending in a dot also triggers
+        // the full validator, which can accept it.
+        let follows = (masks.dots_or_slashes << 1) | carry;
+        let check = follows & (masks.slashes | masks.controls);
+        if masks.controls != 0 {
+            let at = path.len() - rest.len() + masks.controls.trailing_zeros() as usize;
+            let end = match path.get(at)? {
+                b'\n' => at,
+                b'\r' if path.get(at + 1) == Some(&b'\n') => at + 1,
+                // This raw control already forces decoding, regardless of earlier
+                // backslashes. Still find the LF before reporting a path error.
+                _ => return tail(oid, path, at, None),
+            };
+            // Include the terminator in the boundary check, but ignore all
+            // lanes from subsequent rows.
+            let through = masks.controls ^ (masks.controls - 1);
+            return Some(RowScan {
+                oid,
+                end,
+                has_special: (escapes | (masks.backslashes & through)) != 0,
+                components_valid: (suspect | (check & through)) == 0,
+            });
         }
-        if first_special.is_none() && special != 0 {
-            first_special = Some(pos + special.trailing_zeros() as usize);
-        }
-        pos += 16;
+        suspect |= check;
+        escapes |= masks.backslashes;
+        carry = masks.dots_or_slashes >> (N - 1);
+        rest = rest.get(N..)?;
     }
-    tail(oid, path, pos, first_special)
 }

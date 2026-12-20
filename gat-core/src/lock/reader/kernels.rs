@@ -1,7 +1,4 @@
-//! Bounded lowercase-hex decoding and first-LF scanning.
-//!
-//! The flag reports controls/backslashes before LF, except a single framing CR
-//! immediately before LF. It does not certify UTF-8 or canonical path segments.
+//! Bounded lowercase-hex decoding and path scanning through the first LF.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -14,14 +11,23 @@ use super::ValidatedLockFile;
 use crate::lock::Result;
 use std::borrow::Cow;
 
-type DecodedRow = Option<([u8; 32], usize, bool)>;
+pub(super) struct RowScan {
+    pub(super) oid: [u8; 32],
+    /// Offset of the first LF, including any preceding framing CR in the field.
+    pub(super) end: usize,
+    /// A backslash or control other than the framing CR needs decoding or rejection.
+    pub(super) has_special: bool,
+    /// If true, no component is empty, `.` or `..`. A legal escape can only
+    /// become a control, so decoding it cannot change this property.
+    pub(super) components_valid: bool,
+}
 
 /// Feature-checked capability.
 ///
-/// Invariant: a SIMD backend exists only after runtime detection confirmed
+/// Invariant: a SIMD kernel exists only after runtime detection confirmed
 /// its target feature on the running CPU. `Backend` is private, so only this
-/// module and its children can construct one, and each does so solely behind
-/// the matching detection macro.
+/// module and its children can construct a kernel, and each does so only
+/// after the matching detection macro succeeds.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel(Backend);
 
@@ -79,7 +85,7 @@ impl Kernel {
 
     #[cfg(test)]
     #[allow(unsafe_code)]
-    pub(super) fn row(self, hash: &[u8; 64], path: &[u8]) -> DecodedRow {
+    pub(super) fn row(self, hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
         match self.0 {
             Backend::Scalar => scalar(hash, path),
             #[cfg(target_arch = "x86_64")]
@@ -96,11 +102,16 @@ impl Kernel {
 }
 
 /// Independent scalar oracle: decode the digest, then inspect exactly the current row.
-fn scalar(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
+fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     let oid = crate::hex::decode::<32>(hash)?;
     let end = path.iter().position(|&b| b == b'\n')?;
     let field = path[..end].strip_suffix(b"\r").unwrap_or(&path[..end]);
-    Some((oid, end, field.iter().any(|&b| b < 32 || b == b'\\')))
+    Some(RowScan {
+        oid,
+        end,
+        has_special: field.iter().any(|&b| b < 32 || b == b'\\'),
+        components_valid: false,
+    })
 }
 
 /// Build the row result for the first LF at `end`, given the index of the
@@ -108,18 +119,17 @@ fn scalar(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
 /// framing CR the scalar oracle strips, so it alone does not count.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn finish(
-    oid: [u8; 32],
-    path: &[u8],
-    end: usize,
-    first_special: Option<usize>,
-) -> ([u8; 32], usize, bool) {
+fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: Option<usize>) -> RowScan {
     let has_special = first_special.is_some_and(|i| i + 1 != end || path[i] != b'\r');
-    (oid, end, has_special)
+    RowScan {
+        oid,
+        end,
+        has_special,
+        components_valid: false,
+    }
 }
 
-/// Finish a vector scan bytewise from `pos`, where fewer than one vector of
-/// `path` remains.
+/// Finish a vector scan bytewise from `pos`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn tail(
@@ -127,7 +137,7 @@ fn tail(
     path: &[u8],
     mut pos: usize,
     mut first_special: Option<usize>,
-) -> DecodedRow {
+) -> Option<RowScan> {
     while pos < path.len() {
         let byte = path[pos];
         if byte == b'\n' {
