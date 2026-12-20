@@ -206,11 +206,11 @@ fn create_schema(conn: &Connection) -> Result<()> {
     install_indexes(conn)
 }
 
-/// When the whole new lock is available, import it in primary-key order.
-/// Incremental changes always retain their shard index and existing rows.
+/// Build expensive secondary indexes once after a large, ordered write.
+/// Only a complete replacement may retire the entire prior generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BulkImport {
-    Fresh,
+    Merge,
     Replace,
 }
 
@@ -221,23 +221,30 @@ impl BulkImport {
             .exists([])?)
     }
 
+    /// Once the edits exceed one statement, rebuilding the content index
+    /// pays off at roughly one change per sixteen unchanged paths. Skip it
+    /// if scanning retired rows alone would exceed the changed set.
+    pub(super) fn should_rebuild(
+        tx: &rusqlite::Transaction<'_>,
+        changed: usize,
+        unchanged: usize,
+    ) -> Result<bool> {
+        Ok(changed >= unchanged.div_ceil(16) && super::query::at_most_retired(tx, changed)?)
+    }
+
     pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
         if Self::is_empty(tx)? {
-            return Ok(Some(Self::Fresh));
+            return Ok(Some(Self::Merge));
         }
 
         // Rebuilding is worthwhile for large contractions. Probe only the
         // narrow indexes and leave sparse checkouts with large retirement
         // backlogs alone, since a rebuild would revisit all those rows.
-        let threshold = i64::try_from(incoming.saturating_mul(2).max(4096)).unwrap_or(i64::MAX);
+        let threshold = incoming.saturating_mul(2).max(4096);
         if tx
             .prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?
-            .exists([threshold - 1])?
-            && !tx
-                .prepare_cached(
-                    "SELECT 1 FROM state WHERE desired_shard_id IS NULL LIMIT 1 OFFSET ?1",
-                )?
-                .exists([threshold / 2])?
+            .exists([i64::try_from(threshold - 1).unwrap_or(i64::MAX)])?
+            && super::query::at_most_retired(tx, threshold / 2)?
         {
             Ok(Some(Self::Replace))
         } else {
@@ -430,8 +437,8 @@ mod tests {
         let row = "INSERT INTO state(path, target_oid, desired_shard_id)
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Fresh));
-        let failure = BulkImport::Fresh.run(&tx, true, || {
+        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Merge));
+        let failure = BulkImport::Merge.run(&tx, true, || {
             assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
             tx.execute_batch(row)?;
@@ -442,7 +449,7 @@ mod tests {
         assert_eq!(indexes(&conn), 4);
 
         let tx = conn.transaction().unwrap();
-        BulkImport::Fresh
+        BulkImport::Merge
             .run(&tx, false, || {
                 assert_eq!(indexes(&tx), 3);
                 tx.execute_batch(row)?;
@@ -466,9 +473,12 @@ mod tests {
         .unwrap();
         assert_eq!(BulkImport::plan(&tx, 8191).unwrap(), None);
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Replace));
+        assert!(!BulkImport::should_rebuild(&tx, 1, 8191).unwrap());
+        assert!(BulkImport::should_rebuild(&tx, 2048, 6144).unwrap());
         tx.execute_batch(&format!("{RETIRE_DESIRED} AND path <= 'file-04096'"))
             .unwrap();
         assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
+        assert!(!BulkImport::should_rebuild(&tx, 2048, 2048).unwrap());
     }
 
     #[test]

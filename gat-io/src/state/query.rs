@@ -539,12 +539,17 @@ fn sparse_in_range(conn: &Connection, lower: &str, upper: Option<&str>) -> Resul
 // requires one primary-key lookup per row. Read the table directly if
 // skipping retirements would save at most one page of decoded rows.
 // Both statements apply the same filter, even if the snapshot changes.
-fn prefer_primary(conn: &Connection) -> Result<bool> {
+pub(super) fn prefer_primary(conn: &Connection) -> Result<bool> {
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_sql_statement_prepared();
+    at_most_retired(conn, RANGE_STREAM_PAGE_ROWS)
+}
+
+/// The partial shard index puts retirements together, including in flat repositories.
+pub(super) fn at_most_retired(conn: &Connection, limit: usize) -> Result<bool> {
     let mut probe = conn
         .prepare_cached("SELECT 1 FROM state WHERE desired_shard_id IS NULL LIMIT 1 OFFSET ?1")?;
-    Ok(!probe.exists([RANGE_STREAM_PAGE_ROWS as i64])?)
+    Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
 }
 
 const DESIRED_ALL_SQL: &str =

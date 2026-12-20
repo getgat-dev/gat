@@ -1,5 +1,4 @@
-use super::desired::{apply_shard_rows_tx, clear_shard_desired_tx, upsert_rows, upsert_shard_rows};
-use super::schema::BulkImport;
+use super::desired::{RefreshRows, clear_shard_desired_tx};
 use super::{
     CanonicalShardIdBuf, Connection, Oid, Result, StateResultExt, StateStore, StateStoreError,
     decode_shard_id, descendant_range, params_from_iter, sql_chunk_size, sql_placeholders,
@@ -1116,39 +1115,18 @@ fn apply_shard_refresh_tx(
     removed_shards: &[RemovedShard],
 ) -> Result<Vec<ChangedShardMeta>> {
     let meta: Vec<_> = changed.iter().map(ChangedShardMeta::from).collect();
-    if scope == RefreshScope::Complete
-        && let Some(import) = BulkImport::plan(tx, changed.iter().map(|s| s.entries.len()).sum())?
-    {
-        import.run(tx, changed.len() > 1, || import_ordered(tx, changed))?;
+    if scope == RefreshScope::Complete {
+        RefreshRows::Complete(changed).apply(tx)?;
     } else {
         for removed in removed_shards {
             clear_shard_desired_tx(tx, removed.shard_id)?;
         }
         for shard in changed {
-            apply_shard_rows_tx(tx, shard.shard_id, || {
-                shard.entries.rows().map(|(path, oid)| (path.as_str(), oid))
-            })?;
+            RefreshRows::Shard(shard).apply(tx)?;
         }
     }
     apply_shard_catalog_tx(tx, &meta, stat_only_updates, removed_shards)?;
     Ok(meta)
-}
-
-/// Consume the input before building the secondary indexes so the lock
-/// and SQLite's index sorter need not occupy memory at the same time.
-fn import_ordered(tx: &rusqlite::Transaction<'_>, shards: Vec<ChangedShard<'_>>) -> Result<()> {
-    if let [shard] = shards.as_slice() {
-        return upsert_shard_rows(
-            tx,
-            shard.shard_id,
-            shard.entries.rows().map(|(path, oid)| (path.as_str(), oid)),
-        );
-    }
-    let rows = crate::lock::merged_rows(shards.iter().map(|shard| shard.entries.rows()));
-    upsert_rows(
-        tx,
-        rows.map(|(path, oid, owner)| (shards[owner].shard_id, path.as_str(), oid)),
-    )
 }
 
 pub(super) fn apply_full_lock_evidence_tx(
