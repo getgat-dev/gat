@@ -8,19 +8,8 @@ use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{CacheClient, RecoveryMode, RecoverySources, StateStore};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
-
-/// Keep the ordinary missing-path report as the only list of destinations.
-/// A later recovery can make some of those paths actionable. Never carry
-/// an earlier approval to overwrite a working file into the retry.
-#[derive(Debug, Default)]
-pub(super) struct LocalRecovery {
-    // Index unresolved objects lazily. A wholly empty checkout receives no
-    // local publications and never needs a second copy of the missing IDs.
-    indexed: usize,
-    pending: HashMap<Oid, bool>,
-}
 
 #[derive(Default)]
 struct LocalRetries {
@@ -28,156 +17,138 @@ struct LocalRetries {
     changed_sources: Vec<GatPath>,
 }
 
-impl LocalRecovery {
-    pub(super) fn record(&mut self, missing: &[(GatPath, Oid)], oid: Oid) {
-        if missing.is_empty() {
-            return;
-        }
-        // The ordered sink only appends during the pass. A publication
-        // matters only if an earlier window already reported this ID.
-        for (_, pending) in &missing[self.indexed..] {
-            self.pending.entry(*pending).or_default();
-        }
-        self.indexed = missing.len();
-        if let Some(resolved) = self.pending.get_mut(&oid) {
-            *resolved = true;
+/// Keep the missing-path report as the only list of destinations. Never
+/// carry an earlier approval to overwrite a working file into the retry.
+pub(super) fn retry_local(
+    resolved: HashSet<Oid>,
+    operation: &mut Operation<'_>,
+    store: &mut StateStore,
+    opts: &SyncOptions,
+    progress: Option<SyncProgress<'_>>,
+    outcome: &mut SyncOutcome,
+) -> Result<Option<FileCredits>> {
+    if outcome.missing.is_empty() {
+        return Ok(None);
+    }
+    let (repo, snapshot, session) = operation.split_for_sync();
+    let retries = session
+        .cache_session_mut()
+        .sync_scoped_cache(snapshot.cache_root(), |cache| {
+            resolved_paths(resolved, repo, cache, store, &opts.selection, outcome)
+        })?;
+    // The first pass counted the warm sources. With fetching enabled,
+    // destinations still need credit at publication or transfer.
+    let retry = progress.filter(|progress| progress.transfers.fetch);
+    let missing = outcome.missing.len();
+    for (paths, progress) in [
+        (&retries.changed_sources, None),
+        (&retries.destinations, retry),
+    ] {
+        if !paths.is_empty() {
+            apply_paths(
+                operation,
+                store,
+                opts,
+                RetryPaths::Local(paths),
+                progress,
+                outcome,
+            )?;
         }
     }
-
-    pub(super) fn recovered(&self, oid: &Oid) -> bool {
-        self.pending.get(oid) == Some(&true)
+    if outcome.missing.len() == missing {
+        return Ok(None);
     }
+    // A forced checkout can now need a download for an already counted
+    // source. Keep credits aligned with the final transfer selection.
+    Ok(
+        (!retries.changed_sources.is_empty() && retry.is_some_and(|p| p.files.is_enabled())).then(
+            || {
+                outcome
+                    .missing
+                    .iter()
+                    .map(|(path, _)| retries.changed_sources.binary_search(path).is_ok())
+                    .collect()
+            },
+        ),
+    )
+}
 
-    pub(super) fn retry(
-        self,
-        operation: &mut Operation<'_>,
-        store: &mut StateStore,
-        opts: &SyncOptions,
-        progress: Option<SyncProgress<'_>>,
-        outcome: &mut SyncOutcome,
-    ) -> Result<Option<FileCredits>> {
-        if outcome.missing.is_empty() {
-            return Ok(None);
-        }
-        let (repo, snapshot, session) = operation.split_for_sync();
-        let retries = session
-            .cache_session_mut()
-            .sync_scoped_cache(snapshot.cache_root(), |cache| {
-                self.resolved_paths(repo, cache, store, &opts.selection, outcome)
-            })?;
-        // The first pass counted the warm sources. With fetching enabled,
-        // destinations still need credit at publication or transfer.
-        let retry = progress.filter(|progress| progress.transfers.fetch);
-        let missing = outcome.missing.len();
-        for (paths, progress) in [
-            (&retries.changed_sources, None),
-            (&retries.destinations, retry),
-        ] {
-            if !paths.is_empty() {
-                apply_paths(
-                    operation,
-                    store,
-                    opts,
-                    RetryPaths::Local(paths),
-                    progress,
-                    outcome,
-                )?;
-            }
-        }
-        if outcome.missing.len() == missing {
-            return Ok(None);
-        }
-        // A forced checkout can now need a download for an already counted
-        // source. Keep credits aligned with the final transfer selection.
-        Ok(
-            (!retries.changed_sources.is_empty() && retry.is_some_and(|p| p.files.is_enabled()))
-                .then(|| {
+fn resolved_paths(
+    mut resolved: HashSet<Oid>,
+    repo: &crate::Repository,
+    cache: &CacheClient,
+    store: &mut StateStore,
+    selection: &gat_core::selection::Selection,
+    outcome: &mut SyncOutcome,
+) -> Result<LocalRetries> {
+    let mut retries = LocalRetries::default();
+    // Unchanged files normally need no cache access. Only seek out
+    // their bytes if another selected path needs the same object.
+    let mut missing: Vec<_> = outcome
+        .missing
+        .iter()
+        .map(|(_, oid)| oid)
+        .filter(|oid| cache.may_have_working_copy(oid) && !resolved.contains(oid))
+        .collect();
+    if !missing.is_empty() {
+        let mut sources = RecoverySources::from_store(
+            repo.recovery_source(),
+            store,
+            selection,
+            // Both lists are sorted by the completed first pass. A
+            // known edit cannot be the unchecked warm copy we seek.
+            |path| outcome.conflicts.binary_search(path).is_err(),
+        )
+        .for_validation();
+        missing.sort_unstable();
+        missing.dedup();
+        let result: Result<()> = missing.chunks(gat_io::VERIFY_WINDOW).try_for_each(|chunk| {
+            let oids: Vec<_> = chunk.iter().map(|&&oid| oid).collect();
+            let results =
+                cache.recover_files(&mut sources, &oids, RecoveryMode::Publish, |_, path| {
                     outcome
                         .missing
-                        .iter()
-                        .map(|(path, _)| retries.changed_sources.binary_search(path).is_ok())
-                        .collect()
-                }),
-        )
-    }
-
-    fn resolved_paths(
-        mut self,
-        repo: &crate::Repository,
-        cache: &CacheClient,
-        store: &mut StateStore,
-        selection: &gat_core::selection::Selection,
-        outcome: &mut SyncOutcome,
-    ) -> Result<LocalRetries> {
-        let mut retries = LocalRetries::default();
-        // Unchanged files normally need no cache access. Only seek out
-        // their bytes if another selected path needs the same object.
-        let mut missing: Vec<_> = outcome
-            .missing
-            .iter()
-            .map(|(_, oid)| oid)
-            .filter(|oid| cache.may_have_working_copy(oid) && !self.recovered(oid))
-            .collect();
-        if !missing.is_empty() {
-            let mut sources = RecoverySources::from_store(
-                repo.recovery_source(),
-                store,
-                selection,
-                // Both lists are sorted by the completed first pass. A
-                // known edit cannot be the unchecked warm copy we seek.
-                |path| outcome.conflicts.binary_search(path).is_err(),
-            )
-            .for_validation();
-            missing.sort_unstable();
-            missing.dedup();
-            let result: Result<()> = missing.chunks(gat_io::VERIFY_WINDOW).try_for_each(|chunk| {
-                let oids: Vec<_> = chunk.iter().map(|&&oid| oid).collect();
-                let results =
-                    cache.recover_files(&mut sources, &oids, RecoveryMode::Publish, |_, path| {
-                        outcome
-                            .missing
-                            .binary_search_by(|(pending, _)| pending.cmp(path))
-                            .is_err()
-                    });
-                // All publications in this window have already completed,
-                // including successes after the first failed lookup.
-                let mut failure = None;
-                for (oid, result) in oids.into_iter().zip(results) {
-                    match result {
-                        Ok(true) => {
-                            self.pending.insert(oid, true);
-                            outcome.recovered += 1;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                        }
+                        .binary_search_by(|(pending, _)| pending.cmp(path))
+                        .is_err()
+                });
+            // All publications in this window have already completed,
+            // including successes after the first failed lookup.
+            let mut failure = None;
+            for (oid, result) in oids.into_iter().zip(results) {
+                match result {
+                    Ok(true) => {
+                        resolved.insert(oid);
+                        outcome.recovered += 1;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
                     }
                 }
-                repo.check_cancelled()?;
-                if let Some(error) = failure {
-                    return Err(error.into());
-                }
-                Ok(())
-            });
-            retries
-                .changed_sources
-                .extend(sources.mismatched_sources().cloned());
-            retries.changed_sources.sort_unstable();
-            // Even when cancellation or a failed publication prevents replay,
-            // a contradicted stat must not outlive the recovery attempt.
-            store.invalidate_proofs(cache.prepare_checkout(sources).pending())?;
-            result?;
-        }
-        if !self.pending.is_empty() {
-            retries.destinations = outcome
-                .missing
-                .extract_if(.., |(_, oid)| self.recovered(oid))
-                .map(|(path, _)| path)
-                .collect();
-        }
-        Ok(retries)
+            }
+            repo.check_cancelled()?;
+            if let Some(error) = failure {
+                return Err(error.into());
+            }
+            Ok(())
+        });
+        retries
+            .changed_sources
+            .extend(sources.mismatched_sources().cloned());
+        retries.changed_sources.sort_unstable();
+        // Even when cancellation or a failed publication prevents replay,
+        // a contradicted stat must not outlive the recovery attempt.
+        store.invalidate_proofs(cache.prepare_checkout(sources).pending())?;
+        result?;
     }
+    if !resolved.is_empty() {
+        retries.destinations = outcome
+            .missing
+            .extract_if(.., |(_, oid)| resolved.contains(oid))
+            .map(|(path, _)| path)
+            .collect();
+    }
+    Ok(retries)
 }
 
 /// Re-decides every path `first` reported missing or corrupted, from the
@@ -345,7 +316,6 @@ mod tests {
     use super::*;
     use crate::workspace::sync::test_fixtures::track;
     use crate::workspace::sync::{Obstruction, ReconciliationPolicy, sync_from_snapshot};
-    use gat_core::oid::Oid;
     use gat_io::StateStore;
 
     const UNCHANGED_FILES: usize = 40;
@@ -415,24 +385,6 @@ mod tests {
 
     fn probes() -> usize {
         gat_io::worktree_test_support::status_probes()
-    }
-
-    #[test]
-    fn retry_index_retains_only_objects_needed_before_publication() {
-        let first = Oid::from_bytes([1; 32]);
-        let second = Oid::from_bytes([2; 32]);
-        let mut missing = vec![(path("a"), first)];
-        let mut local = LocalRecovery::default();
-        for byte in 2..=255 {
-            local.record(&missing, Oid::from_bytes([byte; 32]));
-        }
-        assert_eq!(local.pending.len(), 1);
-        assert!(!local.recovered(&first));
-        local.record(&missing, first);
-        missing.extend([(path("b"), second), (path("c"), first)]);
-        local.record(&missing, second);
-        assert_eq!(local.pending.len(), 2);
-        assert!(local.recovered(&first) && local.recovered(&second));
     }
 
     #[test]
@@ -515,7 +467,6 @@ mod tests {
             );
         assert!(batch.files[0].is_ok());
         assert!(cache.may_have_working_copy(&warm.oid));
-        let local = LocalRecovery::default();
         let absent: Vec<_> = (1_u8..=128)
             .map(|index| gat_core::lock::Entry {
                 path: path(&format!("absent/{index:03}")),
@@ -530,15 +481,15 @@ mod tests {
             ..Default::default()
         };
         let before = gat_io::state_test_support::snapshot().3;
-        let paths = local
-            .resolved_paths(
-                &repo,
-                &cache,
-                &mut store,
-                &gat_core::selection::Selection::root(),
-                &mut outcome,
-            )
-            .unwrap();
+        let paths = resolved_paths(
+            HashSet::new(),
+            &repo,
+            &cache,
+            &mut store,
+            &gat_core::selection::Selection::root(),
+            &mut outcome,
+        )
+        .unwrap();
         assert!(paths.destinations.is_empty());
         assert!(paths.changed_sources.is_empty());
         assert_eq!(outcome.missing.len(), 128);

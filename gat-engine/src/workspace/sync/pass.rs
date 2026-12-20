@@ -6,10 +6,9 @@
 
 use super::{
     FileCredits, PathDisposition, PlanSink, PlanTarget, Result, SyncAction, SyncOptions,
-    SyncOutcome, SyncProgress, Unresolved, execute, follow_up::LocalRecovery, plan, set_phase,
+    SyncOutcome, SyncProgress, Unresolved, execute, plan, set_phase,
 };
 use crate::Operation;
-use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{RecoveryMode, StateMutation};
 
@@ -160,7 +159,6 @@ impl<'a> SyncPass<'a> {
 struct Preparation<'a> {
     progress: Option<&'a ProgressHandle>,
     outcome: SyncOutcome,
-    local: LocalRecovery,
     credited: FileCredits,
     // Each warm path has two steps. Count alternate paths at validation
     // and leave the rest for checkout so both passes advance the same total.
@@ -193,9 +191,8 @@ impl PlanSink for Preparation<'_> {
         self.credited.record(counted);
     }
 
-    fn recovered(&mut self, oid: Oid) {
-        self.local.record(&self.outcome.missing, oid);
-        self.outcome.recovered += 1;
+    fn recovered(&mut self, count: usize) {
+        self.outcome.recovered += count;
     }
 
     fn apply(&mut self, action: SyncAction) -> Result<PathDisposition> {
@@ -224,7 +221,6 @@ fn prepare_cache(
     let mut sink = Preparation {
         progress: progress.is_enabled().then_some(progress),
         outcome: SyncOutcome::default(),
-        local: LocalRecovery::default(),
         credited: FileCredits::default(),
         defer_warm: false,
     };
@@ -246,12 +242,15 @@ fn prepare_cache(
                 },
             )
         });
-    if let Err(error) = result {
-        return Err(error.after(sink.outcome));
+    let resolved = match result {
+        Ok(resolved) => resolved,
+        Err(error) => return Err(error.after(sink.outcome)),
+    };
+    if !resolved.is_empty() {
+        sink.outcome
+            .missing
+            .retain(|(_, oid)| !resolved.contains(oid));
     }
-    sink.outcome
-        .missing
-        .retain(|(_, oid)| !sink.local.recovered(oid));
     Ok((sink.outcome, sink.credited))
 }
 

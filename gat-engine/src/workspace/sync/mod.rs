@@ -440,7 +440,7 @@ trait PlanSink {
         gat_io::RecoveryMode::Preview
     }
 
-    fn recovered(&mut self, _oid: Oid) {}
+    fn recovered(&mut self, _count: usize) {}
 
     /// The preparation pass counts cache publications as they complete.
     fn recovery_progress(&self) -> Option<&ProgressHandle> {
@@ -822,7 +822,7 @@ fn execute_mutating_sync(
         // Validation walks every selected path, streaming desired rows from
         // the refreshed mirror rather than reparsing `gat.lock`.
         set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-        let local = execute_plan(
+        let resolved = execute_plan(
             operation,
             &checkout,
             opts.force,
@@ -840,7 +840,14 @@ fn execute_mutating_sync(
                 )
             },
         )?;
-        local.retry(guard.operation_mut(), &mut store, opts, counting, outcome)?
+        follow_up::retry_local(
+            resolved,
+            guard.operation_mut(),
+            &mut store,
+            opts,
+            counting,
+            outcome,
+        )?
     };
 
     // The managed `.gitignore` block depends on the whole desired set and
@@ -860,14 +867,14 @@ fn execute_mutating_sync(
 /// finished path on `progress`. The sink writes through its own connection
 /// because the caller's store stays borrowed by the planner's streaming
 /// reads; WAL lets one writer and readers share the database.
-fn execute_plan(
+fn execute_plan<T>(
     operation: &mut crate::Operation<'_>,
     checkout: &plan::Checkout<'_>,
     force: bool,
     outcome: &mut SyncOutcome,
     progress: Option<SyncProgress<'_>>,
-    produce: impl FnOnce(&gat_io::CacheClient, &mut PlanTarget<'_>) -> Result<()>,
-) -> Result<follow_up::LocalRecovery> {
+    produce: impl FnOnce(&gat_io::CacheClient, &mut PlanTarget<'_>) -> Result<T>,
+) -> Result<T> {
     let (repo, snapshot, session) = operation.split_for_sync();
     let mut write_store = StateStore::open(repo.layout())?;
     let mode = snapshot.materialization_strategy();

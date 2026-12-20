@@ -93,10 +93,40 @@ pub struct WorktreeValidation<'a> {
     mode: RecoveryMode,
     policy: ProofPolicy,
     checkpoint: Option<RecoveryCheckpoint<'a>>,
+    late: LatePublications,
     // Keep the worker allocation for the pass. A full window can be large
     // enough for a separate OS mapping on every collect and drop.
     results: Vec<VerificationResult>,
     window: Option<CacheWindow>,
+}
+
+/// Keep receipts only when an earlier window might need those bytes.
+/// A filter collision can retain an extra successful receipt, but only
+/// an actual publication can resolve a miss in the final path list.
+#[derive(Default)]
+struct LatePublications {
+    missing: RecoveryHistory,
+    recovered: HashSet<Oid>,
+}
+
+impl LatePublications {
+    fn observe(&mut self, oid: &Oid, status: ObjectVerification) {
+        // A later failure supersedes an earlier receipt, including one
+        // retained on a filter collision. Corruption needs explicit repair.
+        if status != ObjectVerification::Valid {
+            self.recovered.remove(oid);
+        }
+        if status == ObjectVerification::Missing {
+            self.missing.insert(oid);
+        }
+    }
+
+    fn published(&mut self, receipts: &HashSet<Oid>) {
+        if !self.missing.is_empty() {
+            self.recovered
+                .extend(receipts.iter().filter(|oid| self.missing.may_contain(oid)));
+        }
+    }
 }
 
 struct CacheWindow {
@@ -160,6 +190,7 @@ impl<'a> WorktreeValidation<'a> {
             mode: RecoveryMode::Preview,
             policy: ProofPolicy::default(),
             checkpoint: None,
+            late: LatePublications::default(),
             results: Vec::new(),
             window: None,
         }
@@ -253,10 +284,13 @@ impl<'a> WorktreeValidation<'a> {
                     CacheProbe::Missing | CacheProbe::Unknown => None,
                 }
             })?;
-        if let Some(checkpoint) = &mut self.checkpoint {
-            // A follow-up transfer can supply these after the pass ends.
-            for (oid, status) in oids.iter().zip(&statuses) {
-                if *status != ObjectVerification::Valid {
+        if self.mode != RecoveryMode::Preview {
+            for (oid, &status) in oids.iter().zip(&statuses) {
+                self.late.observe(oid, status);
+                // A follow-up transfer can supply these after the pass ends.
+                if status != ObjectVerification::Valid
+                    && let Some(checkpoint) = &mut self.checkpoint
+                {
                     checkpoint.targets.insert(oid);
                 }
             }
@@ -266,7 +300,11 @@ impl<'a> WorktreeValidation<'a> {
 
     /// Only a complete traversal discharges the checks begun by this pass.
     /// An older interruption may cover paths outside the current selection.
-    pub fn complete(self, full_checkout: bool) -> std::result::Result<(), StateStoreError> {
+    /// Returns verified publications that may resolve an earlier cache miss.
+    pub fn complete(
+        self,
+        full_checkout: bool,
+    ) -> std::result::Result<HashSet<Oid>, StateStoreError> {
         if let Some(checkpoint) = self.checkpoint {
             // After a full traversal even conflicts have retired their
             // stale proofs. Outstanding cache misses can still need a retry.
@@ -289,7 +327,7 @@ impl<'a> WorktreeValidation<'a> {
                 self.cache.published.take();
             }
         }
-        Ok(())
+        Ok(self.late.recovered)
     }
 
     #[must_use]
@@ -734,6 +772,7 @@ impl WorktreeValidation<'_> {
         let objects = recovery.objects.into_inner();
         drop(published);
         let mut batch = publications.finish(&source.root, cache, files);
+        self.late.published(&batch.recovered);
         if let Some(checkpoint) = &mut self.checkpoint {
             for oid in &batch.recovered {
                 checkpoint.targets.insert(oid);
@@ -1554,6 +1593,27 @@ impl<'a> Recovery<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_verified_late_publication_can_resolve_an_earlier_miss() {
+        let missing = Oid::from_bytes([1; 32]);
+        let mut bytes = *missing.as_bytes();
+        bytes[31] ^= 1;
+        let collision = Oid::from_bytes(bytes);
+        let unrelated = Oid::from_bytes([2; 32]);
+        let mut late = LatePublications::default();
+        late.published(&HashSet::from([missing]));
+        assert!(late.recovered.is_empty());
+        late.observe(&missing, ObjectVerification::Missing);
+        assert!(late.missing.may_contain(&collision));
+        late.published(&HashSet::from([unrelated, collision]));
+        assert_eq!(late.recovered, HashSet::from([collision]));
+        late.observe(&collision, ObjectVerification::Missing);
+        late.published(&HashSet::from([missing]));
+        assert_eq!(late.recovered, HashSet::from([missing]));
+        late.observe(&missing, ObjectVerification::Corrupt);
+        assert!(late.recovered.is_empty());
+    }
 
     #[test]
     fn a_replacement_reuses_the_cache_probe_only_with_a_matching_proof() {

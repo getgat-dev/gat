@@ -8,14 +8,12 @@
 //! resolved decisions and share outcome accounting; only the execution sink owns worktree and state
 //! persistence capabilities.
 
-use super::follow_up::LocalRecovery;
 use super::{
     Obstruction, PathDisposition, Publication, PublishKind, Result, SyncAction, SyncError,
     SyncOutcome, Unresolved, may_contain_later,
 };
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
-use gat_core::oid::Oid;
 use gat_io::{
     CacheClient, RemovalReceipt, StateMutation, StateStore, WorktreeClient,
     WorktreeMaterialization as Materialization, WorktreeObstruction, WorktreeRetirement,
@@ -320,8 +318,8 @@ impl super::PlanSink for DryRunPlanSink<'_> {
         self.removed.push(parent.clone());
     }
 
-    fn recovered(&mut self, _oid: Oid) {
-        self.outcome.recovered += 1;
+    fn recovered(&mut self, count: usize) {
+        self.outcome.recovered += count;
     }
 
     /// Drop retained paths the stream has left behind, deciding blocked
@@ -383,7 +381,6 @@ pub(crate) struct ExecutePlanSink<'a> {
     store: &'a mut StateStore,
     checkout: gat_io::WorktreeCheckout<'a>,
     pending: PendingBatch,
-    local: LocalRecovery,
     flush_failed: bool,
     /// Publications a directory obstructed whose subtree has not yet streamed
     /// past. Path order streams a file before the removals of what its
@@ -412,7 +409,6 @@ impl<'a> ExecutePlanSink<'a> {
             store,
             checkout: repo.worktree_client().checkout().with_spellings(spellings),
             pending: PendingBatch::default(),
-            local: LocalRecovery::default(),
             flush_failed: false,
             held: Vec::new(),
             outcome,
@@ -421,23 +417,18 @@ impl<'a> ExecutePlanSink<'a> {
 
     /// Own the producer's completion boundary, including planner failures that
     /// occur between actions. An already-failed full-batch flush is never retried.
-    pub(super) fn run(
-        mut self,
-        produce: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<LocalRecovery> {
+    pub(super) fn run<T>(mut self, produce: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let result = produce(&mut self);
-        let local = std::mem::take(&mut self.local);
-        self.finish(result)?;
-        Ok(local)
+        self.finish(result)
     }
 
-    fn finish(mut self, result: Result<()>) -> Result<()> {
-        let result = result.and_then(|()| self.release_held(None));
+    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let result = result.and_then(|value| self.release_held(None).map(|()| value));
         sort_unresolved(self.outcome);
         match result {
-            Ok(()) => {
+            Ok(value) => {
                 self.flush_pending()?;
-                self.checkout.finish_aliases(self.store)
+                self.checkout.finish_aliases(self.store).map(|()| value)
             }
             Err(primary) if self.flush_failed => Err(primary),
             Err(primary) => Err(flush_after_failure(primary, self.flush_pending())),
@@ -593,9 +584,8 @@ impl super::PlanSink for ExecutePlanSink<'_> {
         gat_io::RecoveryMode::Publish
     }
 
-    fn recovered(&mut self, oid: Oid) {
-        self.outcome.recovered += 1;
-        self.local.record(&self.outcome.missing, oid);
+    fn recovered(&mut self, count: usize) {
+        self.outcome.recovered += count;
     }
 
     fn advance(&mut self, next: &GatPath) -> Result<()> {
@@ -2611,7 +2601,7 @@ mod tests {
             &mut store,
             &mut outcome,
         )
-        .run(|sink| {
+        .run(|sink| -> Result<()> {
             sink.action(SyncAction::materialize(entry))?;
             Err(crate::RepositoryError::Cancelled.into())
         })

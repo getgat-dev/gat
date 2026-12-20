@@ -178,10 +178,10 @@ impl PreviewRecovery<'_> {
                 rows.binary_search_by(|row| row.path().cmp(path)).is_err()
             },
         );
-        for ((oid, status), result) in missing.into_iter().zip(slots).zip(recovered) {
+        for (status, result) in slots.into_iter().zip(recovered) {
             if result? {
                 *status = ObjectVerification::Valid;
-                sink.recovered(oid);
+                sink.recovered(1);
             }
         }
         Ok(())
@@ -608,9 +608,7 @@ fn process_window(
             prefetch,
         ),
     };
-    for &oid in &batch.recovered {
-        buffer.target.sink.recovered(oid);
-    }
+    buffer.target.sink.recovered(batch.recovered.len());
     if let Some(error) = batch.state_error {
         return Err(error.into());
     }
@@ -794,7 +792,7 @@ pub(super) fn plan_into_sink(
     policy: crate::ReconciliationPolicy,
     merge_window: NonZeroUsize,
     sink: &mut PlanTarget<'_>,
-) -> Result<()> {
+) -> Result<HashSet<Oid>> {
     let preview;
     let checkout = match desired {
         DesiredSource::Store(checkout) => Some(checkout),
@@ -873,7 +871,8 @@ pub(super) fn plan_paths_into_sink(
         })
     })?;
     // Exact retries cannot complete checks for the rest of the checkout.
-    Ok(buffer.validation.complete(false)?)
+    buffer.validation.complete(false)?;
+    Ok(())
 }
 
 /// The streaming desired/materialized merge. Both cursors yield rows in
