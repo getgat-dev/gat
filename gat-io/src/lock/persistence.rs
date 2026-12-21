@@ -876,7 +876,7 @@ fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Resu
 
 /// No path lookup or ordered traversal is needed after certification.
 pub(super) fn visit_oids(root: &Path, visit: impl FnMut(Oid)) -> Result<()> {
-    read(root)?.oids().for_each(visit);
+    read(root)?.into_oids().for_each(visit);
     Ok(())
 }
 

@@ -224,6 +224,12 @@ impl<'a> ValidatedLockFile<'a> {
         self.rows.iter().map(|row| row.oid)
     }
 
+    /// Yield the same IDs as [`Self::oids`] without retaining the source or
+    /// the decoded paths.
+    pub fn into_oids(self) -> impl ExactSizeIterator<Item = Oid> + use<> {
+        self.rows.into_iter().map(|row| row.oid)
+    }
+
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
     pub fn find(&self, path: &str) -> Option<EntryRef<'_>> {

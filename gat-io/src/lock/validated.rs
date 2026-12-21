@@ -64,8 +64,10 @@ impl ValidatedLock {
         copies
     }
 
-    pub(super) fn oids(&self) -> impl Iterator<Item = Oid> + '_ {
-        self.files.iter().flat_map(ValidatedLockFile::oids)
+    pub(super) fn into_oids(self) -> impl Iterator<Item = Oid> {
+        self.files
+            .into_iter()
+            .flat_map(ValidatedLockFile::into_oids)
     }
 
     pub(crate) fn find(&self, path: &str) -> Option<EntryRef<'_>> {
