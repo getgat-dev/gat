@@ -303,10 +303,10 @@ impl<'cfg> BlockConfig<'cfg> {
 
         let mut out = String::from(HEADER);
         let mut previous = None;
-        for entry in lock.entries() {
+        for entry in lock.ordered_entries(None) {
             let start = out.len();
             GitIgnoreRule::append_exact_path(&mut out, entry.path)?;
-            // Shard order and Git escaping can both disturb rule order.
+            // Git escaping can disturb path order.
             if let Some(range) = previous
                 && out[range] >= out[start..]
             {
@@ -659,9 +659,28 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_block_can_render_shards_directly_in_path_order() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        // The second name belongs to 00.tsv, ahead of the first on disk.
+        let lock = lock_of(&["a", "file-0000344.bin"]);
+        gat_io::lock_test_support::write_lock_externally(
+            repo.layout(),
+            &lock,
+            gat_core::lock::LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+        let lock = LockStore::read_repository(repo.layout()).unwrap();
+        assert_eq!(lock.entries().next().unwrap().path, "file-0000344.bin");
+        assert_eq!(
+            BlockConfig::exact_block("", None, &lock),
+            Some(Edit::Replace(merged_block("/a\n/file-0000344.bin\n")))
+        );
+    }
+
+    #[test]
     fn a_missing_block_sorts_rendered_rules_and_reconciles_surrogate_wildcards() {
         for (paths, expected) in [
-            // A sharded lock can arrive out of path order.
             (["z", "a"], "/a\n/z\n"),
             // Escaping a literal '*' reverses these paths' lexical order.
             (["a*", "a-"], "/a-\n/a\\*\n"),
