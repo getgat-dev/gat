@@ -227,14 +227,10 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
     }
 }
 
-/// Later revisions usually share most objects with the first. Reserving
-/// another file's worth of space for each one can grow the set needlessly.
 fn mark_file(keep: &mut HashSet<Oid>, file: &ValidatedLockFile<'_>) {
-    let ids = file.oids();
-    if keep.is_empty() {
-        keep.reserve(ids.len());
-    }
-    for oid in ids {
+    // Copies can dominate even a single revision. Extending from an
+    // exact-size iterator would reserve space for paths instead of objects.
+    for oid in file.oids() {
         keep.insert(oid);
     }
 }
@@ -720,9 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_copies_do_not_grow_an_existing_keep_set() {
-        let mut keep = HashSet::from([oid(1)]);
-        let capacity = keep.capacity();
+    fn historical_copies_do_not_reserve_space_per_path() {
         let mut lock = gat_core::lock::Lock::default();
         for i in 0..64 {
             let path =
@@ -730,8 +724,14 @@ mod tests {
             lock.upsert(path, oid(1));
         }
         let text = lock.to_string();
-        mark_file(&mut keep, &ValidatedLockFile::parse(&text).unwrap());
+        let file = ValidatedLockFile::parse(&text).unwrap();
+        let mut keep = HashSet::new();
+        mark_file(&mut keep, &file);
         assert_eq!(keep, HashSet::from([oid(1)]));
+        assert!(keep.capacity() < file.len());
+
+        let capacity = keep.capacity();
+        mark_file(&mut keep, &file);
         assert_eq!(keep.capacity(), capacity);
     }
 
