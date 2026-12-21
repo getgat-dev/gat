@@ -9,6 +9,7 @@ use super::{
 use crate::state::{GatPath, Result, StateResultExt, StateStore, decode_path, text_column};
 use gat_core::lock::Lock;
 use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 use std::collections::HashSet;
 use unicase::Ascii;
 
@@ -32,50 +33,62 @@ pub(super) enum Names {
 struct NameBuffer {
     names: Vec<Name>,
     scratch: Option<Box<Connection>>,
+    next_ordinal: i64,
 }
 
 impl NameBuffer {
     fn push(&mut self, path: GatPath) -> Result<()> {
         if self.names.len() == MEMORY_LIMIT {
-            let db = if let Some(db) = &self.scratch {
-                db
-            } else {
-                // SQLite NOCASE folds ASCII only. Normalize Unicode in
-                // Rust for the same ordering as the in-memory lookup.
-                let db = crate::sql::scratch_database(
-                    "CREATE TABLE names (
-                        key TEXT COLLATE NOCASE, path TEXT, PRIMARY KEY (key, path)
-                     ) WITHOUT ROWID;",
-                )
-                .state_context("creating temporary checkout spelling index")?;
-                self.scratch.insert(Box::new(db))
-            };
-            Self::write(db, &self.names)?;
-            self.names.clear();
+            self.flush()?;
         }
         self.names.push((folded(path.as_str()), path));
         Ok(())
     }
 
-    fn write(db: &Connection, names: &[Name]) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
+        // NOCASE preserves the original ASCII spelling. Only normalized
+        // Unicode keys need a second string. An ordinal keeps distinct
+        // physical names with the same folded key in separate rows.
+        let db = if let Some(db) = &self.scratch {
+            db
+        } else {
+            let db = crate::sql::scratch_database(
+                "CREATE TABLE names (
+                    key TEXT COLLATE NOCASE, ordinal INTEGER, original TEXT,
+                    PRIMARY KEY (key, ordinal)
+                 ) WITHOUT ROWID;",
+            )
+            .state_context("creating temporary checkout spelling index")?;
+            self.scratch.insert(Box::new(db))
+        };
         // Keep the compiled statement small even at the spill boundary.
-        for chunk in names.chunks(128) {
-            let values = crate::sql::sql_placeholders("(?, ?)", chunk.len());
+        for chunk in self.names.chunks(128) {
+            let values = crate::sql::sql_placeholders("(?, ?, ?)", chunk.len());
             let mut insert = db.prepare_cached(&format!("INSERT INTO names VALUES {values}"))?;
-            let fields = chunk
-                .iter()
-                .flat_map(|name| [key(name).into_inner(), name.1.as_str()]);
+            let fields = chunk.iter().flat_map(|(fold, path)| {
+                let ordinal = self.next_ordinal;
+                self.next_ordinal += 1;
+                let path = ValueRef::from(path.as_str());
+                let (key, original) = match fold.as_deref() {
+                    Some(key) => (ValueRef::from(key), path),
+                    None => (path, ValueRef::Null),
+                };
+                [key, ValueRef::Integer(ordinal), original]
+            });
             insert.execute(rusqlite::params_from_iter(fields))?;
         }
+        self.names.clear();
         Ok(())
     }
 
-    fn finish(self) -> Result<Names> {
-        let Some(db) = self.scratch else {
-            return Ok(Names::sorted(self.names));
-        };
-        Self::write(&db, &self.names)?;
-        Ok(Names::Scratch(db))
+    fn finish(mut self) -> Result<Names> {
+        if self.scratch.is_some() {
+            self.flush()?;
+        }
+        Ok(match self.scratch {
+            Some(db) => Names::Scratch(db),
+            None => Names::sorted(self.names),
+        })
     }
 }
 
@@ -239,12 +252,14 @@ impl Names {
             }
             Self::Scratch(db) => {
                 let mut query =
-                    db.prepare_cached("SELECT path FROM names WHERE key = ?1 ORDER BY path")?;
+                    db.prepare_cached("SELECT coalesce(original, key) FROM names WHERE key = ?1")?;
                 let mut rows = query.query([needle])?;
                 let mut paths = Vec::new();
                 while let Some(row) = rows.next()? {
                     paths.push(decode_path(row.get(0)?, "checkout path")?);
                 }
+                // A preview lock can arrive in shard order.
+                paths.sort_unstable();
                 Ok(paths)
             }
         }
@@ -309,5 +324,38 @@ impl Names {
                 .query_row("SELECT count(*) FROM names", [], |row| row.get(0))
                 .unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spilled_key_preserves_all_original_spellings_across_flushes() {
+        let path = |name: &str| GatPath::parse_canonical(name).unwrap();
+        let mut names = NameBuffer::default();
+        // Simulate out-of-order shards. Put collisions at the same offset
+        // in successive windows, including a Unicode key that folds to ASCII.
+        for (window, spelling) in ["strasse", "straße", "STRASSE"].into_iter().enumerate() {
+            names.push(path(spelling)).unwrap();
+            if window < 2 {
+                for i in 1..MEMORY_LIMIT {
+                    names.push(path(&format!("dir/{window}/{i}"))).unwrap();
+                }
+            }
+        }
+        let names = names.finish().unwrap();
+        assert_eq!(
+            names.candidates(&path("Straße")).unwrap(),
+            ["STRASSE", "strasse", "straße"].map(path)
+        );
+        let Names::Scratch(db) = names else {
+            panic!("expected a temporary index");
+        };
+        let originals: i64 = db
+            .query_row("SELECT count(original) FROM names", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(originals, 1);
     }
 }
