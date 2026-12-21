@@ -169,7 +169,7 @@ pub fn remote_status_with_desired_operation(
     };
 
     let walked = if let Some(history) = &request.history {
-        visit_history_objects(repo, history, &selection, &mut visit)
+        visit_history_objects(repo, history, &selection, |entry| visit(entry.into()))
     } else {
         visit_current_state_objects(desired_view, &selection, &mut visit).map(|()| false)
     };

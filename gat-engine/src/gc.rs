@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 
 use gat_core::git_location::GitLocationSpec;
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
+use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
@@ -226,14 +227,26 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
     }
 }
 
+/// Later revisions usually share most objects with the first. Reserving
+/// another file's worth of space for each one can grow the set needlessly.
+fn mark_file(keep: &mut HashSet<Oid>, file: &ValidatedLockFile<'_>) {
+    let ids = file.oids();
+    if keep.is_empty() {
+        keep.reserve(ids.len());
+    }
+    for oid in ids {
+        keep.insert(oid);
+    }
+}
+
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_entries::<GcError>(selection, |_, oid| {
-            keep.insert(oid);
+        repo.visit_history_lock_files::<GcError>(selection, |file| {
+            mark_file(&mut keep, file);
             Ok(())
         })?
         .shallow
@@ -327,8 +340,8 @@ fn mark_bare_repository(
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
-    let stats = repo.visit_history_lock_entries::<PeerMarkError>(selection, |_, oid| {
-        keep.insert(oid);
+    let stats = repo.visit_history_lock_files::<PeerMarkError>(selection, |file| {
+        mark_file(&mut keep, file);
         Ok(())
     })?;
     Ok((keep, stats.shallow))
@@ -704,6 +717,22 @@ mod tests {
         }
         fn set_activity(&self, _: &ProgressActivity) {}
         fn finish(&self) {}
+    }
+
+    #[test]
+    fn historical_copies_do_not_grow_an_existing_keep_set() {
+        let mut keep = HashSet::from([oid(1)]);
+        let capacity = keep.capacity();
+        let mut lock = gat_core::lock::Lock::default();
+        for i in 0..64 {
+            let path =
+                gat_core::lexical_path::GatPath::parse_canonical(&format!("copy-{i}")).unwrap();
+            lock.upsert(path, oid(1));
+        }
+        let text = lock.to_string();
+        mark_file(&mut keep, &ValidatedLockFile::parse(&text).unwrap());
+        assert_eq!(keep, HashSet::from([oid(1)]));
+        assert_eq!(keep.capacity(), capacity);
     }
 
     #[test]

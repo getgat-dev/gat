@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gat_core::git_location::GitLocationSpec;
+use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 
 use super::BoxedSource;
@@ -361,16 +362,16 @@ pub struct PreparedBareGitRepository {
 }
 
 impl PreparedBareGitRepository {
-    /// Visits entries reachable from the selected repository history.
-    pub fn visit_history_lock_entries<E>(
+    /// Lend each distinct validated lock file or shard in the selected history.
+    pub fn visit_history_lock_files<E>(
         &self,
         selection: &gat_core::history::HistorySelection,
-        visit: impl FnMut(gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid) -> Result<(), E>,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<super::HistoryStats, E>
     where
         E: From<super::GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        self.reader.visit_history_lock_entries(selection, visit)
+        self.reader.visit_history_lock_files(selection, visit)
     }
 }
 

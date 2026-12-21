@@ -8,8 +8,7 @@ use std::rc::Rc;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::history::HistorySelection;
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use crate::RepositoryLayout;
 
@@ -131,7 +130,7 @@ impl GitReader {
         history::visit_history_commits_with(&self.repo, selection, visit)
     }
 
-    /// Visits selected entries from every distinct historical `gat.lock`.
+    /// Lend each validated lock file or shard reachable from the selected commits.
     ///
     /// Each distinct lock blob is read and certified once per call; the
     /// working-tree and staged locks are not included.
@@ -140,15 +139,15 @@ impl GitReader {
     ///
     /// Returns the visitor's error, a [`GitHistoryError`] when history cannot
     /// be traversed, or a lock error when a historical lock is invalid.
-    pub fn visit_history_lock_entries<E>(
+    pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
-        visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<HistoryStats, E>
     where
         E: From<GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        history::visit_history_lock_entries_with(&self.repo, selection, visit)
+        history::visit_history_lock_files_with(&self.repo, selection, visit)
     }
 }
 
