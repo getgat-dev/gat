@@ -646,6 +646,40 @@ fn flat_read_rejects_a_valid_replacement_between_the_stat_and_the_read() {
 }
 
 #[test]
+fn inspection_retries_a_reshape_with_the_new_depth_and_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    save(&lock, root, LockShardLevels::new(1).unwrap()).unwrap();
+    let original = list_shard_files(root).unwrap().pop().unwrap();
+
+    let staged = root.join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    let depth = LockShardLevels::new(2).unwrap();
+    insert(&mut lock, "b.bin", "b".repeat(64));
+    save(&lock, &staged, depth).unwrap();
+
+    // Replace the entire tree after discovery, before reading its only shard.
+    let live = root.join("gat.lock");
+    let backup = root.join("backup");
+    let _guard = crate::file_state::read_test_hooks::install(original.full_path, move |_| {
+        std::fs::rename(&live, &backup).unwrap();
+        std::fs::rename(staged.join("gat.lock"), &live).unwrap();
+    });
+    let (state, view) = crate::LockStore::inspect_repository(&layout(root)).unwrap();
+    assert!(matches!(
+        state.live,
+        crate::LiveLockState::Valid { shard_levels, entries: 2 } if shard_levels == depth
+    ));
+    assert!(
+        view.unwrap()
+            .ordered_entries(None)
+            .eq(lock.entries.iter().map(Entry::as_borrowed))
+    );
+}
+
+#[test]
 fn coherent_shard_disappearance_preserves_the_shape_retry_boundary() {
     use crate::file_state::FileStateError;
     let tmp = tempfile::tempdir().unwrap();
