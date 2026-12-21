@@ -205,13 +205,13 @@ pub(crate) fn fetch_selected(
                 })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |object| {
+                visit_history_objects(repo, history, selection, |entry| {
                     // A pull counts current paths only. A history-only
                     // fetch has no checkout and counts distinct objects.
-                    if demand.request_historical(object.oid)? {
+                    if demand.request_historical(entry.oid)? {
                         downloads.admit(
-                            object.oid,
-                            object.representative_path,
+                            entry.oid,
+                            entry.path.to_owned(),
                             u64::from(!current),
                             false,
                         )?;

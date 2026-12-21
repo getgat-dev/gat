@@ -8,7 +8,7 @@ use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::LockError;
+use gat_core::lock::{EntryRef, LockError};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::collections::hash_map::Entry;
@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct SelectedObject {
     pub oid: Oid,
     pub representative_path: GatPath,
+}
+
+impl From<EntryRef<'_>> for SelectedObject {
+    fn from(entry: EntryRef<'_>) -> Self {
+        Self {
+            oid: entry.oid,
+            representative_path: entry.path.to_owned(),
+        }
+    }
 }
 
 /// One demand per destination and OID. Current selections arrive in
@@ -193,23 +202,22 @@ where
     })
 }
 
-/// Streams selected historical lock rows and reports shallow traversal.
+/// Lend historical matches so a fetch can discard repeated objects before owning paths.
 #[doc(hidden)]
 pub fn visit_history_objects<E>(
     repo: &Repo,
     history: &HistorySelection,
     selection: &Selection,
-    mut sink: impl FnMut(SelectedObject) -> Result<(), E>,
+    mut sink: impl FnMut(EntryRef<'_>) -> Result<(), E>,
 ) -> Result<bool, E>
 where
     E: From<HistoryError> + From<LockError>,
 {
-    let stats = repo.visit_history_lock_entries::<E>(history, |path, oid| {
-        if selection.matches_str(path.as_str()) {
-            sink(SelectedObject {
-                oid,
-                representative_path: path.to_owned(),
-            })?;
+    let stats = repo.visit_history_lock_files::<E>(history, |file| {
+        for entry in file.entries() {
+            if selection.matches_str(entry.path.as_str()) {
+                sink(entry)?;
+            }
         }
         Ok(())
     })?;

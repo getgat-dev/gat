@@ -203,7 +203,7 @@ pub fn push_with_desired_operation(
             })
             .map(|()| false),
             Some(history) => {
-                visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
+                visit_history_objects(repo, history, &selection, |entry| walk.visit(entry.into()))
             }
         };
         (

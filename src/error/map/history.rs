@@ -189,9 +189,9 @@ mod tests {
         tmp.commit_all("invalid lock");
         let repo = ::test_support::repository(tmp.path());
         let error = repo
-            .visit_history_lock_entries::<Box<dyn std::error::Error + Send + Sync>>(
+            .visit_history_lock_files::<Box<dyn std::error::Error + Send + Sync>>(
                 &gat_core::history::HistorySelection::conservative_default(),
-                |_, _| Ok(()),
+                |_| Ok(()),
             )
             .unwrap_err()
             .downcast::<HistoryError>()

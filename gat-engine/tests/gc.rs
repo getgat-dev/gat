@@ -441,8 +441,8 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
         ..Default::default()
     };
     let mut historical = Vec::new();
-    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, oid| {
-        historical.push(oid);
+    repo.visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |file| {
+        historical.extend(file.oids());
         Ok(())
     })
     .unwrap();

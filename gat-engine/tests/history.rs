@@ -13,15 +13,15 @@ fn history_visitors_preserve_callback_errors_and_stop_immediately() {
             GatPath::parse_canonical(path).unwrap(),
             Oid::from_hex(&"1".repeat(64)).unwrap(),
         );
+        repo.publish_lock_fixture(&lock).unwrap();
+        test_support_git::commit_all(temp.path(), path);
     }
-    repo.publish_lock_fixture(&lock).unwrap();
-    test_support_git::commit_all(temp.path(), "tracked files");
     let selection = HistorySelection {
         roots: vec![HistoryRoot::Head],
-        traversal: HistoryTraversal::Tips,
+        traversal: HistoryTraversal::Ancestors { per_root: None },
         ..HistorySelection::default()
     };
-    for lock_entries in [false, true] {
+    for lock_files in [false, true] {
         let error = Box::new(std::io::Error::other("callback stopped"));
         let original = std::ptr::from_ref(error.as_ref());
         let mut error: Option<Box<dyn std::error::Error>> = Some(error);
@@ -30,8 +30,8 @@ fn history_visitors_preserve_callback_errors_and_stop_immediately() {
             calls += 1;
             Err(error.take().unwrap())
         };
-        let result = if lock_entries {
-            repo.visit_history_lock_entries(&selection, |_, _| stop())
+        let result = if lock_files {
+            repo.visit_history_lock_files(&selection, |_| stop())
         } else {
             repo.visit_history_commits(&selection, |_| stop())
         };
