@@ -1124,10 +1124,22 @@ impl CacheClient {
         on_complete: impl Fn(usize) + Sync,
         mut report: impl FnMut(usize, CacheResult<bool>),
     ) {
-        let writer = mode.writer(self);
         if matches!(mode, RecoveryMode::Preview | RecoveryMode::PrepareCheckout) {
             sources.observations.get_or_insert_default();
         }
+        // Recheck the root for each window. An empty checkout needs neither
+        // the preview's copy index nor owned paths for recovery workers.
+        if sources.source.empty_checkout() {
+            for (slot, _) in requests {
+                if sources.source.is_cancelled() {
+                    break;
+                }
+                on_complete(slot);
+                report(slot, Ok(false));
+            }
+            return;
+        }
+        let writer = mode.writer(self);
         let scope = match sources.index {
             Index::Repair { .. } => RecoveryScope::Repair,
             _ if mode == RecoveryMode::Preview => RecoveryScope::Preview,
@@ -1176,6 +1188,57 @@ mod tests {
     use crate::lock::test_support::validated_lock;
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
     use gat_core::lock::{Entry, Lock};
+
+    #[test]
+    fn an_empty_preview_leaves_copy_lookup_lazy_until_a_later_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).deferred_client();
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let lock = validated_lock(&Lock {
+            entries: vec![Entry {
+                path: GatPath::parse_canonical("copy").unwrap(),
+                oid,
+            }],
+        });
+        let selection = Selection::root();
+        let mut sources =
+            RecoverySources::from_lock(repo.worktree_client().source(), &lock, &selection, None);
+        let missing = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| {
+            panic!("an empty checkout cannot offer a candidate")
+        });
+        assert!(matches!(missing.as_slice(), [Ok(false)]));
+        assert!(sources.preview_status(&oid).is_none());
+        assert!(matches!(&sources.index, Index::Lock { sorted, .. } if sorted.get().is_none()));
+
+        std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
+        let found = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| true);
+        assert!(matches!(found.as_slice(), [Ok(true)]));
+    }
+
+    #[test]
+    fn empty_repair_counts_each_copy_and_checks_cancellation_between_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).deferred_client();
+        let entries = [("a", 1), ("b", 1), ("c", 2)].map(|(name, byte)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes([byte; 32]),
+        });
+        let copies = entries.each_ref().map(Entry::as_borrowed);
+        let groups = [&copies[..2], &copies[2..]];
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = completed.clone();
+        let source = repo
+            .worktree_client()
+            .source()
+            .with_cancellation(move || progress.load(Ordering::Relaxed) != 0);
+        let batch = cache.repair_files(source, &groups, None, |count| {
+            completed.fetch_add(count, Ordering::Relaxed);
+        });
+        assert!(matches!(batch.results.as_slice(), [Ok(false)]));
+        assert_eq!(completed.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn an_empty_root_covers_more_leaf_names_than_the_seek_limit() {
