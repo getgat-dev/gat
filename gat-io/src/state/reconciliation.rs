@@ -5,8 +5,10 @@ use super::{
 };
 use crate::atomic::{AtomicError, RepoLock};
 use crate::file_state::StatProof;
-use crate::lock::EvidenceRows;
-use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, ShardObservationChange};
+use crate::lock::{
+    EvidenceRows, FullShardEvidence, LockError, LockShardId, LockShardLevels, LockStore,
+    ObservedShards,
+};
 use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{CanonicalDesiredIdentity, LockDomainError};
 
@@ -55,6 +57,18 @@ pub(crate) struct ChangedShard<'a> {
     pub identity: ShardIdentity,
     pub proof: Option<StatProof>,
     pub entries: EvidenceRows<'a>,
+}
+
+impl<'a> ChangedShard<'a> {
+    fn from_evidence(shard: FullShardEvidence<'a>, prior_identity: Option<ShardIdentity>) -> Self {
+        Self {
+            shard_id: shard.shard_id(),
+            prior_identity,
+            identity: shard.identity(),
+            proof: Some(shard.proof()),
+            entries: shard.into_rows(),
+        }
+    }
 }
 
 /// Catalog delta shared by refresh and publication. The prior identity
@@ -314,39 +328,23 @@ impl StateStore {
     > {
         let _guard = RepoLock::acquire_repository(layout)?;
         let mut catalog = self.all_shard_identities()?;
-        let shard_results = LockStore::observe_shards(layout.root_path(), |shard_id| {
+        let ObservedShards {
+            current_ids,
+            changed,
+            stat_only,
+        } = LockStore::observe_shards(layout.root_path(), |shard_id| {
             catalog
                 .get(&shard_id)
                 .map(|stored| (stored.identity, stored.proof))
         })?;
-        let current_ids: std::collections::HashSet<LockShardId> =
-            shard_results.iter().map(|shard| shard.shard_id).collect();
         let shard_levels = crate::lock::shard_levels_for_ids(current_ids.iter().copied())?;
-
-        let mut changed_or_new = Vec::new();
-        let mut stat_only_updates = Vec::new();
-        for shard in shard_results {
-            match shard.change {
-                ShardObservationChange::Unchanged => {}
-                ShardObservationChange::StatOnly(stat) => {
-                    stat_only_updates.push((shard.shard_id, Some(stat)));
-                }
-                ShardObservationChange::Content {
-                    prior_identity,
-                    identity,
-                    proof,
-                    entries,
-                } => {
-                    changed_or_new.push(ChangedShard {
-                        shard_id: shard.shard_id,
-                        prior_identity,
-                        identity,
-                        proof: Some(proof),
-                        entries: EvidenceRows::Validated(entries),
-                    });
-                }
-            }
-        }
+        let changed_or_new: Vec<_> = changed
+            .into_iter()
+            .map(|shard| {
+                let prior = catalog.get(&shard.shard_id()).map(|stored| stored.identity);
+                ChangedShard::from_evidence(shard, prior)
+            })
+            .collect();
 
         let removed_ids: Vec<RemovedShard> = catalog
             .iter()
@@ -360,11 +358,10 @@ impl StateStore {
         let scope = if changed_or_new.len() == current_ids.len() {
             RefreshScope::Complete
         } else {
+            self.check_indexed_paths(&changed_or_new, &removed_ids)?;
             RefreshScope::Incremental
         };
-        self.check_sharded_lock_invariants(&changed_or_new, &removed_ids, scope)?;
-        let changed =
-            self.apply_shard_refresh(scope, changed_or_new, &stat_only_updates, &removed_ids)?;
+        let changed = self.apply_shard_refresh(scope, changed_or_new, &stat_only, &removed_ids)?;
 
         let identity = CanonicalDesiredIdentity::from_bytes(self.desired_fingerprint()?);
         if pin_snapshot {
@@ -374,7 +371,7 @@ impl StateStore {
         for removed in removed_ids {
             catalog.remove(&removed.shard_id);
         }
-        for (id, proof) in stat_only_updates {
+        for (id, proof) in stat_only {
             if let Some(stored) = catalog.get_mut(&id) {
                 stored.proof = proof;
             }
@@ -407,49 +404,24 @@ impl StateStore {
         shard_identities_query(&self.conn, None)
     }
 
-    /// Validate changed/new shards against each other and the unchanged rows
-    /// already indexed in `store`, preserving full-lock placement, ownership,
-    /// and directory-prefix invariants without loading the whole lock.
-    fn check_sharded_lock_invariants(
+    /// The lock reader certified the changed files together. At a uniform
+    /// depth a correctly placed path can only belong to one shard. A partial
+    /// refresh must still rule out directory conflicts with untouched rows.
+    fn check_indexed_paths(
         &self,
         changed_or_new: &[ChangedShard<'_>],
         removed_ids: &[RemovedShard],
-        scope: RefreshScope,
     ) -> std::result::Result<(), DesiredRefreshError> {
-        // A flat lock is already a completely validated single file.
-        if changed_or_new.is_empty() || changed_or_new[0].shard_id.is_flat() {
+        if changed_or_new.is_empty() {
             return Ok(());
         }
-
-        // Every changed row must sit in the shard its path hashes to. Since
-        // `shard_levels_for_ids` already rejected mixed depths across all live
-        // shards, placement alone guarantees that no path appears in two
-        // live shards, whether both changed or one is already indexed.
-        // Duplicates within one shard are rejected by the shard parser.
-        for shard in changed_or_new {
-            for (path, _) in shard.entries.rows() {
-                crate::lock::check_shard_placement(shard.shard_id, path.as_str())
-                    .map_err(LockError::from)?;
-            }
-        }
-
         let paths =
-            || crate::lock::merged_paths(changed_or_new.iter().map(|shard| shard.entries.rows()));
-        if changed_or_new.len() > 1 {
-            crate::lock::validate_sorted_paths(paths().map(GatPathRef::as_str))
-                .map_err(LockError::from)?;
-        }
-        // Every live row was just checked. No untouched shard can conflict.
-        if scope == RefreshScope::Complete {
-            return Ok(());
-        }
+            crate::lock::merged_paths(changed_or_new.iter().map(|shard| shard.entries.rows()));
         let mut exclude: std::collections::HashSet<LockShardId> =
             changed_or_new.iter().map(|shard| shard.shard_id).collect();
         exclude.extend(removed_ids.iter().map(|removed| removed.shard_id));
 
-        if let Some((file_path, descendant_path)) =
-            self.find_directory_conflict(paths(), &exclude)?
-        {
+        if let Some((file_path, descendant_path)) = self.find_directory_conflict(paths, &exclude)? {
             return Err(LockError::from(LockDomainError::DirectoryPrefixConflict {
                 ancestor: file_path.to_string(),
                 descendant: descendant_path.to_string(),
@@ -1140,14 +1112,10 @@ pub(super) fn apply_full_lock_evidence_tx(
         .into_shards()
         .into_iter()
         .map(|shard| {
-            let shard_id = shard.shard_id();
-            ChangedShard {
-                shard_id,
-                prior_identity: prior.remove(&shard_id).map(|stored| stored.identity),
-                identity: shard.identity(),
-                proof: Some(shard.proof()),
-                entries: shard.into_rows(),
-            }
+            let previous = prior
+                .remove(&shard.shard_id())
+                .map(|stored| stored.identity);
+            ChangedShard::from_evidence(shard, previous)
         })
         .collect();
     let removed: Vec<_> = prior

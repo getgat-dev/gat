@@ -431,7 +431,7 @@ fn resident_shard(path: &str) -> ResidentShard {
     let text = format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32));
     ResidentShard {
         view: gat_core::lock::validated::ValidatedLockFile::from_owned(text).unwrap(),
-        evidence: None,
+        evidence: (),
         placement_error: None,
         bounds: PathBounds::EMPTY,
     }
@@ -2268,7 +2268,7 @@ fn separated_path_lengths_skip_the_merge_only_for_distinct_shards() {
     // Repeated discovery of a file would also repeat its correctly placed rows.
     let repeated = [files[0].clone(), files[0].clone()];
     assert!(matches!(
-        read_certified_shards(&repeated, false),
+        read_certified_shards(&repeated),
         Err(LockError::Domain(
             LockDomainError::PathInMultipleShards { .. }
         ))

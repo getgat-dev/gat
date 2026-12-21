@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 pub use super::Result;
 
+mod observation;
+pub(crate) use observation::{ObservedShards, observe_shards};
 mod reshape;
 mod shard;
 
@@ -604,16 +606,14 @@ fn discover_shard_files(dir: &Path) -> Result<Vec<ShardFile>> {
 /// adopt the current on-disk lock as canonical (recovery, repair, or the
 /// result of a reshape). Applies the same whole-lock validation as [`load`].
 pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence<'static>> {
-    let files = list_shard_files(root)?;
-    let shards = read_certified_shards(&files, true)?;
+    let observed = observe_shards(root, |_| None)?;
+    #[cfg(any(test, feature = "test-support"))]
+    for _ in &observed.changed {
+        super::test_support::record_full_shard_text_read();
+        super::test_support::record_full_lock_evidence_shard_read();
+    }
     Ok(FullLockEvidence {
-        shards: shards
-            .into_iter()
-            .map(|shard| FullShardEvidence {
-                evidence: shard.evidence.expect("evidence requested"),
-                entries: EvidenceRows::Validated(shard.view),
-            })
-            .collect(),
+        shards: observed.changed,
     })
 }
 
@@ -651,14 +651,14 @@ impl PathBounds {
 }
 
 /// Own coherent input until validation and consumption have both completed.
-struct ResidentShard {
+struct ResidentShard<E = ()> {
     view: ValidatedLockFile<'static>,
-    evidence: Option<ShardEvidence>,
+    evidence: E,
     placement_error: Option<gat_core::lock::LockError>,
     bounds: PathBounds,
 }
 
-fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<ResidentShard>> {
+fn read_certified_shards(files: &[ShardFile]) -> Result<Vec<ResidentShard>> {
     // Collect results in shard order before reporting errors; parallel workers
     // must not make the selected diagnostic depend on scheduling.
     let results: Vec<_> = files
@@ -670,25 +670,28 @@ fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec
                 std::fs::read_to_string(&file.full_path)
                     .map_err(|source| LockError::io("reading", &file.full_path, source))
             })?;
-            decode_resident_shard(file, observation, with_evidence)
+            decode_resident_shard(file, observation.value, ())
         })
         .collect();
     let mut shards = results.into_iter().collect::<Result<Vec<_>>>()?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
         super::test_support::record_full_shard_text_read();
-        if with_evidence {
-            super::test_support::record_full_lock_evidence_shard_read();
-        }
     }
-    if shards.len() > 1 && can_skip_merge(files, &shards) {
-        return Ok(shards);
-    }
-    certify_resident_shards(&mut shards)?;
+    certify_shards(files, &mut shards)?;
     Ok(shards)
 }
 
-fn can_skip_merge(files: &[ShardFile], shards: &[ResidentShard]) -> bool {
+/// Both a complete read and a refresh check every row they decode. A
+/// partial refresh must still compare changed paths with the indexed ones.
+fn certify_shards<E>(files: &[ShardFile], shards: &mut [ResidentShard<E>]) -> Result<()> {
+    if shards.len() > 1 && can_skip_merge(files, shards) {
+        return Ok(());
+    }
+    certify_resident_shards(shards)
+}
+
+fn can_skip_merge<E>(files: &[ShardFile], shards: &[ResidentShard<E>]) -> bool {
     // At a uniform depth a correctly placed path can occur in only one
     // shard, provided the sorted IDs are distinct.
     if !files
@@ -707,17 +710,12 @@ fn can_skip_merge(files: &[ShardFile], shards: &[ResidentShard]) -> bool {
     bounds.disjoint()
 }
 
-fn decode_resident_shard(
+fn decode_resident_shard<E>(
     file: &ShardFile,
-    observation: crate::file_state::CoherentObservation<String>,
-    with_evidence: bool,
-) -> Result<ResidentShard> {
-    let evidence = with_evidence.then(|| ShardEvidence {
-        shard_id: file.shard_id,
-        identity: super::identity::hash_shard_bytes(observation.value.as_bytes()),
-        proof: observation.proof,
-    });
-    let view = decode_file(&file.full_path, observation.value)?;
+    text: String,
+    evidence: E,
+) -> Result<ResidentShard<E>> {
+    let view = decode_file(&file.full_path, text)?;
     let mut bounds = PathBounds::EMPTY;
     let placement_error = if file.shard_id.is_flat() {
         None
@@ -772,7 +770,7 @@ pub(crate) fn merged_paths<'a>(
     merged_rows(paths).map(|(path, (), _)| path)
 }
 
-fn certify_resident_shards(shards: &mut [ResidentShard]) -> Result<()> {
+fn certify_resident_shards<E>(shards: &mut [ResidentShard<E>]) -> Result<()> {
     // Results are in shard order even when workers finish out of order.
     // Only a duplicate across files outranks the first placement error.
     let placement = shards
@@ -841,7 +839,7 @@ impl<T> Ord for MergeHead<'_, T> {
     }
 }
 
-pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Result<()> {
+fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Result<()> {
     // `path` comes straight from a validated row cursor/visitor, so hash the
     // borrowed canonical text without allocating a temporary `GatPath`.
     let expected_shard_id = gat_core::lock::validated::shard_id_for_path(path, shard.levels());
@@ -857,7 +855,7 @@ pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core:
 }
 
 fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
-    let shards = read_certified_shards(files, false)?;
+    let shards = read_certified_shards(files)?;
     Ok(ValidatedLock {
         files: shards.into_iter().map(|shard| shard.view).collect(),
     })
