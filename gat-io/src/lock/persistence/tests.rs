@@ -625,6 +625,27 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
 }
 
 #[test]
+fn flat_read_rejects_a_valid_replacement_between_the_stat_and_the_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    let original = Lock {
+        entries: vec![entry("a.bin", &"ab".repeat(32))],
+    };
+    std::fs::write(&path, original.to_string()).unwrap();
+
+    // Both documents are valid, but the observation straddles the change.
+    let _guard = crate::file_state::read_test_hooks::install(path, |path| {
+        std::fs::write(path, Lock::default().to_string()).unwrap();
+    });
+    assert!(matches!(
+        read(tmp.path()),
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
+    ));
+}
+
+#[test]
 fn coherent_shard_disappearance_preserves_the_shape_retry_boundary() {
     use crate::file_state::FileStateError;
     let tmp = tempfile::tempdir().unwrap();
@@ -2270,7 +2291,7 @@ fn separated_path_lengths_skip_the_merge_only_for_distinct_shards() {
     // Repeated discovery of a file would also repeat its correctly placed rows.
     let repeated = [files[0].clone(), files[0].clone()];
     assert!(matches!(
-        read_certified_shards(&repeated),
+        read_files(&repeated),
         Err(LockError::Domain(
             LockDomainError::PathInMultipleShards { .. }
         ))

@@ -19,7 +19,7 @@ struct Row {
 
 /// A completely validated, strictly path-ordered lock file.
 ///
-/// Ordinary paths borrow the source. Escaped paths occupy one shared arena.
+/// Paths borrow the source or a shared buffer of decoded names.
 /// Construction validates every row and all single-file invariants before any
 /// consumer can iterate. The view certifies no cross-file placement invariants.
 #[derive(Debug)]

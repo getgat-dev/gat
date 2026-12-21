@@ -240,6 +240,36 @@ fn malformed_content_fails_closed_at_the_same_public_boundary() {
 }
 
 #[test]
+fn reads_and_refreshes_identify_the_same_invalid_utf8_file() {
+    use gat_io::{DesiredRefreshError, LockError, StateStore};
+
+    for levels in shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let row = entry("a", 1);
+        let id = gat_core::lock::LockShardId::for_path(&row.path, levels);
+        let path = temp.path().join(id.to_canonical_string());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [0xff]).unwrap();
+
+        let assert_corrupt = |error| {
+            let LockError::CorruptShard { path: file, source } = error else {
+                panic!("expected invalid UTF-8 to be reported as a corrupt file");
+            };
+            assert_eq!(path, file);
+            assert!(source.is::<std::str::Utf8Error>());
+        };
+        assert_corrupt(LockStore::read_repository(&layout).unwrap_err());
+        assert_corrupt(LockStore::visit_repository_oids(&layout, |_| unreachable!()).unwrap_err());
+        let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
+            panic!("refresh accepted invalid UTF-8 or lost the file error");
+        };
+        assert_corrupt(error);
+    }
+}
+
+#[test]
 fn malformed_shard_identity_retains_the_physical_path_and_semantic_source() {
     let temp = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
