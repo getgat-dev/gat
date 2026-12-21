@@ -805,7 +805,7 @@ pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core:
 /// a second heap merge or allocating any owned paths.
 pub(super) fn visit_oids(root: &Path, mut visit: impl FnMut(Oid)) -> Result<()> {
     for shard in read_certified_shards(&list_shard_files(root)?, false)? {
-        for (_, oid) in shard.view.rows() {
+        for oid in shard.view.oids() {
             visit(oid);
         }
     }

@@ -143,6 +143,12 @@ impl<'a> ValidatedLockFile<'a> {
         self.rows.iter().map(|row| self.borrow_row(row))
     }
 
+    /// Iterate OIDs in row order, including duplicates, without resolving paths.
+    #[must_use = "consume the iterator to visit the validated OIDs"]
+    pub fn oids(&self) -> impl ExactSizeIterator<Item = Oid> + '_ {
+        self.rows.iter().map(|row| row.oid)
+    }
+
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
     pub fn find(&self, path: &str) -> Option<(GatPathRef<'_>, Oid)> {

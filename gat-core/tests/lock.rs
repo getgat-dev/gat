@@ -191,6 +191,24 @@ fn writer_sorts_paths_and_escapes_with_the_v1_grammar() {
 }
 
 #[test]
+fn certified_oids_preserve_order_and_repeated_values() {
+    use gat_core::lock::validated::ValidatedLockFile;
+
+    let lock = Lock {
+        entries: vec![
+            entry("a", 'c'),
+            entry("b\t", 'a'),
+            entry("c\n", 'c'),
+            entry("d", 'b'),
+        ],
+    };
+    let text = lock.to_string();
+    let view = ValidatedLockFile::parse(&text).unwrap();
+    assert_eq!(view.oids().len(), lock.entries.len());
+    assert!(view.oids().eq(lock.entries.iter().map(|entry| entry.oid)));
+}
+
+#[test]
 fn certified_lookup_uses_decoded_paths_and_handles_missing_keys() {
     use gat_core::lock::validated::ValidatedLockFile;
     let lock = Lock {
