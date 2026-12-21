@@ -22,10 +22,12 @@ fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], us
     let row = kernel.row(hash, path)?;
     let field = &path[..row.end];
     let field = field.strip_suffix(b"\r").unwrap_or(field);
-    if !row.specials.is_empty() {
-        let is_special = |&b: &u8| b < 32 || b == b'\\';
-        assert_eq!(field.iter().position(is_special), Some(row.specials.start));
+    let is_special = |&b: &u8| b < 32 || b == b'\\';
+    if let Some(first) = field.iter().position(is_special) {
+        assert_eq!(row.specials.start, first);
         assert!(!field[row.specials.end..].iter().any(is_special));
+    } else {
+        assert!(row.specials.is_empty());
     }
     if row.components_valid {
         assert!(field.iter().all(|&b| b >= 32), "raw control in {field:?}");

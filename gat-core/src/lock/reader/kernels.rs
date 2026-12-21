@@ -104,23 +104,17 @@ impl Kernel {
     }
 }
 
-/// Independent scalar oracle: decode the digest, then inspect exactly the current row.
 fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     let oid = crate::hex::decode::<32>(hash)?;
-    let end = path.iter().position(|&b| b == b'\n')?;
-    let field = path[..end].strip_suffix(b"\r").unwrap_or(&path[..end]);
-    let first_special = field.iter().position(|&b| b < 32 || b == b'\\');
-    Some(RowScan {
-        oid,
-        end,
-        specials: first_special.unwrap_or(field.len())..field.len(),
-        components_valid: false,
-    })
+    // LF is a control. On plain rows the first scan reaches the LF or
+    // framing CR, so the second search only inspects the line ending.
+    let first = path.iter().position(|&b| b < 32 || b == b'\\')?;
+    let end = first + path[first..].iter().position(|&b| b == b'\n')?;
+    Some(finish(oid, path, end, Some(first)))
 }
 
 /// With only the first special byte known, the field end bounds the search.
-/// A framing CR alone gives an empty range.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// A framing CR or LF alone gives an empty range.
 #[inline]
 fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: Option<usize>) -> RowScan {
     let len = end - usize::from(path[..end].ends_with(b"\r"));
