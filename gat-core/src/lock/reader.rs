@@ -199,7 +199,19 @@ fn decode_escaped(field: &str, specials: Range<usize>, arena: &mut String) -> Op
 #[doc(hidden)]
 pub mod test_probes {
     use std::cell::Cell;
-    thread_local! { static FILE_VALIDATIONS: Cell<usize> = const { Cell::new(0) }; }
+    thread_local! {
+        static FILE_VALIDATIONS: Cell<usize> = const { Cell::new(0) };
+        static OWNED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_owned_entry() {
+        OWNED_ENTRIES.with(|n| n.set(n.get() + 1));
+    }
+
+    pub fn owned_entries() -> usize {
+        OWNED_ENTRIES.with(Cell::get)
+    }
+
     pub(super) fn record_file_validation_parse() {
         FILE_VALIDATIONS.with(|n| n.set(n.get() + 1));
     }
