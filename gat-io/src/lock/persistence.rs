@@ -1093,10 +1093,20 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
     read(root).map(ValidatedLock::into_lock)
 }
 
-/// Validate the live lock in its discovered shape. A concurrent reshape
-/// can move a file after discovery, so retry a disappearance once.
 pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
-    let read_once = || read_files(&list_shard_files(root)?);
+    read_with_levels(root).map(|(_, lock)| lock)
+}
+
+/// Report the depth of the same files that supplied the rows. No files
+/// means no physical depth, even though the logical lock is empty.
+pub(super) fn read_with_levels(root: &Path) -> Result<(Option<LockShardLevels>, ValidatedLock)> {
+    let read_once = || {
+        let files = list_shard_files(root)?;
+        // Discovery has already rejected mixed depths.
+        let levels = files.first().map(|file| file.shard_id.levels());
+        read_files(&files).map(|lock| (levels, lock))
+    };
+    // A reshape can move a file after discovery. Retry the whole observation.
     match read_once() {
         Err(err) if err.is_not_found_race() => read_once(),
         result => result,

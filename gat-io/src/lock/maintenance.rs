@@ -142,30 +142,18 @@ pub(super) fn inspect_live(root: &Path) -> Result<LiveLockState> {
 }
 
 fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
-    let live_path = root.join("gat.lock");
-    match std::fs::symlink_metadata(&live_path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((LiveLockState::Missing, None));
-        }
-        Err(source) => return Err(LockError::io("reading", &live_path, source)),
+    if !super::persistence::live_lock_present(root)? {
+        return Ok((LiveLockState::Missing, None));
     }
-    let read = || {
-        let Some(shape) = super::persistence::on_disk_shape_at(&live_path)? else {
-            return Ok(None);
-        };
-        let lock = super::persistence::read_shape_at(&live_path, shape)?;
-        Ok(Some((shape, lock)))
-    };
-    let reason = match read() {
-        Ok(Some((shape, lock))) => {
+    let reason = match super::persistence::read_with_levels(root) {
+        Ok((Some(shard_levels), lock)) => {
             let state = LiveLockState::Valid {
-                shard_levels: shape.shard_levels(),
+                shard_levels,
                 entries: lock.len(),
             };
             return Ok((state, Some(lock)));
         }
-        Ok(None) => LiveLockInvalidReason::NeitherFileNorShardTree,
+        Ok((None, _)) => LiveLockInvalidReason::NeitherFileNorShardTree,
         Err(error) => LiveLockInvalidReason::LoadFailed(error),
     };
     Ok((LiveLockState::Invalid { reason }, None))
