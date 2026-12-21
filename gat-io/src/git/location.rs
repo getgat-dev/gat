@@ -241,8 +241,9 @@ pub struct PreparedGitWorktree {
 }
 
 impl PreparedGitWorktree {
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
+    /// Read and validate this worktree's entire lock before projecting a selection.
+    pub fn read_lock(&self) -> Result<crate::ValidatedLock, crate::LockError> {
+        crate::LockStore::read_at(&self.root)
     }
 
     /// Strictly resolves a revision in this prepared repository.
@@ -580,7 +581,7 @@ mod tests {
             &ProgressHandle::default(),
         )
         .unwrap();
-        assert_eq!(prepared.root(), std::fs::canonicalize(source).unwrap());
+        assert_eq!(prepared.root, std::fs::canonicalize(source).unwrap());
     }
 
     #[test]
@@ -674,7 +675,7 @@ mod tests {
             &ProgressHandle::default(),
         )
         .unwrap();
-        let cloned_root = prepared.root().to_path_buf();
+        let cloned_root = prepared.root.clone();
 
         assert!(cloned_root.join("tracked").is_file());
         #[cfg(unix)]

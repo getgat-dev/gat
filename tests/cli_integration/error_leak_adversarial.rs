@@ -149,6 +149,46 @@ fn corrupt_lock_file_failure_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
 
+#[test]
+fn mount_rejects_a_corrupt_source_before_publication() {
+    let source = init_repo();
+    let destination = init_repo();
+    let config = "{}\n";
+    destination.write("gat.yaml", config);
+    let sentinel = "SENTINEL_INVALID_MOUNT_ROW";
+    source.write(
+        "gat.lock",
+        format!(
+            "version https://getgat.dev/spec/lock-v1\n{}\tselected.bin\n{sentinel}\n",
+            "a".repeat(64)
+        ),
+    );
+    commit_all(source.path(), "broken source");
+
+    let out = gat(
+        destination.path(),
+        &[
+            "mount",
+            "add",
+            "models",
+            source.path().to_str().unwrap(),
+            "vendor",
+            "--path",
+            "selected.bin",
+            "--no-setup",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let message = stderr(&out);
+    assert!(message.contains("gat.lock is corrupted"), "{message}");
+    assert!(message.contains("mount source"), "{message}");
+    assert_no_low_level_error_leak(&out, &[sentinel, "available space"]);
+    assert!(out.stdout.is_empty());
+    assert_eq!(destination.read("gat.yaml"), config);
+    assert!(!destination.path().join("gat.lock").exists());
+}
+
 /// When a corrupt cache object cannot be fetched again because the remote
 /// object is missing, `sync --repair` must report the repair failure without
 /// exposing low-level backend vocabulary.

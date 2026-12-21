@@ -3154,3 +3154,56 @@ fn list_shard_files_reports_shards_in_shard_id_order() {
     assert!(ids.len() > 1);
     assert!(ids.is_sorted());
 }
+
+#[test]
+fn mount_selection_merges_only_matching_rows_and_lends_relative_names() {
+    use gat_core::globs::GatGlobPattern;
+    use gat_core::lexical_path::{GatSubpath, GatSubpathRef};
+    use gat_core::selection::Selection;
+
+    let lock = Lock {
+        entries: [
+            "data.bin",
+            "data/a.bin",
+            "data/b.txt",
+            "data/sub/é\t.bin",
+            "data/z.bin",
+            "data0/other.bin",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| entry(name, &format!("{i:064x}")))
+        .collect(),
+    };
+    let directory = Selection::from_scope_patterns(
+        GatSubpath::parse_canonical("data").unwrap(),
+        vec![GatGlobPattern::parse("**/*.bin").unwrap()],
+        vec![GatGlobPattern::parse("z.bin").unwrap()],
+    );
+    let file = Selection::from_scope_patterns(
+        GatSubpath::parse_canonical("data/a.bin").unwrap(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for depth in [0, 1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        save(&lock, tmp.path(), LockShardLevels::new(depth).unwrap()).unwrap();
+        let view = read(tmp.path()).unwrap();
+        let before = gat_core::lock::test_probes::owned_entries();
+        let relative = |name| GatSubpathRef::Path(GatPathRef::parse_canonical(name).unwrap());
+        assert!(view.relative_entries(&directory).eq([
+            (relative("a.bin"), lock.entries[1].oid),
+            (relative("sub/é\t.bin"), lock.entries[3].oid)
+        ]));
+        let comparisons = crate::lock::test_support::merge_head_comparisons();
+        assert!(
+            view.relative_entries(&file)
+                .eq([(GatSubpathRef::Root, lock.entries[1].oid)])
+        );
+        assert_eq!(
+            crate::lock::test_support::merge_head_comparisons(),
+            comparisons
+        );
+        assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
+    }
+}

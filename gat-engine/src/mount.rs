@@ -6,6 +6,7 @@
 //! Journal codecs and staged files remain in `gat-io`; physical desired-state
 //! shape and `SQLite` coordination remain behind its opaque mount session.
 
+use crate::RepositoryAccessError;
 use crate::repository::{Repository, RepositoryError};
 use gat_core::config::{Config, ConfigScope};
 use gat_core::git::{GitCommitId, GitRevisionSpec};
@@ -209,7 +210,7 @@ impl MountSourceLocation {
     }
 }
 
-/// A prepared upstream repository kept alive for bounded row staging.
+/// A prepared upstream repository kept alive until its lock is read.
 pub struct PreparedMountSource {
     rev_lock: GitCommitId,
     config: Config,
@@ -227,12 +228,23 @@ impl PreparedMountSource {
         &self.config
     }
 
-    #[must_use]
-    pub const fn rows(&self, selection: Selection) -> MountRowSource<'_> {
-        MountRowSource {
-            worktree: &self.worktree,
-            selection,
-        }
+    /// Acquire the source only after the destination checks succeed.
+    /// No transaction files are needed to validate a source lock.
+    pub(crate) fn read_rows(
+        &self,
+        selection: Selection,
+        progress: &dyn ProgressReporter,
+    ) -> Result<MountRowSource, RepositoryAccessError> {
+        let lock = with_progress(
+            progress,
+            ProgressSpec::indeterminate(ProgressOperation::LoadingState),
+            |_| {
+                self.worktree
+                    .read_lock()
+                    .map_err(RepositoryAccessError::from_lock)
+            },
+        )?;
+        Ok(MountRowSource { lock, selection })
     }
 }
 
@@ -367,36 +379,34 @@ impl MountWorkflowError {
     }
 }
 
-/// An opaque source-lock reader selected by command policy.
-///
-/// The source repository's physical root remains private to engine/I/O.
-pub struct MountRowSource<'source> {
-    worktree: &'source gat_io::PreparedGitWorktree,
+/// A validated source snapshot released as soon as staging is complete.
+pub(crate) struct MountRowSource {
+    lock: gat_io::ValidatedLock,
     selection: Selection,
 }
 
-impl MountRowSource<'_> {
+impl MountRowSource {
     fn stage_selected(
-        &self,
+        self,
         journal: &MountJournal,
         target: &GatPath,
     ) -> Result<usize, MountJournalError> {
-        journal.stage_selected(self.worktree, &self.selection, target, MOUNT_IMPORT_WINDOW)
+        journal.stage_selected(&self.lock, &self.selection, target, MOUNT_IMPORT_WINDOW)
     }
 }
 
 /// A complete add transition. Its shape makes an old target unrepresentable.
-pub(crate) struct MountAdd<'source> {
+pub(crate) struct MountAdd {
     scope: ConfigScope,
     name: MountName,
     target: GatPath,
     pre_config: Config,
     post_config: Config,
     post_effective_config: Config,
-    source: MountRowSource<'source>,
+    source: MountRowSource,
 }
 
-impl<'source> MountAdd<'source> {
+impl MountAdd {
     #[must_use]
     pub(crate) const fn new(
         scope: ConfigScope,
@@ -405,7 +415,7 @@ impl<'source> MountAdd<'source> {
         pre_config: Config,
         post_config: Config,
         post_effective_config: Config,
-        source: MountRowSource<'source>,
+        source: MountRowSource,
     ) -> Self {
         Self {
             scope,
@@ -420,7 +430,7 @@ impl<'source> MountAdd<'source> {
 }
 
 /// A complete update transition. Both old and new targets are mandatory.
-pub(crate) struct MountUpdate<'source> {
+pub(crate) struct MountUpdate {
     scope: ConfigScope,
     name: MountName,
     old_target: GatPath,
@@ -428,10 +438,10 @@ pub(crate) struct MountUpdate<'source> {
     pre_config: Config,
     post_config: Config,
     post_effective_config: Config,
-    source: MountRowSource<'source>,
+    source: MountRowSource,
 }
 
-impl<'source> MountUpdate<'source> {
+impl MountUpdate {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub(crate) const fn new(
@@ -442,7 +452,7 @@ impl<'source> MountUpdate<'source> {
         pre_config: Config,
         post_config: Config,
         post_effective_config: Config,
-        source: MountRowSource<'source>,
+        source: MountRowSource,
     ) -> Self {
         Self {
             scope,
@@ -659,7 +669,7 @@ impl<'repo> LockedMount<'repo, '_> {
 
     pub(crate) fn add(
         &mut self,
-        transition: MountAdd<'_>,
+        transition: MountAdd,
     ) -> Result<MountMutationOutcome, MountWorkflowError> {
         self.state()?;
         let MountAdd {
@@ -737,7 +747,7 @@ impl<'repo> LockedMount<'repo, '_> {
 
     pub(crate) fn update(
         &mut self,
-        transition: MountUpdate<'_>,
+        transition: MountUpdate,
     ) -> Result<MountMutationOutcome, MountWorkflowError> {
         self.state()?;
         let MountUpdate {
@@ -1101,15 +1111,15 @@ mod tests {
         (dir, repo)
     }
 
-    /// A committed source repository tracking `weights.bin`, prepared as a
-    /// mount source. The returned directory must outlive the source.
-    fn prepared_source(oid_digit: char) -> (crate::test_harness::TestRepo, PreparedMountSource) {
+    /// Drop the source worktree before staging. Recovery must use the
+    /// captured lock and the journal without reopening the source.
+    fn prepared_rows(oid: Oid) -> MountRowSource {
         let (dir, source) = repository();
         source
             .publish_lock_fixture(&Lock {
                 entries: vec![Entry {
                     path: gp("weights.bin"),
-                    oid: Oid::from_hex(&oid_digit.to_string().repeat(64)).unwrap(),
+                    oid,
                 }],
             })
             .unwrap();
@@ -1120,12 +1130,14 @@ mod tests {
         .unwrap()
         .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
         .unwrap();
-        (dir, prepared)
+        prepared
+            .read_rows(Selection::root(), &NoopProgress)
+            .unwrap()
     }
 
     #[test]
     fn recovery_finishes_journaled_add_and_reconciles_gitignore() {
-        let (_source_dir, prepared) = prepared_source('a');
+        let source = prepared_rows(Oid::from_bytes([0xaa; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
@@ -1146,7 +1158,7 @@ mod tests {
                     pre_config.clone(),
                     post_config.clone(),
                     post_config.clone(),
-                    prepared.rows(Selection::root()),
+                    source,
                 ))
             })
         };
@@ -1216,7 +1228,7 @@ mod tests {
 
     #[test]
     fn interruption_before_journal_publication_never_exposes_mount_state() {
-        let (_source_dir, prepared) = prepared_source('b');
+        let source = prepared_rows(Oid::from_bytes([0xbb; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
@@ -1237,7 +1249,7 @@ mod tests {
                     pre_config.clone(),
                     post_config.clone(),
                     post_config.clone(),
-                    prepared.rows(Selection::root()),
+                    source,
                 ))
             })
         };
@@ -1264,7 +1276,7 @@ mod tests {
 
     #[test]
     fn recovery_resumes_after_an_interruption_following_config_publication() {
-        let (_source_dir, prepared) = prepared_source('c');
+        let source = prepared_rows(Oid::from_bytes([0xcc; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
@@ -1285,7 +1297,7 @@ mod tests {
                     pre_config.clone(),
                     post_config.clone(),
                     post_config.clone(),
-                    prepared.rows(Selection::root()),
+                    source,
                 ))
             });
             assert!(result.is_err());
@@ -1323,7 +1335,7 @@ mod tests {
 
     #[test]
     fn update_and_remove_recovery_roll_forward_from_deleted_rows() {
-        let (_source_dir, prepared) = prepared_source('d');
+        let source = prepared_rows(Oid::from_bytes([0xdd; 32]));
         let (_destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let old_target = gp("models");
@@ -1342,11 +1354,13 @@ mod tests {
                 empty.clone(),
                 mounted.clone(),
                 mounted.clone(),
-                prepared.rows(Selection::root()),
+                source,
             ))
         })
         .unwrap();
 
+        let replacement = Oid::from_bytes([0xee; 32]);
+        let source = prepared_rows(replacement);
         let mut updated = mounted.clone();
         updated.mounts.by_name.get_mut(&name).unwrap().target = new_target.clone();
         {
@@ -1360,7 +1374,7 @@ mod tests {
                     mounted.clone(),
                     updated.clone(),
                     updated.clone(),
-                    prepared.rows(Selection::root()),
+                    source,
                 ))
             });
             assert!(result.is_err());
@@ -1383,6 +1397,13 @@ mod tests {
             Ok::<_, MountWorkflowError>(())
         })
         .unwrap();
+
+        let expected = Entry {
+            path: gp("vendor/models/weights.bin"),
+            oid: replacement,
+        };
+        let published = gat_io::LockStore::read_repository(destination.layout()).unwrap();
+        assert!(published.entries().eq([expected.as_borrowed()]));
 
         {
             let _fault = gat_core::fault::armed("remove.deleted");

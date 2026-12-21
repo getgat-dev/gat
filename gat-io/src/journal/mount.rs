@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use crate::lock::{LockError, LockStore};
-use crate::{PreparedGitWorktree, RepositoryLayout};
+use crate::{RepositoryLayout, ValidatedLock};
 
 pub const MOUNT_TXN_VERSION: u32 = 2;
 
@@ -201,8 +200,6 @@ pub enum MountJournalError {
         #[source]
         reason: MountJournalValidationError,
     },
-    #[error(transparent)]
-    Lock(#[from] LockError),
     #[error(transparent)]
     Atomic(#[from] crate::atomic::AtomicError),
 }
@@ -421,39 +418,32 @@ impl MountJournal {
             })
     }
 
-    /// Stream the selected source lock into bounded, durable staging
-    /// windows. The source layout and persisted row DTO never escape this
-    /// I/O capability.
+    /// Project validated source rows into bounded, durable staging windows.
     pub fn stage_selected(
         &self,
-        source: &PreparedGitWorktree,
+        source: &ValidatedLock,
         selection: &Selection,
         target: &GatPath,
         window_size: NonZeroUsize,
     ) -> Result<usize> {
         let window_size = window_size.get();
         self.reset_staged_rows()?;
-        let exact_source_path = selection.exact_scope_path();
         let mut rows = Vec::with_capacity(window_size);
         let mut windows = 0usize;
-        LockStore::visit_selected(source.root(), exact_source_path, |entry| -> Result<()> {
-            let Some(relative) = selection.selected_relative(entry.path) else {
-                return Ok(());
-            };
+        for (relative, oid) in source.relative_entries(selection) {
             rows.push(StagedRow {
                 path: match relative {
                     gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
                     gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
                 },
-                oid: entry.oid,
+                oid,
             });
             if rows.len() == window_size {
                 self.write_staged_window(windows, &rows)?;
                 windows += 1;
                 rows.clear();
             }
-            Ok(())
-        })?;
+        }
         if !rows.is_empty() {
             self.write_staged_window(windows, &rows)?;
             windows += 1;

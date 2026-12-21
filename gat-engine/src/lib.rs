@@ -201,7 +201,7 @@ pub use maintenance::{
 pub use merge_driver::{MergeDriverError, MergeStage, merge_driver};
 pub(crate) use mount::{LockedMount, MountAdd, MountRemove, MountUpdate};
 pub use mount::{
-    MountMutationOutcome, MountRowSource, MountService, MountSourceError, MountSourceErrorKind,
+    MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind,
     MountSourceLocation, MountWorkflowError, PreparedMountSource,
 };
 pub use operation::Operation;

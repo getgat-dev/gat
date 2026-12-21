@@ -886,32 +886,18 @@ pub(crate) fn visit_lock_rows_validated(
     keep: impl Fn(&str) -> bool,
     mut visit: impl FnMut(EntryRef<'_>) -> Result<()>,
 ) -> Result<()> {
-    visit_borrowed_rows(root, exact_path, |entry| {
+    let mut visit = |entry: EntryRef<'_>| {
         if keep(entry.path.as_str()) {
             visit(entry)?;
         }
         Ok(())
-    })
-}
-
-/// Certify all source bytes and cross-shard invariants before callbacks.
-/// The borrowed paths remain valid only while visiting the resident views.
-pub(super) fn visit_borrowed_rows<E: From<LockError>>(
-    root: &Path,
-    exact_path: Option<&str>,
-    mut visit: impl FnMut(EntryRef<'_>) -> std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
+    };
     let lock = read(root)?;
     if let Some(entry) = exact_path.and_then(|exact| lock.find(exact)) {
-        #[cfg(any(test, feature = "test-support"))]
-        super::test_support::record_selected_shard_parse();
         return visit(entry);
     }
     // An absent exact path may be a directory selection.
-    for entry in lock.ordered_entries(None) {
-        visit(entry)?;
-    }
-    Ok(())
+    lock.ordered_entries(None).try_for_each(visit)
 }
 
 /// The shape (and, if sharded, the fan-out depth) `<root>/gat.lock` is
