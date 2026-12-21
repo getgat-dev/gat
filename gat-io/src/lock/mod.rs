@@ -21,7 +21,6 @@ pub(crate) use gat_core::lock::{Entry, Lock, VERSION};
 
 mod identity;
 mod maintenance;
-mod observation;
 mod persistence;
 mod reshape_record;
 mod validated;
@@ -47,7 +46,6 @@ pub use maintenance::{
     PreparedReshapeState, PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState,
     ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
 };
-pub(crate) use observation::{ShardObservation, ShardObservationChange};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::simulate_crash_after_first_rename;
@@ -55,7 +53,7 @@ pub use persistence::simulate_crash_after_first_rename;
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub(crate) use persistence::{
-    EvidenceRows, FullLockEvidence, check_shard_placement, merged_paths, merged_rows,
+    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, merged_paths, merged_rows,
 };
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
@@ -216,8 +214,8 @@ impl LockStore {
         )
             -> Option<(ShardContentIdentity, Option<crate::file_state::StatProof>)>
         + Sync,
-    ) -> Result<Vec<ShardObservation>> {
-        observation::observe_shards(root, prior_for)
+    ) -> Result<ObservedShards> {
+        persistence::observe_shards(root, prior_for)
     }
 
     /// Observe and validate the complete live lock once, retaining the

@@ -357,6 +357,43 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_one_changed_shard_leaves_the_other_shard_unread() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let levels = gat_core::lock::LockShardLevels::new(1).unwrap();
+        let changed = GatPath::parse_canonical("a/file").unwrap();
+        let untouched = GatPath::parse_canonical("bb/é\tlonger").unwrap();
+        let shard = |path: &GatPath| {
+            tmp.path()
+                .join(LockShardId::for_path(path, levels).to_canonical_string())
+        };
+        assert_ne!(shard(&changed), shard(&untouched));
+        let mut lock = Lock::default();
+        lock.upsert(changed.clone(), content_oid(b"old"));
+        lock.upsert(untouched.clone(), content_oid(b"same"));
+        gat_io::lock_test_support::write_lock_externally(repo.layout(), &lock, levels).unwrap();
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        refresh(&repo, &mut store).unwrap();
+
+        // Change the byte length too, independent of timestamp granularity.
+        let replacement = content_oid(b"new");
+        std::fs::write(
+            shard(&changed),
+            format!(
+                "{}\r\n{}\t{changed}\r\n",
+                gat_core::lock::VERSION,
+                replacement.to_hex()
+            ),
+        )
+        .unwrap();
+        lock.upsert(changed, replacement);
+        let access = crate::test_harness::observe_lock_shard_content_access(&shard(&untouched));
+        refresh(&repo, &mut store).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), lock);
+        assert_eq!(access.count(), 0);
+    }
+
+    #[test]
     fn refresh_detects_a_removed_shard() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
@@ -637,12 +674,8 @@ mod tests {
         assert_eq!(store.load_desired_as_lock().unwrap().entries.len(), 20);
     }
 
-    /// Every lock shape is 0..N *independently* parsed shards (module
-    /// docs); the incremental mirror must still fail closed on a path
-    /// tracked by two different shards, the same global invariant a
-    /// complete `gat_io::LockStore::load_repository()` enforces -- not silently let whichever
-    /// shard is applied last win (see
-    /// `check_sharded_lock_invariants`).
+    /// Discovery rejects overlapping shard depths before the mirror
+    /// can apply either copy of the path.
     #[test]
     fn refresh_fails_closed_when_two_shards_in_the_same_refresh_track_the_same_path() {
         // Models a reshape overlap: an old level-1 shard and a new

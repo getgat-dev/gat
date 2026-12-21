@@ -254,6 +254,36 @@ fn malformed_shard_identity_retains_the_physical_path_and_semantic_source() {
 }
 
 #[test]
+fn a_duplicate_across_changed_shards_takes_precedence_over_misplacement() {
+    use gat_io::{DesiredQuery, DesiredRefreshError, LockDomainError, LockError, StateStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_path_buf());
+    let mut store = StateStore::open(&layout).unwrap();
+    let dir = temp.path().join("gat.lock");
+    std::fs::create_dir(&dir).unwrap();
+    for (name, byte) in [("00.tsv", 1), ("01.tsv", 2)] {
+        let lock = Lock {
+            entries: vec![entry("shared.bin", byte)],
+        };
+        std::fs::write(dir.join(name), lock.to_string()).unwrap();
+    }
+
+    let assert_duplicate = |error| {
+        assert!(matches!(
+            error,
+            LockError::Domain(LockDomainError::PathInMultipleShards { path }) if path == "shared.bin"
+        ));
+    };
+    assert_duplicate(LockStore::read_repository(&layout).unwrap_err());
+    let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
+        panic!("refresh accepted duplicate rows or reported the wrong error");
+    };
+    assert_duplicate(error);
+    assert_eq!(store.desired_count(DesiredQuery::all()).unwrap(), 0);
+}
+
+#[test]
 fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
     use gat_core::lock::LockShardId;
     use gat_io::{DesiredQuery, DesiredRefreshError, LockDomainError, LockError, StateStore};
