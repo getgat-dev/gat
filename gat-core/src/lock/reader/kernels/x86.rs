@@ -5,12 +5,11 @@ use super::{RowScan, tail};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128,
-    _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16,
-    _mm_slli_epi16, _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8,
-    _mm256_adds_epu8, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
-    _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256,
-    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_storeu_si256, _mm256_sub_epi8,
+    _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_slli_epi16,
+    _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8, _mm256_adds_epu8,
+    _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_min_epu8,
+    _mm256_movemask_epi8, _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -102,12 +101,10 @@ fn hex16(x: __m128i) -> (__m128i, __m128i) {
         _mm_adds_epu8(letter, _mm_set1_epi8(LETTER_BIAS)),
     );
     let nibbles = _mm_min_epu8(digit, _mm_add_epi8(letter, _mm_set1_epi8(10)));
-    // Even bytes hold high nibbles, odd bytes low nibbles. Convert to words
-    // before packing, using SSE2 only (no SSSE3 multiply-add dependency).
-    let pairs = _mm_or_si128(
-        _mm_slli_epi16::<4>(_mm_and_si128(nibbles, _mm_set1_epi16(15))),
-        _mm_srli_epi16::<8>(nibbles),
-    );
+    // In each word the high nibble starts at bit 0 and the low one at
+    // bit 8. Combine them in the upper byte before shifting it down.
+    let high = _mm_slli_epi16::<12>(nibbles);
+    let pairs = _mm_srli_epi16::<8>(_mm_or_si128(nibbles, high));
     (pairs, invalid)
 }
 
@@ -229,9 +226,9 @@ fn scan<const N: usize>(
         }
         if masks.controls != 0 {
             let at = offset + masks.controls.trailing_zeros() as usize;
-            let end = match path.get(at)? {
-                b'\n' => at,
-                b'\r' if path.get(at + 1) == Some(&b'\n') => at + 1,
+            let terminator = match path.get(at)? {
+                b'\n' => at..at + 1,
+                b'\r' if path.get(at + 1) == Some(&b'\n') => at..at + 2,
                 // Still find the LF before reporting a raw control. Preserve
                 // any earlier backslash as the first special byte.
                 _ => {
@@ -241,7 +238,7 @@ fn scan<const N: usize>(
             };
             return Some(RowScan {
                 oid,
-                end,
+                terminator,
                 specials,
                 components_valid,
             });

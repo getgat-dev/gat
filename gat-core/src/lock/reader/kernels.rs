@@ -14,8 +14,8 @@ use std::ops::Range;
 
 pub(super) struct RowScan {
     pub(super) oid: [u8; 32],
-    /// Offset of the first LF, including any preceding framing CR in the field.
-    pub(super) end: usize,
+    /// Byte range of the LF or CRLF immediately after the path field.
+    pub(super) terminator: Range<usize>,
     /// Empty for a plain field. Otherwise starts at the first backslash or
     /// raw control and includes all such bytes, excluding the framing CR.
     pub(super) specials: Range<usize>,
@@ -120,7 +120,7 @@ fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: Option<usize>) 
     let len = end - usize::from(path[..end].ends_with(b"\r"));
     RowScan {
         oid,
-        end,
+        terminator: len..end + 1,
         specials: first_special.unwrap_or(len)..len,
         components_valid: false,
     }

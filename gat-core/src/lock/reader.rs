@@ -93,8 +93,7 @@ impl<'a> ValidatedLockFile<'a> {
                 }
                 return Err(malformed(MalformedRowReason::MissingLineFeed).into());
             };
-            let field = &source[start..start + scan.end];
-            let field = field.strip_suffix('\r').unwrap_or(field);
+            let field = &source[start..start + scan.terminator.start];
             let (path, offset) = if scan.specials.is_empty() {
                 (field, start)
             } else {
@@ -122,7 +121,7 @@ impl<'a> ValidatedLockFile<'a> {
                 len: path.len(),
                 oid: Oid::from_bytes(scan.oid),
             });
-            bytes = &rest[scan.end + 1..];
+            bytes = &rest[scan.terminator.end..];
         }
         #[cfg(any(test, feature = "test-support"))]
         test_probes::record_file_validation_parse();

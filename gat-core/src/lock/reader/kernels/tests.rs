@@ -20,8 +20,13 @@ fn supported() -> Vec<Kernel> {
 // then compare the required row facts, including on arbitrary non-UTF-8 input.
 fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], usize, bool)> {
     let row = kernel.row(hash, path)?;
-    let field = &path[..row.end];
+    let lf = path
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("row requires LF");
+    let field = &path[..lf];
     let field = field.strip_suffix(b"\r").unwrap_or(field);
+    assert_eq!(row.terminator, field.len()..lf + 1);
     let is_special = |&b: &u8| b < 32 || b == b'\\';
     if let Some(first) = field.iter().position(is_special) {
         assert_eq!(row.specials.start, first);
@@ -38,7 +43,7 @@ fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], us
             "incorrectly certified {field:?}"
         );
     }
-    Some((row.oid, row.end, !row.specials.is_empty()))
+    Some((row.oid, lf, !row.specials.is_empty()))
 }
 
 fn check(kernels: &[Kernel], hash: &[u8; 64], path: &[u8]) {
