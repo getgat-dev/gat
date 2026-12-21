@@ -100,7 +100,7 @@ pub struct WorktreeValidation<'a> {
     // enough for a separate OS mapping on every collect and drop.
     results: Vec<VerificationResult>,
     window: Option<CacheWindow>,
-    staging_limit: usize,
+    staging_limit: u64,
 }
 
 /// Keep receipts only when an earlier window might need those bytes.

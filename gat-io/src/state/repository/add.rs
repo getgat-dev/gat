@@ -80,7 +80,7 @@ impl DesiredStateSession<'_> {
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
         progress: &ProgressHandle,
-        limit: usize,
+        limit: u64,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
         let candidates = self.store.reuse_candidates(&files)?;
         // Even a new path can supply an unselected replacement. Its
@@ -117,7 +117,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         session: &DesiredStateSession<'_>,
         files: Vec<GatPath>,
         history: &RecoveryHistory,
-        limit: usize,
+        limit: u64,
         output: &mut AddResults,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
         let mut entries: Vec<_> = (0..files.len()).map(|_| None).collect();

@@ -1,29 +1,54 @@
 //! Bound retained objects in each publication group and schedule concurrent
 //! writes across all writers for a cache root.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 const MIB: u64 = 1024 * 1024;
 const BUDGET: u64 = 768 * MIB;
 const MIN_WEIGHT: u64 = 8 * MIB;
 const MAX_WEIGHT: u64 = 128 * MIB;
 
-// A worker must never wait for the coordinator to publish other workers'
-// results. Reserve before writing, using the size from the coherent read.
-// One object larger than the budget can make progress on its own.
+// Aim to retain one large writer's worth of bytes. A strict byte target
+// would serialize large files, so let up to four overlap within BUDGET.
+const LARGE_GROUP_FILES: usize = 4;
+
+#[derive(Default)]
+struct Reservations {
+    files: usize,
+    bytes: u64,
+}
+
+impl Reservations {
+    const fn admit(&mut self, size: u64, limit: u64) -> bool {
+        let bytes = self.bytes.saturating_add(size);
+        // An oversized input can always make progress on its own.
+        if self.files > 0 && bytes > limit {
+            return false;
+        }
+        if self.files >= LARGE_GROUP_FILES && bytes > MAX_WEIGHT {
+            return false;
+        }
+        self.files += 1;
+        self.bytes = bytes;
+        true
+    }
+}
+
+/// Count the full size of each retained object, including writes that
+/// bypass the synchronous I/O budget. Workers reserve before writing and
+/// never wait for the coordinator to publish another worker's result.
 pub(crate) struct StagingWindow {
-    limit: usize,
-    remaining: AtomicUsize,
+    limit: u64,
+    reserved: Mutex<Reservations>,
 }
 
 impl StagingWindow {
-    pub(crate) const DEFAULT_LIMIT: usize = 128 * 1024 * 1024;
+    pub(crate) const DEFAULT_LIMIT: u64 = BUDGET;
 
-    pub(crate) const fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit,
-            remaining: AtomicUsize::new(limit),
+            reserved: Mutex::default(),
         }
     }
 
@@ -37,33 +62,24 @@ impl StagingWindow {
             .collect()
     }
 
-    fn charge(&self, size: u64) -> usize {
-        usize::try_from(size).unwrap_or(usize::MAX).min(self.limit)
+    fn reservations(&self) -> MutexGuard<'_, Reservations> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn admit(&self, size: u64) -> bool {
-        let charge = self.charge(size);
-        self.remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(charge)
-            })
-            .is_ok()
+        self.reservations().admit(size, self.limit)
     }
 
     /// Once the coordinator has published the preceding group, estimate
     /// how many queued objects will fit. Admission checks current sizes
     /// again when the files are opened.
     pub(crate) fn start_next(&self, sizes: impl Iterator<Item = u64>) -> usize {
-        self.remaining.store(self.limit, Ordering::Relaxed);
-        let mut left = self.limit;
+        *self.reservations() = Reservations::default();
+        let mut estimate = Reservations::default();
         sizes
-            .take_while(|&size| {
-                let Some(next) = left.checked_sub(self.charge(size)) else {
-                    return false;
-                };
-                left = next;
-                true
-            })
+            .take_while(|&size| estimate.admit(size, self.limit))
             .count()
     }
 }
@@ -120,6 +136,38 @@ impl Drop for WritePermit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_groups_bound_bytes_without_serializing_large_files() {
+        let window = StagingWindow::new(StagingWindow::DEFAULT_LIMIT);
+        for (size, count) in [
+            (8 * MIB, 16),
+            (128 * MIB, 4),
+            (256 * MIB, 3),
+            (BUDGET, 1),
+            (u64::MAX, 1),
+        ] {
+            let sizes = std::iter::repeat_n(size, count + 1);
+            assert_eq!(window.start_next(sizes), count);
+            for _ in 0..count {
+                assert!(window.admit(size));
+            }
+            assert!(!window.admit(size));
+        }
+    }
+
+    #[test]
+    fn queued_files_that_grow_still_share_one_byte_budget() {
+        let window = StagingWindow::new(StagingWindow::DEFAULT_LIMIT);
+        assert_eq!(window.start_next([8 * MIB; 16].into_iter()), 16);
+        assert!(window.admit(512 * MIB));
+        assert!(!window.admit(512 * MIB));
+        assert!(window.admit(256 * MIB));
+        assert!(!window.admit(1));
+        assert_eq!(window.start_next([u64::MAX, 1].into_iter()), 1);
+        assert!(window.admit(u64::MAX));
+        assert!(!window.admit(1));
+    }
 
     #[test]
     fn small_files_bypass_saturation_and_an_oversized_writer_can_make_progress() {

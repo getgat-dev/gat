@@ -202,7 +202,7 @@ mod tests {
         layout: &RepositoryLayout,
         entries: &[Entry],
         prior: Option<&MaterializedRow>,
-        limit: usize,
+        limit: u64,
         workers: usize,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
