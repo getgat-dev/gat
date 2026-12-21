@@ -40,6 +40,7 @@ pub mod validated {
         OrderedEntries, exceeds_directory_upper_bound, is_directory_prefix, validate_sorted_paths,
         visit_rows_validated,
     };
+    pub use super::merge::merge_validated_files;
     pub use super::reader::ValidatedLockFile;
 
     /// Compute the shard identity for row text whose canonical path form was

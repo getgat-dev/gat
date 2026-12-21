@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gat_core::lock::{Lock, LockError as CoreLockError, MergeConflict, merge_three_way};
+use gat_core::lock::validated::{ValidatedLockFile, merge_validated_files};
+use gat_core::lock::{LockError as CoreLockError, MergeConflict};
 use gat_io::LockStore;
 
 use crate::RepositoryAccessError;
@@ -39,25 +40,26 @@ pub enum MergeDriverError {
     },
 }
 
-fn read_stage(path: &Path, stage: MergeStage) -> Result<Lock, MergeDriverError> {
+fn read_stage(
+    path: &Path,
+    stage: MergeStage,
+) -> Result<Option<ValidatedLockFile<'static>>, MergeDriverError> {
     let text = LockStore::read_file_if_present(path).map_err(|source| MergeDriverError::Read {
         stage,
         path: path.to_path_buf(),
         source: Box::new(RepositoryAccessError::from_lock(source)),
     })?;
-    let Some(text) = text else {
-        return Ok(Lock::default());
-    };
     // Git supplies an empty stage for an absent side of an add/delete merge.
     // Whitespace-only files are present but malformed lock documents.
-    if text.is_empty() {
-        return Ok(Lock::default());
-    }
-    Lock::parse(&text).map_err(|source| MergeDriverError::Parse { stage, source })
+    text.as_deref()
+        .filter(|text| !text.is_empty())
+        .map(ValidatedLockFile::parse_compact)
+        .transpose()
+        .map_err(|source| MergeDriverError::Parse { stage, source })
 }
 
 pub fn merge_driver(ancestor: &Path, ours: &Path, theirs: &Path) -> Result<(), MergeDriverError> {
-    let merged = merge_three_way(
+    let merged = merge_validated_files(
         read_stage(ancestor, MergeStage::Ancestor)?,
         read_stage(ours, MergeStage::Ours)?,
         read_stage(theirs, MergeStage::Theirs)?,
@@ -73,7 +75,7 @@ pub fn merge_driver(ancestor: &Path, ours: &Path, theirs: &Path) -> Result<(), M
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
-    use gat_core::lock::Entry;
+    use gat_core::lock::{Entry, Lock};
     use gat_core::oid::Oid;
 
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

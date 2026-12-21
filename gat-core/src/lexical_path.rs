@@ -108,6 +108,12 @@ impl<'a> GatPathRef<'a> {
     }
 }
 
+impl From<GatPathRef<'_>> for GatPath {
+    fn from(path: GatPathRef<'_>) -> Self {
+        path.to_owned()
+    }
+}
+
 impl AsRef<str> for GatPathRef<'_> {
     fn as_ref(&self) -> &str {
         self.0

@@ -40,6 +40,30 @@ impl<'a> ValidatedLockFile<'a> {
         kernels::Kernel::selected().decode(Cow::Owned(source))
     }
 
+    /// Retain just the decoded paths and IDs when several documents must
+    /// stay live together. Reuse escaped paths already in the arena.
+    pub fn parse_compact(source: &str) -> Result<ValidatedLockFile<'static>> {
+        let ValidatedLockFile {
+            mut arena,
+            mut rows,
+            ..
+        } = ValidatedLockFile::parse(source)?;
+        for row in &mut rows {
+            if let Some(offset) = row.start.checked_sub(source.len()) {
+                row.start = offset;
+            } else {
+                let path = &source[row.start..row.start + row.len];
+                row.start = arena.len();
+                arena.push_str(path);
+            }
+        }
+        Ok(ValidatedLockFile {
+            source: Cow::Owned(arena),
+            arena: String::new(),
+            rows,
+        })
+    }
+
     // Keep the row loop in the feature-enabled caller. Ordinary inline hints
     // leave this large body out of line and force a per-row SIMD call boundary.
     #[allow(clippy::inline_always)]
@@ -351,6 +375,14 @@ mod tests {
             owned.rows().collect::<Vec<_>>(),
             view.rows().collect::<Vec<_>>()
         );
+        let compact = ValidatedLockFile::parse_compact(&text).unwrap();
+        assert!(compact.entries().eq(view.entries()));
+        for entry in view.entries() {
+            assert_eq!(
+                compact.find(entry.path.as_str()),
+                Some((entry.path, entry.oid))
+            );
+        }
         let materialized = Lock::parse(&text).unwrap();
         assert!(
             view.rows().eq(materialized
