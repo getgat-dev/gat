@@ -76,6 +76,8 @@ pub fn entry_from_validated_parts(
     path: crate::lexical_path::GatPathRef<'_>,
     oid: crate::oid::Oid,
 ) -> Entry {
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_probes::record_owned_entry();
     Entry {
         path: path.to_owned(),
         oid,

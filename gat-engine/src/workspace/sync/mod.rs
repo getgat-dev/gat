@@ -979,6 +979,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_owns_only_selected_entries_while_gitignore_sees_every_path() {
+        use gat_core::lexical_path::GatSubpath;
+        use gat_core::lock::{Entry, Lock, LockShardLevels, test_probes};
+        use gat_core::selection::Selection;
+
+        for depth in [0, 1, 2] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let oid = test_fixtures::ingest(&repo, &b"cached"[..]).oid;
+            let lock = Lock {
+                entries: ["a.bin", "data/a\t.bin", "data/b.bin", "z.bin"]
+                    .map(|path| Entry {
+                        path: GatPath::parse_canonical(path).unwrap(),
+                        oid,
+                    })
+                    .into(),
+            };
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                &lock,
+                LockShardLevels::new(depth).unwrap(),
+            )
+            .unwrap();
+
+            for (scope, count) in [("none", 0), ("a.bin", 1), ("data", 2)] {
+                let selection = Selection::from_scope_patterns(
+                    GatSubpath::normalize(scope).unwrap(),
+                    vec![],
+                    vec![],
+                );
+                let before = test_probes::owned_entries();
+                let outcome = sync(
+                    &repo,
+                    &SyncOptions {
+                        dry_run: true,
+                        selection,
+                        ..trust_state_opts()
+                    },
+                )
+                .unwrap();
+                assert_eq!(outcome.materialized, count);
+                assert_eq!(test_probes::owned_entries() - before, count);
+                assert_eq!(outcome.gitignore.unwrap().count, lock.entries.len());
+            }
+        }
+    }
+
     /// `gat sync --dry-run` on a repo that has never been
     /// synced yet must never create the materialized-state `SQLite`
     /// database as a side effect of merely
