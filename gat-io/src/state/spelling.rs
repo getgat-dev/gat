@@ -426,8 +426,8 @@ impl<'a> CheckoutSpellings<'a> {
         }
         // Look for an exact owner before loading any alternate spellings.
         if let Some(lock) = self.lock
-            && let Some((_, oid)) = lock.find(path.as_str())
-            && matches(path, oid)
+            && let Some(entry) = lock.find(path.as_str())
+            && matches(path, entry.oid)
         {
             return Ok(true);
         }

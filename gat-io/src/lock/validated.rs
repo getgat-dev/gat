@@ -1,7 +1,6 @@
 //! Read access to a complete repository lock after cross-file validation.
 
 use super::{Lock, merged_rows};
-use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{Entry, EntryRef};
 use gat_core::oid::Oid;
@@ -76,7 +75,7 @@ impl ValidatedLock {
         self.files.iter().flat_map(ValidatedLockFile::oids)
     }
 
-    pub(crate) fn find(&self, path: &str) -> Option<(GatPathRef<'_>, Oid)> {
+    pub(crate) fn find(&self, path: &str) -> Option<EntryRef<'_>> {
         self.files.iter().find_map(|file| file.find(path))
     }
 
