@@ -181,8 +181,9 @@ impl LockStore {
             .map(|shape| shape.map(persistence::OnDiskShape::shard_levels))
     }
 
-    /// Inspect the live lock and interrupted reshapes. A valid live lock is
-    /// returned alongside its report for reuse within the same inspection.
+    /// Inspect the live lock and interrupted reshapes. The validated desired
+    /// set is empty for an absent lock and unavailable for an invalid lock
+    /// or a missing live path during an interrupted reshape.
     pub fn inspect_repository(
         layout: &crate::RepositoryLayout,
     ) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {

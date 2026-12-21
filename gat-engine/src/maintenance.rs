@@ -12,6 +12,7 @@ use gat_io::{
     inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
 use rayon::prelude::*;
+use std::cell::OnceCell;
 
 pub use gat_io::{
     CandidateInvalidReason, LiveLockInvalidReason, LiveLockState, LockMaintenanceState,
@@ -325,7 +326,9 @@ pub struct MaintenanceService<'repo> {
 /// same validated generation. Repairs and cleanup always read afresh.
 pub struct RepositoryInspection<'repo> {
     repo: &'repo Repository,
-    lock: Option<ValidatedLock>,
+    // A failed validation is a finding too. Git must not silently retry
+    // against a different generation after reporting an invalid lock.
+    lock: OnceCell<Option<ValidatedLock>>,
 }
 
 impl Repository {
@@ -338,16 +341,17 @@ impl Repository {
     pub const fn inspection(&self) -> RepositoryInspection<'_> {
         RepositoryInspection {
             repo: self,
-            lock: None,
+            lock: OnceCell::new(),
         }
     }
 }
 
 impl RepositoryInspection<'_> {
     pub fn lock(&mut self) -> Result<LockMaintenanceState, MaintenanceError> {
+        self.lock.take();
         let (report, lock) =
             LockStore::inspect_repository(self.repo.layout()).map_err(MaintenanceError::lock)?;
-        self.lock = lock;
+        self.lock = OnceCell::from(lock);
         Ok(report)
     }
 
@@ -376,8 +380,8 @@ impl RepositoryInspection<'_> {
     /// Returns an error if either ignore file cannot be read. An unreadable
     /// configuration or lock is reported as an unvalidated inspection.
     pub fn git(&self) -> Result<GitInspect, MaintenanceError> {
-        let gitignore = gitignore::inspect(self.repo, self.lock.as_ref())
-            .map_err(MaintenanceError::gitignore)?;
+        let gitignore =
+            gitignore::inspect(self.repo, &self.lock).map_err(MaintenanceError::gitignore)?;
         let legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
             .map_err(MaintenanceError::git)?
             .has_legacy_excludes()
@@ -1157,14 +1161,52 @@ mod tests {
     }
 
     #[test]
+    fn git_inspection_preserves_invalid_and_missing_lock_findings() {
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let path = tmp.path().join("gat.lock");
+        let text = format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, "a".repeat(64));
+        fs::write(&path, &text).unwrap();
+        repo.maintenance().repair_git().unwrap();
+        let mut inspection = repo.inspection();
+        let reads = crate::test_harness::observe_lock_shard_content_access(&path);
+
+        fs::write(&path, "invalid").unwrap();
+        assert!(matches!(
+            inspection.lock().unwrap().live,
+            LiveLockState::Invalid { .. }
+        ));
+        fs::write(&path, &text).unwrap();
+        assert_eq!(
+            inspection.git().unwrap().gitignore,
+            GitIgnoreInspect::PresentButUnvalidated
+        );
+
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            inspection.lock().unwrap().live,
+            LiveLockState::Missing
+        ));
+        fs::write(&path, &text).unwrap();
+        assert_eq!(inspection.git().unwrap().gitignore, GitIgnoreInspect::Stale);
+        assert_eq!(reads.count(), 1);
+        assert_eq!(
+            repo.inspection().git().unwrap().gitignore,
+            GitIgnoreInspect::Current
+        );
+        assert_eq!(reads.count(), 2);
+    }
+
+    #[test]
     fn inspect_lock_is_read_only_for_an_interrupted_reshape() {
         let (tmp, repo) = tracked_repo();
         let transaction = simulated_txn(tmp.path(), &repo, LockShardLevels::new(2).unwrap());
         let before_backup = fs::metadata(transaction.join("backup")).unwrap().len();
         let before_staged_entries = fs::read_dir(transaction.join("new")).unwrap().count();
 
-        let state = repo.inspection().lock().unwrap();
+        let (state, lock) = LockStore::inspect_repository(repo.layout()).unwrap();
 
+        assert!(lock.is_none(), "a pending reshape is not an empty lock");
         assert!(state.transactions.iter().any(|transaction| matches!(
             &transaction.kind,
             TransactionKind::Prepared(prepared) if requires_recovery(prepared.status)
