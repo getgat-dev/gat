@@ -10,15 +10,18 @@ mod x86;
 use super::ValidatedLockFile;
 use crate::lock::Result;
 use std::borrow::Cow;
+use std::ops::Range;
 
 pub(super) struct RowScan {
     pub(super) oid: [u8; 32],
     /// Offset of the first LF, including any preceding framing CR in the field.
     pub(super) end: usize,
-    /// A backslash or control other than the framing CR needs decoding or rejection.
-    pub(super) has_special: bool,
-    /// If true, no component is empty, `.` or `..`. A legal escape can only
-    /// become a control, so decoding it cannot change this property.
+    /// Empty for a plain field. Otherwise starts at the first backslash or
+    /// raw control and includes all such bytes, excluding the framing CR.
+    pub(super) specials: Range<usize>,
+    /// If true, the field has no raw controls and no empty, `.` or `..`
+    /// components. Escape spelling still needs checking. A valid escape
+    /// decodes to one control byte and cannot change the component structure.
     pub(super) components_valid: bool,
 }
 
@@ -106,25 +109,25 @@ fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     let oid = crate::hex::decode::<32>(hash)?;
     let end = path.iter().position(|&b| b == b'\n')?;
     let field = path[..end].strip_suffix(b"\r").unwrap_or(&path[..end]);
+    let first_special = field.iter().position(|&b| b < 32 || b == b'\\');
     Some(RowScan {
         oid,
         end,
-        has_special: field.iter().any(|&b| b < 32 || b == b'\\'),
+        specials: first_special.unwrap_or(field.len())..field.len(),
         components_valid: false,
     })
 }
 
-/// Build the row result for the first LF at `end`, given the index of the
-/// first control or backslash before it. A lone CR at `end - 1` is the
-/// framing CR the scalar oracle strips, so it alone does not count.
+/// With only the first special byte known, the field end bounds the search.
+/// A framing CR alone gives an empty range.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: Option<usize>) -> RowScan {
-    let has_special = first_special.is_some_and(|i| i + 1 != end || path[i] != b'\r');
+    let len = end - usize::from(path[..end].ends_with(b"\r"));
     RowScan {
         oid,
         end,
-        has_special,
+        specials: first_special.unwrap_or(len)..len,
         components_valid: false,
     }
 }

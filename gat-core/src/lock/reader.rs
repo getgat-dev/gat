@@ -6,6 +6,7 @@ use super::{InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSI
 use crate::lexical_path::GatPathRef;
 use crate::oid::Oid;
 use std::borrow::Cow;
+use std::ops::Range;
 
 #[derive(Debug)]
 struct Row {
@@ -94,18 +95,17 @@ impl<'a> ValidatedLockFile<'a> {
             };
             let field = &source[start..start + scan.end];
             let field = field.strip_suffix('\r').unwrap_or(field);
-            let (path, offset) = if scan.has_special {
+            let (path, offset) = if scan.specials.is_empty() {
+                (field, start)
+            } else {
                 let start = result.arena.len();
-                // This also rejects raw controls, including a bare CR.
-                decode_escaped(field, &mut result.arena).ok_or_else(|| {
+                decode_escaped(field, scan.specials, &mut result.arena).ok_or_else(|| {
                     LockDomainError::NonCanonicalPath {
                         line,
                         path: field.to_owned(),
                     }
                 })?;
                 (&result.arena[start..], source.len() + start)
-            } else {
-                (field, start)
             };
             if scan.components_valid {
                 // All backslashes have been decoded or rejected. Keep the
@@ -138,6 +138,7 @@ impl<'a> ValidatedLockFile<'a> {
     }
 
     /// Iterate borrowed semantic rows after complete certification.
+    #[must_use = "consume the iterator to visit the validated rows"]
     pub fn rows(&self) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + '_ {
         self.rows.iter().map(|row| self.borrow_row(row))
     }
@@ -157,21 +158,26 @@ impl<'a> ValidatedLockFile<'a> {
     }
 }
 
-fn decode_escaped(mut field: &str, arena: &mut String) -> Option<()> {
-    while let Some(pos) = field.bytes().position(|b| b < 32 || b == b'\\') {
-        let (plain, escape) = field.split_at(pos);
-        let [b'\\', b'x', high, low, ..] = *escape.as_bytes() else {
+// The scan located the first special byte. Search only up to the supplied
+// bound, copying the plain prefix and suffix directly into the arena.
+fn decode_escaped(field: &str, specials: Range<usize>, arena: &mut String) -> Option<()> {
+    let bytes = field.as_bytes();
+    let mut start = 0;
+    let mut next = Some(specials.start);
+    while let Some(at) = next {
+        // A raw control, a truncated escape or a value above 0x1f is invalid.
+        let [b'\\', b'x', high @ (b'0' | b'1'), low, ..] = bytes[at..] else {
             return None;
         };
         let value = crate::hex::decode_pair(high, low)?;
-        if value >= 32 {
-            return None;
+        if start != at {
+            arena.push_str(&field[start..at]);
         }
-        arena.push_str(plain);
         arena.push(char::from(value));
-        field = &escape[4..];
+        start = at + 4;
+        next = (start..specials.end).find(|&i| matches!(bytes[i], 0..=31 | b'\\'));
     }
-    arena.push_str(field);
+    arena.push_str(&field[start..]);
     Some(())
 }
 
@@ -285,6 +291,7 @@ mod tests {
             "C:foo".to_owned(),
             " leading and trailing ".to_owned(),
             "a\"quote".to_owned(),
+            "controls/\0\té\r\n".to_owned(),
             "日本語/é\u{7f}\u{2028}".to_owned(),
         ];
         paths.extend((0..32).map(|n| format!("control/{}file", char::from(n))));

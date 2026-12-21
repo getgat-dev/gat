@@ -138,8 +138,8 @@ pub fn visit_rows_validated(
 /// have a tracked file *and* tracked descendants under it at once). `paths`
 /// must already be in `str` order (as `GatPath` order is).
 ///
-/// Retains string-prefix candidates, including non-adjacent ancestors such as
-/// `a`, `a-`, `a/b`; each candidate is pushed and popped at most once.
+/// In the sequence `a`, `a-`, `a/b`, the validator remembers `a` across
+/// the intervening `a-`. Each candidate is pushed and popped at most once.
 ///
 /// # Errors
 ///
@@ -203,27 +203,41 @@ impl PathOrder {
             }
             Ordering::Less => {}
         }
-        if prefix_order.is_eq() {
-            // Everything on the stack is already a prefix of this path.
-            self.prefixes.push(previous.len());
+        // Only the longest matching prefix needs checking. Any shorter
+        // candidate already matched the same next byte in the previous row.
+        let bytes = path.as_bytes();
+        let extends_previous = prefix_order.is_eq();
+        let len = if extends_previous {
+            previous.len()
         } else {
-            // Keep possible ancestors across intervening siblings such as a, a-, a/b.
             while self
                 .prefixes
                 .last()
-                .is_some_and(|&len| !path.starts_with(&previous[..len]))
+                .is_some_and(|&len| !bytes.starts_with(&previous.as_bytes()[..len]))
             {
                 self.prefixes.pop();
             }
-        }
-        if let Some(&len) = self.prefixes.last()
-            && path.as_bytes().get(len) == Some(&b'/')
-        {
-            return Err(LockDomainError::DirectoryPrefixConflict {
-                ancestor: path[..len].to_owned(),
-                descendant: path.to_owned(),
+            let Some(&len) = self.prefixes.last() else {
+                return Ok(());
+            };
+            len
+        };
+
+        // Strict ordering guarantees a byte after the prefix. A byte below
+        // '/' leaves room for descendants. A byte above '/' rules them out.
+        match bytes[len].cmp(&b'/') {
+            Ordering::Equal => {
+                return Err(LockDomainError::DirectoryPrefixConflict {
+                    ancestor: previous[..len].to_owned(),
+                    descendant: path.to_owned(),
+                }
+                .into());
             }
-            .into());
+            Ordering::Less if extends_previous => self.prefixes.push(len),
+            Ordering::Greater if !extends_previous => {
+                self.prefixes.pop();
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -392,6 +406,24 @@ impl std::fmt::Display for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_order_retains_only_reachable_directory_prefixes() {
+        let mut order = PathOrder::default();
+        order.check_next("a", "a-", None).unwrap();
+        order.check_next("a-", "a--", None).unwrap();
+        assert_eq!(order.prefixes, [1, 2]);
+
+        // "a-/" is behind the cursor, but "a/" is still ahead.
+        order.check_next("a--", "a-0", None).unwrap();
+        assert_eq!(order.prefixes, [1]);
+        order.check_next("a-0", "a-01", None).unwrap();
+        assert_eq!(order.prefixes, [1]);
+
+        order.check_next("a-01", "a0", None).unwrap();
+        order.check_next("a0", "a0é", None).unwrap();
+        assert!(order.prefixes.is_empty());
+    }
 
     fn entry(path: &str, byte: u8) -> Entry {
         Entry {

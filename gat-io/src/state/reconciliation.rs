@@ -433,10 +433,8 @@ impl StateStore {
             }
         }
 
-        let paths = || {
-            crate::lock::merged_rows(changed_or_new.iter().map(|shard| shard.entries.rows()))
-                .map(|(path, _, _)| path)
-        };
+        let paths =
+            || crate::lock::merged_paths(changed_or_new.iter().map(|shard| shard.entries.rows()));
         if changed_or_new.len() > 1 {
             crate::lock::validate_sorted_paths(paths().map(GatPathRef::as_str))
                 .map_err(LockError::from)?;

@@ -20,9 +20,15 @@ fn supported() -> Vec<Kernel> {
 // then compare the required row facts, including on arbitrary non-UTF-8 input.
 fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], usize, bool)> {
     let row = kernel.row(hash, path)?;
+    let field = &path[..row.end];
+    let field = field.strip_suffix(b"\r").unwrap_or(field);
+    if !row.specials.is_empty() {
+        let is_special = |&b: &u8| b < 32 || b == b'\\';
+        assert_eq!(field.iter().position(is_special), Some(row.specials.start));
+        assert!(!field[row.specials.end..].iter().any(is_special));
+    }
     if row.components_valid {
-        let field = &path[..row.end];
-        let field = field.strip_suffix(b"\r").unwrap_or(field);
+        assert!(field.iter().all(|&b| b >= 32), "raw control in {field:?}");
         assert!(
             field
                 .split(|&b| b == b'/')
@@ -30,7 +36,7 @@ fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], us
             "incorrectly certified {field:?}"
         );
     }
-    Some((row.oid, row.end, row.has_special))
+    Some((row.oid, row.end, !row.specials.is_empty()))
 }
 
 fn check(kernels: &[Kernel], hash: &[u8; 64], path: &[u8]) {
@@ -132,6 +138,44 @@ fn every_alignment_tail_and_special_position_respects_first_lf() {
     }
 }
 
+// Equivalence with the scalar backend alone would also pass if the x86
+// kernels stopped certifying components or bounding the escape search.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_certifies_path_structure_across_blocks() {
+    let mut kernels = supported();
+    kernels.retain(|kernel| matches!(kernel.0, Backend::Sse2 | Backend::Avx2));
+    assert!(!kernels.is_empty());
+    for len in 0..=32 {
+        let prefix = "a".repeat(len);
+        for suffix in [
+            "plain",
+            ".hidden/é.txt",
+            r"dir/label\x09suffix.bin",
+            r"\x00\x1f.../é.\x0d",
+            r"dir/\x09/long-directory-name/another/é\x1f/suffix.txt",
+            "media./clip.../img.tif",
+            "file..",
+            ".../dir./a../b.",
+        ] {
+            let field = format!("{prefix}{suffix}");
+            let escapes = field
+                .find('\\')
+                .map(|first| first..field.rfind('\\').unwrap() + 1);
+            for ending in ["\n", "\r\n"] {
+                // Lookahead into another row must not invalidate this one.
+                let input = format!("{field}{ending}//../\\\n");
+                for kernel in &kernels {
+                    let scan = kernel.row(&[b'0'; 64], input.as_bytes()).unwrap();
+                    assert!(scan.components_valid, "{input:?}");
+                    let range = (!scan.specials.is_empty()).then_some(scan.specials);
+                    assert_eq!(range, escapes, "{input:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn component_checks_span_blocks_and_preserve_decoded_paths() {
     use crate::lexical_path::GatPathRef;
@@ -153,6 +197,9 @@ fn component_checks_span_blocks_and_preserve_decoded_paths() {
             "/../file",
             "/.hidden/file.",
             "/dir./...",
+            "/dir././file",
+            "/dir.../..",
+            "/dir.//file.",
             r"/\x09/ok",
             r"/\x09//file",
             r"/../\x09",
