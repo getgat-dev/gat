@@ -185,9 +185,11 @@ impl LockStore {
             .map(|shape| shape.map(persistence::OnDiskShape::shard_levels))
     }
 
-    /// Inspect the live lock and interrupted-reshape state without exposing
-    /// physical transaction paths or the on-disk shape codec.
-    pub fn inspect_repository(layout: &crate::RepositoryLayout) -> Result<LockMaintenanceState> {
+    /// Inspect the live lock and interrupted reshapes. A valid live lock is
+    /// returned alongside its report for reuse within the same inspection.
+    pub fn inspect_repository(
+        layout: &crate::RepositoryLayout,
+    ) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {
         maintenance::inspect(layout.root_path())
     }
 

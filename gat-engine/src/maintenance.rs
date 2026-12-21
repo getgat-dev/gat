@@ -5,7 +5,7 @@ use crate::repository::Repository;
 use gat_core::progress::ProgressHandle;
 use gat_io::{
     CacheDatabaseHealth, CacheDatabaseUnreadable, LockStore, PreparedReshapeStatus,
-    ReshapeRecoveryChoice, ReshapeTransactionKind,
+    ReshapeRecoveryChoice, ReshapeTransactionKind, ValidatedLock,
 };
 use gat_io::{
     StateDatabaseHealth, StateDatabaseUnreadable, StateStore, count_stale_sidecars,
@@ -321,30 +321,87 @@ pub struct MaintenanceService<'repo> {
     repo: &'repo Repository,
 }
 
+/// Read-only state for a single inspection. Lock and Git findings use the
+/// same validated generation. Repairs and cleanup always read afresh.
+pub struct RepositoryInspection<'repo> {
+    repo: &'repo Repository,
+    lock: Option<ValidatedLock>,
+}
+
 impl Repository {
     #[must_use]
     pub const fn maintenance(&self) -> MaintenanceService<'_> {
         MaintenanceService { repo: self }
     }
+
+    #[must_use]
+    pub const fn inspection(&self) -> RepositoryInspection<'_> {
+        RepositoryInspection {
+            repo: self,
+            lock: None,
+        }
+    }
+}
+
+impl RepositoryInspection<'_> {
+    pub fn lock(&mut self) -> Result<LockMaintenanceState, MaintenanceError> {
+        let (report, lock) =
+            LockStore::inspect_repository(self.repo.layout()).map_err(MaintenanceError::lock)?;
+        self.lock = lock;
+        Ok(report)
+    }
+
+    pub fn state(&self) -> Result<StateInspect, MaintenanceError> {
+        let db = self.repo.maintenance().inspect_state_db()?;
+        let stale_sidecars =
+            count_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
+        Ok(StateInspect { db, stale_sidecars })
+    }
+
+    pub fn cache(&self) -> Result<CacheInspect, MaintenanceError> {
+        let cache_root = self.repo.maintenance().cache_root()?;
+        let cache = cache_root.maintenance();
+        let db = inspect_cache_db(&cache)?;
+        let temporary = cache
+            .count_temporary_objects()
+            .map_err(MaintenanceError::cache)?;
+        Ok(CacheInspect { db, temporary })
+    }
+
+    /// Compare the managed block in the root `.gitignore` with the current
+    /// lock, and look for the legacy block in the shared Git directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either ignore file cannot be read. An unreadable
+    /// configuration or lock is reported as an unvalidated inspection.
+    pub fn git(&self) -> Result<GitInspect, MaintenanceError> {
+        let gitignore = gitignore::inspect(self.repo, self.lock.as_ref())
+            .map_err(MaintenanceError::gitignore)?;
+        let legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
+            .map_err(MaintenanceError::git)?
+            .has_legacy_excludes()
+            .map_err(MaintenanceError::git)?;
+        Ok(GitInspect {
+            gitignore,
+            legacy_excludes,
+        })
+    }
 }
 
 impl MaintenanceService<'_> {
-    pub fn inspect_lock(&self) -> Result<LockMaintenanceState, MaintenanceError> {
-        LockStore::inspect_repository(self.repo.layout()).map_err(MaintenanceError::lock)
-    }
-
     pub fn repair_lock(&self, request: &LockRepairRequest) -> Result<LockRepair, MaintenanceError> {
         let _guard = self
             .repo
             .acquire_configuration_lock()
             .map_err(MaintenanceError::lock)?;
-        let state = self.inspect_lock()?;
+        let state = self.repo.inspection().lock()?;
         match build_lock_repair_plan(state, request) {
             LockRepairPlan::Report(report) => Ok(report),
             LockRepairPlan::Recover { txn_id, choice } => {
                 LockStore::recover_repository_reshape(self.repo.layout(), &txn_id, choice)
                     .map_err(MaintenanceError::lock)?;
-                let state = self.inspect_lock()?;
+                let state = self.repo.inspection().lock()?;
                 Ok(LockRepair::Recovered {
                     txn_id,
                     choice,
@@ -359,7 +416,7 @@ impl MaintenanceService<'_> {
             .repo
             .acquire_configuration_lock()
             .map_err(MaintenanceError::lock)?;
-        let state = self.inspect_lock()?;
+        let state = self.repo.inspection().lock()?;
         let removable = removable_transaction_count(&state);
         let unresolved = has_preserved_transaction_state(&state);
         let removed = if removable == 0 {
@@ -372,13 +429,6 @@ impl MaintenanceService<'_> {
             removed,
             unresolved,
         })
-    }
-
-    pub fn inspect_state(&self) -> Result<StateInspect, MaintenanceError> {
-        let db = self.inspect_state_db()?;
-        let stale_sidecars =
-            count_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
-        Ok(StateInspect { db, stale_sidecars })
     }
 
     pub fn repair_state(&self) -> Result<StateRepair, MaintenanceError> {
@@ -407,16 +457,6 @@ impl MaintenanceService<'_> {
             .map_err(MaintenanceError::state)?;
         let removed = remove_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
         Ok(StateClean { removed })
-    }
-
-    pub fn inspect_cache(&self) -> Result<CacheInspect, MaintenanceError> {
-        let cache_root = self.cache_root()?;
-        let cache = cache_root.maintenance();
-        let db = inspect_cache_db(&cache)?;
-        let temporary = cache
-            .count_temporary_objects()
-            .map_err(MaintenanceError::cache)?;
-        Ok(CacheInspect { db, temporary })
     }
 
     /// Repair cache metadata and reconstruct missing objects from this
@@ -580,25 +620,6 @@ impl MaintenanceService<'_> {
         Ok(CacheClean {
             temporary,
             objects_purged,
-        })
-    }
-
-    /// Compare the managed block in the root `.gitignore` with the current
-    /// lock, and look for the legacy block in the shared Git directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if either ignore file cannot be read. An unreadable
-    /// configuration or lock is reported as an unvalidated inspection.
-    pub fn inspect_git(&self) -> Result<GitInspect, MaintenanceError> {
-        let gitignore = gitignore::inspect(self.repo).map_err(MaintenanceError::gitignore)?;
-        let legacy_excludes = gat_io::GitIntegration::open(self.repo.layout())
-            .map_err(MaintenanceError::git)?
-            .has_legacy_excludes()
-            .map_err(MaintenanceError::git)?;
-        Ok(GitInspect {
-            gitignore,
-            legacy_excludes,
         })
     }
 
@@ -1087,13 +1108,62 @@ mod tests {
     }
 
     #[test]
+    fn git_inspection_uses_the_reported_lock_and_repair_reads_afresh() {
+        for depth in [0, 1, 2] {
+            let tmp = crate::test_harness::git_repo();
+            let repo = crate::test_harness::repository(tmp.path());
+            let levels = LockShardLevels::new(depth).unwrap();
+            let publish = |name| {
+                let lock = Lock {
+                    entries: vec![Entry {
+                        path: GatPath::parse_canonical(name).unwrap(),
+                        oid: Oid::from_bytes([1; 32]),
+                    }],
+                };
+                gat_io::lock_test_support::write_lock_externally(repo.layout(), &lock, levels)
+                    .unwrap();
+            };
+            publish("first.bin");
+            let maintenance = repo.maintenance();
+            assert!(matches!(
+                maintenance.repair_git().unwrap(),
+                GitRepair::Rebuilt
+            ));
+
+            let mut inspection = repo.inspection();
+            assert!(matches!(
+                inspection.lock().unwrap().live,
+                LiveLockState::Valid { entries: 1, .. }
+            ));
+            publish("second.bin");
+            assert_eq!(
+                inspection.git().unwrap().gitignore,
+                GitIgnoreInspect::Current
+            );
+            assert_eq!(
+                repo.inspection().git().unwrap().gitignore,
+                GitIgnoreInspect::Stale
+            );
+            assert!(matches!(
+                maintenance.repair_git().unwrap(),
+                GitRepair::Rebuilt
+            ));
+            assert_eq!(inspection.git().unwrap().gitignore, GitIgnoreInspect::Stale);
+            assert_eq!(
+                repo.inspection().git().unwrap().gitignore,
+                GitIgnoreInspect::Current
+            );
+        }
+    }
+
+    #[test]
     fn inspect_lock_is_read_only_for_an_interrupted_reshape() {
         let (tmp, repo) = tracked_repo();
         let transaction = simulated_txn(tmp.path(), &repo, LockShardLevels::new(2).unwrap());
         let before_backup = fs::metadata(transaction.join("backup")).unwrap().len();
         let before_staged_entries = fs::read_dir(transaction.join("new")).unwrap().count();
 
-        let state = repo.maintenance().inspect_lock().unwrap();
+        let state = repo.inspection().lock().unwrap();
 
         assert!(state.transactions.iter().any(|transaction| matches!(
             &transaction.kind,
@@ -1485,7 +1555,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         fs::create_dir_all(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
 
-        let report = repo.maintenance().inspect_state().unwrap();
+        let report = repo.inspection().state().unwrap();
 
         assert!(matches!(report.db, StateDbState::Unreadable(_)));
     }
@@ -1524,7 +1594,7 @@ mod tests {
                 .unwrap()
                 .validation_required()
         );
-        let inspect = repo.maintenance().inspect_state().unwrap();
+        let inspect = repo.inspection().state().unwrap();
         assert!(matches!(
             inspect.db,
             StateDbState::Healthy {

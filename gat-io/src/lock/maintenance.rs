@@ -5,7 +5,7 @@ use super::persistence::OnDiskShape;
 use super::reshape_record::{
     RecordValidationError, read_record, reshape_root, transaction_directories,
 };
-use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result};
+use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result, ValidatedLock};
 use std::path::Path;
 
 /// The live lock and every reshape transaction found beside it.
@@ -138,35 +138,41 @@ pub enum PreparedReshapeStatus {
 }
 
 pub(super) fn inspect_live(root: &Path) -> Result<LiveLockState> {
+    read_live(root).map(|(state, _)| state)
+}
+
+fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
     let live_path = root.join("gat.lock");
     match std::fs::symlink_metadata(&live_path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LiveLockState::Missing);
+            return Ok((LiveLockState::Missing, None));
         }
         Err(source) => return Err(LockError::io("reading", &live_path, source)),
     }
-    Ok(match super::persistence::on_disk_shape_at(&live_path) {
-        Ok(Some(shape)) => match super::persistence::read_shape_at(&live_path, shape) {
-            Ok(lock) => LiveLockState::Valid {
+    let read = || {
+        let Some(shape) = super::persistence::on_disk_shape_at(&live_path)? else {
+            return Ok(None);
+        };
+        let lock = super::persistence::read_shape_at(&live_path, shape)?;
+        Ok(Some((shape, lock)))
+    };
+    let reason = match read() {
+        Ok(Some((shape, lock))) => {
+            let state = LiveLockState::Valid {
                 shard_levels: shape.shard_levels(),
                 entries: lock.len(),
-            },
-            Err(error) => LiveLockState::Invalid {
-                reason: LiveLockInvalidReason::LoadFailed(error),
-            },
-        },
-        Ok(None) => LiveLockState::Invalid {
-            reason: LiveLockInvalidReason::NeitherFileNorShardTree,
-        },
-        Err(error) => LiveLockState::Invalid {
-            reason: LiveLockInvalidReason::LoadFailed(error),
-        },
-    })
+            };
+            return Ok((state, Some(lock)));
+        }
+        Ok(None) => LiveLockInvalidReason::NeitherFileNorShardTree,
+        Err(error) => LiveLockInvalidReason::LoadFailed(error),
+    };
+    Ok((LiveLockState::Invalid { reason }, None))
 }
 
-pub(super) fn inspect(root: &Path) -> Result<LockMaintenanceState> {
-    let live = inspect_live(root)?;
+pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {
+    let (live, lock) = read_live(root)?;
     let mut transactions = Vec::new();
     let live_intact = matches!(live, LiveLockState::Valid { .. });
     for txn_dir in transaction_directories(root)? {
@@ -179,7 +185,7 @@ pub(super) fn inspect(root: &Path) -> Result<LockMaintenanceState> {
     }
     transactions.sort_by(|a, b| a.id.cmp(&b.id));
 
-    Ok(LockMaintenanceState { live, transactions })
+    Ok((LockMaintenanceState { live, transactions }, lock))
 }
 
 pub(super) fn recover(
