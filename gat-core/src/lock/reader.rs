@@ -3,7 +3,7 @@ mod kernels;
 
 use super::codec::PathOrder;
 use super::{EntryRef, InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
-use crate::lexical_path::GatPathRef;
+use crate::lexical_path::{GatPath, GatPathRef};
 use crate::oid::Oid;
 use crate::selection::Selection;
 use std::borrow::Cow;
@@ -57,9 +57,12 @@ impl<'a> ValidatedLockFile<'a> {
     /// buffer for their paths. With no selection, retain the entire file.
     #[must_use]
     pub fn into_compact(mut self, selection: Option<&Selection>) -> ValidatedLockFile<'static> {
+        let range = self.scope_range(selection.and_then(Selection::scope_path));
         let mut rows = std::mem::take(&mut self.rows);
         let count = rows.len();
-        if let Some(scope) = selection.filter(|scope| !scope.is_unrestricted()) {
+        rows.truncate(range.end);
+        rows.drain(..range.start);
+        if let Some(scope) = selection.filter(|s| s.has_globs()) {
             rows.retain(|row| scope.matches_str(self.path(row)));
         }
 
@@ -207,7 +210,55 @@ impl<'a> ValidatedLockFile<'a> {
     pub fn entries(
         &self,
     ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator + '_ {
-        self.rows.iter().map(|row| self.entry(row))
+        self.scoped_entries(None)
+    }
+
+    fn search(&self, path: &str) -> std::result::Result<usize, usize> {
+        self.rows.binary_search_by(|row| self.path(row).cmp(path))
+    }
+
+    // A certified file cannot contain both a path and its descendants.
+    fn scope_range(&self, scope: Option<&GatPath>) -> Range<usize> {
+        let Some(scope) = scope else {
+            return 0..self.len();
+        };
+        let prefix = scope.as_str();
+        let start = match self.search(prefix) {
+            Ok(index) => return index..index + 1,
+            Err(index) => index,
+        };
+
+        // Skip siblings such as a.png that sort between a and a/child.
+        let start = start
+            + self.rows[start..].partition_point(|row| {
+                self.path(row)
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix < "/")
+            });
+        let count = self.rows[start..]
+            .partition_point(|row| super::codec::is_directory_prefix(prefix, self.path(row)));
+        start..start + count
+    }
+
+    /// Borrow the named file or all its descendants, before any glob
+    /// matching. A root scope yields the entire certified file.
+    pub fn scoped_entries(
+        &self,
+        scope: Option<&GatPath>,
+    ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator {
+        self.rows[self.scope_range(scope)]
+            .iter()
+            .map(|row| self.entry(row))
+    }
+
+    /// Borrow selected entries in path order after complete validation.
+    pub fn selected_entries(
+        &self,
+        selection: Option<&Selection>,
+    ) -> impl DoubleEndedIterator<Item = EntryRef<'_>> {
+        let filter = selection.filter(|s| s.has_globs());
+        self.scoped_entries(selection.and_then(Selection::scope_path))
+            .filter(move |entry| filter.is_none_or(|s| s.matches_str(entry.path.as_str())))
     }
 
     /// Iterate borrowed paths with their object IDs by value.
@@ -233,10 +284,7 @@ impl<'a> ValidatedLockFile<'a> {
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
     pub fn find(&self, path: &str) -> Option<EntryRef<'_>> {
-        let index = self
-            .rows
-            .binary_search_by(|row| self.path(row).cmp(path))
-            .ok()?;
+        let index = self.search(path).ok()?;
         Some(self.entry(&self.rows[index]))
     }
 }
@@ -393,6 +441,44 @@ mod tests {
                 .map(|entry| entry.path.as_str())
                 .eq(["one\t", "two\n"])
         );
+    }
+
+    #[test]
+    fn scoped_iteration_and_compaction_match_a_full_scan_in_decoded_order() {
+        use crate::globs::GatGlobPattern;
+        use crate::lexical_path::GatSubpath;
+
+        let text = document(&[
+            "a",
+            "d!",
+            "d.old",
+            r"d/\x09é",
+            "d/a.bin",
+            "d/b.bin",
+            "d0",
+            "data",
+            "é/a",
+        ]);
+        let view = ValidatedLockFile::parse(&text).unwrap();
+        let scoped = |name| GatSubpath::parse_canonical(name).unwrap();
+        let filtered = Selection::from_scope_patterns(
+            scoped("d"),
+            vec![GatGlobPattern::parse("*.bin").unwrap()],
+            vec![GatGlobPattern::parse("b.bin").unwrap()],
+        );
+        let selections = [".", "a", "d", "d/\té", "data", "missing", "é"]
+            .map(|name| Selection::from_scope_patterns(scoped(name), Vec::new(), Vec::new()));
+        for selection in selections.iter().chain([&filtered]) {
+            let expected = || {
+                view.entries()
+                    .filter(|entry| selection.matches_str(entry.path.as_str()))
+            };
+            assert!(view.selected_entries(Some(selection)).eq(expected()));
+            let compact = ValidatedLockFile::parse(&text)
+                .unwrap()
+                .into_compact(Some(selection));
+            assert!(compact.entries().eq(expected()));
+        }
     }
 
     #[test]

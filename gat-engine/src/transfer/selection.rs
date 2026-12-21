@@ -202,10 +202,8 @@ where
     E: From<HistoryError> + From<LockError>,
 {
     let stats = repo.visit_history_lock_files::<E>(history, |file| {
-        for entry in file.entries() {
-            if selection.matches_str(entry.path.as_str()) {
-                sink(entry)?;
-            }
+        for entry in file.selected_entries(Some(selection)) {
+            sink(entry)?;
         }
         Ok(())
     })?;

@@ -53,8 +53,9 @@ impl ValidatedLock {
         let mut copies = Vec::new();
         if let Some(scope) = selection.filter(|scope| !scope.is_unrestricted()) {
             copies.extend(
-                self.entries()
-                    .filter(|entry| scope.matches_str(entry.path.as_str())),
+                self.files
+                    .iter()
+                    .flat_map(|file| file.selected_entries(Some(scope))),
             );
         } else {
             copies.reserve(self.len());
@@ -92,8 +93,8 @@ pub(crate) fn merged_entries<'a>(
     selection: Option<&'a Selection>,
 ) -> impl Iterator<Item = EntryRef<'a>> {
     let rows = files.iter().map(move |file| {
-        file.rows()
-            .filter(move |(path, _)| selection.is_none_or(|scope| scope.matches_str(path.as_str())))
+        file.selected_entries(selection)
+            .map(|entry| (entry.path, entry.oid))
     });
     merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
 }
