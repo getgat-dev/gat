@@ -2,7 +2,7 @@
 //! validated domain values, never from presentation text.
 
 use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::{Entry, LockEntry};
+use gat_core::lock::{EntryRef, LockEntry};
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -20,10 +20,16 @@ pub enum RecordFormat {
 #[derive(Debug)]
 pub enum FileListing {
     Report(ReportPaths),
-    Records {
-        format: RecordFormat,
-        entries: Vec<Entry>,
-    },
+    Records(FileRecords),
+}
+
+/// Encode validated rows while their paths are available. Hold the
+/// complete result until the command succeeds so a late error cannot
+/// expose a partial listing.
+#[derive(Debug)]
+pub struct FileRecords {
+    format: RecordFormat,
+    bytes: Vec<u8>,
 }
 
 impl FileListing {
@@ -36,37 +42,34 @@ impl FileListing {
     /// An empty, unbounded record listing.
     #[must_use]
     pub const fn records(format: RecordFormat) -> Self {
-        Self::Records {
+        Self::Records(FileRecords {
             format,
-            entries: Vec::new(),
-        }
+            bytes: Vec::new(),
+        })
     }
 
     /// Record the next entry in repository order.
     pub fn push(&mut self, entry: LockEntry<'_>) {
         match self {
             Self::Report(paths) => paths.push(|| entry.into_owned().path),
-            Self::Records { entries, .. } => entries.push(entry.into_owned()),
+            Self::Records(records) => records.push(entry.as_borrowed()),
         }
     }
 }
 
-/// Write every entry to stdout in `format`, with no headings, limits, or color.
-pub(super) fn render_records(
-    output: &mut Output<'_>,
-    format: RecordFormat,
-    entries: &[Entry],
-) -> Result<(), WriteFailure> {
-    output.stdout_records(|out| {
-        entries
-            .iter()
-            .try_for_each(|entry| write_record(out, format, entry))
-    })
+impl FileRecords {
+    fn push(&mut self, entry: EntryRef<'_>) {
+        write_record(&mut self.bytes, self.format, entry).expect("writing to a Vec cannot fail");
+    }
+
+    pub(super) fn render(&self, output: &mut Output<'_>) -> Result<(), WriteFailure> {
+        output.stdout_records(&self.bytes)
+    }
 }
 
-fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) -> io::Result<()> {
+fn write_record(out: &mut impl Write, format: RecordFormat, entry: EntryRef<'_>) -> io::Result<()> {
     match format {
-        RecordFormat::Raw => gat_core::lock::encoding::write_row(&mut out, entry),
+        RecordFormat::Raw => gat_core::lock::encoding::write_row(out, entry),
         RecordFormat::Jsonl => {
             out.write_all(br#"{"path":""#)?;
             write_json_string_body(out, entry.path.as_str())?;
@@ -79,7 +82,7 @@ fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) ->
 /// requires, every character that could alter a terminal's layout is written
 /// as `\uXXXX` escapes (UTF-16 units, as JSON specifies), so a record printed
 /// to a terminal is as inert as a report row.
-fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
+fn write_json_string_body(out: &mut impl Write, text: &str) -> io::Result<()> {
     // Most paths are printable ASCII and need no escaping.
     if text
         .bytes()
@@ -109,6 +112,7 @@ fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
+    use gat_core::lock::{Entry, test_probes};
     use gat_core::oid::Oid;
 
     fn entry(path: &str, byte: u8) -> Entry {
@@ -121,7 +125,18 @@ mod tests {
     fn rendered(format: RecordFormat, entries: &[Entry]) -> String {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        render_records(&mut Output::new(&mut stdout, &mut stderr), format, entries).unwrap();
+        let before = test_probes::owned_entries();
+        let mut listing = FileListing::records(format);
+        for entry in entries {
+            listing.push(entry.as_borrowed().into());
+        }
+        let FileListing::Records(records) = listing else {
+            unreachable!()
+        };
+        records
+            .render(&mut Output::new(&mut stdout, &mut stderr))
+            .unwrap();
+        assert_eq!(test_probes::owned_entries(), before);
         assert!(stderr.is_empty());
         String::from_utf8(stdout).unwrap()
     }
