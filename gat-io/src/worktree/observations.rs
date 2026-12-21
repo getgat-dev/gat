@@ -131,32 +131,36 @@ fn save_match(
     Ok(())
 }
 
-// Read at most one proof per path. An entry with a different target is
-// consumed too, so no later checkout can resurrect the earlier observation.
+// The scratch database is private to this operation. Two prepared statements
+// avoid SQLite's per-row RETURNING buffer. Consume even a mismatched target
+// and only expose a read once it cannot be replayed.
 fn take_matches(
     db: &Connection,
     checks: &[WorktreeCheck<'_>],
     files: &mut [Option<CoherentObservation<Oid>>],
 ) -> rusqlite::Result<()> {
-    let mut stmt = db.prepare_cached(
-        "DELETE FROM matches WHERE path=?1 RETURNING target, coalesce(previous, target), proof",
+    let mut lookup = db.prepare_cached(
+        "SELECT target, coalesce(previous, target), proof FROM matches WHERE path=?1",
     )?;
+    let mut remove = db.prepare_cached("DELETE FROM matches WHERE path=?1")?;
     for (check, slot) in checks.iter().zip(files) {
-        if let WorktreeCheck::Desired { entry, .. } = check {
-            *slot = stmt
-                .query_row([entry.path.as_str()], |row| {
-                    let target: [u8; 32] = row.get(0)?;
-                    let actual = Oid::from_bytes(row.get(1)?);
-                    let bytes: [u8; crate::file_state::ENCODED_LEN] = row.get(2)?;
-                    Ok(decode_stat_proof(&bytes)
-                        .filter(|_| &target == entry.oid.as_bytes())
-                        .map(|proof| CoherentObservation {
-                            value: actual,
-                            proof,
-                        }))
-                })
-                .optional()?
-                .flatten();
+        let WorktreeCheck::Desired { entry, .. } = check else {
+            continue;
+        };
+        let path = [entry.path.as_str()];
+        let read = lookup
+            .query_row(path, |row| {
+                let target: [u8; 32] = row.get(0)?;
+                let value = Oid::from_bytes(row.get(1)?);
+                let bytes: [u8; crate::file_state::ENCODED_LEN] = row.get(2)?;
+                Ok(decode_stat_proof(&bytes)
+                    .filter(|_| &target == entry.oid.as_bytes())
+                    .map(|proof| CoherentObservation { value, proof }))
+            })
+            .optional()?;
+        if let Some(read) = read {
+            remove.execute(path)?;
+            *slot = read;
         }
     }
     Ok(())
@@ -167,6 +171,34 @@ mod tests {
     use super::*;
     use crate::file_state::StatProof;
     use gat_core::lock::Entry;
+
+    #[test]
+    fn a_failed_scratch_removal_cannot_replay_an_observation() {
+        let entry = Entry {
+            path: GatPath::parse_canonical("file").unwrap(),
+            oid: Oid::from_bytes([7; 32]),
+        };
+        let read = CoherentObservation {
+            value: entry.oid,
+            proof: StatProof::for_test(100, 42, 0),
+        };
+        let db = open_scratch().unwrap();
+        save_match(&db, &entry.path, &entry.oid, &read).unwrap();
+        db.execute_batch("PRAGMA query_only = ON").unwrap();
+        let root: Arc<Path> = Path::new("repo").into();
+        let mut proofs = WorktreeProofs {
+            root: Some(Arc::clone(&root)),
+            overflow: OnceCell::from(Some(Box::new(db))),
+            ..WorktreeProofs::default()
+        };
+        let checks = [WorktreeCheck::Desired {
+            entry: &entry,
+            prior: None,
+        }];
+        assert_eq!(proofs.take(&root, &checks), [None]);
+        assert!(proofs.overflow.get().unwrap().is_none());
+        assert!(proofs.take(&root, &checks).is_empty());
+    }
 
     #[test]
     fn confirmed_previous_versions_remain_bounded_and_keep_their_actual_digest() {
