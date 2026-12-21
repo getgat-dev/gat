@@ -1302,13 +1302,8 @@ pub mod test_support {
         CANDIDATE_ROWS_VISITED.with(|c| c.set(c.get() + 1));
     }
 
-    /// Record one already-persisted `state` row read by
-    /// `StateStore::find_directory_conflict`
-    /// (either its sparse per-path candidate lookups or its bulk ordered
-    /// merge-walk) -- distinct from [`record_sql_statement_prepared`],
-    /// since a single statement can still stream an unbounded number of
-    /// rows: a test asserting "sparse for a small changed set" must
-    /// count rows actually visited, not just statements prepared.
+    /// Count rows examined during directory conflict checks. A single
+    /// SQL statement can still read the entire desired mirror.
     pub fn record_existing_row_visited() {
         EXISTING_ROWS_VISITED.with(|c| c.set(c.get() + 1));
     }
@@ -1352,13 +1347,9 @@ pub mod test_support {
         )
     }
 
-    /// `(sql_statements_prepared, with_desired_rows calls,
-    /// with_nonflat_shard_groups calls, desired candidate rows visited,
-    /// existing rows visited by
-    /// ``find_directory_conflict``)` on this thread so far -- a test takes
-    /// a reading before and after the call under test and asserts on the
-    /// delta, rather than on an absolute count shared across the whole
-    /// test binary.
+    /// Per-thread counts of SQL statements, desired row walks, shard group
+    /// walks, candidate rows and indexed rows examined for directory
+    /// conflicts. Tests compare snapshots across one operation.
     pub fn snapshot() -> (usize, usize, usize, usize, usize) {
         (
             SQL_STATEMENTS_PREPARED.with(Cell::get),
