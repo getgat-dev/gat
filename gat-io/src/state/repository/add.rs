@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cache::client::{CacheReuse, RecoveryHistory, ReuseChecks};
 use crate::cache::object::{LocalPublication, LocalPublications, Staging};
-use crate::cache::{CacheClient, CacheWriter, IngestStrategy};
+use crate::cache::{CacheClient, CacheWriter, IngestStrategy, StagingWindow};
 use crate::state::materialized::ReuseCandidate;
 use crate::worktree::{self, DisprovedStats, FileIdentity, FileReuse, WorktreeMutationError};
 use gat_core::lexical_path::GatPath;
@@ -19,8 +19,6 @@ use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-const STAGED_BYTES: usize = 128 * 1024 * 1024;
 
 struct AddBatch<'a, S> {
     root: &'a Path,
@@ -54,59 +52,7 @@ struct AddResults {
 
 struct Deferred {
     job: Ingest,
-    charge: usize,
-}
-
-// A worker must never wait for the coordinator to publish other workers'
-// results. Reserve before writing, using the size from the coherent read.
-// One object larger than the budget can make progress on its own.
-struct StagingWindow {
-    limit: usize,
-    remaining: AtomicUsize,
-}
-
-impl StagingWindow {
-    const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            remaining: AtomicUsize::new(limit),
-        }
-    }
-
-    fn charge(&self, size: u64) -> usize {
-        usize::try_from(size).unwrap_or(usize::MAX).min(self.limit)
-    }
-
-    fn admit(&self, size: u64) -> bool {
-        let charge = self.charge(size);
-        self.remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(charge)
-            })
-            .is_ok()
-    }
-
-    /// Only consider as many remaining writes as should fit in the
-    /// next window. Admission checks the current size again when reading.
-    fn resume<'a>(
-        &self,
-        pending: &'a mut VecDeque<(usize, Deferred)>,
-    ) -> impl IndexedParallelIterator<Item = (usize, Ingest)> + use<'a> {
-        let mut left = self.limit;
-        let count = pending
-            .iter()
-            .take_while(|(_, file)| {
-                let Some(next) = left.checked_sub(file.charge) else {
-                    return false;
-                };
-                left = next;
-                true
-            })
-            .count();
-        pending
-            .par_drain(..count)
-            .map(|(index, file)| (index, file.job))
-    }
+    size: u64,
 }
 
 impl DesiredStateSession<'_> {
@@ -119,7 +65,13 @@ impl DesiredStateSession<'_> {
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
         progress: &ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
-        self.prepare_with_limit(cache, files, strategy, progress, STAGED_BYTES)
+        self.prepare_with_limit(
+            cache,
+            files,
+            strategy,
+            progress,
+            StagingWindow::DEFAULT_LIMIT,
+        )
     }
 
     fn prepare_with_limit(
@@ -169,15 +121,19 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         output: &mut AddResults,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
         let mut entries: Vec<_> = (0..files.len()).map(|_| None).collect();
-        let mut pending = VecDeque::new();
+        let mut pending = VecDeque::<(usize, Deferred)>::new();
         let mut first_pass = Some(files);
+        let window = StagingWindow::new(limit);
         loop {
-            let window = StagingWindow::new(limit);
-            let results = match first_pass.take() {
-                Some(files) => self.process(files.into_par_iter().enumerate(), |path| {
+            let results = if let Some(files) = first_pass.take() {
+                self.process(files.into_par_iter().enumerate(), |path| {
                     self.prepare(path, history, &window)
-                }),
-                None => self.process(window.resume(&mut pending), |job| self.ingest(job, &window)),
+                })
+            } else {
+                let count = window.start_next(pending.iter().map(|(_, file)| file.size));
+                self.process(pending.par_drain(..count), |file| {
+                    self.ingest(file.job, &window)
+                })
             };
             let first_failure = self.first_failure.load(Ordering::Relaxed);
             for (index, result) in results.into_iter().flatten() {
@@ -330,12 +286,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         )
         .map_err(Error::Ingest)?;
         let size = staged.proof.size;
-        let later = |job| {
-            Step::Deferred(Deferred {
-                job,
-                charge: window.charge(size),
-            })
-        };
+        let later = |job| Step::Deferred(Deferred { job, size });
         let Some(object) = staged.value else {
             return Ok(later(job));
         };
@@ -415,7 +366,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
                 prior: self.candidates[path].prior,
                 staging: Staging::Required,
             };
-            match self.ingest(job, &StagingWindow::new(STAGED_BYTES)) {
+            match self.ingest(job, &StagingWindow::new(StagingWindow::DEFAULT_LIMIT)) {
                 Ok(Step::Prepared(entry, publication)) => {
                     *sibling = entry;
                     output.publications.push(index, publication);
@@ -507,12 +458,8 @@ mod tests {
                         &cache,
                         paths.clone(),
                         |size| {
-                            let retained: u64 = fs::read_dir(&objects)
-                                .unwrap()
-                                .map(Result::unwrap)
-                                .filter(|f| f.file_name().to_string_lossy().starts_with("tmp-"))
-                                .map(|f| f.metadata().unwrap().len())
-                                .sum();
+                            let retained: u64 =
+                                StagingWindow::retained_sizes(&objects).iter().sum();
                             assert!(
                                 retained + size <= 8 || retained == 0,
                                 "retained {retained} before writing {size}"
