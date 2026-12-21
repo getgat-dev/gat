@@ -902,10 +902,10 @@ pub(super) fn visit_borrowed_rows<E: From<LockError>>(
     mut visit: impl FnMut(EntryRef<'_>) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let lock = read(root)?;
-    if let Some((path, oid)) = exact_path.and_then(|exact| lock.find(exact)) {
+    if let Some(entry) = exact_path.and_then(|exact| lock.find(exact)) {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_selected_shard_parse();
-        return visit(EntryRef { path, oid });
+        return visit(entry);
     }
     // An absent exact path may be a directory selection.
     for entry in lock.ordered_entries(None) {

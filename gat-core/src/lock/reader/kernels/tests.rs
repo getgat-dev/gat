@@ -222,7 +222,7 @@ fn component_checks_span_blocks_and_preserve_decoded_paths() {
                     if let Ok(path) = expected {
                         let view = result.unwrap();
                         assert_eq!(view.rows().next().unwrap().0, path);
-                        assert_eq!(view.find(path.as_str()).unwrap().0, path);
+                        assert_eq!(view.find(path.as_str()).unwrap().path, path);
                     } else {
                         assert!(
                             matches!(

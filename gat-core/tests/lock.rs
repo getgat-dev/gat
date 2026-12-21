@@ -129,12 +129,9 @@ fn escaped_paths_roundtrip_in_decoded_order() {
     assert!(text.contains("a\"file"));
     assert_eq!(Lock::parse(&text).unwrap(), lock);
     let view = ValidatedLockFile::parse(&text).unwrap();
-    let mut cursor = view.rows();
+    let mut cursor = view.entries();
     for expected in &lock.entries {
-        assert_eq!(
-            cursor.next(),
-            Some((expected.path.as_borrowed(), expected.oid))
-        );
+        assert_eq!(cursor.next(), Some(expected.as_borrowed()));
     }
     assert!(cursor.next().is_none());
     let reversed = format!(
@@ -230,7 +227,7 @@ fn certified_lookup_uses_decoded_paths_and_handles_missing_keys() {
     for expected in &lock.entries {
         assert_eq!(
             view.find(expected.path.as_str()),
-            Some((expected.path.as_borrowed(), expected.oid))
+            Some(expected.as_borrowed())
         );
     }
     for missing in [

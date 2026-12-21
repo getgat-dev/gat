@@ -160,14 +160,18 @@ impl<'a> ValidatedLockFile<'a> {
         }
     }
 
+    fn entry(&self, row: &Row) -> EntryRef<'_> {
+        EntryRef {
+            path: GatPathRef::from_validated(self.path(row)),
+            oid: row.oid,
+        }
+    }
+
     /// Borrow the certified entries, including their decoded object IDs.
     pub fn entries(
         &self,
     ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator + '_ {
-        self.rows.iter().map(|row| EntryRef {
-            path: GatPathRef::from_validated(self.path(row)),
-            oid: row.oid,
-        })
+        self.rows.iter().map(|row| self.entry(row))
     }
 
     /// Iterate borrowed paths with their object IDs by value.
@@ -186,13 +190,12 @@ impl<'a> ValidatedLockFile<'a> {
 
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
-    pub fn find(&self, path: &str) -> Option<(GatPathRef<'_>, Oid)> {
+    pub fn find(&self, path: &str) -> Option<EntryRef<'_>> {
         let index = self
             .rows
             .binary_search_by(|row| self.path(row).cmp(path))
             .ok()?;
-        let row = &self.rows[index];
-        Some((GatPathRef::from_validated(self.path(row)), row.oid))
+        Some(self.entry(&self.rows[index]))
     }
 }
 
@@ -365,7 +368,7 @@ mod tests {
             let path = view.path(row);
             let escaped = path.bytes().any(|b| b < 32);
             assert_eq!(row.start >= text.len(), escaped);
-            assert_eq!(view.find(path).unwrap().0.as_str(), path);
+            assert_eq!(view.find(path).unwrap().path.as_str(), path);
             if !escaped {
                 assert_eq!(path.as_ptr(), text[row.start..].as_ptr());
             }
@@ -378,10 +381,7 @@ mod tests {
         let compact = ValidatedLockFile::parse_compact(&text).unwrap();
         assert!(compact.entries().eq(view.entries()));
         for entry in view.entries() {
-            assert_eq!(
-                compact.find(entry.path.as_str()),
-                Some((entry.path, entry.oid))
-            );
+            assert_eq!(compact.find(entry.path.as_str()), Some(entry));
         }
         let materialized = Lock::parse(&text).unwrap();
         assert!(
