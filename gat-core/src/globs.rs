@@ -104,6 +104,7 @@ struct GatGlobPatternInner {
 #[derive(Debug)]
 struct WildcardPattern {
     first_meta: usize,
+    suffix_start: usize,
     compiled: glob::Pattern,
     directory_prefixes: OnceLock<Vec<glob::Pattern>>,
 }
@@ -140,8 +141,13 @@ impl GatGlobPattern {
                     pattern: normalized.clone(),
                     source,
                 })?;
+            // A recursive wildcard can match zero directories, so keep
+            // only the literal suffix of the final component. A closing
+            // bracket ends a class or shortens the bound safely.
+            let suffix_start = normalized.rfind(['/', '*', '?', ']']).map_or(0, |i| i + 1);
             Some(WildcardPattern {
                 first_meta,
+                suffix_start,
                 compiled,
                 directory_prefixes: OnceLock::new(),
             })
@@ -164,7 +170,14 @@ impl GatGlobPattern {
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
         match &self.0.wildcard {
-            Some(wildcard) => wildcard.compiled.matches_with(path, match_options()),
+            Some(wildcard) => {
+                let pattern = self.as_str();
+                let prefix = &pattern[..wildcard.first_meta];
+                let suffix = &pattern[wildcard.suffix_start..];
+                (prefix.is_empty() || path.starts_with(prefix))
+                    && (suffix.is_empty() || path.ends_with(suffix))
+                    && wildcard.compiled.matches_with(path, match_options())
+            }
             None => self.as_str() == path,
         }
     }
@@ -386,6 +399,57 @@ impl GlobFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_bounds_preserve_compiled_glob_semantics() {
+        for pattern in [
+            "**/file",
+            "x/**/file",
+            "dir/**",
+            "dir/file*",
+            "f*e",
+            "**/file*",
+            "**/*.bin",
+            "*.bin",
+            "dir/*.é",
+            "a[bc]d",
+            "a[]b]d",
+            "[[]?.bin",
+            "[!]a]d",
+            "a?]d",
+            "**",
+        ] {
+            let glob = GatGlobPattern::parse(pattern).unwrap();
+            let compiled = glob::Pattern::new(pattern).unwrap();
+            for path in [
+                "",
+                "file",
+                "x/file",
+                "x/y/file",
+                "dir",
+                "dir/file",
+                "dir/file.bin",
+                "dir/sub/file.bin",
+                "afile",
+                "file.bin",
+                ".bin",
+                "x/file.bin",
+                "dir/a.é",
+                "abd",
+                "a]d",
+                "[x.bin",
+                "bd",
+                "ax]d",
+                "x/y",
+            ] {
+                assert_eq!(
+                    glob.matches(path),
+                    compiled.matches_with(path, match_options()),
+                    "{pattern} against {path}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn large_mixed_filters_match_linear_evaluation_and_preserve_order() {
