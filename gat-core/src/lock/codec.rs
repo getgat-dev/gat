@@ -37,11 +37,18 @@ pub struct Entry {
     pub oid: crate::oid::Oid,
 }
 
-/// A lock entry borrowing both the canonical path and its decoded object ID.
+/// A lock entry borrowing its canonical path, with the decoded object ID inline.
+/// Convert to [`Entry`] only when the path must outlive the input.
+///
+/// ```compile_fail
+/// use gat_core::lock::EntryRef;
+/// use gat_core::oid::Oid;
+/// EntryRef { path: "../outside", oid: Oid::from_bytes([0; 32]) };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRef<'a> {
     pub path: crate::lexical_path::GatPathRef<'a>,
-    pub oid: &'a crate::oid::Oid,
+    pub oid: crate::oid::Oid,
 }
 
 impl Entry {
@@ -49,7 +56,7 @@ impl Entry {
     pub fn as_borrowed(&self) -> EntryRef<'_> {
         EntryRef {
             path: self.path.as_borrowed(),
-            oid: &self.oid,
+            oid: self.oid,
         }
     }
 }
@@ -57,30 +64,12 @@ impl Entry {
 impl From<EntryRef<'_>> for Entry {
     #[inline]
     fn from(entry: EntryRef<'_>) -> Self {
-        entry_from_validated_parts(entry.path, *entry.oid)
-    }
-}
-
-/// Materialize an owned entry from a certified canonical path and decoded OID.
-/// The borrowed path is copied only at this boundary. Kept inlinable for
-/// storage readers that materialize each selected row across the crate boundary.
-///
-/// ```compile_fail
-/// use gat_core::lock::validated::entry_from_validated_parts;
-/// use gat_core::oid::Oid;
-/// entry_from_validated_parts("../outside", Oid::from_bytes([0; 32]));
-/// ```
-#[must_use]
-#[inline]
-pub fn entry_from_validated_parts(
-    path: crate::lexical_path::GatPathRef<'_>,
-    oid: crate::oid::Oid,
-) -> Entry {
-    #[cfg(any(test, feature = "test-support"))]
-    super::test_probes::record_owned_entry();
-    Entry {
-        path: path.to_owned(),
-        oid,
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_probes::record_owned_entry();
+        Self {
+            path: entry.path.to_owned(),
+            oid: entry.oid,
+        }
     }
 }
 
@@ -148,12 +137,12 @@ pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
 pub fn visit_rows_validated(
     text: &str,
     mut select: impl FnMut(&str, crate::oid::Oid) -> Result<bool>,
-    mut visit: impl FnMut(Entry) -> Result<()>,
+    mut visit: impl FnMut(EntryRef<'_>) -> Result<()>,
 ) -> Result<()> {
     let view = super::reader::ValidatedLockFile::parse(text)?;
-    for (path, oid) in view.rows() {
-        if select(path.as_str(), oid)? {
-            visit(entry_from_validated_parts(path, oid))?;
+    for entry in view.entries() {
+        if select(entry.path.as_str(), entry.oid)? {
+            visit(entry)?;
         }
     }
     Ok(())

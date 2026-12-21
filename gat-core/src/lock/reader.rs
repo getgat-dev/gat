@@ -142,7 +142,7 @@ impl<'a> ValidatedLockFile<'a> {
     ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator + '_ {
         self.rows.iter().map(|row| EntryRef {
             path: GatPathRef::from_validated(self.path(row)),
-            oid: &row.oid,
+            oid: row.oid,
         })
     }
 
@@ -151,7 +151,7 @@ impl<'a> ValidatedLockFile<'a> {
     pub fn rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + DoubleEndedIterator + '_ {
-        self.entries().map(|entry| (entry.path, *entry.oid))
+        self.entries().map(|entry| (entry.path, entry.oid))
     }
 
     /// Iterate OIDs in row order, including duplicates, without resolving paths.

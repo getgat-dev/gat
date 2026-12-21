@@ -956,12 +956,12 @@ impl<'a> RecoverySources<'a> {
         };
         let mut visit_copies = |copies: &[EntryRef<'_>]| {
             let start = copies.partition_point(|entry| {
-                *entry.oid < oid
-                    || (*entry.oid == oid
+                entry.oid < oid
+                    || (entry.oid == oid
                         && after.is_some_and(|p| entry.path.as_str() <= p.as_str()))
             });
             for entry in &copies[start..] {
-                if *entry.oid != oid || !visit(entry.path.to_owned(), None) {
+                if entry.oid != oid || !visit(entry.path.to_owned(), None) {
                     break;
                 }
             }
@@ -1097,7 +1097,7 @@ impl CacheClient {
         let requests = groups
             .iter()
             .enumerate()
-            .filter_map(|(slot, entries)| entries.first().map(|entry| (slot, *entry.oid)));
+            .filter_map(|(slot, entries)| entries.first().map(|entry| (slot, entry.oid)));
         self.recover_window(
             &mut sources,
             requests,

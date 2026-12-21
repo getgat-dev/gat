@@ -116,7 +116,6 @@ fn validated_lock_reuses_the_same_input_for_selection_and_ownership() {
         for copy in lock.copies_by_oid(Some(&Selection::root())) {
             let original = lock.entries().find(|row| row.path == copy.path).unwrap();
             assert!(std::ptr::eq(copy.path.as_str(), original.path.as_str()));
-            assert!(std::ptr::eq(copy.oid, original.oid));
         }
         assert_same_lock(&lock.into_lock(), &expected);
     }
@@ -153,7 +152,7 @@ fn selected_visits_have_identical_semantics_across_representations() {
             None,
             |path| path.starts_with("alpha/"),
             |entry| {
-                visited.push(entry.clone());
+                visited.push(Entry::from(entry));
                 Ok(())
             },
         )
@@ -359,7 +358,7 @@ fn escaped_paths_survive_publication_selection_and_reshape() {
             None,
             |path| path.contains('\n'),
             |entry| {
-                selected.push(entry.clone());
+                selected.push(Entry::from(entry));
                 Ok(())
             },
         )

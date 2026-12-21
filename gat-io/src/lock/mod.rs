@@ -16,8 +16,8 @@ pub use error::{
     Result,
 };
 
-pub(crate) use gat_core::lock::validated::{entry_from_validated_parts, validate_sorted_paths};
-pub(crate) use gat_core::lock::{Entry, Lock, VERSION};
+pub(crate) use gat_core::lock::validated::validate_sorted_paths;
+pub(crate) use gat_core::lock::{Entry, EntryRef, Lock, VERSION};
 
 mod identity;
 mod maintenance;
@@ -109,12 +109,13 @@ impl LockStore {
         persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
-    /// Stream selected typed rows while preserving whole-lock validation.
+    /// Borrow selected rows after validating the whole lock. Use
+    /// [`Entry::from`] to retain a row after the callback returns.
     pub fn visit_repository(
         layout: &crate::RepositoryLayout,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
         keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<()>,
+        visit: impl FnMut(EntryRef<'_>) -> Result<()>,
     ) -> Result<()> {
         persistence::visit_lock_rows_validated(
             layout.root_path(),
@@ -136,10 +137,7 @@ impl LockStore {
     pub(crate) fn visit_selected<E: From<LockError>>(
         root: &std::path::Path,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
-        visit: impl FnMut(
-            gat_core::lexical_path::GatPathRef<'_>,
-            gat_core::oid::Oid,
-        ) -> std::result::Result<(), E>,
+        visit: impl FnMut(EntryRef<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         persistence::visit_borrowed_rows(
             root,

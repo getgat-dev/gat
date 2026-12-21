@@ -68,7 +68,7 @@ impl ValidatedLock {
             copies.reserve(self.len());
             copies.extend(self.entries());
         }
-        copies.par_sort_unstable_by_key(|entry| (entry.oid, entry.path));
+        copies.par_sort_unstable_by(|a, b| a.oid.cmp(&b.oid).then_with(|| a.path.cmp(&b.path)));
         copies
     }
 

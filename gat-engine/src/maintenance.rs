@@ -502,7 +502,7 @@ impl MaintenanceService<'_> {
             let checks = batch
                 .par_iter()
                 .filter(|_| !self.repo.cancellation.is_cancelled())
-                .filter_map(|entries| match presence.inspect_regular(entries[0].oid) {
+                .filter_map(|entries| match presence.inspect_regular(&entries[0].oid) {
                     Ok(true) => {
                         progress.inc(entries.len() as u64);
                         None

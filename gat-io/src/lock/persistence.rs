@@ -6,7 +6,7 @@
 //! read from and written to disk.
 
 use super::{
-    Entry, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
+    Entry, EntryRef, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
     PersistenceError, ValidatedLock,
 };
 use gat_core::lexical_path::GatPathRef;
@@ -871,11 +871,11 @@ pub(crate) fn visit_lock_rows_validated(
     root: &Path,
     exact_path: Option<&str>,
     keep: impl Fn(&str) -> bool,
-    mut visit: impl FnMut(&Entry) -> Result<()>,
+    mut visit: impl FnMut(EntryRef<'_>) -> Result<()>,
 ) -> Result<()> {
-    visit_borrowed_rows(root, exact_path, |path, oid| {
-        if keep(path.as_str()) {
-            visit(&super::entry_from_validated_parts(path, oid))?;
+    visit_borrowed_rows(root, exact_path, |entry| {
+        if keep(entry.path.as_str()) {
+            visit(entry)?;
         }
         Ok(())
     })
@@ -886,17 +886,17 @@ pub(crate) fn visit_lock_rows_validated(
 pub(super) fn visit_borrowed_rows<E: From<LockError>>(
     root: &Path,
     exact_path: Option<&str>,
-    mut visit: impl FnMut(GatPathRef<'_>, Oid) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(EntryRef<'_>) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let lock = read_files(&list_shard_files(root)?)?;
     if let Some((path, oid)) = exact_path.and_then(|exact| lock.find(exact)) {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_selected_shard_parse();
-        return visit(path, oid);
+        return visit(EntryRef { path, oid });
     }
     // An absent exact path may be a directory selection.
     for entry in lock.ordered_entries(None) {
-        visit(entry.path, *entry.oid)?;
+        visit(entry)?;
     }
     Ok(())
 }

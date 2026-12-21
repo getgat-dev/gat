@@ -436,28 +436,24 @@ impl MountJournal {
         let exact_source_path = selection.exact_scope_path();
         let mut rows = Vec::with_capacity(window_size);
         let mut windows = 0usize;
-        LockStore::visit_selected(
-            source.root(),
-            exact_source_path,
-            |path, oid| -> Result<()> {
-                let Some(relative) = selection.selected_relative(path) else {
-                    return Ok(());
-                };
-                rows.push(StagedRow {
-                    path: match relative {
-                        gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
-                        gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
-                    },
-                    oid,
-                });
-                if rows.len() == window_size {
-                    self.write_staged_window(windows, &rows)?;
-                    windows += 1;
-                    rows.clear();
-                }
-                Ok(())
-            },
-        )?;
+        LockStore::visit_selected(source.root(), exact_source_path, |entry| -> Result<()> {
+            let Some(relative) = selection.selected_relative(entry.path) else {
+                return Ok(());
+            };
+            rows.push(StagedRow {
+                path: match relative {
+                    gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
+                    gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
+                },
+                oid: entry.oid,
+            });
+            if rows.len() == window_size {
+                self.write_staged_window(windows, &rows)?;
+                windows += 1;
+                rows.clear();
+            }
+            Ok(())
+        })?;
         if !rows.is_empty() {
             self.write_staged_window(windows, &rows)?;
             windows += 1;
