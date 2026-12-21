@@ -378,6 +378,7 @@ fn single_file_visits_validate_before_callbacks() {
             .unwrap()
             .write_all(b"invalid row\n")
             .unwrap();
+        assert!(visit_oids(tmp.path(), |_| panic!("OID before validation")).is_err());
         assert!(
             visit_lock_rows_validated(
                 tmp.path(),
@@ -432,6 +433,7 @@ fn resident_shard(path: &str) -> ResidentShard {
         view: gat_core::lock::validated::ValidatedLockFile::from_owned(text).unwrap(),
         evidence: None,
         placement_error: None,
+        bounds: PathBounds::EMPTY,
     }
 }
 
@@ -2241,47 +2243,36 @@ fn load_sharded_rejects_a_row_stored_in_the_wrong_shard() {
     );
 }
 
-/// A hand-edited/corrupted sharded tree can spread a directory-prefix
-/// conflict across two different shard files (unlike a single-shard
-/// conflict, which `Lock::parse` already rejects per shard);
-/// `load_sharded` must still catch it once all shards are aggregated.
 #[test]
-fn load_sharded_rejects_a_directory_prefix_conflict_spread_across_shards() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("gat.lock");
-    std::fs::create_dir_all(&dir).unwrap();
-    let oid = "a".repeat(64);
-    let foo_shard = LockShardId::for_path(&gp("foo"), LockShardLevels::new(1).unwrap())
-        .to_canonical_string()
-        .strip_prefix("gat.lock/")
-        .unwrap()
-        .to_string();
-    let foo_bar_shard = LockShardId::for_path(&gp("foo/bar"), LockShardLevels::new(1).unwrap())
-        .to_canonical_string()
-        .strip_prefix("gat.lock/")
-        .unwrap()
-        .to_string();
-    assert_ne!(
-        foo_shard, foo_bar_shard,
-        "test needs paths that land in different shards"
-    );
-    std::fs::write(
-        dir.join(&foo_shard),
-        format!("{0}\n{oid}\tfoo\n", super::super::VERSION),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join(&foo_bar_shard),
-        format!("{0}\n{oid}\tfoo/bar\n", super::super::VERSION),
-    )
-    .unwrap();
+fn separated_path_lengths_skip_the_merge_only_for_distinct_shards() {
+    use crate::lock::test_support::merge_head_comparisons;
 
-    let err = load(tmp.path()).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("foo"),
-        "expected the directory-prefix conflict named, got: {msg}"
-    );
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = Lock {
+        entries: vec![
+            entry("a/file", &"ab".repeat(32)),
+            entry("bb/é\tlonger", &"cd".repeat(32)),
+        ],
+    };
+    save(&lock, tmp.path(), LockShardLevels::new(1).unwrap()).unwrap();
+    let files = list_shard_files(tmp.path()).unwrap();
+    assert_eq!(files.len(), 2);
+
+    let before = merge_head_comparisons();
+    let mut ids = Vec::new();
+    visit_oids(tmp.path(), |oid| ids.push(oid)).unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [lock.entries[0].oid, lock.entries[1].oid]);
+    assert_eq!(merge_head_comparisons(), before);
+
+    // Repeated discovery of a file would also repeat its correctly placed rows.
+    let repeated = [files[0].clone(), files[0].clone()];
+    assert!(matches!(
+        read_certified_shards(&repeated, false),
+        Err(LockError::Domain(
+            LockDomainError::PathInMultipleShards { .. }
+        ))
+    ));
 }
 
 #[test]

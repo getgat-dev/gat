@@ -621,11 +621,45 @@ pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvi
     })
 }
 
+/// A file can be a directory prefix only if it is no longer than some
+/// parent directory. Both lengths refer to decoded paths, in bytes.
+struct PathBounds {
+    shortest_file: usize,
+    longest_parent: usize,
+}
+
+impl PathBounds {
+    const EMPTY: Self = Self {
+        shortest_file: usize::MAX,
+        longest_parent: 0,
+    };
+
+    fn include(&mut self, other: &Self) {
+        self.shortest_file = self.shortest_file.min(other.shortest_file);
+        self.longest_parent = self.longest_parent.max(other.longest_parent);
+    }
+
+    fn disjoint(&self) -> bool {
+        self.shortest_file > self.longest_parent
+    }
+
+    fn observe(&mut self, path: &str) {
+        // Once the bounds overlap, additional paths cannot separate them.
+        if self.disjoint() {
+            self.include(&Self {
+                shortest_file: path.len(),
+                longest_parent: path.rfind('/').unwrap_or(0),
+            });
+        }
+    }
+}
+
 /// Own coherent input until validation and consumption have both completed.
 struct ResidentShard {
     view: gat_core::lock::validated::ValidatedLockFile<'static>,
     evidence: Option<ShardEvidence>,
     placement_error: Option<gat_core::lock::LockError>,
+    bounds: PathBounds,
 }
 
 fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<ResidentShard>> {
@@ -651,8 +685,30 @@ fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec
             super::test_support::record_full_lock_evidence_shard_read();
         }
     }
+    if shards.len() > 1 && can_skip_merge(files, &shards) {
+        return Ok(shards);
+    }
     certify_resident_shards(&mut shards)?;
     Ok(shards)
+}
+
+fn can_skip_merge(files: &[ShardFile], shards: &[ResidentShard]) -> bool {
+    // At a uniform depth a correctly placed path can occur in only one
+    // shard, provided the sorted IDs are distinct.
+    if !files
+        .is_sorted_by(|a, b| a.shard_id.levels() == b.shard_id.levels() && a.shard_id < b.shard_id)
+    {
+        return false;
+    }
+    let mut bounds = PathBounds::EMPTY;
+    for shard in shards {
+        // A duplicate must still outrank a misplaced row.
+        if shard.placement_error.is_some() {
+            return false;
+        }
+        bounds.include(&shard.bounds);
+    }
+    bounds.disjoint()
 }
 
 fn decode_resident_shard(
@@ -667,16 +723,20 @@ fn decode_resident_shard(
     });
     let view = gat_core::lock::validated::ValidatedLockFile::from_owned(observation.value)
         .map_err(|err| corrupt_shard(&file.full_path, LockError::from(err)))?;
+    let mut bounds = PathBounds::EMPTY;
     let placement_error = if file.shard_id.is_flat() {
         None
     } else {
-        view.rows()
-            .find_map(|(path, _)| check_shard_placement(file.shard_id, path.as_str()).err())
+        view.rows().find_map(|(path, _)| {
+            bounds.observe(path.as_str());
+            check_shard_placement(file.shard_id, path.as_str()).err()
+        })
     };
     Ok(ResidentShard {
         view,
         evidence,
         placement_error,
+        bounds,
     })
 }
 
