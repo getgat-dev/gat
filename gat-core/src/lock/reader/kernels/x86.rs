@@ -13,27 +13,16 @@ use std::arch::x86_64::{
     _mm256_storeu_si256, _mm256_sub_epi8,
 };
 use std::borrow::Cow;
+use std::ops::Range;
 
-/// # Safety
-///
-/// The running CPU must support AVX2.
-#[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn decode_avx2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: AVX2 support, the only obligation of `row_avx2`, is this
-    // function's own precondition and holds for every row it decodes.
-    ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_avx2(hash, path) })
+pub(super) fn decode_avx2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+    ValidatedLockFile::decode_with(source, |hash, path| row_avx2(hash, path))
 }
 
-/// # Safety
-///
-/// The running CPU must support SSE2.
-#[allow(unsafe_code)]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn decode_sse2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: SSE2 support, the only obligation of `row_sse2`, is this
-    // function's own precondition and holds for every row it decodes.
-    ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_sse2(hash, path) })
+pub(super) fn decode_sse2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+    ValidatedLockFile::decode_with(source, |hash, path| row_sse2(hash, path))
 }
 
 // After wrapping subtraction, only 0..=9 and 0..=5 are valid in the
@@ -58,49 +47,49 @@ fn hex32(x: __m256i) -> (__m256i, __m256i) {
     (nibbles, invalid)
 }
 
-/// # Safety
-///
-/// The running CPU must support AVX2.
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn row_avx2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
-    // SAFETY: the two loads cover exactly the 64-byte digest, the store
-    // covers the 32-byte OID, and each path load reads one complete array.
-    unsafe {
-        let (n0, bad0) = hex32(_mm256_loadu_si256(hash.as_ptr().cast()));
-        let (n1, bad1) = hex32(_mm256_loadu_si256(hash.as_ptr().add(32).cast()));
-        if _mm256_movemask_epi8(_mm256_or_si256(bad0, bad1)) != 0 {
-            return None;
-        }
-        // Adjacent nibbles become 16*high + low. Values cannot saturate.
-        let weights = _mm256_set1_epi16(0x0110);
-        let packed = _mm256_packus_epi16(
-            _mm256_maddubs_epi16(n0, weights),
-            _mm256_maddubs_epi16(n1, weights),
-        );
-        // packus is lane-local. Restore groups [0, 2, 1, 3].
-        let packed = _mm256_permute4x64_epi64::<0xD8>(packed);
-        let mut oid = [0; 32];
-        _mm256_storeu_si256(oid.as_mut_ptr().cast(), packed);
-        scan(oid, path, |block: &[u8; 32]| {
-            let x = _mm256_loadu_si256(block.as_ptr().cast());
-            let slash = _mm256_set1_epi8(b'/' as i8);
-            let mask = |v| _mm256_movemask_epi8(v).cast_unsigned();
-            Masks {
-                controls: mask(_mm256_cmpeq_epi8(
-                    _mm256_min_epu8(x, _mm256_set1_epi8(31)),
-                    x,
-                )),
-                backslashes: mask(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'\\' as i8))),
-                slashes: mask(_mm256_cmpeq_epi8(x, slash)),
-                dots_or_slashes: mask(_mm256_cmpeq_epi8(
-                    _mm256_or_si256(x, _mm256_set1_epi8(1)),
-                    slash,
-                )),
-            }
-        })
+pub(super) fn row_avx2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
+    let load = |bytes: &[u8; 32]| {
+        // SAFETY: the unaligned load covers exactly one 32-byte array.
+        unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) }
+    };
+    let (blocks, _) = hash.as_chunks::<32>();
+    let (n0, bad0) = hex32(load(&blocks[0]));
+    let (n1, bad1) = hex32(load(&blocks[1]));
+    if _mm256_movemask_epi8(_mm256_or_si256(bad0, bad1)) != 0 {
+        return None;
     }
+    // Adjacent nibbles become 16*high + low. Values cannot saturate.
+    let weights = _mm256_set1_epi16(0x0110);
+    let packed = _mm256_packus_epi16(
+        _mm256_maddubs_epi16(n0, weights),
+        _mm256_maddubs_epi16(n1, weights),
+    );
+    // packus is lane-local. Restore groups [0, 2, 1, 3].
+    let packed = _mm256_permute4x64_epi64::<0xD8>(packed);
+    let mut oid = [0; 32];
+    // SAFETY: the unaligned store covers the 32-byte OID exactly.
+    unsafe { _mm256_storeu_si256(oid.as_mut_ptr().cast(), packed) };
+
+    scan(oid, path, |block| {
+        let x = load(block);
+        let slash = _mm256_set1_epi8(b'/' as i8);
+        let mask = |v| _mm256_movemask_epi8(v).cast_unsigned();
+        Masks {
+            controls: mask(_mm256_cmpeq_epi8(
+                _mm256_min_epu8(x, _mm256_set1_epi8(31)),
+                x,
+            )),
+            backslashes: mask(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'\\' as i8))),
+            slashes: mask(_mm256_cmpeq_epi8(x, slash)),
+            dots_or_slashes: mask(_mm256_cmpeq_epi8(
+                _mm256_or_si256(x, _mm256_set1_epi8(1)),
+                slash,
+            )),
+        }
+    })
 }
 
 #[inline]
@@ -122,39 +111,42 @@ fn hex16(x: __m128i) -> (__m128i, __m128i) {
     (pairs, invalid)
 }
 
-/// # Safety
-///
-/// The running CPU must support SSE2.
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn row_sse2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
-    // SAFETY: the four loads cover exactly the 64-byte digest, the two stores
-    // cover the 32-byte OID, and each path load reads one complete array.
-    unsafe {
-        let (p0, bad0) = hex16(_mm_loadu_si128(hash.as_ptr().cast()));
-        let (p1, bad1) = hex16(_mm_loadu_si128(hash.as_ptr().add(16).cast()));
-        let (p2, bad2) = hex16(_mm_loadu_si128(hash.as_ptr().add(32).cast()));
-        let (p3, bad3) = hex16(_mm_loadu_si128(hash.as_ptr().add(48).cast()));
-        let invalid = _mm_or_si128(_mm_or_si128(bad0, bad1), _mm_or_si128(bad2, bad3));
-        if _mm_movemask_epi8(invalid) != 0 {
-            return None;
-        }
-        let mut oid = [0; 32];
-        _mm_storeu_si128(oid.as_mut_ptr().cast(), _mm_packus_epi16(p0, p1));
-        _mm_storeu_si128(oid.as_mut_ptr().add(16).cast(), _mm_packus_epi16(p2, p3));
-        scan(oid, path, |block: &[u8; 16]| {
-            let x = _mm_loadu_si128(block.as_ptr().cast());
-            let slash = _mm_set1_epi8(b'/' as i8);
-            let mask = |v| _mm_movemask_epi8(v).cast_unsigned();
-            Masks {
-                controls: mask(_mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x)),
-                backslashes: mask(_mm_cmpeq_epi8(x, _mm_set1_epi8(b'\\' as i8))),
-                slashes: mask(_mm_cmpeq_epi8(x, slash)),
-                dots_or_slashes: mask(_mm_cmpeq_epi8(_mm_or_si128(x, _mm_set1_epi8(1)), slash)),
-            }
-        })
+pub(super) fn row_sse2(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
+    let load = |bytes: &[u8; 16]| {
+        // SAFETY: the unaligned load covers exactly one 16-byte array.
+        unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+    };
+    let (blocks, _) = hash.as_chunks::<16>();
+    let (p0, bad0) = hex16(load(&blocks[0]));
+    let (p1, bad1) = hex16(load(&blocks[1]));
+    let (p2, bad2) = hex16(load(&blocks[2]));
+    let (p3, bad3) = hex16(load(&blocks[3]));
+    let invalid = _mm_or_si128(_mm_or_si128(bad0, bad1), _mm_or_si128(bad2, bad3));
+    if _mm_movemask_epi8(invalid) != 0 {
+        return None;
     }
+    let mut oid = [0; 32];
+    let (halves, _) = oid.as_chunks_mut::<16>();
+    // SAFETY: each unaligned store covers a distinct 16-byte half of the OID.
+    unsafe {
+        _mm_storeu_si128(halves[0].as_mut_ptr().cast(), _mm_packus_epi16(p0, p1));
+        _mm_storeu_si128(halves[1].as_mut_ptr().cast(), _mm_packus_epi16(p2, p3));
+    }
+
+    scan(oid, path, |block| {
+        let x = load(block);
+        let slash = _mm_set1_epi8(b'/' as i8);
+        let mask = |v| _mm_movemask_epi8(v).cast_unsigned();
+        Masks {
+            controls: mask(_mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(31)), x)),
+            backslashes: mask(_mm_cmpeq_epi8(x, _mm_set1_epi8(b'\\' as i8))),
+            slashes: mask(_mm_cmpeq_epi8(x, slash)),
+            dots_or_slashes: mask(_mm_cmpeq_epi8(_mm_or_si128(x, _mm_set1_epi8(1)), slash)),
+        }
+    })
 }
 
 struct Masks {
@@ -163,6 +155,39 @@ struct Masks {
     slashes: u32,
     // ASCII '.' and '/' differ only in the low bit.
     dots_or_slashes: u32,
+}
+
+// Only a separator immediately after the field start, a slash or a dot
+// needs a closer look. Inspect at most three preceding bytes, including
+// across block boundaries, so names like "clip.../" stay on the fast path.
+#[inline]
+fn valid_component_ends(path: &[u8], offset: usize, mut ends: u32) -> bool {
+    while ends != 0 {
+        let end = offset + ends.trailing_zeros() as usize;
+        // Removing at most two dots leaves a nonempty name for both
+        // "..." and "clip.", but empties "." and "..".
+        let head = match &path[..end] {
+            [prefix @ .., b'.', b'.'] | [prefix @ .., b'.'] => prefix,
+            prefix => prefix,
+        };
+        if head.is_empty() || head.ends_with(b"/") {
+            return false;
+        }
+        ends &= ends - 1;
+    }
+    true
+}
+
+// Keep only the first and last escape markers, regardless of the path length.
+#[inline]
+fn include_escapes(specials: &mut Range<usize>, offset: usize, escapes: u32) {
+    if escapes == 0 {
+        return;
+    }
+    if Range::is_empty(specials) {
+        specials.start = offset + escapes.trailing_zeros() as usize;
+    }
+    specials.end = offset + (u32::BITS - escapes.leading_zeros()) as usize;
 }
 
 // Inline into the feature-enabled caller so classification stays in the loop.
@@ -175,8 +200,8 @@ fn scan<const N: usize>(
 ) -> Option<RowScan> {
     let mut rest = path;
     let mut carry = 1;
-    let mut suspect = 0;
-    let mut escapes = 0;
+    let mut components_valid = true;
+    let mut specials = 0..0;
     loop {
         let mut padded;
         let block = if let Some(block) = rest.first_chunk::<N>() {
@@ -190,33 +215,37 @@ fn scan<const N: usize>(
         };
         let masks = classify(block);
 
-        // Every empty, "." or ".." component ends at a slash or terminator
-        // immediately after the field start, a slash or a dot. Carry that
-        // predecessor across blocks. A name ending in a dot also triggers
-        // the full validator, which can accept it.
+        // Carry the last lane into the next block. Treat the field start
+        // as a virtual slash and the first control as a separator.
         let follows = (masks.dots_or_slashes << 1) | carry;
-        let check = follows & (masks.slashes | masks.controls);
+        let candidates = follows & (masks.slashes | masks.controls);
+        let offset = path.len() - rest.len();
+        if candidates | masks.backslashes != 0 {
+            // Include the first control but ignore all later lanes. With
+            // no controls the wrapping subtraction selects every lane.
+            let through = masks.controls ^ masks.controls.wrapping_sub(1);
+            components_valid &= valid_component_ends(path, offset, candidates & through);
+            include_escapes(&mut specials, offset, masks.backslashes & through);
+        }
         if masks.controls != 0 {
-            let at = path.len() - rest.len() + masks.controls.trailing_zeros() as usize;
+            let at = offset + masks.controls.trailing_zeros() as usize;
             let end = match path.get(at)? {
                 b'\n' => at,
                 b'\r' if path.get(at + 1) == Some(&b'\n') => at + 1,
-                // This raw control already forces decoding, regardless of earlier
-                // backslashes. Still find the LF before reporting a path error.
-                _ => return tail(oid, path, at, None),
+                // Still find the LF before reporting a raw control. Preserve
+                // any earlier backslash as the first special byte.
+                _ => {
+                    let first = (!specials.is_empty()).then_some(specials.start);
+                    return tail(oid, path, at, first);
+                }
             };
-            // Include the terminator in the boundary check, but ignore all
-            // lanes from subsequent rows.
-            let through = masks.controls ^ (masks.controls - 1);
             return Some(RowScan {
                 oid,
                 end,
-                has_special: (escapes | (masks.backslashes & through)) != 0,
-                components_valid: (suspect | (check & through)) == 0,
+                specials,
+                components_valid,
             });
         }
-        suspect |= check;
-        escapes |= masks.backslashes;
         carry = masks.dots_or_slashes >> (N - 1);
         rest = rest.get(N..)?;
     }

@@ -426,6 +426,15 @@ fn validated_visits_consume_the_certified_generation_once() {
     }
 }
 
+fn resident_shard(path: &str) -> ResidentShard {
+    let text = format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32));
+    ResidentShard {
+        view: gat_core::lock::validated::ValidatedLockFile::from_owned(text).unwrap(),
+        evidence: None,
+        placement_error: None,
+    }
+}
+
 #[test]
 fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
     let paths = [
@@ -451,18 +460,7 @@ fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
                             || y.strip_prefix(x).is_some_and(|s| s.starts_with('/'))
                     })
                 });
-                let mut shards =
-                    selected
-                        .into_iter()
-                        .map(|path| ResidentShard {
-                            view: gat_core::lock::validated::ValidatedLockFile::from_owned(
-                                format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32)),
-                            )
-                            .unwrap(),
-                            evidence: None,
-                            placement_error: None,
-                        })
-                        .collect::<Vec<_>>();
+                let mut shards = selected.map(resident_shard);
                 assert_eq!(
                     certify_resident_shards(&mut shards).is_err(),
                     invalid,
@@ -471,6 +469,104 @@ fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
             }
         }
     }
+}
+
+#[test]
+fn merged_duplicates_outrank_placement_and_earlier_prefix_conflicts() {
+    let misplaced = |path: &str| ResidentShard {
+        placement_error: Some(
+            LockDomainError::MisplacedShardRow {
+                path: path.to_owned(),
+                actual: "gat.lock/00.tsv".into(),
+                expected: "gat.lock/01.tsv".into(),
+            }
+            .into(),
+        ),
+        ..resident_shard(path)
+    };
+
+    // The duplicate may be the first conflicting descendant itself or
+    // come later in the merge. Shard order differs from path order.
+    for duplicate in ["a", "a/b", "z"] {
+        let mut shards = [
+            misplaced("z"),
+            resident_shard("a/b"),
+            resident_shard("a"),
+            resident_shard("a-"),
+            resident_shard(duplicate),
+        ];
+        assert!(matches!(
+            certify_resident_shards(&mut shards),
+            Err(LockError::Domain(LockDomainError::PathInMultipleShards { path }))
+                if path == duplicate
+        ));
+    }
+
+    let mut shards = [misplaced("z"), misplaced("a/b"), resident_shard("a")];
+    assert!(matches!(
+        certify_resident_shards(&mut shards),
+        Err(LockError::Domain(LockDomainError::MisplacedShardRow { path, .. })) if path == "z"
+    ));
+
+    let mut shards = ["z", "z/b", "a/b", "a-", "a"].map(resident_shard);
+    assert!(matches!(
+        certify_resident_shards(&mut shards),
+        Err(LockError::Domain(LockDomainError::DirectoryPrefixConflict { ancestor, descendant }))
+            if ancestor == "a" && descendant == "a/b"
+    ));
+}
+
+#[test]
+fn merged_paths_follow_row_order_across_empty_and_exhausted_shards() {
+    let shards: &[&[(&str, u8)]] = &[
+        &[("b", 1), ("d", 2)],
+        &[],
+        &[("a", 3), ("b", 4)],
+        &[("c", 5)],
+    ];
+    let rows = || {
+        shards.iter().map(|shard| {
+            shard.iter().map(|&(name, tag)| {
+                (
+                    GatPathRef::parse_canonical(name).unwrap(),
+                    Oid::from_bytes([tag; 32]),
+                )
+            })
+        })
+    };
+    // Both "b" rows survive the merge in shard order, with their own OIDs.
+    let expected = [
+        ("a", 3, 2),
+        ("b", 1, 0),
+        ("b", 4, 2),
+        ("c", 5, 3),
+        ("d", 2, 0),
+    ];
+    let actual = merged_rows(rows())
+        .map(|(path, oid, owner)| (path.as_str(), oid.as_bytes()[0], owner))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    let paths = merged_paths(rows()).map(GatPathRef::as_str);
+    assert!(paths.eq(expected.map(|(path, _, _)| path)));
+}
+
+#[test]
+fn duplicate_search_after_a_prefix_conflict_uses_one_merge() {
+    use crate::lock::test_support::merge_head_comparisons;
+
+    // The final two rows duplicate a decoded path after two earlier conflicts.
+    let mut shards = ["z", "a", "a/b", "a-", r"z/\x09", r"z/\x09"].map(resident_shard);
+    let before = merge_head_comparisons();
+    let rows = merged_paths(shards.iter().map(|shard| shard.view.rows())).count();
+    let one_merge = merge_head_comparisons() - before;
+    assert_eq!(rows, shards.len());
+
+    let before = merge_head_comparisons();
+    assert!(matches!(
+        certify_resident_shards(&mut shards),
+        Err(LockError::Domain(LockDomainError::PathInMultipleShards { path })) if path == "z/\t"
+    ));
+    assert!(merge_head_comparisons() - before <= one_merge);
 }
 
 #[test]

@@ -9,7 +9,9 @@ use super::{
     Entry, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
     PersistenceError,
 };
+use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::OrderedEntries;
+use gat_core::oid::Oid;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -311,9 +313,7 @@ impl EvidenceRows<'_> {
     }
 
     /// Borrow the certified rows represented by the publication or observation.
-    pub(crate) fn rows(
-        &self,
-    ) -> impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid)> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (GatPathRef<'_>, Oid)> {
         let (flat, sorted, validated) = match self {
             EvidenceRows::Flat(entries) => (Some(entries), &[][..], None),
             EvidenceRows::Shard(entries) => (None, entries.as_slice(), None),
@@ -680,132 +680,108 @@ fn decode_resident_shard(
     })
 }
 
-/// Merge borrowed rows, retaining only one pending head per shard. This merge
-/// can be repeated for emission without reading or decoding source bytes again.
-pub(crate) fn merged_rows<'a>(
-    rows: impl Iterator<
-        Item = impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'a>, gat_core::oid::Oid)>,
-    >,
-) -> impl Iterator<
-    Item = (
-        gat_core::lexical_path::GatPathRef<'a>,
-        gat_core::oid::Oid,
-        usize,
-    ),
-> {
-    let mut cursors: Vec<_> = rows.collect();
-    let mut heap = BinaryHeap::new();
-    for (owner, cursor) in cursors.iter_mut().enumerate() {
-        if let Some((path, oid)) = cursor.next() {
-            heap.push(Reverse(MergeHead {
-                path,
-                shard_idx: owner,
-                oid,
-            }));
-        }
-    }
+/// Merge sorted shard rows, keeping one pending head per nonempty shard.
+/// The returned shard index identifies the input cursor that supplied the row.
+pub(crate) fn merged_rows<'a, T>(
+    rows: impl Iterator<Item = impl Iterator<Item = (GatPathRef<'a>, T)>>,
+) -> impl Iterator<Item = (GatPathRef<'a>, T, usize)> {
+    let mut cursors: Vec<_> = rows
+        .enumerate()
+        .map(|(shard_idx, cursor)| {
+            cursor.map(move |(path, value)| {
+                Reverse(MergeHead {
+                    path,
+                    shard_idx,
+                    value,
+                })
+            })
+        })
+        .collect();
+    let mut heap: BinaryHeap<_> = cursors.iter_mut().filter_map(Iterator::next).collect();
     std::iter::from_fn(move || {
         let mut head = heap.peek_mut()?;
-        let path = head.0.path;
-        let oid = head.0.oid;
-        let owner = head.0.shard_idx;
-        if let Some((next, oid)) = cursors[owner].next() {
-            // Replace the minimum in place: one heap repair instead of pop+push.
-            *head = Reverse(MergeHead {
-                path: next,
-                shard_idx: owner,
-                oid,
-            });
-        } else {
-            std::collections::binary_heap::PeekMut::pop(head);
-        }
-        Some((path, oid, owner))
+        // Replacing the minimum in place needs only one heap repair.
+        let Reverse(row) = match cursors[head.0.shard_idx].next() {
+            Some(next) => std::mem::replace(&mut *head, next),
+            None => std::collections::binary_heap::PeekMut::pop(head),
+        };
+        Some((row.path, row.value, row.shard_idx))
     })
 }
 
+/// Path-only consumers can leave the digest out of every heap entry.
+pub(crate) fn merged_paths<'a>(
+    rows: impl Iterator<Item = impl Iterator<Item = (GatPathRef<'a>, Oid)>>,
+) -> impl Iterator<Item = GatPathRef<'a>> {
+    let paths = rows.map(|cursor| cursor.map(|(path, _)| (path, ())));
+    merged_rows(paths).map(|(path, (), _)| path)
+}
+
 fn certify_resident_shards(shards: &mut [ResidentShard]) -> Result<()> {
-    if let [shard] = shards {
-        // The view has already certified all single-file invariants.
-        return shard
-            .placement_error
-            .take()
-            .map_or(Ok(()), |error| Err(error.into()));
+    // Results are in shard order even when workers finish out of order.
+    // Only a duplicate across files outranks the first placement error.
+    let placement = shards
+        .iter_mut()
+        .find_map(|shard| shard.placement_error.take())
+        .map_or(Ok(()), |error| Err(error.into()));
+    if shards.len() < 2 {
+        // Each view already certified its own rows.
+        return placement;
     }
-    let mut previous: Option<&str> = None;
-    let mut stack: Vec<&str> = Vec::new();
-    let mut prefix_error = None;
-    for (path, _, _) in merged_rows(shards.iter().map(|shard| shard.view.rows())) {
-        let path = path.as_str();
-        if let Some(previous) = previous {
-            if previous == path {
-                return Err(LockDomainError::PathInMultipleShards {
-                    path: path.to_owned(),
+
+    let mut paths =
+        merged_paths(shards.iter().map(|shard| shard.view.rows())).map(GatPathRef::as_str);
+    let order = super::validate_sorted_paths(paths.by_ref()).map_err(LockError::from);
+    match order {
+        Err(LockError::Domain(LockDomainError::DuplicatePath { path, .. })) => {
+            return Err(LockDomainError::PathInMultipleShards { path }.into());
+        }
+        Err(LockError::Domain(LockDomainError::DirectoryPrefixConflict {
+            ref descendant, ..
+        })) => {
+            // Resume at the first conflict. Its descendant may itself
+            // be duplicated by the very next row.
+            let mut previous = descendant.as_str();
+            for path in paths {
+                if previous == path {
+                    return Err(LockDomainError::PathInMultipleShards {
+                        path: path.to_owned(),
+                    }
+                    .into());
                 }
-                .into());
-            }
-            let lcp = previous
-                .bytes()
-                .zip(path.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while stack.last().is_some_and(|s| s.len() > lcp) {
-                stack.pop();
-            }
-            if let Some(&ancestor) = stack.last()
-                && path.as_bytes().get(ancestor.len()) == Some(&b'/')
-                && prefix_error.is_none()
-            {
-                prefix_error = Some(LockDomainError::DirectoryPrefixConflict {
-                    ancestor: ancestor.to_owned(),
-                    descendant: path.to_owned(),
-                });
+                previous = path;
             }
         }
-        stack.push(path);
-        previous = Some(path);
+        _ => {}
     }
-    // Preserve duplicate > placement > directory-conflict precedence. Placement
-    // was computed in the workers; only selecting a stored error is serial.
-    for shard in shards {
-        if let Some(error) = shard.placement_error.take() {
-            return Err(error.into());
-        }
-    }
-    if let Some(error) = prefix_error {
-        return Err(error.into());
-    }
-    Ok(())
+    placement.and(order)
 }
 
-/// One shard's pending head row in the k-way merge below, ordered by
-/// `path` first (then `shard_idx` as an arbitrary but deterministic
-/// tiebreak) so a [`std::collections::BinaryHeap`] of these can select
-/// the next row across every shard in `O(log shards)` instead of a
-/// linear scan over every shard's head each time.
-struct MergeHead<P> {
-    path: P,
-    oid: gat_core::oid::Oid,
+/// The path and shard index determine the merge order independently of the
+/// value. A shard can have only one pending row.
+struct MergeHead<'a, T> {
+    path: GatPathRef<'a>,
     shard_idx: usize,
+    value: T,
 }
 
-impl<P: AsRef<str>> PartialEq for MergeHead<P> {
+impl<T> PartialEq for MergeHead<'_, T> {
     fn eq(&self, other: &Self) -> bool {
-        self.path.as_ref() == other.path.as_ref() && self.shard_idx == other.shard_idx
+        self.path == other.path && self.shard_idx == other.shard_idx
     }
 }
-impl<P: AsRef<str>> Eq for MergeHead<P> {}
-impl<P: AsRef<str>> PartialOrd for MergeHead<P> {
+impl<T> Eq for MergeHead<'_, T> {}
+impl<T> PartialOrd for MergeHead<'_, T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
-impl<P: AsRef<str>> Ord for MergeHead<P> {
+impl<T> Ord for MergeHead<'_, T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_merge_head_comparison();
         self.path
-            .as_ref()
-            .cmp(other.path.as_ref())
+            .cmp(&other.path)
             .then_with(|| self.shard_idx.cmp(&other.shard_idx))
     }
 }
@@ -827,7 +803,7 @@ pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core:
 
 /// Order-independent consumers can walk certified shards directly, without
 /// a second heap merge or allocating any owned paths.
-pub(super) fn visit_oids(root: &Path, mut visit: impl FnMut(gat_core::oid::Oid)) -> Result<()> {
+pub(super) fn visit_oids(root: &Path, mut visit: impl FnMut(Oid)) -> Result<()> {
     for shard in read_certified_shards(&list_shard_files(root)?, false)? {
         for (_, oid) in shard.view.rows() {
             visit(oid);
@@ -855,10 +831,7 @@ pub(crate) fn visit_lock_rows_validated(
 pub(super) fn visit_borrowed_rows<E: From<LockError>>(
     root: &Path,
     exact_path: Option<&str>,
-    mut visit: impl FnMut(
-        gat_core::lexical_path::GatPathRef<'_>,
-        gat_core::oid::Oid,
-    ) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(GatPathRef<'_>, Oid) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let resident = read_certified_shards(&list_shard_files(root)?, false)?;
     if let Some((path, oid)) =
@@ -1137,9 +1110,10 @@ pub(crate) fn save_for_shape_with_publication<'lock>(
 fn load_sharded(dir: &Path) -> Result<Lock> {
     let files = discover_shard_files(dir)?;
     let shards = read_certified_shards(&files, false).map_err(preserve_missing_shard_error)?;
-    // Release each source/arena as its required owned output is materialized,
-    // rather than retaining every source alongside the complete owned lock.
-    let mut entries = Vec::new();
+    // The views already know their row counts. Reserve once and release each
+    // source and escape arena as its rows are materialized.
+    let total_rows = shards.iter().map(|shard| shard.view.rows().len()).sum();
+    let mut entries = Vec::with_capacity(total_rows);
     for shard in shards {
         entries.extend(
             shard
