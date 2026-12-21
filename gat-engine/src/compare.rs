@@ -24,8 +24,8 @@
 
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
-use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{Entry, LockShardId, LockShardLevels};
+use gat_core::lexical_path::GatPath;
+use gat_core::lock::{Entry, EntryRef, LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
@@ -180,38 +180,30 @@ impl Unchanged {
 
 /// Git rows borrow from a certified blob. SQLite rows and materialized
 /// shards already own their paths, which can move straight into the output.
-enum RowPath<'a> {
-    Borrowed(GatPathRef<'a>),
-    Owned(GatPath),
+enum MergeRow<'a> {
+    Borrowed(EntryRef<'a>),
+    Owned(Entry),
 }
 
-impl RowPath<'_> {
-    fn as_str(&self) -> &str {
+impl MergeRow<'_> {
+    fn as_borrowed(&self) -> EntryRef<'_> {
         match self {
-            Self::Borrowed(path) => path.as_str(),
-            Self::Owned(path) => path.as_str(),
+            Self::Borrowed(entry) => *entry,
+            Self::Owned(entry) => entry.as_borrowed(),
         }
     }
 
-    fn into_owned(self) -> GatPath {
+    fn into_owned(self) -> Entry {
         match self {
-            Self::Borrowed(path) => path.to_owned(),
-            Self::Owned(path) => path,
+            Self::Borrowed(entry) => entry.into(),
+            Self::Owned(entry) => entry,
         }
     }
-}
-
-struct MergeRow<'a> {
-    path: RowPath<'a>,
-    oid: Oid,
 }
 
 impl From<Entry> for MergeRow<'_> {
     fn from(entry: Entry) -> Self {
-        Self {
-            path: RowPath::Owned(entry.path),
-            oid: entry.oid,
-        }
+        Self::Owned(entry)
     }
 }
 
@@ -221,12 +213,9 @@ impl From<DesiredRow> for MergeRow<'_> {
     }
 }
 
-impl<'a> From<(GatPathRef<'a>, Oid)> for MergeRow<'a> {
-    fn from((path, oid): (GatPathRef<'a>, Oid)) -> Self {
-        Self {
-            path: RowPath::Borrowed(path),
-            oid,
-        }
+impl<'a> From<EntryRef<'a>> for MergeRow<'a> {
+    fn from(entry: EntryRef<'a>) -> Self {
+        Self::Borrowed(entry)
     }
 }
 
@@ -242,31 +231,32 @@ fn merge_ordered<'l, 'r>(
     let mut l = left()?;
     let mut r = right()?;
     while let Some(pair) = take_ordered(&mut l, &mut r, |from, to| {
-        from.path.as_str().cmp(to.path.as_str())
+        from.as_borrowed().path.cmp(&to.as_borrowed().path)
     }) {
         match pair {
             OrderedPair::Left(from) => {
                 out.push(ChangedRow {
-                    path: from.path.into_owned(),
+                    path: from.into_owned().path,
                     change: RowChange::Removed,
                 });
                 l = left()?;
             }
             OrderedPair::Right(to) => {
+                let to = to.into_owned();
                 out.push(ChangedRow {
-                    path: to.path.into_owned(),
+                    path: to.path,
                     change: RowChange::Added { oid: to.oid },
                 });
                 r = right()?;
             }
             OrderedPair::Both(from, to) => {
-                let same = to.oid == from.oid;
+                let oid = to.as_borrowed().oid;
+                let same = oid == from.as_borrowed().oid;
                 if !same || unchanged.keeps() {
-                    let oid = to.oid;
                     out.push(ChangedRow {
-                        path: match from.path {
-                            RowPath::Owned(path) => path,
-                            RowPath::Borrowed(_) => to.path.into_owned(),
+                        path: match from {
+                            MergeRow::Owned(entry) => entry.path,
+                            MergeRow::Borrowed(_) => to.into_owned().path,
                         },
                         change: if same {
                             RowChange::Unchanged { oid }
@@ -388,12 +378,9 @@ fn stream_shards(
         OrderedPair::Right(r) => to.with_shard_rows(r, selection, |right| {
             merge_ordered(|| Ok(None), entry_source(right), unchanged, out)
         }),
-        OrderedPair::Both(l, r)
-            if selection.scope_path().is_some() || !from.shard_levels().is_flat() =>
-        {
-            // Release the left blob and validation index before opening the
-            // right. Scoped rows or one shard stay bounded without retaining
-            // two full backing blobs for a potentially tiny selection.
+        OrderedPair::Both(l, r) if selection.scope_path().is_some() => {
+            // A narrow selection can be much smaller than its backing
+            // blob. Retain just the matches while opening the right side.
             let left = from.shard_rows_selected(l, selection)?;
             to.with_shard_rows(r, selection, |right| {
                 merge_ordered(entry_source(left), entry_source(right), unchanged, out)
@@ -423,10 +410,10 @@ fn compare_snapshots(
             {
                 if unchanged.keeps() {
                     from.with_shard_rows(left, selection, |rows| {
-                        for (path, oid) in rows {
+                        for entry in rows {
                             out.push(ChangedRow {
-                                path: path.to_owned(),
-                                change: RowChange::Unchanged { oid },
+                                path: entry.path.to_owned(),
+                                change: RowChange::Unchanged { oid: entry.oid },
                             });
                         }
                         Ok::<_, CompareError>(())
@@ -988,7 +975,10 @@ mod tests {
         for owned_left in [true, false] {
             let owned = entry(path.as_str(), "original");
             let allocation = owned.path.as_str().as_ptr();
-            let borrowed = (path.as_borrowed(), oid("changed"));
+            let borrowed = EntryRef {
+                path: path.as_borrowed(),
+                oid: oid("changed"),
+            };
             let mut out = Vec::new();
             if owned_left {
                 merge_ordered(
@@ -1066,6 +1056,45 @@ mod tests {
             vec![ChangedRow {
                 path: gp("a"),
                 change: RowChange::Added { oid: oid("1") }
+            }]
+        );
+    }
+
+    #[test]
+    fn a_changed_shard_only_materializes_the_paths_reported_by_diff() {
+        use gat_core::lock::{Lock, test_probes};
+
+        let tmp = crate::test_harness::test_repo();
+        let layout = layout(tmp.path());
+        let stage = |token| {
+            let lock = Lock {
+                entries: vec![
+                    // Both numbered paths belong to 00.tsv.
+                    entry("file-0000344.bin", token),
+                    entry("file-0000388.bin", "unchanged"),
+                    entry("outside.bin", "other shard"),
+                ],
+            };
+            gat_io::lock_test_support::write_lock_externally(
+                &layout,
+                &lock,
+                LockShardLevels::new(1).unwrap(),
+            )
+            .unwrap();
+            crate::test_harness::git(tmp.path(), &["add", "-A"]);
+            LockSnapshot::staged(&layout).unwrap()
+        };
+        let left = stage("before");
+        let right = stage("after");
+        assert_eq!(left.shards().len(), 2);
+        let before = test_probes::owned_entries();
+        let rows = compare_snapshots(&left, &right, &Selection::root(), Unchanged::Drop).unwrap();
+        assert_eq!(test_probes::owned_entries() - before, 1);
+        assert_eq!(
+            rows,
+            [ChangedRow {
+                path: gp("file-0000344.bin"),
+                change: RowChange::Modified { oid: oid("after") }
             }]
         );
     }
