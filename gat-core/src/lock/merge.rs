@@ -74,7 +74,7 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
 }
 
 /// Merge validated single-file stages. A missing stage represents the empty
-/// map. Only paths retained in the result or a conflict need to be copied.
+/// map. Only the result and conflict report need individually owned paths.
 pub fn merge_validated_files(
     ancestor: Option<ValidatedLockFile<'_>>,
     ours: Option<ValidatedLockFile<'_>>,

@@ -8,8 +8,8 @@ use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use rayon::prelude::*;
 
-/// A fully validated logical lock. The input text stays alive while callers
-/// borrow paths. No iteration or lookup reads the filesystem again.
+/// A fully validated logical lock. Callers borrow paths from the retained
+/// file views. Iteration and lookup never read the filesystem again.
 #[derive(Debug, Default)]
 pub struct ValidatedLock {
     pub(super) files: Vec<ValidatedLockFile<'static>>,
@@ -55,7 +55,7 @@ impl ValidatedLock {
     }
 
     /// Group copies of the same object together, in path order within each
-    /// group. Only recovery needs this secondary index.
+    /// group. Recovery and repair build this index only when needed.
     #[must_use]
     pub fn copies_by_oid(&self, selection: Option<&Selection>) -> Vec<EntryRef<'_>> {
         let mut copies = Vec::new();

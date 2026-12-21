@@ -322,8 +322,9 @@ pub struct MaintenanceService<'repo> {
     repo: &'repo Repository,
 }
 
-/// Read-only state for a single inspection. Lock and Git findings use the
-/// same validated generation. Repairs and cleanup always read afresh.
+/// Read-only state for a single inspection. Each call to [`Self::lock`]
+/// records the generation for subsequent Git checks. Repairs and cleanup
+/// always read afresh.
 pub struct RepositoryInspection<'repo> {
     repo: &'repo Repository,
     // A failed validation is a finding too. Git must not silently retry

@@ -2,8 +2,8 @@
 //! the same decoder and cross-file validation as a full repository read.
 
 use super::{
-    EvidenceRows, FullShardEvidence, LockError, LockShardId, ResidentShard, Result, ShardEvidence,
-    ShardFile, certify_shards, corrupt_shard, decode_resident_shard, list_shard_files,
+    EvidenceRows, FullShardEvidence, LockShardId, ResidentShard, Result, ShardEvidence, ShardFile,
+    certify_shards, decode_resident_shard, list_shard_files, read_shard_bytes,
 };
 use crate::file_state::StatProof;
 use crate::lock::{ShardContentIdentity, ShardIdentityResolution, identity};
@@ -60,11 +60,7 @@ fn observe(
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
 ) -> Result<Option<Change>> {
     let path = &file.full_path;
-    let resolution = identity::resolve_shard_identity(path, prior, || {
-        #[cfg(any(test, feature = "test-support"))]
-        identity::race_test_hooks::fire_before_read(path);
-        std::fs::read(path).map_err(|source| LockError::io("reading", path, source))
-    })?;
+    let resolution = identity::resolve_shard_identity(path, prior, || read_shard_bytes(path))?;
     let ShardIdentityResolution::Coherent {
         identity,
         proof,
@@ -76,13 +72,12 @@ fn observe(
     if prior.is_some_and(|(previous, _)| previous == identity) {
         return Ok(Some(Change::StatOnly(file.shard_id, proof)));
     }
-    let text = String::from_utf8(bytes).map_err(|err| corrupt_shard(path, err.utf8_error()))?;
     let evidence = ShardEvidence {
         shard_id: file.shard_id,
         identity,
         proof,
     };
-    decode_resident_shard(file, text, evidence)
+    decode_resident_shard(file, bytes, evidence)
         .map(Change::Content)
         .map(Some)
 }
