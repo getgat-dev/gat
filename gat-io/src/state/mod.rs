@@ -92,7 +92,7 @@ use crate::sql::{
     for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
 };
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
+use gat_core::lock::{CanonicalDesiredIdentity, Entry, EntryRef, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::cell::RefCell;
@@ -430,7 +430,7 @@ impl std::fmt::Debug for MaterializedRow {
 fn decode_row_raw(path: String, oid: &[u8], proof: Option<&[u8]>) -> Result<MaterializedRow> {
     let path = decode_path(path, "materialized-state row")?;
     Ok(MaterializedRow {
-        oid: decode_oid(oid, &path, "materialized-state row")?,
+        oid: decode_oid(oid, path.as_borrowed(), "materialized-state row")?,
         path,
         proof: proof.and_then(decode_stat_proof),
     })
@@ -452,10 +452,27 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
 /// Ordered shard queries encounter consecutive rows with the same spelling.
 /// Cache only the last certified ID, and revalidate every spelling change.
 #[derive(Default)]
-struct ShardIdDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
+struct ShardRowDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
 
-impl ShardIdDecoder {
-    fn decode(&mut self, raw: &str) -> Result<LockShardId> {
+impl ShardRowDecoder {
+    /// Both ordered comparisons and touched-shard publication select
+    /// the shard ID, canonical path and desired object ID, in that order.
+    fn decode<'a>(&mut self, row: &'a rusqlite::Row<'_>) -> Result<(LockShardId, EntryRef<'a>)> {
+        let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
+        let path = text_column(row, 1).state_context("reading desired-state row")?;
+        let raw = shard_value
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)
+            .state_context("reading desired-state row")?
+            .ok_or_else(|| StateStoreError::InvalidRow {
+                detail: format!("desired-state row {path:?} has no desired_shard_id"),
+            })?;
+        let id = self.decode_id(raw)?;
+        let oid = blob_column(row, 2).state_context("reading desired-state row")?;
+        Ok((id, decode_desired_row_raw(path, oid)?))
+    }
+
+    fn decode_id(&mut self, raw: &str) -> Result<LockShardId> {
         if let Some((previous, id)) = &self.0
             && previous.as_bytes() == raw.as_bytes()
         {
@@ -492,13 +509,14 @@ fn invalid_path(
     }
 }
 
-fn decode_oid(bytes: &[u8], path: &GatPath, context: &str) -> Result<Oid> {
+fn decode_oid(bytes: &[u8], path: GatPathRef<'_>, context: &str) -> Result<Oid> {
     bytes
         .try_into()
         .map(Oid::from_bytes)
         .map_err(|_| StateStoreError::InvalidRow {
             detail: format!(
-                "{context} {path:?}: invalid oid length {} (expected 32 bytes)",
+                "{context} {:?}: invalid oid length {} (expected 32 bytes)",
+                path.as_str(),
                 bytes.len()
             ),
         })
@@ -554,16 +572,16 @@ fn decode_materialized_row(row: &rusqlite::Row<'_>) -> Result<MaterializedRow> {
     decode_row_raw(path, oid, proof)
 }
 
-fn decode_desired_row(row: &rusqlite::Row<'_>) -> Result<DesiredRow> {
-    let path = row.get(0).state_context("reading desired-state row")?;
+fn decode_desired_row<'a>(row: &'a rusqlite::Row<'_>) -> Result<EntryRef<'a>> {
+    let path = text_column(row, 0).state_context("reading desired-state row")?;
     let oid = blob_column(row, 1).state_context("reading desired-state row")?;
     decode_desired_row_raw(path, oid)
 }
 
-fn decode_desired_row_raw(path: String, oid: &[u8]) -> Result<DesiredRow> {
-    let path = decode_path(path, "desired-state row")?;
-    Ok(DesiredRow {
-        oid: decode_oid(oid, &path, "desired-state row")?,
+fn decode_desired_row_raw<'a>(path: &'a str, oid: &[u8]) -> Result<EntryRef<'a>> {
+    let path = decode_path_ref(path, "desired-state row")?;
+    Ok(EntryRef {
+        oid: decode_oid(oid, path, "desired-state row")?,
         path,
     })
 }
@@ -596,28 +614,6 @@ fn load_materialized_rows<P: rusqlite::Params>(
         entries.push(decode_materialized_row(row)?);
     }
     Ok(entries)
-}
-
-/// One decoded desired-state row: a canonical path and a native [`Oid`].
-/// [`Self::into_entry`] moves both fields into the lock interchange type
-/// without allocating or converting the OID to hexadecimal text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesiredRow {
-    pub path: GatPath,
-    pub oid: Oid,
-}
-
-impl DesiredRow {
-    /// Converts to the [`Entry`] interchange form, only where one is
-    /// actually needed (e.g. writing `gat.lock`, comparing against
-    /// another `Entry`-shaped source).
-    #[must_use]
-    pub fn into_entry(self) -> Entry {
-        Entry {
-            path: self.path,
-            oid: self.oid,
-        }
-    }
 }
 
 /// One explicit desired-state write transaction, used by sharded `gat rm` and
@@ -1539,7 +1535,7 @@ mod tests {
                     |mut rows| -> Result<Vec<Entry>> {
                         let mut collected = Vec::new();
                         while let Some(row) = rows.next()? {
-                            collected.push(row.into_entry());
+                            collected.push(row);
                         }
                         Ok(collected)
                     },

@@ -80,8 +80,10 @@ fn add_fields(
 
 fn desired_paths(repo: &Repository) -> Vec<GatPath> {
     let mut paths = Vec::new();
-    repo.visit_current_desired_entries(&Selection::root(), |entry| paths.push(entry.path))
-        .unwrap();
+    repo.visit_current_desired_entries(&Selection::root(), |entry| {
+        paths.push(entry.into_owned().path);
+    })
+    .unwrap();
     paths
 }
 

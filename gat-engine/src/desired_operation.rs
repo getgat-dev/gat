@@ -287,7 +287,7 @@ mod tests {
         desired_op
             .desired_view()
             .visit_entries(&gat_core::selection::Selection::default(), |row| {
-                seen.push(row.path.to_string());
+                seen.push(row.as_borrowed().path.to_string());
                 Ok::<(), crate::RepositoryStateError>(())
             })
             .unwrap();

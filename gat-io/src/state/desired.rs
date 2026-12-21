@@ -4,9 +4,9 @@ use super::repository::PreparedMaterialization;
 use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
-    StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw, decode_shard_id,
-    descendant_range, for_sql_chunks, params_from_iter, sql_chunk_size,
-    sql_chunk_size_with_shared_binds, sql_placeholders,
+    StateResultExt, StateStore, StateStoreError, StoredShard, decode_shard_id, descendant_range,
+    for_sql_chunks, params_from_iter, sql_chunk_size, sql_chunk_size_with_shared_binds,
+    sql_placeholders,
 };
 use crate::lock::{
     LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
@@ -134,10 +134,9 @@ impl DesiredStateWrite<'_> {
         let priors = self.shard_identities(&touched).map_err(E::from)?;
         let SparseShardPublish { published, removed } =
             self.with_desired_rows(DesiredQuery::all(), |mut rows| {
-                LockStore::publish_flat_streaming(layout, || match rows.next() {
-                    Ok(Some(row)) => Ok(Some(row.into_entry())),
-                    Ok(None) => Ok(None),
-                    Err(source) => Err(LockError::RowSource(Box::new(source))),
+                LockStore::publish_flat_streaming(layout, || {
+                    rows.next()
+                        .map_err(|source| LockError::RowSource(Box::new(source)))
                 })
                 .map_err(E::from)
             })?;
@@ -730,21 +729,10 @@ fn desired_rows_by_shard_ids_inner(
                 bufs.iter().map(CanonicalShardIdBuf::as_str),
             ))
             .state_context("querying desired-shard rows")?;
-        let mut decoder = super::ShardIdDecoder::default();
+        let mut decoder = super::ShardRowDecoder::default();
         while let Some(row) = rows.next().state_context("reading desired-shard row")? {
-            let raw = row
-                .get_ref(0)
-                .state_context("reading desired-shard row")?
-                .as_str()
-                .map_err(rusqlite::Error::from)
-                .state_context("reading desired-shard row")?;
-            let shard_id = decoder.decode(raw)?;
-            let path: String = row.get(1).state_context("reading desired-shard row")?;
-            let oid = super::blob_column(row, 2).state_context("reading desired-shard row")?;
-            rows_by_shard
-                .entry(shard_id)
-                .or_default()
-                .push(decode_row_raw(path, oid, None)?.into_entry());
+            let (id, entry) = decoder.decode(row)?;
+            rows_by_shard.entry(id).or_default().push(entry.into());
         }
     }
     Ok(rows_by_shard)

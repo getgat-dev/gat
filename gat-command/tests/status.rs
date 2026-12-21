@@ -42,7 +42,7 @@ fn run_ls_files(
             selection: Some(selection),
         },
         progress,
-        |entry| paths.push(entry.path),
+        |entry| paths.push(entry.into_owned().path),
     )?;
     Ok(paths)
 }

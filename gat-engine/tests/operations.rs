@@ -67,7 +67,7 @@ fn desired_operation_exposes_one_coherent_view_and_finishes_into_its_operation()
     desired
         .desired_view()
         .visit_entries(&Selection::root(), |entry| {
-            seen.push(entry.path);
+            seen.push(entry.into_owned().path);
             Ok::<(), RepositoryStateError>(())
         })
         .expect("visit desired entries");
@@ -91,8 +91,10 @@ fn repository_revision_and_desired_view_reject_stale_state() {
         .expect("unchanged revision remains valid");
 
     let mut seen = Vec::new();
-    repo.visit_current_desired_entries(&Selection::root(), |entry| seen.push(entry.path))
-        .expect("visit current desired state");
+    repo.visit_current_desired_entries(&Selection::root(), |entry| {
+        seen.push(entry.into_owned().path);
+    })
+    .expect("visit current desired state");
     assert_eq!(seen, vec![GatPath::parse_canonical("first.bin").unwrap()]);
 
     repo.publish_lock_fixture(&lock_with("second.bin", '2'))

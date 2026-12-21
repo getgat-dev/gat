@@ -136,7 +136,6 @@ mod history;
 mod initialization;
 mod invocation;
 mod limits;
-mod lock_entry;
 mod maintenance;
 mod merge_driver;
 mod mount;
@@ -190,7 +189,6 @@ pub use limits::{
     ExecutionLimits, LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteLimits, SyncLimits,
     TransferLimits,
 };
-pub use lock_entry::LockEntry;
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
     DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,

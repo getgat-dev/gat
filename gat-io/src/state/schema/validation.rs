@@ -2,7 +2,7 @@
 //! opens of the current schema only read the recovery checkpoint.
 
 use super::{Connection, GITIGNORE_METADATA, RecoveryCheckpoint, Result, SHARED_METADATA, Schema};
-use crate::state::{ShardIdDecoder, StateResultExt, StateStoreError, decode_shard_id};
+use crate::state::{ShardRowDecoder, StateResultExt, StateStoreError, decode_shard_id};
 use gat_core::lexical_path::GatPathRef;
 use rusqlite::types::ValueRef;
 
@@ -120,7 +120,7 @@ fn validate_paths(conn: &Connection) -> Result<()> {
         "SELECT path, desired_shard_id, desired_oid, materialized_oid, materialized_proof FROM state",
     )?;
     let mut rows = statement.query([])?;
-    let mut decoder = ShardIdDecoder::default();
+    let mut decoder = ShardRowDecoder::default();
     while let Some(row) = rows.next()? {
         let path = row
             .get_ref(0)?
@@ -132,7 +132,7 @@ fn validate_paths(conn: &Connection) -> Result<()> {
             .as_str_or_null()
             .map_err(|_| invalid("invalid desired shard ID"))?;
         if let Some(id) = shard {
-            decoder.decode(id)?;
+            decoder.decode_id(id)?;
         }
         if has_oid(row.get_ref(2)?)? != shard.is_some() {
             return Err(invalid("incomplete desired state"));

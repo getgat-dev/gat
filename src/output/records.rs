@@ -2,7 +2,7 @@
 //! validated domain values, never from presentation text.
 
 use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::Entry;
+use gat_core::lock::{Entry, LockEntry};
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -43,10 +43,10 @@ impl FileListing {
     }
 
     /// Record the next entry in repository order.
-    pub fn push(&mut self, entry: Entry) {
+    pub fn push(&mut self, entry: LockEntry<'_>) {
         match self {
-            Self::Report(paths) => paths.push(entry.path),
-            Self::Records { entries, .. } => entries.push(entry),
+            Self::Report(paths) => paths.push(|| entry.into_owned().path),
+            Self::Records { entries, .. } => entries.push(entry.into_owned()),
         }
     }
 }

@@ -3,10 +3,8 @@ use gat_core::oid::Oid;
 use rusqlite::types::ValueRef;
 use std::collections::HashMap;
 
-#[cfg(any(test, feature = "test-support"))]
-use super::Entry;
 use super::{
-    Connection, GatPath, Lock, MaterializedRow, Result, StatProof, StateMutation,
+    Connection, Entry, GatPath, Lock, MaterializedRow, Result, StatProof, StateMutation,
     StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
     encode_stat_proof, for_sql_chunks, load_materialized_rows, params_from_iter, sql_chunk_size,
     sql_placeholders,
@@ -59,7 +57,7 @@ pub(super) fn prior_identity(
         return Ok(None);
     };
     Ok(Some(FileIdentity {
-        oid: super::decode_oid(bytes, path, "materialized-state row")?,
+        oid: super::decode_oid(bytes, path.as_borrowed(), "materialized-state row")?,
         proof: super::optional_blob_column(row, 3)
             .state_context("reading materialized proof")?
             .and_then(super::decode_stat_proof),
@@ -316,7 +314,7 @@ impl StateStore {
             |row| {
                 #[cfg(any(test, feature = "test-support"))]
                 super::test_support::record_candidate_row_visited();
-                let desired = super::decode_desired_row(row)?;
+                let desired = Entry::from(super::decode_desired_row(row)?);
                 let prior = prior_identity(row, &desired.path)?;
                 candidates.insert(desired.path, ReuseCandidate { oid: desired.oid, prior });
                 Ok(())

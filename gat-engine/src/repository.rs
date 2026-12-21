@@ -547,7 +547,7 @@ impl Repository {
     pub fn visit_current_desired_entries(
         &self,
         selection: &gat_core::selection::Selection,
-        visit: impl FnMut(gat_core::lock::Entry),
+        visit: impl FnMut(gat_core::lock::LockEntry<'_>),
     ) -> Result<(), crate::RepositoryStateError> {
         crate::desired_view::visit_current_desired_entries(self, selection, visit)
     }

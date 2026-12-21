@@ -4,14 +4,15 @@ use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
+use gat_core::lock::LockEntry;
 use gat_core::name::{MountName, RemoteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, LockEntry, ObjectDemand, PublishError, PublishStatus,
-    RemoteCatalogError, RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
+    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
+    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
     UnknownRemoteOverrideError, UploadError, visit_transfer_entries,
 };
 use std::collections::{BTreeMap, HashSet};

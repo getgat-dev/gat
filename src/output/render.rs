@@ -197,7 +197,7 @@ mod tests {
                         scope,
                         listing: {
                             let mut paths = crate::output::ReportPaths::new(false);
-                            paths.push(GatPath::parse_canonical("data.bin").unwrap());
+                            paths.push(|| GatPath::parse_canonical("data.bin").unwrap());
                             crate::output::FileListing::Report(paths)
                         },
                     },

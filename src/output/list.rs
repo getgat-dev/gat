@@ -174,7 +174,7 @@ mod tests {
     fn full_output_reports_paths_omitted_during_compact_collection() {
         let mut paths = crate::output::ReportPaths::new(false);
         for index in 0..25 {
-            paths.push(GatPath::parse_canonical(&format!("{index}.bin")).unwrap());
+            paths.push(|| GatPath::parse_canonical(&format!("{index}.bin")).unwrap());
         }
         let text = crate::output::rendered(
             Stream::Stdout,

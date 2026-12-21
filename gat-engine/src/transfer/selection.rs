@@ -1,7 +1,6 @@
 //! Streaming object selection for current desired state and Git history.
 
 use super::RemoteCopy;
-use crate::LockEntry;
 use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
 use crate::path_policy::ResolvedRemote;
@@ -9,7 +8,7 @@ use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{EntryRef, LockError};
+use gat_core::lock::{EntryRef, LockEntry, LockError};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::collections::hash_map::Entry;
@@ -186,7 +185,7 @@ where
     if let Some(history) = history {
         visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
     } else {
-        current.visit_entries(selection, |entry| visit(entry.into()))?;
+        current.visit_entries(selection, visit)?;
         Ok(false)
     }
 }
@@ -401,7 +400,7 @@ mod tests {
         };
         let mut admitted = Vec::new();
         view.visit_entries::<crate::RepositoryStateError>(&scope, |object| {
-            let Some(destination) = route(object.path.as_borrowed()) else {
+            let Some(destination) = route(object.as_borrowed().path) else {
                 return Ok(());
             };
             let first = demand.admit::<crate::RepositoryStateError>(
@@ -409,8 +408,8 @@ mod tests {
                 destination,
                 |p| Ok(route(p)),
             )?;
-            if object.oid == oid(0) && first {
-                admitted.push(object.path);
+            if object.as_borrowed().oid == oid(0) && first {
+                admitted.push(object.into_owned().path);
             }
             assert!(demand.first.len() + demand.recent.len() <= window);
             Ok(())
@@ -448,7 +447,7 @@ mod tests {
         };
         let mut admitted = Vec::new();
         view.visit_entries::<crate::RepositoryStateError>(&scope, |object| {
-            let path = object.path.as_borrowed();
+            let path = object.as_borrowed().path;
             if demand.admit::<crate::RepositoryStateError>(
                 object.as_borrowed(),
                 route(path),
@@ -457,7 +456,7 @@ mod tests {
                     Ok(Some(route(previous)))
                 },
             )? {
-                admitted.push(object.path);
+                admitted.push(object.into_owned().path);
             }
             assert!(demand.first.len() + demand.recent.len() <= window);
             Ok(())

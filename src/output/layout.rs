@@ -93,10 +93,10 @@ impl ReportPaths {
         }
     }
 
-    /// Record the next path in report order.
-    pub fn push(&mut self, path: gat_core::lexical_path::GatPath) {
+    /// Count each path in report order. Take ownership only for visible rows.
+    pub fn push(&mut self, path: impl FnOnce() -> gat_core::lexical_path::GatPath) {
         if self.limit.is_none_or(|limit| self.total < limit) {
-            self.retained.push(path);
+            self.retained.push(path());
         }
         self.total += 1;
     }
@@ -185,10 +185,11 @@ mod tests {
         ] {
             let mut paths = ReportPaths::new(full);
             for index in 0..pushed {
-                paths.push(
+                paths.push(|| {
+                    assert!(index < retained);
                     gat_core::lexical_path::GatPath::parse_canonical(&format!("{index:02}.bin"))
-                        .unwrap(),
-                );
+                        .unwrap()
+                });
             }
             assert_eq!(paths.total(), pushed);
             assert_eq!(paths.retained().len(), retained);

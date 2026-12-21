@@ -11,7 +11,7 @@
 //! callback errors retain their original type.
 
 use crate::repository::Repository as Repo;
-use gat_core::lock::Entry;
+use gat_core::lock::LockEntry;
 use gat_core::selection::Selection;
 use gat_io::{DesiredQuery, StateStore, StateStoreError};
 
@@ -70,7 +70,7 @@ impl<'a> DesiredView<'a> {
     pub fn visit_entries<E>(
         &self,
         selection: &Selection,
-        mut visit: impl FnMut(Entry) -> std::result::Result<(), E>,
+        mut visit: impl FnMut(LockEntry<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E>
     where
         E: From<crate::RepositoryStateError>,
@@ -87,11 +87,8 @@ impl<'a> DesiredView<'a> {
         }
 
         self.store
-            .with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-                while let Some(row) = rows.next()? {
-                    visit(row.into_entry()).map_err(Bridge::Callback)?;
-                }
-                Ok(())
+            .with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
+                rows.try_for_each(|row| visit(row).map_err(Bridge::Callback))
             })
             .map_err(|error| match error {
                 Bridge::State(error) => E::from(crate::RepositoryStateError::read(error)),
@@ -105,7 +102,7 @@ impl<'a> DesiredView<'a> {
 pub(crate) fn visit_current_desired_entries(
     repo: &Repo,
     selection: &Selection,
-    mut visit: impl FnMut(Entry),
+    mut visit: impl FnMut(LockEntry<'_>),
 ) -> Result<(), crate::RepositoryStateError> {
     let mut store = StateStore::open(repo.layout()).map_err(crate::RepositoryStateError::open)?;
     crate::workspace::sync::refresh_desired_index(repo, &mut store)
@@ -143,7 +140,7 @@ mod tests {
         let mut seen = Vec::new();
         DesiredView::new(&store)
             .visit_entries(&Selection::default(), |row| {
-                seen.push(row.path);
+                seen.push(row.into_owned().path);
                 Ok::<(), crate::RepositoryStateError>(())
             })
             .unwrap();
