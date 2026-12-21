@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
-#[cfg(any(test, feature = "test-support"))]
-use gat_core::lock::Lock;
 use gat_core::lock::validated::ValidatedLockFile;
-use gat_core::lock::{Entry, EntryRef, LockShardId, LockShardLevels};
+#[cfg(any(test, feature = "test-support"))]
+use gat_core::lock::{Entry, Lock};
+use gat_core::lock::{EntryRef, LockShardId, LockShardLevels};
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 
@@ -321,62 +321,10 @@ impl LockSnapshot {
         LockSnapshotError::invalid(&self.root, &self.label, source)
     }
 
-    fn shard_rows_matching(
+    fn with_shard<R, E>(
         &self,
         shard: &SnapshotShard,
-        keep: impl FnMut(&str) -> bool,
-    ) -> Result<Vec<Entry>, LockSnapshotError> {
-        let mut kept = Vec::new();
-        self.extend_with_shard_rows(shard, keep, &mut kept)?;
-        Ok(kept)
-    }
-
-    fn extend_with_shard_rows(
-        &self,
-        shard: &SnapshotShard,
-        keep: impl FnMut(&str) -> bool,
-        out: &mut Vec<Entry>,
-    ) -> Result<(), LockSnapshotError> {
-        self.with_shard_rows_matching(shard, keep, |rows| {
-            out.extend(rows.map(Entry::from));
-            Ok(())
-        })
-    }
-
-    /// Returns selected rows in certified path order; malformed or unordered
-    /// shard contents are rejected before any rows are returned.
-    pub fn shard_rows_selected(
-        &self,
-        shard: &SnapshotShard,
-        selection: &Selection,
-    ) -> Result<Vec<Entry>, LockSnapshotError> {
-        self.shard_rows_matching(shard, |path| selection.matches_str(path))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn shard_entries(&self, shard: &SnapshotShard) -> Result<Vec<Entry>, LockSnapshotError> {
-        self.shard_rows_matching(shard, |_| true)
-    }
-
-    /// Certify the complete blob, then lend selected rows in path order.
-    /// Decoded paths may borrow either the blob or its escape storage.
-    pub fn with_shard_rows<R, E>(
-        &self,
-        shard: &SnapshotShard,
-        selection: &Selection,
-        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
-    ) -> Result<R, E>
-    where
-        E: From<LockSnapshotError>,
-    {
-        self.with_shard_rows_matching(shard, |path| selection.matches_str(path), body)
-    }
-
-    fn with_shard_rows_matching<R, E>(
-        &self,
-        shard: &SnapshotShard,
-        mut keep: impl FnMut(&str) -> bool,
-        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
+        body: impl FnOnce(ValidatedLockFile<'_>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<LockSnapshotError>,
@@ -400,19 +348,61 @@ impl LockSnapshot {
             ))
         })?;
         let view = ValidatedLockFile::parse(text).map_err(|error| E::from(self.invalid(error)))?;
-        body(&mut view.entries().filter(|entry| keep(entry.path.as_str())))
+        body(view)
     }
 
-    pub fn rows_sorted(&self, selection: &Selection) -> Result<Vec<Entry>, LockSnapshotError> {
-        let mut entries = Vec::new();
+    /// Certify the complete blob, then lend selected rows in path order.
+    pub fn with_shard_rows<R, E>(
+        &self,
+        shard: &SnapshotShard,
+        selection: &Selection,
+        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<LockSnapshotError>,
+    {
+        self.with_shard(shard, |file| {
+            let mut rows = file
+                .entries()
+                .filter(|entry| selection.matches_str(entry.path.as_str()));
+            body(&mut rows)
+        })
+    }
+
+    /// Retain selected rows in compact form when they must outlive the blob.
+    pub fn selected_shard(
+        &self,
+        shard: &SnapshotShard,
+        selection: &Selection,
+    ) -> Result<ValidatedLockFile<'static>, LockSnapshotError> {
+        self.with_shard(shard, |file| Ok(file.into_compact(Some(selection))))
+    }
+
+    /// Borrow selected rows in global path order across a change in layout.
+    pub fn with_ordered_rows<R, E>(
+        &self,
+        selection: &Selection,
+        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<LockSnapshotError>,
+    {
+        if let [shard] = self.shards.as_slice() {
+            return self.with_shard_rows(shard, selection, body);
+        }
+        let mut files = Vec::new();
         for shard in &self.shards {
-            self.extend_with_shard_rows(shard, |path| selection.matches_str(path), &mut entries)?;
+            let file = self.selected_shard(shard, selection)?;
+            if !file.is_empty() {
+                files.push(file);
+            }
         }
-        // Each shard is certified in path order; only a sharded lock interleaves.
-        if self.shards.len() > 1 {
-            entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        }
-        Ok(entries)
+        body(&mut crate::lock::merged_entries(&files, None))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shard_entries(&self, shard: &SnapshotShard) -> Result<Vec<Entry>, LockSnapshotError> {
+        self.with_shard(shard, |file| Ok(file.entries().map(Entry::from).collect()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -423,10 +413,7 @@ impl LockSnapshot {
         let Some(shard) = self.shard_for_path(path) else {
             return Ok(None);
         };
-        Ok(self
-            .shard_rows_matching(shard, |candidate| candidate == path.as_str())?
-            .into_iter()
-            .next())
+        self.with_shard(shard, |file| Ok(file.find(path.as_str()).map(Entry::from)))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -445,8 +432,10 @@ impl LockSnapshot {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn to_lock(&self) -> Result<Lock, LockSnapshotError> {
-        Ok(Lock {
-            entries: self.rows_sorted(&Selection::root())?,
+        self.with_ordered_rows(&Selection::root(), |entries| {
+            Ok(Lock {
+                entries: entries.map(Entry::from).collect(),
+            })
         })
     }
 }
@@ -702,51 +691,38 @@ mod ownership_tests {
     }
 
     #[test]
-    fn shard_rows_selected_returns_only_the_selection_matched_rows() {
-        let (_tmp, gix_repo) = snapshot_repo(
-            LockShardLevels::FLAT,
-            &["a.bin", "data/b.bin", "data/c.bin", "z.bin"],
-        );
-        let snapshot =
-            LockSnapshot::at_rev(&layout(&gix_repo), &GitRevisionSpec::from("HEAD")).unwrap();
-        let shard = snapshot.shards()[0].clone();
+    fn selected_and_streamed_shards_agree_after_one_parse() {
+        let paths = ["a.bin", "data/b.bin", "data/c.bin", "z.bin"];
         let selection = scoped_selection(Path::new("data"));
+        for (_tmp, root) in [
+            snapshot_repo(LockShardLevels::FLAT, &paths),
+            crlf_snapshot_repo(&paths),
+        ] {
+            let snapshot =
+                LockSnapshot::at_rev(&layout(&root), &GitRevisionSpec::from("HEAD")).unwrap();
+            let shard = &snapshot.shards()[0];
+            let parses = crate::lock::test_support::file_validation_parses;
+            let before = parses();
+            let selected = snapshot.selected_shard(shard, &selection).unwrap();
+            assert_eq!(parses() - before, 1);
+            let names = selected.entries().map(|entry| entry.path.as_str());
+            assert!(names.eq(["data/b.bin", "data/c.bin"]));
 
-        let selected = snapshot.shard_rows_selected(&shard, &selection).unwrap();
-        let mut selected_paths: Vec<&str> = selected.iter().map(|e| e.path.as_str()).collect();
-        selected_paths.sort_unstable();
-        assert_eq!(selected_paths, vec!["data/b.bin", "data/c.bin"]);
+            snapshot
+                .with_shard_rows(shard, &selection, |rows| {
+                    for expected in selected.entries() {
+                        assert_eq!(rows.next(), Some(expected));
+                    }
+                    assert!(rows.next().is_none());
+                    Ok::<_, LockSnapshotError>(())
+                })
+                .unwrap();
+            assert_eq!(parses() - before, 2);
 
-        // Equivalent to a full read filtered afterward -- this only
-        // changes when the filtering happens, never what survives it.
-        let mut full = snapshot.shard_entries(&shard).unwrap();
-        full.retain(|e| selection.matches(&e.path));
-        full.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(selected, full);
-    }
-
-    /// Selection consumes one complete certification of the source blob.
-    #[test]
-    fn scoped_flat_read_certifies_the_file_once() {
-        let (_tmp, gix_repo) = snapshot_repo(
-            LockShardLevels::FLAT,
-            &["a.bin", "data/b.bin", "data/c.bin", "z.bin"],
-        );
-        let snapshot =
-            LockSnapshot::at_rev(&layout(&gix_repo), &GitRevisionSpec::from("HEAD")).unwrap();
-        let shard = snapshot.shards()[0].clone();
-        let selection = scoped_selection(Path::new("data"));
-
-        let before = crate::lock::test_support::file_validation_parses();
-        let selected = snapshot.shard_rows_selected(&shard, &selection).unwrap();
-        assert_eq!(
-            crate::lock::test_support::file_validation_parses() - before,
-            1,
-            "a scoped read certifies the complete file exactly once"
-        );
-        let mut selected_paths: Vec<&str> = selected.iter().map(|e| e.path.as_str()).collect();
-        selected_paths.sort_unstable();
-        assert_eq!(selected_paths, vec!["data/b.bin", "data/c.bin"]);
+            let full = snapshot.shard_entries(shard).unwrap();
+            let expected = full.iter().filter(|entry| selection.matches(&entry.path));
+            assert!(selected.entries().eq(expected.map(Entry::as_borrowed)));
+        }
     }
 
     /// Exact-path lookups must resolve through hash placement, i.e. parse
@@ -977,45 +953,6 @@ mod ownership_tests {
             "data/b.bin"
         );
         assert_eq!(snapshot.entry_for_path(&gp("nope.bin")).unwrap(), None);
-    }
-
-    /// Scoped selection reads (`shard_rows_selected`) must return the
-    /// same rows against a CRLF-committed shard as against the LF one.
-    #[test]
-    fn scoped_read_parses_a_crlf_shard_correctly() {
-        let (_tmp, gix_repo) = crlf_snapshot_repo(&["a.bin", "data/b.bin", "data/c.bin", "z.bin"]);
-        let snapshot =
-            LockSnapshot::at_rev(&layout(&gix_repo), &GitRevisionSpec::from("HEAD")).unwrap();
-        let shard = snapshot.shards()[0].clone();
-        let selection = scoped_selection(Path::new("data"));
-
-        let selected = snapshot.shard_rows_selected(&shard, &selection).unwrap();
-        let mut selected_paths: Vec<&str> = selected.iter().map(|e| e.path.as_str()).collect();
-        selected_paths.sort_unstable();
-        assert_eq!(selected_paths, vec!["data/b.bin", "data/c.bin"]);
-    }
-
-    /// The streaming/merge-walk pull path (`with_shard_rows`) must
-    /// pull the same selected rows, in order, from a CRLF-committed shard
-    /// as from the LF one.
-    #[test]
-    fn streaming_pull_parses_a_crlf_shard_correctly() {
-        let (_tmp, gix_repo) = crlf_snapshot_repo(&["a.bin", "data/b.bin", "data/c.bin", "z.bin"]);
-        let snapshot =
-            LockSnapshot::at_rev(&layout(&gix_repo), &GitRevisionSpec::from("HEAD")).unwrap();
-        let shard = snapshot.shards()[0].clone();
-        let selection = scoped_selection(Path::new("data"));
-
-        let pulled = snapshot
-            .with_shard_rows(
-                &shard,
-                &selection,
-                |rows| -> std::result::Result<Vec<String>, LockSnapshotError> {
-                    Ok(rows.map(|entry| entry.path.as_str().to_owned()).collect())
-                },
-            )
-            .unwrap();
-        assert_eq!(pulled, vec!["data/b.bin", "data/c.bin"]);
     }
 
     #[test]

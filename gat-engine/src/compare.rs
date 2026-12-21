@@ -14,13 +14,11 @@
 //!   not need unchanged rows.
 //! - **Cross shape** (flat vs sharded, or different depths): a path's
 //!   shard on one side says nothing about its shard on the other, so this
-//!   falls back to one explicit full-logical comparison. That fallback is
-//!   deliberately kept out of the same-shape path so the ordinary case
-//!   pays nothing for it.
+//!   compares globally ordered streams. Each sharded input retains compact
+//!   selected paths and IDs for the merge. A single blob lends rows directly.
 //!
-//! Only the *output* is retained and sorted: `gat diff` keeps its `K`
-//! changed rows, `gat status` keeps the `N` rows it prints by definition.
-//! Neither duplicates its inputs to get there.
+//! Only output paths need owned entries. `gat diff` keeps its `K` changed
+//! rows and `gat status` keeps the `N` rows it prints.
 
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
@@ -178,8 +176,8 @@ impl Unchanged {
     }
 }
 
-/// Git rows borrow from a certified blob. SQLite rows and materialized
-/// shards already own their paths, which can move straight into the output.
+/// Git rows borrow from a certified view. SQLite rows can move their owned
+/// paths straight into the output.
 enum MergeRow<'a> {
     Borrowed(EntryRef<'a>),
     Owned(Entry),
@@ -381,9 +379,14 @@ fn stream_shards(
         OrderedPair::Both(l, r) if selection.scope_path().is_some() => {
             // A narrow selection can be much smaller than its backing
             // blob. Retain just the matches while opening the right side.
-            let left = from.shard_rows_selected(l, selection)?;
+            let left = from.selected_shard(l, selection)?;
             to.with_shard_rows(r, selection, |right| {
-                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
+                merge_ordered(
+                    entry_source(left.entries()),
+                    entry_source(right),
+                    unchanged,
+                    out,
+                )
             })
         }
         OrderedPair::Both(l, r) => from.with_shard_rows(l, selection, |left| {
@@ -428,16 +431,12 @@ fn compare_snapshots(
             out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         }
     } else {
-        // Cross-shape fallback (flat vs sharded, or different depths):
-        // hash placement gives no shard correspondence, so both sides are
-        // compared as one full logical state. Deliberately isolated here
-        // so same-shape comparisons above never pay for it.
-        merge_ordered(
-            entry_source(from.rows_sorted(selection)?),
-            entry_source(to.rows_sorted(selection)?),
-            unchanged,
-            &mut out,
-        )?;
+        // Hash placement cannot pair shards across different fan-out depths.
+        from.with_ordered_rows(selection, |left| {
+            to.with_ordered_rows(selection, |right| {
+                merge_ordered(entry_source(left), entry_source(right), unchanged, &mut out)
+            })
+        })?;
     }
     Ok(out)
 }
@@ -660,18 +659,17 @@ fn compare_snapshot_with_current(
         // Hash-based shard order does not preserve global path order.
         out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     } else {
-        // Shapes differ (or nothing is persisted yet): the persisted side
-        // is materialized as one ordered logical state -- the explicit
-        // fallback -- while the current side still streams from SQLite
-        // rather than being materialized alongside it.
-        let left_rows = from.rows_sorted(selection)?;
-        store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            merge_ordered(
-                entry_source(left_rows),
-                || Ok(rows.next()?.map(MergeRow::from)),
-                unchanged,
-                &mut out,
-            )
+        // A change in layout requires one global ordering. The current
+        // side still streams from the desired index.
+        from.with_ordered_rows(selection, |left| {
+            store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
+                merge_ordered(
+                    entry_source(left),
+                    || Ok(rows.next()?.map(MergeRow::from)),
+                    unchanged,
+                    &mut out,
+                )
+            })
         })?;
     }
     Ok(out)
@@ -1061,42 +1059,56 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_shard_only_materializes_the_paths_reported_by_diff() {
+    fn diff_only_materializes_reported_paths_across_lock_shapes() {
         use gat_core::lock::{Lock, test_probes};
 
         let tmp = crate::test_harness::test_repo();
         let layout = layout(tmp.path());
-        let stage = |token| {
+        let stage = |depth, token| {
             let lock = Lock {
                 entries: vec![
                     // Both numbered paths belong to 00.tsv.
                     entry("file-0000344.bin", token),
                     entry("file-0000388.bin", "unchanged"),
-                    entry("outside.bin", "other shard"),
+                    entry("outside\t.bin", "other shard"),
                 ],
             };
             gat_io::lock_test_support::write_lock_externally(
                 &layout,
                 &lock,
-                LockShardLevels::new(1).unwrap(),
+                LockShardLevels::new(depth).unwrap(),
             )
             .unwrap();
             crate::test_harness::git(tmp.path(), &["add", "-A"]);
             LockSnapshot::staged(&layout).unwrap()
         };
-        let left = stage("before");
-        let right = stage("after");
+        let flat = stage(0, "before");
+        let left = stage(1, "before");
+        let right = stage(1, "after");
         assert_eq!(left.shards().len(), 2);
-        let before = test_probes::owned_entries();
-        let rows = compare_snapshots(&left, &right, &Selection::root(), Unchanged::Drop).unwrap();
-        assert_eq!(test_probes::owned_entries() - before, 1);
-        assert_eq!(
-            rows,
-            [ChangedRow {
-                path: gp("file-0000344.bin"),
-                change: RowChange::Modified { oid: oid("after") }
-            }]
-        );
+        let diff = |from: &LockSnapshot, to: &LockSnapshot, selection: &Selection| {
+            let before = test_probes::owned_entries();
+            let rows = compare_snapshots(from, to, selection, Unchanged::Drop).unwrap();
+            assert_eq!(test_probes::owned_entries() - before, rows.len());
+            rows
+        };
+        let all = Selection::root();
+        let unchanged = scoped_selection(std::path::Path::new("file-0000388.bin"));
+        assert!(diff(&flat, &left, &all).is_empty());
+        assert!(diff(&left, &right, &unchanged).is_empty());
+        for (from, to, token) in [
+            (&left, &right, "after"),
+            (&flat, &right, "after"),
+            (&right, &flat, "before"),
+        ] {
+            assert_eq!(
+                diff(from, to, &all),
+                [ChangedRow {
+                    path: gp("file-0000344.bin"),
+                    change: RowChange::Modified { oid: oid(token) }
+                }]
+            );
+        }
     }
 
     #[test]

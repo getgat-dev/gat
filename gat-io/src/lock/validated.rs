@@ -24,12 +24,12 @@ impl ValidatedLock {
     /// Number of tracked paths, computed from the certified row counts.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.files.iter().map(|file| file.entries().len()).sum()
+        self.files.iter().map(ValidatedLockFile::len).sum()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.files.iter().all(|file| file.entries().len() == 0)
+        self.files.iter().all(ValidatedLockFile::is_empty)
     }
 
     /// Borrow every entry in storage order, with no global ordering guarantee.
@@ -43,14 +43,7 @@ impl ValidatedLock {
         &'a self,
         selection: Option<&'a Selection>,
     ) -> impl Iterator<Item = EntryRef<'a>> {
-        let rows = self.files.iter().map(move |file| {
-            file.entries()
-                .filter(move |entry| {
-                    selection.is_none_or(|scope| scope.matches_str(entry.path.as_str()))
-                })
-                .map(|entry| (entry.path, entry.oid))
-        });
-        merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
+        merged_entries(&self.files, selection)
     }
 
     /// Group copies of the same object together, in path order within each
@@ -88,4 +81,17 @@ impl ValidatedLock {
         }
         Lock { entries }
     }
+}
+
+/// Merge certified files in decoded path order. Live locks can filter while
+/// iterating. Git snapshots have already discarded the unselected rows.
+pub(crate) fn merged_entries<'a>(
+    files: &'a [ValidatedLockFile<'_>],
+    selection: Option<&'a Selection>,
+) -> impl Iterator<Item = EntryRef<'a>> {
+    let rows = files.iter().map(move |file| {
+        file.rows()
+            .filter(move |(path, _)| selection.is_none_or(|scope| scope.matches_str(path.as_str())))
+    });
+    merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
 }

@@ -301,7 +301,7 @@ impl EvidenceRows<'_> {
         match self {
             Self::Flat(entries) => entries.rows().count(),
             Self::Shard(entries) => entries.len(),
-            Self::Validated(view) => view.rows().len(),
+            Self::Validated(view) => view.len(),
         }
     }
 
