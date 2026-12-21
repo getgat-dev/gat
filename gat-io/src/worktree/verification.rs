@@ -2,14 +2,16 @@
 //! Metadata may preserve an identity, but publication always checks the
 //! digest of the bytes actually staged for the requested object.
 
+mod window;
+
 use super::{
     Access, Ancestry, Destination, WorktreeCheckout, WorktreeClient, WorktreeGuard,
     WorktreeMutationError, WorktreePathError, WorktreeSource, check_ancestors, confine_read,
     managed_link_matches, resolve_worktree_path,
 };
 use crate::cache::client::{CacheReuse, RecoveryHistory, ReuseChecks, VerificationGeneration};
-use crate::cache::object::{self, CacheProbe, CheckedIngest, LocalPublication, LocalPublications};
-use crate::cache::{CacheClient, CachePresence, CachePublication, CacheWriter, ObjectVerification};
+use crate::cache::object::{self, CacheProbe, CheckedIngest, LocalPublication};
+use crate::cache::{CacheClient, CachePresence, CacheWriter, ObjectVerification, StagingWindow};
 use crate::file_state::{
     CoherentObservation, StatCheck, StatProof, check_stat, coherent_observation,
     stat_proof_from_metadata,
@@ -98,6 +100,7 @@ pub struct WorktreeValidation<'a> {
     // enough for a separate OS mapping on every collect and drop.
     results: Vec<VerificationResult>,
     window: Option<CacheWindow>,
+    staging_limit: usize,
 }
 
 /// Keep receipts only when an earlier window might need those bytes.
@@ -193,6 +196,7 @@ impl<'a> WorktreeValidation<'a> {
             late: LatePublications::default(),
             results: Vec::new(),
             window: None,
+            staging_limit: StagingWindow::DEFAULT_LIMIT,
         }
     }
 
@@ -473,43 +477,6 @@ pub struct WorktreeBatch {
     pub state_error: Option<crate::StateStoreError>,
 }
 
-/// A retry can trust a stale stat as soon as the missing object reappears.
-/// Workers finalize shared objects, leaving only the rename for the
-/// coordinator once all contradictions in this window are durable.
-#[derive(Default)]
-struct WindowPublications {
-    objects: LocalPublications,
-    disproved: Vec<MaterializedRow>,
-}
-
-impl WindowPublications {
-    fn finish(
-        mut self,
-        root: &Path,
-        cache: &CacheClient,
-        mut files: Vec<Result<WorktreeFileStatus>>,
-    ) -> WorktreeBatch {
-        let state_error = if self.disproved.is_empty() {
-            None
-        } else {
-            let layout = crate::RepositoryLayout::at(root.to_path_buf());
-            super::DisprovedStats::commit(&layout, &self.disproved).err()
-        };
-        if state_error.is_none() {
-            self.objects
-                .publish_pending(|index, error| files[index] = Err(error.into()));
-        }
-        let receipts = self.objects.into_receipts();
-        cache.record_publications(&receipts);
-        let recovered = receipts.iter().map(CachePublication::oid).collect();
-        WorktreeBatch {
-            files,
-            recovered,
-            state_error,
-        }
-    }
-}
-
 /// Earlier reads prove individual files only while their stats still
 /// match. Preview publications can satisfy other paths for the same OID.
 pub(super) struct WindowProofs<'a> {
@@ -608,7 +575,7 @@ impl WorktreeValidation<'_> {
         let published = cache.published.borrow();
         let recovery = Recovery::new(
             source,
-            cache,
+            self,
             RecoveryMode::Preview,
             &checks,
             None,
@@ -689,7 +656,7 @@ impl WorktreeValidation<'_> {
         let published = cache.published.borrow();
         let recovery = Recovery::new(
             source,
-            cache,
+            self,
             mode,
             checks,
             proofs.preview,
@@ -719,46 +686,10 @@ impl WorktreeValidation<'_> {
             prefetch()
         });
 
-        let mut publications = WindowPublications::default();
-        let mut matches = cache.matches.borrow_mut();
-        let mut retained =
-            (mode == RecoveryMode::PrepareCheckout).then(|| cache.worktree_proofs.borrow_mut());
-        let files = self
-            .results
-            .drain(..)
-            .enumerate()
-            .map(|(index, result)| {
-                let (mut status, mut read) = result?;
-                // Only revisit a proven sibling if the worker with the
-                // staging claim failed. No worker waits for that file's I/O.
-                if let CheckedRead::Alternate(oid) = read
-                    && recovery.needs_source(&oid)
-                {
-                    (status, read) = verify(index)?;
-                }
-                if let CheckedRead::Observed(read) = read {
-                    if let Some(proofs) = &mut retained {
-                        checks[index].remember(proofs, &source.root, &read);
-                    }
-                    publications.objects.push(index, read.publication);
-                }
-                if mode == RecoveryMode::Publish
-                    && status.kind() == WorktreeStatusKind::Matches
-                    && let WorktreeCheck::Desired { entry, .. } = checks[index]
-                {
-                    matches.insert(&entry.oid);
-                }
-                if mode != RecoveryMode::Preview
-                    && let Some(row) = status.disproved_stat(checks[index])
-                {
-                    publications.disproved.push(row);
-                }
-                Ok(status)
-            })
-            .collect();
+        let completed = recovery.resolve(cache, mode, &mut self.results, verify);
         let objects = recovery.objects.into_inner();
         drop(published);
-        let mut batch = publications.finish(&source.root, cache, files);
+        let mut batch = completed.record(cache);
         self.late.published(&batch.recovered);
         if let Some(checkpoint) = &mut self.checkpoint {
             for oid in &batch.recovered {
@@ -775,7 +706,7 @@ impl WorktreeValidation<'_> {
                 );
                 if mode != RecoveryMode::Preview {
                     stage.record(oid, &mut rejected);
-                } else if stage == Stage::Recovered {
+                } else if stage.attempt == Attempt::Recovered {
                     batch.recovered.insert(oid);
                 }
             }
@@ -788,14 +719,7 @@ impl WorktreeValidation<'_> {
     }
 }
 
-type VerificationResult = Result<(WorktreeFileStatus, CheckedRead)>;
-
-enum CheckedRead {
-    Skipped,
-    Observed(FileRead),
-    /// Another worker is already staging this proven content.
-    Alternate(Oid),
-}
+type VerificationResult = Result<(WorktreeFileStatus, Option<CandidateRead>)>;
 
 /// Siblings can share evidence of absence or a stat-only match for this
 /// window. Opening a file or publishing one always checks ancestry afresh.
@@ -938,7 +862,7 @@ impl<'a> WorktreeCheck<'a> {
         let prior = self.prior();
         let previous = prior.map(MaterializedRow::oid).filter(|oid| *oid != target);
         let desired = matches!(self, Self::Desired { .. });
-        let mut observed_file = CheckedRead::Skipped;
+        let mut observed_file = None;
         let mut evidence = FileEvidence::None;
         let mut destination = Destination::Vacant;
         let inspected = siblings.inspect(&recovery.source.root, path, self, || {
@@ -1008,31 +932,41 @@ impl<'a> WorktreeCheck<'a> {
                         FileMatch::Desired(_) if policy.accepts_match(desired) => Kind::Matches,
                         known => {
                             let read = if desired {
-                                let Some(read) = recovery.verify(&file, target, known, policy)?
-                                else {
+                                recovery.verify(&file, target, known, policy)?
+                            } else {
+                                CandidateRead::Read(file.hash()?)
+                            };
+                            let kind = match &read {
+                                CandidateRead::Read(file) => {
+                                    destination = Destination::Regular(file.proof);
+                                    // A warm regular file stands alone. Publication also
+                                    // proves the exact bytes stored for this object.
+                                    let warm = prior.is_some()
+                                        && previous.is_none()
+                                        && policy.accepts_match(desired);
+                                    let matched = if desired && !warm && file.publication.is_none()
+                                    {
+                                        Kind::MatchesPendingCache
+                                    } else {
+                                        Kind::Matches
+                                    };
+                                    classify(file.oid, matched)
+                                }
+                                CandidateRead::Alternate(Some(proof)) => {
+                                    // A completed hash may already contradict the
+                                    // previous identity, even when staging must wait.
+                                    destination = Destination::Regular(*proof);
+                                    Kind::MatchesPendingCache
+                                }
+                                CandidateRead::Alternate(None) => {
                                     let status = WorktreeFileStatus::new(
                                         Kind::MatchesPendingCache,
                                         destination,
                                     );
-                                    return Ok((status, CheckedRead::Alternate(target)));
-                                };
-                                read
-                            } else {
-                                file.hash()?
+                                    return Ok((status, Some(read)));
+                                }
                             };
-                            destination = Destination::Regular(read.proof);
-                            // A warm regular file stands alone. Publication also
-                            // proves the exact bytes stored for this object.
-                            let warm = prior.is_some()
-                                && previous.is_none()
-                                && policy.accepts_match(desired);
-                            let matched = if desired && !warm && read.publication.is_none() {
-                                Kind::MatchesPendingCache
-                            } else {
-                                Kind::Matches
-                            };
-                            let kind = classify(read.oid, matched);
-                            observed_file = CheckedRead::Observed(read);
+                            observed_file = Some(read);
                             kind
                         }
                     }
@@ -1160,30 +1094,39 @@ impl RegularFile {
         &self,
         writer: &CacheWriter,
         expected: Oid,
-        defer: bool,
+        window: Option<&StagingWindow>,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<FileRead>> {
+    ) -> Result<StagedRead> {
         let staged = coherent_observation(&self.full, |before| {
+            if window.is_some_and(|budget| !budget.admit(before.size)) {
+                return Ok(None);
+            }
             writer
-                .stage_candidate(&self.full, before.size, &cancelled)
-                .map_err(WorktreeMutationError::from)
+                .stage_candidate(&self.full, before.size, &cancelled)?
+                .ok_or(WorktreeMutationError::Cancelled)
+                .map(Some)
         })?;
         let Some(ingest) = staged.value else {
-            return Ok(None);
+            return Ok(StagedRead::Deferred(staged.proof.size));
         };
-        let Some(result) = ingest.check_unless_cancelled(expected, cancelled)? else {
-            return Ok(None);
-        };
+        let result = ingest
+            .check_unless_cancelled(expected, cancelled)?
+            .ok_or(WorktreeMutationError::Cancelled)?;
         let (actual, publication) = match result {
             CheckedIngest::Mismatch(actual) => (actual, None),
-            CheckedIngest::Verified(object) => (expected, Some(object.prepare(defer)?)),
+            CheckedIngest::Verified(object) => (expected, Some(object.prepare(window.is_some())?)),
         };
-        Ok(Some(FileRead {
+        Ok(StagedRead::Read(FileRead {
             oid: actual,
             proof: staged.proof,
             publication,
         }))
     }
+}
+
+enum StagedRead {
+    Read(FileRead),
+    Deferred(u64),
 }
 
 /// Selection, verification and recovery must agree about what constitutes a
@@ -1304,10 +1247,11 @@ impl WorktreeSource {
             file: &file,
             writer,
             target: expected,
-            shared: false,
+            window: None,
         };
         match candidate.recover(stage) {
-            Ok(read) => Ok(Some(read)),
+            Ok(CandidateRead::Read(read)) => Ok(Some(read)),
+            Ok(CandidateRead::Alternate(_)) => unreachable!("exclusive recovery never waits"),
             Err(WorktreeMutationError::Cache(error)) if error.is_unreadable_source() => Ok(None),
             Err(WorktreeMutationError::Cache(error)) => Err(error),
             Err(_) => Ok(None),
@@ -1327,6 +1271,7 @@ struct Recovery<'a> {
     published: &'a RecoveryHistory,
     rejected: &'a HashSet<Oid>,
     objects: OnceLock<HashMap<Oid, ObjectRecovery>>,
+    window: StagingWindow,
 }
 
 #[derive(Default)]
@@ -1347,8 +1292,15 @@ impl ObjectRecovery {
 
 /// One speculative write per missing object. Keep this state across source
 /// pages. After a miss only a matching digest merits another staging file.
+#[derive(Default)]
+pub(super) struct Stage {
+    attempt: Attempt,
+    // Suspending a claim preserves the result of earlier attempts.
+    waiting: Option<Box<window::WaitingObject>>,
+}
+
 #[derive(Default, PartialEq, Eq)]
-pub(super) enum Stage {
+enum Attempt {
     #[default]
     Untried,
     NeedMatch,
@@ -1357,20 +1309,23 @@ pub(super) enum Stage {
 
 impl Stage {
     pub(super) fn resume(oid: &Oid, rejected: &HashSet<Oid>) -> Self {
-        if rejected.contains(oid) {
-            Self::NeedMatch
-        } else {
-            Self::Untried
+        Self {
+            attempt: if rejected.contains(oid) {
+                Attempt::NeedMatch
+            } else {
+                Attempt::Untried
+            },
+            waiting: None,
         }
     }
 
     fn record(self, oid: Oid, rejected: &mut HashSet<Oid>) {
-        match self {
-            Self::Untried => {}
-            Self::NeedMatch => {
+        match self.attempt {
+            Attempt::Untried => {}
+            Attempt::NeedMatch => {
                 rejected.insert(oid);
             }
-            Self::Recovered => {
+            Attempt::Recovered => {
                 rejected.remove(&oid);
             }
         }
@@ -1384,7 +1339,14 @@ struct RecoveryCandidate<'a> {
     file: &'a RegularFile,
     writer: Option<&'a CacheWriter>,
     target: Oid,
-    shared: bool,
+    window: Option<&'a StagingWindow>,
+}
+
+enum CandidateRead {
+    Read(FileRead),
+    /// Another worker holds the object or its staging window is full.
+    /// Preserve any matching digest that was already observed.
+    Alternate(Option<StatProof>),
 }
 
 impl RecoveryCandidate<'_> {
@@ -1395,52 +1357,69 @@ impl RecoveryCandidate<'_> {
         })
     }
 
-    fn recover(&self, state: &mut Stage) -> Result<FileRead> {
+    fn recover(&self, state: &mut Stage) -> Result<CandidateRead> {
         if self.source.is_cancelled() {
             return Err(WorktreeMutationError::Cancelled);
         }
-        if *state == Stage::Untried {
-            *state = Stage::NeedMatch;
+        if state.waiting.is_some() {
+            return Ok(CandidateRead::Alternate(None));
+        }
+        if state.attempt == Attempt::Untried {
             if let Some(writer) = self.writer {
-                return self.publish(state, writer);
+                return self.publish(state, writer, None);
             }
+            state.attempt = Attempt::NeedMatch;
         }
         self.after_hash(state, self.hash()?)
     }
 
     /// Siblings can hash concurrently. Recheck the claim before a second
     /// read, as another worker may already have published this object.
-    fn after_hash(&self, state: &mut Stage, read: FileRead) -> Result<FileRead> {
-        if read.oid == self.target && *state != Stage::Recovered {
+    fn after_hash(&self, state: &mut Stage, read: FileRead) -> Result<CandidateRead> {
+        if read.oid == self.target && state.attempt != Attempt::Recovered {
+            if state.waiting.is_some() {
+                return Ok(CandidateRead::Alternate(Some(read.proof)));
+            }
             if let Some(writer) = self.writer {
                 // The first read may have finished well before we acquired
                 // the claim. Recheck confinement before reopening the file.
                 check_ancestors(&self.source.root, &self.file.full, Access::Read)?;
-                return self.publish(state, writer);
+                return self.publish(state, writer, Some(read.proof));
             }
-            *state = Stage::Recovered;
+            state.attempt = Attempt::Recovered;
         }
-        Ok(read)
+        Ok(CandidateRead::Read(read))
     }
 
-    fn publish(&self, state: &mut Stage, writer: &CacheWriter) -> Result<FileRead> {
-        let read = self
-            .file
-            .stage(writer, self.target, self.shared, || {
-                self.source.is_cancelled()
-            })?
-            .ok_or(WorktreeMutationError::Cancelled)?;
-        if read.oid == self.target {
-            *state = Stage::Recovered;
+    fn publish(
+        &self,
+        state: &mut Stage,
+        writer: &CacheWriter,
+        matched: Option<StatProof>,
+    ) -> Result<CandidateRead> {
+        let resume = std::mem::replace(&mut state.attempt, Attempt::NeedMatch);
+        match self.file.stage(writer, self.target, self.window, || {
+            self.source.is_cancelled()
+        })? {
+            StagedRead::Read(read) => {
+                if read.oid == self.target {
+                    state.attempt = Attempt::Recovered;
+                }
+                Ok(CandidateRead::Read(read))
+            }
+            StagedRead::Deferred(size) => {
+                state.attempt = resume;
+                state.waiting = Some(Box::new(window::WaitingObject::new(size)));
+                Ok(CandidateRead::Alternate(matched))
+            }
         }
-        Ok(read)
     }
 }
 
 impl<'a> Recovery<'a> {
     fn new(
         source: &'a WorktreeSource,
-        cache: &CacheClient,
+        validation: &WorktreeValidation<'_>,
         mode: RecoveryMode,
         checks: &'a [WorktreeCheck<'a>],
         preview: Option<&'a HashMap<Oid, ObjectVerification>>,
@@ -1449,13 +1428,14 @@ impl<'a> Recovery<'a> {
     ) -> Self {
         Self {
             source,
-            presence: cache.presence(),
-            writer: mode.writer(cache),
+            presence: validation.cache.presence(),
+            writer: mode.writer(validation.cache),
             checks,
             preview,
             published,
             rejected,
             objects: OnceLock::new(),
+            window: StagingWindow::new(validation.staging_limit),
         }
     }
 
@@ -1501,13 +1481,11 @@ impl<'a> Recovery<'a> {
         availability != Availability::Missing && !policy.requires_bytes(availability)
     }
 
-    fn needs_source(&self, target: &Oid) -> bool {
-        *self
-            .object(target)
+    fn claim(&self, target: &Oid) -> std::sync::MutexGuard<'_, Stage> {
+        self.object(target)
             .stage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == Stage::NeedMatch
     }
 
     /// A busy claim can defer a proven copy. Unproven siblings always
@@ -1518,7 +1496,7 @@ impl<'a> Recovery<'a> {
         target: Oid,
         known: FileMatch,
         policy: &ProofPolicy,
-    ) -> Result<Option<FileRead>> {
+    ) -> Result<CandidateRead> {
         let availability = self.availability(&target);
         let proven = match known {
             FileMatch::Desired(proof) if !policy.requires_bytes(availability) => Some(FileRead {
@@ -1529,7 +1507,9 @@ impl<'a> Recovery<'a> {
             _ => None,
         };
         if availability != Availability::Missing {
-            return proven.map_or_else(|| file.hash(), Ok).map(Some);
+            return proven
+                .map_or_else(|| file.hash(), Ok)
+                .map(CandidateRead::Read);
         }
         let object = self.object(&target);
 
@@ -1541,39 +1521,41 @@ impl<'a> Recovery<'a> {
             file,
             writer: self.writer.as_ref(),
             target,
-            shared: object.shared,
+            window: object.shared.then_some(&self.window),
         };
         let stage = &object.stage;
         if let Some(proof) = proven {
             let Ok(mut state) = stage.try_lock() else {
-                return Ok(None);
+                return Ok(CandidateRead::Alternate(None));
             };
-            if *state == Stage::Recovered {
-                return Ok(Some(proof));
+            if state.attempt == Attempt::Recovered {
+                return Ok(CandidateRead::Read(proof));
             }
             return match candidate.recover(&mut state) {
                 Err(WorktreeMutationError::Cache(error)) if error.is_unreadable_source() => {
-                    Ok(Some(proof))
+                    Ok(CandidateRead::Read(proof))
                 }
-                result => result.map(Some),
+                result => result,
             };
         }
         // An older version is unlikely to supply the desired bytes. Leave
         // the speculative write to another copy unless this digest matches.
-        if !matches!(known, FileMatch::Previous)
-            && let Ok(mut state) = stage.try_lock()
-            && *state == Stage::Untried
-        {
-            return candidate.recover(&mut state).map(Some);
+        if let Ok(mut state) = stage.try_lock() {
+            if state.waiting.is_some() {
+                return Ok(CandidateRead::Alternate(None));
+            }
+            if !matches!(known, FileMatch::Previous) && state.attempt == Attempt::Untried {
+                return candidate.recover(&mut state);
+            }
         }
         let read = candidate.hash()?;
         if read.oid != target {
-            return Ok(Some(read));
+            return Ok(CandidateRead::Read(read));
         }
         let mut state = stage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        candidate.after_hash(&mut state, read).map(Some)
+        candidate.after_hash(&mut state, read)
     }
 }
 
