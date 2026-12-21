@@ -13,29 +13,20 @@
 
 use super::{
     Lock, LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
-    load_shape_at, on_disk_shape_at, save_file_atomic, save_sharded,
+    on_disk_shape_at, read_shape_at, save_file_atomic, save_sharded,
 };
+use crate::lock::ValidatedLock;
 use crate::lock::reshape_record::{
     PREPARED_PHASE, PreparedRecord, TxnRecord, read_record, reshape_root, transaction_directories,
 };
 use gat_core::lock::validated::OrderedEntries;
 use std::path::{Path, PathBuf};
 
-/// A flat staged lock is already in path order. Sharded loads group
-/// entries by shard, so compare those through a borrowed lookup table.
-fn same_entries(staged: &Lock, expected: &OrderedEntries<'_>, shape: OnDiskShape) -> bool {
-    if shape == OnDiskShape::Flat {
-        return expected.rows().eq(&staged.entries);
-    }
-    let mut remaining: std::collections::HashMap<_, _> = expected
+/// Compare in path order without materializing a second lock or path index.
+fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
+    staged.ordered_rows(None).eq(expected
         .rows()
-        .map(|entry| (&entry.path, &entry.oid))
-        .collect();
-    staged
-        .entries
-        .iter()
-        .all(|entry| remaining.remove(&entry.path) == Some(&entry.oid))
-        && remaining.is_empty()
+        .map(|entry| (entry.path.as_borrowed(), entry.oid)))
 }
 
 /// Transactionally replace the live `<root>/gat.lock` with `lock` in the
@@ -132,13 +123,13 @@ fn prepare_and_commit_first_rename(
             },
         ));
     }
-    let staged_lock = load_shape_at(&staging_path, target_shape).map_err(|err| {
+    let staged_lock = read_shape_at(&staging_path, target_shape).map_err(|err| {
         LockError::Persistence(PersistenceError::StagedLockInvalid {
             staging_path: staging_path.clone(),
             source: Box::new(err),
         })
     })?;
-    if !same_entries(&staged_lock, lock, target_shape) {
+    if !same_entries(&staged_lock, lock) {
         return Err(LockError::Persistence(
             PersistenceError::StagedOidMapMismatch { staging_path },
         ));
@@ -274,7 +265,7 @@ pub fn recover_prepared_reshape(
     let live_path = root.join("gat.lock");
     if live_path.exists()
         && let Some(shape) = on_disk_shape_at(&live_path)?
-        && load_shape_at(&live_path, shape).is_ok()
+        && read_shape_at(&live_path, shape).is_ok()
     {
         return Err(LockError::Persistence(PersistenceError::LiveAlreadyValid {
             live_path: live_path.clone(),
@@ -299,7 +290,7 @@ pub fn recover_prepared_reshape(
             },
         ));
     }
-    load_shape_at(&candidate_path, expected_shape).map_err(|err| {
+    read_shape_at(&candidate_path, expected_shape).map_err(|err| {
         LockError::Persistence(PersistenceError::CandidateInvalid {
             candidate_path: candidate_path.clone(),
             source: Box::new(err),
@@ -470,17 +461,20 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
         ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let matches = |lock: &Lock| {
+                save(lock, tmp.path(), shape.shard_levels()).unwrap();
+                let staged = read_shape_at(&tmp.path().join("gat.lock"), shape).unwrap();
+                same_entries(&staged, &ordered)
+            };
             let mut staged = expected.clone();
-            if shape == OnDiskShape::Flat {
-                staged.entries.reverse();
-            }
-            assert!(same_entries(&staged, &ordered, shape));
+            assert!(matches(&staged));
             let original = staged.entries[0].oid;
             staged.entries[0].oid = gat_core::oid::Oid::from_bytes([17; 32]);
-            assert!(!same_entries(&staged, &ordered, shape));
+            assert!(!matches(&staged));
             staged.entries[0].oid = original;
             staged.entries.pop();
-            assert!(!same_entries(&staged, &ordered, shape));
+            assert!(!matches(&staged));
         }
     }
 

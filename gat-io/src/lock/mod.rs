@@ -24,6 +24,7 @@ mod maintenance;
 mod observation;
 mod persistence;
 mod reshape_record;
+mod validated;
 
 pub use gat_core::lock::{
     CanonicalDesiredIdentity, LockShardId, LockShardLevels, ShardContentIdentity,
@@ -58,6 +59,7 @@ pub(crate) use persistence::{
 };
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
+pub use validated::ValidatedLock;
 
 /// The lock-persistence façade: a stateless, zero-sized type whose
 /// associated functions are the only entry points callers outside this
@@ -67,6 +69,12 @@ pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
 pub struct LockStore;
 
 impl LockStore {
+    /// Validate the complete repository lock before exposing borrowed rows.
+    /// A repository without a lock yields an empty view.
+    pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
+        persistence::read(layout.root_path())
+    }
+
     /// Load and fully validate the logical lock, independent of its
     /// physical flat or sharded representation.
     pub fn load_repository(layout: &crate::RepositoryLayout) -> Result<Lock> {
