@@ -1273,7 +1273,8 @@ fn stream_ordered_shard<'rows>(
 ) -> Result<Option<ShardEvidence>> {
     let (tmp, identified) = stream_lock_tmp(path, shard_id, |out| {
         for entry in entries {
-            gat_core::lock::encoding::write_row(out, entry).map_err(stream_write_failed(path))?;
+            gat_core::lock::encoding::write_row(out, entry.as_borrowed())
+                .map_err(stream_write_failed(path))?;
         }
         Ok(())
     })?;
@@ -1621,7 +1622,8 @@ pub fn publish_flat_shard_streaming(
     let (tmp, identified) = stream_lock_tmp(&path, Some(LockShardId::flat()), |out| {
         let mut row = Some(first);
         while let Some(entry) = row {
-            gat_core::lock::encoding::write_row(out, &entry).map_err(stream_write_failed(&path))?;
+            gat_core::lock::encoding::write_row(out, entry.as_borrowed())
+                .map_err(stream_write_failed(&path))?;
             #[cfg(any(test, feature = "test-support"))]
             {
                 row_count += 1;

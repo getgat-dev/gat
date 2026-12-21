@@ -665,3 +665,29 @@ fn first_push_guidance_requires_selection_after_adding_a_remote() {
     assert_ok(&run(&["remote", "default", "my remote"]), "set default");
     assert_ok(&run(&["push"]), "push to default");
 }
+
+#[test]
+fn ls_files_withholds_records_on_a_late_invalid_row() {
+    let repo = init_repo();
+    repo.write("a.bin", "first");
+    repo.write("z.bin", "last");
+    let add = gat(repo.path(), &["add", "a.bin", "z.bin"]);
+    assert!(add.status.success(), "{}", stderr(&add));
+
+    // Keep the lock proof intact. The query must encounter a valid row
+    // in the warm index before it reaches the invalid path.
+    let updated = rusqlite::Connection::open(repo.path().join(".gat/state/state.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE state SET path = 'z/../bad' WHERE path = 'z.bin'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    for format in ["raw", "jsonl"] {
+        let output = gat(repo.path(), &["ls-files", "--format", format]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(output.stdout.is_empty(), "partial {format} listing");
+    }
+}

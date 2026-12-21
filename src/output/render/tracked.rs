@@ -4,7 +4,6 @@ use super::resource::resource_heading;
 use super::{render_scope_note, selection_scope_note};
 use crate::output::layout::DetailMode;
 use crate::output::list::{render_paths, render_projected_rows, render_selected_rows};
-use crate::output::records::render_records;
 use crate::output::rows;
 use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
@@ -489,8 +488,8 @@ pub(super) fn render_listed_files(
 ) -> Result<(), WriteFailure> {
     let paths = match listing {
         FileListing::Report(paths) => paths,
-        FileListing::Records { format, entries } => {
-            render_records(output, *format, entries)?;
+        FileListing::Records(records) => {
+            records.render(output)?;
             // Stdout carries only records; the coverage note still reaches
             // the caller on stderr.
             return render_scope_note(output, Stream::Stderr, scope);
