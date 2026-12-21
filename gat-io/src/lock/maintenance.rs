@@ -172,7 +172,7 @@ fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
 }
 
 pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {
-    let (live, lock) = read_live(root)?;
+    let (live, mut lock) = read_live(root)?;
     let mut transactions = Vec::new();
     let live_intact = matches!(live, LiveLockState::Valid { .. });
     for txn_dir in transaction_directories(root)? {
@@ -185,6 +185,15 @@ pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<Valid
     }
     transactions.sort_by(|a, b| a.id.cmp(&b.id));
 
+    // Absence means an empty desired set only when no reshape record
+    // needs recovery. Invalid locks and interrupted reshapes stay unknown.
+    if matches!(live, LiveLockState::Missing)
+        && transactions
+            .iter()
+            .all(|txn| matches!(txn.kind, ReshapeTransactionKind::ScratchOnly))
+    {
+        lock = Some(ValidatedLock::default());
+    }
     Ok((LockMaintenanceState { live, transactions }, lock))
 }
 
