@@ -351,22 +351,20 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
     git(temp.path(), &["commit", "-q", "-m", "persist lock"]);
 
     let reader = GitReader::open(&layout).unwrap();
-    assert_eq!(
-        reader
-            .staged_lock_snapshot()
-            .unwrap()
-            .rows_sorted(&gat_core::selection::Selection::root())
-            .unwrap(),
-        lock.entries
-    );
-    assert_eq!(
+    for snapshot in [
+        reader.staged_lock_snapshot().unwrap(),
         reader
             .lock_snapshot_at(&GitRevisionSpec::from("HEAD"))
-            .unwrap()
-            .rows_sorted(&gat_core::selection::Selection::root())
             .unwrap(),
-        lock.entries
-    );
+    ] {
+        snapshot
+            .with_ordered_rows(&gat_core::selection::Selection::root(), |rows| {
+                assert_eq!(rows.next(), Some(lock.entries[0].as_borrowed()));
+                assert!(rows.next().is_none());
+                Ok::<_, gat_io::LockSnapshotError>(())
+            })
+            .unwrap();
+    }
     let expected = test_support_git::GitCommand::new(temp.path(), &["rev-parse", "HEAD"]).run();
     let expected =
         GitCommitId::parse_hex(String::from_utf8(expected.stdout).unwrap().trim()).unwrap();

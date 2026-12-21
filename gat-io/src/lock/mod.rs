@@ -58,6 +58,7 @@ pub(crate) use persistence::{
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
 pub use validated::ValidatedLock;
+pub(crate) use validated::merged_entries;
 
 /// The lock-persistence façade: a stateless, zero-sized type whose
 /// associated functions are the only entry points callers outside this

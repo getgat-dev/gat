@@ -5,6 +5,7 @@ use super::codec::PathOrder;
 use super::{EntryRef, InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
 use crate::lexical_path::GatPathRef;
 use crate::oid::Oid;
+use crate::selection::Selection;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -15,6 +16,13 @@ struct Row {
     start: usize,
     len: usize,
     oid: Oid,
+}
+
+impl Row {
+    fn append_to(&mut self, path: &str, paths: &mut String) {
+        self.start = paths.len();
+        paths.push_str(path);
+    }
 }
 
 /// A completely validated, strictly path-ordered lock file.
@@ -40,28 +48,45 @@ impl<'a> ValidatedLockFile<'a> {
         kernels::Kernel::selected().decode(Cow::Owned(source))
     }
 
-    /// Retain just the decoded paths and IDs when several documents must
-    /// stay live together. Reuse escaped paths already in the arena.
+    /// Retain just the decoded paths and IDs when multiple files stay live.
     pub fn parse_compact(source: &str) -> Result<ValidatedLockFile<'static>> {
-        let ValidatedLockFile {
-            mut arena,
-            mut rows,
-            ..
-        } = ValidatedLockFile::parse(source)?;
-        for row in &mut rows {
-            if let Some(offset) = row.start.checked_sub(source.len()) {
-                row.start = offset;
-            } else {
-                let path = &source[row.start..row.start + row.len];
-                row.start = arena.len();
-                arena.push_str(path);
+        ValidatedLockFile::parse(source).map(|view| view.into_compact(None))
+    }
+
+    /// Retain the selected rows independently of the source, with one shared
+    /// buffer for their paths. With no selection, retain the entire file.
+    #[must_use]
+    pub fn into_compact(mut self, selection: Option<&Selection>) -> ValidatedLockFile<'static> {
+        let mut rows = std::mem::take(&mut self.rows);
+        let count = rows.len();
+        if let Some(scope) = selection.filter(|scope| !scope.is_unrestricted()) {
+            rows.retain(|row| scope.matches_str(self.path(row)));
+        }
+
+        let mut paths = String::new();
+        if rows.len() == count {
+            // Escaped paths are already decoded in the arena.
+            paths = self.arena;
+            for row in &mut rows {
+                if let Some(offset) = row.start.checked_sub(self.source.len()) {
+                    row.start = offset;
+                } else {
+                    let path = &self.source[row.start..row.start + row.len];
+                    row.append_to(path, &mut paths);
+                }
+            }
+        } else {
+            // A partial view must discard unselected names and row slots.
+            rows.shrink_to_fit();
+            for row in &mut rows {
+                row.append_to(self.path(row), &mut paths);
             }
         }
-        Ok(ValidatedLockFile {
-            source: Cow::Owned(arena),
+        ValidatedLockFile {
+            source: Cow::Owned(paths),
             arena: String::new(),
             rows,
-        })
+        }
     }
 
     // Keep the row loop in the feature-enabled caller. Ordinary inline hints
@@ -165,6 +190,17 @@ impl<'a> ValidatedLockFile<'a> {
             path: GatPathRef::from_validated(self.path(row)),
             oid: row.oid,
         }
+    }
+
+    /// Number of certified rows retained in this view.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 
     /// Borrow the certified entries, including their decoded object IDs.
@@ -336,6 +372,45 @@ mod tests {
                 .is_none()
         );
         assert!(ValidatedLockFile::parse(&format!("{VERSION}\r")).is_err());
+    }
+
+    #[test]
+    fn complete_compaction_reuses_decoded_escapes() {
+        let text = document(&[r"one\x09", r"two\x0a"]);
+        let view = ValidatedLockFile::parse(&text).unwrap();
+        let storage = view.arena.as_ptr();
+        let compact = view.into_compact(None);
+        assert_eq!(compact.source.as_ptr(), storage);
+        assert!(
+            compact
+                .entries()
+                .map(|entry| entry.path.as_str())
+                .eq(["one\t", "two\n"])
+        );
+    }
+
+    #[test]
+    fn compact_selection_discards_unmatched_source_and_decoded_paths() {
+        let text = document(&[r"ignored/\x09", "ignored/a", r"keep/\x09é", "keep/a"]);
+        let selection = Selection::from_scope_patterns(
+            crate::lexical_path::GatSubpath::parse_canonical("keep").unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let selected = ValidatedLockFile::parse(&text)
+            .unwrap()
+            .into_compact(Some(&selection));
+        let paths = selected.entries().map(|entry| entry.path.as_str());
+        assert!(paths.eq(["keep/\té", "keep/a"]));
+        assert_eq!(
+            selected.source.len() + selected.arena.len(),
+            "keep/\té".len() + "keep/a".len()
+        );
+        assert_eq!(
+            selected.find("keep/\té").unwrap().oid,
+            Oid::from_bytes([0xaa; 32])
+        );
+        assert_eq!(selected.find("ignored/\t"), None);
     }
 
     #[test]

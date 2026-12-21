@@ -154,10 +154,7 @@ mod tests {
         std::fs::remove_file(&object).unwrap();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
         let snapshot = gat_io::LockSnapshot::at_rev(&layout, &SENTINEL.into()).unwrap();
-        let error: CompareError = snapshot
-            .rows_sorted(&gat_core::selection::Selection::root())
-            .unwrap_err()
-            .into();
+        let error: CompareError = snapshot.to_lock().unwrap_err().into();
         assert_eq!(error.kind(), &CompareErrorKind::GitObject);
         let failure = Failure::from(error);
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
@@ -184,10 +181,7 @@ mod tests {
         repository_with_committed_lock(tmp.path(), unsorted.as_bytes());
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
         let snapshot = gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap();
-        let error: CompareError = snapshot
-            .rows_sorted(&gat_core::selection::Selection::root())
-            .unwrap_err()
-            .into();
+        let error: CompareError = snapshot.to_lock().unwrap_err().into();
         assert!(
             matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
             "{:?}",
