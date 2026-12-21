@@ -5,32 +5,27 @@
 //! The module merge-walks ordered rows with bounded comparison state so a
 //! narrowly scoped comparison does not materialize both whole states:
 //!
-//! - **Same shape** (both sides flat, or both sharded at the same depth):
-//!   compare logical shard by logical shard. Rows inside a shard are
-//!   path-ordered, and a path is deterministically placed, so a shard's
-//!   rows on one side can only ever pair with the same shard's rows on the
-//!   other. Two Git-persisted shards with the *same blob id* are
-//!   byte-identical and are skipped without parsing when the caller does
-//!   not need unchanged rows.
-//! - **Cross shape** (flat vs sharded, or different depths): a path's
-//!   shard on one side says nothing about its shard on the other, so this
-//!   compares globally ordered streams. Each sharded input retains compact
-//!   selected paths and IDs for the merge. A single blob lends rows directly.
+//! - Matching layouts pair corresponding Git shards. Identical blobs
+//!   need no read when the caller ignores unchanged rows. Unscoped
+//!   comparisons with a sharded index also merge one shard at a time.
+//! - A change in layout or a path scope on the current index uses global
+//!   path order. Each sharded Git input retains compact selected rows.
+//!   The index lends rows from one path query, and single blobs lend rows
+//!   directly.
 //!
-//! Only output paths need owned entries. `gat diff` keeps its `K` changed
-//! rows and `gat status` keeps the `N` rows it prints.
+//! The merge retains only output paths. SQLite lookahead is bounded by
+//! one row for shard groups and one page per buffered query stream.
 
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, LockEntry, LockShardId, LockShardLevels};
+use gat_core::lock::{EntryRef, LockEntry, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
     DesiredQuery, GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, SnapshotShard,
     StateStore, StateStoreError,
 };
-use std::collections::BTreeMap;
 
 /// Semantic stage at which a repository comparison failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,62 +171,41 @@ impl Unchanged {
     }
 }
 
-/// Merge two path-ordered sources, retaining at most one pending row per side.
-/// Both persisted and current rows carry native OIDs; conversion from a
-/// desired-state row moves its fields without allocation.
-fn merge_ordered<'l, 'r>(
-    mut left: impl FnMut() -> Result<Option<LockEntry<'l>>>,
-    mut right: impl FnMut() -> Result<Option<LockEntry<'r>>>,
+/// Compare two ordered sources. A current row may borrow a statement
+/// until the next step, so consume it while looking ahead on the Git side.
+fn merge_ordered<'a>(
+    left: impl IntoIterator<Item = EntryRef<'a>>,
+    right: impl FnOnce(&mut dyn FnMut(LockEntry<'_>)) -> Result<()>,
     unchanged: Unchanged,
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
-    let mut l = left()?;
-    let mut r = right()?;
-    while let Some(pair) = take_ordered(&mut l, &mut r, |from, to| {
-        from.as_borrowed().path.cmp(&to.as_borrowed().path)
-    }) {
-        match pair {
-            OrderedPair::Left(from) => {
-                out.push(ChangedRow {
-                    path: from.into_owned().path,
-                    change: RowChange::Removed,
-                });
-                l = left()?;
-            }
-            OrderedPair::Right(to) => {
-                let to = to.into_owned();
-                out.push(ChangedRow {
-                    path: to.path,
-                    change: RowChange::Added { oid: to.oid },
-                });
-                r = right()?;
-            }
-            OrderedPair::Both(from, to) => {
-                let oid = to.as_borrowed().oid;
-                let same = oid == from.as_borrowed().oid;
-                if !same || unchanged.keeps() {
-                    out.push(ChangedRow {
-                        path: match from {
-                            LockEntry::Owned(entry) => entry.path,
-                            LockEntry::Borrowed(_) => to.into_owned().path,
-                        },
-                        change: if same {
-                            RowChange::Unchanged { oid }
-                        } else {
-                            RowChange::Modified { oid }
-                        },
-                    });
-                }
-                l = left()?;
-                r = right()?;
-            }
+    let mut left = left.into_iter().peekable();
+    let removed = |from: EntryRef<'_>| ChangedRow {
+        path: from.path.to_owned(),
+        change: RowChange::Removed,
+    };
+    right(&mut |to| {
+        let EntryRef { path, oid } = to.as_borrowed();
+        while let Some(from) = left.next_if(|row| row.path < path) {
+            out.push(removed(from));
         }
-    }
+        let change = match left.next_if(|row| row.path == path) {
+            None => RowChange::Added { oid },
+            Some(row) if row.oid != oid => RowChange::Modified { oid },
+            Some(_) if unchanged.keeps() => RowChange::Unchanged { oid },
+            Some(_) => return,
+        };
+        out.push(ChangedRow {
+            path: to.into_owned().path,
+            change,
+        });
+    })?;
+    out.extend(left.map(removed));
     Ok(())
 }
 
-/// A merge step owns exactly the rows it consumes. The unconsumed row stays
-/// in its cursor; callers never reconstruct presence from parallel booleans.
+/// Each step takes the earlier shard or both shards with the same ID.
+/// A later shard remains at the head of its cursor.
 enum OrderedPair<L, R> {
     Left(L),
     Right(R),
@@ -263,60 +237,29 @@ fn take_ordered<L, R>(
 
 fn entry_source<'a>(
     entries: impl IntoIterator<Item = impl Into<LockEntry<'a>>>,
-) -> impl FnMut() -> Result<Option<LockEntry<'a>>> {
-    let mut iter = entries.into_iter();
-    move || Ok(iter.next().map(Into::into))
-}
-
-/// Pair shards by logical ID, retaining which side supplies each shard.
-/// Both inputs must already be sorted by id (as [`LockSnapshot::shards`] returns) -- this walks each vector
-/// once with two cursors, yielding one pair at a time instead of
-/// collecting every pair into a `Vec` first, so pairing every id present
-/// on either side costs `O(Q)` total time and `O(1)` extra space, not
-/// `O(Q^2)` time or an `O(Q)` intermediate allocation.
-struct ShardIdMerge<'a> {
-    left: &'a [SnapshotShard],
-    right: &'a [SnapshotShard],
-    li: usize,
-    ri: usize,
-}
-
-impl<'a> Iterator for ShardIdMerge<'a> {
-    type Item = OrderedPair<&'a SnapshotShard, &'a SnapshotShard>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match take_ordered(
-            &mut self.left.get(self.li),
-            &mut self.right.get(self.ri),
-            |l, r| l.id.cmp(&r.id),
-        )? {
-            OrderedPair::Left(l) => {
-                self.li += 1;
-                Some(OrderedPair::Left(l))
-            }
-            OrderedPair::Right(r) => {
-                self.ri += 1;
-                Some(OrderedPair::Right(r))
-            }
-            OrderedPair::Both(l, r) => {
-                self.li += 1;
-                self.ri += 1;
-                Some(OrderedPair::Both(l, r))
-            }
+) -> impl FnOnce(&mut dyn FnMut(LockEntry<'_>)) -> Result<()> {
+    move |visit| {
+        for entry in entries {
+            visit(entry.into());
         }
+        Ok(())
     }
 }
 
-const fn merge_shards_by_id<'a>(
+/// Pair sorted shards by ID in a single pass, keeping only the two heads.
+fn merge_shards_by_id<'a>(
     left: &'a [SnapshotShard],
     right: &'a [SnapshotShard],
-) -> ShardIdMerge<'a> {
-    ShardIdMerge {
-        left,
-        right,
-        li: 0,
-        ri: 0,
-    }
+) -> impl Iterator<Item = OrderedPair<&'a SnapshotShard, &'a SnapshotShard>> {
+    let mut left = left.iter();
+    let mut right = right.iter();
+    let mut from = None;
+    let mut to = None;
+    std::iter::from_fn(move || {
+        from = from.or_else(|| left.next());
+        to = to.or_else(|| right.next());
+        take_ordered(&mut from, &mut to, |l, r| l.id.cmp(&r.id))
+    })
 }
 
 /// Merge a logical shard pair while streaming at least one side.
@@ -330,27 +273,22 @@ fn stream_shards(
 ) -> Result<()> {
     match pair {
         OrderedPair::Left(l) => from.with_shard_rows(l, selection, |left| {
-            merge_ordered(entry_source(left), || Ok(None), unchanged, out)
+            merge_ordered(left, |_| Ok(()), unchanged, out)
         }),
         OrderedPair::Right(r) => to.with_shard_rows(r, selection, |right| {
-            merge_ordered(|| Ok(None), entry_source(right), unchanged, out)
+            merge_ordered(std::iter::empty(), entry_source(right), unchanged, out)
         }),
         OrderedPair::Both(l, r) if selection.scope_path().is_some() => {
             // A narrow selection can be much smaller than its backing
             // blob. Retain just the matches while opening the right side.
             let left = from.selected_shard(l, selection)?;
             to.with_shard_rows(r, selection, |right| {
-                merge_ordered(
-                    entry_source(left.entries()),
-                    entry_source(right),
-                    unchanged,
-                    out,
-                )
+                merge_ordered(left.entries(), entry_source(right), unchanged, out)
             })
         }
         OrderedPair::Both(l, r) => from.with_shard_rows(l, selection, |left| {
             to.with_shard_rows(r, selection, |right| {
-                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
+                merge_ordered(left, entry_source(right), unchanged, out)
             })
         }),
     }
@@ -393,61 +331,54 @@ fn compare_snapshots(
         // Hash placement cannot pair shards across different fan-out depths.
         from.with_ordered_rows(selection, |left| {
             to.with_ordered_rows(selection, |right| {
-                merge_ordered(entry_source(left), entry_source(right), unchanged, &mut out)
+                merge_ordered(left, entry_source(right), unchanged, &mut out)
             })
         })?;
     }
     Ok(out)
 }
 
-/// Compare a persisted snapshot (`from`) against current desired state
-/// (`to`, the refreshed `SQLite` mirror) -- `gat status`'s staged-vs-working
-/// comparison and `gat diff`'s revision-vs-working-tree comparison.
-///
-/// Current-state work scales with the selection: the `SQLite` side is
-/// narrowed by `Selection::scope_path()` and, on the same-shape plan, by
-/// logical shard, with `Selection::matches` as the residual authority.
-/// Merge every persisted shard against a stream of current-state groups
-/// already produced in ascending shard-id order, pairing shard ids with
-/// two cursors exactly as same-shape persisted-vs-persisted comparison
-/// does (`merge_shards_by_id`): `O(Q)` shard-id pairing, not `O(Q^2)`.
-/// `next_current_group` is a plain "give me the next current group, or
-/// `None`" callback, so this same merge drives both a bounded
-/// (`BTreeMap`-backed) scoped current read and an unbounded full
-/// traversal that only ever holds one shard's rows in memory
-/// (the state capability's grouped pull operation).
+/// Pair sorted shard IDs in one pass. Each current group lends its rows
+/// while the corresponding Git shard is open.
 fn merge_persisted_shards_with_current_groups(
     from: &LockSnapshot,
+    store: &StateStore,
     selection: &Selection,
     unchanged: Unchanged,
-    mut next_current_group: impl FnMut() -> Result<Option<(LockShardId, Vec<Entry>)>>,
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
-    let mut persisted = from.shards().iter();
-    let mut left = persisted.next();
-    let mut right = next_current_group()?;
-    while let Some(pair) = take_ordered(&mut left, &mut right, |shard, (id, _)| shard.id.cmp(id)) {
-        match pair {
-            OrderedPair::Left(shard) => {
-                from.with_shard_rows(shard, selection, |rows| {
-                    merge_ordered(entry_source(rows), || Ok(None), unchanged, out)
-                })?;
-                left = persisted.next();
-            }
-            OrderedPair::Right((_, rows)) => {
-                merge_ordered(|| Ok(None), entry_source(rows), unchanged, out)?;
-                right = next_current_group()?;
-            }
-            OrderedPair::Both(shard, (_, rows)) => {
-                from.with_shard_rows(shard, selection, |left| {
-                    merge_ordered(entry_source(left), entry_source(rows), unchanged, out)
-                })?;
-                left = persisted.next();
-                right = next_current_group()?;
+    store.with_nonflat_shard_groups(selection, |mut groups| {
+        let mut persisted = from.shards().iter();
+        let mut left = persisted.next();
+        let mut right = groups.peek_id();
+        while let Some(pair) = take_ordered(&mut left, &mut right, |shard, id| shard.id.cmp(id)) {
+            match pair {
+                OrderedPair::Left(shard) => {
+                    from.with_shard_rows(shard, selection, |rows| {
+                        merge_ordered(rows, |_| Ok(()), unchanged, out)
+                    })?;
+                    left = persisted.next();
+                }
+                OrderedPair::Right(_) => {
+                    merge_ordered(
+                        std::iter::empty(),
+                        |visit| Ok(groups.visit_next(visit)?),
+                        unchanged,
+                        out,
+                    )?;
+                    right = groups.peek_id();
+                }
+                OrderedPair::Both(shard, _) => {
+                    from.with_shard_rows(shard, selection, |rows| {
+                        merge_ordered(rows, |visit| Ok(groups.visit_next(visit)?), unchanged, out)
+                    })?;
+                    left = persisted.next();
+                    right = groups.peek_id();
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Repository-bound semantic comparison service.
@@ -554,77 +485,27 @@ fn compare_snapshot_with_current(
     unchanged: Unchanged,
 ) -> Result<Vec<ChangedRow>> {
     let mut out = Vec::new();
-    if from.shard_levels().is_flat() {
-        store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            let right = || Ok(rows.next()?.map(LockEntry::from));
-            match from.shards().first() {
-                Some(shard) => from.with_shard_rows(shard, selection, |left| {
-                    merge_ordered(entry_source(left), right, unchanged, &mut out)
-                }),
-                None => merge_ordered(|| Ok(None), right, unchanged, &mut out),
-            }
-        })?;
-        return Ok(out);
-    }
-    if from.shard_levels() == current_levels && !from.is_empty() {
-        if selection.scope_path().is_none() {
-            // Unscoped, sharded: SQLite has no lexical range to narrow
-            // with, so storage would scan every current row regardless.
-            // Rather than collecting that whole scan into a `BTreeMap`,
-            // stream it ordered by each row's own stored shard id and
-            // merge one shard-id group at a time -- bounded by one
-            // shard, never by the whole current state.
-            let residual = if selection.is_unrestricted() {
-                None
-            } else {
-                Some(selection)
-            };
-            store.with_nonflat_shard_groups(residual, |mut groups| {
-                merge_persisted_shards_with_current_groups(
-                    from,
-                    selection,
-                    unchanged,
-                    || Ok(groups.next_group()?),
-                    &mut out,
-                )
-            })?;
-        } else {
-            // Scoped: one indexed query already narrows to the candidate
-            // current rows in scope, grouped here by the same shard id
-            // its writer placed it under (`LockShardId::for_path`) -- not one
-            // query per persisted shard id, and never an unscoped
-            // enumeration of every shard SQLite currently holds. The
-            // result is bounded by the scope, so collecting it is fine.
-            let mut current_by_shard: BTreeMap<LockShardId, Vec<Entry>> = BTreeMap::new();
-            store.with_desired_rows(
-                DesiredQuery::for_selection(selection),
-                |mut rows| -> Result<()> {
-                    while let Some(row) = rows.next()? {
-                        let shard_id = LockShardId::for_path(&row.path, current_levels);
-                        current_by_shard.entry(shard_id).or_default().push(row);
-                    }
-                    Ok(())
-                },
-            )?;
-            let mut current_iter = current_by_shard.into_iter();
-            merge_persisted_shards_with_current_groups(
-                from,
-                selection,
-                unchanged,
-                || Ok(current_iter.next()),
-                &mut out,
-            )?;
-        }
+    if !current_levels.is_flat()
+        && from.shard_levels() == current_levels
+        && !from.is_empty()
+        && selection.scope_path().is_none()
+    {
+        merge_persisted_shards_with_current_groups(from, store, selection, unchanged, &mut out)?;
         // Hash-based shard order does not preserve global path order.
         out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     } else {
-        // A change in layout requires one global ordering. The current
-        // side still streams from the desired index.
+        // Read a scope through the path index. This also handles a flat
+        // or absent snapshot and every change of layout.
         from.with_ordered_rows(selection, |left| {
-            store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
+            store.with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
                 merge_ordered(
-                    entry_source(left),
-                    || Ok(rows.next()?.map(LockEntry::from)),
+                    left,
+                    |visit| {
+                        rows.try_for_each(|row| {
+                            visit(row);
+                            Ok(())
+                        })
+                    },
                     unchanged,
                     &mut out,
                 )
@@ -638,7 +519,7 @@ fn compare_snapshot_with_current(
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatSubpath;
-    use gat_core::lock::{Entry, EntryRef};
+    use gat_core::lock::{Entry, LockShardId};
     use std::error::Error as _;
 
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
@@ -702,7 +583,13 @@ mod tests {
 
     fn merge(left: Vec<Entry>, right: Vec<Entry>, unchanged: Unchanged) -> Vec<ChangedRow> {
         let mut out = Vec::new();
-        merge_ordered(entry_source(left), entry_source(right), unchanged, &mut out).unwrap();
+        merge_ordered(
+            left.iter().map(Entry::as_borrowed),
+            entry_source(right),
+            unchanged,
+            &mut out,
+        )
+        .unwrap();
         out
     }
 
@@ -928,75 +815,55 @@ mod tests {
     }
 
     #[test]
-    fn matching_snapshot_rows_reuse_the_owned_path_on_either_side() {
-        let path = gp("data/é\t.bin");
-        for owned_left in [true, false] {
-            let owned = entry(path.as_str(), "original");
-            let allocation = owned.path.as_str().as_ptr();
-            let borrowed = EntryRef {
-                path: path.as_borrowed(),
-                oid: oid("changed"),
-            };
-            let mut out = Vec::new();
-            if owned_left {
-                merge_ordered(
-                    entry_source([owned]),
-                    entry_source([borrowed]),
-                    Unchanged::Drop,
-                    &mut out,
-                )
-                .unwrap();
-            } else {
-                merge_ordered(
-                    entry_source([borrowed]),
-                    entry_source([owned]),
-                    Unchanged::Drop,
-                    &mut out,
-                )
-                .unwrap();
+    fn modified_rows_reuse_the_buffered_path() {
+        let from = entry("data/é\t.bin", "original");
+        let to = entry(from.path.as_str(), "changed");
+        let allocation = to.path.as_str().as_ptr();
+        let mut out = Vec::new();
+        merge_ordered(
+            [from.as_borrowed()],
+            entry_source([to]),
+            Unchanged::Drop,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].path.as_str().as_ptr(), allocation);
+        assert_eq!(
+            out[0].change,
+            RowChange::Modified {
+                oid: oid("changed")
             }
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].path.as_str().as_ptr(), allocation);
-            assert_eq!(
-                out[0].change,
-                RowChange::Modified {
-                    oid: oid(if owned_left { "changed" } else { "original" })
-                }
-            );
-        }
+        );
     }
 
     #[test]
     fn ordered_merge_preserves_failure_and_does_not_read_ahead() {
         let mut calls = 0;
-        let mut right_calls = 0;
         let mut output = Vec::new();
+        let entries = [entry("y", "y"), entry("z", "z")];
+        let left = entries
+            .iter()
+            .map(Entry::as_borrowed)
+            .inspect(|_| calls += 1);
         let error = merge_ordered(
-            || {
-                calls += 1;
-                if calls == 1 {
-                    Ok(Some(entry("a", "a").into()))
-                } else {
-                    Err(CompareError::new(
-                        CompareErrorKind::GitObject,
-                        std::io::Error::other("cursor failure"),
-                    ))
-                }
-            },
-            || {
-                right_calls += 1;
-                Ok(Some(entry("z", "z").into()))
+            left,
+            |visit| {
+                visit(entry("a", "a").into());
+                Err(CompareError::new(
+                    CompareErrorKind::GitObject,
+                    std::io::Error::other("cursor failure"),
+                ))
             },
             Unchanged::Keep,
             &mut output,
         )
         .unwrap_err();
         assert_eq!(error.kind(), &CompareErrorKind::GitObject);
-        assert_eq!(calls, 2);
-        assert_eq!(right_calls, 1);
+        assert_eq!(calls, 1);
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].path.as_str(), "a");
-        assert_eq!(output[0].change, RowChange::Removed);
+        assert_eq!(output[0].change, RowChange::Added { oid: oid("a") });
     }
 
     #[test]
@@ -1016,6 +883,48 @@ mod tests {
                 change: RowChange::Added { oid: oid("1") }
             }]
         );
+    }
+
+    #[test]
+    fn unchanged_current_rows_borrow_their_paths_across_layouts() {
+        use gat_core::lock::{Lock, test_probes};
+
+        let tmp = crate::test_harness::test_repo();
+        let layout = layout(tmp.path());
+        let lock = Lock {
+            entries: vec![
+                entry("file-0000344.bin", "a"),
+                entry("file-0000388.bin", "b"),
+                entry("outside\t.bin", "c"),
+            ],
+        };
+        let depths = [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()];
+        for from in depths {
+            gat_io::StateStore::publish_repository_for_test(&layout, &lock, from).unwrap();
+            crate::test_harness::git(tmp.path(), &["add", "-A"]);
+            let snapshot = LockSnapshot::staged(&layout).unwrap();
+            for to in depths {
+                gat_io::StateStore::publish_repository_for_test(&layout, &lock, to).unwrap();
+                let store = StateStore::open(&layout).unwrap();
+                let before = test_probes::owned_entries();
+                let diff = compare_snapshot_with_current(
+                    &snapshot,
+                    &store,
+                    to,
+                    &Selection::root(),
+                    Unchanged::Drop,
+                )
+                .unwrap();
+                assert!(diff.is_empty());
+                let expected = if from == to && !from.is_flat() {
+                    // Only the first row of each shard crosses a statement step.
+                    snapshot.shards().len()
+                } else {
+                    0
+                };
+                assert_eq!(test_probes::owned_entries() - before, expected);
+            }
+        }
     }
 
     #[test]
@@ -1123,9 +1032,7 @@ mod tests {
     /// Structural coverage for current-vs-persisted access plans, not just
     /// output equivalence: an unscoped ("full")
     /// comparison must stream the current side through exactly one
-    /// shard-grouped cursor, never through the bounded scoped query path
-    /// (which would mean collecting the whole current state into a
-    /// `BTreeMap` first), while a scoped comparison must do the opposite.
+    /// shard-grouped cursor. A scoped comparison uses the path index.
     #[test]
     fn full_and_scoped_current_comparison_use_disjoint_access_plans() {
         use crate::test_harness::{commit_all, git, test_repo};
@@ -1174,7 +1081,7 @@ mod tests {
         assert_eq!(
             desired_rows_calls - before.1,
             0,
-            "an unscoped comparison must never collect current rows through the bounded scoped path"
+            "an unscoped comparison must use the shard index"
         );
         assert_eq!(
             shard_group_calls - before.2,
