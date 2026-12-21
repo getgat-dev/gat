@@ -138,7 +138,9 @@ impl<'a> ValidatedLockFile<'a> {
 
     /// Iterate borrowed semantic rows after complete certification.
     #[must_use = "consume the iterator to visit the validated rows"]
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + '_ {
+    pub fn rows(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + DoubleEndedIterator + '_ {
         self.rows.iter().map(|row| self.borrow_row(row))
     }
 

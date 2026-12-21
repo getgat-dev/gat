@@ -147,10 +147,10 @@ pub(super) fn inspect_live(root: &Path) -> Result<LiveLockState> {
         Err(source) => return Err(LockError::io("reading", &live_path, source)),
     }
     Ok(match super::persistence::on_disk_shape_at(&live_path) {
-        Ok(Some(shape)) => match super::persistence::load_shape_at(&live_path, shape) {
+        Ok(Some(shape)) => match super::persistence::read_shape_at(&live_path, shape) {
             Ok(lock) => LiveLockState::Valid {
                 shard_levels: shape.shard_levels(),
-                entries: lock.entries.len(),
+                entries: lock.len(),
             },
             Err(error) => LiveLockState::Invalid {
                 reason: LiveLockInvalidReason::LoadFailed(error),
@@ -268,10 +268,10 @@ fn inspect_candidate(
         Ok(Some(found)) if found != expected_shape => {
             RecoveryCandidateOutcome::Invalid(CandidateInvalidReason::ShapeMismatch)
         }
-        Ok(Some(_)) => match super::persistence::load_shape_at(path, expected_shape) {
+        Ok(Some(_)) => match super::persistence::read_shape_at(path, expected_shape) {
             Ok(lock) => RecoveryCandidateOutcome::Valid {
                 shard_levels: expected_shape.shard_levels(),
-                entries: lock.entries.len(),
+                entries: lock.len(),
             },
             Err(err) => RecoveryCandidateOutcome::Invalid(CandidateInvalidReason::LoadFailed(err)),
         },

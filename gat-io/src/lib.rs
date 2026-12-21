@@ -484,7 +484,7 @@ pub use lock::{
     LiveLockState, LockDomainError, LockError, LockMaintenanceState, LockStore, LockWriteGuard,
     MalformedRowReason, OnDiskKind, PendingLockReshape, PersistenceError, PreparedReshapeState,
     PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState, ReshapeRecoveryChoice,
-    ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
+    ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason, ValidatedLock,
 };
 pub use remote::{
     AsyncRemoteWriter, DOWNLOAD_BUFFER_BYTES, FileDeleteBatch, FileDeleteOutcome, FileGc,

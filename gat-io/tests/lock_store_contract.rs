@@ -75,6 +75,45 @@ fn oid_visit_preserves_shared_content_across_lock_shapes() {
 }
 
 #[test]
+fn validated_lock_reuses_the_same_input_for_selection_and_ownership() {
+    use gat_core::lexical_path::GatSubpath;
+    use gat_core::selection::Selection;
+
+    let selection =
+        Selection::from_scope_patterns(GatSubpath::normalize("data").unwrap(), vec![], vec![]);
+    let expected = Lock {
+        entries: vec![
+            entry("data/a\t.bin", 1),
+            entry("data/b.bin", 2),
+            entry("data/sub/c.bin", 3),
+            entry("other.bin", 1),
+        ],
+    };
+    for levels in shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        assert!(LockStore::read_repository(&layout).unwrap().is_empty());
+        publish(&layout, &expected, levels).unwrap();
+        let lock = LockStore::read_repository(&layout).unwrap();
+        publish(&layout, &sample_lock(), levels).unwrap();
+
+        assert_eq!(lock.len(), expected.entries.len());
+        assert!(
+            lock.ordered_rows(Some(&selection)).eq(expected.entries[..3]
+                .iter()
+                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+        );
+        assert!(
+            lock.ordered_rows(None).eq(expected
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+        );
+        assert_same_lock(&lock.into_lock(), &expected);
+    }
+}
+
+#[test]
 fn complete_publish_and_load_are_representation_independent() {
     for levels in shapes() {
         let temp = tempfile::tempdir().unwrap();
@@ -241,6 +280,7 @@ fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
                 ));
             };
             assert_conflict(LockStore::load_repository(&layout).unwrap_err());
+            assert_conflict(LockStore::read_repository(&layout).unwrap_err());
             assert_conflict(
                 LockStore::visit_repository_oids(&layout, |_| panic!("OID before validation"))
                     .unwrap_err(),
