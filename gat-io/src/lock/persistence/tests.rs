@@ -305,7 +305,7 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             Some(exact),
             |_| true,
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -317,7 +317,7 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             Some("data"),
             |path| path.starts_with("data/"),
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -365,7 +365,7 @@ fn single_file_visits_validate_before_callbacks() {
             None,
             |_| true,
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -414,7 +414,7 @@ fn validated_visits_consume_the_certified_generation_once() {
                         std::fs::remove_file(&file.full_path).unwrap();
                     }
                 }
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -656,7 +656,7 @@ fn load_returns_empty_lock_when_file_missing() {
 }
 
 #[test]
-fn flat_visit_certifies_the_file_once() {
+fn flat_visit_certifies_the_file_once_and_borrows_the_selected_rows() {
     // Core parse probes are thread-local; this pool cannot share counters
     // with other tests or split validation across workers.
     rayon::ThreadPoolBuilder::new()
@@ -677,13 +677,14 @@ fn flat_visit_certifies_the_file_once() {
             .unwrap();
 
             let before = crate::lock::test_support::file_validation_parses();
+            let owned = gat_core::lock::test_probes::owned_entries();
             let mut kept = Vec::new();
             visit_lock_rows_validated(
                 tmp.path(),
                 None,
                 |path| path.starts_with("data/"),
                 |entry| {
-                    kept.push(entry.path.clone());
+                    kept.push(entry.path.to_owned());
                     Ok(())
                 },
             )
@@ -693,6 +694,7 @@ fn flat_visit_certifies_the_file_once() {
                 1,
                 "a flat lock must be certified exactly once"
             );
+            assert_eq!(gat_core::lock::test_probes::owned_entries(), owned);
             assert_eq!(kept, vec!["data/b.bin", "data/c.bin"]);
         });
 }
@@ -777,7 +779,7 @@ fn multi_shard_selection_certifies_each_source_once() {
                 None,
                 |path| path == "data/f007.bin",
                 |entry| {
-                    kept.push(entry.path.clone());
+                    kept.push(entry.path.to_owned());
                     Ok(())
                 },
             )
@@ -880,7 +882,7 @@ fn visit_lock_rows_validated_accepts_a_crlf_flat_lock() {
         None,
         |_| true,
         |entry| {
-            kept.push(entry.path.clone());
+            kept.push(entry.path.to_owned());
             Ok(())
         },
     )
@@ -917,7 +919,7 @@ fn visit_lock_rows_validated_accepts_crlf_across_multiple_shards() {
         None,
         |_| true,
         |entry| {
-            kept.push(entry.path.clone());
+            kept.push(entry.path.to_owned());
             Ok(())
         },
     )

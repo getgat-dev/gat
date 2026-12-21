@@ -3,11 +3,10 @@ use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPathRef;
-use gat_core::lock::Entry;
 #[cfg(any(test, feature = "test-support"))]
 use gat_core::lock::Lock;
-use gat_core::lock::validated::{ValidatedLockFile, entry_from_validated_parts};
-use gat_core::lock::{LockShardId, LockShardLevels};
+use gat_core::lock::validated::ValidatedLockFile;
+use gat_core::lock::{Entry, EntryRef, LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
@@ -341,7 +340,7 @@ impl LockSnapshot {
         out: &mut Vec<Entry>,
     ) -> Result<(), LockSnapshotError> {
         self.with_shard_rows_matching(shard, keep, |rows| {
-            out.extend(rows.map(|(path, oid)| entry_from_validated_parts(path, oid)));
+            out.extend(rows.map(|(path, oid)| Entry::from(EntryRef { path, oid })));
             Ok(())
         })
     }
