@@ -176,6 +176,8 @@ pub enum MountError {
         defining_scope: ConfigScope,
         write_scope: ConfigScope,
     },
+    #[error("could not read the mount source lock")]
+    SourceLock(#[source] crate::RepositoryAccessError),
     #[error("could not prepare mount source")]
     Source {
         kind: MountSourceErrorKind,
@@ -417,7 +419,9 @@ fn add_mount(
                 pre_config,
                 scoped,
                 post_effective,
-                prepared.rows(selection),
+                prepared
+                    .read_rows(selection, progress)
+                    .map_err(MountError::SourceLock)?,
             ))?;
             Ok(MountOutcome::Added {
                 scope,
@@ -555,7 +559,9 @@ fn update_mount(
                     pre_config.clone(),
                     scoped,
                     post_effective,
-                    prepared_source.rows(selection),
+                    prepared_source
+                        .read_rows(selection, progress)
+                        .map_err(MountError::SourceLock)?,
                 ))?;
                 Ok(Attempt::Applied(Box::new(MountOutcome::Updated {
                     scope: request.scope,

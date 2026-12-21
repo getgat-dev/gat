@@ -25,6 +25,11 @@ impl From<MountError> for Failure {
         match err {
             MountError::Repository(source) => (*source).into(),
             MountError::Workflow(source) => (*source).into(),
+            MountError::SourceLock(ref source) => Self::with_source(
+                super::super::repository::repository_access_diagnostic(source.kind())
+                    .with_detail("The affected lock belongs to the mount source repository."),
+                err,
+            ),
             MountError::RootOwnedAssets { ref path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::MountOwnedPath,

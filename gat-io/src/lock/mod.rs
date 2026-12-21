@@ -71,7 +71,7 @@ impl LockStore {
     /// Validate the complete repository lock before exposing borrowed rows.
     /// A repository without a lock yields an empty view.
     pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
-        persistence::read(layout.root_path())
+        Self::read_at(layout.root_path())
     }
 
     /// Load and fully validate the logical lock, independent of its
@@ -110,8 +110,10 @@ impl LockStore {
         persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
-    /// Borrow selected rows after validating the whole lock. Use
-    /// [`Entry::from`] to retain a row after the callback returns.
+    /// Borrow selected rows after validating the whole lock. When an exact
+    /// path exists, only that row reaches `keep`. Otherwise the path might
+    /// name a directory, so `keep` decides for every row in path order.
+    /// Use [`Entry::from`] to retain a row after the callback returns.
     pub fn visit_repository(
         layout: &crate::RepositoryLayout,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
@@ -135,16 +137,8 @@ impl LockStore {
         persistence::visit_oids(layout.root_path(), visit)
     }
 
-    pub(crate) fn visit_selected<E: From<LockError>>(
-        root: &std::path::Path,
-        exact_path: Option<&gat_core::lexical_path::GatPath>,
-        visit: impl FnMut(EntryRef<'_>) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        persistence::visit_borrowed_rows(
-            root,
-            exact_path.map(gat_core::lexical_path::GatPath::as_str),
-            visit,
-        )
+    pub(crate) fn read_at(root: &std::path::Path) -> Result<ValidatedLock> {
+        persistence::read(root)
     }
 
     /// Publish the complete logical lock at the configured shard depth,
@@ -348,7 +342,6 @@ pub mod test_support {
     }
 
     thread_local! {
-        static SELECTED_SHARD_PARSES: Cell<usize> = const { Cell::new(0) };
         static MERGE_HEAD_COMPARISONS: Cell<usize> = const { Cell::new(0) };
         static FULL_SHARD_TEXT_READS: Cell<usize> = const { Cell::new(0) };
         static RENDER_ENTRIES_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -383,14 +376,6 @@ pub mod test_support {
     #[must_use]
     pub fn file_validation_parses() -> usize {
         gat_core::lock::test_probes::file_validation_parses()
-    }
-
-    pub fn record_selected_shard_parse() {
-        SELECTED_SHARD_PARSES.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn selected_shard_parses() -> usize {
-        SELECTED_SHARD_PARSES.with(Cell::get)
     }
 
     pub fn record_merge_head_comparison() {

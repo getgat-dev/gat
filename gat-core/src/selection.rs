@@ -109,17 +109,6 @@ impl Selection {
         self.filter.excluded_subtrees()
     }
 
-    /// The scope path when no include/exclude glob narrows it, so the scope
-    /// alone decides which rows are selected.
-    #[must_use]
-    pub const fn exact_scope_path(&self) -> Option<&crate::lexical_path::GatPath> {
-        if self.has_globs() {
-            None
-        } else {
-            self.scope_path()
-        }
-    }
-
     /// Whether `candidate` (a canonical, root-relative tracked path) is
     /// selected: it must fall under the scope, and its path *relative to
     /// that scope* must satisfy the include/exclude filter (empty include

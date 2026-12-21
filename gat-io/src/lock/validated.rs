@@ -1,6 +1,7 @@
 //! Read access to a complete repository lock after cross-file validation.
 
 use super::{Lock, merged_rows};
+use gat_core::lexical_path::GatSubpathRef;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{Entry, EntryRef};
 use gat_core::oid::Oid;
@@ -44,6 +45,22 @@ impl ValidatedLock {
         selection: Option<&'a Selection>,
     ) -> impl Iterator<Item = EntryRef<'a>> {
         merged_entries(&self.files, selection)
+    }
+
+    /// Reparenting needs each selected name relative to its scope. Keep
+    /// the original path as the merge key and filter before the merge.
+    pub(crate) fn relative_entries<'a>(
+        &'a self,
+        selection: &'a Selection,
+    ) -> impl Iterator<Item = (GatSubpathRef<'a>, Oid)> {
+        let rows = self.files.iter().map(|file| {
+            file.scoped_entries(selection.scope_path())
+                .filter_map(|entry| {
+                    let relative = selection.selected_relative(entry.path)?;
+                    Some((entry.path, (relative, entry.oid)))
+                })
+        });
+        merged_rows(rows).map(|(_, item, _)| item)
     }
 
     /// Group copies of the same object together, in path order within each
