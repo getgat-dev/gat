@@ -1,10 +1,6 @@
 //! Pure, three-way semantic merge of `gat.lock` content, keyed by canonical
-//! tracked path instead of by text line/hunk. This module
-//! has no knowledge of Git, files, or the merge-driver protocol at all --
-//! it only implements the merge *rule* over already-parsed [`Lock`]
-//! values, so it can be unit-tested directly and reused by both the
-//! flat-file and sharded on-disk shapes (each shard file is itself a
-//! self-contained lock document, so the same rule applies unchanged).
+//! tracked path. Owned locks and validated single-file views use the
+//! same rule for a flat lock or one self-contained shard.
 //!
 //! For every path in the union of `ancestor`/`ours`/`theirs`, a value is
 //! the optional `oid` (`None` meaning "not tracked at this path in this
@@ -26,10 +22,12 @@
 //! file/directory-prefix conflicts. Success certifies single-file invariants;
 //! shard placement and cross-shard validation remain the caller's responsibility.
 
+use super::reader::ValidatedLockFile;
 use super::{Entry, Lock};
 use crate::lexical_path::GatPath;
 use crate::oid::Oid;
 use std::cmp::Ordering;
+use std::iter::Peekable;
 
 /// A same-path change that can't be resolved automatically: both sides
 /// changed `path` relative to the ancestor, to different values (including
@@ -64,17 +62,38 @@ pub enum MergeConflict {
 /// Inputs must have unique canonical paths; their entry order is immaterial.
 /// This does not validate shard placement or conflicts with other files.
 pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock, MergeConflict> {
-    let mut entries = Vec::new();
-    let mut conflicts = Vec::new();
-    let [mut base, mut left, mut right] = [ancestor, ours, theirs].map(|mut lock| {
+    let rows = [ancestor, ours, theirs].map(|mut lock| {
         if !lock.entries.is_sorted_by(|a, b| a.path <= b.path) {
             lock.entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         }
-        lock.entries.into_iter().peekable()
+        lock.entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.oid))
     });
+    merge_rows(rows)
+}
+
+/// Merge validated single-file stages. A missing stage represents the empty
+/// map. Only paths retained in the result or a conflict need to be copied.
+pub fn merge_validated_files(
+    ancestor: Option<ValidatedLockFile<'_>>,
+    ours: Option<ValidatedLockFile<'_>>,
+    theirs: Option<ValidatedLockFile<'_>>,
+) -> Result<Lock, MergeConflict> {
+    let rows =
+        [&ancestor, &ours, &theirs].map(|stage| stage.iter().flat_map(ValidatedLockFile::rows));
+    merge_rows(rows)
+}
+
+fn merge_rows<P: Ord + Into<GatPath>>(
+    rows: [impl Iterator<Item = (P, Oid)>; 3],
+) -> Result<Lock, MergeConflict> {
+    let [mut base, mut left, mut right] = rows.map(Iterator::peekable);
+    let mut entries = Vec::new();
+    let mut conflicts = Vec::new();
 
     // Paths present only in the ancestor were deleted by both sides.
-    // Walk the union of the two tips and move one path into each result.
+    // Walk the union of the two tips, retaining one path per result.
     while let Some((path, ov, tv)) = next_path(&mut left, &mut right) {
         let av = ancestor_oid(&mut base, &path);
         let resolved = if ov == tv {
@@ -88,7 +107,7 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
             // already retained while still collecting every conflict.
             entries.clear();
             conflicts.push(Conflict {
-                path,
+                path: path.into(),
                 ancestor: av,
                 ours: ov,
                 theirs: tv,
@@ -100,7 +119,10 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
         if conflicts.is_empty()
             && let Some(oid) = resolved
         {
-            entries.push(Entry { path, oid });
+            entries.push(Entry {
+                path: path.into(),
+                oid,
+            });
         }
     }
 
@@ -116,36 +138,38 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
     Ok(Lock { entries })
 }
 
-type Entries = std::iter::Peekable<std::vec::IntoIter<Entry>>;
-
-fn ancestor_oid(base: &mut Entries, path: &GatPath) -> Option<Oid> {
+fn ancestor_oid<P: Ord>(
+    base: &mut Peekable<impl Iterator<Item = (P, Oid)>>,
+    path: &P,
+) -> Option<Oid> {
     loop {
-        match base.peek()?.path.cmp(path) {
+        match base.peek()?.0.cmp(path) {
             Ordering::Less => {
                 base.next();
             }
-            Ordering::Equal => return base.next().map(|entry| entry.oid),
+            Ordering::Equal => return base.next().map(|(_, oid)| oid),
             Ordering::Greater => return None,
         }
     }
 }
 
-fn next_path(
-    left: &mut Entries,
-    right: &mut Entries,
-) -> Option<(GatPath, Option<Oid>, Option<Oid>)> {
+fn next_path<P: Ord, I: Iterator<Item = (P, Oid)>>(
+    left: &mut Peekable<I>,
+    right: &mut Peekable<I>,
+) -> Option<(P, Option<Oid>, Option<Oid>)> {
     let order = match (left.peek(), right.peek()) {
-        (Some(l), Some(r)) => l.path.cmp(&r.path),
+        (Some((l, _)), Some((r, _))) => l.cmp(r),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => return None,
     };
     match order {
-        Ordering::Less => left.next().map(|l| (l.path, Some(l.oid), None)),
-        Ordering::Greater => right.next().map(|r| (r.path, None, Some(r.oid))),
+        Ordering::Less => left.next().map(|(path, oid)| (path, Some(oid), None)),
+        Ordering::Greater => right.next().map(|(path, oid)| (path, None, Some(oid))),
         Ordering::Equal => {
-            let l = left.next()?;
-            Some((l.path, Some(l.oid), Some(right.next()?.oid)))
+            let (path, ours) = left.next()?;
+            let (_, theirs) = right.next()?;
+            Some((path, Some(ours), Some(theirs)))
         }
     }
 }
@@ -210,6 +234,31 @@ mod tests {
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const OID_C: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdd";
+
+    #[test]
+    fn validated_stages_and_owned_locks_resolve_the_same_changes_and_conflicts() {
+        let stages = [
+            Lock::default(),
+            lock(&[("a", OID_A), ("é\t", OID_B)]),
+            lock(&[("é\t", OID_C), ("a", OID_A)]),
+            lock(&[("a", OID_B), ("é\t/file", OID_A)]),
+            lock(&[("z", OID_A)]),
+        ];
+        let file = |lock: &Lock| {
+            (!lock.entries.is_empty())
+                .then(|| ValidatedLockFile::parse_compact(&lock.to_string()).unwrap())
+        };
+        for base in &stages {
+            for left in &stages {
+                for right in &stages {
+                    assert_eq!(
+                        merge_validated_files(file(base), file(left), file(right)),
+                        merge_three_way(base.clone(), left.clone(), right.clone())
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn retained_and_conflicting_paths_move_from_input_rows() {
