@@ -1,6 +1,7 @@
 //! Resolve transfer destinations within one operation's catalog and policy.
 
-use gat_core::{lexical_path::GatPath, name::RemoteName};
+use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::name::RemoteName;
 use gat_engine::{EffectivePathPolicy, RemoteCatalog, ResolvedRemote, UnknownRemoteOverrideError};
 
 /// No explicit remote, route, or default remote applies to a transferred path.
@@ -28,7 +29,7 @@ impl<'a> TransferRoutes<'a> {
         &mut self,
         policy: &EffectivePathPolicy,
         catalog: &RemoteCatalog,
-        path: &GatPath,
+        path: GatPathRef<'_>,
     ) -> Result<ResolvedRemote, E>
     where
         E: From<UnknownRemoteOverrideError> + From<MissingRemoteConfigError>,
@@ -40,7 +41,9 @@ impl<'a> TransferRoutes<'a> {
         // validation order for empty selections and per-path failures.
         let remote = policy
             .resolved_remote_for_path(catalog, self.remote_override, path)?
-            .ok_or_else(|| MissingRemoteConfigError { path: path.clone() })?;
+            .ok_or_else(|| MissingRemoteConfigError {
+                path: path.to_owned(),
+            })?;
         if self.remote_override.is_some() {
             self.resolved_override = Some(remote);
         }
@@ -60,7 +63,7 @@ mod tests {
         catalog: &RemoteCatalog,
         path: &GatPath,
     ) -> Result<ResolvedRemote, RepairError> {
-        routes.resolve(policy, catalog, path)
+        routes.resolve(policy, catalog, path.as_borrowed())
     }
 
     #[test]

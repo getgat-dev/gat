@@ -91,7 +91,7 @@ use crate::repository_layout::RepositoryLayout;
 use crate::sql::{
     for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
 };
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -477,6 +477,10 @@ impl ShardIdDecoder {
 /// resulting error detail.
 pub(crate) fn decode_path(raw: String, context: &str) -> Result<GatPath> {
     GatPath::from_canonical_string(raw).map_err(|source| invalid_path(context, source))
+}
+
+fn decode_path_ref<'a>(raw: &'a str, context: &str) -> Result<GatPathRef<'a>> {
+    GatPathRef::parse_canonical(raw).map_err(|source| invalid_path(context, source))
 }
 
 fn invalid_path(

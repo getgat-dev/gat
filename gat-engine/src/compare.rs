@@ -20,10 +20,11 @@
 //! Only output paths need owned entries. `gat diff` keeps its `K` changed
 //! rows and `gat status` keeps the `N` rows it prints.
 
+use crate::LockEntry;
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, EntryRef, LockShardId, LockShardLevels};
+use gat_core::lock::{LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
@@ -176,53 +177,12 @@ impl Unchanged {
     }
 }
 
-/// Git rows borrow from a certified view. SQLite rows can move their owned
-/// paths straight into the output.
-enum MergeRow<'a> {
-    Borrowed(EntryRef<'a>),
-    Owned(Entry),
-}
-
-impl MergeRow<'_> {
-    fn as_borrowed(&self) -> EntryRef<'_> {
-        match self {
-            Self::Borrowed(entry) => *entry,
-            Self::Owned(entry) => entry.as_borrowed(),
-        }
-    }
-
-    fn into_owned(self) -> Entry {
-        match self {
-            Self::Borrowed(entry) => entry.into(),
-            Self::Owned(entry) => entry,
-        }
-    }
-}
-
-impl From<Entry> for MergeRow<'_> {
-    fn from(entry: Entry) -> Self {
-        Self::Owned(entry)
-    }
-}
-
-impl From<DesiredRow> for MergeRow<'_> {
-    fn from(row: DesiredRow) -> Self {
-        row.into_entry().into()
-    }
-}
-
-impl<'a> From<EntryRef<'a>> for MergeRow<'a> {
-    fn from(entry: EntryRef<'a>) -> Self {
-        Self::Borrowed(entry)
-    }
-}
-
 /// Merge two path-ordered sources, retaining at most one pending row per side.
 /// Both persisted and current rows carry native OIDs; conversion from a
 /// desired-state row moves its fields without allocation.
 fn merge_ordered<'l, 'r>(
-    mut left: impl FnMut() -> Result<Option<MergeRow<'l>>>,
-    mut right: impl FnMut() -> Result<Option<MergeRow<'r>>>,
+    mut left: impl FnMut() -> Result<Option<LockEntry<'l>>>,
+    mut right: impl FnMut() -> Result<Option<LockEntry<'r>>>,
     unchanged: Unchanged,
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
@@ -253,8 +213,8 @@ fn merge_ordered<'l, 'r>(
                 if !same || unchanged.keeps() {
                     out.push(ChangedRow {
                         path: match from {
-                            MergeRow::Owned(entry) => entry.path,
-                            MergeRow::Borrowed(_) => to.into_owned().path,
+                            LockEntry::Owned(entry) => entry.path,
+                            LockEntry::Borrowed(_) => to.into_owned().path,
                         },
                         change: if same {
                             RowChange::Unchanged { oid }
@@ -303,8 +263,8 @@ fn take_ordered<L, R>(
 }
 
 fn entry_source<'a>(
-    entries: impl IntoIterator<Item = impl Into<MergeRow<'a>>>,
-) -> impl FnMut() -> Result<Option<MergeRow<'a>>> {
+    entries: impl IntoIterator<Item = impl Into<LockEntry<'a>>>,
+) -> impl FnMut() -> Result<Option<LockEntry<'a>>> {
     let mut iter = entries.into_iter();
     move || Ok(iter.next().map(Into::into))
 }
@@ -597,7 +557,7 @@ fn compare_snapshot_with_current(
     let mut out = Vec::new();
     if from.shard_levels().is_flat() {
         store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            let right = || Ok(rows.next()?.map(MergeRow::from));
+            let right = || Ok(rows.next()?.map(LockEntry::from));
             match from.shards().first() {
                 Some(shard) => from.with_shard_rows(shard, selection, |left| {
                     merge_ordered(entry_source(left), right, unchanged, &mut out)
@@ -665,7 +625,7 @@ fn compare_snapshot_with_current(
             store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
                 merge_ordered(
                     entry_source(left),
-                    || Ok(rows.next()?.map(MergeRow::from)),
+                    || Ok(rows.next()?.map(LockEntry::from)),
                     unchanged,
                     &mut out,
                 )
@@ -679,6 +639,7 @@ fn compare_snapshot_with_current(
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::{Entry, EntryRef};
     use std::error::Error as _;
 
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
@@ -1506,6 +1467,7 @@ mod tests {
 mod coherent_context_tests {
     use super::*;
     use gat_core::config::Config;
+    use gat_core::lock::Entry;
     use gat_core::progress::NoopProgress;
 
     #[test]

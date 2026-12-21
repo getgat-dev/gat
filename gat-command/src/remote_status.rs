@@ -10,14 +10,15 @@ use gat_core::progress::{
 };
 use gat_engine::{
     CopyRequest, DesiredOperation, HistoryError, ObjectDemand, RemoteCatalogError, RemoteCopy,
-    RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, visit_current_state_objects, visit_history_objects,
+    RemoteId, RemotePresenceError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
+    visit_transfer_entries,
 };
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRemoteObject {
-    pub object: SelectedObject,
+    pub oid: Oid,
+    pub representative_path: gat_core::lexical_path::GatPath,
     pub remote_name: RemoteName,
     pub route: Option<RouteName>,
     /// A push with this selection skips every path requiring this copy
@@ -138,41 +139,40 @@ pub fn remote_status_with_desired_operation(
     );
     let mut checked = 0;
     let mut pending = PendingCopies::default();
-    let mut visit = |object: SelectedObject| -> Result<(), RemoteStatusError> {
-        let remote = routes.resolve::<RemoteStatusError>(
-            routing.policy,
-            routing.remotes_catalog,
-            &object.representative_path,
-        )?;
-        // Keep the first path and route for display, but any eligible path
-        // lets a broad push satisfy the same destination and object.
-        let key = (remote.id(), object.oid);
-        let excluded = push_scope
-            .excluded_by(&object.representative_path)
-            .is_some();
-        let request = demand.route(object, remote, |prior| {
-            routes
-                .resolve::<RemoteStatusError>(routing.policy, routing.remotes_catalog, prior)
-                .map(|route| Some(route.id()))
-        })?;
-        if matches!(request, CopyRequest::First(_)) {
-            checked += 1;
-            if excluded {
-                pending.mount_only.insert(key);
+    let walked = visit_transfer_entries(
+        repo,
+        desired_view,
+        request.history.as_ref(),
+        &selection,
+        |object| -> Result<(), RemoteStatusError> {
+            let entry = object.as_borrowed();
+            let remote = routes.resolve::<RemoteStatusError>(
+                routing.policy,
+                routing.remotes_catalog,
+                entry.path,
+            )?;
+            // Keep the first path and route for display, but any eligible path
+            // lets a broad push satisfy the same destination and object.
+            let key = (remote.id(), entry.oid);
+            let excluded = push_scope.excluded_by(entry.path).is_some();
+            let request = demand.route(object, remote, |prior| {
+                routes
+                    .resolve::<RemoteStatusError>(routing.policy, routing.remotes_catalog, prior)
+                    .map(|route| Some(route.id()))
+            })?;
+            if matches!(request, CopyRequest::First(_)) {
+                checked += 1;
+                if excluded {
+                    pending.mount_only.insert(key);
+                }
+            } else if !excluded {
+                pending.mount_only.remove(&key);
             }
-        } else if !excluded {
-            pending.mount_only.remove(&key);
-        }
-        let admitting = check.take().expect("a failed check ends the walk");
-        check = Some(admitting.check(request, &mut pending.retire())?);
-        Ok(())
-    };
-
-    let walked = if let Some(history) = &request.history {
-        visit_history_objects(repo, history, &selection, |entry| visit(entry.into()))
-    } else {
-        visit_current_state_objects(desired_view, &selection, &mut visit).map(|()| false)
-    };
+            let admitting = check.take().expect("a failed check ends the walk");
+            check = Some(admitting.check(request, &mut pending.retire())?);
+            Ok(())
+        },
+    );
     // A failed check ended the walk with its failure. Otherwise drain
     // started checks even when the walk failed: an earlier object's check
     // failure takes precedence over a later walk failure.
@@ -193,10 +193,8 @@ pub fn remote_status_with_desired_operation(
         .map(|copy| {
             Ok(MissingRemoteObject {
                 requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
-                object: SelectedObject {
-                    oid: copy.oid,
-                    representative_path: copy.representative_path,
-                },
+                oid: copy.oid,
+                representative_path: copy.representative_path,
                 remote_name: catalog.remote_name(copy.remote.id())?,
                 route: policy.route_name(&copy.remote)?.cloned(),
             })

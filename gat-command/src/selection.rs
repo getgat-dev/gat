@@ -1,6 +1,6 @@
 //! Command-only policy. Engine reads always receive a resolved predicate.
 use gat_core::config::{Config, MountOwner};
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::GatPathRef;
 use gat_core::selection::Selection;
 use gat_engine::EffectivePathPolicy;
 use std::borrow::Cow;
@@ -33,7 +33,7 @@ impl<'a> PushScope<'a> {
         }
     }
 
-    pub(crate) fn excluded_by(&mut self, path: &GatPath) -> Option<MountOwner<'a>> {
+    pub(crate) fn excluded_by(&mut self, path: GatPathRef<'_>) -> Option<MountOwner<'a>> {
         let Self::Broad { policy, last } = self else {
             return None;
         };

@@ -1,35 +1,20 @@
 //! Streaming object selection for current desired state and Git history.
 
 use super::RemoteCopy;
+use crate::LockEntry;
 use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{EntryRef, LockError};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// One required object with a deterministic representative tracked path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelectedObject {
-    pub oid: Oid,
-    pub representative_path: GatPath,
-}
-
-impl From<EntryRef<'_>> for SelectedObject {
-    fn from(entry: EntryRef<'_>) -> Self {
-        Self {
-            oid: entry.oid,
-            representative_path: entry.path.to_owned(),
-        }
-    }
-}
 
 /// One demand per destination and OID. Current selections arrive in
 /// strictly increasing path order, so the pinned ledger can answer
@@ -70,9 +55,9 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
     /// for the current one. Excluded paths have no destination.
     fn admit<E: From<crate::RepositoryStateError>>(
         &mut self,
-        object: &SelectedObject,
+        object: EntryRef<'_>,
         destination: K,
-        mut resolve: impl FnMut(&GatPath) -> Result<Option<K>, E>,
+        mut resolve: impl FnMut(GatPathRef<'_>) -> Result<Option<K>, E>,
     ) -> Result<bool, E> {
         if self.first.len() + self.recent.len() >= Self::WINDOW
             && let Some(earlier) = &mut self.earlier
@@ -98,7 +83,7 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
         if let Some(earlier) = &mut self.earlier {
             let mut admit = Ok(true);
             earlier
-                .visit(oid, &object.representative_path, |path| {
+                .visit(oid, object.path, |path| {
                     admit = resolve(path).map(|key| {
                         new_object &= key.is_none();
                         key != Some(destination)
@@ -134,20 +119,23 @@ impl ObjectDemand<'_, RemoteId> {
     /// Resolve a current or historical entry to its destination's demand.
     pub fn route<E: From<crate::RepositoryStateError>>(
         &mut self,
-        object: SelectedObject,
+        object: LockEntry<'_>,
         remote: ResolvedRemote,
-        resolve: impl FnMut(&GatPath) -> Result<Option<RemoteId>, E>,
+        resolve: impl FnMut(GatPathRef<'_>) -> Result<Option<RemoteId>, E>,
     ) -> Result<CopyRequest, E> {
-        let oid = object.oid;
+        let entry = object.as_borrowed();
         let destination = remote.id();
-        if self.admit(&object, destination, resolve)? {
+        if self.admit(entry, destination, resolve)? {
             Ok(CopyRequest::First(RemoteCopy::new(
-                oid,
-                object.representative_path,
+                entry.oid,
+                object.into_owned().path,
                 remote,
             )))
         } else if self.earlier.is_some() {
-            Ok(CopyRequest::SharedPath { oid, destination })
+            Ok(CopyRequest::SharedPath {
+                oid: entry.oid,
+                destination,
+            })
         } else {
             Ok(CopyRequest::RepeatedHistory)
         }
@@ -156,10 +144,7 @@ impl ObjectDemand<'_, RemoteId> {
 
 impl ObjectDemand<'_, ()> {
     /// All selected paths share one local cache, regardless of route.
-    pub fn request(
-        &mut self,
-        object: &SelectedObject,
-    ) -> Result<bool, crate::RepositoryStateError> {
+    pub fn request(&mut self, object: EntryRef<'_>) -> Result<bool, crate::RepositoryStateError> {
         self.admit(object, (), |_| Ok(Some(())))
     }
 
@@ -185,26 +170,30 @@ impl ObjectDemand<'_, ()> {
     }
 }
 
-/// Streams selected desired-state rows through an engine-owned error surface.
-pub fn visit_current_state_objects<E>(
-    view: DesiredView<'_>,
+/// Visit entries from committed history or the current desired view.
+/// Returns whether the selected history is shallow. Historical paths can
+/// stay borrowed until a destination needs a representative.
+pub fn visit_transfer_entries<E>(
+    repo: &Repo,
+    current: DesiredView<'_>,
+    history: Option<&HistorySelection>,
     selection: &Selection,
-    mut sink: impl FnMut(SelectedObject) -> Result<(), E>,
-) -> Result<(), E>
+    mut visit: impl FnMut(LockEntry<'_>) -> Result<(), E>,
+) -> Result<bool, E>
 where
-    E: From<crate::RepositoryStateError>,
+    E: From<HistoryError> + From<LockError> + From<crate::RepositoryStateError>,
 {
-    view.visit_entries(selection, |entry| {
-        sink(SelectedObject {
-            oid: entry.oid,
-            representative_path: entry.path,
-        })
-    })
+    if let Some(history) = history {
+        visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
+    } else {
+        current.visit_entries(selection, |entry| visit(entry.into()))?;
+        Ok(false)
+    }
 }
 
-/// Lend historical matches so a fetch can discard repeated objects before owning paths.
+/// Lend historical matches so callers can discard repeated objects before owning paths.
 #[doc(hidden)]
-pub fn visit_history_objects<E>(
+pub fn visit_history_entries<E>(
     repo: &Repo,
     history: &HistorySelection,
     selection: &Selection,
@@ -340,6 +329,52 @@ mod tests {
     }
 
     #[test]
+    fn history_owns_one_representative_per_destination() {
+        use crate::transfer::fixtures;
+        use gat_core::lock::test_probes;
+        use gat_core::progress::NoopProgress;
+
+        let storage = tempfile::tempdir().unwrap();
+        let remotes = ["one", "two"].map(|name| {
+            (
+                name,
+                gat_io::remote_file_url_for_test(&storage.path().join(name)),
+            )
+        });
+        let (_tmp, repo) = fixtures::repository(&remotes);
+        let operation =
+            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+        let selection = Selection::root();
+        let mut demand = ObjectDemand::new(None, &selection);
+        let before = test_probes::owned_entries();
+        for (name, destination, first) in [
+            ("a", "one", true),
+            ("b", "one", false),
+            ("c", "two", true),
+            ("d", "two", false),
+        ] {
+            let entry = EntryRef {
+                path: GatPathRef::parse_canonical(name).unwrap(),
+                oid: oid(0),
+            };
+            let request = demand
+                .route::<crate::RepositoryStateError>(
+                    entry.into(),
+                    fixtures::resolved(&operation, destination),
+                    |_| unreachable!("historical selection has no desired index"),
+                )
+                .unwrap();
+            match request {
+                CopyRequest::First(copy) if first => assert_eq!(copy.representative_path, name),
+                CopyRequest::RepeatedHistory if !first => {}
+                _ => panic!("unexpected admission for {name} via {destination}"),
+            }
+        }
+        assert_eq!(demand.objects(), 1);
+        assert_eq!(test_probes::owned_entries() - before, 2);
+    }
+
+    #[test]
     fn current_demand_is_bounded_and_rechecks_eligibility_and_routes_after_eviction() {
         let tmp = git_repo();
         let window = ObjectDemand::<u8>::WINDOW;
@@ -359,20 +394,23 @@ mod tests {
         let scope = Selection::root();
         let mut demand = ObjectDemand::new(Some(view), &scope);
         prime_window(&mut demand, 1_u8);
-        let route = |path: &GatPath| match path.as_str() {
+        let route = |path: GatPathRef<'_>| match path.as_str() {
             "a/mounted" => None,
             "d/second" | "f/second" => Some(2_u8),
             _ => Some(1_u8),
         };
         let mut admitted = Vec::new();
-        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
-            let Some(destination) = route(&object.representative_path) else {
+        view.visit_entries::<crate::RepositoryStateError>(&scope, |object| {
+            let Some(destination) = route(object.path.as_borrowed()) else {
                 return Ok(());
             };
-            let first = demand
-                .admit::<crate::RepositoryStateError>(&object, destination, |p| Ok(route(p)))?;
+            let first = demand.admit::<crate::RepositoryStateError>(
+                object.as_borrowed(),
+                destination,
+                |p| Ok(route(p)),
+            )?;
             if object.oid == oid(0) && first {
-                admitted.push(object.representative_path);
+                admitted.push(object.path);
             }
             assert!(demand.first.len() + demand.recent.len() <= window);
             Ok(())
@@ -404,18 +442,22 @@ mod tests {
         prime_window(&mut demand, 1_u8);
         demand.first.remove(&oid(1));
 
-        let route = |p: &GatPath| match p.as_str() {
+        let route = |p: GatPathRef<'_>| match p.as_str() {
             "b" | "e" | "f" | "g" => 2,
             _ => 1,
         };
         let mut admitted = Vec::new();
-        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
-            let path = &object.representative_path;
-            if demand.admit::<crate::RepositoryStateError>(&object, route(path), |previous| {
-                assert_ne!(path.as_str(), "d", "the first route should still be local");
-                Ok(Some(route(previous)))
-            })? {
-                admitted.push(object.representative_path);
+        view.visit_entries::<crate::RepositoryStateError>(&scope, |object| {
+            let path = object.path.as_borrowed();
+            if demand.admit::<crate::RepositoryStateError>(
+                object.as_borrowed(),
+                route(path),
+                |previous| {
+                    assert_ne!(path.as_str(), "d", "the first route should still be local");
+                    Ok(Some(route(previous)))
+                },
+            )? {
+                admitted.push(object.path);
             }
             assert!(demand.first.len() + demand.recent.len() <= window);
             Ok(())
@@ -450,8 +492,8 @@ mod tests {
         let view = DesiredView::new(&store);
         let mut demand = ObjectDemand::new(Some(view), &scope);
         prime_window(&mut demand, ());
-        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
-            assert!(demand.request(&object)?);
+        view.visit_entries::<crate::RepositoryStateError>(&scope, |object| {
+            assert!(demand.request(object.as_borrowed())?);
             Ok(())
         })
         .unwrap();
