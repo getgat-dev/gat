@@ -203,6 +203,13 @@ fn certified_oids_preserve_order_and_repeated_values() {
     let view = ValidatedLockFile::parse(&text).unwrap();
     assert_eq!(view.oids().len(), lock.entries.len());
     assert!(view.oids().eq(lock.entries.iter().map(|entry| entry.oid)));
+
+    let ids = {
+        let source = lock.to_string();
+        ValidatedLockFile::parse(&source).unwrap().into_oids()
+    };
+    assert_eq!(ids.len(), lock.entries.len());
+    assert!(ids.eq(view.oids()));
 }
 
 #[test]
