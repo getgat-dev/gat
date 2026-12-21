@@ -206,6 +206,58 @@ fn malformed_shard_identity_retains_the_physical_path_and_semantic_source() {
 }
 
 #[test]
+fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
+    use gat_core::lock::LockShardId;
+    use gat_io::{DesiredQuery, DesiredRefreshError, LockDomainError, LockError, StateStore};
+
+    for (file, child) in [("foo", "foo/bar"), ("é\t", "é\t/x")] {
+        for indexed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let layout = RepositoryLayout::at(temp.path().to_path_buf());
+            let mut store = StateStore::open(&layout).unwrap();
+            std::fs::create_dir(temp.path().join("gat.lock")).unwrap();
+            let write_shard = |path| {
+                let row = entry(path, 1);
+                let id = LockShardId::for_path(&row.path, LockShardLevels::new(1).unwrap());
+                let shard = temp.path().join(id.to_canonical_string());
+                assert!(!shard.exists(), "fixture needs distinct shards");
+                std::fs::write(shard, Lock { entries: vec![row] }.to_string()).unwrap();
+            };
+            write_shard(file);
+            if indexed {
+                store.refresh_desired_state(&layout).unwrap();
+            }
+            // These two new shards cannot conflict with each other. The
+            // parent may already live in the unchanged part of the index.
+            write_shard(child);
+            write_shard("unrelated");
+
+            let assert_conflict = |error| {
+                assert!(matches!(
+                    error,
+                    LockError::Domain(LockDomainError::DirectoryPrefixConflict {
+                        ancestor, descendant
+                    }) if ancestor == file && descendant == child
+                ));
+            };
+            assert_conflict(LockStore::load_repository(&layout).unwrap_err());
+            assert_conflict(
+                LockStore::visit_repository_oids(&layout, |_| panic!("OID before validation"))
+                    .unwrap_err(),
+            );
+            let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
+                panic!("expected the refresh to reject the lock");
+            };
+            assert_conflict(error);
+            assert_eq!(
+                store.desired_count(DesiredQuery::all()).unwrap(),
+                u64::from(indexed)
+            );
+        }
+    }
+}
+
+#[test]
 fn escaped_paths_survive_publication_selection_and_reshape() {
     let temp = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
