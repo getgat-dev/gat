@@ -42,7 +42,7 @@ use super::{
 use gat_core::globs::GlobBound;
 use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::validated::is_directory_prefix;
-use gat_core::lock::{EntryRef, LockEntry};
+use gat_core::lock::{EntryRef, LockEntry, LockShardId};
 use gat_core::selection::Selection;
 
 /// Which candidate rows the storage layer should retrieve, before any
@@ -1076,83 +1076,46 @@ impl DesiredStateWrite<'_> {
     }
 }
 
-/// One current-state row decoded during a full, shard-grouped traversal:
-/// the *stored* `desired_shard_id` a writer already placed this row
-/// under, next to its [`Entry`]. Carrying the stored id (rather than
-/// recomputing it from `row.path` and a shard-depth argument) lets a full
-/// comparison group rows by shard without knowing or assuming the current
-/// shard depth.
-struct ShardedDesiredRow {
-    shard_id: crate::lock::LockShardId,
-    row: Entry,
-}
-
-/// A full desired-state traversal, ordered by `(desired_shard_id, path)`
-/// using each row's already-stored shard id, produced by
-/// [`StateStore::with_nonflat_shard_groups`]. Rows are decoded and
-/// residual-filtered one at a time; [`Self::next_group`] then drains
-/// exactly one shard-id's worth of rows into a `Vec`, so a full
-/// current-vs-persisted comparison consumes one logical shard at a time
-/// instead of collecting every current row into a whole-state map first.
+/// A cursor ordered by shard ID and then by path. Retain the first
+/// selected row of the next shard and lend every other row.
 pub struct CurrentShardGroups<'a> {
     rows: rusqlite::Rows<'a>,
     residual: Option<&'a Selection>,
-    pending: Option<ShardedDesiredRow>,
+    pending: Option<(LockShardId, Entry)>,
     decoder: super::ShardRowDecoder,
 }
 
 impl CurrentShardGroups<'_> {
-    fn next_row(&mut self) -> Result<Option<ShardedDesiredRow>> {
-        loop {
-            let Some(row) = self
-                .rows
-                .next()
-                .state_context("reading desired-state row")?
-            else {
-                return Ok(None);
-            };
+    /// The next shard with at least one selected row.
+    #[must_use]
+    pub fn peek_id(&self) -> Option<LockShardId> {
+        self.pending.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Consume that shard in path order, lending rows from the live statement.
+    pub fn visit_next(&mut self, mut visit: impl FnMut(LockEntry<'_>)) -> Result<()> {
+        let current = self.pending.take().map(|(id, entry)| {
+            visit(LockEntry::Owned(entry));
+            id
+        });
+        while let Some(row) = self
+            .rows
+            .next()
+            .state_context("reading desired-state row")?
+        {
             let (shard_id, entry) = self.decoder.decode(row)?;
             #[cfg(any(test, feature = "test-support"))]
             test_support::record_candidate_row_visited();
-            if self
-                .residual
-                .is_none_or(|s| s.matches_str(entry.path.as_str()))
-            {
-                return Ok(Some(ShardedDesiredRow {
-                    shard_id,
-                    row: entry.into(),
-                }));
+            if !selected(entry, self.residual) {
+                continue;
             }
-        }
-    }
-
-    /// The next shard-id group in `(shard_id, path)` order: every
-    /// consecutive row sharing one `shard_id`, or `None` once the
-    /// traversal is exhausted. Only that one group's rows are buffered;
-    /// the first row of the next group is held in `pending` rather than
-    /// discarded, so calling this repeatedly drains the whole traversal
-    /// without ever holding two groups' rows at once.
-    pub fn next_group(&mut self) -> Result<Option<(crate::lock::LockShardId, Vec<Entry>)>> {
-        let first = match self.pending.take() {
-            Some(row) => row,
-            None => match self.next_row()? {
-                None => return Ok(None),
-                Some(row) => row,
-            },
-        };
-        let shard_id = first.shard_id;
-        let mut entries = vec![first.row];
-        loop {
-            match self.next_row()? {
-                None => break,
-                Some(row) if row.shard_id == shard_id => entries.push(row.row),
-                Some(row) => {
-                    self.pending = Some(row);
-                    break;
-                }
+            if current != Some(shard_id) {
+                self.pending = Some((shard_id, entry.into()));
+                break;
             }
+            visit(LockEntry::Borrowed(entry));
         }
-        Ok(Some((shard_id, entries)))
+        Ok(())
     }
 }
 
@@ -1163,15 +1126,11 @@ const NONFLAT_GROUPS_SQL: &str = "SELECT desired_shard_id, path, desired_oid FRO
     ORDER BY desired_shard_id, path";
 
 impl StateStore {
-    /// Open a shard-grouped traversal for a non-flat current lock (see
-    /// `CurrentShardGroups`), optionally residual-filtered by
-    /// `selection`. Used only for an unscoped comparison: a scoped read
-    /// already narrows through [`Self::with_desired_rows`] and stays
-    /// bounded by the scope, so it has no need for this shard-ordered
-    /// full scan.
+    /// Stream non-flat desired state by stored shard ID. Use a path
+    /// query for scoped comparisons to avoid scanning unrelated rows.
     pub fn with_nonflat_shard_groups<T, E>(
         &self,
-        residual: Option<&Selection>,
+        selection: &Selection,
         f: impl FnOnce(CurrentShardGroups<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
     where
@@ -1190,12 +1149,15 @@ impl StateStore {
             .query([])
             .state_context("opening full shard-grouped desired-state cursor")
             .map_err(E::from)?;
-        f(CurrentShardGroups {
+        let mut groups = CurrentShardGroups {
             rows,
-            residual,
+            residual: (!selection.is_unrestricted()).then_some(selection),
             pending: None,
             decoder: super::ShardRowDecoder::default(),
-        })
+        };
+        // Prime the cursor with the first selected row.
+        groups.visit_next(|_| {})?;
+        f(groups)
     }
 }
 
@@ -2757,10 +2719,13 @@ mod tests {
 
         let groups = store
             .with_nonflat_shard_groups(
-                None,
+                &Selection::root(),
                 |mut groups| -> Result<Vec<(crate::lock::LockShardId, Vec<Entry>)>> {
                     let mut out = Vec::new();
-                    while let Some((id, entries)) = groups.next_group()? {
+                    while let Some(id) = groups.peek_id() {
+                        assert_eq!(groups.peek_id(), Some(id));
+                        let mut entries = Vec::new();
+                        groups.visit_next(|row| entries.push(row.into_owned()))?;
                         out.push((id, entries));
                     }
                     Ok(out)
@@ -2830,10 +2795,10 @@ mod tests {
         let selection = selection(None, &["**/*.bin"], &[]);
 
         let paths: Vec<String> = store
-            .with_nonflat_shard_groups(Some(&selection), |mut groups| -> Result<Vec<String>> {
+            .with_nonflat_shard_groups(&selection, |mut groups| -> Result<Vec<String>> {
                 let mut out = Vec::new();
-                while let Some((_, entries)) = groups.next_group()? {
-                    out.extend(entries.into_iter().map(|e| e.path.to_string()));
+                while groups.peek_id().is_some() {
+                    groups.visit_next(|row| out.push(row.as_borrowed().path.to_string()))?;
                 }
                 Ok(out)
             })
@@ -2863,8 +2828,10 @@ mod tests {
             .unwrap();
 
         let err = store
-            .with_nonflat_shard_groups(None, |mut groups| -> Result<()> {
-                while groups.next_group()?.is_some() {}
+            .with_nonflat_shard_groups(&Selection::root(), |mut groups| -> Result<()> {
+                while groups.peek_id().is_some() {
+                    groups.visit_next(|_| {})?;
+                }
                 Ok(())
             })
             .unwrap_err();
