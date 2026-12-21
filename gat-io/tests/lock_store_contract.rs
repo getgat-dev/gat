@@ -39,8 +39,9 @@ fn assert_same_lock(actual: &Lock, expected: &Lock) {
 }
 
 fn assert_shape(layout: &RepositoryLayout, expected: Option<LockShardLevels>) {
-    let live = LockStore::inspect_repository(layout).unwrap().live;
-    match (live, expected) {
+    let (report, lock) = LockStore::inspect_repository(layout).unwrap();
+    assert_eq!(lock.is_some(), expected.is_some());
+    match (report.live, expected) {
         (LiveLockState::Missing, None) => {}
         (LiveLockState::Valid { shard_levels, .. }, Some(expected)) => {
             assert_eq!(shard_levels, expected);

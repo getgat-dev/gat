@@ -179,13 +179,13 @@ fn inspect(
     scope: SystemScope,
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
-    let maintenance = repo.maintenance();
+    let mut inspection = repo.inspection();
     run_domains(scope, SystemVerb::Inspect, progress, |domain, _| {
         Ok(match domain {
-            Domain::Lock => DomainFact::Lock(LockFact::Inspect(maintenance.inspect_lock()?)),
-            Domain::State => DomainFact::State(StateFact::Inspect(maintenance.inspect_state()?)),
-            Domain::Cache => DomainFact::Cache(CacheFact::Inspect(maintenance.inspect_cache()?)),
-            Domain::Git => DomainFact::Git(GitFact::Inspect(maintenance.inspect_git()?)),
+            Domain::Lock => DomainFact::Lock(LockFact::Inspect(inspection.lock()?)),
+            Domain::State => DomainFact::State(StateFact::Inspect(inspection.state()?)),
+            Domain::Cache => DomainFact::Cache(CacheFact::Inspect(inspection.cache()?)),
+            Domain::Git => DomainFact::Git(GitFact::Inspect(inspection.git()?)),
         })
     })
 }
