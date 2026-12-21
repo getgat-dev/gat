@@ -897,8 +897,8 @@ pub(super) fn visit_borrowed_rows<E: From<LockError>>(
         return visit(path, oid);
     }
     // An absent exact path may be a directory selection.
-    for (path, oid) in lock.ordered_rows(None) {
-        visit(path, oid)?;
+    for entry in lock.ordered_entries(None) {
+        visit(entry.path, *entry.oid)?;
     }
     Ok(())
 }
@@ -1442,9 +1442,7 @@ fn read_file(path: &Path) -> Result<ValidatedLock> {
     let Some(text) = read_file_if_present(path)? else {
         return Ok(ValidatedLock::default());
     };
-    Ok(ValidatedLock {
-        files: vec![decode_file(path, text)?],
-    })
+    decode_file(path, text).map(ValidatedLock::from)
 }
 
 fn decode_file(path: &Path, text: String) -> Result<ValidatedLockFile<'static>> {

@@ -435,8 +435,8 @@ impl MaintenanceService<'_> {
             CacheDbState::Healthy => false,
             CacheDbState::Absent | CacheDbState::Unreadable(_) => true,
         };
-        let mut lock =
-            LockStore::load_repository(self.repo.layout()).map_err(MaintenanceError::lock)?;
+        let lock =
+            LockStore::read_repository(self.repo.layout()).map_err(MaintenanceError::lock)?;
         self.repo
             .check_cancelled()
             .map_err(MaintenanceError::cancelled)?;
@@ -444,11 +444,9 @@ impl MaintenanceService<'_> {
             cache.rebuild_database().map_err(MaintenanceError::cache)?;
         }
 
-        // Group the validated entries in place. Each object gets one
-        // presence check and can try every path that refers to it.
-        lock.entries
-            .par_sort_unstable_by(|a, b| a.oid.cmp(&b.oid).then_with(|| a.path.cmp(&b.path)));
-        let mut groups = lock.entries.chunk_by(|a, b| a.oid == b.oid);
+        // One presence check per object, with every copy available for recovery.
+        let copies = lock.copies_by_oid(None);
+        let mut groups = copies.chunk_by(|a, b| a.oid == b.oid);
         let source = self.repo.recovery_source();
         let presence = cache_root.presence();
         let client = cache_root.deferred_client();
@@ -464,7 +462,7 @@ impl MaintenanceService<'_> {
             let checks = batch
                 .par_iter()
                 .filter(|_| !self.repo.cancellation.is_cancelled())
-                .filter_map(|entries| match presence.inspect_regular(&entries[0].oid) {
+                .filter_map(|entries| match presence.inspect_regular(entries[0].oid) {
                     Ok(true) => {
                         progress.inc(entries.len() as u64);
                         None

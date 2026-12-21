@@ -16,7 +16,7 @@ mod reader;
 mod shard;
 
 pub(crate) use codec::EscapedPath;
-pub use codec::{Entry, Lock, VERSION};
+pub use codec::{Entry, EntryRef, Lock, VERSION};
 pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
 pub use identity::{
     CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,

@@ -10,6 +10,15 @@ fn path(value: &str) -> GatPath {
     GatPath::parse_canonical(value).expect("canonical fixture path")
 }
 
+fn single_entry_lock(entry: &Entry) -> gat_io::ValidatedLock {
+    let lock = gat_core::lock::Lock {
+        entries: vec![entry.clone()],
+    };
+    gat_core::lock::validated::ValidatedLockFile::from_owned(lock.to_string())
+        .unwrap()
+        .into()
+}
+
 const fn assert_copy<T: Copy>() {}
 
 fn validation(cache: &gat_io::CacheClient, mode: RecoveryMode) -> WorktreeValidation<'_> {
@@ -196,9 +205,7 @@ fn recovery_observations_do_not_adopt_a_subsequently_edited_source() {
     let worktree = layout.worktree_client();
     let client = layout.resolve_cache_root(None).open_client();
     let entry = desired("a", b"desired");
-    let lock = gat_core::lock::Lock {
-        entries: vec![entry.clone()],
-    };
+    let lock = single_entry_lock(&entry);
     let selection = gat_core::selection::Selection::root();
     let checks = [WorktreeCheck::Desired {
         entry: &entry,
@@ -237,9 +244,7 @@ fn a_recovery_mismatch_expires_when_the_working_file_changes() {
         let cache = layout.resolve_cache_root(None);
         let client = cache.open_client();
         let entry = desired("a", b"desired");
-        let lock = gat_core::lock::Lock {
-            entries: vec![entry.clone()],
-        };
+        let lock = single_entry_lock(&entry);
         let selection = gat_core::selection::Selection::root();
         let mut sources =
             gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
@@ -279,9 +284,7 @@ fn preview_proofs_cannot_substitute_for_publication_in_a_later_pass() {
     let cache = layout.resolve_cache_root(None);
     let client = cache.open_client();
     let entry = desired("a", b"desired");
-    let lock = gat_core::lock::Lock {
-        entries: vec![entry.clone()],
-    };
+    let lock = single_entry_lock(&entry);
     let selection = gat_core::selection::Selection::root();
     let mut sources =
         gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)

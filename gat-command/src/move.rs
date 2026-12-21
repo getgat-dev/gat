@@ -140,7 +140,7 @@ pub fn move_path(
         pending.commit();
         // One rule covers a moved file and a moved directory alike.
         desired
-            .reconcile_gitignore(published, &[GitIgnoreRule::path(&dst)])
+            .reconcile_gitignore(published, &[GitIgnoreRule::path(dst.as_borrowed())])
             .map_err(|source| MoveError::Published {
                 src: src.clone(),
                 dst: dst.clone(),

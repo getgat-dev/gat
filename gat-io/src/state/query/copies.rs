@@ -91,7 +91,7 @@ impl<'a> CopyQuery<'a> {
                 let Some(step) = absent(&path) else {
                     return Ok(false);
                 };
-                if let Some(parent) = step.skipped_ancestor(&path) {
+                if let Some(parent) = step.skipped_ancestor(path.as_borrowed()) {
                     lower = descendant_range(parent.as_str()).1;
                     continue;
                 }

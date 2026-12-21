@@ -474,13 +474,18 @@ impl ShardIdDecoder {
 /// own `map_err` (mirrors [`decode_shard_id`]'s role for shard IDs).
 /// `context` names the column/row kind being decoded (e.g.
 /// `"materialized-state row"`, `"directory-conflict row"`) for the
-/// resulting error detail. Takes ownership of the SQLite-provided
-/// `String` rather than borrowing, since every caller already holds an
-/// owned value fresh out of `rusqlite`.
+/// resulting error detail.
 pub(crate) fn decode_path(raw: String, context: &str) -> Result<GatPath> {
-    GatPath::from_canonical_string(raw).map_err(|source| StateStoreError::InvalidRow {
+    GatPath::from_canonical_string(raw).map_err(|source| invalid_path(context, source))
+}
+
+fn invalid_path(
+    context: &str,
+    source: gat_core::lexical_path::LexicalPathError,
+) -> StateStoreError {
+    StateStoreError::InvalidRow {
         detail: format!("{context} has invalid path: {source}"),
-    })
+    }
 }
 
 fn decode_oid(bytes: &[u8], path: &GatPath, context: &str) -> Result<Oid> {
@@ -974,7 +979,7 @@ mod tests {
         let root = repo.resolve_cache_root(None);
         let batch = root.deferred_client().repair_files(
             repo.worktree_client().source(),
-            &[&entries],
+            &[&entries.each_ref().map(Entry::as_borrowed)],
             Some(&store),
             |_| panic!("a failed query cannot complete a search"),
         );

@@ -2,7 +2,7 @@
 mod kernels;
 
 use super::codec::PathOrder;
-use super::{InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
+use super::{EntryRef, InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
 use crate::lexical_path::GatPathRef;
 use crate::oid::Oid;
 use std::borrow::Cow;
@@ -136,12 +136,22 @@ impl<'a> ValidatedLockFile<'a> {
         }
     }
 
-    /// Iterate borrowed semantic rows after complete certification.
+    /// Borrow the certified entries, including their decoded object IDs.
+    pub fn entries(
+        &self,
+    ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator + '_ {
+        self.rows.iter().map(|row| EntryRef {
+            path: GatPathRef::from_validated(self.path(row)),
+            oid: &row.oid,
+        })
+    }
+
+    /// Iterate borrowed paths with their object IDs by value.
     #[must_use = "consume the iterator to visit the validated rows"]
     pub fn rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + DoubleEndedIterator + '_ {
-        self.rows.iter().map(|row| self.borrow_row(row))
+        self.entries().map(|entry| (entry.path, *entry.oid))
     }
 
     /// Iterate OIDs in row order, including duplicates, without resolving paths.
@@ -157,11 +167,8 @@ impl<'a> ValidatedLockFile<'a> {
             .rows
             .binary_search_by(|row| self.path(row).cmp(path))
             .ok()?;
-        Some(self.borrow_row(&self.rows[index]))
-    }
-
-    fn borrow_row(&self, row: &Row) -> (GatPathRef<'_>, Oid) {
-        (GatPathRef::from_validated(self.path(row)), row.oid)
+        let row = &self.rows[index];
+        Some((GatPathRef::from_validated(self.path(row)), row.oid))
     }
 }
 

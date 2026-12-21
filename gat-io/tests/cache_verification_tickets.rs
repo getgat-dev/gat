@@ -29,6 +29,8 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
             });
         }
     }
+    std::fs::write(tmp.path().join("gat.lock"), lock.to_string()).unwrap();
+    let lock = gat_io::LockStore::read_repository(&repo).unwrap();
     let selection = Selection::root();
     let mut sources =
         RecoverySources::from_lock(repo.worktree_client().source(), &lock, &selection, None);
@@ -105,6 +107,8 @@ fn alternate_recovery_can_only_publish_to_the_cache_that_issued_the_ticket() {
     }
     std::fs::write(source.path().join("b-00"), b"local modification").unwrap();
     std::fs::write(source.path().join("b-69"), content).unwrap();
+    std::fs::write(source.path().join("gat.lock"), lock.to_string()).unwrap();
+    let lock = gat_io::LockStore::read_repository(&other).unwrap();
     let selection = Selection::root();
     let mut sources =
         RecoverySources::from_lock(other.worktree_client().source(), &lock, &selection, None);

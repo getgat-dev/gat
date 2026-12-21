@@ -17,7 +17,7 @@ use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, LockWriteG
 use crate::repository_layout::RepositoryLayout;
 use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{Entry, Lock};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
@@ -565,13 +565,16 @@ impl GitIgnoreState<'_> {
     /// the lock a full-fallback mutation retained, else the store.
     pub fn walk_desired_paths<E>(
         &self,
-        visit: impl FnMut(&GatPath) -> Result<super::DesiredWalk, E>,
+        visit: impl FnMut(GatPathRef<'_>) -> Result<super::DesiredWalk, E>,
     ) -> Result<(), E>
     where
         E: From<StateStoreError>,
     {
         match self.full_lock {
-            Some(lock) => super::DesiredWalk::over_lock(lock, visit),
+            Some(lock) => super::DesiredWalk::over_paths(
+                lock.entries.iter().map(|entry| entry.path.as_borrowed()),
+                visit,
+            ),
             None => self.store.walk_desired_paths(visit),
         }
     }
@@ -1393,7 +1396,7 @@ mod tests {
                 state
                     .walk_desired_paths(|path| -> Result<_, StateStoreError> {
                         visited.push(path.as_str().to_string());
-                        Ok(if path.is_or_under(&gp("data")) {
+                        Ok(if path.starts_with("data/") {
                             crate::DesiredWalk::SkipBelow(gp("data"))
                         } else {
                             crate::DesiredWalk::Next
