@@ -1,4 +1,4 @@
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::Entry;
 use gat_core::name::MountName;
 use gat_engine::MountOwnership;
@@ -13,13 +13,14 @@ pub struct OwnershipError {
     pub target: GatPath,
 }
 
-pub(crate) fn assert_root_owned(
+pub(crate) fn assert_root_owned<'p>(
     policy: &MountOwnership,
-    path: &GatPath,
+    path: impl Into<GatPathRef<'p>>,
 ) -> Result<(), OwnershipError> {
+    let path = path.into();
     if let Some(owner) = policy.owner_for_path(path) {
         return Err(OwnershipError {
-            path: path.clone(),
+            path: path.to_owned(),
             mount: owner.name.clone(),
             target: owner.target.clone(),
         });

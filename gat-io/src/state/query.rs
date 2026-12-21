@@ -826,7 +826,11 @@ impl DesiredRows<'_> {
         Ok(())
     }
 
-    fn map_next<T>(&mut self, map: impl FnOnce(LockEntry<'_>) -> T) -> Result<Option<T>> {
+    /// Consume one selected row while a streaming path can still be borrowed.
+    pub(super) fn map_next<T>(
+        &mut self,
+        map: impl FnOnce(LockEntry<'_>) -> T,
+    ) -> Result<Option<T>> {
         let entry = match &mut self.source {
             RowSource::Empty => None,
             RowSource::Range(rows) => {
