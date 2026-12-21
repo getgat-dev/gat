@@ -87,7 +87,7 @@ fn current_state_remote_status_reports_the_one_unpushed_object() {
         gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
     assert_eq!(outcome.checked, 2);
     assert_eq!(outcome.missing.len(), 1);
-    assert_eq!(outcome.missing[0].object.representative_path, "b.bin");
+    assert_eq!(outcome.missing[0].representative_path, "b.bin");
     assert!(!outcome.shallow);
 }
 
@@ -115,7 +115,7 @@ fn current_state_remote_status_path_scope_restricts_the_selection() {
         gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
     assert_eq!(outcome.checked, 1);
     assert_eq!(outcome.missing.len(), 1);
-    assert_eq!(outcome.missing[0].object.representative_path, "data/a.bin");
+    assert_eq!(outcome.missing[0].representative_path, "data/a.bin");
 }
 
 /// Route-consistent remote resolution: an empty selection performs no
@@ -190,7 +190,7 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
     .unwrap();
     assert_eq!(historical.checked, 1);
     assert_eq!(historical.missing.len(), 1);
-    assert_eq!(historical.missing[0].object.representative_path, "a.bin");
+    assert_eq!(historical.missing[0].representative_path, "a.bin");
 }
 
 #[test]
@@ -393,8 +393,7 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_re
         .missing
         .iter()
         .map(|obj| {
-            obj.object
-                .representative_path
+            obj.representative_path
                 .as_str()
                 .trim_start_matches("obj-")
                 .trim_end_matches(".bin")
@@ -449,8 +448,7 @@ fn remote_status_missing_output_preserves_selection_order_regardless_of_presence
         .missing
         .iter()
         .map(|obj| {
-            obj.object
-                .representative_path
+            obj.representative_path
                 .as_str()
                 .trim_start_matches("obj-")
                 .trim_end_matches(".bin")
@@ -507,7 +505,7 @@ fn remote_status_resolves_a_route_only_repository_with_no_default_remote() {
         gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
     assert_eq!(outcome.checked, 1);
     assert_eq!(outcome.missing.len(), 1);
-    assert_eq!(outcome.missing[0].object.representative_path, "a.bin");
+    assert_eq!(outcome.missing[0].representative_path, "a.bin");
     assert_eq!(outcome.missing[0].remote_name.as_str(), "routed");
 }
 
@@ -595,7 +593,7 @@ fn remote_status_same_oid_on_two_routes_produces_two_distinct_checks() {
         "the same oid routed to two different remotes must count as two checks"
     );
     assert_eq!(outcome.missing.len(), 1);
-    assert_eq!(outcome.missing[0].object.representative_path, "b.bin");
+    assert_eq!(outcome.missing[0].representative_path, "b.bin");
     assert_eq!(outcome.missing[0].remote_name.as_str(), "backup");
 }
 

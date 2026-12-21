@@ -49,6 +49,7 @@ pub mod test_support {
 
 use super::remote_catalog::{RemoteCatalog, RemoteId};
 use gat_core::config::{Config, MountOwner};
+use gat_core::lexical_path::GatPathRef;
 use std::collections::HashMap;
 
 /// This module's own `Result` alias.
@@ -114,7 +115,7 @@ impl<T> PathPrefixMap<T> {
     /// no configured prefix matches.
     fn longest_prefix(
         &self,
-        path: &gat_core::lexical_path::GatPath,
+        path: GatPathRef<'_>,
     ) -> Option<(&gat_core::lexical_path::GatPath, &T)> {
         if self.entries.is_empty() {
             return None;
@@ -154,9 +155,9 @@ impl MountOwnership {
 
     /// The mount containing or equal to this path, or none for root ownership.
     #[must_use]
-    pub fn owner_for_path(&self, path: &gat_core::lexical_path::GatPath) -> Option<MountOwner<'_>> {
+    pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {
         self.mounts
-            .longest_prefix(path)
+            .longest_prefix(path.into())
             .map(|(target, name)| MountOwner { name, target })
     }
 
@@ -451,10 +452,7 @@ impl EffectivePathPolicy {
     /// is the only match -- identical semantics to `MountsConfig::owner_of`,
     /// but indexed rather than a linear scan.
     #[must_use]
-    pub fn owner_for_path<'a>(
-        &'a self,
-        path: &gat_core::lexical_path::GatPath,
-    ) -> Option<MountOwner<'a>> {
+    pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {
         self.mounts.owner_for_path(path)
     }
 
@@ -471,18 +469,18 @@ impl EffectivePathPolicy {
     /// and only the explicit override path can fail: an invalid `--remote`
     /// name is propagated as `Err` instead of
     /// silently producing a `ResolvedRemote` with no id.
-    pub fn resolved_remote_for_path(
+    pub fn resolved_remote_for_path<'p>(
         &self,
         catalog: &RemoteCatalog,
         explicit: Option<&gat_core::name::RemoteName>,
-        path: &gat_core::lexical_path::GatPath,
+        path: impl Into<GatPathRef<'p>>,
     ) -> std::result::Result<Option<ResolvedRemote>, UnknownRemoteOverrideError> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_route_resolution();
         if let Some(name) = explicit {
             return Ok(Some(ResolvedRemote::from_explicit_name(catalog, name)?));
         }
-        if let Some((_, compiled)) = self.routes.longest_prefix(path) {
+        if let Some((_, compiled)) = self.routes.longest_prefix(path.into()) {
             return Ok(Some(ResolvedRemote::from_compiled(
                 compiled.remote_id,
                 Some(compiled.id),

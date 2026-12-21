@@ -37,7 +37,7 @@ pub use receive_error::ReceiveError;
 pub use repair::{RepairResult, repair};
 pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
-pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
+pub use selection::{visit_history_entries, visit_transfer_entries};
 pub use upload::{
     FileUploadFailure, UploadCacheFailureKind, UploadError, UploadRemoteFailureKind,
     UploadWriteFailureKind,

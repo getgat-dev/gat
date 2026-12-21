@@ -388,10 +388,10 @@ pub(super) fn render_remote_status(
             let metadata = destination
                 .into_iter()
                 .chain(route.into_iter().flatten())
-                .chain([UserLine::authored(" · "), object_id(&obj.object.oid, mode)]);
+                .chain([UserLine::authored(" · "), object_id(&obj.oid, mode)]);
             ListRow::with_metadata(
                 ListStatus::Warning,
-                UserLine::gat_path(&obj.object.representative_path),
+                UserLine::gat_path(&obj.representative_path),
                 RowDetail::message(UserLine::compose(metadata)),
             )
         };
@@ -399,7 +399,7 @@ pub(super) fn render_remote_status(
             output,
             outcome.missing.iter(),
             Stream::Stdout,
-            |obj| Some(ui::path_width(&obj.object.representative_path)),
+            |obj| Some(ui::path_width(&obj.representative_path)),
             project,
         )?;
         let mut hints = vec![UserLine::compose([
@@ -713,10 +713,8 @@ mod tests {
             checked: 1,
             missing: vec![MissingRemoteObject {
                 requires_mount_scope: true,
-                object: gat_engine::SelectedObject {
-                    oid: Oid::from_bytes([7; 32]),
-                    representative_path: GatPath::parse_canonical("data.bin").unwrap(),
-                },
+                oid: Oid::from_bytes([7; 32]),
+                representative_path: GatPath::parse_canonical("data.bin").unwrap(),
                 remote_name: "origin`one".into(),
                 route: Some("route`one".into()),
             }],
@@ -756,10 +754,8 @@ mod tests {
                 .into_iter()
                 .map(|name| MissingRemoteObject {
                     requires_mount_scope: false,
-                    object: gat_engine::SelectedObject {
-                        oid,
-                        representative_path: GatPath::parse_canonical(name).unwrap(),
-                    },
+                    oid,
+                    representative_path: GatPath::parse_canonical(name).unwrap(),
                     remote_name: name.into(),
                     route: Some("assets".into()),
                 })
@@ -836,10 +832,8 @@ mod tests {
                 .iter()
                 .map(|(path, oid)| MissingRemoteObject {
                     requires_mount_scope: false,
-                    object: gat_engine::SelectedObject {
-                        representative_path: path.clone(),
-                        oid: *oid,
-                    },
+                    representative_path: path.clone(),
+                    oid: *oid,
                     remote_name: "origin".into(),
                     route: None,
                 })

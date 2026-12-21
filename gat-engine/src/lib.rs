@@ -136,6 +136,7 @@ mod history;
 mod initialization;
 mod invocation;
 mod limits;
+mod lock_entry;
 mod maintenance;
 mod merge_driver;
 mod mount;
@@ -189,6 +190,7 @@ pub use limits::{
     ExecutionLimits, LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteLimits, SyncLimits,
     TransferLimits,
 };
+pub use lock_entry::LockEntry;
 pub use maintenance::{
     CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
     DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
@@ -237,9 +239,9 @@ pub use transfer::{
     CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
     PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
     ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
-    SelectedObject, TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
+    TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
-    visit_current_state_objects, visit_history_objects,
+    visit_history_entries, visit_transfer_entries,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,

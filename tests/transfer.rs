@@ -1984,9 +1984,9 @@ fn shared_remote_copies_can_be_pushed_via_non_mount_paths() {
         assert_eq!(gat_engine::test_support::transfer_admissions() - before, 2);
         assert_eq!(status.checked, 2);
         assert_eq!(status.missing.len(), 2);
-        assert_eq!(status.missing[0].object.representative_path, "a.bin");
+        assert_eq!(status.missing[0].representative_path, "a.bin");
         assert_eq!(status.missing[0].route, None);
-        assert_eq!(status.missing[1].object.representative_path, "vendor/z.bin");
+        assert_eq!(status.missing[1].representative_path, "vendor/z.bin");
         assert_eq!(status.missing[1].route, Some("models".into()));
         assert!(status.missing.iter().all(|copy| !copy.requires_mount_scope));
     }
@@ -5245,8 +5245,7 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     .unwrap();
 
     assert_eq!(outcome.checked, 1);
-    let missing_oids: Vec<gat_core::oid::Oid> =
-        outcome.missing.iter().map(|obj| obj.object.oid).collect();
+    let missing_oids: Vec<gat_core::oid::Oid> = outcome.missing.iter().map(|obj| obj.oid).collect();
     assert!(
         missing_oids.contains(&oid_mid),
         "the explicitly selected revision's object must be checked/reported"

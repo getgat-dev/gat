@@ -10,9 +10,9 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
-    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, HistoryError, LockEntry, ObjectDemand, PublishError, PublishStatus,
+    RemoteCatalogError, RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
+    UnknownRemoteOverrideError, UploadError, visit_transfer_entries,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -178,7 +178,7 @@ pub fn push_with_desired_operation(
         if request.history.is_none() {
             let mut scope = selection::PushScope::new(&selection, routing.policy);
             publisher = publisher.with_worktree_recovery(desired_view, &selection, move |path| {
-                scope.excluded_by(path).is_none()
+                scope.excluded_by(path.as_borrowed()).is_none()
             });
         }
         let mut walk = PushWalk {
@@ -197,15 +197,13 @@ pub fn push_with_desired_operation(
                 destinations: BTreeMap::new(),
             },
         };
-        let walked = match &request.history {
-            None => visit_current_state_objects(desired_view, &selection, &mut |object| {
-                walk.visit(object)
-            })
-            .map(|()| false),
-            Some(history) => {
-                visit_history_objects(repo, history, &selection, |entry| walk.visit(entry.into()))
-            }
-        };
+        let walked = visit_transfer_entries(
+            repo,
+            desired_view,
+            request.history.as_ref(),
+            &selection,
+            |entry| walk.visit(entry),
+        );
         (
             walked,
             walk.publisher,
@@ -272,8 +270,8 @@ struct PushWalk<'op, 'a> {
 }
 
 impl PushWalk<'_, '_> {
-    fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
-        let path = &object.representative_path;
+    fn visit(&mut self, object: LockEntry<'_>) -> Result<(), PushError> {
+        let path = object.as_borrowed().path;
         if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {

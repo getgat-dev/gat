@@ -986,8 +986,7 @@ impl StateStore {
                     .map_err(E::from)?;
                 while let Some(row) = rows.next().state_context("reading desired path")? {
                     let raw = super::text_column(row, 0).state_context("reading desired path")?;
-                    let path = GatPathRef::parse_canonical(raw)
-                        .map_err(|source| super::invalid_path("desired-state row", source))?;
+                    let path = super::decode_path_ref(raw, "desired-state row")?;
                     if let Some(directory) = visit(path)?.skipped_ancestor(path) {
                         lower = descendant_range(directory.as_str()).1;
                         continue 'seek;

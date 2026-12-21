@@ -15,7 +15,7 @@ use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
     ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
-    visit_current_state_objects, visit_history_objects,
+    visit_history_entries,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,21 +191,16 @@ pub(crate) fn fetch_selected(
         let mut demand = ObjectDemand::new(current.then_some(desired_view), selection);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
-                visit_current_state_objects(desired_view, selection, |object| {
-                    if demand.request(&object)? {
-                        downloads.admit(
-                            object.oid,
-                            object.representative_path,
-                            1,
-                            checkout.is_some(),
-                        )
+                desired_view.visit_entries(selection, |object| {
+                    if demand.request(object.as_borrowed())? {
+                        downloads.admit(object.oid, object.path, 1, checkout.is_some())
                     } else {
                         downloads.share(object.oid)
                     }
                 })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |entry| {
+                visit_history_entries(repo, history, selection, |entry| {
                     // A pull counts current paths only. A history-only
                     // fetch has no checkout and counts distinct objects.
                     if demand.request_historical(entry.oid)? {
@@ -318,7 +313,7 @@ impl<'op, 'a> Downloads<'op, 'a> {
         let remote = self.routes.resolve::<FetchError>(
             self.routing.policy,
             self.routing.remotes_catalog,
-            &path,
+            path.as_borrowed(),
         )?;
         let downloader = self
             .downloader

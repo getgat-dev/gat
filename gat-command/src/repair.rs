@@ -57,7 +57,11 @@ pub fn repair_with_operation(
     for (path, oid, count) in
         gat_engine::TransferFiles::new(request.corrupted, progress).distinct_objects()
     {
-        match routes.resolve(operation.policy(), operation.remotes_catalog(), path) {
+        match routes.resolve(
+            operation.policy(),
+            operation.remotes_catalog(),
+            path.as_borrowed(),
+        ) {
             Ok(remote) => {
                 objects.push(ReceiveObject::new(oid, path.clone(), remote).for_paths(count));
             }
