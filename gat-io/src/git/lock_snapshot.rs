@@ -2,12 +2,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
-use gat_core::lexical_path::GatPathRef;
 #[cfg(any(test, feature = "test-support"))]
 use gat_core::lock::Lock;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{Entry, EntryRef, LockShardId, LockShardLevels};
-use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 
@@ -340,7 +338,7 @@ impl LockSnapshot {
         out: &mut Vec<Entry>,
     ) -> Result<(), LockSnapshotError> {
         self.with_shard_rows_matching(shard, keep, |rows| {
-            out.extend(rows.map(|(path, oid)| Entry::from(EntryRef { path, oid })));
+            out.extend(rows.map(Entry::from));
             Ok(())
         })
     }
@@ -366,7 +364,7 @@ impl LockSnapshot {
         &self,
         shard: &SnapshotShard,
         selection: &Selection,
-        body: impl FnOnce(&mut dyn Iterator<Item = (GatPathRef<'_>, Oid)>) -> Result<R, E>,
+        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<LockSnapshotError>,
@@ -378,7 +376,7 @@ impl LockSnapshot {
         &self,
         shard: &SnapshotShard,
         mut keep: impl FnMut(&str) -> bool,
-        body: impl FnOnce(&mut dyn Iterator<Item = (GatPathRef<'_>, Oid)>) -> Result<R, E>,
+        body: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<LockSnapshotError>,
@@ -402,7 +400,7 @@ impl LockSnapshot {
             ))
         })?;
         let view = ValidatedLockFile::parse(text).map_err(|error| E::from(self.invalid(error)))?;
-        body(&mut view.rows().filter(|(path, _)| keep(path.as_str())))
+        body(&mut view.entries().filter(|entry| keep(entry.path.as_str())))
     }
 
     pub fn rows_sorted(&self, selection: &Selection) -> Result<Vec<Entry>, LockSnapshotError> {
@@ -1013,7 +1011,7 @@ mod ownership_tests {
                 &shard,
                 &selection,
                 |rows| -> std::result::Result<Vec<String>, LockSnapshotError> {
-                    Ok(rows.map(|(path, _)| path.as_str().to_owned()).collect())
+                    Ok(rows.map(|entry| entry.path.as_str().to_owned()).collect())
                 },
             )
             .unwrap();
