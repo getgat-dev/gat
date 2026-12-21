@@ -10,6 +10,7 @@ use crate::lock::{
     ObservedShards,
 };
 use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::validated::{exceeds_directory_upper_bound, is_directory_prefix};
 use gat_core::lock::{CanonicalDesiredIdentity, LockDomainError};
 
 /// Failures while coherently observing the live desired lock and applying
@@ -567,19 +568,9 @@ impl StateStore {
         Ok(None)
     }
 
-    /// Implemented as a single ordered merge-walk: one `ORDER BY path`
-    /// cursor over the existing, non-excluded desired state is streamed
-    /// alongside sorted `paths`, instead of one descendant range query
-    /// plus one ancestor point query *per changed path* (which is one
-    /// `SQLite` execution per path-component in the worst case) and
-    /// instead of binding every excluded shard id into a single `NOT IN
-    /// (...)` clause (which can exceed `SQLite`'s bind-variable limit on a
-    /// large reshape). Exclusion is applied row-by-row in Rust against
-    /// `exclude_shard_ids` as the cursor is consumed, so this issues
-    /// exactly one query regardless of how many shards are excluded or
-    /// how many paths changed. Used above
-    /// `SPARSE_DIRECTORY_CONFLICT_PATHS` changed paths, where reading
-    /// every existing row once is cheaper than one query per path.
+    /// For a large change, merge the incoming paths with one ordered
+    /// `SQLite` cursor. Both sources are valid separately. Only an ancestor
+    /// from the other source can conflict with the current path.
     fn find_directory_conflict_bulk<'a>(
         &self,
         sorted_paths: impl Iterator<Item = GatPathRef<'a>>,
@@ -595,33 +586,49 @@ impl StateStore {
             .query([])
             .state_context("querying directory-conflict merge-walk")?;
 
-        let mut open = Vec::new();
-        let mut pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
-        for path in sorted_paths {
-            while let Some(existing) = pending.take_if(|existing| existing.as_borrowed() < path) {
-                if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
-                    return Ok(Some(conflict));
+        let mut paths = sorted_paths.peekable();
+        let mut indexed_parents = Vec::new();
+        let mut changed_parents = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .state_context("reading directory-conflict merge-walk row")?
+        {
+            let Some(name) = included_path(row, exclude_shard_ids)? else {
+                continue;
+            };
+            let current = super::decode_path_ref(name, "directory-conflict merge-walk row")?;
+            while let Some(path) = paths.next_if(|&path| path < current) {
+                if let Some(parent) = take_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                    return Ok(Some((parent, path.to_owned())));
                 }
-                pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
+                if !exceeds_directory_upper_bound(name, path.as_str()) {
+                    changed_parents.push(path);
+                }
             }
-            if let Some(conflict) = check_and_open(&mut open, Candidate::Changed(path)) {
-                return Ok(Some(conflict));
+
+            if let Some(parent) = take_ancestor(&mut changed_parents, current, |p| p.as_str()) {
+                return Ok(Some((parent.to_owned(), current.to_owned())));
+            }
+            // Only copy a SQLite path if a later change could be its child.
+            // Punctuation siblings can occur before the first descendant.
+            if let Some(next) = paths.peek() {
+                if !exceeds_directory_upper_bound(next.as_str(), name) {
+                    indexed_parents.push(current.to_owned());
+                }
+            } else if changed_parents.is_empty() {
+                return Ok(None);
             }
         }
 
-        // Stop once no changed path can contain another existing row.
-        while let Some(existing) = pending {
-            if !open.iter().any(|candidate| {
-                candidate.is_changed() && candidate.in_range(existing.as_borrowed())
-            }) {
+        // A parent on the last indexed row can still have a new child.
+        for path in paths {
+            if let Some(parent) = take_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                return Ok(Some((parent, path.to_owned())));
+            }
+            if indexed_parents.is_empty() {
                 break;
             }
-            if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
-                return Ok(Some(conflict));
-            }
-            pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
         }
-
         Ok(None)
     }
 
@@ -820,84 +827,23 @@ fn included_path<'row>(
     Ok((!shard_id.is_some_and(|id| excluded.contains(&id))).then_some(path))
 }
 
-/// Pull the next row from [`StateStore::find_directory_conflict`]'s
-/// `ORDER BY path` cursor whose `desired_shard_id` isn't in
-/// `exclude_shard_ids`, skipping any that is -- the row-at-a-time
-/// counterpart of filtering a `NOT IN (...)` clause in SQL, without
-/// binding the whole excluded set as query parameters.
-fn next_non_excluded_row(
-    rows: &mut rusqlite::Rows,
-    exclude_shard_ids: &std::collections::HashSet<LockShardId>,
-) -> Result<Option<gat_core::lexical_path::GatPath>> {
-    while let Some(row) = rows
-        .next()
-        .state_context("reading directory-conflict merge-walk row")?
-    {
-        if let Some(path) = included_path(row, exclude_shard_ids)? {
-            return super::decode_path(path.to_owned(), "directory-conflict merge-walk row")
-                .map(Some);
-        }
-    }
-    Ok(None)
-}
-
-/// Only SQLite rows need owned storage beyond the current cursor position.
-enum Candidate<'a> {
-    Existing(GatPath),
-    Changed(GatPathRef<'a>),
-}
-
-impl Candidate<'_> {
-    const fn is_changed(&self) -> bool {
-        matches!(self, Self::Changed(_))
-    }
-
-    fn in_range(&self, next: GatPathRef<'_>) -> bool {
-        !gat_core::lock::validated::exceeds_directory_upper_bound(
-            next.as_str(),
-            self.path().as_str(),
-        )
-    }
-
-    fn path(&self) -> GatPathRef<'_> {
-        match self {
-            Self::Existing(path) => path.as_borrowed(),
-            Self::Changed(path) => *path,
-        }
-    }
-
-    fn into_path(self) -> GatPath {
-        match self {
-            Self::Existing(path) => path,
-            Self::Changed(path) => path.to_owned(),
-        }
-    }
-}
-
-/// Both inputs are independently valid. Only cross-input pairs can conflict.
-/// In sorted order a surviving candidate is a prefix of every later open
-/// candidate, so expired ranges always form a suffix of the stack.
-fn check_and_open<'a>(
-    open: &mut Vec<Candidate<'a>>,
-    next: Candidate<'a>,
-) -> Option<(GatPath, GatPath)> {
+/// Open prefixes are nested, so expired ranges form a suffix. The first
+/// conflict ends the walk and can take the parent's existing storage.
+fn take_ancestor<T>(
+    open: &mut Vec<T>,
+    next: GatPathRef<'_>,
+    path: impl Fn(&T) -> &str,
+) -> Option<T> {
     while open
         .last()
-        .is_some_and(|candidate| !candidate.in_range(next.path()))
+        .is_some_and(|parent| exceeds_directory_upper_bound(next.as_str(), path(parent)))
     {
         open.pop();
     }
-    if let Some(ancestor) = open.iter().find(|candidate| {
-        candidate.is_changed() != next.is_changed()
-            && gat_core::lock::validated::is_directory_prefix(
-                candidate.path().as_str(),
-                next.path().as_str(),
-            )
-    }) {
-        return Some((ancestor.path().to_owned(), next.into_path()));
-    }
-    open.push(next);
-    None
+    let index = open
+        .iter()
+        .position(|parent| is_directory_prefix(path(parent), next.as_str()))?;
+    Some(open.remove(index))
 }
 
 /// One row of a shard's content identity as stored in `lock_shards`:
@@ -1188,6 +1134,9 @@ mod tests {
     #[test]
     fn both_conflict_plans_see_ancestors_across_punctuation_and_excluded_shards() {
         for (stored, changed) in [
+            // The input containing the parent can run out before the child.
+            (vec!["a"], vec!["a!", "a.b", "a/child"]),
+            (vec!["a!", "a.b", "a/child"], vec!["a"]),
             (vec!["a", "a!", "a!x", "a.b"], vec!["a-", "a/child"]),
             (vec!["a-", "a/child"], vec!["a", "a!", "a!x", "a.b"]),
         ] {
