@@ -507,7 +507,7 @@ pub use git::{
 pub use state::{
     CheckoutRow, CheckoutRows, CheckoutSpellings, DesiredMutationOpenError, DesiredMutationSession,
     DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
-    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
+    DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
     GitIgnoreProof, GitIgnoreState, MaterializationPreparationError, MaterializedRow,
     MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
     StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,

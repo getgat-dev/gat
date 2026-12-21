@@ -53,7 +53,7 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
                 selection: selection.clone(),
             },
             &NoopProgress,
-            |entry| listed.push(entry.path),
+            |entry| listed.push(entry.into_owned().path),
         )
         .unwrap();
         assert_eq!(listed.len(), count);

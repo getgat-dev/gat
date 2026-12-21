@@ -89,7 +89,7 @@ impl CheckoutRows<'_> {
                     proof: identity.proof,
                 };
                 if let Some(bytes) = desired {
-                    let oid = decode_oid(bytes, &path, "desired-state row")?;
+                    let oid = decode_oid(bytes, path.as_borrowed(), "desired-state row")?;
                     let prior = prior.map(|identity| materialized(path.clone(), identity));
                     emit(CheckoutRow::Desired {
                         entry: Entry { path, oid },

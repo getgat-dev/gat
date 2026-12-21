@@ -209,7 +209,7 @@ pub fn visit_ls_files(
     repo: &Repository,
     request: LsFilesRequest,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(gat_core::lock::Entry),
+    mut visit: impl FnMut(gat_core::lock::LockEntry<'_>),
 ) -> Result<super::SelectionScope, LsFilesError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve_for_read(request.selection.as_ref(), repo)?;

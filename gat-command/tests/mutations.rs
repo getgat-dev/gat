@@ -720,7 +720,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         &repo,
         gat_command::LsFilesRequest { selection: None },
         &NoopProgress,
-        |entry| remaining.push(entry.path),
+        |entry| remaining.push(entry.into_owned().path),
     )
     .unwrap();
     assert_eq!(

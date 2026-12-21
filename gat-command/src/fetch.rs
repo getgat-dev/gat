@@ -192,10 +192,11 @@ pub(crate) fn fetch_selected(
         let mut walk = || -> Result<bool, FetchError> {
             if current {
                 desired_view.visit_entries(selection, |object| {
-                    if demand.request(object.as_borrowed())? {
-                        downloads.admit(object.oid, object.path, 1, checkout.is_some())
+                    let entry = object.as_borrowed();
+                    if demand.request(entry)? {
+                        downloads.admit(entry.oid, object.into_owned().path, 1, checkout.is_some())
                     } else {
-                        downloads.share(object.oid)
+                        downloads.share(entry.oid)
                     }
                 })?;
             }

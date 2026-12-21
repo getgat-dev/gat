@@ -20,16 +20,15 @@
 //! Only output paths need owned entries. `gat diff` keeps its `K` changed
 //! rows and `gat status` keeps the `N` rows it prints.
 
-use crate::LockEntry;
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{LockShardId, LockShardLevels};
+use gat_core::lock::{Entry, LockEntry, LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
-    DesiredQuery, DesiredRow, GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind,
-    SnapshotShard, StateStore, StateStoreError,
+    DesiredQuery, GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, SnapshotShard,
+    StateStore, StateStoreError,
 };
 use std::collections::BTreeMap;
 
@@ -421,7 +420,7 @@ fn merge_persisted_shards_with_current_groups(
     from: &LockSnapshot,
     selection: &Selection,
     unchanged: Unchanged,
-    mut next_current_group: impl FnMut() -> Result<Option<(LockShardId, Vec<DesiredRow>)>>,
+    mut next_current_group: impl FnMut() -> Result<Option<(LockShardId, Vec<Entry>)>>,
     out: &mut Vec<ChangedRow>,
 ) -> Result<()> {
     let mut persisted = from.shards().iter();
@@ -596,7 +595,7 @@ fn compare_snapshot_with_current(
             // query per persisted shard id, and never an unscoped
             // enumeration of every shard SQLite currently holds. The
             // result is bounded by the scope, so collecting it is fine.
-            let mut current_by_shard: BTreeMap<LockShardId, Vec<DesiredRow>> = BTreeMap::new();
+            let mut current_by_shard: BTreeMap<LockShardId, Vec<Entry>> = BTreeMap::new();
             store.with_desired_rows(
                 DesiredQuery::for_selection(selection),
                 |mut rows| -> Result<()> {

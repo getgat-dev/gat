@@ -803,7 +803,7 @@ pub(super) fn plan_paths_into_sink(
             merge_desired_with_prior(
                 repo,
                 policy,
-                &mut || Ok(desired.next()?.map(gat_io::DesiredRow::into_entry)),
+                &mut || desired.next().map_err(Into::into),
                 &mut || Ok(prior.next()),
                 &mut buffer,
             )
