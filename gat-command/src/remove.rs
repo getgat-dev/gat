@@ -1,6 +1,6 @@
 use crate::ownership::{OwnershipError, assert_root_owned};
 use gat_core::globs::{GatGlobPattern, GlobBound, GlobError};
-use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
+use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
 use gat_core::pathspec::Pathspec;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
@@ -112,7 +112,8 @@ pub fn remove(
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
                 let mut first_owned_match: Option<(usize, OwnershipError)> = None;
                 let scopes = selectors.iter().map(RemoveSelector::desired_scope);
-                desired.resolve_removals(scopes, |path| {
+                desired.resolve_removals(scopes, |entry| {
+                    let path = entry.as_borrowed().path;
                     // Rows arrive in path order, but errors use selector
                     // order first. Only earlier selectors can replace it.
                     let end = first_owned_match
@@ -125,7 +126,7 @@ pub fn remove(
                         first_owned_match = Some((index, error));
                         return false;
                     }
-                    removed_by_arg[index].push(path.clone());
+                    removed_by_arg[index].push(entry.into_owned().path);
                     true
                 })?;
                 if let Some((_, error)) = first_owned_match {
@@ -140,7 +141,7 @@ pub fn remove(
                             RemoveSelector::Root | RemoveSelector::Glob(_) => removed_by_arg
                                 .iter()
                                 .flatten()
-                                .any(|path| selector.matches(path)),
+                                .any(|path| selector.matches(path.as_borrowed())),
                         };
                     if !matched {
                         return Err(RemoveError::NoMatch {
@@ -286,7 +287,7 @@ impl<'a> RemovalMatcher<'a> {
         }
     }
 
-    fn first_match(&self, path: &GatPath, end: usize) -> Option<usize> {
+    fn first_match(&self, path: GatPathRef<'_>, end: usize) -> Option<usize> {
         match self {
             Self::Linear(selectors) => selectors[..end]
                 .iter()
@@ -324,7 +325,7 @@ enum RemoveSelector {
 }
 
 impl RemoveSelector {
-    fn matches(&self, path: &GatPath) -> bool {
+    fn matches(&self, path: GatPathRef<'_>) -> bool {
         match self {
             Self::Root => true,
             Self::Prefix(prefix) => path.is_or_under(prefix),
@@ -378,11 +379,11 @@ mod tests {
                 "z/file",
                 "last",
             ] {
-                let path = GatPath::parse_canonical(text).unwrap();
+                let path = GatPathRef::parse_canonical(text).unwrap();
                 for end in 0..=selectors.len() {
-                    let expected = selectors[..end].iter().position(|s| s.matches(&path));
+                    let expected = selectors[..end].iter().position(|s| s.matches(path));
                     assert_eq!(
-                        matcher.first_match(&path, end),
+                        matcher.first_match(path, end),
                         expected,
                         "{text}, end={end}"
                     );

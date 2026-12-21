@@ -703,6 +703,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     );
     repo.write_config_fixture(&config).unwrap();
 
+    let before = gat_core::lock::test_probes::owned_entries();
     let error = remove(
         &repo,
         RemoveRequest {
@@ -715,6 +716,8 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         error,
         gat_command::RemoveError::MountOwned(error) if error.path.as_str() == "mounted/b.log"
     ));
+    // The error owns its path. No candidate needs a complete owned entry.
+    assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
     let mut remaining = Vec::new();
     gat_command::visit_ls_files(
         &repo,

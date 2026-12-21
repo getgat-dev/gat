@@ -12,7 +12,7 @@ use gat_core::config::{Config, IngestStrategy};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::Entry;
+use gat_core::lock::{Entry, LockEntry};
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
@@ -438,7 +438,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     pub fn resolve_removals<'a>(
         &mut self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        remove: impl FnMut(&GatPath) -> bool,
+        remove: impl FnMut(LockEntry<'_>) -> bool,
     ) -> Result<(), RepositoryMutationError> {
         self.session
             .resolve_removals(scopes, remove)

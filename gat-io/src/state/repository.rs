@@ -18,7 +18,7 @@ use crate::repository_layout::RepositoryLayout;
 use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::{Entry, Lock, LockEntry};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -402,11 +402,17 @@ impl<'repo> DesiredMutationSession<'repo> {
             return Ok(None);
         }
         let collisions = if self.shape_lock.can_publish_incrementally() {
+            let mut collisions = Vec::new();
             self.store
-                .desired_rows(DesiredQuery::scope(dst))?
-                .into_iter()
-                .filter(|entry| !entry.path.is_or_under(src))
-                .collect()
+                .with_desired_rows(DesiredQuery::scope(dst), |rows| {
+                    rows.try_for_each::<StateStoreError>(|entry| {
+                        if !entry.as_borrowed().path.is_or_under(src) {
+                            collisions.push(entry.into_owned());
+                        }
+                        Ok(())
+                    })
+                })?;
+            collisions
         } else {
             let lock = self.store.load_desired_as_lock()?;
             let collisions = lock
@@ -428,11 +434,12 @@ impl<'repo> DesiredMutationSession<'repo> {
     pub fn resolve_removals<'a>(
         &mut self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        mut remove: impl FnMut(&GatPath) -> bool,
+        mut remove: impl FnMut(LockEntry<'_>) -> bool,
     ) -> Result<(), StateStoreError> {
         if !self.shape_lock.can_publish_incrementally() {
             let mut lock = self.store.load_desired_as_lock()?;
-            lock.entries.retain(|entry| !remove(&entry.path));
+            lock.entries
+                .retain(|entry| !remove(entry.as_borrowed().into()));
             self.full_lock = Some(lock);
             return Ok(());
         }
@@ -444,11 +451,11 @@ impl<'repo> DesiredMutationSession<'repo> {
             DesiredScope::Exact(path) => CandidateBound::exact(path),
         });
         self.store
-            .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |mut rows| {
-                while let Some(row) = rows.next()? {
-                    remove(&row.path);
-                }
-                Ok(())
+            .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |rows| {
+                rows.try_for_each(|row| {
+                    remove(row);
+                    Ok(())
+                })
             })
     }
 
@@ -658,8 +665,10 @@ impl<'repo> MountMutationSession<'repo> {
             Some(exclude) => self.store.with_desired_rows(
                 DesiredQuery::scope(path),
                 |mut rows| -> Result<bool, StateStoreError> {
-                    while let Some(row) = rows.next()? {
-                        if !row.path.is_or_under(exclude) {
+                    while let Some(outside) =
+                        rows.map_next(|row| !row.as_borrowed().path.is_or_under(exclude))?
+                    {
+                        if outside {
                             return Ok(true);
                         }
                     }
@@ -1560,8 +1569,9 @@ mod tests {
             let mut mutation = DesiredMutationSession::acquire(&layout, target).unwrap();
             let mut paths = Vec::new();
             mutation
-                .resolve_removals([DesiredScope::Any], |path| {
-                    paths.push(path.clone());
+                .resolve_removals([DesiredScope::Any], |entry| {
+                    assert!(matches!(entry, LockEntry::Borrowed(_)));
+                    paths.push(entry.into_owned().path);
                     true
                 })
                 .unwrap();
