@@ -88,7 +88,13 @@ impl Selection {
     /// matching entirely on the common, unrestricted path.
     #[must_use]
     pub const fn is_unrestricted(&self) -> bool {
-        matches!(self.scope, GatSubpath::Root) && self.filter.is_unrestricted()
+        matches!(self.scope, GatSubpath::Root) && !self.has_globs()
+    }
+
+    /// Whether a row already known to be in scope still needs glob matching.
+    #[must_use]
+    pub(crate) const fn has_globs(&self) -> bool {
+        !self.filter.is_unrestricted()
     }
 
     #[must_use]
@@ -107,10 +113,10 @@ impl Selection {
     /// alone decides which rows are selected.
     #[must_use]
     pub const fn exact_scope_path(&self) -> Option<&crate::lexical_path::GatPath> {
-        if self.filter.is_unrestricted() {
-            self.scope_path()
-        } else {
+        if self.has_globs() {
             None
+        } else {
+            self.scope_path()
         }
     }
 

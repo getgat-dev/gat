@@ -362,9 +362,7 @@ impl LockSnapshot {
         E: From<LockSnapshotError>,
     {
         self.with_shard(shard, |file| {
-            let mut rows = file
-                .entries()
-                .filter(|entry| selection.matches_str(entry.path.as_str()));
+            let mut rows = file.selected_entries(Some(selection));
             body(&mut rows)
         })
     }
