@@ -298,6 +298,17 @@ impl LockStore {
 pub mod test_support {
     use std::cell::Cell;
 
+    /// Round-trip a fixture through the production lock codec.
+    ///
+    /// # Panics
+    /// Panics if the fixture is not a valid single-file lock.
+    #[must_use]
+    pub fn validated_lock(lock: &super::Lock) -> super::ValidatedLock {
+        gat_core::lock::validated::ValidatedLockFile::from_owned(lock.to_string())
+            .expect("valid lock fixture")
+            .into()
+    }
+
     /// Acquire the production shape-selection guard for cross-layer
     /// synchronization characterization without publishing the raw-path
     /// constructor as a normal I/O capability.

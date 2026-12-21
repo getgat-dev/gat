@@ -85,7 +85,7 @@ fn validated_lock_reuses_the_same_input_for_selection_and_ownership() {
         entries: vec![
             entry("data/a\t.bin", 1),
             entry("data/b.bin", 2),
-            entry("data/sub/c.bin", 3),
+            entry("data/sub/c.bin", 1),
             entry("other.bin", 1),
         ],
     };
@@ -99,16 +99,24 @@ fn validated_lock_reuses_the_same_input_for_selection_and_ownership() {
 
         assert_eq!(lock.len(), expected.entries.len());
         assert!(
-            lock.ordered_rows(Some(&selection)).eq(expected.entries[..3]
-                .iter()
-                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+            lock.ordered_entries(Some(&selection))
+                .eq(expected.entries[..3].iter().map(Entry::as_borrowed))
         );
         assert!(
-            lock.ordered_rows(None).eq(expected
-                .entries
-                .iter()
-                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+            lock.ordered_entries(None)
+                .eq(expected.entries.iter().map(Entry::as_borrowed))
         );
+        let in_order = |i: usize| expected.entries[i].as_borrowed();
+        assert_eq!(
+            lock.copies_by_oid(Some(&selection)),
+            [0, 2, 1].map(in_order)
+        );
+        assert_eq!(lock.copies_by_oid(None), [0, 2, 3, 1].map(in_order));
+        for copy in lock.copies_by_oid(Some(&Selection::root())) {
+            let original = lock.entries().find(|row| row.path == copy.path).unwrap();
+            assert!(std::ptr::eq(copy.path.as_str(), original.path.as_str()));
+            assert!(std::ptr::eq(copy.oid, original.oid));
+        }
         assert_same_lock(&lock.into_lock(), &expected);
     }
 }

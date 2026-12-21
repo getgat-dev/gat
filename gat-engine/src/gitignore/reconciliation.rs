@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule, GitIgnoreScope};
-use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lexical_path::GatPathRef;
 use gat_io::{DesiredWalk, GitIgnoreMatcher};
 
 use super::Result;
@@ -94,7 +94,7 @@ impl<'a> Reconciliation<'a> {
     pub fn reconcile(
         pinned: &[GitIgnorePattern],
         candidates: &'a [GitIgnoreRule<'a>],
-        walk: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
+        walk: impl Fn(&mut dyn FnMut(GatPathRef<'_>) -> Result<DesiredWalk>) -> Result<()>,
     ) -> Result<Vec<GitIgnoreRule<'a>>> {
         let mut pass = Self::new(pinned, candidates);
         walk(&mut |path| Ok(pass.cover(path)))?;
@@ -114,7 +114,7 @@ impl<'a> Reconciliation<'a> {
     /// pattern, else the outermost candidate naming a directory above it
     /// (the root first), else every candidate pattern matching it, else
     /// the candidate naming it, else a new rule of its own.
-    fn cover(&mut self, path: &GatPath) -> DesiredWalk {
+    fn cover(&mut self, path: GatPathRef<'_>) -> DesiredWalk {
         let text = path.as_str();
         let pinned = self.pinned.as_ref();
         if let Some(ignored) = pinned.and_then(|pinned| pinned.ignored_at(text)) {
@@ -183,7 +183,7 @@ impl<'a> Reconciliation<'a> {
 
 /// How the walk goes on once a rule ignores `ignored`, which is `path` or
 /// a directory above it.
-fn skip_below(path: &GatPath, ignored: &str) -> DesiredWalk {
+fn skip_below(path: GatPathRef<'_>, ignored: &str) -> DesiredWalk {
     skip_to(
         path.ancestors()
             .skip(1)
@@ -201,6 +201,7 @@ fn skip_to(directory: Option<GatPathRef<'_>>) -> DesiredWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_core::lexical_path::GatPath;
 
     fn reconcile(candidates: &[&str], tracked: &[&str]) -> Vec<String> {
         reconcile_pinned(&[], candidates, tracked)
@@ -224,7 +225,7 @@ mod tests {
                 if skipped.iter().any(|directory| path.is_or_under(directory)) {
                     continue;
                 }
-                if let DesiredWalk::SkipBelow(directory) = visit(&path)? {
+                if let DesiredWalk::SkipBelow(directory) = visit(path.as_borrowed())? {
                     skipped.push(directory);
                 }
             }
@@ -335,7 +336,7 @@ mod tests {
             let expected = skipped.map_or(DesiredWalk::Next, |directory| {
                 DesiredWalk::SkipBelow(GatPath::parse_canonical(directory).unwrap())
             });
-            assert_eq!(reconciliation.cover(&path), expected);
+            assert_eq!(reconciliation.cover(path.as_borrowed()), expected);
         }
     }
 
@@ -390,7 +391,11 @@ mod tests {
             ("other/a", None),
         ] {
             let expected = skip.map_or(DesiredWalk::Next, |dir| DesiredWalk::SkipBelow(path(dir)));
-            assert_eq!(reconciliation.cover(&path(tracked)), expected, "{tracked}");
+            assert_eq!(
+                reconciliation.cover(path(tracked).as_borrowed()),
+                expected,
+                "{tracked}"
+            );
         }
     }
 }

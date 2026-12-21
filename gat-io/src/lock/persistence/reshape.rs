@@ -11,22 +11,25 @@
 //! [`cleanup_completed_reshape`], discards scratch proven harmless and
 //! cannot restore a live path.
 
+#[cfg(any(test, feature = "test-support"))]
+use super::Lock;
 use super::{
-    Lock, LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
+    LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
     on_disk_shape_at, read_shape_at, save_file_atomic, save_sharded,
 };
 use crate::lock::ValidatedLock;
 use crate::lock::reshape_record::{
     PREPARED_PHASE, PreparedRecord, TxnRecord, read_record, reshape_root, transaction_directories,
 };
+use gat_core::lock::Entry;
 use gat_core::lock::validated::OrderedEntries;
 use std::path::{Path, PathBuf};
 
 /// Compare in path order without materializing a second lock or path index.
 fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
-    staged.ordered_rows(None).eq(expected
-        .rows()
-        .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+    staged
+        .ordered_entries(None)
+        .eq(expected.rows().map(Entry::as_borrowed))
 }
 
 /// Transactionally replace the live `<root>/gat.lock` with `lock` in the

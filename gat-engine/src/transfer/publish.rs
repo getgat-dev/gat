@@ -1805,7 +1805,7 @@ mod tests {
             pipeline
                 .state
                 .record_error(2, PublishError::Upload(UploadError::Cancelled));
-            let lock = gat_core::lock::Lock::default();
+            let lock = gat_io::ValidatedLock::default();
             let selection = gat_core::selection::Selection::root();
             let mut sources = gat_io::RecoverySources::from_lock(
                 pipeline.services.recovery_source(),

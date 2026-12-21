@@ -81,7 +81,7 @@ fn every_path_is_ignored_by_its_own_rule_and_no_sibling_is() {
         .filter_map(|_| GatPath::parse_canonical(&rng.text(PATH_ALPHABET, 6)).ok())
         .collect();
     for path in &paths {
-        let rule = GitIgnoreRule::path(path);
+        let rule = GitIgnoreRule::path(path.as_borrowed());
         assert!(ignores(&rule, path.as_str()), "{path:?} by {rule:?}");
         // Git cannot spell a line feed or a NUL in a literal rule.
         if path.as_str().contains(['\n', '\0']) {
@@ -104,7 +104,7 @@ fn every_path_is_ignored_by_its_own_rule_and_no_sibling_is() {
 #[test]
 fn a_lock_path_with_nul_does_not_truncate_its_git_rule() {
     let path = GatPath::parse_canonical("data/a\0b.bin").unwrap();
-    let rule = GitIgnoreRule::path(&path);
+    let rule = GitIgnoreRule::path(path.as_borrowed());
     assert_eq!(rule.as_str(), "/data/a?b.bin");
     assert!(ignores(&rule, path.as_str()));
     assert!(ignores(&rule, "data/axb.bin"));

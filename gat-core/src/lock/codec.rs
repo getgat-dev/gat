@@ -37,6 +37,30 @@ pub struct Entry {
     pub oid: crate::oid::Oid,
 }
 
+/// A lock entry borrowing both the canonical path and its decoded object ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryRef<'a> {
+    pub path: crate::lexical_path::GatPathRef<'a>,
+    pub oid: &'a crate::oid::Oid,
+}
+
+impl Entry {
+    #[must_use]
+    pub fn as_borrowed(&self) -> EntryRef<'_> {
+        EntryRef {
+            path: self.path.as_borrowed(),
+            oid: &self.oid,
+        }
+    }
+}
+
+impl From<EntryRef<'_>> for Entry {
+    #[inline]
+    fn from(entry: EntryRef<'_>) -> Self {
+        entry_from_validated_parts(entry.path, *entry.oid)
+    }
+}
+
 /// Materialize an owned entry from a certified canonical path and decoded OID.
 /// The borrowed path is copied only at this boundary. Kept inlinable for
 /// storage readers that materialize each selected row across the crate boundary.
@@ -302,10 +326,7 @@ impl Lock {
     pub fn parse(text: &str) -> Result<Self> {
         let view = super::reader::ValidatedLockFile::parse(text)?;
         Ok(Self {
-            entries: view
-                .rows()
-                .map(|(path, oid)| entry_from_validated_parts(path, oid))
-                .collect(),
+            entries: view.entries().map(Entry::from).collect(),
         })
     }
 

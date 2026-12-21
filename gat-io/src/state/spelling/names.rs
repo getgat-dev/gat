@@ -6,8 +6,8 @@ use super::{
     ALL, Candidate, Counterparts, DESIRED_PATHS_FROM, RETIRED, common_prefix, folded, neighbours,
     seek_after_mismatch,
 };
+use crate::ValidatedLock;
 use crate::state::{GatPath, Result, StateResultExt, StateStore, decode_path, text_column};
-use gat_core::lock::Lock;
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use std::collections::HashSet;
@@ -165,13 +165,13 @@ impl Names {
     }
 
     pub(super) fn from_lock(
-        lock: &Lock,
+        lock: &ValidatedLock,
         mut keep: impl FnMut(&str) -> Result<bool>,
     ) -> Result<Self> {
         let mut names = NameBuffer::default();
-        for entry in &lock.entries {
+        for entry in lock.entries() {
             if keep(entry.path.as_str())? {
-                names.push(entry.path.clone())?;
+                names.push(entry.path.to_owned())?;
             }
         }
         names.finish()

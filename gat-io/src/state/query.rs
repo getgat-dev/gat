@@ -41,7 +41,8 @@ use super::{
     sql_placeholders,
 };
 use gat_core::globs::GlobBound;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::validated::is_directory_prefix;
 use gat_core::selection::Selection;
 
 /// Which candidate rows the storage layer should retrieve, before any
@@ -109,25 +110,24 @@ pub enum DesiredWalk {
 impl DesiredWalk {
     // Both cursors must move strictly forward. Seeking to an unrelated
     // prefix could either revisit the current row or lose unrelated rows.
-    fn skipped_ancestor(self, path: &GatPath) -> Option<GatPath> {
+    fn skipped_ancestor(self, path: GatPathRef<'_>) -> Option<GatPath> {
         match self {
-            Self::SkipBelow(dir) if path != &dir && path.is_or_under(&dir) => Some(dir),
+            Self::SkipBelow(dir) if is_directory_prefix(dir.as_str(), path.as_str()) => Some(dir),
             _ => None,
         }
     }
 
-    /// Walk the paths of a loaded `lock` in their order, passing over what
-    /// `visit` skips. [`StateStore::walk_desired_paths`] is the same walk
-    /// over the store. Skipped paths are never decoded.
-    pub fn over_lock<E>(
-        lock: &gat_core::lock::Lock,
-        mut visit: impl FnMut(&GatPath) -> std::result::Result<Self, E>,
+    /// Walk in storage order, skipping consecutive descendants of each
+    /// requested directory. A later shard may visit that directory again.
+    pub fn over_paths<'a, E>(
+        paths: impl Iterator<Item = GatPathRef<'a>>,
+        mut visit: impl FnMut(GatPathRef<'a>) -> std::result::Result<Self, E>,
     ) -> std::result::Result<(), E> {
-        let mut entries = lock.entries.iter().peekable();
-        while let Some(entry) = entries.next() {
-            if let Some(directory) = visit(&entry.path)?.skipped_ancestor(&entry.path) {
-                while entries
-                    .next_if(|entry| entry.path.is_or_under(&directory))
+        let mut paths = paths.peekable();
+        while let Some(path) = paths.next() {
+            if let Some(directory) = visit(path)?.skipped_ancestor(path) {
+                while paths
+                    .next_if(|path| is_directory_prefix(directory.as_str(), path.as_str()))
                     .is_some()
                 {}
             }
@@ -963,7 +963,7 @@ impl StateStore {
     /// Callback failures stop the walk and release the snapshot.
     pub fn walk_desired_paths<E>(
         &self,
-        mut visit: impl FnMut(&GatPath) -> std::result::Result<DesiredWalk, E>,
+        mut visit: impl FnMut(GatPathRef<'_>) -> std::result::Result<DesiredWalk, E>,
     ) -> std::result::Result<(), E>
     where
         E: From<StateStoreError>,
@@ -986,8 +986,9 @@ impl StateStore {
                     .map_err(E::from)?;
                 while let Some(row) = rows.next().state_context("reading desired path")? {
                     let raw = super::text_column(row, 0).state_context("reading desired path")?;
-                    let path = super::decode_path(raw.to_owned(), "desired-state row")?;
-                    if let Some(directory) = visit(&path)?.skipped_ancestor(&path) {
+                    let path = GatPathRef::parse_canonical(raw)
+                        .map_err(|source| super::invalid_path("desired-state row", source))?;
+                    if let Some(directory) = visit(path)?.skipped_ancestor(path) {
                         lower = descendant_range(directory.as_str()).1;
                         continue 'seek;
                     }
@@ -1466,14 +1467,11 @@ mod tests {
     fn both_cursors_ignore_skips_outside_the_current_subtree() {
         let paths = ["a", "a.txt", "a/b", "b", "c"];
         let (_tmp, store) = store_with(&paths);
-        let lock = gat_core::lock::Lock {
-            entries: paths.iter().map(|name| entry(name, 1)).collect(),
-        };
         for from_store in [false, true] {
             let mut visited = Vec::new();
-            let mut visit = |path: &GatPath| -> Result<DesiredWalk> {
+            let mut visit = |path: GatPathRef<'_>| -> Result<DesiredWalk> {
                 assert!(visited.len() < paths.len(), "cursor went backwards");
-                visited.push(path.to_string());
+                visited.push(path.as_str().to_owned());
                 Ok(DesiredWalk::SkipBelow(gp(match path.as_str() {
                     "a" => "a",
                     "a.txt" => "c",
@@ -1483,7 +1481,10 @@ mod tests {
             if from_store {
                 store.walk_desired_paths(&mut visit).unwrap();
             } else {
-                DesiredWalk::over_lock(&lock, &mut visit).unwrap();
+                let paths = paths
+                    .into_iter()
+                    .map(|s| GatPathRef::parse_canonical(s).unwrap());
+                DesiredWalk::over_paths(paths, &mut visit).unwrap();
             }
             assert_eq!(visited, paths);
         }

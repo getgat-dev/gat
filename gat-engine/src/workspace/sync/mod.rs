@@ -713,7 +713,7 @@ fn plan_dry_run(
         .policy
         .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
     set_phase(progress, ProgressActivity::LoadingTrackedState);
-    let desired_lock = LockStore::load_repository(repo.layout())?;
+    let desired_lock = LockStore::read_repository(repo.layout())?;
     set_phase(progress, ProgressActivity::ValidatingWorkingTree);
     // Tally while streaming: collecting a plan would retain one action per
     // selected path (every path under `--rematerialize`) just to count it.

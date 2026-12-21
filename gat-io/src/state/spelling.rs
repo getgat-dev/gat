@@ -8,8 +8,9 @@ use super::{
     DesiredQuery, GatPath, MaterializedRow, Result, StateMutation, StateMutationKind, StateStore,
     StateStoreError,
 };
+use crate::ValidatedLock;
 use crate::worktree::{spelling_key, spelling_literal, spelling_prefix};
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::Entry;
 use gat_core::selection::Selection;
 use names::Names;
 use std::cell::{OnceCell, RefCell};
@@ -28,7 +29,7 @@ enum Candidate {
 }
 
 enum Counterparts<'a> {
-    Desired(Option<&'a Lock>),
+    Desired(Option<&'a ValidatedLock>),
     Retired,
     Owner,
 }
@@ -188,13 +189,12 @@ fn lookup(cell: &OnceCell<Names>, build: impl FnOnce() -> Result<Names>) -> Resu
 /// boundaries. Cache only names. The ledger supplies current identities.
 pub struct CheckoutSpellings<'a> {
     store: &'a StateStore,
-    lock: Option<&'a Lock>,
+    lock: Option<&'a ValidatedLock>,
     selection: Option<&'a Selection>,
     dirty_only: bool,
     excluded: ExcludedRanges,
     retired: OnceCell<Names>,
     desired: OnceCell<Names>,
-    preview_sorted: OnceCell<bool>,
     // Consecutive stale children can share the same managed parent.
     parent_aliases: RefCell<Option<ParentAliases>>,
 }
@@ -207,7 +207,7 @@ struct ParentAliases {
 
 impl<'a> CheckoutSpellings<'a> {
     #[must_use]
-    pub fn new(store: &'a StateStore, lock: Option<&'a Lock>) -> Self {
+    pub fn new(store: &'a StateStore, lock: Option<&'a ValidatedLock>) -> Self {
         Self {
             store,
             lock,
@@ -216,7 +216,6 @@ impl<'a> CheckoutSpellings<'a> {
             excluded: ExcludedRanges::default(),
             retired: OnceCell::new(),
             desired: OnceCell::new(),
-            preview_sorted: OnceCell::new(),
             parent_aliases: RefCell::new(None),
         }
     }
@@ -341,11 +340,13 @@ impl<'a> CheckoutSpellings<'a> {
                 return self.scoped(RETIRED, |_| true);
             };
             // A read-only preview can have an out-of-date desired mirror.
-            let ordered = lock.ordered_entries();
-            let mut keep = ordered.rows().peekable();
+            let mut keep = lock
+                .ordered_entries(None)
+                .map(|entry| entry.path)
+                .peekable();
             self.scoped(MATERIALIZED, |path| {
-                while keep.next_if(|entry| entry.path.as_str() < path).is_some() {}
-                keep.peek().is_none_or(|entry| entry.path.as_str() != path)
+                while keep.next_if(|name| name.as_str() < path).is_some() {}
+                keep.peek().is_none_or(|name| name.as_str() != path)
             })
         })
     }
@@ -423,15 +424,10 @@ impl<'a> CheckoutSpellings<'a> {
         if check(std::slice::from_ref(path))? {
             return Ok(true);
         }
-        // A flat preview is already in path order. Look for an exact
-        // owner before loading any alternate spellings.
+        // Look for an exact owner before loading any alternate spellings.
         if let Some(lock) = self.lock
-            && *self.preview_sorted.get_or_init(|| {
-                lock.entries
-                    .is_sorted_by(|left, right| left.path < right.path)
-            })
-            && let Ok(i) = lock.entries.binary_search_by(|entry| entry.path.cmp(path))
-            && matches(path, lock.entries[i].oid)
+            && let Some((_, oid)) = lock.find(path.as_str())
+            && matches(path, oid)
         {
             return Ok(true);
         }
@@ -445,9 +441,9 @@ impl<'a> CheckoutSpellings<'a> {
             let preview = self
                 .lock
                 .into_iter()
-                .flat_map(|lock| &lock.entries)
+                .flat_map(ValidatedLock::entries)
                 .filter(|entry| spelling_key(entry.path.as_str()) == spelling)
-                .cloned()
+                .map(Entry::from)
                 .collect();
             *cached = Some(ParentAliases {
                 parent: path.clone(),
@@ -521,7 +517,8 @@ impl<'a> CheckoutSpellings<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_core::lock::Entry;
+    use crate::lock::test_support::validated_lock;
+    use gat_core::lock::{Entry, Lock};
 
     fn scoped(path: &GatPath) -> Selection {
         Selection::from_scope_patterns(
@@ -770,7 +767,7 @@ mod tests {
                 .unwrap()
         );
         active.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let preview = Lock { entries: active };
+        let preview = validated_lock(&Lock { entries: active });
         for lock in [None, Some(&preview)] {
             let before = super::super::query::test_support::snapshot().3;
             let names = CheckoutSpellings::new(&store, lock).in_selection(&selection);
@@ -972,7 +969,7 @@ mod tests {
         let names = CheckoutSpellings::new(&store, None);
         let parent = &entry("model").path;
         let owner = |path: &GatPath, _| path.as_str() == "Model";
-        let empty = Lock::default();
+        let empty = ValidatedLock::default();
         let preview = CheckoutSpellings::new(&store, Some(&empty));
         assert!(!preview.has_owner(parent, owner).unwrap());
         for _ in 0..16 {
@@ -1009,11 +1006,17 @@ mod tests {
         store
             .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        // An unordered preview uses the lock, not the desired mirror.
-        let mut lock = Lock {
-            entries: current.clone(),
-        };
-        lock.entries.reverse();
+        // The preview must merge the shards in path order.
+        crate::lock::test_support::write_lock_externally(
+            &layout,
+            &Lock {
+                entries: current.clone(),
+            },
+            crate::lock::LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+        let lock = crate::LockStore::read_repository(&layout).unwrap();
+        assert!(!lock.entries().map(|entry| entry.path).is_sorted());
         for preview in [None, Some(&lock)] {
             let spellings = CheckoutSpellings::new(&store, preview);
             assert!(
@@ -1136,7 +1139,8 @@ mod tests {
         let lock = Lock {
             entries: vec![entry("model"), entry("STRASSE"), entry("StillPresent")],
         };
-        let preview = CheckoutSpellings::new(&store, Some(&lock));
+        let snapshot = validated_lock(&lock);
+        let preview = CheckoutSpellings::new(&store, Some(&snapshot));
         for (old, new) in old[..2].iter().zip(&lock.entries) {
             let previous = preview.previous(&new.path).unwrap();
             assert_eq!(previous.len(), 1);
