@@ -266,16 +266,14 @@ pub(crate) fn fetch_objects(
 struct Downloads<'op, 'a> {
     /// Taken while admitting; absent once a failed download ended the walk.
     downloader: Option<Downloader<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
 }
 
 impl<'op, 'a> Downloads<'op, 'a> {
     const fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
         Self {
-            routing: downloader.routing(),
+            routes: TransferRoutes::new(downloader.routing(), remote),
             downloader: Some(downloader),
-            routes: TransferRoutes::new(remote),
         }
     }
 
@@ -311,11 +309,7 @@ impl<'op, 'a> Downloads<'op, 'a> {
         entries: u64,
         recover: bool,
     ) -> Result<(), FetchError> {
-        let remote = self.routes.resolve::<FetchError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            path.as_borrowed(),
-        )?;
+        let remote = self.routes.resolve::<FetchError>(path.as_borrowed())?;
         let downloader = self
             .downloader
             .take()

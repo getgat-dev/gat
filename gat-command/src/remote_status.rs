@@ -3,6 +3,7 @@
 use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
+use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
@@ -18,7 +19,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRemoteObject {
     pub oid: Oid,
-    pub representative_path: gat_core::lexical_path::GatPath,
+    pub representative_path: GatPath,
     pub remote_name: RemoteName,
     pub route: Option<RouteName>,
     /// A push with this selection skips every path requiring this copy
@@ -131,48 +132,47 @@ pub fn remote_status_with_desired_operation(
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
-    let mut routes = TransferRoutes::new(request.remote.as_ref());
-    let mut push_scope = selection::PushScope::new(&selection, routing.policy);
-    let mut demand = ObjectDemand::new(
-        request.history.is_none().then_some(desired_view),
-        &selection,
-    );
     let mut checked = 0;
     let mut pending = PendingCopies::default();
-    let walked = visit_transfer_entries(
-        repo,
-        desired_view,
-        request.history.as_ref(),
-        &selection,
-        |object| -> Result<(), RemoteStatusError> {
-            let entry = object.as_borrowed();
-            let remote = routes.resolve::<RemoteStatusError>(
-                routing.policy,
-                routing.remotes_catalog,
-                entry.path,
-            )?;
-            // Keep the first path and route for display, but any eligible path
-            // lets a broad push satisfy the same destination and object.
-            let key = (remote.id(), entry.oid);
-            let excluded = push_scope.excluded_by(entry.path).is_some();
-            let request = demand.route(object, remote, |prior| {
-                routes
-                    .resolve::<RemoteStatusError>(routing.policy, routing.remotes_catalog, prior)
-                    .map(|route| Some(route.id()))
-            })?;
-            if matches!(request, CopyRequest::First(_)) {
-                checked += 1;
-                if excluded {
-                    pending.mount_only.insert(key);
+    // Release the per-object routing table before building the missing-copy report.
+    let walked = {
+        let mut routes = TransferRoutes::new(routing, request.remote.as_ref());
+        let mut push_scope = selection::PushScope::new(&selection, routing.policy);
+        let mut demand = ObjectDemand::new(
+            request.history.is_none().then_some(desired_view),
+            &selection,
+        );
+        visit_transfer_entries(
+            repo,
+            desired_view,
+            request.history.as_ref(),
+            &selection,
+            |object| -> Result<(), RemoteStatusError> {
+                let entry = object.as_borrowed();
+                let remote = routes.resolve::<RemoteStatusError>(entry.path)?;
+                // Keep the first path and route for display, but any eligible path
+                // lets a broad push satisfy the same destination and object.
+                let key = (remote.id(), entry.oid);
+                let excluded = push_scope.excluded_by(entry.path).is_some();
+                let request = demand.route(object, remote, |prior| {
+                    routes
+                        .resolve::<RemoteStatusError>(prior)
+                        .map(|route| Some(route.id()))
+                })?;
+                if matches!(request, CopyRequest::First(_)) {
+                    checked += 1;
+                    if excluded {
+                        pending.mount_only.insert(key);
+                    }
+                } else if !excluded {
+                    pending.mount_only.remove(&key);
                 }
-            } else if !excluded {
-                pending.mount_only.remove(&key);
-            }
-            let admitting = check.take().expect("a failed check ends the walk");
-            check = Some(admitting.check(request, &mut pending.retire())?);
-            Ok(())
-        },
-    );
+                let admitting = check.take().expect("a failed check ends the walk");
+                check = Some(admitting.check(request, &mut pending.retire())?);
+                Ok(())
+            },
+        )
+    };
     // A failed check ended the walk with its failure. Otherwise drain
     // started checks even when the walk failed: an earlier object's check
     // failure takes precedence over a later walk failure.
@@ -184,22 +184,16 @@ pub fn remote_status_with_desired_operation(
     finished?;
     let shallow = walked?;
 
-    let operation = transfers.operation();
-    let catalog = operation.remotes_catalog();
-    let policy = operation.policy();
-    let missing = pending
-        .missing
-        .into_iter()
-        .map(|copy| {
-            Ok(MissingRemoteObject {
-                requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
-                oid: copy.oid,
-                representative_path: copy.representative_path,
-                remote_name: catalog.remote_name(copy.remote.id())?,
-                route: policy.route_name(&copy.remote)?.cloned(),
-            })
-        })
-        .collect::<Result<_, RemoteStatusError>>()?;
+    let mut missing = Vec::with_capacity(pending.missing.len());
+    for copy in pending.missing {
+        missing.push(MissingRemoteObject {
+            requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
+            oid: copy.oid,
+            representative_path: copy.representative_path,
+            remote_name: routing.remotes_catalog.remote_name(copy.remote.id())?,
+            route: routing.policy.route_name(&copy.remote)?.cloned(),
+        });
+    }
 
     Ok(RemoteStatusOutcome {
         scope,
