@@ -786,16 +786,20 @@ fn repair_state_guidance() -> UserLine {
     UserLine::run_hint("gat system repair state", " to rebuild state metadata.")
 }
 
-fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>, Vec<UserLine>) {
+fn state_db_row(db: StateDbState) -> (Vec<SystemRow>, Vec<UserLine>) {
     match db {
-        StateDbState::Healthy if validation_required => (
+        StateDbState::Healthy {
+            validation_required: true,
+        } => (
             vec![
                 SystemRow::routine("desired", "current", "current"),
                 unvalidated_materialized_row(),
             ],
             vec![validation_required_footer()],
         ),
-        StateDbState::Healthy => (routine_state_rows("current", "current"), Vec::new()),
+        StateDbState::Healthy {
+            validation_required: false,
+        } => (routine_state_rows("current", "current"), Vec::new()),
         StateDbState::Absent => (routine_state_rows("absent", "absent"), Vec::new()),
         StateDbState::Outdated(version) => (
             state_db_rows(
@@ -837,12 +841,8 @@ fn validation_required_footer() -> UserLine {
 }
 
 fn render_state_inspect(inspect: StateInspect) -> SystemGroup {
-    let StateInspect {
-        db,
-        stale_sidecars,
-        validation_required,
-    } = inspect;
-    let (mut rows, mut footer) = state_db_row(db, validation_required);
+    let StateInspect { db, stale_sidecars } = inspect;
+    let (mut rows, mut footer) = state_db_row(db);
     if stale_sidecars > 0 {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
@@ -864,9 +864,7 @@ fn render_state_inspect(inspect: StateInspect) -> SystemGroup {
 
 fn render_state_repair(repair: &StateRepair) -> SystemGroup {
     let (rows, footer) = match repair {
-        StateRepair::NewerVersion { version } => {
-            state_db_row(StateDbState::NewerVersion(*version), false)
-        }
+        StateRepair::NewerVersion { version } => state_db_row(StateDbState::NewerVersion(*version)),
         StateRepair::AlreadyValid {
             validation_required: true,
         } => (
@@ -1340,7 +1338,6 @@ mod tests {
                 facts: vec![DomainFact::State(StateFact::Inspect(StateInspect {
                     db: StateDbState::Unreadable(gat_command::DbUnreadableReason::NotARegularFile),
                     stale_sidecars: 0,
-                    validation_required: false,
                 }))],
             },
             false,
@@ -1800,7 +1797,6 @@ mod tests {
         let inspect = render_state_inspect(StateInspect {
             db: StateDbState::NewerVersion(99),
             stale_sidecars: 0,
-            validation_required: false,
         });
         let repair = render_state_repair(&StateRepair::NewerVersion { version: 99 });
         for group in [&inspect, &repair] {

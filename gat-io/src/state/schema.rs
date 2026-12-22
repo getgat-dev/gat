@@ -3,6 +3,8 @@ use super::{
     StateResultExt, StateStoreError,
 };
 
+mod validation;
+
 pub const SCHEMA_VERSION: i64 = 3;
 
 const SHARED_METADATA: &[&str] = &["id", "desired_fingerprint", "validation_required"];
@@ -381,16 +383,6 @@ const MIGRATION_ROWS: u16 = 32_768;
 
 /// Both released layouts store the full desired and materialized OIDs.
 fn compact_legacy_rows(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    // All other invalid OIDs fail the new table's constraints. An empty
-    // legacy OID must never acquire the meaning "matches the desired file".
-    if tx
-        .prepare("SELECT 1 FROM state WHERE materialized_oid = X'' LIMIT 1")?
-        .exists([])?
-    {
-        return Err(StateStoreError::InvalidRow {
-            detail: "empty materialized OID in legacy state".to_owned(),
-        });
-    }
     // Free index pages before copying the table. Dropping the indexes
     // also makes retiring each old range a single primary-key walk.
     tx.execute_batch(
@@ -511,14 +503,14 @@ fn update_schema(conn: &mut Connection, db_path: &Path) -> Result<()> {
         }
         Some(Schema::Current) => return Ok(()),
         Some(source) => {
-            let checkpoint = RecoveryCheckpoint::load(&tx, source)?;
+            let checkpoint = source.validate(&tx)?;
             upgrade(&tx, source, &checkpoint.pending)?;
             checkpoint
         }
     };
     // Never publish a version that cannot be opened, or silently clear
     // pending checks during an upgrade.
-    if RecoveryCheckpoint::load(&tx, Schema::Current)? != expected {
+    if Schema::Current.validate_layout(&tx)? != expected {
         return Err(StateStoreError::InvalidRow {
             detail: "state schema update changed the recovery checkpoint".to_owned(),
         });
@@ -712,7 +704,9 @@ mod tests {
             };
             assert!(matches!(
                 inspect_database(&repo).unwrap(),
-                StateDatabaseHealth::Healthy
+                StateDatabaseHealth::Healthy {
+                    validation_required: true
+                }
             ));
             let preview = StateStore::open_if_exists(&repo).unwrap().unwrap();
             check(&preview);
@@ -793,6 +787,76 @@ mod tests {
             };
             check(StateStore::open_if_exists(&repo).unwrap().unwrap());
             check(StateStore::open(&repo).unwrap());
+        }
+    }
+
+    #[test]
+    fn damaged_stores_are_repairable_without_committing_a_partial_upgrade() {
+        use crate::state::{StateDatabaseHealth, StateDatabaseUnreadable, inspect_database};
+
+        for (version, damage) in [
+            (1, "DROP TABLE lock_shards"),
+            (2, "DROP TABLE state"),
+            (1, "DELETE FROM reconciliation_meta"),
+            (2, "DELETE FROM reconciliation_meta"),
+            (
+                1,
+                "INSERT INTO lock_shards VALUES ('gat.lock', zeroblob(32), 42)",
+            ),
+            (
+                2,
+                "INSERT INTO state(path, materialized_oid, materialized_proof)
+                 VALUES ('file', zeroblob(32), 'invalid')",
+            ),
+            (
+                2,
+                "UPDATE reconciliation_meta SET gitignore_fingerprint = zeroblob(32),
+                 gitignore_block_identity = zeroblob(32), gitignore_proof = 'invalid'",
+            ),
+            (
+                2,
+                "DROP TABLE lock_shards; CREATE TABLE lock_shards(shard_id TEXT, identity BLOB, proof BLOB)",
+            ),
+            (
+                1,
+                "INSERT INTO lock_shards VALUES (X'FF', zeroblob(32), NULL)",
+            ),
+            (
+                2,
+                "INSERT INTO state(path, materialized_oid) VALUES (X'FF', zeroblob(32))",
+            ),
+            (
+                1,
+                "INSERT INTO state(path, materialized_oid) VALUES ('../outside', zeroblob(32))",
+            ),
+            (
+                2,
+                "INSERT INTO state(path, desired_oid, desired_shard_id) VALUES ('file', zeroblob(32), 'bad')",
+            ),
+            (
+                2,
+                "ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery INTEGER DEFAULT 0;
+                 ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB;
+                 UPDATE reconciliation_meta SET pending_replacements = 'invalid'",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+            let old = legacy_store(&repo, version);
+            old.conn.execute_batch(damage).unwrap();
+            assert!(matches!(
+                StateStore::open(&repo),
+                Err(StateStoreError::InvalidRow { .. })
+            ));
+            assert!(matches!(
+                inspect_database(&repo).unwrap(),
+                StateDatabaseHealth::Unreadable(StateDatabaseUnreadable::IntegrityCheckFailed(_))
+            ));
+            assert_eq!(schema_version(&old.conn).unwrap(), version);
+            assert!(!old.conn.column_exists(None, "state", "stored_oid").unwrap());
+            drop(old);
+            crate::state::rebuild_atomically(&repo).unwrap();
+            assert!(StateStore::open(&repo).unwrap().validation_required());
         }
     }
 

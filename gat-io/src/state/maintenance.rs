@@ -1,4 +1,4 @@
-use super::{StateStore, StateStoreError};
+use super::{Schema, StateResultExt, StateStore, StateStoreError};
 use crate::RepositoryLayout;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub enum StateDatabaseHealth {
     Absent,
-    Healthy,
+    Healthy { validation_required: bool },
     Outdated(i64),
     NewerVersion(i64),
     Unreadable(StateDatabaseUnreadable),
@@ -72,7 +72,7 @@ pub fn inspect_database(
         .local_directory()
         .ensure()
         .map_err(|error| StateMaintenanceError::io(error.path, error.source))?;
-    let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    let mut conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(conn) => conn,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
@@ -80,7 +80,16 @@ pub fn inspect_database(
             ));
         }
     };
-    let version: i64 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
+    inspect_connection(&mut conn)
+}
+
+fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    // Keep the version, structural checks and checkpoint on one snapshot
+    // if another process upgrades this worktree during inspection.
+    let snapshot = conn
+        .transaction()
+        .state_context("beginning state inspection")?;
+    let version: i64 = match snapshot.query_row("PRAGMA user_version", [], |row| row.get(0)) {
         Ok(version) => version,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
@@ -91,20 +100,32 @@ pub fn inspect_database(
     if version > super::schema::SCHEMA_VERSION {
         return Ok(StateDatabaseHealth::NewerVersion(version));
     }
-    if super::Schema::from_version(version).is_none() {
+    let Some(schema) = Schema::from_version(version) else {
         return Ok(StateDatabaseHealth::Outdated(version));
-    }
-    Ok(
-        match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
-            Ok(result) if result == "ok" => StateDatabaseHealth::Healthy,
-            Ok(result) => StateDatabaseHealth::Unreadable(
+    };
+    match snapshot.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
+        Ok(result) if result == "ok" => {}
+        Ok(result) => {
+            return Ok(StateDatabaseHealth::Unreadable(
                 StateDatabaseUnreadable::IntegrityCheckFailed(result),
-            ),
-            Err(err) => StateDatabaseHealth::Unreadable(
+            ));
+        }
+        Err(err) => {
+            return Ok(StateDatabaseHealth::Unreadable(
                 StateDatabaseUnreadable::IntegrityCheckUnrunnable(Box::new(err)),
-            ),
-        },
-    )
+            ));
+        }
+    }
+    match schema.validate(&snapshot) {
+        Ok(checkpoint) => Ok(StateDatabaseHealth::Healthy {
+            validation_required: checkpoint.validation_required,
+        }),
+        Err(StateStoreError::InvalidRow { detail }) => Ok(StateDatabaseHealth::Unreadable(
+            StateDatabaseUnreadable::IntegrityCheckFailed(detail),
+        )),
+        // An access failure is not evidence that the database needs rebuilding.
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn count_stale_sidecars(repository: &RepositoryLayout) -> Result<usize, StateMaintenanceError> {

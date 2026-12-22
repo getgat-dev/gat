@@ -175,7 +175,7 @@ pub enum DbUnreadableReason {
 #[derive(Debug)]
 pub enum StateDbState {
     Absent,
-    Healthy,
+    Healthy { validation_required: bool },
     Outdated(i64),
     NewerVersion(i64),
     Unreadable(DbUnreadableReason),
@@ -185,7 +185,6 @@ pub enum StateDbState {
 pub struct StateInspect {
     pub db: StateDbState,
     pub stale_sidecars: usize,
-    pub validation_required: bool,
 }
 
 #[derive(Debug)]
@@ -379,12 +378,7 @@ impl MaintenanceService<'_> {
         let db = self.inspect_state_db()?;
         let stale_sidecars =
             count_stale_sidecars(self.repo.layout()).map_err(MaintenanceError::state)?;
-        let validation_required = self.current_validation_required(&db)?;
-        Ok(StateInspect {
-            db,
-            stale_sidecars,
-            validation_required,
-        })
+        Ok(StateInspect { db, stale_sidecars })
     }
 
     pub fn repair_state(&self) -> Result<StateRepair, MaintenanceError> {
@@ -392,17 +386,18 @@ impl MaintenanceService<'_> {
             .repo
             .acquire_configuration_lock()
             .map_err(MaintenanceError::state)?;
-        let db = self.inspect_state_db()?;
-        if let StateDbState::NewerVersion(version) = db {
-            return Ok(StateRepair::NewerVersion { version });
+        match self.inspect_state_db()? {
+            StateDbState::NewerVersion(version) => Ok(StateRepair::NewerVersion { version }),
+            StateDbState::Healthy {
+                validation_required,
+            } => Ok(StateRepair::AlreadyValid {
+                validation_required,
+            }),
+            StateDbState::Absent | StateDbState::Outdated(_) | StateDbState::Unreadable(_) => {
+                rebuild_atomically(self.repo.layout()).map_err(MaintenanceError::state)?;
+                Ok(StateRepair::Rebuilt)
+            }
         }
-        if matches!(db, StateDbState::Healthy) {
-            return Ok(StateRepair::AlreadyValid {
-                validation_required: self.current_validation_required(&db)?,
-            });
-        }
-        rebuild_atomically(self.repo.layout()).map_err(MaintenanceError::state)?;
-        Ok(StateRepair::Rebuilt)
     }
 
     pub fn clean_state(&self) -> Result<StateClean, MaintenanceError> {
@@ -665,15 +660,6 @@ impl MaintenanceService<'_> {
         let health = inspect_database(self.repo.layout()).map_err(MaintenanceError::state)?;
         Ok(map_state_health(health))
     }
-
-    fn current_validation_required(&self, db: &StateDbState) -> Result<bool, MaintenanceError> {
-        if !matches!(db, StateDbState::Healthy) {
-            return Ok(false);
-        }
-        StateStore::open_if_exists(self.repo.layout())
-            .map(|store| store.is_some_and(|store| store.validation_required()))
-            .map_err(MaintenanceError::state)
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -794,7 +780,11 @@ const fn requires_recovery(status: PreparedReshapeStatus) -> bool {
 fn map_state_health(health: StateDatabaseHealth) -> StateDbState {
     match health {
         StateDatabaseHealth::Absent => StateDbState::Absent,
-        StateDatabaseHealth::Healthy => StateDbState::Healthy,
+        StateDatabaseHealth::Healthy {
+            validation_required,
+        } => StateDbState::Healthy {
+            validation_required,
+        },
         StateDatabaseHealth::Outdated(version) => StateDbState::Outdated(version),
         StateDatabaseHealth::NewerVersion(version) => StateDbState::NewerVersion(version),
         StateDatabaseHealth::Unreadable(reason) => StateDbState::Unreadable(match reason {
@@ -1537,8 +1527,12 @@ mod tests {
                 .validation_required()
         );
         let inspect = repo.maintenance().inspect_state().unwrap();
-        assert!(matches!(inspect.db, StateDbState::Healthy));
-        assert!(inspect.validation_required);
+        assert!(matches!(
+            inspect.db,
+            StateDbState::Healthy {
+                validation_required: true
+            }
+        ));
     }
 
     #[test]
