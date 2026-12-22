@@ -655,7 +655,9 @@ pub(crate) struct ResidentShard<E = ()> {
     id: LockShardId,
     view: ValidatedLockFile<'static>,
     evidence: E,
-    placement_error: Option<gat_core::lock::LockError>,
+    // A cross-shard duplicate takes precedence. Only malformed shards
+    // need storage for the deferred path and placement diagnostic.
+    placement_error: Option<Box<gat_core::lock::LockError>>,
     bounds: PathBounds,
 }
 
@@ -755,7 +757,7 @@ impl<E> ResidentShard<E> {
             id,
             view,
             evidence,
-            placement_error,
+            placement_error: placement_error.map(Box::new),
             bounds,
         })
     }
@@ -804,7 +806,7 @@ fn certify_resident_shards<E>(shards: &mut [ResidentShard<E>]) -> Result<()> {
     let placement = shards
         .iter_mut()
         .find_map(|shard| shard.placement_error.take())
-        .map_or(Ok(()), |error| Err(error.into()));
+        .map_or(Ok(()), |error| Err((*error).into()));
     if shards.len() < 2 {
         // Each view already certified its own rows.
         return placement;
