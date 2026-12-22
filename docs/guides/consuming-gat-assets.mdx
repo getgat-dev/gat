@@ -26,6 +26,13 @@ You can use a local checkout or a bare Git repository. When you supply a
 relative path to `gat mount add` or `gat mount update --url`, Gat resolves it
 from your current directory and saves it relative to the destination
 repository root. Later updates can run from any subdirectory.
+On Windows, use a relative path such as `../models` or a full path such as
+`D:/models`. Drive-relative paths such as `D:models` depend on the working
+directory on that drive and Gat rejects them.
+
+If an older mount saved a path relative to a subdirectory, run
+`gat mount update NAME --url PATH` once from that subdirectory. Use the
+original mount name and relative path.
 
 ## Mount and use upstream data
 

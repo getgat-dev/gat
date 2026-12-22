@@ -87,15 +87,13 @@ impl GitLocation {
         if location.kind() != GitLocationKind::LocalPath || location.path.is_absolute() {
             return Ok((spec.clone(), location));
         }
-        let saved = match directory.ok_or(GitLocationError::Invalid)? {
-            GatSubpath::Root => spec.clone(),
-            GatSubpath::Path(prefix) => {
-                let path = mount_path_from_root(Path::new(prefix.as_str()), &location.path)?;
-                GitLocationSpec::from_string(path)
-            }
+        let directory = match directory.ok_or(GitLocationError::Invalid)? {
+            GatSubpath::Root => Path::new(""),
+            GatSubpath::Path(prefix) => Path::new(prefix.as_str()),
         };
-        location.path = layout.root_path().join(saved.as_location_str());
-        Ok((saved, location))
+        let path = mount_path_from_root(directory, &location.path)?;
+        location.path = layout.root_path().join(&path);
+        Ok((GitLocationSpec::from_string(path), location))
     }
 }
 
@@ -106,6 +104,14 @@ fn mount_path_from_root(mut directory: &Path, path: &Path) -> Result<String, Git
     while let (Some(parent), Ok(rest)) = (directory.parent(), suffix.strip_prefix("..")) {
         directory = parent;
         suffix = rest;
+    }
+    // A drive-relative path like `D:models` would replace the base of
+    // the join and depend on the caller's working directory on that drive.
+    if matches!(
+        suffix.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return Err(GitLocationError::Invalid);
     }
     let mut text = directory
         .join(suffix)
@@ -533,6 +539,36 @@ mod tests {
             let (saved, location) = GitLocation::for_mount(&layout, &spec, Some(&cwd)).unwrap();
             assert_eq!(saved, spec);
             assert_eq!(location.path, parse(input).unwrap().path);
+        }
+    }
+
+    #[test]
+    fn relative_mount_paths_are_stable_at_the_repository_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(parent.path().to_path_buf());
+        let source = GitLocationSpec::from(r"..\models");
+        let (saved, location) =
+            GitLocation::for_mount(&layout, &source, Some(&GatSubpath::Root)).unwrap();
+        let expected = if cfg!(windows) {
+            "../models"
+        } else {
+            r"..\models"
+        };
+        assert_eq!(saved.as_location_str(), expected);
+        assert_eq!(location.path, parent.path().join(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_mounts_cannot_discard_the_repository_anchor() {
+        let parent = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(parent.path().to_path_buf());
+        let source = GitLocationSpec::from("D:models");
+        for cwd in [GatSubpath::Root, GatSubpath::normalize("app").unwrap()] {
+            assert!(matches!(
+                GitLocation::for_mount(&layout, &source, Some(&cwd)),
+                Err(GitLocationError::Invalid)
+            ));
         }
     }
 
