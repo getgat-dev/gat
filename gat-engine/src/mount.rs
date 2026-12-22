@@ -596,11 +596,7 @@ impl<'repo> MountService<'repo> {
     pub(crate) fn with_locked_config<T, E>(
         &self,
         progress: &dyn ProgressReporter,
-        operation: impl FnOnce(
-            &mut LockedMount<'repo, '_>,
-            crate::repository::ConfigLayers,
-            Config,
-        ) -> Result<T, E>,
+        operation: impl FnOnce(&mut LockedMount<'repo, '_>, &ConfigLayers, Config) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<MountWorkflowError> + From<RepositoryError>,
@@ -613,23 +609,23 @@ impl<'repo> MountService<'repo> {
             progress,
             state: None,
             levels: effective.lock.shard_levels(),
-            layers: layers.clone(),
+            layers: &layers,
         };
         // Cancellation is safe before a new journaled mutation. Once it starts,
         // finish journal, config, row replay, and `.gitignore` as one recovery unit.
         self.repo.check_cancelled().map_err(E::from)?;
-        operation(&mut locked, layers, effective)
+        operation(&mut locked, &layers, effective)
     }
 }
 
 /// Semantic view and authoritative transition executor available only while
 /// [`MountService`] retains repository mutation authority.
-pub(crate) struct LockedMount<'repo, 'progress> {
+pub(crate) struct LockedMount<'repo, 'context> {
     repo: &'repo Repository,
-    progress: &'progress dyn ProgressReporter,
+    progress: &'context dyn ProgressReporter,
     state: Option<MountMutationSession<'repo>>,
     levels: gat_core::lock::LockShardLevels,
-    layers: crate::ConfigLayers,
+    layers: &'context ConfigLayers,
 }
 
 impl<'repo> LockedMount<'repo, '_> {
@@ -732,7 +728,7 @@ impl<'repo> LockedMount<'repo, '_> {
                     phase: MountTxnPhase::Publish,
                 };
                 self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
+                    .validate_config_candidate(self.layers, &record.post_config, record.scope)
                     .map_err(MountWorkflowError::publish_config)?;
                 journal
                     .write(&record)
@@ -812,7 +808,7 @@ impl<'repo> LockedMount<'repo, '_> {
                     phase: MountTxnPhase::Publish,
                 };
                 self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
+                    .validate_config_candidate(self.layers, &record.post_config, record.scope)
                     .map_err(MountWorkflowError::publish_config)?;
                 journal
                     .write(&record)
@@ -872,7 +868,7 @@ impl<'repo> LockedMount<'repo, '_> {
                     phase: MountTxnPhase::Publish,
                 };
                 self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
+                    .validate_config_candidate(self.layers, &record.post_config, record.scope)
                     .map_err(MountWorkflowError::publish_config)?;
                 journal
                     .write(&record)
@@ -906,7 +902,7 @@ impl<'repo> LockedMount<'repo, '_> {
         post_config: &Config,
     ) -> Result<(), MountWorkflowError> {
         self.repo
-            .validate_config_candidate(&self.layers, post_config, scope)
+            .validate_config_candidate(self.layers, post_config, scope)
             .map_err(MountWorkflowError::publish_config)?;
         self.repo
             .save_config_scoped(post_config, scope)
