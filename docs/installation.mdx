@@ -110,17 +110,26 @@ Choose an option for a pinned version, custom location, or source build.
     installer.
   </Accordion>
 
-  <Accordion title="Upgrade from v0.0.15 or earlier">
-    Gat v0.1.0 moves its ignore rules from `.git/info/exclude` to the root
-    `.gitignore`. After upgrading:
+  <Accordion title="Upgrade from v0.0.15 or v0.1.0">
+    Install the new version directly. In each worktree, the first command that
+    opens [local state](/concepts/how-gat-works) for writing automatically
+    upgrades the database. A normal upgrade needs no repair. Older versions
+    of Gat cannot open the upgraded database.
 
-    1. Run `gat system repair state` in each worktree to rebuild the local state.
-    2. If Gat tracks the root `.gitignore` or `.gatignore`, run
+    If you're upgrading from v0.0.15, move Gat's ignore rules from
+    `.git/info/exclude` to the root `.gitignore` before your first sync.
+
+    1. If Gat tracks the root `.gitignore` or `.gatignore`, run
        `gat rm --cached` with that path. This keeps the file.
-    3. Run `gat system repair git` in each worktree to write the new rules, then
+    2. Run `gat system repair git` in each worktree to write the new rules, then
        commit `.gitignore`.
-    4. Run `gat system clean git` once per clone to remove the old rules. Your
+    3. Run `gat system clean git` once per clone to remove the old rules. Your
        own rules in that file are kept.
+
+    If the upgrade is interrupted, retry the command after other Gat processes
+    finish and enough disk space is available. If Gat reports corrupt state,
+    run `gat system inspect state` before using `gat system repair state` to
+    rebuild it.
   </Accordion>
 
   <Accordion
