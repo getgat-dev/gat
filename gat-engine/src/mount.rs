@@ -11,7 +11,7 @@ use crate::repository::{Repository, RepositoryError};
 use gat_core::config::{Config, ConfigScope};
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::name::MountName;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
@@ -31,6 +31,12 @@ const MOUNT_IMPORT_WINDOW: std::num::NonZeroUsize = std::num::NonZeroUsize::new(
 /// below the command boundary.
 pub(crate) struct MountSourceLocation {
     location: gat_io::GitLocation,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MountSourceOrigin {
+    Argument,
+    Saved,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,9 +150,18 @@ impl MountSourceError {
 }
 
 impl MountSourceLocation {
-    pub fn parse(spec: &GitLocationSpec) -> Result<Self, MountSourceError> {
-        let location = gat_io::parse_location(spec).map_err(MountSourceError::location)?;
-        Ok(Self { location })
+    pub fn parse(
+        repo: &Repository,
+        spec: &GitLocationSpec,
+        origin: MountSourceOrigin,
+    ) -> Result<(GitLocationSpec, Self), MountSourceError> {
+        let directory = match origin {
+            MountSourceOrigin::Argument => repo.pathspec_base().working_directory(),
+            MountSourceOrigin::Saved => Some(&GatSubpath::Root),
+        };
+        let (saved, location) = gat_io::GitLocation::for_mount(repo.layout(), spec, directory)
+            .map_err(MountSourceError::location)?;
+        Ok((saved, Self { location }))
     }
 
     pub fn inferred_target(&self) -> Result<GatPath, MountSourceError> {
@@ -1161,12 +1176,12 @@ mod tests {
             })
             .unwrap();
         crate::test_harness::commit_all(dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(&GitLocationSpec::from_string(
-            dir.path().display().to_string(),
-        ))
-        .unwrap()
-        .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
-        .unwrap();
+        let url = GitLocationSpec::from_string(dir.path().display().to_string());
+        let (_, location) =
+            MountSourceLocation::parse(&source, &url, MountSourceOrigin::Argument).unwrap();
+        let prepared = location
+            .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
+            .unwrap();
         prepared.into_rows(Selection::root())
     }
 

@@ -1081,6 +1081,9 @@ pub enum MountAction {
         name: String,
         /// Upstream Git repository: a local path or a remote URL
         ///
+        /// Relative local paths start at the current directory. Gat saves
+        /// them relative to the destination repository root.
+        ///
         /// Remote URLs may use `http://`, `https://`, `ssh://`, `git://`,
         /// `file://`, or scp-like `[user@]host:path`.
         url: String,
@@ -1097,7 +1100,8 @@ pub enum MountAction {
 
         /// Git ref (branch, tag, or commit) to track
         ///
-        /// Defaults to the source repository's `HEAD`.
+        /// Defaults to the source repository's `HEAD`. For a remote
+        /// branch, use its name in the source, such as `main`.
         #[arg(long)]
         rev: Option<String>,
         /// Route the target to this remote
@@ -1151,6 +1155,9 @@ pub enum MountAction {
 
         /// New upstream Git repository URL (keeps the current URL if
         /// omitted).
+        ///
+        /// Relative local paths start at the current directory. Gat saves
+        /// them relative to the destination repository root.
         #[arg(long)]
         url: Option<String>,
         /// New destination target this mount owns (keeps the current one if omitted)

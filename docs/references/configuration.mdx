@@ -399,7 +399,7 @@ mounts:
 ```
 
 <ResponseField name="mounts.<name>.url" type="Git location">
-  Git repository from which this mount imports tracked rows.
+  Git repository from which this mount imports tracked rows. Relative local paths start at the destination repository root.
 
   **Set with:** [`gat mount add`](/commands/mount#gat-mount-add)
 
@@ -436,7 +436,7 @@ mounts:
 <ResponseField name="mounts.<name>.rev" type="string">
   Git revision the mount tracks.
 
-  **Default:** `source repository default branch`
+  **Default:** `source repository HEAD`
 
   **Set with:** [`gat mount add`](/commands/mount#gat-mount-add)
 

@@ -1,5 +1,6 @@
 //! `gat mount` orchestration over engine-owned source and mutation services.
 
+use crate::mount::MountSourceOrigin;
 use crate::{
     ConfigLayers, LockedMount, MountAdd, MountRemove, MountSourceError, MountSourceErrorKind,
     MountSourceLocation, MountUpdate, MountWorkflowError, PreparedMountSource, Repository,
@@ -361,7 +362,12 @@ fn add_mount(
         }
         ensure_add_not_shadowed(&layers, &name, scope)?;
     }
-    let parsed = parse_source(location.clone(), revision.clone())?;
+    let (location, parsed) = parse_source(
+        repo,
+        location,
+        revision.as_ref(),
+        MountSourceOrigin::Argument,
+    )?;
     let target = match target {
         Some(target) => target,
         None => parsed
@@ -431,7 +437,7 @@ fn add_mount(
 
 fn update_mount(
     repo: &Repository,
-    request: MountUpdateRequest,
+    mut request: MountUpdateRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<MountOutcome> {
     // Reject invalid requests before potentially cloning a source. The locked
@@ -453,16 +459,23 @@ fn update_mount(
             request.revision.clone().or_else(|| provisional.rev.clone()),
         )
     };
-    let mut prepared = Some((
-        provisional_location.clone(),
-        provisional_revision.clone(),
-        prepare_source(
-            provisional_location,
-            provisional_revision.as_ref(),
-            progress,
-            &repo.cancellation,
-        )?,
-    ));
+    let origin = if request.location.is_some() {
+        MountSourceOrigin::Argument
+    } else {
+        MountSourceOrigin::Saved
+    };
+    let (location, source) = prepare_source(
+        repo,
+        provisional_location,
+        provisional_revision.as_ref(),
+        origin,
+        progress,
+    )?;
+    // A retry under a changed configuration must reuse the root-relative URL.
+    if request.location.is_some() {
+        request.location = Some(location.clone());
+    }
+    let mut prepared = Some((location, provisional_revision, source));
 
     enum Attempt {
         Applied(Box<MountOutcome>),
@@ -569,11 +582,12 @@ fn update_mount(
         match attempt {
             Attempt::Applied(outcome) => return Ok(*outcome),
             Attempt::Reprepare { location, revision } => {
-                let source = prepare_source(
-                    location.clone(),
+                let (location, source) = prepare_source(
+                    repo,
+                    location,
                     revision.as_ref(),
+                    MountSourceOrigin::Saved,
                     progress,
-                    &repo.cancellation,
                 )?;
                 prepared = Some((location, revision, source));
             }
@@ -582,22 +596,27 @@ fn update_mount(
 }
 
 fn parse_source(
+    repo: &Repository,
     location: GitLocationSpec,
-    revision: Option<GitRevisionSpec>,
-) -> Result<MountSourceLocation> {
-    MountSourceLocation::parse(&location).map_err(|error| source_error(error, location, revision))
+    revision: Option<&GitRevisionSpec>,
+    origin: MountSourceOrigin,
+) -> Result<(GitLocationSpec, MountSourceLocation)> {
+    MountSourceLocation::parse(repo, &location, origin)
+        .map_err(|error| source_error(error, location, revision.cloned()))
 }
 
 fn prepare_source(
+    repo: &Repository,
     location: GitLocationSpec,
     revision: Option<&GitRevisionSpec>,
+    origin: MountSourceOrigin,
     progress: &dyn ProgressReporter,
-    cancellation: &crate::TransferCancellation,
-) -> Result<PreparedMountSource> {
-    let parsed = parse_source(location.clone(), revision.cloned())?;
-    parsed
-        .prepare(revision, progress, cancellation)
-        .map_err(|error| source_error(error, location, revision.cloned()))
+) -> Result<(GitLocationSpec, PreparedMountSource)> {
+    let (location, parsed) = parse_source(repo, location, revision, origin)?;
+    let source = parsed
+        .prepare(revision, progress, &repo.cancellation)
+        .map_err(|error| source_error(error, location.clone(), revision.cloned()))?;
+    Ok((location, source))
 }
 
 fn source_error(
