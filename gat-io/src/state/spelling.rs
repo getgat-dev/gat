@@ -13,6 +13,7 @@ use crate::worktree::{spelling_key, spelling_literal, spelling_prefix};
 use gat_core::lock::Entry;
 use gat_core::selection::Selection;
 use names::Names;
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -95,11 +96,18 @@ impl SpellingBounds {
     }
 
     fn classify(&self, path: &str) -> Candidate {
-        if self.is_empty() {
+        let Some((key, shared)) = self.mismatch(path) else {
             return Candidate::Keep;
+        };
+        seek_after_mismatch(path, &key, shared).map_or(Candidate::Skip, Candidate::Seek)
+    }
+
+    /// Only a database scan needs a seek key for a rejected path.
+    fn mismatch<'a>(&self, path: &'a str) -> Option<(Cow<'a, str>, usize)> {
+        if self.is_empty() {
+            return None;
         }
-        let folded = folded(path);
-        let key = folded.as_deref().unwrap_or(path);
+        let key = folded(path).map_or(Cow::Borrowed(path), Cow::Owned);
         let mut longest = 0;
         let nearby = neighbours(&self.0, |prefix| {
             prefix
@@ -110,11 +118,11 @@ impl SpellingBounds {
         for prefix in nearby {
             let shared = common_prefix(key.as_bytes(), prefix);
             if shared == prefix.len() || shared == key.len() {
-                return Candidate::Keep;
+                return None;
             }
             longest = longest.max(shared);
         }
-        seek_after_mismatch(path, key, longest).map_or(Candidate::Skip, Candidate::Seek)
+        Some((key, longest))
     }
 }
 
@@ -284,16 +292,18 @@ impl<'a> CheckoutSpellings<'a> {
     fn outside_owners(&self) -> Result<Names> {
         let mut excluded = self.excluded.clone();
         let folded = SpellingBounds::from_keys(excluded.prefixes().map(spelling_key));
-        let mut candidate = |path: &str| {
-            if let Some(end) = excluded.skip(path) {
-                return Candidate::Seek(end.to_owned());
-            }
-            folded.classify(path)
-        };
         if let Some(lock) = self.lock {
-            return Names::from_lock(lock, |path| Ok(matches!(candidate(path), Candidate::Keep)));
+            // The exclusion cursor discards ranges as it advances across shards.
+            return Names::from_entries(lock.ordered_entries(None), |path| {
+                Ok(excluded.skip(path).is_none() && folded.mismatch(path).is_none())
+            });
         }
-        Names::load(self.store, DESIRED_PATHS_FROM, |path| Ok(candidate(path)))
+        Names::load(self.store, DESIRED_PATHS_FROM, |path| {
+            Ok(match excluded.skip(path) {
+                Some(end) => Candidate::Seek(end.to_owned()),
+                None => folded.classify(path),
+            })
+        })
     }
 
     fn scoped(&self, sql: &str, mut keep: impl FnMut(&str) -> bool) -> Result<Names> {
@@ -788,6 +798,42 @@ mod tests {
             assert!(visited < 128, "{visited} rows visited");
             assert_eq!(names.retired().unwrap().len(), 4);
         }
+    }
+
+    #[test]
+    fn sharded_preview_skips_excluded_owners_in_path_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(tmp.path().to_owned());
+        let mut store = StateStore::open(&layout).unwrap();
+        let entry = |name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([7; 32]),
+        };
+        let old = ["datasets/File", "datasets/Skip"]
+            .map(|name| MaterializedRow::from_entry(entry(name), None));
+        store.upsert_rows(&old).unwrap();
+        // In shard order, z would exhaust the exclusion before datasets/skip.
+        crate::lock::test_support::write_lock_externally(
+            &layout,
+            &Lock {
+                entries: ["DATASETS/file", "datasets/skip", "z"].map(entry).into(),
+            },
+            crate::lock::LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+        let lock = crate::LockStore::read_repository(&layout).unwrap();
+        assert_eq!(lock.entries().next().unwrap().path.as_str(), "z");
+        let selection = Selection::from_scope_patterns(
+            gat_core::lexical_path::GatSubpath::Root,
+            vec![],
+            vec![gat_core::globs::GatGlobPattern::parse("datasets/**").unwrap()],
+        );
+        let names = CheckoutSpellings::new(&store, Some(&lock)).in_selection(&selection);
+        assert_eq!(names.retired().unwrap().len(), 1);
+        assert_eq!(
+            names.previous(&entry("DATASETS/file").path).unwrap()[0].path(),
+            old[0].path()
+        );
     }
 
     #[test]
