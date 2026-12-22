@@ -215,9 +215,10 @@ pub use remote_catalog::{
 pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
 pub use remote_session::RemoteSessionError;
+#[cfg(any(test, feature = "test-support"))]
+pub use repo_snapshot::acquire_operation_without_desired_state;
 pub use repo_snapshot::{
     MountRecoveryFailureKind, RepoSnapshotError, RepoSnapshotErrorKind, SnapshotFailureKind,
-    acquire_operation_without_desired_state,
 };
 pub use repository::{
     CacheLocationOrigin, ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure,

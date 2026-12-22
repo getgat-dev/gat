@@ -2281,7 +2281,7 @@ mod tests {
     }
 
     /// `--rematerialize --dry-run` must stay
-    /// bounded exactly like a real `--rematerialize` run -- `plan_dry_run`
+    /// bounded exactly like a real `--rematerialize` run -- `PreviewState::plan`
     /// drives the same bounded `MergeBuffer`/`verify_windows_unmemoized`
     /// machinery through `DryRunPlanSink` instead of first collecting a
     /// complete plan (`plan::CollectPlanSink`) that would retain one

@@ -756,6 +756,16 @@ impl StateStore {
         Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
 
+    /// Pin an existing, read-only ledger to the generation visible under the
+    /// caller's repository lock. Missing or uninitialized state stays absent.
+    pub fn open_pinned_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        let store = Self::open_if_exists(repo)?;
+        if let Some(store) = &store {
+            store.pin_snapshot()?;
+        }
+        Ok(store)
+    }
+
     /// Cache repair can work without a ledger, including a database that
     /// SQLite identifies as corrupt. If the ledger is healthy, check that
     /// we can retire disproved shortcuts before reading any working files.
