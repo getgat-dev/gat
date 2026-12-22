@@ -17,6 +17,14 @@ impl From<CompareError> for Failure {
                 ),
                 err,
             ),
+            CompareErrorKind::UnmergedIndex => Self::with_source(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "gat.lock has unresolved merge conflicts",
+                )
+                .with_hint("Resolve the conflicts and stage the result in Git."),
+                err,
+            ),
             CompareErrorKind::Revision(revision) => Self::with_source(
                 history::unresolved_revision_diagnostic(revision.as_str()),
                 err,
@@ -103,6 +111,33 @@ mod tests {
 
     fn valid_lock() -> Vec<u8> {
         format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, "1".repeat(64)).into_bytes()
+    }
+
+    #[test]
+    fn unmerged_lock_reports_a_conflict_and_keeps_index_details_private() {
+        let repo = ::test_support::git_repo_with_initial_commit();
+        for token in ["a", "b"] {
+            repo.write(
+                "gat.lock",
+                format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, token.repeat(64)),
+            );
+            repo.commit_all(token);
+        }
+        test_support_git::run_git(repo.path(), &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD^"]);
+        let layout = gat_io::RepositoryLayout::at(repo.path().to_path_buf());
+        let error: CompareError = gat_io::LockSnapshot::staged(&layout)
+            .err()
+            .expect("an add/add conflict has no staged lock")
+            .into();
+        assert_eq!(error.kind(), &CompareErrorKind::UnmergedIndex);
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "gat.lock has unresolved merge conflicts"
+        );
+        assert!(failure.diagnostic().hints()[0].contains("stage"));
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, "unmerged index entry");
     }
 
     /// An unreadable Git index fails the staged snapshot as a Git index

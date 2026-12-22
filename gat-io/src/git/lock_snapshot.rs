@@ -8,6 +8,7 @@ use gat_core::lock::{Entry, Lock};
 use gat_core::lock::{EntryRef, LockShardId, LockShardLevels, ShardContentIdentity};
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
+use gix::index::entry::Mode;
 
 use super::BoxedSource;
 use crate::RepositoryLayout;
@@ -17,6 +18,7 @@ use crate::RepositoryLayout;
 pub enum LockSnapshotErrorKind {
     OpenRepository,
     IndexLookup,
+    UnmergedIndex,
     RevisionResolution,
     ObjectRead,
     InvalidSnapshot,
@@ -85,6 +87,17 @@ impl LockSnapshotError {
             operation: operation.into(),
             detail: None,
             source: Some(Box::new(source)),
+        }
+    }
+
+    fn unmerged_index(root: &Path, path: &gix::bstr::BStr) -> Self {
+        Self {
+            kind: LockSnapshotErrorKind::UnmergedIndex,
+            root: root.into(),
+            label: "gat.lock".to_string(),
+            operation: format!("reading unmerged index entry `{path}`"),
+            detail: None,
+            source: None,
         }
     }
 
@@ -159,7 +172,9 @@ impl std::fmt::Display for LockSnapshotError {
                     self.root.display()
                 )
             }
-            LockSnapshotErrorKind::IndexLookup | LockSnapshotErrorKind::ObjectRead => {
+            LockSnapshotErrorKind::IndexLookup
+            | LockSnapshotErrorKind::UnmergedIndex
+            | LockSnapshotErrorKind::ObjectRead => {
                 write!(f, "{} failed", self.operation)
             }
             LockSnapshotErrorKind::RevisionResolution => {
@@ -200,6 +215,35 @@ impl std::fmt::Debug for SnapshotShard {
 }
 
 impl SnapshotShard {
+    fn from_entry(
+        root: &Path,
+        label: &str,
+        path: &str,
+        mode: Mode,
+        blob: gix::ObjectId,
+    ) -> Result<Self, LockSnapshotError> {
+        // A symlink also points to a Git blob. Its target bytes are never
+        // lock data, even when they happen to match a validated shard.
+        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
+            let kind = if mode == Mode::SYMLINK {
+                crate::OnDiskKind::Symlink
+            } else {
+                crate::OnDiskKind::NotRegularFile
+            };
+            return Err(LockSnapshotError::invalid(
+                root,
+                label,
+                crate::LockError::UnsupportedOnDiskKind {
+                    path: path.into(),
+                    kind,
+                },
+            ));
+        }
+        let id = LockShardId::parse_canonical(path)
+            .map_err(|source| LockSnapshotError::invalid(root, label, source))?;
+        Ok(Self { id, blob })
+    }
+
     /// Whether two logical shards refer to the same immutable Git blob.
     #[must_use]
     pub fn has_same_blob(&self, other: &Self) -> bool {
@@ -237,6 +281,8 @@ impl LockSnapshot {
         repo: Rc<gix::Repository>,
         root: &Path,
     ) -> Result<Self, LockSnapshotError> {
+        use gix::index::entry::{Flags, Stage};
+
         let index = repo
             .index_or_empty()
             .map_err(|source| LockSnapshotError::index(root, "opening git index", source))?;
@@ -247,6 +293,15 @@ impl LockSnapshot {
         for entry in candidates {
             let path = entry.path(&index);
             if path == "gat.lock" || path.starts_with(b"gat.lock/") {
+                // A conflict can supply up to three versions of one shard.
+                // Only stage zero represents the lock Git would commit.
+                if entry.stage() != Stage::Unconflicted {
+                    return Err(LockSnapshotError::unmerged_index(root, path));
+                }
+                // Git omits intent-to-add placeholders from the staged tree.
+                if entry.flags.contains(Flags::INTENT_TO_ADD) {
+                    continue;
+                }
                 let text = std::str::from_utf8(path).map_err(|source| {
                     LockSnapshotError::invalid_with_detail(
                         root,
@@ -255,9 +310,14 @@ impl LockSnapshot {
                         source,
                     )
                 })?;
-                let id = LockShardId::parse_canonical(text)
-                    .map_err(|source| LockSnapshotError::invalid(root, "gat.lock", source))?;
-                shards.push(SnapshotShard { id, blob: entry.id });
+                if entry.mode.is_sparse() {
+                    // A sparse index can store a whole subtree in one entry.
+                    collect_tree_shards(&repo, root, "gat.lock", text, entry.id, &mut shards)?;
+                } else {
+                    shards.push(SnapshotShard::from_entry(
+                        root, "gat.lock", text, entry.mode, entry.id,
+                    )?);
+                }
             }
         }
         Self::new(repo, root, shards, "gat.lock".to_string())
@@ -321,10 +381,10 @@ impl LockSnapshot {
         LockSnapshotError::invalid(&self.root, &self.label, source)
     }
 
-    fn read_blob(&self, shard: &SnapshotShard) -> Result<gix::Object<'_>, LockSnapshotError> {
+    fn read_blob(&self, shard: &SnapshotShard) -> Result<gix::Blob<'_>, LockSnapshotError> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_shard_blob_read();
-        self.repo.find_object(shard.blob).map_err(|source| {
+        self.repo.find_blob(shard.blob).map_err(|source| {
             LockSnapshotError::object(
                 &self.root,
                 &self.label,
@@ -334,7 +394,11 @@ impl LockSnapshot {
         })
     }
 
-    fn decode_blob<'a>(&self, bytes: &'a [u8]) -> Result<ValidatedLockFile<'a>, LockSnapshotError> {
+    fn decode_blob<'a>(
+        &self,
+        id: LockShardId,
+        bytes: &'a [u8],
+    ) -> Result<ValidatedLockFile<'a>, LockSnapshotError> {
         let text = std::str::from_utf8(bytes).map_err(|source| {
             LockSnapshotError::invalid_with_detail(
                 &self.root,
@@ -343,7 +407,13 @@ impl LockSnapshot {
                 source,
             )
         })?;
-        ValidatedLockFile::parse(text).map_err(|error| self.invalid(error))
+        let file = ValidatedLockFile::parse(text).map_err(|error| self.invalid(error))?;
+        if !id.is_flat() {
+            file.entries()
+                .try_for_each(|entry| id.validate_path(entry.path))
+                .map_err(|error| self.invalid(error))?;
+        }
+        Ok(file)
     }
 
     /// Lend the Git rows for a diff. Skip decoding only when the pinned
@@ -361,7 +431,7 @@ impl LockSnapshot {
         if current.is_some_and(|id| ShardContentIdentity::hash(&blob.data) == id) {
             return Ok(());
         }
-        let file = self.decode_blob(&blob.data)?;
+        let file = self.decode_blob(shard.id, &blob.data)?;
         visit(&mut file.entries())
     }
 
@@ -374,7 +444,7 @@ impl LockSnapshot {
         E: From<LockSnapshotError>,
     {
         let blob = self.read_blob(shard)?;
-        body(self.decode_blob(&blob.data)?)
+        body(self.decode_blob(shard.id, &blob.data)?)
     }
 
     /// Certify the complete blob, then lend selected rows in path order.
@@ -479,38 +549,58 @@ fn committed_shards(
     let mut shards = Vec::new();
     if let Some(entry) = tree.find_entry("gat.lock") {
         if entry.mode().is_tree() {
-            let shard_tree = entry
-                .object()
-                .map_err(|source| LockSnapshotError::revision(root, revision, source))?
-                .into_tree();
-            let files = shard_tree
-                .traverse()
-                .breadthfirst
-                .files()
-                .map_err(|source| {
-                    LockSnapshotError::object(
-                        root,
-                        label,
-                        format!("traversing gat.lock/ at `{revision}`"),
-                        source,
-                    )
-                })?;
-            for file in files {
-                if file.mode.is_blob() {
-                    let text = format!("gat.lock/{}", file.filepath);
-                    let id = LockShardId::parse_canonical(&text)
-                        .map_err(|source| LockSnapshotError::invalid(root, label, source))?;
-                    shards.push(SnapshotShard { id, blob: file.oid });
-                }
-            }
+            collect_tree_shards(
+                repo,
+                root,
+                label,
+                "gat.lock",
+                entry.object_id(),
+                &mut shards,
+            )?;
         } else {
-            shards.push(SnapshotShard {
-                id: LockShardId::flat(),
-                blob: entry.object_id(),
-            });
+            shards.push(SnapshotShard::from_entry(
+                root,
+                label,
+                "gat.lock",
+                entry.mode().into(),
+                entry.object_id(),
+            )?);
         }
     }
     Ok(shards)
+}
+
+/// Traverse a committed lock directory or the portion of a staged lock
+/// represented by a sparse index directory.
+fn collect_tree_shards(
+    repo: &gix::Repository,
+    root: &Path,
+    label: &str,
+    prefix: &str,
+    tree_id: gix::ObjectId,
+    shards: &mut Vec<SnapshotShard>,
+) -> Result<(), LockSnapshotError> {
+    let tree = repo.find_tree(tree_id).map_err(|source| {
+        LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
+    })?;
+    let files = tree.traverse().breadthfirst.files().map_err(|source| {
+        LockSnapshotError::object(root, label, format!("traversing {label} tree"), source)
+    })?;
+    let prefix = prefix.trim_end_matches('/');
+    for file in files {
+        if file.mode.is_tree() {
+            continue;
+        }
+        let path = format!("{prefix}/{}", file.filepath);
+        shards.push(SnapshotShard::from_entry(
+            root,
+            label,
+            &path,
+            file.mode.into(),
+            file.oid,
+        )?);
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
