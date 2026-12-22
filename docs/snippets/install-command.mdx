@@ -1,0 +1,93 @@
+import { InitialChoice } from "/snippets/initial-choice.jsx";
+
+{/* Mintlify renders the MDX in the initial HTML. Only clipboard access and
+    platform detection need to wait for the browser. */}
+<div className="gat-home-install">
+  <div className="gat-home-install-bar">
+    <div className="gat-home-install-tabs" role="radiogroup" aria-label="Install method">
+      <label>
+        <input id="gat-sh" type="radio" name="gat-install" aria-controls="gat-sh-command" />
+        macOS / Linux
+      </label>
+      <label>
+        <input id="gat-ps" type="radio" name="gat-install" aria-controls="gat-ps-command" />
+        Windows
+      </label>
+      <label>
+        <input id="gat-source" type="radio" name="gat-install" aria-controls="gat-source-command" />
+        Source
+      </label>
+    </div>
+    <InitialChoice name="gat-install" defaultChoice="gat-sh" windowsDefault="gat-ps" />
+    <button className="gat-home-install-copy" type="button" aria-label="Copy install command" disabled>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+        <path className="gat-home-copy-idle" d="M9 8h11v13H9zM15 5V3H4v13h2" />
+        <path className="gat-home-copy-done" d="m4 12 5 5L20 6" />
+      </svg>
+      <span className="gat-home-copy-idle">Copy</span>
+      <span className="gat-home-copy-done">Copied</span>
+    </button>
+    <InstallCopy />
+  </div>
+  <div className="gat-home-install-command" role="status" aria-label="Install command" translate="no" tabIndex={0}>
+    <span className="gat-home-install-loading">Loading install command…</span>
+    <span className="gat-home-install-prompt">Choose an install method.</span>
+    <span id="gat-sh-command">`curl -fsSL https://getgat.dev/install.sh | sh`</span>
+    <span id="gat-ps-command">`& ([scriptblock]::Create((irm https://getgat.dev/install.ps1)))`</span>
+    <span id="gat-source-command">`cargo install --locked --bin gat --git https://github.com/getgat-dev/gat gat`</span>
+  </div>
+</div>
+
+export const InstallCopy = () => {
+  const [feedback, setFeedback] = useState("");
+  const copied = feedback === "Copied";
+
+  useEffect(() => {
+    const button = document.querySelector(".gat-home-install-copy");
+    const methods = document.querySelector(".gat-home-install-tabs");
+    const line = document.querySelector(".gat-home-install-command");
+    const reset = () => {
+      setFeedback("");
+      line.scrollLeft = 0;
+      button.disabled = !methods.querySelector("input:checked");
+    };
+    const copy = async () => {
+      const method = methods.querySelector("input:checked");
+      if (!method) return;
+      const command = document.getElementById(method.getAttribute("aria-controls"));
+      try {
+        await navigator.clipboard.writeText(command.textContent);
+        if (method.checked) setFeedback("Copied");
+      } catch {
+        if (method.checked) setFeedback("Copy failed. Select the command to copy it manually.");
+      }
+    };
+    button.addEventListener("click", copy);
+    methods.addEventListener("change", reset);
+    reset();
+    return () => {
+      button.disabled = true;
+      button.removeEventListener("click", copy);
+      methods.removeEventListener("change", reset);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!copied) return;
+    const button = document.querySelector(".gat-home-install-copy");
+    button.setAttribute("aria-label", "Copied");
+    button.dataset.copied = "";
+    const timer = setTimeout(() => setFeedback(""), 3000);
+    return () => {
+      clearTimeout(timer);
+      button.setAttribute("aria-label", "Copy install command");
+      delete button.dataset.copied;
+    };
+  }, [copied]);
+
+  return (
+    <div role="status" className={!feedback || copied ? "sr-only" : "gat-home-note"}>
+      {feedback}
+    </div>
+  );
+};
