@@ -33,10 +33,10 @@ impl From<MountError> for Failure {
             MountError::RootOwnedAssets { ref path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::MountOwnedPath,
-                    "That target already holds root-owned assets",
+                    "The mount target conflicts with a root-owned path",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint("Choose a target without existing root-owned paths in `gat.lock`."),
+                .with_hint("Choose a target with no root-owned file at, above, or below it in `gat.lock`."),
             ),
             MountError::NotFound { ref name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")

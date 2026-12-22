@@ -405,11 +405,10 @@ impl<'repo> DesiredMutationSession<'repo> {
             let mut collisions = Vec::new();
             self.store
                 .with_desired_rows(DesiredQuery::scope(dst), |rows| {
-                    rows.try_for_each::<StateStoreError>(|entry| {
+                    rows.for_each(|entry| {
                         if !entry.as_borrowed().path.is_or_under(src) {
                             collisions.push(entry.into_owned());
                         }
-                        Ok(())
                     })
                 })?;
             collisions
@@ -452,9 +451,8 @@ impl<'repo> DesiredMutationSession<'repo> {
         });
         self.store
             .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |rows| {
-                rows.try_for_each(|row| {
+                rows.for_each(|row| {
                     remove(row);
-                    Ok(())
                 })
             })
     }
@@ -648,34 +646,36 @@ impl<'repo> MountMutationSession<'repo> {
         self.store.desired_any(DesiredQuery::scope(path))
     }
 
-    /// Whether `path` contains any desired row outside `exclude_prefix`.
-    ///
-    /// A `path` inside `exclude_prefix` needs no query, a disjoint one is a
-    /// single indexed existence check, and an enclosing one streams its
-    /// subtree only until the first row outside `exclude_prefix`.
+    /// Whether a desired file at, above, or below the target would remain
+    /// after removing the old mount's subtree.
     pub fn has_desired_outside(
         &self,
         path: &GatPath,
         exclude_prefix: Option<&GatPath>,
     ) -> Result<bool, StateStoreError> {
-        match exclude_prefix {
-            None => self.desired_any_subtree(path),
-            Some(exclude) if path.is_or_under(exclude) => Ok(false),
-            Some(exclude) if !exclude.is_or_under(path) => self.desired_any_subtree(path),
-            Some(exclude) => self.store.with_desired_rows(
-                DesiredQuery::scope(path),
-                |mut rows| -> Result<bool, StateStoreError> {
-                    while let Some(outside) =
-                        rows.map_next(|row| !row.as_borrowed().path.is_or_under(exclude))?
-                    {
-                        if outside {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                },
-            ),
+        if let Some(old) = exclude_prefix
+            && path.is_or_under(old)
+        {
+            // Only files above the old mount can survive as ancestors.
+            return self.store.desired_any(DesiredQuery::ancestors(old));
         }
+        if self.store.desired_any(DesiredQuery::ancestors(path))? {
+            return Ok(true);
+        }
+        let Some(old) = exclude_prefix.filter(|old| old.is_or_under(path)) else {
+            return self.desired_any_subtree(path);
+        };
+        self.store
+            .with_desired_rows(DesiredQuery::scope(path), |mut rows| {
+                while let Some(outside) =
+                    rows.map_next(|row| !row.as_borrowed().path.is_or_under(old))?
+                {
+                    if outside {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
     }
 
     /// Delete every desired row under `target`, publishing each affected shard

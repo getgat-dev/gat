@@ -133,7 +133,7 @@ pub enum MountOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountError {
-    #[error("the target contains root-owned desired rows")]
+    #[error("the mount target conflicts with a root-owned path")]
     RootOwnedAssets { path: GatPath },
     #[error("no mount named `{name}`")]
     NotFound { name: MountName },
@@ -533,9 +533,7 @@ fn update_mount(
                     },
                 );
                 let effective = layers.candidate_effective(request.scope, &scoped)?;
-                if target != existing.target {
-                    check_no_root_owned_assets(mount, &target, Some(&existing.target))?;
-                }
+                check_no_root_owned_assets(mount, &target, Some(&existing.target))?;
                 let (route, post_effective) = if request.no_setup {
                     (None, effective)
                 } else {
