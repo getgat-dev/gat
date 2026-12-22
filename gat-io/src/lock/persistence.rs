@@ -15,7 +15,7 @@ use gat_core::oid::Oid;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub use super::Result;
@@ -151,7 +151,7 @@ fn remove_other_representation(path: &Path, kind: LeafKind) -> Result<()> {
 /// exist after publication.
 type ShardBuckets<'a> = (
     Vec<(LockShardId, PathBuf, Vec<&'a Entry>)>,
-    std::collections::HashSet<std::path::PathBuf>,
+    HashSet<PathBuf>,
 );
 
 /// A reshape proven necessary by an unlocked shape observation and confirmed
@@ -160,7 +160,7 @@ type ShardBuckets<'a> = (
 /// published lock before allowing another writer to proceed.
 #[must_use = "a prepared lock reshape must be applied or dropped explicitly"]
 pub struct PendingLockReshape {
-    root: std::path::PathBuf,
+    root: PathBuf,
     target: LockShardLevels,
     lock: crate::atomic::RepoLock,
 }
@@ -520,7 +520,7 @@ pub(crate) struct ShardFile {
     /// shard's repository-relative path (e.g. `"gat.lock/12/34.tsv"`).
     pub(crate) shard_id: LockShardId,
     /// Absolute path to the shard file on disk.
-    pub(crate) full_path: std::path::PathBuf,
+    pub(crate) full_path: PathBuf,
 }
 
 impl ShardFile {
@@ -688,26 +688,59 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
     ValidatedLock::from_shards(shards)
 }
 
+fn resident_files(files: Vec<DecodedShard>) -> Vec<ResidentShard> {
+    files
+        .into_iter()
+        .map(|file| ResidentShard::from_decoded(file, ()))
+        .collect()
+}
+
 impl ValidatedLock {
     /// Complete Git and filesystem snapshots share the same cross-shard checks.
     fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
         certify_shards(&mut shards)?;
+        Ok(Self::from_certified(shards))
+    }
+
+    fn from_certified(shards: Vec<ResidentShard>) -> Self {
         debug_assert!(shards.is_sorted_by_key(|s| s.id));
-        Ok(Self {
+        Self {
             files: shards
                 .into_iter()
                 .map(|shard| (shard.id, shard.view))
                 .collect(),
-        })
+        }
     }
 
     pub(crate) fn from_files(files: Vec<DecodedShard>) -> Result<Self> {
-        Self::from_shards(
-            files
-                .into_iter()
-                .map(|file| ResidentShard::from_decoded(file, ()))
-                .collect(),
-        )
+        Self::from_shards(resident_files(files))
+    }
+
+    /// The left input also owns the files shared by both snapshots.
+    /// Check each snapshot as a whole, moving shared files to the right
+    /// with their verified placement and path bounds intact.
+    pub(crate) fn from_file_pair<E>(
+        left: Vec<DecodedShard>,
+        right: Vec<DecodedShard>,
+        shared: &HashSet<LockShardId>,
+        left_error: impl FnOnce(LockError) -> E,
+        right_error: impl FnOnce(LockError) -> E,
+    ) -> std::result::Result<(Self, Self), E> {
+        let mut left = resident_files(left);
+        if !shared.is_empty() {
+            left.sort_unstable_by_key(|shard| shard.id);
+        }
+        certify_shards(&mut left).map_err(left_error)?;
+
+        let mut right = resident_files(right);
+        if !shared.is_empty() {
+            right.extend(left.extract_if(.., |shard| shared.contains(&shard.id)));
+            right.sort_unstable_by_key(|shard| shard.id);
+        }
+        Ok((
+            Self::from_certified(left),
+            Self::from_shards(right).map_err(right_error)?,
+        ))
     }
 }
 
@@ -1385,7 +1418,7 @@ fn prepare_sharded_buckets<'a>(
             .or_default()
             .push(entry);
     }
-    let mut kept = std::collections::HashSet::with_capacity(buckets.len());
+    let mut kept = HashSet::with_capacity(buckets.len());
     let mut targets = Vec::with_capacity(buckets.len());
     for (shard_id, entries) in buckets {
         let rel = relative_shard_path(&shard_id)
