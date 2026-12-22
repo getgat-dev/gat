@@ -677,10 +677,7 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
             decode_resident_shard(file, observation.value, ())
         })
         .collect();
-    let mut shards = results
-        .into_iter()
-        .collect::<Result<Vec<_>>>()
-        .map_err(preserve_missing_shard_error)?;
+    let mut shards = results.into_iter().collect::<Result<Vec<_>>>()?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
         super::test_support::record_full_shard_text_read();
@@ -874,7 +871,10 @@ fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Resu
 
 /// No path lookup or ordered traversal is needed after certification.
 pub(super) fn visit_oids(root: &Path, visit: impl FnMut(Oid)) -> Result<()> {
-    read(root)?.into_oids().for_each(visit);
+    // GC must fail if a discovered shard disappears. Retrying discovery
+    // could turn a transient absence into a smaller keep set.
+    let lock = read_files(&list_shard_files(root)?)?;
+    lock.into_oids().for_each(visit);
     Ok(())
 }
 
@@ -1088,7 +1088,9 @@ pub(super) fn read_with_levels(root: &Path) -> Result<(Option<LockShardLevels>, 
         let files = list_shard_files(root)?;
         // Discovery has already rejected mixed depths.
         let levels = files.first().map(|file| file.shard_id.levels());
-        read_files(&files).map(|lock| (levels, lock))
+        read_files(&files)
+            .map_err(preserve_missing_shard_error)
+            .map(|lock| (levels, lock))
     };
     // A reshape can move a file after discovery. Retry the whole observation.
     match read_once() {

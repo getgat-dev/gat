@@ -392,6 +392,33 @@ fn single_file_visits_validate_before_callbacks() {
 }
 
 #[test]
+fn oid_visit_rejects_a_shard_that_vanishes_after_discovery() {
+    use crate::file_state::FileStateError;
+
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    insert(&mut lock, "b.bin", "b".repeat(64));
+    for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+        let tmp = tempfile::tempdir().unwrap();
+        save(&lock, tmp.path(), levels).unwrap();
+        let files = list_shard_files(tmp.path()).unwrap();
+        assert_eq!(files.len(), if levels.is_flat() { 1 } else { 2 });
+        let last = &files.last().unwrap().full_path;
+        let _guard = crate::file_state::read_test_hooks::install(last.clone(), |path| {
+            std::fs::remove_file(path).unwrap();
+        });
+
+        let error = visit_oids(tmp.path(), |_| panic!("incomplete keep set")).unwrap_err();
+        assert!(matches!(error, LockError::Io { path, source, .. }
+            if &path == last && source.kind() == std::io::ErrorKind::NotFound));
+
+        // A disappearance before the initial stat retains its coherence error.
+        assert!(matches!(read_files(&files),
+            Err(LockError::FileState(FileStateError::NotRegularFile { path })) if &path == last));
+    }
+}
+
+#[test]
 fn validated_visits_consume_the_certified_generation_once() {
     for levels in [LockShardLevels::FLAT, LockShardLevels::new(2).unwrap()] {
         let tmp = tempfile::tempdir().unwrap();
