@@ -1,4 +1,4 @@
-name: CI
+name: CI checks
 
 on:
   push:
@@ -14,8 +14,11 @@ permissions:
 # always finish: `main` runs save the caches every other run restores.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A late retry must never cancel a newer pull request run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
+# ci-retry.yml publishes the required ci check on this run's head SHA.
+# Keep every workload here so the publisher sees all jobs and matrix entries.
 jobs:
   changes:
     name: changed paths
@@ -340,28 +343,3 @@ jobs:
       #     ./docs/install.ps1 -Version v0.1.0
       #     & "$env:GAT_INSTALL_DIR/gat.exe" --version
       #     if ($LASTEXITCODE -ne 0) { throw 'Installed gat failed its smoke test' }
-
-  # The only check the `main` ruleset requires. Jobs can be added, renamed,
-  # or split without touching branch protection.
-  ci:
-    name: ci
-    if: always()
-    needs:
-      - changes
-      - actionlint
-      - lint
-      - test
-      - msrv
-      - docs
-      - build
-      - installers-unix
-      - installers-windows
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require every job to succeed or be skipped
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<< "$NEEDS"
-          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$NEEDS" > /dev/null

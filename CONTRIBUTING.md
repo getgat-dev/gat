@@ -69,16 +69,34 @@ to catch up with `main`. Dependabot updates, including major versions, enter the
 automatically once required checks and approvals pass. Version updates have a
 seven-day cooldown after upstream release; security updates bypass the cooldown.
 
-The `main` ruleset requires one check: the `ci` job of the
-[CI workflow](.github/workflows/ci.yml), which passes only when every other
-job in that workflow succeeded or was deliberately skipped. Add new required
-validation as a job that `ci` needs rather than as a separate workflow. Only
-runs on `main` save build caches; pull request and merge queue runs restore
-them.
+### CI and runner allocation
 
-For changes limited to `.md` files and the `docs/` site, the CI workflow runs
-only path detection, documentation checks, and the required `ci` job. Changes
-to `docs/install.sh` or `docs/install.ps1` run full CI, including installer tests.
+The `main` ruleset requires one check named `ci` from GitHub Actions. Add
+required jobs to [CI checks](.github/workflows/ci.yml). The
+[CI result workflow](.github/workflows/ci-retry.yml) publishes `ci` on the
+original commit and inspects every job, including each matrix entry. It
+runs trusted code from the default branch and uses the built-in Actions
+token. Never check out PR code or consume PR artifacts in this workflow.
+
+When a hosted runner cannot be assigned, `ci` stays in progress while
+GitHub reruns the affected jobs and their dependents. Each failed job
+must have GitHub's allocation error, no runner and no executed steps.
+A genuine failure or a manual cancellation ends recovery. A superseded
+PR or deleted merge group cannot start another retry.
+
+The original run and automatic retries share 60 minutes from run creation,
+including queue time. Late results cannot pass. At the deadline the
+publisher requests cancellation of its active retry and checks whether
+GitHub stopped it before escalating. GitHub processes cancellation
+asynchronously. The publisher needs an Ubuntu runner and access to the
+GitHub API. A replacement job can resume from the attempt recorded on
+the check. Run `node --test tools/check/ci-retry.test.mjs` to test this
+behavior locally without contacting GitHub.
+
+Only runs on `main` save build caches. Pull request and merge queue runs
+restore them. Changes limited to `.md` files and the `docs/` site run only
+path detection and documentation checks. Changes to `docs/install.sh` or
+`docs/install.ps1` run full CI, including installer tests.
 
 ### Dependabot merge automation setup
 
