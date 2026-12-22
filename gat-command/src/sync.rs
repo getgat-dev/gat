@@ -201,9 +201,18 @@ pub fn sync(
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     if request.dry_run {
-        let mut operation = gat_engine::acquire_operation_without_desired_state(repo, progress)?;
-        let request = resolve_request(request, operation.config())?;
-        return sync_with_operation_impl(&mut operation, request, progress);
+        let (outcome, scope) = repo.preview_sync(progress, |config| {
+            resolve_request(request, config).map(|resolved| (resolved.options, resolved.scope))
+        })?;
+        return Ok(SyncOutcome {
+            scope,
+            outcome,
+            fetched: 0,
+            repaired: 0,
+            repair_failures: Vec::new(),
+            reshaped: None,
+            shallow: false,
+        });
     }
     let desired = DesiredOperation::acquire(repo, progress)?;
     let mut operation = desired.finish_selection();
@@ -243,11 +252,11 @@ pub fn pull_with_desired_operation(
     );
     let fetched = super::fetch::fetch_selected(
         &mut desired,
-        &checkout.selection,
+        &checkout.options.selection,
         request.remote.as_ref(),
         super::fetch::FetchStates::Pull {
             history: request.history.as_ref(),
-            policy: checkout.policy,
+            policy: checkout.options.policy,
         },
         pulling.handle(),
     );
@@ -363,9 +372,7 @@ impl ReconciliationMode {
 
 struct ReconciliationRequest {
     scope: super::SelectionScope,
-    selection: Selection,
-    force: bool,
-    policy: ReconciliationPolicy,
+    options: EngineSyncOptions,
     mode: ReconciliationMode,
     fetched: usize,
     recovered: usize,
@@ -384,9 +391,11 @@ impl ReconciliationRequest {
     ) -> Self {
         Self {
             scope,
-            selection,
-            force: false,
-            policy: resolve_policy(config, false, false),
+            options: EngineSyncOptions {
+                selection,
+                policy: resolve_policy(config, false, false),
+                ..EngineSyncOptions::default()
+            },
             mode: ReconciliationMode::Execute {
                 fetch,
                 repair: config.sync.auto_repair(),
@@ -405,24 +414,28 @@ fn resolve_request(
 ) -> Result<ReconciliationRequest, SyncError> {
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), config)?;
+    let mode = if request.dry_run {
+        ReconciliationMode::Preview
+    } else {
+        ReconciliationMode::Execute {
+            fetch: if request.fetch || config.sync.auto_fetch() {
+                Fetch::Required
+            } else {
+                Fetch::Never
+            },
+            repair: request.repair || config.sync.auto_repair(),
+            remote: request.remote,
+        }
+    };
     Ok(ReconciliationRequest {
         scope,
-        selection: selection.into_owned(),
-        force: request.force,
-        policy: resolve_policy(config, request.trust_state, request.rematerialize),
-        mode: if request.dry_run {
-            ReconciliationMode::Preview
-        } else {
-            ReconciliationMode::Execute {
-                fetch: if request.fetch || config.sync.auto_fetch() {
-                    Fetch::Required
-                } else {
-                    Fetch::Never
-                },
-                repair: request.repair || config.sync.auto_repair(),
-                remote: request.remote,
-            }
+        options: EngineSyncOptions {
+            selection: selection.into_owned(),
+            force: request.force,
+            policy: resolve_policy(config, request.trust_state, request.rematerialize),
+            dry_run: mode.is_preview(),
         },
+        mode,
         fetched: 0,
         recovered: 0,
         shallow: false,
@@ -492,12 +505,7 @@ fn reconcile(
     {
         super::fetch::validate_remote_override(operation, name)?;
     }
-    let options = EngineSyncOptions {
-        selection: request.selection,
-        force: request.force,
-        dry_run: request.mode.is_preview(),
-        policy: request.policy,
-    };
+    let options = request.options;
     if !options.dry_run {
         confirmed.reshaped = operation.reshape_lock_if_needed(|| {
             progress.set_activity(ProgressActivity::ReshapingLock);

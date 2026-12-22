@@ -12,7 +12,8 @@
 use crate::repository::{Repository as Repo, RepositoryError};
 use gat_core::name::{RemoteName, RouteName, SelectionName};
 use gat_core::progress::{
-    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
+    ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
+    with_progress,
 };
 use gat_io::{AtomicError, RepoLock};
 use gat_io::{StateStore, StateStoreError};
@@ -23,7 +24,7 @@ use crate::repository_access::{
     classify_io,
 };
 use crate::snapshot::Snapshot;
-use crate::workspace::sync::SyncError;
+use crate::workspace::sync::{PreviewState, SyncError, SyncOptions, SyncOutcome};
 
 use crate::repository_access::classify_state;
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
@@ -443,6 +444,46 @@ pub(crate) fn recover_and_pin_state(
 }
 
 impl Repo {
+    /// Capture the configuration, validated lock, and optional materialized
+    /// ledger together. Release repository coordination before resolving
+    /// selection or inspecting the cache and working files. The caller's
+    /// selection scope travels back with the preview.
+    pub fn preview_sync<T, E>(
+        &self,
+        progress: &dyn ProgressReporter,
+        resolve: impl FnOnce(&gat_core::config::Config) -> std::result::Result<(SyncOptions, T), E>,
+    ) -> std::result::Result<(SyncOutcome, T), E>
+    where
+        E: From<RepoSnapshotError> + From<RepositoryError> + From<SyncError>,
+    {
+        let (guard, config) = lock_and_load_config(self, progress)?;
+        let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
+        let state = PreviewState::open(self, Some(&loading.handle()))?;
+        drop(guard);
+        loading.finish();
+
+        Snapshot::compile_policy(&config).map_err(RepoSnapshotError::from)?;
+        let (options, scope) = resolve(&config)?;
+        let task = progress.begin(ProgressSpec::items(
+            ProgressOperation::Synchronizing,
+            ProgressUnit::Files,
+            None,
+        ));
+        self.check_cancelled()?;
+        let cache_root = self.resolved_cache_root_from(&config);
+        let mut session = crate::session::Session::new(self, &config);
+        let outcome = state.plan(
+            &config,
+            &cache_root,
+            &mut session,
+            &options,
+            Some(&task.handle()),
+        )?;
+        task.set_activity(ProgressActivity::Working);
+        self.check_cancelled()?;
+        Ok((outcome, scope))
+    }
+
     /// Capture add's config and pinned desired state under the coherent recovery
     /// barrier, then release repository synchronization before local preparation.
     /// The callback keeps the captured config alive through mutation publication.
@@ -497,19 +538,8 @@ impl Repo {
     }
 }
 
-/// Crosses the same barrier as `recover_and_open_coherent_snapshot` and
-/// builds an [`crate::operation::Operation`] without opening the
-/// desired-state mirror.
-///
-/// `gat sync` plans and executes through its own sync-scoped state store,
-/// which keeps `--dry-run` from creating the database; opening a refreshed
-/// desired store here would create it unconditionally. The operation still
-/// captures a canonical desired revision, read from `gat.lock` itself, so a
-/// later mutating phase can detect a concurrent desired-state change.
-///
-/// # Errors
-/// Returns [`RepoSnapshotError`] when the repository lock, mount recovery,
-/// configuration, desired revision, or snapshot compilation fails.
+/// Build a revision-bearing test operation without refreshing the desired mirror.
+#[cfg(any(test, feature = "test-support"))]
 pub fn acquire_operation_without_desired_state<'repo>(
     repo: &'repo Repo,
     progress: &dyn ProgressReporter,

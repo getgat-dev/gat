@@ -67,8 +67,7 @@ impl crate::repository::Repository {
         let materialization_strategy = config.cache.materialization_strategy();
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::record_materialization_strategy_resolution();
-        let remotes = RemoteCatalog::from_config(&config.remotes)?;
-        let policy = EffectivePathPolicy::from_config(&config, &remotes)?;
+        let (remotes, policy) = Snapshot::compile_policy(&config)?;
         Ok(Snapshot {
             config,
             cache_root,
@@ -81,6 +80,13 @@ impl crate::repository::Repository {
 }
 
 impl Snapshot {
+    /// Apply the same configuration checks to operations and read-only previews.
+    pub(crate) fn compile_policy(config: &Config) -> Result<(RemoteCatalog, EffectivePathPolicy)> {
+        let remotes = RemoteCatalog::from_config(&config.remotes)?;
+        let policy = EffectivePathPolicy::from_config(config, &remotes)?;
+        Ok((remotes, policy))
+    }
+
     pub(crate) const fn config(&self) -> &Config {
         &self.config
     }
