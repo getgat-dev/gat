@@ -265,6 +265,59 @@ fn empty_flat_publication_removes_either_prior_shape() {
     }
 }
 
+#[test]
+fn last_row_removal_after_reshape_recovery_retires_the_completed_record() {
+    use ReshapeRecoveryChoice::{PromoteStaged, RestoreBackup};
+
+    fn check(
+        choice: ReshapeRecoveryChoice,
+        remove: impl Fn(&crate::RepositoryLayout, LockShardLevels) -> Result<()>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = layout(root);
+        let levels = LockShardLevels::new(1).unwrap();
+        let lock = Lock {
+            entries: vec![entry("only.bin", &"ab".repeat(32))],
+        };
+        save(&lock, root, LockShardLevels::FLAT).unwrap();
+        simulate_crash_after_first_rename(root, &lock, levels).unwrap();
+        let (report, _) = crate::LockStore::inspect_repository(&repo).unwrap();
+        let id = &report.transactions[0].id;
+        crate::LockStore::recover_repository_reshape(&repo, id, choice).unwrap();
+
+        // Repair leaves the completed record for a later clean. A malformed
+        // record must stop deletion while the live lock is still intact.
+        let txn = crate::lock::reshape_record::reshape_root(root).join(id);
+        let path = txn.join("txn.json");
+        let record = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(remove(&repo, levels).is_err());
+        assert_eq!(load(root).unwrap(), lock);
+        std::fs::write(&path, record).unwrap();
+
+        remove(&repo, levels).unwrap();
+        assert!(load(root).unwrap().entries.is_empty());
+        let (report, view) = crate::LockStore::inspect_repository(&repo).unwrap();
+        assert!(report.transactions.is_empty());
+        assert!(view.unwrap().is_empty());
+    }
+
+    check(RestoreBackup, |repo, _| {
+        publish_flat_shard(repo, &[], None).map(drop)
+    });
+    check(RestoreBackup, |repo, _| {
+        publish_flat_shard_streaming(repo, || Ok(None)).map(drop)
+    });
+    check(PromoteStaged, |repo, levels| {
+        let touched = BTreeSet::from([LockShardId::for_path(&gp("only.bin"), levels)]);
+        save_sparse_shards(repo, &touched, &BTreeMap::new(), &BTreeMap::new()).map(drop)
+    });
+    check(PromoteStaged, |repo, levels| {
+        publish_complete_with_evidence(repo, Lock::default().ordered_entries(), levels).map(drop)
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn empty_flat_publication_rejects_symlinks_without_removing_the_target() {

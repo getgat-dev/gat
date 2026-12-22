@@ -185,13 +185,12 @@ pub fn simulate_crash_after_first_rename(
     Ok(())
 }
 
-/// Before a new reshape, discard unrecorded scratch and fully committed
-/// transactions. Never invoked from a read path.
+/// Before reshaping or removing the last lock file, discard unrecorded
+/// scratch and fully committed transactions. Otherwise a completed record
+/// would make a later empty lock look interrupted. Never run on reads.
 ///
 /// Incapable of restoring a missing live path: a transaction interrupted
-/// between the commit renames is preserved and reported. Callers reach this
-/// only after [`super::on_disk_shape`] has already failed closed on that
-/// state, so this is a second line of defense.
+/// between the commit renames is preserved and reported.
 pub fn cleanup_completed_reshape(root: &Path) -> Result<()> {
     let mut transactions = transaction_directories(root)?.peekable();
     if transactions.peek().is_none() {
