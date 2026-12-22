@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPathRef;
-use gat_core::lock::{LockShardId, LockShardLevels, ShardContentIdentity};
+use gat_core::lock::{Entry, LockShardId, LockShardLevels, ShardContentIdentity};
+use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 
@@ -248,16 +249,45 @@ impl SnapshotShard {
     }
 }
 
-/// Both sides of a revision comparison. Shared files, when needed,
-/// live only on the right and are identified by their shard IDs.
+/// Inputs still needing comparison, plus selected modifications from
+/// files whose path sequences already agreed. Shared path sets need
+/// only one file for validation. It lives on the right when retained.
 #[derive(Default)]
 pub struct ComparedSnapshots {
     pub before: ValidatedLock,
     pub after: ValidatedLock,
+    pub modified: Vec<Entry>,
     shared: HashSet<LockShardId>,
 }
 
 impl ComparedSnapshots {
+    /// One copy of the paths suffices for both snapshots. Keep the new
+    /// IDs for selected changes only after checking every decoded path.
+    fn collect_content_edit(
+        &mut self,
+        (_, before): &DecodedShard,
+        (id, after): &DecodedShard,
+        selection: &Selection,
+    ) -> bool {
+        if before.len() != after.len()
+            || !before
+                .entries()
+                .map(|row| row.path)
+                .eq(after.entries().map(|row| row.path))
+        {
+            return false;
+        }
+        self.shared.insert(*id);
+        self.modified.extend(
+            before
+                .oids()
+                .zip(after.entries())
+                .filter(|(old, row)| *old != row.oid && selection.matches_str(row.path.as_str()))
+                .map(|(_, row)| Entry::from(row)),
+        );
+        true
+    }
+
     #[must_use]
     pub fn is_shared(&self, id: LockShardId) -> bool {
         self.shared.contains(&id)
@@ -422,6 +452,7 @@ impl LockSnapshot {
     pub fn compare_to(
         &self,
         other: &Self,
+        selection: &Selection,
         include_unchanged: bool,
     ) -> Result<ComparedSnapshots, LockSnapshotError> {
         if self.shards == other.shards {
@@ -443,6 +474,7 @@ impl LockSnapshot {
             });
         }
 
+        let mut pair = ComparedSnapshots::default();
         let mut common = Vec::new();
         let mut left = Vec::new();
         let mut right = Vec::new();
@@ -453,41 +485,41 @@ impl LockSnapshot {
             }
             if pending.next_if(|next| *next == shard).is_some() {
                 common.push(shard);
-            } else {
-                left.push(self.read_shard(shard)?);
+                continue;
             }
+
+            let before = self.read_shard(shard)?;
+            if let Some(next) = pending.next_if(|next| next.id == shard.id) {
+                let after = other.read_shard(next)?;
+                if !include_unchanged && pair.collect_content_edit(&before, &after, selection) {
+                    // A later rename may still require both complete path sets.
+                    left.push(after);
+                    continue;
+                }
+                right.push(after);
+            }
+            left.push(before);
         }
         for shard in pending {
             right.push(other.read_shard(shard)?);
         }
-        if !include_unchanged
-            && let Some((before, after)) = ValidatedLock::take_content_edit(&mut left, &mut right)
-                .map_err(|error| self.invalid(error))?
-        {
-            return Ok(ComparedSnapshots {
-                before,
-                after,
-                ..ComparedSnapshots::default()
-            });
+        if !include_unchanged && right.is_empty() && left.len() == pair.shared.len() {
+            ValidatedLock::from_files(left).map_err(|error| self.invalid(error))?;
+            return Ok(pair);
         }
 
-        let mut shared = HashSet::with_capacity(common.len());
         for shard in common {
-            shared.insert(shard.id);
+            pair.shared.insert(shard.id);
             left.push(self.read_shard(shard)?);
         }
-        let (before, after) = ValidatedLock::from_file_pair(
+        (pair.before, pair.after) = ValidatedLock::from_file_pair(
             left,
             right,
-            &shared,
+            &pair.shared,
             |error| self.invalid(error),
             |error| other.invalid(error),
         )?;
-        Ok(ComparedSnapshots {
-            before,
-            after,
-            shared,
-        })
+        Ok(pair)
     }
 
     /// Reuse only exact same-shard bytes from the pinned generation.

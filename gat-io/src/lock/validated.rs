@@ -28,35 +28,6 @@ impl From<ValidatedLockFile<'static>> for ValidatedLock {
 }
 
 impl ValidatedLock {
-    /// Take both groups only when the decoded paths match file by file.
-    /// The second group then shares the first group's placement and
-    /// directory checks. A mismatch leaves both inputs for full validation.
-    pub(crate) fn take_content_edit(
-        before: &mut Vec<DecodedShard>,
-        after: &mut Vec<DecodedShard>,
-    ) -> super::Result<Option<(Self, Self)>> {
-        let same_paths = before.len() == after.len()
-            && before
-                .iter()
-                .zip(after.iter())
-                .all(|((left_id, left), (right_id, right))| {
-                    left_id == right_id
-                        && left.len() == right.len()
-                        && left
-                            .entries()
-                            .map(|row| row.path)
-                            .eq(right.entries().map(|row| row.path))
-                });
-        if !same_paths {
-            return Ok(None);
-        }
-        let left = Self::from_files(std::mem::take(before))?;
-        let right = Self {
-            files: std::mem::take(after),
-        };
-        Ok(Some((left, right)))
-    }
-
     /// Number of tracked paths, computed from the certified row counts.
     #[must_use]
     pub fn len(&self) -> usize {
