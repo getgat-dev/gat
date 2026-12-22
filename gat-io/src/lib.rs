@@ -456,15 +456,15 @@ pub use env::{
 pub use file_state::FileStateError;
 pub use gatignore::{GatIgnore, GatIgnoreError};
 pub use git::{
-    AddExclusion, AddExclusionReason, GitCloneError, GitCloneErrorKind, GitDiscovery,
-    GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
+    AddExclusion, AddExclusionReason, ComparedSnapshots, GitCloneError, GitCloneErrorKind,
+    GitDiscovery, GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
     GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
     GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
     GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,
     HistoryStats, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, MergeAttributes,
     PrepareGitRepositoryError, PreparedGitRepository, ResolveCommitError, ResolveCommitErrorKind,
-    SnapshotShard, mutate_gitignore, parse_cli_date, parse_location, prepare_bare_repository,
-    prepare_git_repository, read_gitignore, resolve_commit,
+    SnapshotChanges, SnapshotShard, mutate_gitignore, parse_cli_date, parse_location,
+    prepare_bare_repository, prepare_git_repository, read_gitignore, resolve_commit,
 };
 pub use journal::mount::{
     MOUNT_TXN_VERSION, MountJournal, MountJournalError, MountJournalValidationError,

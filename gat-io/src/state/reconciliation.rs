@@ -48,6 +48,10 @@ impl DesiredRefresh {
         self.shard_levels
     }
 
+    pub(crate) fn shard_identity(&self, id: LockShardId) -> Option<ShardContentIdentity> {
+        self.catalog.get(&id).map(|stored| stored.identity)
+    }
+
     /// The content identities that established this revision, in arbitrary order.
     pub fn shard_identities(
         &self,
@@ -55,6 +59,22 @@ impl DesiredRefresh {
         self.catalog
             .iter()
             .map(|(&id, stored)| (id, stored.identity))
+    }
+}
+
+impl super::PinnedDesired {
+    /// Compare the changed Git files with just the current shards that
+    /// the snapshot reused. Both sets are already internally valid.
+    pub(crate) fn check_snapshot_changes<E: From<StateStoreError>>(
+        &self,
+        changed: &crate::ValidatedLock,
+        unmatched: &HashSet<LockShardId>,
+        incoming: u128,
+        invalid: impl Fn(LockError) -> E,
+    ) -> std::result::Result<(), E> {
+        let indexed = prefer_indexed_paths(changed.len(), incoming, &self.refresh().catalog);
+        self.store()
+            .check_directory_conflicts(changed.ordered_paths(), unmatched, indexed, invalid)
     }
 }
 
@@ -120,6 +140,15 @@ const CONFLICT_BATCH_PATHS: usize = 500;
 
 fn prefer_indexed_checks(changed: &[ChangedShard<'_>], catalog: &ShardCatalog) -> bool {
     let paths: usize = changed.iter().map(|shard| shard.entries.len()).sum();
+    let incoming = changed
+        .iter()
+        .filter_map(|s| s.proof)
+        .map(|p| u128::from(p.size))
+        .sum();
+    prefer_indexed_paths(paths, incoming, catalog)
+}
+
+fn prefer_indexed_paths(paths: usize, incoming: u128, catalog: &ShardCatalog) -> bool {
     if paths <= CONFLICT_BATCH_PATHS {
         return true;
     }
@@ -129,7 +158,6 @@ fn prefer_indexed_checks(changed: &[ChangedShard<'_>], catalog: &ShardCatalog) -
     // separate scan. Stale or missing sizes can only affect the query
     // plan. Both strategies check every incoming path.
     let bytes = |proof: Option<StatProof>| proof.map_or(0, |stat| u128::from(stat.size));
-    let incoming: u128 = changed.iter().map(|shard| bytes(shard.proof)).sum();
     let indexed: u128 = catalog.values().map(|shard| bytes(shard.proof)).sum();
     incoming > 0 && incoming * 16 < indexed
 }
@@ -429,6 +457,7 @@ impl StateStore {
             paths,
             &exclude,
             prefer_indexed_checks(changed_or_new, catalog),
+            Into::into,
         )
     }
 
@@ -457,6 +486,7 @@ impl StateStore {
             paths.into_iter().map(GatPath::as_borrowed),
             &HashSet::new(),
             indexed,
+            Into::into,
         )
     }
 
@@ -467,17 +497,19 @@ impl StateStore {
         paths: impl Iterator<Item = GatPathRef<'a>>,
         exclude: &HashSet<LockShardId>,
         indexed: bool,
+        invalid: impl Fn(LockError) -> E,
     ) -> std::result::Result<(), E>
     where
-        E: From<LockError> + From<StateStoreError>,
+        E: From<StateStoreError>,
     {
         let check = |conflict: Option<(GatPath, GatPath)>| {
             if let Some((ancestor, descendant)) = conflict {
-                return Err(LockError::from(LockDomainError::DirectoryPrefixConflict {
-                    ancestor: ancestor.to_string(),
-                    descendant: descendant.to_string(),
-                })
-                .into());
+                return Err(invalid(LockError::from(
+                    LockDomainError::DirectoryPrefixConflict {
+                        ancestor: ancestor.to_string(),
+                        descendant: descendant.to_string(),
+                    },
+                )));
             }
             Ok(())
         };
