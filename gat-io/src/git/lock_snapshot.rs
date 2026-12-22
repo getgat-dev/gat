@@ -712,7 +712,6 @@ mod ownership_tests {
             shard_levels,
         )
         .unwrap();
-        git(&root, &["add", "-A"]);
         commit_all(&root, "persist lock");
         (tmp, root)
     }
@@ -768,29 +767,34 @@ mod ownership_tests {
     }
 
     #[test]
-    fn sharded_snapshot_detects_its_own_depth_from_persisted_state() {
-        let paths: Vec<String> = (0..40).map(|i| format!("data/f{i:03}.bin")).collect();
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let (_tmp, gix_repo) = snapshot_repo(LockShardLevels::new(2).unwrap(), &refs);
-        let snapshot =
-            LockSnapshot::at_rev(&layout(&gix_repo), &GitRevisionSpec::from("HEAD")).unwrap();
-        assert_eq!(
-            snapshot.shard_levels(),
-            gat_core::lock::LockShardLevels::new(2).unwrap()
+    fn packed_snapshots_preserve_shard_depth_and_path_order() {
+        let paths: Vec<_> = (0..40).map(|i| format!("data/f{i:03}.bin")).collect();
+        let refs: Vec<_> = paths.iter().map(String::as_str).collect();
+        let depth = LockShardLevels::new(2).unwrap();
+        let (_tmp, root) = snapshot_repo(depth, &refs);
+        git(&root, &["repack", "-adq"]);
+        let layout = layout(&root);
+
+        // A staged read may open the first packed blob without first
+        // resolving a commit or a tree in the object database.
+        let staged = LockSnapshot::staged(&layout).unwrap();
+        assert_eq!(staged.shard_levels(), depth);
+        assert!(staged.shards().len() > 1);
+        staged
+            .with_ordered_rows(&Selection::root(), |rows| {
+                assert!(rows.map(|row| row.path.as_str()).eq(refs.iter().copied()));
+                Ok::<_, LockSnapshotError>(())
+            })
+            .unwrap();
+
+        let committed = LockSnapshot::at_rev(&layout, &GitRevisionSpec::from("HEAD")).unwrap();
+        assert_eq!(committed.shards(), staged.shards());
+        let lock = committed.read_lock().unwrap();
+        assert!(
+            lock.ordered_entries(None)
+                .map(|row| row.path.as_str())
+                .eq(refs)
         );
-        assert!(snapshot.shards().len() > 1);
-        for shard in snapshot.shards() {
-            assert!(!shard.id.is_flat(), "{}", shard.id.to_canonical_string());
-        }
-        let mut got: Vec<String> = snapshot
-            .to_lock()
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|e| e.path.to_string())
-            .collect();
-        got.sort();
-        assert_eq!(got, paths);
     }
 
     #[test]
