@@ -260,7 +260,7 @@ fn show_mount(
             let route = effective
                 .routes
                 .route_for(&source.target)
-                .and_then(|route| super::RouteRecord::find(&layers, route.name));
+                .and_then(|route| super::RouteRecord::find(layers, route.name));
             let scope = layers
                 .mount_defining_scope(&name)
                 .unwrap_or(ConfigScope::Project);
@@ -275,7 +275,7 @@ fn show_mount(
                 exclude: source.exclude,
                 tracked_rows,
                 route,
-                default_remote: super::RemoteDefault::effective(&layers),
+                default_remote: super::RemoteDefault::effective(layers),
                 scope,
             })))
         })
@@ -296,8 +296,8 @@ fn remove_mount(
                 .mounts
                 .by_name
                 .remove(&name)
-                .ok_or_else(|| wrong_scope_or_not_found(&layers, &name, scope))?;
-            ensure_not_shadowed(&layers, &name, scope)?;
+                .ok_or_else(|| wrong_scope_or_not_found(layers, &name, scope))?;
+            ensure_not_shadowed(layers, &name, scope)?;
             if !detach_only {
                 effective
                     .mounts
@@ -307,7 +307,7 @@ fn remove_mount(
 
             let post_effective = layers.candidate_effective(scope, &post_config)?;
             ensure_removal_does_not_reveal_ownership_change(
-                &layers,
+                layers,
                 mount,
                 &name,
                 scope,
@@ -316,7 +316,7 @@ fn remove_mount(
             // Removing a mount leaves all route definitions untouched. The
             // matching route can belong to a different configuration scope.
             let route_remaining = find_route_by_path(&post_effective.routes, &existing.target)
-                .and_then(|(name, _)| super::RouteRecord::find(&layers, name));
+                .and_then(|(name, _)| super::RouteRecord::find(layers, name));
             let owned_rows = if detach_only {
                 let count = mount.desired_count(&existing.target)?;
                 mount.detach(scope, &post_config)?;
@@ -392,7 +392,7 @@ fn add_mount(
             if scoped.mounts.by_name.contains_key(&name) {
                 return Err(MountError::AlreadyExists { name });
             }
-            ensure_add_not_shadowed(&layers, &name, scope)?;
+            ensure_add_not_shadowed(layers, &name, scope)?;
 
             let pre_config = scoped.clone();
             scoped.mounts.by_name.insert(
@@ -413,7 +413,7 @@ fn add_mount(
                 (None, effective)
             } else {
                 bootstrap_target_route(
-                    &layers,
+                    layers,
                     scope,
                     &mut scoped,
                     &effective,
@@ -503,9 +503,9 @@ fn update_mount(
                     .by_name
                     .get(&request.name)
                     .ok_or_else(|| {
-                        wrong_scope_or_not_found(&layers, &request.name, request.scope)
+                        wrong_scope_or_not_found(layers, &request.name, request.scope)
                     })?;
-                ensure_not_shadowed(&layers, &request.name, request.scope)?;
+                ensure_not_shadowed(layers, &request.name, request.scope)?;
                 effective
                     .mounts
                     .check_target(&existing.target, Some(&request.name))
@@ -559,7 +559,7 @@ fn update_mount(
                     (None, effective)
                 } else {
                     bootstrap_target_route(
-                        &layers,
+                        layers,
                         request.scope,
                         &mut scoped,
                         &effective,
