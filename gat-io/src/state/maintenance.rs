@@ -91,7 +91,7 @@ pub fn inspect_database(
     if version > super::schema::SCHEMA_VERSION {
         return Ok(StateDatabaseHealth::NewerVersion(version));
     }
-    if version < super::schema::LEGACY_VERSION {
+    if super::Schema::from_version(version).is_none() {
         return Ok(StateDatabaseHealth::Outdated(version));
     }
     Ok(

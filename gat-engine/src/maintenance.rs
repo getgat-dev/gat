@@ -1477,8 +1477,9 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let db_path = tmp.path().join(".gat/state/state.sqlite3");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        let version = 1; // Predates the oldest migratable state schema.
-        gat_io::state_set_schema_version_for_test(repo.layout(), version).unwrap();
+        // An uninitialized database requires a rebuild, even when older
+        // released schemas are eligible for automatic migration.
+        gat_io::state_set_schema_version_for_test(repo.layout(), 0).unwrap();
         let before = fs::read(&db_path).unwrap();
         fs::write(tmp.path().join("gat.lock"), "not a gat lock\n").unwrap();
 

@@ -692,9 +692,8 @@ fn apply_sync(
 
 /// `--dry-run`'s read-only path: it never registers cache usage, creates or
 /// writes the materialized-state database, or persists a desired-mirror
-/// refresh. A missing or outdated state database counts as empty (see
-/// `StateStore::open_if_exists`), and the desired side comes from a freshly
-/// loaded `gat.lock`.
+/// refresh. Missing or uninitialized state counts as empty. Supported older
+/// schemas are read in place. The desired side comes from a fresh `gat.lock`.
 fn plan_dry_run(
     operation: &mut crate::operation::Operation<'_>,
     opts: &SyncOptions,

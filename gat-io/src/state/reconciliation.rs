@@ -717,6 +717,10 @@ impl StateStore {
 
     /// See [`GitIgnoreRecord`].
     pub(crate) fn gitignore_record(&self) -> Result<GitIgnoreRecord> {
+        if !self.schema.records_gitignore() {
+            // A read-only preview has no record for the root .gitignore.
+            return Ok(GitIgnoreRecord::default());
+        }
         self.conn
             .query_row(
                 "SELECT gitignore_fingerprint, gitignore_count, gitignore_block_identity, gitignore_proof

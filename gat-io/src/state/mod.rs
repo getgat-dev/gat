@@ -29,9 +29,9 @@
 //! `dirty` is generated from the two logical identities using SQLite's
 //! null-safe `IS NOT`. Removing the last half prunes the row.
 //!
-//! The first writable open upgrades a version 2 table and all its indexes
-//! in a single transaction. Read-only opens keep using the logical columns
-//! in the original file and leave the upgrade to a writer.
+//! The first writable open upgrades version 1 or 2 in a single transaction.
+//! Read-only opens keep using the original logical path columns. Only
+//! version 2 and later have reconciliation records for the root `.gitignore`.
 //!
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
@@ -135,7 +135,7 @@ pub use self::maintenance::{
     create_stale_sidecar_for_test, current_schema_version_for_test, repair_temp_count_for_test,
     reset_database_for_test, set_schema_version_for_test,
 };
-use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_version};
+use self::schema::{Schema, configure};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
@@ -145,6 +145,7 @@ pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, Earl
 use self::reconciliation::{ChangedShard, RefreshScope, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
+use self::recovery::RecoveryCheckpoint;
 pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
@@ -273,6 +274,7 @@ const BUSY_TIMEOUT_MS: u32 = 10_000;
 #[derive(Debug)]
 pub struct StateStore {
     conn: Connection,
+    schema: Schema,
     /// `reconciliation_meta.validation_required`, loaded once when this
     /// store is opened and kept in sync by [`Self::set_validation_required`]
     /// so the normal sync path consults an in-memory value instead of
@@ -687,13 +689,9 @@ impl StateStore {
                 }
             })?;
         }
-        let conn = Connection::open(db_path).map_err(|source| StateStoreError::OpenFailed {
-            path: db_path.to_path_buf(),
-            source: StateSqlError::from_sqlite(source),
-        })?;
-        configure(&conn)?;
-        check_schema_version(&conn, db_path)?;
-        Self::from_connection(conn, SCHEMA_VERSION)
+        let mut conn = Self::connect(db_path, OpenFlags::default())?;
+        schema::ensure_current(&mut conn, db_path)?;
+        Self::from_connection(conn, Schema::Current)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -755,7 +753,7 @@ impl StateStore {
     }
 
     /// Open the materialized-state database for `repo` if it already
-    /// exists on disk *and* has current, readable state, returning `None`
+    /// exists on disk *and* has readable state, returning `None`
     /// rather than creating it (see [`Self::open`]) when it doesn't. For
     /// strictly read-only callers such as `gat sync --dry-run`:
     /// a repo that has never been synced yet -- or whose `.gat/state`
@@ -823,9 +821,17 @@ impl StateStore {
                 path: error.path,
                 source: error.source,
             })?;
-        let conn = Connection::open_with_flags(&db_path, flags).map_err(|source| {
+        let mut conn = Self::connect(&db_path, flags)?;
+        let Some(schema) = schema::open_existing(&mut conn, &db_path, flags)? else {
+            return Ok(None);
+        };
+        Self::from_connection(conn, schema).map(Some)
+    }
+
+    fn connect(db_path: &Path, flags: OpenFlags) -> Result<Connection> {
+        let conn = Connection::open_with_flags(db_path, flags).map_err(|source| {
             StateStoreError::OpenFailed {
-                path: db_path.clone(),
+                path: db_path.to_path_buf(),
                 source: StateSqlError::from_sqlite(source),
             }
         })?;
@@ -837,35 +843,21 @@ impl StateStore {
                 .state_context("checking state access mode")?
         {
             return Err(StateStoreError::DirectoryUnavailable {
-                path: db_path,
+                path: db_path.to_path_buf(),
                 source: std::io::ErrorKind::PermissionDenied.into(),
             });
         }
         configure(&conn)?;
-        let version = match schema_version(&conn)? {
-            0 => return Ok(None),
-            schema::LEGACY_VERSION if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) => {
-                check_schema_version(&conn, &db_path)?;
-                SCHEMA_VERSION
-            }
-            version @ (schema::LEGACY_VERSION | SCHEMA_VERSION) => version,
-            found => {
-                return Err(StateStoreError::UnsupportedSchemaVersion {
-                    path: db_path,
-                    found,
-                    expected: SCHEMA_VERSION,
-                });
-            }
-        };
-        Self::from_connection(conn, version).map(Some)
+        Ok(conn)
     }
 
-    fn from_connection(conn: Connection, version: i64) -> Result<Self> {
-        let (validation_required, pending) = PendingRecovery::load(&conn, version)?;
+    fn from_connection(conn: Connection, schema: Schema) -> Result<Self> {
+        let checkpoint = RecoveryCheckpoint::load(&conn, schema)?;
         Ok(Self {
             conn,
-            validation_required,
-            pending_recovery: RefCell::new(pending),
+            schema,
+            validation_required: checkpoint.validation_required,
+            pending_recovery: RefCell::new(checkpoint.pending),
         })
     }
 
@@ -2327,7 +2319,8 @@ mod tests {
 
     #[test]
     fn unsupported_schema_versions_fail_closed() {
-        for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, 1, -1] {
+        use super::schema::SCHEMA_VERSION;
+        for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, -1] {
             let tmp = git_repo();
             let repo = Repo::at(tmp.path().to_path_buf());
             StateStore::open(&repo)

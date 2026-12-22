@@ -1,9 +1,9 @@
 //! Outstanding checks on a cache hit. A recovery and its checkout can
 //! occur in different commands, including after an interrupted transfer.
 
-use super::{Result, StateResultExt, StateStore, StateStoreError};
+use super::{Result, Schema, StateResultExt, StateStore, StateStoreError};
 use crate::oid_filter::OidFilter;
-use rusqlite::Connection;
+use rusqlite::{Connection, types::ValueRef};
 
 // Keep the replacement checkpoint within one SQLite metadata page.
 // A false positive only asks checkout to read an additional older version.
@@ -35,36 +35,65 @@ impl PendingRecovery {
         }
     }
 
-    pub(super) fn load(conn: &Connection, version: i64) -> Result<(bool, Self)> {
-        // Only a preview can precede the first writable open of a v2 store.
-        let legacy = version == super::schema::LEGACY_VERSION;
-        let has = |column| conn.column_exists(None, "reconciliation_meta", column);
-        let query = if legacy && !has("pending_recovery")? {
-            "SELECT validation_required, 0, NULL FROM reconciliation_meta WHERE id = 1"
-        } else if legacy && !has("pending_replacements")? {
-            "SELECT validation_required, pending_recovery, NULL FROM reconciliation_meta WHERE id = 1"
-        } else {
-            "SELECT validation_required, pending_recovery, pending_replacements
-             FROM reconciliation_meta WHERE id = 1"
+    pub(super) fn save(&self, conn: &Connection) -> Result<()> {
+        let (status, targets) = match self {
+            Self::None => (0, None),
+            Self::Replacements(ids) => (0, Some(ids.encode(TARGETS))),
+            Self::Cache => (1, None),
+            Self::Files => (2, None),
         };
-        let (required, pending, targets): (bool, i64, Option<Vec<u8>>) = conn
-            .query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .state_context("reading materialized-state validation flags")?;
-        let pending = match pending {
-            0 => targets.map_or(Self::None, |bytes| {
-                ReplacementTargets::decode(&bytes, TARGETS)
-                    .filter(|ids| !ids.is_empty())
-                    .map_or(Self::Files, Self::Replacements)
-            }),
-            1 => Self::Cache,
-            2 => Self::Files,
+        conn.execute(
+            "UPDATE reconciliation_meta SET pending_recovery = ?1, pending_replacements = ?2
+             WHERE id = 1",
+            (status, targets),
+        )
+        .state_context("checkpointing working file recovery")?;
+        Ok(())
+    }
+}
+
+/// The two independent validation obligations carried across an upgrade.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RecoveryCheckpoint {
+    pub(super) validation_required: bool,
+    pub(super) pending: PendingRecovery,
+}
+
+impl RecoveryCheckpoint {
+    pub(super) fn load(conn: &Connection, schema: Schema) -> Result<Self> {
+        let mut statement = schema.checkpoint(conn)?;
+        let mut rows = statement.query([])?;
+        let row = rows.next()?.ok_or_else(|| StateStoreError::InvalidRow {
+            detail: "missing reconciliation metadata".to_owned(),
+        })?;
+        let validation_required = match row.get_ref(0)? {
+            ValueRef::Integer(0) => false,
+            ValueRef::Integer(1) => true,
             _ => {
                 return Err(StateStoreError::InvalidRow {
-                    detail: format!("invalid pending recovery value {pending}"),
+                    detail: "invalid working file validation flag".to_owned(),
                 });
             }
         };
-        Ok((required, pending))
+        let pending = match (row.get_ref(1)?, row.get_ref(2)?) {
+            (ValueRef::Integer(0), ValueRef::Null) => PendingRecovery::None,
+            (ValueRef::Integer(0), ValueRef::Blob(bytes)) => {
+                ReplacementTargets::decode(bytes, TARGETS)
+                    .filter(|ids| !ids.is_empty())
+                    .map_or(PendingRecovery::Files, PendingRecovery::Replacements)
+            }
+            (ValueRef::Integer(1), _) => PendingRecovery::Cache,
+            (ValueRef::Integer(2), _) => PendingRecovery::Files,
+            _ => {
+                return Err(StateStoreError::InvalidRow {
+                    detail: "invalid working file recovery checkpoint".to_owned(),
+                });
+            }
+        };
+        Ok(Self {
+            validation_required,
+            pending,
+        })
     }
 }
 
@@ -77,19 +106,7 @@ impl StateStore {
         if *self.pending_recovery.borrow() == pending {
             return Ok(());
         }
-        let (status, targets) = match &pending {
-            PendingRecovery::None => (0, None),
-            PendingRecovery::Replacements(ids) => (0, Some(ids.encode(TARGETS))),
-            PendingRecovery::Cache => (1, None),
-            PendingRecovery::Files => (2, None),
-        };
-        self.conn
-            .execute(
-                "UPDATE reconciliation_meta SET pending_recovery = ?1, pending_replacements = ?2
-                 WHERE id = 1",
-                (status, targets),
-            )
-            .state_context("checkpointing working file recovery")?;
+        pending.save(&self.conn)?;
         self.pending_recovery.replace(pending);
         Ok(())
     }
