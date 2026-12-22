@@ -184,9 +184,8 @@ pub fn push_with_desired_operation(
         }
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),
-            routing,
             publisher: Some(publisher),
-            routes: TransferRoutes::new(remote),
+            routes: TransferRoutes::new(routing, remote),
             excluded_mounts: BTreeMap::new(),
             demand: ObjectDemand::new(
                 request.history.is_none().then_some(desired_view),
@@ -262,8 +261,7 @@ pub fn push_with_desired_operation(
 struct PushWalk<'op, 'a> {
     /// Taken while admitting; absent once a failed publication ended the walk.
     publisher: Option<gat_engine::Publisher<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
     demand: ObjectDemand<'a, RemoteId>,
@@ -289,17 +287,13 @@ impl PushWalk<'_, '_> {
             return Ok(());
         }
 
-        let remote = self.routes.resolve::<PushError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            path,
-        )?;
+        let remote = self.routes.resolve::<PushError>(path)?;
         let request = self.demand.route(object, remote, |prior| {
             if self.scope.excluded_by(prior).is_some() {
                 return Ok(None);
             }
             self.routes
-                .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
+                .resolve::<PushError>(prior)
                 .map(|route| Some(route.id()))
         })?;
         let publisher = self

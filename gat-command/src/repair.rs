@@ -52,16 +52,16 @@ pub fn repair_with_operation(
     }
 
     let mut errors = HashMap::new();
-    let mut routes = TransferRoutes::new(request.remote);
+    let routing = gat_engine::Routing {
+        policy: operation.policy(),
+        remotes_catalog: operation.remotes_catalog(),
+    };
+    let mut routes = TransferRoutes::new(routing, request.remote);
     let mut objects = Vec::new();
     for (path, oid, count) in
         gat_engine::TransferFiles::new(request.corrupted, progress).distinct_objects()
     {
-        match routes.resolve(
-            operation.policy(),
-            operation.remotes_catalog(),
-            path.as_borrowed(),
-        ) {
+        match routes.resolve(path.as_borrowed()) {
             Ok(remote) => {
                 objects.push(ReceiveObject::new(oid, path.clone(), remote).for_paths(count));
             }
