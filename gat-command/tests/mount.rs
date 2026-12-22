@@ -41,6 +41,12 @@ fn source_repo(entries: &[(&str, char)]) -> tempfile::TempDir {
     let dir = test_support_git::empty_git_repo();
     std::fs::write(dir.path().join("README"), "fixture").unwrap();
     let repo = gat_engine::test_support::repository(dir.path());
+    publish_lock(&repo, entries);
+    commit_all(dir.path(), "source lock");
+    dir
+}
+
+fn publish_lock(repo: &Repository, entries: &[(&str, char)]) {
     repo.publish_lock_fixture(&Lock {
         entries: entries
             .iter()
@@ -51,8 +57,6 @@ fn source_repo(entries: &[(&str, char)]) -> tempfile::TempDir {
             .collect(),
     })
     .unwrap();
-    commit_all(dir.path(), "source lock");
-    dir
 }
 
 fn add_request(source: &std::path::Path, target: Option<&str>, scope: ConfigScope) -> MountRequest {
@@ -75,6 +79,21 @@ fn add_fields(
         include: Vec::new(),
         exclude: Vec::new(),
         scope,
+    }
+}
+
+fn update_fields(target: Option<&str>) -> MountUpdateRequest {
+    MountUpdateRequest {
+        name: "vendor".into(),
+        location: None,
+        target: target.map(gp),
+        path: None,
+        revision: None,
+        remote: None,
+        no_setup: false,
+        include: None,
+        exclude: None,
+        scope: ConfigScope::Project,
     }
 }
 
@@ -130,18 +149,7 @@ fn add_show_list_update_and_remove_share_the_authoritative_path() {
 
     let updated = mount(
         &repo,
-        MountRequest::Update(MountUpdateRequest {
-            name: MountName::from_string("vendor".to_string()),
-            location: None,
-            target: Some(gp("third-party")),
-            path: None,
-            revision: None,
-            remote: None,
-            no_setup: false,
-            include: None,
-            exclude: None,
-            scope: ConfigScope::Project,
-        }),
+        MountRequest::Update(update_fields(Some("third-party"))),
         &NoopProgress,
     )
     .unwrap();
@@ -208,16 +216,10 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
         mount(
             &repo,
             MountRequest::Update(MountUpdateRequest {
-                name: "vendor".into(),
-                location: None,
-                target: None,
-                path: None,
-                revision: None,
-                remote: None,
                 no_setup: true,
                 include: clear_include.then(Vec::new),
                 exclude: clear_exclude.then(Vec::new),
-                scope: ConfigScope::Project,
+                ..update_fields(None)
             }),
             &NoopProgress,
         )
@@ -252,14 +254,7 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
     let source = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
         .unwrap()
         .repository_at(source_path.clone());
-    source
-        .publish_lock_fixture(&Lock {
-            entries: vec![Entry {
-                path: gp("asset.bin"),
-                oid: Oid::from_hex(&"c".repeat(64)).unwrap(),
-            }],
-        })
-        .unwrap();
+    publish_lock(&source, &[("asset.bin", 'c')]);
     commit_all(&source_path, "source lock");
 
     let inferred_dir = git_repo();
@@ -294,24 +289,24 @@ fn add_rejects_root_owned_rows_without_mutating_config() {
     let source = source_repo(&[("asset.bin", 'd')]);
     let destination = git_repo();
     let repo = gat_engine::test_support::repository(destination.path());
-    repo.publish_lock_fixture(&Lock {
-        entries: vec![Entry {
-            path: gp("vendor/local.bin"),
-            oid: Oid::from_hex(&"e".repeat(64)).unwrap(),
-        }],
-    })
-    .unwrap();
+    publish_lock(&repo, &[("vendor/local.bin", 'e')]);
 
-    let error = mount(
-        &repo,
-        add_request(source.path(), Some("vendor"), ConfigScope::Project),
-        &NoopProgress,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        MountError::RootOwnedAssets { ref path } if path == &gp("vendor")
-    ));
+    for target in [
+        "vendor",
+        "vendor/local.bin",
+        "vendor/local.bin/deeper/assets",
+    ] {
+        let error = mount(
+            &repo,
+            add_request(source.path(), Some(target), ConfigScope::Project),
+            &NoopProgress,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MountError::RootOwnedAssets { ref path } if path == &gp(target)
+        ));
+    }
     assert!(
         repo.load_config_scoped(ConfigScope::Project)
             .unwrap()
@@ -320,6 +315,73 @@ fn add_rejects_root_owned_rows_without_mutating_config() {
             .is_empty()
     );
     assert_eq!(desired_paths(&repo), vec![gp("vendor/local.bin")]);
+}
+
+#[test]
+fn update_can_move_beneath_its_own_rows_but_rejects_root_owned_ancestors() {
+    let source = source_repo(&[("asset.bin", 'd')]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    publish_lock(&repo, &[("root", 'e')]);
+    mount(
+        &repo,
+        add_request(source.path(), Some("vendor"), ConfigScope::Project),
+        &NoopProgress,
+    )
+    .unwrap();
+    let before = repo.load_config().unwrap();
+    let update = |target| {
+        mount(
+            &repo,
+            MountRequest::Update(update_fields(Some(target))),
+            &NoopProgress,
+        )
+    };
+    let error = update("root/vendor").unwrap_err();
+    assert!(matches!(
+        error,
+        MountError::RootOwnedAssets { ref path } if path == &gp("root/vendor")
+    ));
+    assert_eq!(repo.load_config().unwrap(), before);
+    assert_eq!(desired_paths(&repo), [gp("root"), gp("vendor/asset.bin")]);
+
+    update("vendor/asset.bin/nested").unwrap();
+    assert_eq!(
+        desired_paths(&repo),
+        [gp("root"), gp("vendor/asset.bin/nested/asset.bin")]
+    );
+    update("vendor").unwrap();
+    assert_eq!(desired_paths(&repo), [gp("root"), gp("vendor/asset.bin")]);
+}
+
+#[test]
+fn empty_mount_still_checks_ancestors_of_its_current_target() {
+    let source = source_repo(&[]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    mount(
+        &repo,
+        add_request(source.path(), Some("root/vendor"), ConfigScope::Project),
+        &NoopProgress,
+    )
+    .unwrap();
+    // A tracked file can appear above a configured mount with no rows.
+    publish_lock(&repo, &[("root", 'e')]);
+    let before = repo.load_config().unwrap();
+    for target in [None, Some("root/vendor/nested")] {
+        let error = mount(
+            &repo,
+            MountRequest::Update(update_fields(target)),
+            &NoopProgress,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MountError::RootOwnedAssets { ref path } if path == &gp(target.unwrap_or("root/vendor"))
+        ));
+    }
+    assert_eq!(repo.load_config().unwrap(), before);
+    assert_eq!(desired_paths(&repo), [gp("root")]);
 }
 
 #[test]
@@ -350,14 +412,7 @@ fn scope_precedence_errors_remain_typed_through_the_public_command() {
             location: Some(GitLocationSpec::from_string(
                 source.path().display().to_string(),
             )),
-            target: None,
-            path: None,
-            revision: None,
-            remote: None,
-            no_setup: false,
-            include: None,
-            exclude: None,
-            scope: ConfigScope::Project,
+            ..update_fields(None)
         }),
         &NoopProgress,
     )
@@ -459,14 +514,7 @@ fn invalid_updates_fail_before_preparing_the_source() {
                         .display()
                         .to_string(),
                 )),
-                target: None,
-                path: None,
-                revision: None,
-                remote: None,
-                no_setup: false,
-                include: None,
-                exclude: None,
-                scope: ConfigScope::Project,
+                ..update_fields(None)
             }),
             &NoopProgress,
         )
@@ -629,16 +677,8 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
         mount(
             &repo,
             MountRequest::Update(MountUpdateRequest {
-                name: "vendor".into(),
-                location: None,
-                target: None,
-                path: None,
-                revision: None,
-                remote: None,
                 no_setup: true,
-                include: None,
-                exclude: None,
-                scope: ConfigScope::Project,
+                ..update_fields(None)
             }),
             &NoopProgress,
         )
@@ -654,18 +694,7 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
             // An opt-out is invocation-only: a later update can set storage up.
             mount(
                 &repo,
-                MountRequest::Update(MountUpdateRequest {
-                    name: "vendor".into(),
-                    location: None,
-                    target: None,
-                    path: None,
-                    revision: None,
-                    remote: None,
-                    no_setup: false,
-                    include: None,
-                    exclude: None,
-                    scope: ConfigScope::Project,
-                }),
+                MountRequest::Update(update_fields(None)),
                 &NoopProgress,
             )
             .unwrap();

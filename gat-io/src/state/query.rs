@@ -184,6 +184,17 @@ impl<'a> DesiredQuery<'a> {
         }
     }
 
+    /// Strict parents of `path`, borrowing each prefix from the same key.
+    pub(super) fn ancestors(path: &'a GatPath) -> Self {
+        let mut parents: Vec<_> = path.ancestors().skip(1).map(GatPathRef::as_str).collect();
+        // Each parent is a shorter prefix, so reversing gives unique keys in path order.
+        parents.reverse();
+        Self {
+            span: DesiredSpan::Exact(parents),
+            residual: None,
+        }
+    }
+
     pub fn from_candidate_bounds(bounds: impl IntoIterator<Item = CandidateBound<'a>>) -> Self {
         Self {
             span: span_from_bounds(bounds),
@@ -1855,6 +1866,22 @@ mod tests {
             paths(store.desired_rows(DesiredQuery::exact(&requested)).unwrap()),
             vec!["data/a.bin"]
         );
+    }
+
+    #[test]
+    fn ancestor_query_visits_only_strict_parents_in_path_order() {
+        let (_tmp, store) = store_with(&["a", "a.b", "a/b", "a/b/c", "a/b/c/d", "a/bb"]);
+        let visited = candidate_rows_visited_delta(|| {
+            let target = gp("a/b/c");
+            let query = DesiredQuery::ancestors(&target);
+            assert_eq!(paths(store.desired_rows(query).unwrap()), ["a", "a/b"]);
+            assert!(
+                !store
+                    .desired_any(DesiredQuery::ancestors(&gp("a")))
+                    .unwrap()
+            );
+        });
+        assert_eq!(visited, 2);
     }
 
     /// An exact lookup longer than one `IN (...)` chunk must still yield
