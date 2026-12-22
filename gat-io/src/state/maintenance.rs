@@ -1,4 +1,6 @@
-use super::{Schema, StateResultExt, StateStore, StateStoreError};
+use super::{
+    Schema, StateResultExt, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
+};
 use crate::RepositoryLayout;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -50,6 +52,22 @@ impl StateMaintenanceError {
     }
 }
 
+// Only confirmed damage authorizes a rebuild. A locked database can fail
+// even the version read, before we know whether this Gat can open it.
+fn confirmed_corruption(
+    error: rusqlite::Error,
+) -> Result<Box<StateSqlError>, StateMaintenanceError> {
+    let source = StateSqlError::from_sqlite(error);
+    if source.kind() == StateSqlErrorKind::Corrupt {
+        return Ok(Box::new(source));
+    }
+    Err(StateStoreError::QueryFailed {
+        operation: "inspecting repository state".to_owned(),
+        source,
+    }
+    .into())
+}
+
 pub fn inspect_database(
     repository: &RepositoryLayout,
 ) -> Result<StateDatabaseHealth, StateMaintenanceError> {
@@ -76,7 +94,7 @@ pub fn inspect_database(
         Ok(conn) => conn,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::OpenFailed(Box::new(err)),
+                StateDatabaseUnreadable::OpenFailed(confirmed_corruption(err)?),
             ));
         }
     };
@@ -93,7 +111,7 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
         Ok(version) => version,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::SchemaVersionUnreadable(Box::new(err)),
+                StateDatabaseUnreadable::SchemaVersionUnreadable(confirmed_corruption(err)?),
             ));
         }
     };
@@ -112,7 +130,7 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
         }
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::IntegrityCheckUnrunnable(Box::new(err)),
+                StateDatabaseUnreadable::IntegrityCheckUnrunnable(confirmed_corruption(err)?),
             ));
         }
     }
@@ -300,4 +318,35 @@ pub fn repair_temp_count_for_test(
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_version_read_cannot_authorize_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA user_version = 1; BEGIN EXCLUSIVE")
+            .unwrap();
+        let mut reader =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        assert!(matches!(
+            inspect_connection(&mut reader),
+            Err(StateMaintenanceError::State(StateStoreError::QueryFailed { source, .. }))
+                if source.kind() == StateSqlErrorKind::Busy
+        ));
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            reader
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }
