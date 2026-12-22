@@ -626,7 +626,9 @@ impl StateStore {
             super::query::test_support::record_existing_row_visited();
             let name = super::text_column(row, 0)?;
             let current = super::decode_path_ref(name, "directory-conflict merge-walk row")?;
-            while let Some(path) = paths.next_if(|&path| path < current) {
+            // On a tie the stored row may be in a replaced shard. The
+            // incoming name must still be checked against retained rows.
+            while let Some(path) = paths.next_if(|&path| path <= current) {
                 if let Some(parent) = open_ancestor(&mut indexed_parents, path, GatPath::as_str) {
                     return Ok(Some((parent.clone(), path.to_owned())));
                 }
@@ -635,11 +637,6 @@ impl StateStore {
                 }
             }
 
-            // A name present on both sides cannot conflict with a child
-            // on either side because each source is individually valid.
-            if paths.next_if(|path| path.as_str() == name).is_some() {
-                continue;
-            }
             if let Some(&parent) = open_ancestor(&mut changed_parents, current, |p| p.as_str()) {
                 if retained(name)? {
                     return Ok(Some((parent.to_owned(), current.to_owned())));
@@ -1394,6 +1391,30 @@ mod tests {
             result,
             Some((entry("root", 3).path, entry("root/last", 2).path))
         );
+    }
+
+    #[test]
+    fn replacing_an_indexed_name_still_checks_retained_parents_and_children() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let parent = sid("gat.lock/aa.tsv");
+        let child = sid("gat.lock/bb.tsv");
+        seed_shard(&mut store, parent, 1, vec![entry("a!", 1)]);
+        seed_shard(&mut store, child, 2, vec![entry("a!/0", 2)]);
+
+        // A stale index can contain both names. Replacing either shard
+        // must still expose the conflict with the retained name.
+        for (replaced, path) in [(parent, "a!"), (child, "a!/0")] {
+            let incoming = entry(path, 3);
+            let conflict = store
+                .find_directory_conflict_bulk(
+                    std::iter::once(incoming.path.as_borrowed()),
+                    &HashSet::from([replaced]),
+                )
+                .unwrap();
+            assert_eq!(conflict, Some((entry("a!", 1).path, entry("a!/0", 2).path)));
+        }
     }
 
     #[test]
