@@ -102,7 +102,7 @@ impl PreparedRecord {
     }
 }
 
-/// Absence means pre-record scratch. A symlink or other non-file entry must
+/// Absence means disposable scratch. A symlink or other non-file entry must
 /// never be mistaken for absent scratch, including a dangling symlink.
 pub(super) fn read_record(txn_dir: &Path) -> Result<Option<TxnRecord>> {
     let record_path = txn_dir.join("txn.json");

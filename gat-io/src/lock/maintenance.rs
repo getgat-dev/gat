@@ -48,8 +48,8 @@ pub struct ReshapeTransactionState {
 /// What a reshape transaction directory holds.
 #[derive(Debug)]
 pub enum ReshapeTransactionKind {
-    /// Staging scratch from before any record was written; it never
-    /// touched the live path.
+    /// Unrecorded scratch from staging or an atomic removal. No live lock
+    /// depends on this directory for recovery.
     ScratchOnly,
     /// A record that cannot be trusted.
     Malformed { reason: TransactionMalformedReason },
