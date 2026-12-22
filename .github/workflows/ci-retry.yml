@@ -1,0 +1,54 @@
+name: CI result
+
+on:
+  workflow_run:
+    workflows: [CI checks]
+    types: [requested, completed]
+
+permissions: {}
+
+# A completion takes over from the previous attempt's deadline monitor.
+# Each invocation reads the latest run and its check, even on redelivery.
+concurrency:
+  group: ci-result-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  recover:
+    if: >-
+      !cancelled() && github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'merge_group' ||
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    # Allow cancellation and reporting after the original CI budget expires.
+    timeout-minutes: 63
+    permissions: &publisher-permissions
+      actions: write
+      checks: write
+      contents: read
+      pull-requests: read
+    steps: &publish
+      # workflow_run can write even for fork PRs. Execute only the trusted
+      # default-branch version, with no artifacts or caches from CI.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/check
+      - name: Publish ci and recover unassigned jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/check/ci-retry.mjs
+
+  # The publisher can itself lose its runner. A replacement reads the same
+  # check and deadline. Superseding events and explicit cancellations stop it.
+  resume:
+    needs: recover
+    if: >-
+      !cancelled() && needs.recover.result != 'success' &&
+      needs.recover.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 63
+    permissions: *publisher-permissions
+    steps: *publish

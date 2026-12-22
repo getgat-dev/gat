@@ -77,6 +77,8 @@ jobs:
           tar xzf "$archive" -C "$RUNNER_TEMP/actionlint-bin" actionlint
           echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
       - run: actionlint
+      - name: Test runner allocation recovery
+        run: node --test tools/check/ci-retry.test.mjs
 
   lint:
     needs: changes
