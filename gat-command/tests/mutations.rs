@@ -32,6 +32,23 @@ fn repository() -> (tempfile::TempDir, Repository) {
     (tmp, repo)
 }
 
+fn configure_mount(repo: &Repository, target: &str) {
+    let mut config = repo.load_config().unwrap();
+    config.mounts.by_name.insert(
+        "mounted".into(),
+        gat_core::config::MountConfig {
+            url: "unused".to_string().into(),
+            target: GatPath::parse_canonical(target).unwrap(),
+            path: gat_core::lexical_path::GatSubpath::Root,
+            rev: None,
+            rev_lock: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+        },
+    );
+    repo.write_config_fixture(&config).unwrap();
+}
+
 #[test]
 fn typed_mutation_requests_share_one_authoritative_repository_path() {
     let (tmp, repo) = repository();
@@ -730,6 +747,76 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
 }
 
 #[test]
+fn add_keeps_parent_directories_available_for_an_empty_mount() {
+    let (tmp, repo) = repository();
+    configure_mount(&repo, "root/vendor");
+    let root = tmp.path().join("root");
+    std::fs::write(&root, b"blocking file").unwrap();
+    let request = |path| AddRequest {
+        paths: vec![spec(path)],
+        force: true,
+    };
+    for path in ["root", "roo?", "."] {
+        let error = add(&repo, request(path)).unwrap_err();
+        assert!(matches!(
+            error,
+            AddError::MountOwned(error)
+                if error.path == "root" && error.target == "root/vendor"
+        ));
+    }
+
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("vendor.bin"), b"sibling").unwrap();
+    assert_eq!(add(&repo, request("root")).unwrap().added_count, 1);
+}
+
+#[test]
+fn move_checks_the_projected_files_under_an_empty_mount() {
+    let (tmp, repo) = repository();
+    configure_mount(&repo, "root/vendor");
+    let source = tmp.path().join("source");
+    std::fs::create_dir_all(source.join("vendor")).unwrap();
+    std::fs::write(source.join("vendor/file"), b"nested").unwrap();
+    std::fs::write(source.join("local"), b"local").unwrap();
+    add(
+        &repo,
+        AddRequest {
+            paths: vec![spec("source")],
+            force: false,
+        },
+    )
+    .unwrap();
+    let move_to_root = |src: &str| {
+        move_path(
+            &repo,
+            MoveRequest {
+                src: GatPath::normalize(src).unwrap(),
+                dst: GatPath::normalize("root").unwrap(),
+                force: true,
+            },
+        )
+    };
+    for (src, blocked) in [("source", "root/vendor/file"), ("source/local", "root")] {
+        let error = move_to_root(src).unwrap_err();
+        assert!(matches!(
+            error,
+            MoveError::MountOwned(error)
+                if error.path == blocked && error.target == "root/vendor"
+        ));
+        assert!(!tmp.path().join("root").exists());
+        assert!(source.join("local").is_file());
+        assert!(source.join("vendor/file").is_file());
+    }
+    // The projected file is a sibling of the mount.
+    move_to_root("source/vendor").unwrap();
+    assert_eq!(
+        std::fs::read(tmp.path().join("root/file")).unwrap(),
+        b"nested"
+    );
+}
+
+#[test]
 fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     let (tmp, repo) = repository();
     let paths = ["mounted/a.bin", "mounted/b.log", "mounted/c.log"];
@@ -745,20 +832,7 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         },
     )
     .unwrap();
-    let mut config = repo.load_config().unwrap();
-    config.mounts.by_name.insert(
-        "mounted".into(),
-        gat_core::config::MountConfig {
-            url: "unused".to_string().into(),
-            target: GatPath::parse_canonical("mounted").unwrap(),
-            path: gat_core::lexical_path::GatSubpath::Root,
-            rev: None,
-            rev_lock: None,
-            include: Vec::new(),
-            exclude: Vec::new(),
-        },
-    );
-    repo.write_config_fixture(&config).unwrap();
+    configure_mount(&repo, "mounted");
 
     let before = gat_core::lock::test_probes::owned_entries();
     let error = remove(

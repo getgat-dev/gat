@@ -207,7 +207,7 @@ pub use mount::{
 };
 pub use operation::Operation;
 pub use path_policy::{
-    EffectivePathPolicy, MountOwnership, PathPolicyError, ResolvedRemote,
+    EffectivePathPolicy, MountFileOwnership, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
 pub use remote_catalog::{
