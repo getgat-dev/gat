@@ -551,14 +551,14 @@ fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
 #[test]
 fn merged_duplicates_outrank_placement_and_earlier_prefix_conflicts() {
     let misplaced = |path: &str| ResidentShard {
-        placement_error: Some(
+        placement_error: Some(Box::new(
             LockDomainError::MisplacedShardRow {
                 path: path.to_owned(),
                 actual: "gat.lock/00.tsv".into(),
                 expected: "gat.lock/01.tsv".into(),
             }
             .into(),
-        ),
+        )),
         ..resident_shard(path)
     };
 
