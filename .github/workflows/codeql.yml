@@ -3,7 +3,15 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    # Match CI's docs-only rule, including the published installer exceptions.
+    paths: &codeql-paths
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - 'docs/install.sh'
+      - 'docs/install.ps1'
   pull_request:
+    paths: *codeql-paths
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -11,8 +19,7 @@ on:
 permissions:
   contents: read
 
-# Not a required check, so the merge queue does not wait for it; the push to
-# `main` analyzes the same tree.
+# The merge queue does not require CodeQL. Code changes run again on `main`.
 concurrency:
   group: codeql-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
