@@ -19,6 +19,9 @@ repository for metadata, and its Gat storage for bytes. The source must have
 committed its lock and uploaded the referenced objects. See
 [how Git metadata and Gat storage work together](/concepts/how-gat-works#follow-one-file-through-a-change).
 
+Gat reads both `gat.lock` and `gat.yaml` from the selected commit. For a local
+source, commit any changes you want to import first.
+
 ## Mount and use upstream data
 
 Replace the source URL below with your asset repository.

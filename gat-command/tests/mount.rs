@@ -605,21 +605,90 @@ fn detach_only_removes_configuration_but_preserves_owned_rows() {
     );
 }
 
-#[test]
-fn automatic_setup_imports_reuses_and_can_be_skipped() {
-    let source = source_repo(&[("asset.bin", '2')]);
-    let source_repo = gat_engine::test_support::repository(source.path());
+fn source_with_default_remote(source: &std::path::Path) -> Config {
     let remote = RemoteName::from_string("archive".to_string());
     let mut source_config = Config::default();
     source_config.remotes.default = Some(remote.clone());
     source_config.remotes.by_name.insert(
-        remote.clone(),
-        gat_core::endpoint::RemoteUrlTemplate::from_string(format!(
-            "file://{}",
-            source.path().display()
-        ))
-        .into(),
+        remote,
+        gat_core::endpoint::RemoteUrlTemplate::from_string(format!("file://{}", source.display()))
+            .into(),
     );
+    source_config
+}
+
+#[test]
+fn mount_reads_configuration_and_rows_from_the_resolved_commit() {
+    let source = source_repo(&[("original.bin", 'a')]);
+    let checkout = gat_engine::test_support::repository(source.path());
+    let head = || {
+        let bytes = run_git(source.path(), &["rev-parse", "HEAD"]).stdout;
+        gat_core::git::GitCommitId::parse_hex(std::str::from_utf8(&bytes).unwrap().trim()).unwrap()
+    };
+    let original = head();
+    run_git(source.path(), &["branch", "approved"]);
+    publish_lock(&checkout, &[("latest.bin", 'b')]);
+    checkout
+        .write_scoped_config_fixture(
+            &source_with_default_remote(source.path()),
+            ConfigScope::Project,
+        )
+        .unwrap();
+    commit_all(source.path(), "new lock and default remote");
+    let latest = head();
+    publish_lock(&checkout, &[("uncommitted.bin", 'c')]);
+
+    for location in [
+        source.path().display().to_string(),
+        test_support_git::file_remote_url(source.path()),
+    ] {
+        let dest = git_repo();
+        let repo = gat_engine::test_support::repository(dest.path());
+        let request = MountAddRequest {
+            location: GitLocationSpec::from_string(location),
+            revision: Some("approved".into()),
+            ..add_fields(source.path(), Some("vendor"), ConfigScope::Project)
+        };
+        mount(&repo, MountRequest::Add(request), &NoopProgress).unwrap();
+        let config = repo.load_project_config().unwrap();
+        assert_eq!(config.mounts.by_name["vendor"].rev_lock, Some(original));
+        assert!(config.remotes.by_name.is_empty());
+        assert_eq!(desired_paths(&repo), [gp("vendor/original.bin")]);
+
+        let request = MountUpdateRequest {
+            revision: Some("HEAD".into()),
+            ..update_fields(None)
+        };
+        mount(&repo, MountRequest::Update(request), &NoopProgress).unwrap();
+        let config = repo.load_project_config().unwrap();
+        assert_eq!(config.mounts.by_name["vendor"].rev_lock, Some(latest));
+        assert_eq!(config.routes.by_name["vendor"].remote.as_str(), "archive");
+        assert_eq!(desired_paths(&repo), [gp("vendor/latest.bin")]);
+    }
+}
+
+#[test]
+fn default_mount_ignores_uncommitted_source_edits() {
+    let source = source_repo(&[("committed.bin", 'a')]);
+    std::fs::write(source.path().join("gat.yaml"), "invalid: [").unwrap();
+    std::fs::remove_file(source.path().join("gat.lock")).unwrap();
+    let dest = git_repo();
+    let repo = gat_engine::test_support::repository(dest.path());
+    mount(
+        &repo,
+        add_request(source.path(), Some("vendor"), ConfigScope::Project),
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(desired_paths(&repo), [gp("vendor/committed.bin")]);
+}
+
+#[test]
+fn automatic_setup_imports_reuses_and_can_be_skipped() {
+    let source = source_repo(&[("asset.bin", '2')]);
+    let source_repo = gat_engine::test_support::repository(source.path());
+    let remote = RemoteName::from("archive");
+    let source_config = source_with_default_remote(source.path());
     source_repo
         .write_scoped_config_fixture(&source_config, ConfigScope::Project)
         .unwrap();

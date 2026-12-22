@@ -313,24 +313,15 @@
 //! use gat_io::git::history::ResolvedHistory;
 //! ```
 //!
-//! Prepared Git worktrees expose semantic operations without revealing their
-//! physical roots.
-//!
-//! ```compile_fail
-//! fn inspect(prepared: &gat_io::PreparedGitWorktree) {
-//!     let _ = prepared.root();
-//! }
-//! ```
-//!
-//! Temporary bare repositories similarly expose history semantics without
-//! their clone directory or Gix reader.
+//! Prepared Git repositories expose committed snapshots and history
+//! without revealing the source directory, clone owner or Git reader.
 //!
 //! ```
-//! fn accepts_bare(_: &gat_io::PreparedBareGitRepository) {}
+//! fn accepts_repository(_: &gat_io::PreparedGitRepository) {}
 //! ```
 //!
 //! ```compile_fail
-//! fn inspect(prepared: &gat_io::PreparedBareGitRepository) {
+//! fn inspect(prepared: &gat_io::PreparedGitRepository) {
 //!     let _ = prepared._temporary;
 //!     let _ = prepared.reader;
 //! }
@@ -469,11 +460,11 @@ pub use git::{
     GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
     GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
     GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
-    GitLocationError, GitLocationKind, GitOpenError, GitReader, HistoryStats, LockSnapshot,
-    LockSnapshotError, LockSnapshotErrorKind, MergeAttributes, PrepareBareGitRepositoryError,
-    PrepareGitWorktreeError, PreparedBareGitRepository, PreparedGitWorktree, ResolveCommitError,
-    ResolveCommitErrorKind, SnapshotShard, mutate_gitignore, parse_cli_date, parse_location,
-    prepare_bare_repository, prepare_worktree, read_gitignore, resolve_commit,
+    GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,
+    HistoryStats, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, MergeAttributes,
+    PrepareGitRepositoryError, PreparedGitRepository, ResolveCommitError, ResolveCommitErrorKind,
+    SnapshotShard, mutate_gitignore, parse_cli_date, parse_location, prepare_bare_repository,
+    prepare_git_repository, read_gitignore, resolve_commit,
 };
 pub use journal::mount::{
     MOUNT_TXN_VERSION, MountJournal, MountJournalError, MountJournalValidationError,

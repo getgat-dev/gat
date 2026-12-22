@@ -285,15 +285,18 @@ fn inspect_additional_repository(
             error,
         )
     })?;
-    let prepared = gat_io::prepare_bare_repository(&parsed, cancellation.git_interrupt()).map_err(
-        |error| {
-            GcRepositoryIssue::new(
-                location.clone(),
-                GcRepositoryFailureKind::CloneFailed,
-                error,
-            )
-        },
-    )?;
+    let prepared = gat_io::prepare_bare_repository(
+        &parsed,
+        cancellation.git_interrupt(),
+        &ProgressHandle::default(),
+    )
+    .map_err(|error| {
+        GcRepositoryIssue::new(
+            location.clone(),
+            GcRepositoryFailureKind::CloneFailed,
+            error,
+        )
+    })?;
     complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
 }
 
@@ -332,7 +335,7 @@ fn inspect_concurrently<T, R>(
 }
 
 fn mark_bare_repository(
-    repo: &gat_io::PreparedBareGitRepository,
+    repo: &gat_io::PreparedGitRepository,
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
@@ -1241,9 +1244,9 @@ mod tests {
         assert_eq!(issue.kind(), GcRepositoryFailureKind::CloneFailed);
         let prepare = issue
             .source()
-            .and_then(|source| source.downcast_ref::<gat_io::PrepareBareGitRepositoryError>())
+            .and_then(|source| source.downcast_ref::<gat_io::PrepareGitRepositoryError>())
             .expect("prepared-clone error was dropped");
-        let gat_io::PrepareBareGitRepositoryError::Clone(clone) = prepare else {
+        let gat_io::PrepareGitRepositoryError::Clone(clone) = prepare else {
             panic!("expected physical clone failure, got {prepare:?}");
         };
         assert!(

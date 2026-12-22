@@ -10,7 +10,7 @@ use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 
-use super::BoxedSource;
+use super::{BoxedSource, GitReader};
 use crate::RepositoryLayout;
 
 /// Semantic stage at which a persisted Git lock snapshot could not be read.
@@ -277,12 +277,10 @@ impl LockSnapshot {
         reader.staged_lock_snapshot()
     }
 
-    pub(super) fn staged_with(
-        repo: Rc<gix::Repository>,
-        root: &Path,
-    ) -> Result<Self, LockSnapshotError> {
+    pub(super) fn staged_with(reader: &GitReader) -> Result<Self, LockSnapshotError> {
         use gix::index::entry::{Flags, Stage};
 
+        let GitReader { repo, root } = reader;
         let index = repo
             .index_or_empty()
             .map_err(|source| LockSnapshotError::index(root, "opening git index", source))?;
@@ -312,7 +310,7 @@ impl LockSnapshot {
                 })?;
                 if entry.mode.is_sparse() {
                     // A sparse index can store a whole subtree in one entry.
-                    collect_tree_shards(&repo, root, "gat.lock", text, entry.id, &mut shards)?;
+                    collect_tree_shards(repo, root, "gat.lock", text, entry.id, &mut shards)?;
                 } else {
                     shards.push(SnapshotShard::from_entry(
                         root, "gat.lock", text, entry.mode, entry.id,
@@ -320,7 +318,7 @@ impl LockSnapshot {
                 }
             }
         }
-        Self::new(repo, root, shards, "gat.lock".to_string())
+        Self::new(reader, shards, "gat.lock".to_string())
     }
 
     pub fn at_rev(
@@ -334,28 +332,57 @@ impl LockSnapshot {
     }
 
     pub(super) fn at_rev_with(
-        repo: Rc<gix::Repository>,
-        root: &Path,
+        reader: &GitReader,
         revision: &GitRevisionSpec,
     ) -> Result<Self, LockSnapshotError> {
+        let GitReader { repo, root } = reader;
         let revision = revision.as_str();
+        let commit = super::resolve_commit_object(repo, revision).map_err(|source| {
+            LockSnapshotError::revision_with_boxed_source(root, revision, source)
+        })?;
+        let tree = commit
+            .tree()
+            .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
+        Self::at_tree(reader, &tree, revision)
+    }
+
+    pub(super) fn at_tree(
+        reader: &GitReader,
+        tree: &gix::Tree<'_>,
+        revision: &str,
+    ) -> Result<Self, LockSnapshotError> {
         let label = format!("gat.lock at `{revision}`");
-        let shards = committed_shards(&repo, root, revision, &label)?;
-        Self::new(repo, root, shards, label)
+        let shards = committed_shards(&reader.repo, &reader.root, tree, &label)?;
+        Self::new(reader, shards, label)
+    }
+
+    /// Retain the complete published lock for a later selection. Validate
+    /// conflicts across shards before the destination can be mutated.
+    pub(super) fn read_lock(&self) -> Result<crate::ValidatedLock, LockSnapshotError> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let bytes = self.read_blob(shard)?.detach().data;
+            let text = String::from_utf8(bytes)
+                .map_err(|source| self.invalid_utf8(source.utf8_error()))?;
+            let decoded = crate::lock::ResidentShard::parse(shard.id, text, ())
+                .map_err(|error| self.invalid(error))?;
+            shards.push(decoded);
+        }
+        crate::ValidatedLock::from_shards(shards).map_err(|error| self.invalid(error))
     }
 
     fn new(
-        repo: Rc<gix::Repository>,
-        root: &Path,
+        reader: &GitReader,
         mut shards: Vec<SnapshotShard>,
         label: String,
     ) -> Result<Self, LockSnapshotError> {
         shards.sort_by_key(|shard| shard.id);
-        let shard_levels = crate::lock::shard_levels_for_ids(shards.iter().map(|shard| shard.id))
-            .map_err(|source| LockSnapshotError::invalid(root, &label, source))?;
+        let shard_levels =
+            crate::lock::shard_levels_for_ids(shards.iter().map(|shard| shard.id))
+                .map_err(|source| LockSnapshotError::invalid(&reader.root, &label, source))?;
         Ok(Self {
-            repo,
-            root: root.to_path_buf(),
+            repo: Rc::clone(&reader.repo),
+            root: reader.root.clone(),
             shard_levels,
             shards,
             label,
@@ -381,6 +408,15 @@ impl LockSnapshot {
         LockSnapshotError::invalid(&self.root, &self.label, source)
     }
 
+    fn invalid_utf8(&self, source: std::str::Utf8Error) -> LockSnapshotError {
+        LockSnapshotError::invalid_with_detail(
+            &self.root,
+            &self.label,
+            format!("shard blob is not valid UTF-8: {source}"),
+            source,
+        )
+    }
+
     fn read_blob(&self, shard: &SnapshotShard) -> Result<gix::Blob<'_>, LockSnapshotError> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_shard_blob_read();
@@ -399,14 +435,7 @@ impl LockSnapshot {
         id: LockShardId,
         bytes: &'a [u8],
     ) -> Result<ValidatedLockFile<'a>, LockSnapshotError> {
-        let text = std::str::from_utf8(bytes).map_err(|source| {
-            LockSnapshotError::invalid_with_detail(
-                &self.root,
-                &self.label,
-                format!("shard blob is not valid UTF-8: {source}"),
-                source,
-            )
-        })?;
+        let text = std::str::from_utf8(bytes).map_err(|error| self.invalid_utf8(error))?;
         let file = ValidatedLockFile::parse(text).map_err(|error| self.invalid(error))?;
         if !id.is_flat() {
             file.entries()
@@ -526,26 +555,20 @@ impl LockSnapshot {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn to_lock(&self) -> Result<Lock, LockSnapshotError> {
-        self.with_ordered_rows(&Selection::root(), |entries| {
-            Ok(Lock {
-                entries: entries.map(Entry::from).collect(),
-            })
+        let lock = self.read_lock()?;
+        Ok(Lock {
+            entries: lock.ordered_entries(None).map(Entry::from).collect(),
         })
     }
 }
 
-/// Lists the lock shards of `revision`'s committed `gat.lock` blob or tree.
+/// Lists the lock shards of a committed `gat.lock` blob or tree.
 fn committed_shards(
     repo: &gix::Repository,
     root: &Path,
-    revision: &str,
+    tree: &gix::Tree<'_>,
     label: &str,
 ) -> Result<Vec<SnapshotShard>, LockSnapshotError> {
-    let commit = super::resolve_commit_object(repo, revision)
-        .map_err(|source| LockSnapshotError::revision_with_boxed_source(root, revision, source))?;
-    let tree = commit
-        .tree()
-        .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
     let mut shards = Vec::new();
     if let Some(entry) = tree.find_entry("gat.lock") {
         if entry.mode().is_tree() {
@@ -692,6 +715,36 @@ mod ownership_tests {
         git(&root, &["add", "-A"]);
         commit_all(&root, "persist lock");
         (tmp, root)
+    }
+
+    #[test]
+    fn complete_git_lock_rejects_a_directory_conflict_across_valid_shards() {
+        let repo = test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        std::fs::create_dir(repo.path().join("gat.lock")).unwrap();
+        for path in ["weights", "weights/part"] {
+            let id = LockShardId::for_path(&gp(path), levels);
+            let lock = Lock {
+                entries: vec![Entry {
+                    path: gp(path),
+                    oid: Oid::from_bytes([7; 32]),
+                }],
+            };
+            std::fs::write(repo.path().join(id.to_canonical_string()), lock.to_string()).unwrap();
+        }
+        commit_all(repo.path(), "individually valid shards");
+        let snapshot = LockSnapshot::at_rev(&layout(repo.path()), &"HEAD".into()).unwrap();
+        assert_eq!(snapshot.shards().len(), 2);
+        let error = snapshot.read_lock().unwrap_err();
+        assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<crate::LockError>(),
+            Some(crate::LockError::Domain(
+                gat_core::lock::LockDomainError::DirectoryPrefixConflict { .. }
+            ))
+        ));
     }
 
     #[test]

@@ -123,7 +123,7 @@ Options:
       --rev <REV>
           Git ref (branch, tag, or commit) to track
 
-          Defaults to the other repository's default branch.
+          Defaults to the source repository's `HEAD`.
 
       --remote <REMOTE>
           Route the target to this remote
@@ -381,7 +381,8 @@ Options:
           New destination target this mount owns (keeps the current one if
           omitted)
 
-          Cannot be `.`, and cannot overlap another mount's target.
+          Cannot be `.`, overlap another mount's target, contain root-owned
+          entries, or sit below a tracked file.
 
       --rev <REV>
           New Git ref to track (keeps the current `--rev` if omitted)

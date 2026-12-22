@@ -92,7 +92,8 @@ impl ValidatedLock {
         self.files.iter().find_map(|file| file.find(path))
     }
 
-    /// Materialize mutable entries, releasing each source as it is consumed.
+    /// Materialize mutable entries in storage order, releasing each source
+    /// as it is consumed. Use [`Self::ordered_entries`] for global path order.
     #[must_use]
     pub fn into_lock(self) -> Lock {
         let mut entries = Vec::with_capacity(self.len());

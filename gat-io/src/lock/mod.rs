@@ -53,7 +53,8 @@ pub use persistence::simulate_crash_after_first_rename;
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub(crate) use persistence::{
-    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, merged_paths, merged_rows,
+    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, ResidentShard, merged_paths,
+    merged_rows,
 };
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
@@ -71,7 +72,7 @@ impl LockStore {
     /// Validate the complete repository lock before exposing borrowed rows.
     /// A repository without a lock yields an empty view.
     pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
-        Self::read_at(layout.root_path())
+        persistence::read(layout.root_path())
     }
 
     /// Load and fully validate the logical lock, independent of its
@@ -135,10 +136,6 @@ impl LockStore {
         visit: impl FnMut(gat_core::oid::Oid),
     ) -> Result<()> {
         persistence::visit_oids(layout.root_path(), visit)
-    }
-
-    pub(crate) fn read_at(root: &std::path::Path) -> Result<ValidatedLock> {
-        persistence::read(root)
     }
 
     /// Publish the complete logical lock at the configured shard depth,
