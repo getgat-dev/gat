@@ -737,7 +737,7 @@ fn decode_resident_shard<E>(
     } else {
         view.rows().find_map(|(path, _)| {
             bounds.observe(path.as_str());
-            check_shard_placement(file.shard_id, path.as_str()).err()
+            file.shard_id.validate_path(path).err()
         })
     };
     Ok(ResidentShard {
@@ -852,21 +852,6 @@ impl<T> Ord for MergeHead<'_, T> {
             .cmp(&other.path)
             .then_with(|| self.shard_idx.cmp(&other.shard_idx))
     }
-}
-
-fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Result<()> {
-    // `path` comes straight from a validated row cursor/visitor, so hash the
-    // borrowed canonical text without allocating a temporary `GatPath`.
-    let expected_shard_id = gat_core::lock::validated::shard_id_for_path(path, shard.levels());
-    if expected_shard_id != shard {
-        return Err(LockDomainError::MisplacedShardRow {
-            path: path.to_string(),
-            actual: shard.to_canonical_string(),
-            expected: expected_shard_id.to_canonical_string(),
-        }
-        .into());
-    }
-    Ok(())
 }
 
 /// No path lookup or ordered traversal is needed after certification.

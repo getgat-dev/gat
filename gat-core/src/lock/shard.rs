@@ -224,6 +224,25 @@ impl LockShardId {
         Self::for_validated_path(path.as_str(), shard_levels)
     }
 
+    /// Checks that a canonical lock row belongs to this shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::LockDomainError::MisplacedShardRow`] if the path
+    /// hashes to a different shard at the same depth.
+    pub fn validate_path(self, path: crate::lexical_path::GatPathRef<'_>) -> super::Result<()> {
+        let expected = Self::for_validated_path(path.as_str(), self.levels());
+        if self != expected {
+            return Err(super::LockDomainError::MisplacedShardRow {
+                path: path.as_str().to_owned(),
+                actual: self.to_canonical_string(),
+                expected: expected.to_canonical_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn for_validated_path(path: &str, shard_levels: LockShardLevels) -> Self {
         if shard_levels.is_flat() {
             return Self::flat();

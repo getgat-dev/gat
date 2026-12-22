@@ -27,6 +27,7 @@ use gat_io::{
 pub enum CompareErrorKind {
     Repository,
     GitIndex,
+    UnmergedIndex,
     Revision(GitRevisionSpec),
     GitObject,
     InvalidSnapshot { label: String },
@@ -65,6 +66,7 @@ impl std::fmt::Display for CompareError {
         let stage = match self.kind {
             CompareErrorKind::Repository => "open the Git repository",
             CompareErrorKind::GitIndex => "read the Git index",
+            CompareErrorKind::UnmergedIndex => "compare an unmerged gat.lock",
             CompareErrorKind::Revision(_) => "resolve a Git revision",
             CompareErrorKind::GitObject => "read a persisted gat.lock from Git",
             CompareErrorKind::InvalidSnapshot { .. } => "validate a persisted gat.lock",
@@ -87,6 +89,7 @@ impl From<LockSnapshotError> for CompareError {
         let kind = match source.kind() {
             LockSnapshotErrorKind::OpenRepository => CompareErrorKind::Repository,
             LockSnapshotErrorKind::IndexLookup => CompareErrorKind::GitIndex,
+            LockSnapshotErrorKind::UnmergedIndex => CompareErrorKind::UnmergedIndex,
             LockSnapshotErrorKind::RevisionResolution => {
                 CompareErrorKind::Revision(GitRevisionSpec::from(source.operation()))
             }

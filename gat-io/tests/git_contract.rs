@@ -375,6 +375,167 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
 }
 
 #[test]
+fn staged_and_committed_shards_reject_misplaced_rows_before_selection() {
+    use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::{LockDomainError, LockError, LockShardId, ShardContentIdentity};
+    use gat_core::selection::Selection;
+    use gat_io::{LockSnapshotError, LockSnapshotErrorKind};
+    use std::error::Error as _;
+
+    let temp = repository();
+    let levels = LockShardLevels::new(1).unwrap();
+    let selected = GatPath::parse_canonical("a.bin").unwrap();
+    let misplaced = GatPath::parse_canonical("z.bin").unwrap();
+    let id = LockShardId::for_path(&selected, levels);
+    assert_ne!(id, LockShardId::for_path(&misplaced, levels));
+    let shard = temp.path().join(id.to_canonical_string());
+    std::fs::create_dir(temp.path().join("gat.lock")).unwrap();
+    let text = format!(
+        "{0}\n{1}\ta.bin\n{1}\tz.bin\n",
+        gat_core::lock::VERSION,
+        "a".repeat(64)
+    );
+    std::fs::write(shard, text).unwrap();
+    test_support_git::commit_all(temp.path(), "misplaced row");
+
+    let reader = GitReader::open(&layout(temp.path())).unwrap();
+    let selection = Selection::from_scope_patterns(GatSubpath::Path(selected), vec![], vec![]);
+    for snapshot in [
+        reader.staged_lock_snapshot().unwrap(),
+        reader.lock_snapshot_at(&"HEAD".into()).unwrap(),
+    ] {
+        let shard = &snapshot.shards()[0];
+        let filtered = snapshot.with_ordered_rows::<(), LockSnapshotError>(&selection, |_| {
+            panic!("a misplaced row outside the selection must invalidate the shard")
+        });
+        let changed = snapshot.visit_changed_shard::<LockSnapshotError>(
+            shard,
+            Some(ShardContentIdentity::hash(b"different")),
+            |_| panic!("a changed blob must pass placement validation"),
+        );
+        for error in [filtered.unwrap_err(), changed.unwrap_err()] {
+            assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+            assert!(matches!(
+                error.source().and_then(|source| source.downcast_ref::<LockError>()),
+                Some(LockError::Domain(LockDomainError::MisplacedShardRow { path, .. }))
+                    if path == "z.bin"
+            ));
+        }
+    }
+}
+
+#[test]
+fn intent_to_add_does_not_stage_a_lock_blob() {
+    let temp = repository();
+    let root = temp.path();
+    let layout = layout(root);
+    std::fs::write(root.join("gat.lock"), Lock::default().to_string()).unwrap();
+
+    git(root, &["add", "--intent-to-add", "gat.lock"]);
+    assert!(gat_io::LockSnapshot::staged(&layout).unwrap().is_empty());
+
+    git(root, &["add", "gat.lock"]);
+    assert_eq!(
+        gat_io::LockSnapshot::staged(&layout)
+            .unwrap()
+            .shards()
+            .len(),
+        1
+    );
+}
+
+// Set the Git mode directly so these tests need neither symlink privileges
+// nor a filesystem that preserves Unix executable bits.
+fn commit_index_entry(root: &std::path::Path, path: &str, mode: &str, revision: &str) {
+    let output = test_support_git::run_git(root, &["rev-parse", revision]);
+    let oid = String::from_utf8(output.stdout).unwrap();
+    let entry = format!("{mode},{},{path}", oid.trim());
+    git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+    git(root, &["commit", "-q", "-m", mode]);
+}
+
+#[test]
+fn staged_and_committed_lock_leaves_reject_symlinks_and_gitlinks() {
+    use gat_io::{LockError, LockSnapshotErrorKind, OnDiskKind};
+    use std::error::Error as _;
+
+    for path in ["gat.lock", "gat.lock/00/00.tsv"] {
+        let temp = repository();
+        let root = temp.path();
+        std::fs::write(root.join("valid"), Lock::default().to_string()).unwrap();
+        test_support_git::commit_all(root, "valid lock bytes");
+        for (mode, revision, expected) in [
+            ("120000", "HEAD:valid", OnDiskKind::Symlink),
+            ("160000", "HEAD", OnDiskKind::NotRegularFile),
+        ] {
+            commit_index_entry(root, path, mode, revision);
+            let reader = GitReader::open(&layout(root)).unwrap();
+            for result in [
+                reader.staged_lock_snapshot(),
+                reader.lock_snapshot_at(&"HEAD".into()),
+            ] {
+                let Err(error) = result else {
+                    panic!("{path} with Git mode {mode} must fail snapshot discovery")
+                };
+                assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+                assert!(matches!(
+                    error.source().and_then(|source| source.downcast_ref::<LockError>()),
+                    Some(LockError::UnsupportedOnDiskKind { path: actual, kind })
+                        if actual == std::path::Path::new(path) && *kind == expected
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_index_lock_directories_match_committed_executable_shards() {
+    let temp = repository();
+    let root = temp.path();
+    std::fs::write(root.join("valid"), Lock::default().to_string()).unwrap();
+    test_support_git::commit_all(root, "valid lock bytes");
+    commit_index_entry(root, "gat.lock/00/00.tsv", "100755", "HEAD:valid");
+    git(
+        root,
+        &["sparse-checkout", "init", "--cone", "--sparse-index"],
+    );
+
+    let reader = GitReader::open(&layout(root)).unwrap();
+    let staged = reader.staged_lock_snapshot().unwrap();
+    let committed = reader.lock_snapshot_at(&"HEAD".into()).unwrap();
+    assert_eq!(staged.shards(), committed.shards());
+    assert_eq!(staged.shards().len(), 1);
+    assert_eq!(staged.shards()[0].id, "gat.lock/00/00.tsv");
+}
+
+#[test]
+fn staged_lock_rejects_unmerged_shards_but_ignores_unrelated_conflicts() {
+    let temp = repository();
+    let root = temp.path();
+    let id = gat_core::lock::LockShardId::for_path(
+        &GatPath::parse_canonical("a.bin").unwrap(),
+        LockShardLevels::new(1).unwrap(),
+    );
+    std::fs::create_dir(root.join("gat.lock")).unwrap();
+    for token in ["a", "b", "c"] {
+        let text = format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, token.repeat(64));
+        std::fs::write(root.join(id.to_canonical_string()), text).unwrap();
+        std::fs::write(root.join("gat.lock.backup"), token).unwrap();
+        test_support_git::commit_all(root, token);
+    }
+    // Populate stages 1, 2 and 3 without writing conflict markers to the worktree.
+    git(root, &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD^"]);
+    let layout = layout(root);
+    let error = gat_io::LockSnapshot::staged(&layout).err().unwrap();
+    assert_eq!(error.kind(), gat_io::LockSnapshotErrorKind::UnmergedIndex);
+
+    git(root, &["add", "gat.lock"]);
+    let snapshot = gat_io::LockSnapshot::staged(&layout).unwrap();
+    assert_eq!(snapshot.shards().len(), 1);
+    assert_eq!(snapshot.shards()[0].id, id);
+}
+
+#[test]
 fn committed_malformed_shard_identity_retains_the_semantic_source() {
     let temp = repository();
     let layout = layout(temp.path());
