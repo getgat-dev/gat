@@ -261,7 +261,9 @@ fn show_mount(
                 .routes
                 .route_for(&source.target)
                 .and_then(|route| super::RouteRecord::find(&layers, route.name));
-            let scope = mount_defining_scope(&layers, &name).unwrap_or(ConfigScope::Project);
+            let scope = layers
+                .mount_defining_scope(&name)
+                .unwrap_or(ConfigScope::Project);
             Ok(MountOutcome::Show(Box::new(MountDetails {
                 name,
                 location: source.url,
@@ -287,7 +289,7 @@ fn remove_mount(
     progress: &dyn ProgressReporter,
 ) -> Result<MountOutcome> {
     repo.mounts()
-        .with_locked_config(progress, |mount, layers, _effective| {
+        .with_locked_config(progress, |mount, layers, effective| {
             let scoped = layers.scoped(scope);
             let mut post_config = scoped.clone();
             let existing = post_config
@@ -296,6 +298,12 @@ fn remove_mount(
                 .remove(&name)
                 .ok_or_else(|| wrong_scope_or_not_found(&layers, &name, scope))?;
             ensure_not_shadowed(&layers, &name, scope)?;
+            if !detach_only {
+                effective
+                    .mounts
+                    .check_target(&existing.target, Some(&name))
+                    .map_err(RepositoryError::InvalidEffectiveMounts)?;
+            }
 
             let post_effective = layers.candidate_effective(scope, &post_config)?;
             ensure_removal_does_not_reveal_ownership_change(
@@ -488,7 +496,7 @@ fn update_mount(
     loop {
         let attempt = repo.mounts().with_locked_config(
             progress,
-            |mount, layers, _effective_config| -> Result<Attempt> {
+            |mount, layers, effective| -> Result<Attempt> {
                 let pre_config = layers.scoped(request.scope);
                 let existing = pre_config
                     .mounts
@@ -498,6 +506,10 @@ fn update_mount(
                         wrong_scope_or_not_found(&layers, &request.name, request.scope)
                     })?;
                 ensure_not_shadowed(&layers, &request.name, request.scope)?;
+                effective
+                    .mounts
+                    .check_target(&existing.target, Some(&request.name))
+                    .map_err(RepositoryError::InvalidEffectiveMounts)?;
                 let location = request
                     .location
                     .clone()
@@ -644,56 +656,18 @@ fn check_no_root_owned_assets(
     }
 }
 
-fn mount_defining_scope(layers: &ConfigLayers, name: &MountName) -> Option<ConfigScope> {
-    mount_defining_scope_where(layers, name, |_| true)
-}
-
-/// The highest-precedence scope above `scope` that defines `name`.
-fn more_specific_scope(
-    layers: &ConfigLayers,
-    name: &MountName,
-    scope: ConfigScope,
-) -> Option<ConfigScope> {
-    mount_defining_scope_where(layers, name, |other| {
-        other.precedence() > scope.precedence()
-    })
-}
-
-/// The highest-precedence scope below `scope` that defines `name`.
-fn less_specific_scope(
-    layers: &ConfigLayers,
-    name: &MountName,
-    scope: ConfigScope,
-) -> Option<ConfigScope> {
-    mount_defining_scope_where(layers, name, |other| {
-        other.precedence() < scope.precedence()
-    })
-}
-
-fn mount_defining_scope_where(
-    layers: &ConfigLayers,
-    name: &MountName,
-    eligible: impl Fn(ConfigScope) -> bool,
-) -> Option<ConfigScope> {
-    ConfigScope::ALL
-        .into_iter()
-        .rev()
-        .filter(|scope| eligible(*scope))
-        .find(|scope| layers.scoped(*scope).mounts.by_name.contains_key(name))
-}
-
 fn ensure_add_not_shadowed(
     layers: &ConfigLayers,
     name: &MountName,
     scope: ConfigScope,
 ) -> Result<()> {
-    if let Some(shadowing_scope) = more_specific_scope(layers, name, scope) {
+    if let Some(shadowing_scope) = layers.shadowing_mount_scope(name, scope) {
         return Err(MountError::ShadowedOnAdd {
             name: name.clone(),
             shadowing_scope,
         });
     }
-    if let Some(existing_scope) = less_specific_scope(layers, name, scope) {
+    if let Some((existing_scope, _)) = layers.lower_mount_target(name, scope) {
         return Err(MountError::WouldShadowExisting {
             name: name.clone(),
             existing_scope,
@@ -703,7 +677,7 @@ fn ensure_add_not_shadowed(
 }
 
 fn ensure_not_shadowed(layers: &ConfigLayers, name: &MountName, scope: ConfigScope) -> Result<()> {
-    if let Some(shadowing_scope) = more_specific_scope(layers, name, scope) {
+    if let Some(shadowing_scope) = layers.shadowing_mount_scope(name, scope) {
         return Err(MountError::ShadowedOnMutate {
             name: name.clone(),
             shadowing_scope,
@@ -717,7 +691,7 @@ fn wrong_scope_or_not_found(
     name: &MountName,
     requested_scope: ConfigScope,
 ) -> MountError {
-    match mount_defining_scope(layers, name) {
+    match layers.mount_defining_scope(name) {
         Some(actual_scope) if actual_scope != requested_scope => MountError::WrongScope {
             name: name.clone(),
             requested_scope,
@@ -734,17 +708,14 @@ fn ensure_removal_does_not_reveal_ownership_change(
     scope: ConfigScope,
     removed_target: &GatPath,
 ) -> Result<()> {
-    let Some(revealed_scope) = less_specific_scope(layers, name, scope) else {
-        return Ok(());
-    };
-    let Some(revealed) = layers.scoped(revealed_scope).mounts.by_name.get(name) else {
-        return Ok(());
-    };
-    if revealed.target != *removed_target && mount.desired_any(&revealed.target)? {
+    if let Some((revealed_scope, target)) =
+        layers.revealed_mount_target(name, scope, removed_target)
+        && mount.desired_any(target)?
+    {
         return Err(MountError::RemovalWouldRevealOwnershipChange {
             name: name.clone(),
             revealed_scope,
-            revealed_target: revealed.target.clone(),
+            revealed_target: target.clone(),
         });
     }
     Ok(())
