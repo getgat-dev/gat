@@ -217,6 +217,8 @@ impl PreparedMountSource {
 /// Engine-owned semantic stages for mount recovery and mutation.
 #[derive(Debug, thiserror::Error)]
 pub enum MountWorkflowError {
+    #[error("the lock or configuration conflicts with the pending mount")]
+    RecoveryConflict,
     #[error("could not acquire mount mutation authority")]
     Acquire {
         #[source]
@@ -627,7 +629,7 @@ impl<'repo> LockedMount<'repo, '_> {
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |_| {
                 state
-                    .has_desired_outside(target, exclude_prefix)
+                    .has_mount_conflict(target, exclude_prefix, |_| Ok(false))
                     .map_err(MountWorkflowError::read_state)
             },
         )
@@ -984,6 +986,84 @@ const fn replay_fault(_label: &str) -> Result<(), ReplayIoError> {
     Ok(())
 }
 
+/// A checkout may have changed the lock since the journal was written.
+/// Only an exact subset of staged rows is evidence of a partial replay.
+fn check_recovery_target(
+    state: &MountMutationSession<'_>,
+    journal: &MountJournal,
+    record: &MountTxnRecord,
+    removing: Option<&GatPath>,
+) -> Result<(), MountWorkflowError> {
+    let Some(target) = record.change.new_target() else {
+        return Ok(());
+    };
+    let mut windows = journal.validated_staged_windows(record);
+    let mut staged = std::vec::IntoIter::<gat_core::lock::Entry>::default();
+    let conflict = state
+        .has_mount_conflict::<ReplayIoError>(target, removing, |current| {
+            // Both inputs are in path order. Skip staged rows in shards
+            // that a previous attempt did not finish publishing.
+            loop {
+                for row in staged.by_ref() {
+                    let row = row.as_borrowed();
+                    if row.path >= current.path {
+                        return Ok(row == current);
+                    }
+                }
+                let Some(rows) = windows.next() else {
+                    return Ok(false);
+                };
+                staged = rows?.into_iter();
+            }
+        })
+        .map_err(MountWorkflowError::replay_rows)?;
+    if conflict {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    Ok(())
+}
+
+fn resume_publication(
+    repo: &Repository,
+    state: &mut MountMutationSession<'_>,
+    journal: &MountJournal,
+    record: &mut MountTxnRecord,
+    handle: &ProgressHandle,
+) -> Result<(), MountWorkflowError> {
+    let layers = repo
+        .load_config_layers()
+        .map_err(MountWorkflowError::publish_config)?;
+    let current = layers.scoped(record.scope);
+    // The configuration is published only after deletion. Once the new
+    // configuration is visible the previous target can be root-owned again.
+    // If the two configs are identical, the old target is still owned.
+    let publish = current == &record.pre_config;
+    if !publish && current != &record.post_config {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    let removing = record.change.old_target().filter(|_| publish);
+    check_recovery_target(state, journal, record, removing)?;
+    repo.validate_config_candidate(&layers, &record.post_config, record.scope)
+        .map_err(MountWorkflowError::publish_config)?;
+    if publish {
+        handle.set_activity(ProgressActivity::DeletingOwnedRows);
+        delete_record_rows(state, &record.change)?;
+        mount_fault("recover.after_delete")?;
+        handle.set_activity(ProgressActivity::PublishingConfig);
+        repo.save_config_scoped(&record.post_config, record.scope)
+            .map_err(MountWorkflowError::publish_config)?;
+        mount_fault("recover.after_config")?;
+    }
+    replay_record(
+        state,
+        journal,
+        record,
+        handle,
+        &mut MountReplayResult::default(),
+    )?;
+    mark_published(journal, record)
+}
+
 fn recover_pending_mount_transaction_locked(
     repo: &Repository,
     _guard: &RepoLock,
@@ -1013,16 +1093,7 @@ fn recover_pending_mount_transaction_locked(
             let handle = task.handle();
             handle.set_activity(ProgressActivity::RecoveringInterruptedMount);
             if record.phase == MountTxnPhase::Publish {
-                handle.set_activity(ProgressActivity::DeletingOwnedRows);
-                delete_record_rows(&mut state, &record.change)?;
-                mount_fault("recover.after_delete")?;
-                handle.set_activity(ProgressActivity::PublishingConfig);
-                repo.save_config_scoped(&record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                mount_fault("recover.after_config")?;
-                let mut replay = MountReplayResult::default();
-                replay_record(&mut state, &journal, &record, &handle, &mut replay)?;
-                mark_published(&journal, &mut record)?;
+                resume_publication(repo, &mut state, &journal, &mut record, &handle)?;
             }
             handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
             let effective_config = repo

@@ -18,7 +18,7 @@ use crate::repository_layout::RepositoryLayout;
 use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{Entry, Lock, LockEntry};
+use gat_core::lock::{Entry, EntryRef, Lock, LockEntry};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashSet};
@@ -662,31 +662,38 @@ impl<'repo> MountMutationSession<'repo> {
         self.store.desired_any(DesiredQuery::scope(path))
     }
 
-    /// Whether a desired file at, above, or below the target would remain
-    /// after removing the old mount's subtree.
-    pub fn has_desired_outside(
+    /// Look for files that survive removal of the old mount and would
+    /// conflict with the new one. Recovery can recognize rows it already
+    /// published by inspecting the target in path order.
+    pub fn has_mount_conflict<E>(
         &self,
-        path: &GatPath,
-        exclude_prefix: Option<&GatPath>,
-    ) -> Result<bool, StateStoreError> {
-        if let Some(old) = exclude_prefix
-            && path.is_or_under(old)
+        target: &GatPath,
+        old_target: Option<&GatPath>,
+        mut already_published: impl FnMut(EntryRef<'_>) -> Result<bool, E>,
+    ) -> Result<bool, E>
+    where
+        E: From<StateStoreError>,
+    {
+        if let Some(old) = old_target
+            && target.is_or_under(old)
         {
             // Only files above the old mount can survive as ancestors.
-            return self.store.desired_any(DesiredQuery::ancestors(old));
+            return Ok(self.store.desired_any(DesiredQuery::ancestors(old))?);
         }
-        if self.store.desired_any(DesiredQuery::ancestors(path))? {
+        if self.store.desired_any(DesiredQuery::ancestors(target))? {
             return Ok(true);
         }
-        let Some(old) = exclude_prefix.filter(|old| old.is_or_under(path)) else {
-            return self.desired_any_subtree(path);
-        };
         self.store
-            .with_desired_rows(DesiredQuery::scope(path), |mut rows| {
-                while let Some(outside) =
-                    rows.map_next(|row| !row.as_borrowed().path.is_or_under(old))?
-                {
-                    if outside {
+            .with_desired_rows(DesiredQuery::scope(target), |mut rows| {
+                while let Some(allowed) = rows.map_next(|row| {
+                    let entry = row.as_borrowed();
+                    if old_target.is_some_and(|old| entry.path.is_or_under(old)) {
+                        Ok(true)
+                    } else {
+                        already_published(entry)
+                    }
+                })? {
+                    if !allowed? {
                         return Ok(true);
                     }
                 }
