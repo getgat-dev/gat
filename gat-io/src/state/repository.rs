@@ -7,8 +7,8 @@
 //! publication evidence, and materialized proof rows.
 
 use super::{
-    CandidateBound, DesiredQuery, DesiredRefreshError, DesiredStateWrite, StateStore,
-    StateStoreError,
+    CandidateBound, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredStateWrite,
+    StateStore, StateStoreError,
 };
 use crate::GatIgnore;
 use crate::cache::client::CacheReuse;
@@ -21,7 +21,7 @@ use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{Entry, Lock, LockEntry};
 use gat_core::selection::DesiredScope;
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 mod add;
 
@@ -168,23 +168,21 @@ pub struct DesiredStateSession<'repo> {
     store: StateStore,
     replacements: ReplacementCheckpoint,
     git: std::cell::OnceCell<GitDiscovery>,
-    identity: crate::lock::CanonicalDesiredIdentity,
-    catalog: HashMap<crate::lock::LockShardId, super::StoredShard>,
+    refresh: DesiredRefresh,
 }
 
 impl<'repo> DesiredStateSession<'repo> {
     pub fn open(layout: &'repo RepositoryLayout) -> Result<Self, DesiredStateOpenError> {
         let mut store = StateStore::open(layout).map_err(DesiredStateOpenError::Open)?;
-        let (refresh, catalog) = store
-            .refresh_and_pin_with_catalog(layout)
+        let refresh = store
+            .refresh_and_pin_desired_state(layout)
             .map_err(DesiredStateOpenError::Refresh)?;
         Ok(Self {
             layout,
             store,
             replacements: ReplacementCheckpoint::default(),
             git: std::cell::OnceCell::new(),
-            identity: refresh.identity(),
-            catalog,
+            refresh,
         })
     }
 
@@ -236,7 +234,8 @@ impl<'repo> DesiredStateSession<'repo> {
         self,
         target: LockShardLevels,
     ) -> Result<DesiredMutationSession<'repo>, DesiredMutationOpenError> {
-        let shape_lock = if self.identity == crate::lock::CanonicalDesiredIdentity::empty() {
+        let identity = self.refresh.identity();
+        let shape_lock = if identity == crate::lock::CanonicalDesiredIdentity::empty() {
             LockStore::acquire_current_or_target_shape(self.layout, target)
         } else {
             LockStore::acquire_matching_shape(self.layout, target)
@@ -244,7 +243,8 @@ impl<'repo> DesiredStateSession<'repo> {
         .map_err(DesiredMutationOpenError::Acquire)?;
         let current =
             crate::lock::current_desired_identity_with_prior(self.layout.root_path(), |id| {
-                self.catalog
+                self.refresh
+                    .catalog
                     .get(&id)
                     .map(|stored| (stored.identity, stored.proof))
             })
@@ -257,7 +257,7 @@ impl<'repo> DesiredStateSession<'repo> {
             .release_snapshot()
             .and_then(|()| self.store.desired_fingerprint())
             .map_err(DesiredMutationOpenError::Open)?;
-        if current != self.identity || ledger != *self.identity.as_bytes() {
+        if current != identity || ledger != *identity.as_bytes() {
             return Err(DesiredMutationOpenError::Stale);
         }
         Ok(DesiredMutationSession {

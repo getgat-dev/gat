@@ -520,10 +520,10 @@ mod contract_tests {
         .unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let refreshed = crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
-        assert_ne!(refreshed.desired_identity, expected);
+        assert_ne!(refreshed.identity(), expected);
 
         let error = guard
-            .require_desired_identity(refreshed.desired_identity)
+            .require_desired_identity(refreshed.identity())
             .unwrap_err();
         assert_eq!(
             error.to_string(),

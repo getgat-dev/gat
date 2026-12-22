@@ -5,7 +5,7 @@ use gat_core::git::GitRevisionSpec;
 use gat_core::lock::validated::ValidatedLockFile;
 #[cfg(any(test, feature = "test-support"))]
 use gat_core::lock::{Entry, Lock};
-use gat_core::lock::{EntryRef, LockShardId, LockShardLevels};
+use gat_core::lock::{EntryRef, LockShardId, LockShardLevels, ShardContentIdentity};
 use gat_core::selection::Selection;
 use gix::bstr::ByteSlice;
 
@@ -321,6 +321,50 @@ impl LockSnapshot {
         LockSnapshotError::invalid(&self.root, &self.label, source)
     }
 
+    fn read_blob(&self, shard: &SnapshotShard) -> Result<gix::Object<'_>, LockSnapshotError> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_shard_blob_read();
+        self.repo.find_object(shard.blob).map_err(|source| {
+            LockSnapshotError::object(
+                &self.root,
+                &self.label,
+                format!("reading {} blob", self.label),
+                source,
+            )
+        })
+    }
+
+    fn decode_blob<'a>(&self, bytes: &'a [u8]) -> Result<ValidatedLockFile<'a>, LockSnapshotError> {
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            LockSnapshotError::invalid_with_detail(
+                &self.root,
+                &self.label,
+                format!("shard blob is not valid UTF-8: {source}"),
+                source,
+            )
+        })?;
+        ValidatedLockFile::parse(text).map_err(|error| self.invalid(error))
+    }
+
+    /// Lend the Git rows for a diff. Skip decoding only when the pinned
+    /// desired shard with the same ID certifies these exact bytes.
+    pub fn visit_changed_shard<E>(
+        &self,
+        shard: &SnapshotShard,
+        current: Option<ShardContentIdentity>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = EntryRef<'_>>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<LockSnapshotError>,
+    {
+        let blob = self.read_blob(shard)?;
+        if current.is_some_and(|id| ShardContentIdentity::hash(&blob.data) == id) {
+            return Ok(());
+        }
+        let file = self.decode_blob(&blob.data)?;
+        visit(&mut file.entries())
+    }
+
     fn with_shard<R, E>(
         &self,
         shard: &SnapshotShard,
@@ -329,26 +373,8 @@ impl LockSnapshot {
     where
         E: From<LockSnapshotError>,
     {
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_shard_blob_read();
-        let blob = self.repo.find_object(shard.blob).map_err(|source| {
-            E::from(LockSnapshotError::object(
-                &self.root,
-                &self.label,
-                format!("reading {} blob", self.label),
-                source,
-            ))
-        })?;
-        let text = std::str::from_utf8(&blob.data).map_err(|source| {
-            E::from(LockSnapshotError::invalid_with_detail(
-                &self.root,
-                &self.label,
-                format!("shard blob is not valid UTF-8: {source}"),
-                source,
-            ))
-        })?;
-        let view = ValidatedLockFile::parse(text).map_err(|error| E::from(self.invalid(error)))?;
-        body(view)
+        let blob = self.read_blob(shard)?;
+        body(self.decode_blob(&blob.data)?)
     }
 
     /// Certify the complete blob, then lend selected rows in path order.
@@ -376,7 +402,7 @@ impl LockSnapshot {
         self.with_shard(shard, |file| Ok(file.into_compact(Some(selection))))
     }
 
-    /// Borrow selected rows in global path order across a change in layout.
+    /// Borrow selected rows in global path order, independent of layout.
     pub fn with_ordered_rows<R, E>(
         &self,
         selection: &Selection,

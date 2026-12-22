@@ -552,6 +552,10 @@ pub(super) fn at_most_retired(conn: &Connection, limit: usize) -> Result<bool> {
     Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
 }
 
+// The explicit non-flat predicate lets SQLite use the partial shard index
+// even though the shard ID is a parameter.
+const NONFLAT_SHARD_SQL: &str = "SELECT path, desired_oid FROM state
+    WHERE desired_shard_id = ?1 AND desired_shard_id <> 'gat.lock' ORDER BY path";
 const DESIRED_ALL_SQL: &str =
     "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
 const PRIMARY_ALL_SQL: &str =
@@ -811,6 +815,14 @@ impl DesiredRows<'_> {
         self.map_next(|entry: LockEntry<'_>| entry.into_owned())
     }
 
+    /// Visit each selected entry, propagating only read errors.
+    pub fn for_each(self, mut visit: impl FnMut(LockEntry<'_>)) -> Result<()> {
+        self.try_for_each(|row| {
+            visit(row);
+            Ok(())
+        })
+    }
+
     /// Visit each selected entry in order. A streaming statement lends
     /// its current row. A buffered page can transfer ownership directly.
     pub fn try_for_each<E>(
@@ -1039,6 +1051,33 @@ impl StateStore {
         with_desired_rows_on(&self.conn, query, f)
     }
 
+    /// Lend the rows of one shard from the refreshed catalog in path order.
+    /// The flat shard covers the entire desired state.
+    pub fn visit_desired_shard(
+        &self,
+        id: LockShardId,
+        visit: impl FnMut(LockEntry<'_>),
+    ) -> Result<()> {
+        if id.is_flat() {
+            return self.with_desired_rows(DesiredQuery::all(), |rows| rows.for_each(visit));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            test_support::record_desired_shard_call();
+            test_support::record_sql_statement_prepared();
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(NONFLAT_SHARD_SQL)
+            .state_context("preparing desired shard query")?;
+        let id = super::CanonicalShardIdBuf::encode(id);
+        DesiredRows {
+            source: RowSource::range(&mut stmt, [id.as_str()])?,
+            residual: None,
+        }
+        .for_each(visit)
+    }
+
     /// The collecting wrapper over [`Self::with_desired_rows`], for
     /// callers that genuinely need a concrete, bounded set (a mutation's
     /// touched-path accounting, a preflight check, a test).
@@ -1080,91 +1119,6 @@ impl DesiredStateWrite<'_> {
     }
 }
 
-/// A cursor ordered by shard ID and then by path. Retain the first
-/// selected row of the next shard and lend every other row.
-pub struct CurrentShardGroups<'a> {
-    rows: rusqlite::Rows<'a>,
-    residual: Option<&'a Selection>,
-    pending: Option<(LockShardId, Entry)>,
-    decoder: super::ShardRowDecoder,
-}
-
-impl CurrentShardGroups<'_> {
-    /// The next shard with at least one selected row.
-    #[must_use]
-    pub fn peek_id(&self) -> Option<LockShardId> {
-        self.pending.as_ref().map(|(id, _)| *id)
-    }
-
-    /// Consume that shard in path order, lending rows from the live statement.
-    pub fn visit_next(&mut self, mut visit: impl FnMut(LockEntry<'_>)) -> Result<()> {
-        let current = self.pending.take().map(|(id, entry)| {
-            visit(LockEntry::Owned(entry));
-            id
-        });
-        while let Some(row) = self
-            .rows
-            .next()
-            .state_context("reading desired-state row")?
-        {
-            let (shard_id, entry) = self.decoder.decode(row)?;
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_candidate_row_visited();
-            if !selected(entry, self.residual) {
-                continue;
-            }
-            if current != Some(shard_id) {
-                self.pending = Some((shard_id, entry.into()));
-                break;
-            }
-            visit(LockEntry::Borrowed(entry));
-        }
-        Ok(())
-    }
-}
-
-// The partial index also contains retired rows. Seek directly to the
-// non-null keys and retain the predicate SQLite needs to select the index.
-const NONFLAT_GROUPS_SQL: &str = "SELECT desired_shard_id, path, desired_oid FROM state
-    WHERE desired_shard_id IS NOT NULL AND desired_shard_id <> 'gat.lock'
-    ORDER BY desired_shard_id, path";
-
-impl StateStore {
-    /// Stream non-flat desired state by stored shard ID. Use a path
-    /// query for scoped comparisons to avoid scanning unrelated rows.
-    pub fn with_nonflat_shard_groups<T, E>(
-        &self,
-        selection: &Selection,
-        f: impl FnOnce(CurrentShardGroups<'_>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
-    where
-        E: From<StateStoreError>,
-    {
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_current_shard_groups_call();
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_sql_statement_prepared();
-        let mut stmt = self
-            .conn
-            .prepare(NONFLAT_GROUPS_SQL)
-            .state_context("preparing full shard-grouped desired-state cursor")
-            .map_err(E::from)?;
-        let rows = stmt
-            .query([])
-            .state_context("opening full shard-grouped desired-state cursor")
-            .map_err(E::from)?;
-        let mut groups = CurrentShardGroups {
-            rows,
-            residual: (!selection.is_unrestricted()).then_some(selection),
-            pending: None,
-            decoder: super::ShardRowDecoder::default(),
-        };
-        // Prime the cursor with the first selected row.
-        groups.visit_next(|_| {})?;
-        f(groups)
-    }
-}
-
 /// Test-only structural instrumentation for the desired-state access
 /// plans this module chooses between: not timing benchmarks,
 /// but counters a test can assert against to catch a regression back
@@ -1182,7 +1136,7 @@ pub mod test_support {
     thread_local! {
         static SQL_STATEMENTS_PREPARED: Cell<usize> = const { Cell::new(0) };
         static DESIRED_ROWS_CALLS: Cell<usize> = const { Cell::new(0) };
-        static CURRENT_SHARD_GROUPS_CALLS: Cell<usize> = const { Cell::new(0) };
+        static DESIRED_SHARD_CALLS: Cell<usize> = const { Cell::new(0) };
         static CANDIDATE_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
         static EXISTING_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
         static REMOVE_PATHS_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -1268,8 +1222,8 @@ pub mod test_support {
         DESIRED_ROWS_CALLS.with(|c| c.set(c.get() + 1));
     }
 
-    pub fn record_current_shard_groups_call() {
-        CURRENT_SHARD_GROUPS_CALLS.with(|c| c.set(c.get() + 1));
+    pub fn record_desired_shard_call() {
+        DESIRED_SHARD_CALLS.with(|c| c.set(c.get() + 1));
     }
 
     pub fn record_candidate_row_visited() {
@@ -1321,14 +1275,14 @@ pub mod test_support {
         )
     }
 
-    /// Per-thread counts of SQL statements, desired row walks, shard group
-    /// walks, candidate rows and indexed rows examined for directory
+    /// Per-thread counts of SQL statements, desired row walks, non-flat
+    /// shard queries, candidate rows and indexed rows examined for directory
     /// conflicts. Tests compare snapshots across one operation.
     pub fn snapshot() -> (usize, usize, usize, usize, usize) {
         (
             SQL_STATEMENTS_PREPARED.with(Cell::get),
             DESIRED_ROWS_CALLS.with(Cell::get),
-            CURRENT_SHARD_GROUPS_CALLS.with(Cell::get),
+            DESIRED_SHARD_CALLS.with(Cell::get),
             CANDIDATE_ROWS_VISITED.with(Cell::get),
             EXISTING_ROWS_VISITED.with(Cell::get),
         )
@@ -2697,6 +2651,10 @@ mod tests {
             .execute("UPDATE state SET path = '../bad.bin'", [])
             .unwrap();
         let streamed = store.desired_rows(DesiredQuery::all()).unwrap_err();
+        let single = store
+            .visit_desired_shard(id, |_| panic!("invalid path escaped"))
+            .unwrap_err();
+        assert_eq!(streamed.to_string(), single.to_string());
         let touched = store
             .desired_rows_by_shard_ids(&std::collections::BTreeSet::from([id]))
             .unwrap_err();
@@ -2704,77 +2662,41 @@ mod tests {
         assert_eq!(streamed.to_string(), touched.to_string());
     }
 
-    /// A full shard-grouped traversal must yield every row exactly once,
-    /// grouped so that every row in one group shares the same *stored*
-    /// `desired_shard_id`, groups themselves in ascending shard-id order,
-    /// and rows within a group in `path` order -- the ordering the
-    /// same-shape merge in `commands::compare` depends on.
     #[test]
-    fn current_shard_groups_partitions_rows_by_their_stored_shard_id() {
-        let all: Vec<&str> = vec![
-            "data/aaa.bin",
-            "data/bbb.bin",
-            "data/ccc.bin",
-            "other/ddd.bin",
-            "other/eee.bin",
-            "z.bin",
-        ];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(2).unwrap());
-
-        let groups = store
-            .with_nonflat_shard_groups(
-                &Selection::root(),
-                |mut groups| -> Result<Vec<(crate::lock::LockShardId, Vec<Entry>)>> {
-                    let mut out = Vec::new();
-                    while let Some(id) = groups.peek_id() {
-                        assert_eq!(groups.peek_id(), Some(id));
-                        let mut entries = Vec::new();
-                        groups.visit_next(|row| entries.push(row.into_owned()))?;
-                        out.push((id, entries));
-                    }
-                    Ok(out)
-                },
-            )
-            .unwrap();
-
-        // Groups are in ascending shard-id order.
-        let ids: Vec<crate::lock::LockShardId> = groups.iter().map(|(id, _)| *id).collect();
-        let mut sorted_ids = ids.clone();
-        sorted_ids.sort();
-        assert_eq!(ids, sorted_ids);
-
-        // Every row appears exactly once, and lands in the group its
-        // stored `desired_shard_id` says it should.
-        let mut seen: Vec<String> = Vec::new();
-        for (id, entries) in &groups {
-            let mut prev: Option<&str> = None;
-            for e in entries {
-                assert_eq!(
-                    LockShardId::for_path(&e.path, LockShardLevels::new(2).unwrap()),
-                    *id
-                );
-                if let Some(prev) = prev {
-                    assert!(
-                        prev < e.path.as_str(),
-                        "rows within a group must be path-ordered"
-                    );
-                }
-                prev = Some(e.path.as_str());
-                seen.push(e.path.to_string());
+    fn desired_shard_visits_only_its_rows_in_path_order_and_borrows_every_path() {
+        let paths: Vec<_> = (0..512).rev().map(|n| format!("p/{n:03}")).collect();
+        let refs: Vec<_> = paths.iter().map(String::as_str).collect();
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let (_tmp, store) = store_sharded_with(&refs, levels);
+            let mut expected = std::collections::BTreeMap::new();
+            for path in paths.iter().rev() {
+                let id = LockShardId::for_path(&gp(path), levels);
+                expected
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .push(path.as_str());
+            }
+            for (id, group) in expected {
+                let mut expected = group.into_iter();
+                store
+                    .visit_desired_shard(id, |row| {
+                        let LockEntry::Borrowed(entry) = row else {
+                            panic!("a streaming shard query must lend its paths")
+                        };
+                        assert_eq!(Some(entry.path.as_str()), expected.next());
+                    })
+                    .unwrap();
+                assert_eq!(expected.next(), None);
             }
         }
-        seen.sort();
-        let mut expected: Vec<_> = all.iter().map(std::string::ToString::to_string).collect();
-        expected.sort();
-        assert_eq!(seen, expected);
     }
 
     #[test]
-    fn shard_groups_seek_past_retired_rows_without_sorting() {
+    fn desired_shard_seeks_past_retired_rows_without_sorting() {
         use rusqlite::StatementStatus::{Sort, VmStep};
 
-        let (_tmp, store) =
-            store_sharded_with(&["live"], crate::lock::LockShardLevels::new(1).unwrap());
+        let levels = LockShardLevels::new(1).unwrap();
+        let (_tmp, store) = store_sharded_with(&["live"], levels);
         store
             .conn
             .execute_batch(
@@ -2783,65 +2705,13 @@ mod tests {
              SELECT printf('old-%05d', i), zeroblob(32) FROM n",
             )
             .unwrap();
-        let mut stmt = store.conn.prepare(NONFLAT_GROUPS_SQL).unwrap();
-        let first: String = stmt.query_row([], |row| row.get(1)).unwrap();
+        let id = LockShardId::for_path(&gp("live"), levels);
+        let mut stmt = store.conn.prepare(NONFLAT_SHARD_SQL).unwrap();
+        let first: String = stmt
+            .query_row([id.to_canonical_string()], |row| row.get(0))
+            .unwrap();
         assert_eq!(first, "live");
         assert_eq!(stmt.get_status(Sort), 0);
         assert!(stmt.get_status(VmStep) < 1000);
-    }
-
-    /// A residual [`Selection`] must be applied to every row a
-    /// shard-grouped traversal yields, exactly like [`DesiredRows`].
-    #[test]
-    fn current_shard_groups_applies_the_residual_selection() {
-        let all: Vec<&str> = vec!["data/a.bin", "data/b.txt", "other/c.bin"];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(1).unwrap());
-        let selection = selection(None, &["**/*.bin"], &[]);
-
-        let paths: Vec<String> = store
-            .with_nonflat_shard_groups(&selection, |mut groups| -> Result<Vec<String>> {
-                let mut out = Vec::new();
-                while groups.peek_id().is_some() {
-                    groups.visit_next(|row| out.push(row.as_borrowed().path.to_string()))?;
-                }
-                Ok(out)
-            })
-            .unwrap();
-        let mut paths = paths;
-        paths.sort();
-        assert_eq!(paths, vec!["data/a.bin", "other/c.bin"]);
-    }
-
-    /// The parse-once-per-group cache introduced for this cursor must
-    /// never let a malformed `desired_shard_id` slip through: since
-    /// `ShardRowDecoder` only reuses the previous row's typed
-    /// id when the raw spelling still matches it, a spelling change --
-    /// including a change *into* garbage -- always re-parses and fails
-    /// immediately, rather than being silently reused from the last
-    /// good group or skipped.
-    #[test]
-    fn current_shard_groups_fails_on_the_first_row_of_a_malformed_shard_group() {
-        let all: Vec<&str> = vec!["data/aaa.bin", "data/bbb.bin", "other/ccc.bin"];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(2).unwrap());
-        store
-            .conn
-            .execute(
-                "UPDATE state SET desired_shard_id = 'not-a-shard-id' WHERE path = 'other/ccc.bin'",
-                [],
-            )
-            .unwrap();
-
-        let err = store
-            .with_nonflat_shard_groups(&Selection::root(), |mut groups| -> Result<()> {
-                while groups.peek_id().is_some() {
-                    groups.visit_next(|_| {})?;
-                }
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, StateStoreError::InvalidRow { .. }),
-            "expected an InvalidRow failure, got {err:?}"
-        );
     }
 }

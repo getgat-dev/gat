@@ -591,7 +591,7 @@ pub(crate) fn clean(repo: &Repo) -> Result<GitIgnoreClean> {
 mod tests {
     use super::*;
     use crate::test_harness::{git_repo, repository};
-    use crate::workspace::sync::desired_index;
+    use crate::workspace::sync::refresh_desired_index;
     use gat_core::lexical_path::GatPath;
     use gat_core::lock::Lock;
     use gat_io::StateStore;
@@ -613,7 +613,7 @@ mod tests {
     fn store_with_lock(repo: &Repo, lock: &Lock) -> StateStore {
         repo.publish_lock_fixture(lock).unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
-        desired_index::refresh(repo, &mut store).unwrap();
+        refresh_desired_index(repo, &mut store).unwrap();
         store
     }
 

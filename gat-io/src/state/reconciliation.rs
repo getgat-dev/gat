@@ -8,7 +8,7 @@ use crate::atomic::{AtomicError, RepoLock};
 use crate::file_state::StatProof;
 use crate::lock::{
     EvidenceRows, FullShardEvidence, LockError, LockShardId, LockShardLevels, LockStore,
-    ObservedShards,
+    ObservedShards, ShardContentIdentity,
 };
 use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::validated::{exceeds_directory_upper_bound, is_directory_prefix};
@@ -29,11 +29,12 @@ pub enum DesiredRefreshError {
     State(#[from] StateStoreError),
 }
 
-/// Semantic result of refreshing the live desired lock into local state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Identity, layout and catalog from one validated observation of the live lock.
+#[derive(Debug)]
 pub struct DesiredRefresh {
     identity: CanonicalDesiredIdentity,
     shard_levels: LockShardLevels,
+    pub(super) catalog: ShardCatalog,
 }
 
 impl DesiredRefresh {
@@ -45,6 +46,15 @@ impl DesiredRefresh {
     #[must_use]
     pub const fn shard_levels(&self) -> LockShardLevels {
         self.shard_levels
+    }
+
+    /// The content identities that established this revision, in arbitrary order.
+    pub fn shard_identities(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (LockShardId, ShardContentIdentity)> {
+        self.catalog
+            .iter()
+            .map(|(&id, stored)| (id, stored.identity))
     }
 }
 
@@ -305,16 +315,16 @@ impl StateStore {
         layout: &crate::RepositoryLayout,
     ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         self.refresh_desired_state_inner(layout, false)
-            .map(|(refresh, _)| refresh)
     }
 
-    /// [`Self::refresh_desired_state`], then pin the resulting `SQLite` read
-    /// snapshot before releasing the repository lock, and hand back the
-    /// refreshed shard catalog for later revision checks.
-    pub(crate) fn refresh_and_pin_with_catalog(
+    /// Refresh and pin the corresponding `SQLite` read snapshot before
+    /// releasing the repository lock. Later row reads and the returned
+    /// catalog describe the same generation. Use the store only for reads
+    /// until it is dropped. A write could fail with `SQLITE_BUSY_SNAPSHOT`.
+    pub fn refresh_and_pin_desired_state(
         &mut self,
         layout: &crate::RepositoryLayout,
-    ) -> std::result::Result<(DesiredRefresh, ShardCatalog), DesiredRefreshError> {
+    ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         self.refresh_desired_state_inner(layout, true)
     }
 
@@ -325,7 +335,7 @@ impl StateStore {
         &mut self,
         layout: &crate::RepositoryLayout,
         pin_snapshot: bool,
-    ) -> std::result::Result<(DesiredRefresh, ShardCatalog), DesiredRefreshError> {
+    ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         let _guard = RepoLock::acquire_repository(layout)?;
         let mut catalog = self.all_shard_identities()?;
         let ObservedShards {
@@ -385,13 +395,11 @@ impl StateStore {
                 },
             );
         }
-        Ok((
-            DesiredRefresh {
-                identity,
-                shard_levels,
-            },
+        Ok(DesiredRefresh {
+            identity,
+            shard_levels,
             catalog,
-        ))
+        })
     }
 
     /// The entire shard catalog, keyed by `shard_id`, in one query --
@@ -825,7 +833,7 @@ pub(crate) struct StoredShard {
 /// worktree content -- only to decide whether a shard needs reparsing, and
 /// to XOR-accumulate (via `crate::lock::CanonicalDesiredIdentity::toggle_shard`)
 /// into the whole-lock [`crate::lock::CanonicalDesiredIdentity`].
-pub(crate) type ShardIdentity = crate::lock::ShardContentIdentity;
+pub(crate) type ShardIdentity = ShardContentIdentity;
 
 fn read_desired_identity_tx(
     tx: &rusqlite::Transaction<'_>,
