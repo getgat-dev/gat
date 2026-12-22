@@ -5,7 +5,7 @@ use gat_command::{
 use gat_core::lexical_path::GatPath;
 use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::NoopProgress;
-use gat_engine::Repository;
+use gat_engine::{Repository, RepositoryMutationError};
 
 /// A relative argument, as resolved from the repository root.
 fn spec(path: impl AsRef<std::path::Path>) -> Pathspec {
@@ -208,6 +208,63 @@ fn move_reports_the_typed_destination_collision_without_mutating_files() {
     assert_eq!(
         std::fs::read(tmp.path().join("b.bin")).unwrap(),
         b"destination"
+    );
+}
+
+#[test]
+fn add_and_move_reject_a_tracked_parent_before_changing_the_repository() {
+    let (tmp, repo) = repository();
+    let root = tmp.path().join("root");
+    let source = tmp.path().join("source");
+    std::fs::write(&root, b"tracked").unwrap();
+    std::fs::write(&source, b"source").unwrap();
+    add(
+        &repo,
+        AddRequest {
+            paths: vec![spec("root"), spec("source")],
+            force: false,
+        },
+    )
+    .unwrap();
+    let original = gat_engine::test_support::load_materialized_for_test(&repo).unwrap();
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    let conflict = |error: &RepositoryMutationError| {
+        matches!(
+            error,
+            RepositoryMutationError::DirectoryConflict { ancestor, descendant }
+                if ancestor == "root" && descendant == "root/child"
+        )
+    };
+    for force in [false, true] {
+        let error = move_path(
+            &repo,
+            MoveRequest {
+                src: GatPath::normalize("source").unwrap(),
+                dst: GatPath::normalize("root/child").unwrap(),
+                force,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, MoveError::RepositoryMutation(error) if conflict(&error)));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert!(!root.join("child").exists());
+    }
+
+    std::fs::write(root.join("child"), b"new").unwrap();
+    let error = add(
+        &repo,
+        AddRequest {
+            paths: vec![spec("root/child")],
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, AddError::RepositoryMutation(error) if conflict(&error)));
+    assert_eq!(
+        gat_engine::test_support::load_materialized_for_test(&repo).unwrap(),
+        original
     );
 }
 

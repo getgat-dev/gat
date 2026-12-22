@@ -106,7 +106,9 @@ enum Preparation {
     Recached,
     /// Matched the desired bytes while a sibling checked or staged the object.
     Shared,
+    /// The file already occupied this path in the verified generation.
     Changed,
+    New,
 }
 
 impl std::fmt::Debug for PreparedMaterialization {
@@ -128,7 +130,7 @@ impl PreparedMaterialization {
         Self {
             entry,
             proof,
-            preparation: Preparation::Changed,
+            preparation: Preparation::New,
         }
     }
 
@@ -149,7 +151,7 @@ impl PreparedMaterialization {
     }
 
     pub(super) const fn unchanged_desired(&self) -> bool {
-        !matches!(self.preparation, Preparation::Changed)
+        !matches!(self.preparation, Preparation::Changed | Preparation::New)
     }
 
     pub(super) const fn proof(&self) -> Option<&crate::file_state::StatProof> {
@@ -381,7 +383,15 @@ impl<'repo> DesiredMutationSession<'repo> {
         &mut self,
         entries: Vec<PreparedMaterialization>,
     ) -> Result<(), DesiredPublicationError> {
-        if !self.shape_lock.can_publish_incrementally() {
+        if self.shape_lock.can_publish_incrementally() {
+            self.store.check_new_paths(
+                entries
+                    .iter()
+                    .filter(|item| matches!(item.preparation, Preparation::New))
+                    .map(|item| &item.entry.path),
+            )?;
+        } else {
+            // A complete rewrite validates the merged lock before publication.
             let mut lock = self.store.load_desired_as_lock()?;
             lock.upsert_many(entries.iter().map(|item| item.entry.clone()));
             self.full_lock = Some(lock);
@@ -396,7 +406,7 @@ impl<'repo> DesiredMutationSession<'repo> {
         &'session mut self,
         src: &GatPath,
         dst: &GatPath,
-    ) -> Result<Option<PreparedRepositoryMove<'session, 'repo>>, StateStoreError> {
+    ) -> Result<Option<PreparedRepositoryMove<'session, 'repo>>, DesiredPublicationError> {
         let movement = super::movement::RepositoryMoveRows::read(&self.store.conn, src, dst)?;
         if !movement.has_tracked_source() {
             return Ok(None);
@@ -423,6 +433,12 @@ impl<'repo> DesiredMutationSession<'repo> {
             self.full_lock = Some(lock);
             collisions
         };
+        // A move replaces the entire destination and preserves the source
+        // subtree's internal shape. An occupied destination or overlapping
+        // source already proves no surviving file can be its parent.
+        if collisions.is_empty() && !src.is_or_under(dst) && !dst.is_or_under(src) {
+            self.store.check_new_paths(std::iter::once(dst))?;
+        }
         Ok(Some(PreparedRepositoryMove {
             session: self,
             movement,
@@ -824,6 +840,88 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(session.store.load_all().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn upserts_reject_parents_across_windows_and_preserve_both_state_halves() {
+        let prepared = |path: &str| {
+            PreparedMaterialization::new(
+                Entry {
+                    path: gp(path),
+                    oid: Oid::from_bytes([1; 32]),
+                },
+                None,
+            )
+        };
+        let conflict = |error| {
+            matches!(
+                error,
+                DesiredPublicationError::Lock(LockError::Domain(
+                    gat_core::lock::LockDomainError::DirectoryPrefixConflict { ancestor, descendant }
+                )) if ancestor == "a" && descendant == "a/child"
+            )
+        };
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let (_temp, layout) = layout();
+            let mut session = DesiredStateSession::open(&layout)
+                .unwrap()
+                .into_mutation(levels)
+                .unwrap();
+            // These sibling names sort between the file and its child.
+            let mut entries = vec![prepared("a/child")];
+            entries.extend((0..crate::sql::sql_chunk_size(4)).map(|i| prepared(&format!("a-{i}"))));
+            entries.push(prepared("a"));
+            assert!(conflict(session.publish_upserts(entries).unwrap_err()));
+            assert!(!LockStore::repository_lock_present(&layout).unwrap());
+            assert_eq!(
+                session.store.load_desired_as_lock().unwrap(),
+                Lock::default()
+            );
+            assert_eq!(session.store.load_all().unwrap(), Lock::default());
+
+            session.publish_upserts(vec![prepared("a/child")]).unwrap();
+            let original = LockStore::load_repository(&layout).unwrap();
+            for count in [0, 512] {
+                let mut entries = vec![prepared("a")];
+                entries.extend((0..count).map(|i| prepared(&format!("a-{i}"))));
+                assert!(conflict(session.publish_upserts(entries).unwrap_err()));
+                assert_eq!(session.store.load_desired_as_lock().unwrap(), original);
+                assert_eq!(session.store.load_all().unwrap(), original);
+                assert_eq!(LockStore::load_repository(&layout).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_can_replace_an_ancestor_of_its_source() {
+        let (_temp, layout) = layout();
+        let mut session = DesiredStateSession::open(&layout)
+            .unwrap()
+            .into_mutation(LockShardLevels::FLAT)
+            .unwrap();
+        let entry = |path| Entry {
+            path: gp(path),
+            oid: oid('a'),
+        };
+        session
+            .publish_upserts(vec![PreparedMaterialization::new(entry("tree/file"), None)])
+            .unwrap();
+        let plan = session
+            .prepare_move(&gp("tree/file"), &gp("tree"))
+            .unwrap()
+            .unwrap();
+        assert!(plan.collisions().is_empty());
+        plan.publish().unwrap();
+        let expected = vec![entry("tree")];
+        assert_eq!(
+            session.store.load_desired_as_lock().unwrap().entries,
+            expected
+        );
+        assert_eq!(session.store.load_all().unwrap().entries, expected);
+        assert_eq!(
+            LockStore::load_repository(&layout).unwrap().entries,
+            expected
+        );
     }
 
     fn ingest(

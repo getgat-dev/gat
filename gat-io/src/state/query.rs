@@ -563,6 +563,13 @@ pub(super) fn at_most_retired(conn: &Connection, limit: usize) -> Result<bool> {
     Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
 }
 
+/// Probe the live path index only as far as the caller's change set warrants.
+pub(super) fn at_most_desired(conn: &Connection, limit: usize) -> Result<bool> {
+    let mut probe =
+        conn.prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?;
+    Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
+}
+
 // The explicit non-flat predicate lets SQLite use the partial shard index
 // even though the shard ID is a parameter.
 const NONFLAT_SHARD_SQL: &str = "SELECT path, desired_oid FROM state
