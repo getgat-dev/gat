@@ -25,6 +25,42 @@ fn system_inspect_reports_a_healthy_repo() {
 }
 
 #[test]
+fn maintenance_accepts_the_empty_shard_directory_left_by_the_last_removal() {
+    let repo = init_repo();
+    let dir = repo.path();
+    assert_ok(
+        &gat(dir, &["config", "lock.shard_levels", "1"]),
+        "gat config lock.shard_levels",
+    );
+    repo.write("asset.bin", "payload");
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
+    assert_ok(
+        &gat(dir, &["rm", "--cached", "asset.bin"]),
+        "gat rm --cached",
+    );
+    assert_eq!(std::fs::read_dir(dir.join("gat.lock")).unwrap().count(), 0);
+
+    for scope in ["all", "git"] {
+        let out = gat(dir, &["system", "inspect", scope, "-o"]);
+        assert_ok(&out, "gat system inspect");
+        let report = stdout(&out);
+        assert!(report.contains("System state: healthy"), "{report}");
+        assert!(
+            report
+                .lines()
+                .any(|line| line.contains(".gitignore") && line.ends_with("current")),
+            "{report}"
+        );
+    }
+
+    assert_ok(
+        &gat(dir, &["system", "repair", "all"]),
+        "gat system repair all",
+    );
+    assert_eq!(repo.read("asset.bin"), "payload");
+}
+
+#[test]
 fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
     let tmp = init_repo();
     let dir = tmp.path();

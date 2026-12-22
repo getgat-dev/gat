@@ -536,14 +536,13 @@ impl ShardFile {
 /// by shard id. A flat `gat.lock` is the degenerate one-shard case; nothing
 /// tracked yet is zero shards.
 ///
-/// A missing live path may also be the crash window between a reshape's two
-/// commit renames, so that slow path fails closed on a pending reshape (see
-/// [`reshape::fail_if_pending_reshape`]) instead of reporting an empty lock.
-/// An existing live path is always a complete representation and pays for
-/// no transaction lookup.
+/// Removing the last shard can leave an empty directory. Like a missing
+/// live path, it represents an empty lock only when no reshape is pending.
+/// A populated lock needs no transaction lookup.
 pub(crate) fn list_shard_files(root: &Path) -> Result<Vec<ShardFile>> {
     let path = root.join("gat.lock");
-    if let Some(files) = list_shard_files_at(&path)? {
+    let files = list_shard_files_at(&path)?;
+    if !files.is_empty() {
         return Ok(files);
     }
     #[cfg(test)]
@@ -552,16 +551,15 @@ pub(crate) fn list_shard_files(root: &Path) -> Result<Vec<ShardFile>> {
     }
     reshape::fail_if_pending_reshape(root)?;
     // A concurrent reshape may have completed and cleared its transaction.
-    Ok(list_shard_files_at(&path)?.unwrap_or_default())
+    list_shard_files_at(&path)
 }
 
-/// `None` means nothing exists at `path`.
-fn list_shard_files_at(path: &Path) -> Result<Option<Vec<ShardFile>>> {
-    Ok(match no_follow_leaf_kind(path)? {
-        None => None,
-        Some(LeafKind::File) => Some(vec![ShardFile::flat(path)]),
-        Some(LeafKind::Directory) => Some(discover_shard_files(path)?),
-    })
+fn list_shard_files_at(path: &Path) -> Result<Vec<ShardFile>> {
+    match no_follow_leaf_kind(path)? {
+        None => Ok(Vec::new()),
+        Some(LeafKind::File) => Ok(vec![ShardFile::flat(path)]),
+        Some(LeafKind::Directory) => discover_shard_files(path),
+    }
 }
 
 /// Every shard file under the shard directory `dir` (the live `gat.lock/`

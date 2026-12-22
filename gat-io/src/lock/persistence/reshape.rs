@@ -422,9 +422,12 @@ fn cleanup_completed_txn_dir(root: &Path, txn_dir: &Path, live_valid: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::Entry;
     use crate::lock::persistence::load;
     use crate::lock::persistence::tests::save;
+    use crate::lock::{
+        Entry, LiveLockInvalidReason, LiveLockState, PreparedReshapeStatus, ReshapeTransactionKind,
+        maintenance::inspect,
+    };
 
     fn sample_lock() -> Lock {
         let mut lock = Lock::default();
@@ -1017,13 +1020,58 @@ mod tests {
         std::fs::create_dir_all(&orphan).unwrap();
         std::fs::write(orphan.join("new"), "partial garbage").unwrap();
 
-        assert_eq!(super::super::on_disk_shape(tmp.path()).unwrap(), None);
-        assert!(load(tmp.path()).unwrap().entries.is_empty());
-        assert!(
-            super::super::list_shard_files(tmp.path())
-                .unwrap()
-                .is_empty()
-        );
+        for empty_directory in [false, true] {
+            if empty_directory {
+                std::fs::create_dir(tmp.path().join("gat.lock")).unwrap();
+            }
+            assert_eq!(super::super::on_disk_shape(tmp.path()).unwrap(), None);
+            assert!(load(tmp.path()).unwrap().entries.is_empty());
+            assert!(
+                super::super::list_shard_files(tmp.path())
+                    .unwrap()
+                    .is_empty()
+            );
+            let (report, lock) = inspect(tmp.path()).unwrap();
+            assert!(matches!(report.live, LiveLockState::Missing));
+            assert!(lock.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_shard_directory_cannot_mask_a_prepared_or_malformed_reshape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = sample_lock();
+        let levels = LockShardLevels::new(1).unwrap();
+        let (txn, staged, backup) =
+            write_prepared_txn(root, OnDiskShape::Flat, OnDiskShape::Sharded(levels));
+        save_file_atomic(&lock.ordered_entries(), &backup).unwrap();
+        save_sharded(&lock.ordered_entries(), &staged, levels).unwrap();
+        std::fs::create_dir(root.join("gat.lock")).unwrap();
+
+        for malformed in [false, true] {
+            if malformed {
+                std::fs::write(txn.join("txn.json"), b"{").unwrap();
+            }
+            assert!(matches!(load(root), Err(LockError::Persistence(_))));
+            let (report, view) = inspect(root).unwrap();
+            assert!(view.is_none());
+            assert!(matches!(
+                report.live,
+                LiveLockState::Invalid {
+                    reason: LiveLockInvalidReason::NeitherFileNorShardTree
+                }
+            ));
+            let kind = &report.transactions[0].kind;
+            if malformed {
+                assert!(matches!(kind, ReshapeTransactionKind::Malformed { .. }));
+            } else {
+                assert!(matches!(kind, ReshapeTransactionKind::Prepared(state)
+                    if state.status == PreparedReshapeStatus::AmbiguousRecovery));
+            }
+            assert_eq!(clean_disposable_reshape_scratch(root).unwrap(), 0);
+            assert!(backup.is_file() && staged.is_dir());
+        }
     }
 
     /// A valid, durable `PREPARED` transaction record is itself proof
@@ -1061,73 +1109,52 @@ mod tests {
         ));
     }
 
-    /// Pins the exact race `load`'s optimized missing-path branch
-    /// must not lose: a reader observes the live path as genuinely
-    /// missing (the crash window after the first commit rename), then
-    /// a concurrent reshape runs its *entire* remaining commit --
-    /// second rename plus transaction cleanup -- before the reader
-    /// gets to `fail_if_pending_reshape`. Since that cleanup removes
-    /// the only evidence a reshape was ever pending, the reader's
-    /// `fail_if_pending_reshape` call sees nothing and could otherwise
-    /// fall straight through to `Ok(Lock::default())`
-    /// without ever re-checking whether the live path had come back.
-    /// Uses the test-only `set_load_missing_path_hook_for_test` seam to
-    /// land the race deterministically instead of depending on thread
-    /// scheduling.
+    /// Complete the reshape after the reader sees the missing live path
+    /// but before its transaction scan. Cleanup removes all evidence of the
+    /// first rename, so only a second observation can find the live lock.
+    fn finish_reshape_before_record_scan(root: &Path, lock: &Lock, levels: LockShardLevels) {
+        save(lock, root, LockShardLevels::FLAT).unwrap();
+        let (txn, staged) = prepare_and_commit_first_rename(
+            root,
+            &lock.ordered_entries(),
+            OnDiskShape::Flat,
+            OnDiskShape::Sharded(levels),
+        )
+        .unwrap();
+        let live = root.join("gat.lock");
+        assert!(!live.exists());
+        super::super::set_load_missing_path_hook_for_test(move || {
+            std::fs::rename(staged, live).unwrap();
+            std::fs::remove_dir_all(txn).unwrap();
+        });
+    }
+
     #[test]
     fn load_reobserves_the_live_path_if_a_reshape_completes_in_the_missing_path_window() {
         let tmp = tempfile::tempdir().unwrap();
         let lock = sample_lock();
-        save(
-            &lock,
-            tmp.path(),
-            crate::lock::LockShardLevels::new(0).unwrap(),
-        )
-        .unwrap();
+        finish_reshape_before_record_scan(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
+        assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
+        assert!(tmp.path().join("gat.lock").is_dir());
+    }
 
-        let (txn_dir, staging_path, backup_path) = write_prepared_txn(
-            tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
-        );
-        save_sharded(
-            &lock.ordered_entries(),
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-        )
-        .unwrap();
-        let live_path = tmp.path().join("gat.lock");
-        // Reproduce the crash window: first commit rename already ran
-        // (old flat file moved aside to `backup_path`), second commit
-        // rename (`staging_path` -> live) hasn't happened yet -- the
-        // live path is genuinely missing right now, exactly what a
-        // reader's `is_file`/`is_dir` checks would observe.
-        std::fs::rename(&live_path, &backup_path).unwrap();
-        assert!(!live_path.exists());
+    #[test]
+    fn inspection_observes_the_promoted_lock_when_reshape_finishes_before_the_record_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = sample_lock();
+        let target = LockShardLevels::new(2).unwrap();
+        finish_reshape_before_record_scan(tmp.path(), &lock, target);
 
-        let txn_dir_for_hook = txn_dir;
-        let staging_path_for_hook = staging_path;
-        let live_path_for_hook = live_path.clone();
-        super::super::set_load_missing_path_hook_for_test(move || {
-            // The concurrent reshape finishes: promote the staged
-            // target into place, then fully clean up its transaction
-            // directory -- all before the paused reader resumes and
-            // calls `fail_if_pending_reshape`, which will therefore
-            // find nothing pending at all.
-            std::fs::rename(&staging_path_for_hook, &live_path_for_hook).unwrap();
-            std::fs::remove_dir_all(&txn_dir_for_hook).unwrap();
-        });
-
-        let reloaded = load(tmp.path()).unwrap();
-        assert_eq!(
-            oids(&reloaded),
-            oids(&lock),
-            "a reshape that completes inside the reader's missing-path window must be \
-             observed, not silently reported as an empty lock"
+        let (report, view) = inspect(tmp.path()).unwrap();
+        assert!(report.transactions.is_empty());
+        assert!(
+            matches!(report.live, LiveLockState::Valid { shard_levels, entries }
+            if shard_levels == target && entries == lock.entries.len())
         );
         assert!(
-            live_path.is_dir(),
-            "the reshape's completed sharded representation must be left in place"
+            view.unwrap()
+                .ordered_entries(None)
+                .eq(lock.entries.iter().map(Entry::as_borrowed))
         );
     }
 }
