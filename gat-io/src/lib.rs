@@ -500,10 +500,10 @@ pub use state::{
     DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
     DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
     GitIgnoreProof, GitIgnoreState, MaterializationPreparationError, MaterializedRow,
-    MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
-    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
-    StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,
-    inspect_database, rebuild_atomically, remove_stale_sidecars,
+    MountMutationSession, MountReplayResult, PinnedDesired, PreparedMaterialization,
+    PreparedRepositoryMove, StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError,
+    StateMutation, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
+    count_stale_sidecars, inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
     CacheRepairBatch, DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,

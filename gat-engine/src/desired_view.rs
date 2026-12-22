@@ -104,15 +104,16 @@ pub(crate) fn visit_current_desired_entries(
     selection: &Selection,
     mut visit: impl FnMut(LockEntry<'_>),
 ) -> Result<(), crate::RepositoryStateError> {
-    let mut store = StateStore::open(repo.layout()).map_err(crate::RepositoryStateError::open)?;
     // Disjoint selection ranges can open separate statements during one listing.
-    store
-        .refresh_and_pin_desired_state(repo.layout())
-        .map_err(|error| crate::RepositoryStateError::refresh(error.into()))?;
-    DesiredView::new(&store).visit_entries::<crate::RepositoryStateError>(selection, |entry| {
-        visit(entry);
-        Ok(())
-    })
+    let pinned = gat_io::PinnedDesired::open(repo.layout())
+        .map_err(crate::RepositoryStateError::from_open)?;
+    DesiredView::new(pinned.store()).visit_entries::<crate::RepositoryStateError>(
+        selection,
+        |entry| {
+            visit(entry);
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

@@ -159,6 +159,41 @@ impl PreparedMaterialization {
     }
 }
 
+/// One desired-state generation. Its shard catalog and every row read
+/// through this connection describe the same validated lock.
+#[derive(Debug)]
+pub struct PinnedDesired {
+    store: StateStore,
+    refresh: DesiredRefresh,
+}
+
+impl PinnedDesired {
+    /// Pin the SQLite read snapshot before releasing the refresh guard.
+    pub fn open(layout: &RepositoryLayout) -> Result<Self, DesiredStateOpenError> {
+        let mut store = StateStore::open(layout).map_err(DesiredStateOpenError::Open)?;
+        let refresh = store
+            .refresh_and_pin_desired_state(layout)
+            .map_err(DesiredStateOpenError::Refresh)?;
+        Ok(Self { store, refresh })
+    }
+
+    #[must_use]
+    pub const fn store(&self) -> &StateStore {
+        &self.store
+    }
+
+    #[must_use]
+    pub const fn refresh(&self) -> &DesiredRefresh {
+        &self.refresh
+    }
+
+    /// Keep the pinned reader after the catalog is no longer needed.
+    #[must_use]
+    pub fn into_store(self) -> StateStore {
+        self.store
+    }
+}
+
 /// An unlocked, refreshed desired/materialized-state view bound to one
 /// repository for its full lifetime.
 ///
@@ -175,10 +210,7 @@ pub struct DesiredStateSession<'repo> {
 
 impl<'repo> DesiredStateSession<'repo> {
     pub fn open(layout: &'repo RepositoryLayout) -> Result<Self, DesiredStateOpenError> {
-        let mut store = StateStore::open(layout).map_err(DesiredStateOpenError::Open)?;
-        let refresh = store
-            .refresh_and_pin_desired_state(layout)
-            .map_err(DesiredStateOpenError::Refresh)?;
+        let PinnedDesired { store, refresh } = PinnedDesired::open(layout)?;
         Ok(Self {
             layout,
             store,

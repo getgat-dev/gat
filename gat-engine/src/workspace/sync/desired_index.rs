@@ -147,11 +147,11 @@ mod tests {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
-        let (_, reader, refreshed) =
+        let (_, pinned) =
             crate::repo_snapshot::recover_and_pin_state(&repo, &gat_core::progress::NoopProgress)
                 .unwrap();
         assert_eq!(
-            refreshed.shard_levels(),
+            pinned.refresh().shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
 
@@ -166,7 +166,7 @@ mod tests {
             )
             .unwrap();
 
-        let lock = reader.load_desired_as_lock().unwrap();
+        let lock = pinned.store().load_desired_as_lock().unwrap();
         assert_eq!(lock.entries.len(), 1);
         assert_eq!(lock.entries[0].path, "a.bin");
     }

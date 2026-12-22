@@ -319,7 +319,7 @@ impl StateStore {
     /// releasing the repository lock. Later row reads and the returned
     /// catalog describe the same generation. Use the store only for reads
     /// until it is dropped. A write could fail with `SQLITE_BUSY_SNAPSHOT`.
-    pub fn refresh_and_pin_desired_state(
+    pub(super) fn refresh_and_pin_desired_state(
         &mut self,
         layout: &crate::RepositoryLayout,
     ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
