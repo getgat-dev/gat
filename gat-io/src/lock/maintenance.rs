@@ -18,7 +18,7 @@ pub struct LockMaintenanceState {
 /// The state of the live `gat.lock`.
 #[derive(Debug)]
 pub enum LiveLockState {
-    /// Nothing exists at the live path.
+    /// There is no live lock file or populated shard directory.
     Missing,
     /// A complete lock that loads and validates.
     Valid {
@@ -34,7 +34,7 @@ pub enum LiveLockState {
 pub enum LiveLockInvalidReason {
     /// Observing or loading it failed.
     LoadFailed(LockError),
-    /// A shard directory holding no shard file.
+    /// A shard directory holding no shard file while a reshape needs attention.
     NeitherFileNorShardTree,
 }
 
@@ -142,21 +142,30 @@ pub(super) fn inspect_live(root: &Path) -> Result<LiveLockState> {
 }
 
 fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
-    if !super::persistence::live_lock_present(root)? {
-        return Ok((LiveLockState::Missing, None));
-    }
-    let reason = match super::persistence::read_with_levels(root) {
-        Ok((Some(shard_levels), lock)) => {
-            let state = LiveLockState::Valid {
-                shard_levels,
-                entries: lock.len(),
+    // Discovery rechecks the live path after scanning for pending reshapes.
+    // A preliminary existence check could mistake the gap between renames
+    // for an empty lock if the writer finishes and cleans up its record.
+    let (levels, lock) = match super::persistence::read_with_levels(root) {
+        Ok(read) => read,
+        Err(error) => {
+            if !super::persistence::live_lock_present(root)? {
+                return Ok((LiveLockState::Missing, None));
+            }
+            let reason = match super::persistence::on_disk_shape_at(&root.join("gat.lock")) {
+                Ok(None) => LiveLockInvalidReason::NeitherFileNorShardTree,
+                _ => LiveLockInvalidReason::LoadFailed(error),
             };
-            return Ok((state, Some(lock)));
+            return Ok((LiveLockState::Invalid { reason }, None));
         }
-        Ok((None, _)) => LiveLockInvalidReason::NeitherFileNorShardTree,
-        Err(error) => LiveLockInvalidReason::LoadFailed(error),
     };
-    Ok((LiveLockState::Invalid { reason }, None))
+    let state = match levels {
+        Some(shard_levels) => LiveLockState::Valid {
+            shard_levels,
+            entries: lock.len(),
+        },
+        None => LiveLockState::Missing,
+    };
+    Ok((state, Some(lock)))
 }
 
 pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {
@@ -173,14 +182,14 @@ pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<Valid
     }
     transactions.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Absence means an empty desired set only when no reshape record
-    // needs recovery. Invalid locks and interrupted reshapes stay unknown.
+    // A record may have appeared since discovery. Never expose an empty
+    // desired set alongside an interrupted or malformed transaction.
     if matches!(live, LiveLockState::Missing)
         && transactions
             .iter()
-            .all(|txn| matches!(txn.kind, ReshapeTransactionKind::ScratchOnly))
+            .any(|txn| !matches!(txn.kind, ReshapeTransactionKind::ScratchOnly))
     {
-        lock = Some(ValidatedLock::default());
+        lock = None;
     }
     Ok((LockMaintenanceState { live, transactions }, lock))
 }
