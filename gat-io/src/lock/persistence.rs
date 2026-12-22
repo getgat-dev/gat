@@ -1131,7 +1131,12 @@ pub(crate) fn save_for_shape_with_publication<'lock>(
     let path = root.join("gat.lock");
     let shards = match shape {
         OnDiskShape::Flat => vec![save_file_atomic_with_publication(lock, &path)?],
-        OnDiskShape::Sharded(levels) => save_sharded_with_publication(lock, &path, levels, true)?,
+        OnDiskShape::Sharded(levels) => {
+            if lock.rows().next().is_none() {
+                reshape::cleanup_completed_reshape(root)?;
+            }
+            save_sharded_with_publication(lock, &path, levels, true)?
+        }
     };
     Ok(FullLockEvidence { shards })
 }
@@ -1506,6 +1511,11 @@ pub fn save_sparse_shards(
             }
         }
     }
+    // Even a move can remove the last shard before its replacement lands.
+    // Retire completed records while the live lock still proves completion.
+    if !doomed.is_empty() {
+        reshape::cleanup_completed_reshape(root)?;
+    }
     for file in &doomed {
         shard::remove_file(file)?;
     }
@@ -1541,9 +1551,11 @@ pub fn save_sparse_shards(
 }
 
 /// Remove an emptied lock in either shape, without following links.
-fn remove_empty_lock(path: &Path) -> Result<()> {
-    match no_follow_leaf_kind(path)? {
-        Some(kind) => remove_leaf(path, kind),
+fn remove_empty_lock(root: &Path) -> Result<()> {
+    reshape::cleanup_completed_reshape(root)?;
+    let path = root.join("gat.lock");
+    match no_follow_leaf_kind(&path)? {
+        Some(kind) => remove_leaf(&path, kind),
         None => Ok(()),
     }
 }
@@ -1563,11 +1575,11 @@ pub fn publish_flat_shard(
 ) -> Result<Option<ShardEvidence>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let path = root.join("gat.lock");
     if entries.is_empty() {
-        remove_empty_lock(&path)?;
+        remove_empty_lock(root)?;
         return Ok(None);
     }
+    let path = root.join("gat.lock");
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_flat_shard_publish(entries.len());
     let rendered = render_entries(entries);
@@ -1596,11 +1608,11 @@ pub fn publish_flat_shard_streaming(
 ) -> Result<Option<ShardEvidence>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let path = root.join("gat.lock");
     let Some(first) = next_row()? else {
-        remove_empty_lock(&path)?;
+        remove_empty_lock(root)?;
         return Ok(None);
     };
+    let path = root.join("gat.lock");
     #[cfg(any(test, feature = "test-support"))]
     let mut row_count = 0usize;
     let (tmp, identified) = stream_lock_tmp(&path, Some(LockShardId::flat()), |out| {
