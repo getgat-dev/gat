@@ -105,8 +105,10 @@ pub(crate) fn visit_current_desired_entries(
     mut visit: impl FnMut(LockEntry<'_>),
 ) -> Result<(), crate::RepositoryStateError> {
     let mut store = StateStore::open(repo.layout()).map_err(crate::RepositoryStateError::open)?;
-    crate::workspace::sync::refresh_desired_index(repo, &mut store)
-        .map_err(crate::RepositoryStateError::refresh)?;
+    // Disjoint selection ranges can open separate statements during one listing.
+    store
+        .refresh_and_pin_desired_state(repo.layout())
+        .map_err(|error| crate::RepositoryStateError::refresh(error.into()))?;
     DesiredView::new(&store).visit_entries::<crate::RepositoryStateError>(selection, |entry| {
         visit(entry);
         Ok(())
@@ -116,6 +118,41 @@ pub(crate) fn visit_current_desired_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_entries_keep_one_generation_across_selected_ranges() {
+        use gat_core::globs::GatGlobPattern;
+        use gat_core::lexical_path::{GatPath, GatSubpath};
+        use gat_core::lock::Lock;
+        use gat_core::oid::Oid;
+
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut original = Lock::default();
+        for path in ["a/first", "z/last"] {
+            original.upsert(
+                GatPath::parse_canonical(path).unwrap(),
+                Oid::from_bytes([1; 32]),
+            );
+        }
+        repo.publish_lock_fixture(&original).unwrap();
+        let selection = Selection::from_scope_patterns(
+            GatSubpath::Root,
+            ["a/**", "z/**"]
+                .map(|pattern| GatGlobPattern::parse(pattern).unwrap())
+                .into(),
+            vec![],
+        );
+        let mut seen = Vec::new();
+        repo.visit_current_desired_entries(&selection, |row| {
+            seen.push(row.into_owned());
+            if seen.len() == 1 {
+                repo.publish_lock_fixture(&Lock::default()).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, original.entries);
+    }
 
     /// [`DesiredView::visit_entries`] must
     /// observe the same rows a direct [`StateStore::with_desired_rows`]
