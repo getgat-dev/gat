@@ -993,9 +993,9 @@ pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Re
 
 impl StateStore {
     /// Walk desired paths in lexical order, seeking past skipped subtrees.
-    /// One read transaction keeps every seek on a coherent snapshot.
+    /// Reuse a pinned snapshot or open one read transaction for the whole walk.
     /// The callback must not write through this store or open another transaction.
-    /// Callback failures stop the walk and release the snapshot.
+    /// Callback failures stop the walk and release only a snapshot it opened.
     pub fn walk_desired_paths<E>(
         &self,
         mut visit: impl FnMut(GatPathRef<'_>) -> std::result::Result<DesiredWalk, E>,
@@ -1003,22 +1003,17 @@ impl StateStore {
     where
         E: From<StateStoreError>,
     {
-        let snapshot = self
-            .conn
-            .unchecked_transaction()
-            .state_context("opening desired-path walk snapshot")
-            .map_err(E::from)?;
+        let snapshot = self.read_snapshot()?;
         {
-            let mut statement = snapshot
+            let mut statement = self
+                .conn
                 .prepare_cached(DESIRED_PATHS_FROM)
-                .state_context("preparing desired-path walk")
-                .map_err(E::from)?;
+                .state_context("preparing desired-path walk")?;
             let mut lower = String::new();
             'seek: loop {
                 let mut rows = statement
                     .query([lower.as_str()])
-                    .state_context("seeking in desired-path walk")
-                    .map_err(E::from)?;
+                    .state_context("seeking in desired-path walk")?;
                 while let Some(row) = rows.next().state_context("reading desired path")? {
                     let raw = super::text_column(row, 0).state_context("reading desired path")?;
                     let path = super::decode_path_ref(raw, "desired-state row")?;
@@ -1030,10 +1025,12 @@ impl StateStore {
                 break;
             }
         }
-        snapshot
-            .commit()
-            .state_context("closing desired-path walk snapshot")
-            .map_err(E::from)
+        if let Some(snapshot) = snapshot {
+            snapshot
+                .commit()
+                .state_context("closing desired-path walk snapshot")?;
+        }
+        Ok(())
     }
 
     /// The cursor-oriented core of desired-state reads: run `f` against a
@@ -1406,6 +1403,20 @@ mod tests {
             }
             assert_eq!(visited, paths);
         }
+    }
+
+    #[test]
+    fn walk_reuses_and_preserves_a_pinned_snapshot_across_seeks() {
+        let (tmp, reader) = store_with(&["a/one", "a/two", "z"]);
+        reader.pin_snapshot().unwrap();
+        let mut writer = StateStore::open(&Repo::at(tmp.path().to_path_buf())).unwrap();
+        writer
+            .upsert_desired_for_test(&[entry("b", 4)], LockShardLevels::FLAT)
+            .unwrap();
+
+        assert_eq!(walk_skipping(&reader, &["a"]), ["a/one", "z"]);
+        reader.release_snapshot().unwrap();
+        assert_eq!(walk_skipping(&reader, &["a"]), ["a/one", "b", "z"]);
     }
 
     #[test]
