@@ -690,7 +690,7 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
 
 fn resident_files(files: Vec<DecodedShard>) -> Vec<ResidentShard> {
     files
-        .into_iter()
+        .into_par_iter()
         .map(|file| ResidentShard::from_decoded(file, ()))
         .collect()
 }
