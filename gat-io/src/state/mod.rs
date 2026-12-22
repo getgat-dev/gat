@@ -455,8 +455,8 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
 struct ShardRowDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
 
 impl ShardRowDecoder {
-    /// Both ordered comparisons and touched-shard publication select
-    /// the shard ID, canonical path and desired object ID, in that order.
+    /// Touched-shard publication selects the shard ID, canonical path
+    /// and desired object ID, in that order.
     fn decode<'a>(&mut self, row: &'a rusqlite::Row<'_>) -> Result<(LockShardId, EntryRef<'a>)> {
         let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
         let path = text_column(row, 1).state_context("reading desired-state row")?;
@@ -701,38 +701,16 @@ impl StateStore {
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
     /// connection can write again.
-    pub(crate) fn release_snapshot(&self) -> Result<()> {
+    fn release_snapshot(&self) -> Result<()> {
         self.conn
             .execute_batch("ROLLBACK")
             .state_context("releasing desired-state snapshot")
     }
 
-    /// Begin a deferred read transaction on this connection and
-    /// immediately touch the `state` table, pinning the WAL snapshot this
-    /// connection sees to exactly the commit that existed at the moment
-    /// this call returns -- every later read through `self` (including
-    /// [`Self::desired_rows`]/[`Self::with_desired_rows`] called much
-    /// later) observes that same generation, never a newer one a
-    /// concurrent mount mutation commits afterward.
-    ///
-    /// A plain (non-transactional) connection has no snapshot at all --
-    /// each individual `SELECT` sees whatever is newest at the moment it
-    /// runs, so a `store` captured alongside an older `config` could still
-    /// read newer desired rows if a mount mutation committed in between
-    /// capture and read. Pinning here, while the caller still holds the
-    /// `RepoLock` that guarantees no mutation is concurrently committing
-    /// (the engine's coherent snapshot acquisition barrier does this),
-    /// makes `config` and every later read from this store provably the
-    /// same repository generation for the rest of this store's lifetime.
-    ///
-    /// Once pinned, `self` must only be used for reads: a write would try
-    /// to upgrade this held read transaction, and `SQLite` fails such a
-    /// write with `SQLITE_BUSY_SNAPSHOT` as soon as any concurrent commit
-    /// has landed since the snapshot was taken. Dropping `self` without an
-    /// explicit `COMMIT`/`ROLLBACK` is safe -- `SQLite` implicitly rolls the
-    /// open (read-only, so no-op) transaction back when the connection
-    /// closes.
-    pub fn pin_snapshot(&self) -> Result<()> {
+    /// Read once under the repository lock to pin this connection to the
+    /// just-refreshed generation. A deferred transaction alone still lets
+    /// a later writer commit before the first read establishes the snapshot.
+    fn pin_snapshot(&self) -> Result<()> {
         self.conn
             .execute_batch("BEGIN DEFERRED")
             .state_context("beginning a pinned desired-state snapshot")?;
@@ -930,6 +908,19 @@ mod tests {
 
     fn git_repo() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn shard_decoder_revalidates_a_changed_spelling() {
+        let mut decoder = ShardRowDecoder::default();
+        let valid = "gat.lock/aa.tsv";
+        let id = LockShardId::parse_canonical(valid).unwrap();
+        assert_eq!(decoder.decode_id(valid).unwrap(), id);
+        assert_eq!(decoder.decode_id(valid).unwrap(), id);
+        assert!(matches!(
+            decoder.decode_id("gat.lock/az.tsv"),
+            Err(StateStoreError::InvalidRow { .. })
+        ));
     }
 
     #[test]

@@ -272,10 +272,10 @@ mod contract_tests {
         let established = crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
         let refreshed = crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.desired_identity,
+            refreshed.identity(),
             repo.current_desired_revision().unwrap().identity()
         );
-        assert_eq!(established.desired_identity, refreshed.desired_identity);
+        assert_eq!(established.identity(), refreshed.identity());
 
         repo.publish_lock_fixture(&Lock {
             entries: vec![entry("a.bin", 1), entry("b.bin", 2)],
@@ -283,8 +283,8 @@ mod contract_tests {
         .unwrap();
         let changed = crate::workspace::sync::refresh_desired_index(&repo, &mut store).unwrap();
         let changed_revision = repo.current_desired_revision().unwrap();
-        assert_eq!(changed.desired_identity, changed_revision.identity());
-        assert_ne!(changed.desired_identity, refreshed.desired_identity);
+        assert_eq!(changed.identity(), changed_revision.identity());
+        assert_ne!(changed.identity(), refreshed.identity());
 
         drop(store);
         let database_path = tmp.path().join(".gat/state/state.sqlite3");

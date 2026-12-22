@@ -15,7 +15,7 @@
 //!   before a transfer. Only `execute` changes files and their recorded OIDs.
 //! - `desired_index` keeps the `SQLite` mirror of `gat.lock` current.
 
-pub(crate) mod desired_index;
+mod desired_index;
 mod error;
 mod execute;
 mod follow_up;
@@ -25,6 +25,7 @@ pub(crate) mod plan;
 mod test_fixtures;
 
 use crate::gitignore;
+#[cfg(test)]
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
@@ -33,8 +34,7 @@ use gat_core::progress::ProgressActivity;
 use gat_core::progress::ProgressHandle;
 use gat_io::LockStore;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use desired_index::RefreshResult;
+pub use desired_index::refresh as refresh_desired_index;
 pub(crate) use error::Result;
 pub use error::{
     CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncError, SyncErrorKind,
@@ -43,20 +43,6 @@ pub use error::{
 pub use pass::{SyncPass, SyncTransfers};
 
 use gat_io::StateStore;
-
-/// Refresh the desired-state mirror from the checked-out `gat.lock`.
-///
-/// # Errors
-///
-/// Fails when the repository lock cannot be acquired, `gat.lock` is
-/// unreadable or invalid, or the state database fails.
-#[doc(hidden)]
-pub fn refresh_desired_index(
-    repo: &Repo,
-    store: &mut StateStore,
-) -> Result<desired_index::RefreshResult> {
-    desired_index::refresh(repo, store)
-}
 
 /// How hard `plan` checks a working-tree file against the materialized
 /// state before deciding to replace/remove it.
@@ -765,9 +751,9 @@ fn open_revalidated_store(
     set_phase(progress, ProgressActivity::LoadingMaterializedState);
     let mut store = StateStore::open(repo.layout())?;
     set_phase(progress, ProgressActivity::LoadingTrackedState);
-    let refreshed = desired_index::refresh(repo, &mut store)?;
+    let identity = refresh_desired_index(repo, &mut store)?.identity();
     guard
-        .require_desired_identity(refreshed.desired_identity)
+        .require_desired_identity(identity)
         .map_err(crate::repository_state::DesiredRevisionError::from)?;
     Ok(store)
 }

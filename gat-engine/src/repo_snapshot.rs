@@ -23,7 +23,7 @@ use crate::repository_access::{
     classify_io,
 };
 use crate::snapshot::Snapshot;
-use crate::workspace::sync::{SyncError, refresh_desired_index};
+use crate::workspace::sync::SyncError;
 
 use crate::repository_access::classify_state;
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
@@ -413,7 +413,7 @@ pub(crate) fn recover_and_open_coherent_snapshot(
 ) -> Result<(Snapshot, StateStore)> {
     let (config, store, refreshed) = recover_and_pin_state(repo, progress)?;
     let desired_revision =
-        crate::repository_state::DesiredRevision::from_identity(refreshed.desired_identity);
+        crate::repository_state::DesiredRevision::from_identity(refreshed.identity());
     let snapshot = repo.snapshot(config, desired_revision)?;
     Ok((snapshot, store))
 }
@@ -422,11 +422,7 @@ pub(crate) fn recover_and_open_coherent_snapshot(
 pub(crate) fn recover_and_pin_state(
     repo: &Repo,
     progress: &dyn ProgressReporter,
-) -> Result<(
-    gat_core::config::Config,
-    StateStore,
-    crate::workspace::sync::desired_index::RefreshResult,
-)> {
+) -> Result<(gat_core::config::Config, StateStore, gat_io::DesiredRefresh)> {
     let (_guard, config) = lock_and_load_config(repo, progress)?;
     // The refresh returns the exact identity of the generation it
     // materialized, so no second canonical observation is needed.
@@ -435,12 +431,11 @@ pub(crate) fn recover_and_pin_state(
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
         |_| -> Result<_> {
             let mut store = StateStore::open(repo.layout())?;
-            let refreshed = refresh_desired_index(repo, &mut store)?;
-            // Pin the store's SQLite snapshot before releasing `_guard`, so
-            // `config` and every later read through `store` describe the same
-            // repository generation even if a mount mutation commits as soon
-            // as the lock is released.
-            store.pin_snapshot()?;
+            // Pin before releasing the config guard so every subsequent
+            // read observes the same repository generation.
+            let refreshed = store
+                .refresh_and_pin_desired_state(repo.layout())
+                .map_err(SyncError::from)?;
             Ok((store, refreshed))
         },
     )?;
@@ -598,7 +593,7 @@ mod tests {
             0,
             "recover_and_open_coherent_snapshot must never call the full canonical \
              current_desired_revision() observation -- it should build its \
-             DesiredRevision directly from desired_index::refresh()'s own result"
+             DesiredRevision directly from the pinned refresh"
         );
         drop(tmp);
     }

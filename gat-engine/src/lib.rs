@@ -376,8 +376,8 @@ pub mod test_support {
         reset_transfer_in_flight_high_water, transfer_admissions, transfer_in_flight_high_water,
     };
     pub use crate::workspace::sync::plan::test_support::merge_buffer_high_water;
+    pub use crate::workspace::sync::refresh_desired_index;
     pub use crate::workspace::sync::test_support::{dirty_rows_high_water, do_rematerialize_calls};
-    pub use crate::workspace::sync::{RefreshResult, refresh_desired_index};
 
     pub const LARGE_FILE_INGEST_THRESHOLD: u64 =
         crate::repository_mutation::LARGE_FILE_INGEST_THRESHOLD;

@@ -9,8 +9,7 @@
 //! [`gat_io::StateStore::refresh_desired_state`].
 
 use crate::repository::Repository as Repo;
-use gat_core::lock::CanonicalDesiredIdentity;
-use gat_io::StateStore;
+use gat_io::{DesiredRefresh, StateStore};
 
 use super::Result;
 
@@ -27,22 +26,8 @@ use super::Result;
 ///
 /// Fails when the lock cannot be acquired, `gat.lock` is unreadable or
 /// invalid (including a pending reshape), or the state database fails.
-pub(crate) fn refresh(repo: &Repo, store: &mut StateStore) -> Result<RefreshResult> {
-    let refreshed = store.refresh_desired_state(repo.layout())?;
-    Ok(RefreshResult {
-        desired_identity: refreshed.identity(),
-        shard_levels: refreshed.shard_levels(),
-    })
-}
-
-/// What one refresh mirrored. Callers that must prove they mutate exactly the
-/// revision they observed (see `crate::mutation::MutationGuard`) compare
-/// `desired_identity` with the identity captured when their operation started
-/// instead of deriving it a second way.
-#[derive(Debug)]
-pub struct RefreshResult {
-    pub desired_identity: CanonicalDesiredIdentity,
-    pub(crate) shard_levels: gat_core::lock::LockShardLevels,
+pub fn refresh(repo: &Repo, store: &mut StateStore) -> Result<DesiredRefresh> {
+    Ok(store.refresh_desired_state(repo.layout())?)
 }
 
 #[cfg(test)]
@@ -69,7 +54,7 @@ mod tests {
         repo: &Repo,
         store: &mut StateStore,
         threads: usize,
-    ) -> Result<RefreshResult> {
+    ) -> Result<DesiredRefresh> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -152,7 +137,7 @@ mod tests {
         assert_eq!(lock.entries.len(), 1);
         assert_eq!(lock.entries[0].path, "a.bin");
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
     }
@@ -166,7 +151,7 @@ mod tests {
             crate::repo_snapshot::recover_and_pin_state(&repo, &gat_core::progress::NoopProgress)
                 .unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
 
@@ -195,13 +180,13 @@ mod tests {
 
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
         let ids_before = store.all_shard_ids().unwrap();
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
         let ids_after = store.all_shard_ids().unwrap();
@@ -233,7 +218,7 @@ mod tests {
         let mut store = StateStore::open(repo.layout()).unwrap();
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::new(2).unwrap()
         );
 
