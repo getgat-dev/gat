@@ -71,10 +71,10 @@ fn refreshed_store(repo: &Repo, root: &Path) -> gat_io::StateStore {
     store
 }
 
-fn staged_lock(root: &Path) -> Lock {
+fn staged_lock(root: &Path) -> gat_io::ValidatedLock {
     gat_io::LockSnapshot::staged(&layout(root))
         .expect("staged lock snapshot")
-        .to_lock()
+        .read_lock()
         .expect("valid staged lock")
 }
 
@@ -637,12 +637,13 @@ fn add_records_the_lock_entry_and_gitignore_rule_for_a_file() {
     assert!(gitignore.contains("big.bin"));
     commit_all(tmp.path(), "add big.bin");
 
-    let files: Vec<String> = staged_lock(tmp.path())
-        .entries
-        .into_iter()
-        .map(|e| e.path.to_string())
-        .collect();
-    assert_eq!(files, vec!["big.bin".to_string()]);
+    let staged = staged_lock(tmp.path());
+    assert!(
+        staged
+            .ordered_entries(None)
+            .map(|e| e.path.as_str())
+            .eq(["big.bin"])
+    );
 }
 
 /// `add` must still succeed and correctly record the entry even when
@@ -1426,11 +1427,9 @@ fn add_directory_writes_one_entry_per_file() {
     add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add data");
 
-    let lock = staged_lock(tmp.path());
-    assert_eq!(lock.entries.len(), 2);
-    let mut paths: Vec<&str> = lock.entries.iter().map(|e| e.path.as_str()).collect();
-    paths.sort_unstable();
-    assert_eq!(paths, vec!["data/a.bin", "data/b.bin"]);
+    let staged = staged_lock(tmp.path());
+    let paths = staged.ordered_entries(None).map(|row| row.path.as_str());
+    assert!(paths.eq(["data/a.bin", "data/b.bin"]));
 }
 
 #[test]

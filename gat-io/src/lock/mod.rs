@@ -53,13 +53,13 @@ pub use persistence::simulate_crash_after_first_rename;
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub(crate) use persistence::{
-    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, ResidentShard, merged_paths,
+    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, decode_shard, merged_paths,
     merged_rows,
 };
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
+pub(crate) use validated::DecodedShard;
 pub use validated::ValidatedLock;
-pub(crate) use validated::merged_entries;
 
 /// The lock-persistence façade: a stateless, zero-sized type whose
 /// associated functions are the only entry points callers outside this

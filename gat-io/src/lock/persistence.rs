@@ -6,8 +6,8 @@
 //! read from and written to disk.
 
 use super::{
-    Entry, EntryRef, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
-    PersistenceError, ValidatedLock,
+    DecodedShard, Entry, EntryRef, Lock, LockDomainError, LockError, LockShardId, LockShardLevels,
+    OnDiskKind, PersistenceError, ValidatedLock,
 };
 use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::{OrderedEntries, ValidatedLockFile};
@@ -651,7 +651,7 @@ impl PathBounds {
 }
 
 /// Own coherent input until validation and consumption have both completed.
-pub(crate) struct ResidentShard<E = ()> {
+struct ResidentShard<E = ()> {
     id: LockShardId,
     view: ValidatedLockFile<'static>,
     evidence: E,
@@ -690,11 +690,24 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
 
 impl ValidatedLock {
     /// Complete Git and filesystem snapshots share the same cross-shard checks.
-    pub(crate) fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
+    fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
         certify_shards(&mut shards)?;
+        debug_assert!(shards.is_sorted_by_key(|s| s.id));
         Ok(Self {
-            files: shards.into_iter().map(|shard| shard.view).collect(),
+            files: shards
+                .into_iter()
+                .map(|shard| (shard.id, shard.view))
+                .collect(),
         })
+    }
+
+    pub(crate) fn from_files(files: Vec<DecodedShard>) -> Result<Self> {
+        Self::from_shards(
+            files
+                .into_iter()
+                .map(|file| ResidentShard::from_decoded(file, ()))
+                .collect(),
+        )
     }
 }
 
@@ -735,32 +748,39 @@ fn decode_resident_shard<E>(
 }
 
 impl<E> ResidentShard<E> {
-    pub(crate) fn parse(
-        id: LockShardId,
-        text: String,
-        evidence: E,
-    ) -> gat_core::lock::Result<Self> {
-        // Keep a single flat input directly. Release each encoded shard
-        // before combining files so the full input never has to coexist.
+    fn parse(id: LockShardId, text: String, evidence: E) -> gat_core::lock::Result<Self> {
+        Ok(Self::from_decoded(decode_shard(id, text)?, evidence))
+    }
+
+    fn from_decoded((id, view): DecodedShard, evidence: E) -> Self {
         let mut bounds = PathBounds::EMPTY;
-        let (view, placement_error) = if id.is_flat() {
-            (ValidatedLockFile::from_owned(text)?, None)
+        let placement_error = if id.is_flat() {
+            None
         } else {
-            let view = ValidatedLockFile::parse_compact(&text)?;
-            let error = view.rows().find_map(|(path, _)| {
+            view.rows().find_map(|(path, _)| {
                 bounds.observe(path.as_str());
                 id.validate_path(path).err()
-            });
-            (view, error)
+            })
         };
-        Ok(Self {
+        Self {
             id,
             view,
             evidence,
             placement_error: placement_error.map(Box::new),
             bounds,
-        })
+        }
     }
+}
+
+/// Keep a single flat input directly. Release each encoded shard before
+/// combining files so the full input never has to coexist.
+pub(crate) fn decode_shard(id: LockShardId, text: String) -> gat_core::lock::Result<DecodedShard> {
+    let view = if id.is_flat() {
+        ValidatedLockFile::from_owned(text)?
+    } else {
+        ValidatedLockFile::parse_compact(&text)?
+    };
+    Ok((id, view))
 }
 
 /// Merge sorted shard rows, keeping one pending head per nonempty shard.

@@ -181,6 +181,12 @@ Flat versus sharded layout, valid shard depth, and accepted line-ending differen
 do not affect equivalence. Semantic comparisons SHOULD compare maps rather than raw
 bytes; [gat diff](/commands/diff) provides this comparison.
 
+For a change-only comparison of two immutable revisions, Gat can skip
+byte-identical shards at the same IDs when every differing shard has the same
+decoded paths in both revisions. This proves that the edit introduces no
+new path conflicts. It does not certify either full lock. An existing conflict
+involving a skipped shard can go undetected.
+
 ## Three-way merge
 
 Merge independently for each path in the union of ancestor, ours, and theirs.

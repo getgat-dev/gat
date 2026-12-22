@@ -43,7 +43,7 @@ pub(super) fn invalid_lock_snapshot_diagnostic(label: &str) -> Diagnostic {
         "A persisted gat.lock is not valid",
     )
     .with_subject(UserLine::identifier(label))
-    .with_hint("This revision's gat.lock was written by an incompatible tool or is corrupt.")
+    .with_hint("Check the selected lock for corruption or incompatible formatting.")
 }
 
 impl From<HistoryError> for Failure {

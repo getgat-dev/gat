@@ -189,7 +189,7 @@ mod tests {
         std::fs::remove_file(&object).unwrap();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
         let snapshot = gat_io::LockSnapshot::at_rev(&layout, &SENTINEL.into()).unwrap();
-        let error: CompareError = snapshot.to_lock().unwrap_err().into();
+        let error: CompareError = snapshot.read_lock().unwrap_err().into();
         assert_eq!(error.kind(), &CompareErrorKind::GitObject);
         let failure = Failure::from(error);
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
@@ -200,11 +200,11 @@ mod tests {
         crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
 
-    /// A committed `gat.lock` that is not a valid lock names the snapshot,
+    /// An invalid staged or committed lock names the snapshot,
     /// while the validator's explanation, which quotes the offending path,
     /// stays technical.
     #[test]
-    fn invalid_committed_lock_names_the_snapshot_and_hides_its_content() {
+    fn invalid_git_lock_names_the_snapshot_and_hides_its_content() {
         const SENTINEL: &str = "SENTINEL-compare-invalid-path";
         let tmp = tempfile::tempdir().unwrap();
         let unsorted = format!(
@@ -215,21 +215,31 @@ mod tests {
         );
         repository_with_committed_lock(tmp.path(), unsorted.as_bytes());
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
-        let snapshot = gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap();
-        let error: CompareError = snapshot.to_lock().unwrap_err().into();
-        assert!(
-            matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
-            "{:?}",
-            error.kind()
-        );
-        let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
-        assert_eq!(
-            failure.diagnostic().summary(),
-            "A persisted gat.lock is not valid"
-        );
-        assert_eq!(failure.diagnostic().subject(), Some("gat.lock at `HEAD`"));
-        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        for (snapshot, label) in [
+            (
+                gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap(),
+                "gat.lock at `HEAD`",
+            ),
+            (
+                gat_io::LockSnapshot::staged(&layout).unwrap(),
+                "staged gat.lock",
+            ),
+        ] {
+            let error: CompareError = snapshot.read_lock().unwrap_err().into();
+            assert!(
+                matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
+                "{:?}",
+                error.kind()
+            );
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "A persisted gat.lock is not valid"
+            );
+            assert_eq!(failure.diagnostic().subject(), Some(label));
+            crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
     }
 
     #[test]

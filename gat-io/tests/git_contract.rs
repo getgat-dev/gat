@@ -357,13 +357,12 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
             .lock_snapshot_at(&GitRevisionSpec::from("HEAD"))
             .unwrap(),
     ] {
-        snapshot
-            .with_ordered_rows(&gat_core::selection::Selection::root(), |rows| {
-                assert_eq!(rows.next(), Some(lock.entries[0].as_borrowed()));
-                assert!(rows.next().is_none());
-                Ok::<_, gat_io::LockSnapshotError>(())
-            })
-            .unwrap();
+        let loaded = snapshot.read_lock().unwrap();
+        assert!(
+            loaded
+                .ordered_entries(None)
+                .eq(lock.entries.iter().map(|e| e.as_borrowed()))
+        );
     }
     let expected = test_support_git::GitCommand::new(temp.path(), &["rev-parse", "HEAD"]).run();
     let expected =
@@ -375,11 +374,9 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
 }
 
 #[test]
-fn staged_and_committed_shards_reject_misplaced_rows_before_selection() {
-    use gat_core::lexical_path::GatSubpath;
-    use gat_core::lock::{LockDomainError, LockError, LockShardId, ShardContentIdentity};
-    use gat_core::selection::Selection;
-    use gat_io::{LockSnapshotError, LockSnapshotErrorKind};
+fn staged_and_committed_shards_retain_the_misplaced_row_error() {
+    use gat_core::lock::{LockDomainError, LockShardId};
+    use gat_io::{LockError, LockSnapshotErrorKind};
     use std::error::Error as _;
 
     let temp = repository();
@@ -399,28 +396,17 @@ fn staged_and_committed_shards_reject_misplaced_rows_before_selection() {
     test_support_git::commit_all(temp.path(), "misplaced row");
 
     let reader = GitReader::open(&layout(temp.path())).unwrap();
-    let selection = Selection::from_scope_patterns(GatSubpath::Path(selected), vec![], vec![]);
     for snapshot in [
         reader.staged_lock_snapshot().unwrap(),
         reader.lock_snapshot_at(&"HEAD".into()).unwrap(),
     ] {
-        let shard = &snapshot.shards()[0];
-        let filtered = snapshot.with_ordered_rows::<(), LockSnapshotError>(&selection, |_| {
-            panic!("a misplaced row outside the selection must invalidate the shard")
-        });
-        let changed = snapshot.visit_changed_shard::<LockSnapshotError>(
-            shard,
-            Some(ShardContentIdentity::hash(b"different")),
-            |_| panic!("a changed blob must pass placement validation"),
-        );
-        for error in [filtered.unwrap_err(), changed.unwrap_err()] {
-            assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
-            assert!(matches!(
-                error.source().and_then(|source| source.downcast_ref::<LockError>()),
-                Some(LockError::Domain(LockDomainError::MisplacedShardRow { path, .. }))
-                    if path == "z.bin"
-            ));
-        }
+        let error = snapshot.read_lock().unwrap_err();
+        assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+        assert!(matches!(
+            error.source().and_then(|source| source.downcast_ref::<LockError>()),
+            Some(LockError::Domain(LockDomainError::MisplacedShardRow { path, .. }))
+                if path == "z.bin"
+        ));
     }
 }
 
