@@ -197,6 +197,34 @@ pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result
     Ok(())
 }
 
+/// Check the global order of decoded lock entries arriving in fallible
+/// batches. Retain just the previous name and its possible parent lengths.
+///
+/// # Errors
+///
+/// Propagates batch failures and rejects duplicates, out-of-order names,
+/// and file/directory conflicts, including across batch boundaries.
+pub fn validate_entry_windows<E>(
+    windows: impl Iterator<Item = std::result::Result<Vec<Entry>, E>>,
+) -> std::result::Result<(), E>
+where
+    E: From<super::LockError>,
+{
+    let mut order = PathOrder::default();
+    let mut previous = None::<crate::lexical_path::GatPath>;
+    let mut row = 0;
+    for window in windows {
+        for entry in window? {
+            row += 1;
+            if let Some(previous) = &previous {
+                order.check_next(previous.as_str(), entry.path.as_str(), Some(row))?;
+            }
+            previous = Some(entry.path);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct PathOrder {
     // Every candidate is a prefix of the previous path. Its byte length

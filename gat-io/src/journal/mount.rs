@@ -164,6 +164,8 @@ struct DecodedMountTxnRecord {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountJournalError {
+    #[error("staged mount rows do not form a valid lock")]
+    InvalidRows(#[from] gat_core::lock::LockError),
     #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
     Io {
         operation: &'static str,
@@ -310,9 +312,9 @@ impl MountJournal {
         };
         if record.phase == MountTxnPhase::Publish {
             self.validate_staged_files(record.change.row_windows())?;
-            for window in self.validated_staged_windows(&record) {
-                window?;
-            }
+            gat_core::lock::validated::validate_entry_windows(
+                self.validated_staged_windows(&record),
+            )?;
         }
         Ok(Some(record))
     }
@@ -909,6 +911,36 @@ mod tests {
             ["data/file-0", "data/file-1", "data/file-2"]
                 .map(|path| GatPath::from_canonical_string(path.to_string()).unwrap())
         );
+    }
+
+    #[test]
+    fn journal_read_rejects_conflicts_across_staged_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        journal.reset_staged_rows().unwrap();
+        let mut transaction = record();
+        transaction.change = MountTxnChange::Add {
+            target: GatPath::parse_canonical("data").unwrap(),
+            row_windows: 3,
+        };
+        journal.write(&transaction).unwrap();
+        for last in ["data/file.bin", "data/a", "data/file/child"] {
+            for (window, path) in ["data/file", "data/file.bin", last].into_iter().enumerate() {
+                journal
+                    .write_staged_window(
+                        window,
+                        &[StagedRow {
+                            path: GatPath::parse_canonical(path).unwrap(),
+                            oid: Oid::from_bytes([7; 32]),
+                        }],
+                    )
+                    .unwrap();
+            }
+            assert!(
+                matches!(journal.read(), Err(MountJournalError::InvalidRows(_))),
+                "{last}"
+            );
+        }
     }
 
     #[test]

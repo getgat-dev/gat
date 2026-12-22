@@ -11,6 +11,11 @@ impl From<MountWorkflowError> for Failure {
 
 pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic {
     match kind {
+        MountRecoveryFailureKind::Conflict => Diagnostic::new(
+            ErrorCode::Conflict,
+            "Repository changes conflict with a pending mount",
+        )
+        .with_hint("Preserve the mount journal and staged data. Restore the configuration and lock from before the interruption and retry."),
         MountRecoveryFailureKind::InterruptedTransaction => Diagnostic::new(
             ErrorCode::RepairRequired,
             "Could not read the pending mount transaction journal",

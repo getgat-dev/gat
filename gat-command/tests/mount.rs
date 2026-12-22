@@ -668,6 +668,112 @@ fn mount_reads_configuration_and_rows_from_the_resolved_commit() {
 }
 
 #[test]
+fn mount_recovery_preserves_conflicting_checkouts_and_accepts_replayed_rows() {
+    let source = source_repo(&[("a.bin", 'a'), ("b.bin", 'b')]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    {
+        let _fault = gat_core::fault::armed("add.journaled");
+        let request = add_request(source.path(), Some("root/vendor"), ConfigScope::Project);
+        assert!(mount(&repo, request, &NoopProgress).is_err());
+    }
+    let journal = destination.path().join(".gat/mount-transaction.json");
+    let lock = destination.path().join("gat.lock");
+    for path in ["root", "root/vendor/file", "root/vendor/b.bin"] {
+        let checkout = Lock {
+            entries: vec![Entry {
+                path: gp(path),
+                oid: Oid::from_bytes([7; 32]),
+            }],
+        }
+        .to_string();
+        std::fs::write(&lock, &checkout).unwrap();
+        assert!(matches!(
+            repo.mounts().recover_pending(&NoopProgress),
+            Err(gat_engine::MountWorkflowError::RecoveryConflict)
+        ));
+        assert!(journal.exists());
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), checkout);
+        assert!(
+            repo.load_project_config()
+                .unwrap()
+                .mounts
+                .by_name
+                .is_empty()
+        );
+    }
+    // A previous attempt can have published only some of the shards.
+    publish_lock(&repo, &[("root/vendor/b.bin", 'b')]);
+    repo.mounts().recover_pending(&NoopProgress).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(
+        desired_paths(&repo),
+        [gp("root/vendor/a.bin"), gp("root/vendor/b.bin")]
+    );
+}
+
+fn interrupted_retarget(fault: &'static str) -> (tempfile::TempDir, Repository) {
+    let source = source_repo(&[("a.bin", 'a')]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    mount(
+        &repo,
+        add_request(source.path(), Some("old"), ConfigScope::Project),
+        &NoopProgress,
+    )
+    .unwrap();
+    let _fault = gat_core::fault::armed(fault);
+    let request = MountRequest::Update(update_fields(Some("root/vendor")));
+    assert!(mount(&repo, request, &NoopProgress).is_err());
+    (destination, repo)
+}
+
+#[test]
+fn recovery_checks_the_new_target_before_removing_the_old_mount() {
+    let (destination, repo) = interrupted_retarget("update.journaled");
+    let config = repo.load_project_config().unwrap();
+    publish_lock(&repo, &[("old/a.bin", 'a'), ("root", 'b')]);
+    let lock = destination.path().join("gat.lock");
+    let before = std::fs::read(&lock).unwrap();
+    assert!(matches!(
+        repo.mounts().recover_pending(&NoopProgress),
+        Err(gat_engine::MountWorkflowError::RecoveryConflict)
+    ));
+    assert_eq!(std::fs::read(&lock).unwrap(), before);
+    assert_eq!(repo.load_project_config().unwrap(), config);
+
+    publish_lock(&repo, &[("old/a.bin", 'a')]);
+    repo.mounts().recover_pending(&NoopProgress).unwrap();
+    assert_eq!(desired_paths(&repo), [gp("root/vendor/a.bin")]);
+}
+
+#[test]
+fn recovery_leaves_a_different_checkout_and_its_files_untouched() {
+    let (destination, repo) = interrupted_retarget("update.journaled");
+    repo.write_config_fixture(&Default::default()).unwrap();
+    publish_lock(&repo, &[("old/user.bin", 'b')]);
+    let lock = destination.path().join("gat.lock");
+    let before = std::fs::read(&lock).unwrap();
+    assert!(matches!(
+        repo.mounts().recover_pending(&NoopProgress),
+        Err(gat_engine::MountWorkflowError::RecoveryConflict)
+    ));
+    assert_eq!(std::fs::read(&lock).unwrap(), before);
+    assert_eq!(repo.load_project_config().unwrap(), Default::default());
+}
+
+#[test]
+fn recovery_does_not_repeat_deletion_after_publishing_the_new_target() {
+    let (_destination, repo) = interrupted_retarget("update.config_published");
+    publish_lock(&repo, &[("old/user.bin", 'b')]);
+    repo.mounts().recover_pending(&NoopProgress).unwrap();
+    assert_eq!(
+        desired_paths(&repo),
+        [gp("old/user.bin"), gp("root/vendor/a.bin")]
+    );
+}
+
+#[test]
 fn default_mount_ignores_uncommitted_source_edits() {
     let source = source_repo(&[("committed.bin", 'a')]);
     std::fs::write(source.path().join("gat.yaml"), "invalid: [").unwrap();

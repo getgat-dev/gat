@@ -32,6 +32,7 @@ use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFail
 /// Semantic mount-recovery stage at which acquisition failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountRecoveryFailureKind {
+    Conflict,
     InterruptedTransaction,
     RepositoryState,
     Persistence,
@@ -207,6 +208,7 @@ impl MountWorkflowError {
     #[must_use]
     pub const fn recovery_failure_kind(&self) -> MountRecoveryFailureKind {
         match self {
+            Self::RecoveryConflict => MountRecoveryFailureKind::Conflict,
             Self::ReadJournal { .. } => MountRecoveryFailureKind::InterruptedTransaction,
             Self::StageRows { .. } | Self::WriteJournal { .. } | Self::Cleanup { .. } => {
                 MountRecoveryFailureKind::Persistence
