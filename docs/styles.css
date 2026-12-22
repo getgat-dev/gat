@@ -3,9 +3,26 @@
   margin: auto !important;
 }
 
+/* Mintlify can stream a row in chunks. Paint the header and homepage panels
+   once their contents are in the HTML, without waiting for JavaScript. */
+body:not(:has(#content-area)) #navbar.is-custom,
+.gat-home-install:not(:has(.gat-home-install-command > span)),
+.gat-home-switch:not(:has(.gat-home-art)) {
+  visibility: hidden;
+}
+
+/* Reserve space for the logo while the image downloads. */
+#navbar.is-custom .nav-logo {
+  aspect-ratio: 200 / 80;
+}
+
+#navbar.is-custom nav {
+  font-family: system-ui, sans-serif;
+}
+
 /* Keep the homepage title available to assistive technology and in metadata,
    without displaying it in the mobile navigation bar. */
-body:has(#gat-home) #navbar button.text-left > div:last-child {
+#navbar.is-custom button.text-left > div:last-child {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -18,13 +35,13 @@ body:has(#gat-home) #navbar button.text-left > div:last-child {
 }
 
 /* Show the menu's existing label beside its icon on the custom homepage. */
-body:has(#gat-home) #navbar button.text-left > div:first-child {
+#navbar.is-custom button.text-left > div:first-child {
   display: flex;
   align-items: center;
   gap: 0.75rem;
 }
 
-body:has(#gat-home) #navbar button.text-left .sr-only {
+#navbar.is-custom button.text-left .sr-only {
   position: static;
   order: 1;
   width: auto;
@@ -34,7 +51,7 @@ body:has(#gat-home) #navbar button.text-left .sr-only {
   font-size: 0.875rem;
 }
 
-body:has(#gat-home) #navbar button.text-left:focus-visible {
+#navbar.is-custom button.text-left:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: -3px;
 }
@@ -63,7 +80,7 @@ body:has(#gat-home) #navbar button.text-left:focus-visible {
 }
 
 /* Homepage (docs/index.mdx): widen the content column set above. */
-body:has(#gat-home) #content-area {
+body:has(#navbar.is-custom) #content-area {
   max-width: 1152px !important;
 }
 
@@ -78,6 +95,7 @@ body:has(#gat-home) #content-area {
   --gat-home-accent: rgb(var(--primary));
   --gat-home-accent-ink: var(--gat-home-accent);
   --gat-home-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --gat-home-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   padding: 0 1rem 2.5rem;
 }
 
@@ -98,7 +116,28 @@ body:has(#gat-home) #content-area {
   font-family: var(--gat-home-sans);
 }
 
-#gat-home :is(a, button):focus-visible {
+/* Use local fonts so loading the theme font can't change line breaks or scrollbars. */
+.gat-home-install-command,
+.gat-home-switch {
+  font-family: var(--gat-home-mono);
+}
+
+/* Keep native radio navigation without waiting for Mintlify's utility CSS. */
+#gat-home label {
+  position: relative;
+}
+
+#gat-home input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+#gat-home :is(a, button):focus-visible,
+#gat-home label:focus-within {
   outline: 2px solid var(--gat-home-accent-ink);
   outline-offset: 2px;
 }
@@ -251,37 +290,55 @@ body:has(#gat-home) #content-area {
   flex-wrap: wrap;
 }
 
-.gat-home-install-bar button {
+.gat-home-install-bar :is(label, button) {
   min-height: 2rem;
-  padding-inline: 0.625rem;
   border-radius: 0.4375rem;
 }
 
-.gat-home-install-tabs button:hover {
+.gat-home-install-tabs label {
+  display: flex;
+  align-items: center;
+  padding-inline: 0.625rem;
+}
+
+.gat-home-install-tabs label:hover {
   color: var(--gat-home-ink);
 }
 
-.gat-home-install-tabs button[aria-pressed="true"] {
+.gat-home-install-tabs label:has(:checked) {
   background: var(--gat-home-surface);
   color: var(--gat-home-ink);
   box-shadow: inset 0 0 0 1px var(--gat-home-border), 0 1px 3px #002d3014;
 }
 
 .gat-home-install-copy {
+  width: 4.875rem;
   justify-content: center;
   gap: 0.375rem;
-  min-width: 4.875rem;
   color: var(--gat-home-accent-ink);
   font-weight: 600;
 }
 
-.gat-home-install-copy:hover {
+.gat-home-install-copy:disabled {
+  color: var(--gat-home-muted);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.gat-home-install-copy:enabled:hover {
   background: color-mix(in srgb, var(--gat-home-accent-ink) 12%, transparent);
+}
+
+.gat-home-install-copy[data-copied] .gat-home-copy-idle,
+.gat-home-install-copy:not([data-copied]) .gat-home-copy-done {
+  display: none;
 }
 
 .gat-home-install-command {
   display: block;
-  padding: 0.625rem 1rem;
+  /* A horizontal scrollbar must fit inside the row on every platform. */
+  height: calc(1lh + 1.25rem);
+  padding: 0.625rem 1rem 0;
   border-radius: 0 0 0.75rem 0.75rem;
   color: var(--gat-home-ink);
   font-size: 0.8125rem;
@@ -293,25 +350,60 @@ body:has(#gat-home) #content-area {
   text-align: left;
 }
 
-.gat-home-install .gat-home-note {
-  max-width: 24rem;
+#gat-home .gat-home-install-command code {
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+
+.gat-home-install-command > span {
+  display: none;
+}
+
+/* Leave the method unset until the visitor chooses or the browser detects it. */
+.gat-home-install:not(:has(:checked)) .gat-home-install-command {
+  color: var(--gat-home-muted);
+  user-select: none;
+}
+
+@media (scripting: enabled) {
+  .gat-home-install:not(:has(:checked)) .gat-home-install-loading {
+    display: inline;
+  }
+}
+
+@media not (scripting: enabled) {
+  .gat-home-install:not(:has(:checked)) .gat-home-install-prompt {
+    display: inline;
+  }
+}
+
+.gat-home-install:has(#gat-sh:checked) #gat-sh-command,
+.gat-home-install:has(#gat-ps:checked) #gat-ps-command,
+.gat-home-install:has(#gat-source:checked) #gat-source-command {
+  display: inline;
+}
+
+#gat-home .gat-home-install .gat-home-note {
+  flex-basis: 100%;
   margin: 0;
-  padding: 0 1rem 0.75rem;
+  padding: 0 0.625rem 0.5rem;
 }
 
 @media (pointer: coarse) {
-  .gat-home-install-bar button {
+  .gat-home-install-bar :is(label, button) {
     min-height: 2.75rem;
   }
 }
 
 @media (max-width: 435px) {
-  .gat-home-install-bar button {
+  .gat-home-install-tabs label {
     padding-inline: 0.375rem;
   }
 
   .gat-home-install-copy {
-    min-width: 2.75rem;
+    width: 2.75rem;
   }
 
   .gat-home-install-copy span {
@@ -417,7 +509,7 @@ body:has(#gat-home) #content-area {
   box-shadow: 0 8px 24px #00292217;
 }
 
-.gat-home-label span {
+.gat-home-label-value {
   display: block;
   font-size: 0.75rem;
   color: var(--gat-home-accent-ink);
@@ -521,7 +613,7 @@ body:has(#gat-home) #content-area {
   outline-offset: -2px;
 }
 
-/* Branch-switch illustration (snippets/branch-switch.jsx) */
+/* Branch-switch illustration (snippets/branch-switch.mdx) */
 .gat-home-switch {
   display: grid;
   align-items: center;
@@ -544,7 +636,7 @@ body:has(#gat-home) #content-area {
   background: var(--gat-home-surface);
 }
 
-.gat-home-switch-toggle button {
+.gat-home-switch-toggle label {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -555,17 +647,33 @@ body:has(#gat-home) #content-area {
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--gat-home-muted);
-  cursor: pointer;
 }
 
-.gat-home-switch-toggle button[aria-pressed="false"]:hover {
+.gat-home-switch-toggle label:not(:has(:checked)):hover {
   background: color-mix(in srgb, var(--gat-home-accent-ink) 10%, transparent);
   color: var(--gat-home-accent-ink);
 }
 
-.gat-home-switch-toggle button[aria-pressed="true"] {
+.gat-home-switch-toggle label:has(:checked) {
   background: var(--gat-home-accent-ink);
   color: var(--gat-home-surface);
+}
+
+.gat-home-switch-toggle svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.gat-home-switch-toggle label:has(:checked) .gat-home-other,
+.gat-home-switch-toggle label:not(:has(:checked)) .gat-home-current,
+.gat-home-switch:has(#gat-experiment:checked) .gat-home-main,
+.gat-home-switch:not(:has(#gat-experiment:checked)) .gat-home-experiment {
+  display: none;
 }
 
 .gat-home-switch-terminal {
@@ -580,6 +688,7 @@ body:has(#gat-home) #content-area {
 #gat-home .gat-home-switch-terminal code {
   padding: 0;
   background: none;
+  font-family: inherit;
 }
 
 .gat-home-switch-terminal code::before {
@@ -617,7 +726,7 @@ body:has(#gat-home) #content-area {
 
 /* Replay the cache hit only when the selected branch changes. */
 @media (prefers-reduced-motion: no-preference) {
-  .gat-home-switch-file.is-restoring::after {
+  .gat-home-switch-file::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -628,19 +737,16 @@ body:has(#gat-home) #content-area {
       transparent
     );
     transform: translateX(-100%);
-    animation: gat-home-switch-streak 0.38s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    transition: transform 0.38s cubic-bezier(0.2, 0.8, 0.2, 1);
     pointer-events: none;
   }
 
-  .gat-home-switch-file.is-restoring .gat-home-switch-state {
-    animation: gat-home-switch-land 0.25s ease-out both;
-    animation-delay: 260ms;
-  }
-}
-
-@keyframes gat-home-switch-streak {
-  to {
+  .gat-home-switch:has(#gat-experiment:checked) .gat-home-switch-file::after {
     transform: translateX(100%);
+  }
+
+  .gat-home-switch:has(:user-valid) .gat-home-switch-state {
+    animation: gat-home-switch-land 0.25s ease-out 260ms both;
   }
 }
 

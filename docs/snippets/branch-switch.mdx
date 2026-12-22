@@ -1,0 +1,56 @@
+import { InitialChoice } from "/snippets/initial-choice.jsx";
+
+export const BranchName = () => (
+  <span><span className="gat-home-main">main</span><span className="gat-home-experiment">experiment</span></span>
+)
+
+export const BranchVersion = () => (
+  <span><span className="gat-home-main">9f2c1a7</span><span className="gat-home-experiment">c7e55d0</span></span>
+)
+
+{/* The file size and object IDs illustrate a local cache hit. */}
+<div className="gat-home-switch">
+  <div>
+    <h2 id="gat-home-speed" className="gat-home-heading">Built for speed</h2>
+    <p className="gat-home-note">
+      Switch branches to restore a different version of the model from the local cache.
+      No repeat download needed.
+    </p>
+    <div className="gat-home-switch-toggle" role="radiogroup" aria-label="Branch">
+      <label>
+        <input type="radio" name="gat-branch" id="gat-main" defaultChecked />
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path className="gat-home-current" d="m5 12 4 4L19 6" />
+          <path className="gat-home-other" d="M6 3v12m0 0c0-6 12 0 12-7M3 18a3 3 0 1 0 6 0 3 3 0 0 0-6 0m12-13a3 3 0 1 0 6 0 3 3 0 0 0-6 0" />
+        </svg>
+        main
+      </label>
+      <label>
+        <input type="radio" name="gat-branch" id="gat-experiment" />
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path className="gat-home-current" d="m5 12 4 4L19 6" />
+          <path className="gat-home-other" d="M6 3v12m0 0c0-6 12 0 12-7M3 18a3 3 0 1 0 6 0 3 3 0 0 0-6 0m12-13a3 3 0 1 0 6 0 3 3 0 0 0-6 0" />
+        </svg>
+        experiment
+      </label>
+    </div>
+    <InitialChoice name="gat-branch" />
+    <div className="gat-home-switch-terminal">
+      <code>git switch <BranchName /></code>
+      <div role="status" className="gat-home-switch-file">
+        <span className="gat-home-switch-path">models/encoder.safetensors</span>
+        <span className="gat-home-switch-id">Version <BranchVersion /></span>
+        <span className="gat-home-switch-state gat-home-main">Restored from cache</span>
+        <span className="gat-home-switch-state gat-home-experiment">Restored from cache</span>
+      </div>
+    </div>
+  </div>
+  <div className="gat-home-art" aria-hidden="true">
+    <div className="gat-home-label gat-home-label-git">
+      gat.lock<span className="gat-home-label-value"><BranchName /></span>
+    </div>
+    <div className="gat-home-label gat-home-label-storage">
+      encoder.safetensors<span className="gat-home-label-value">4.2 GB · <BranchVersion /></span>
+    </div>
+  </div>
+</div>
