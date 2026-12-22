@@ -16,7 +16,7 @@ use gat_core::progress::{
     with_progress,
 };
 use gat_io::{AtomicError, RepoLock};
-use gat_io::{StateStore, StateStoreError};
+use gat_io::{DesiredStateOpenError, PinnedDesired, StateStore, StateStoreError};
 
 use crate::mount::MountWorkflowError;
 use crate::repository_access::{
@@ -414,35 +414,29 @@ pub(crate) fn recover_and_open_coherent_snapshot(
     repo: &Repo,
     progress: &dyn ProgressReporter,
 ) -> Result<(Snapshot, StateStore)> {
-    let (config, store, refreshed) = recover_and_pin_state(repo, progress)?;
+    let (config, pinned) = recover_and_pin_state(repo, progress)?;
     let desired_revision =
-        crate::repository_state::DesiredRevision::from_identity(refreshed.identity());
+        crate::repository_state::DesiredRevision::from_identity(pinned.refresh().identity());
     let snapshot = repo.snapshot(config, desired_revision)?;
-    Ok((snapshot, store))
+    Ok((snapshot, pinned.into_store()))
 }
 
 /// Capture local configuration and desired state without resolving remote services.
 pub(crate) fn recover_and_pin_state(
     repo: &Repo,
     progress: &dyn ProgressReporter,
-) -> Result<(gat_core::config::Config, StateStore, gat_io::DesiredRefresh)> {
+) -> Result<(gat_core::config::Config, PinnedDesired)> {
     let (_guard, config) = lock_and_load_config(repo, progress)?;
-    // The refresh returns the exact identity of the generation it
-    // materialized, so no second canonical observation is needed.
-    let (store, refreshed) = with_progress(
+    let pinned = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-        |_| -> Result<_> {
-            let mut store = StateStore::open(repo.layout())?;
-            // Pin before releasing the config guard so every subsequent
-            // read observes the same repository generation.
-            let refreshed = store
-                .refresh_and_pin_desired_state(repo.layout())
-                .map_err(SyncError::from)?;
-            Ok((store, refreshed))
-        },
-    )?;
-    Ok((config, store, refreshed))
+        |_| PinnedDesired::open(repo.layout()),
+    )
+    .map_err(|error| match error {
+        DesiredStateOpenError::Open(error) => RepoSnapshotError::from(error),
+        DesiredStateOpenError::Refresh(error) => SyncError::from(error).into(),
+    })?;
+    Ok((config, pinned))
 }
 
 impl Repo {

@@ -18,8 +18,8 @@ use gat_core::lock::{EntryRef, LockEntry};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
-    DesiredQuery, DesiredRefresh, GitReader, LockSnapshot, LockSnapshotError,
-    LockSnapshotErrorKind, SnapshotShard, StateStore, StateStoreError,
+    DesiredQuery, GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, PinnedDesired,
+    SnapshotShard, StateStoreError,
 };
 
 /// Semantic stage at which a repository comparison failed.
@@ -326,8 +326,7 @@ pub struct ComparisonService<'repo> {
 pub struct CurrentComparison<'repo> {
     repo: &'repo Repository,
     config: gat_core::config::Config,
-    store: StateStore,
-    refreshed: DesiredRefresh,
+    pinned: PinnedDesired,
 }
 
 impl CurrentComparison<'_> {
@@ -351,8 +350,7 @@ impl CurrentComparison<'_> {
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
         compare_snapshot_with_current(
             &reader.staged_lock_snapshot()?,
-            &self.store,
-            &self.refreshed,
+            &self.pinned,
             selection,
             unchanged,
         )
@@ -369,8 +367,7 @@ impl CurrentComparison<'_> {
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
         compare_snapshot_with_current(
             &reader.lock_snapshot_at(from)?,
-            &self.store,
-            &self.refreshed,
+            &self.pinned,
             selection,
             unchanged,
         )
@@ -387,13 +384,11 @@ impl<'repo> ComparisonService<'repo> {
         &self,
         progress: &dyn gat_core::progress::ProgressReporter,
     ) -> std::result::Result<CurrentComparison<'repo>, crate::RepoSnapshotError> {
-        let (config, store, refreshed) =
-            crate::repo_snapshot::recover_and_pin_state(self.repo, progress)?;
+        let (config, pinned) = crate::repo_snapshot::recover_and_pin_state(self.repo, progress)?;
         Ok(CurrentComparison {
             repo: self.repo,
             config,
-            store,
-            refreshed,
+            pinned,
         })
     }
 
@@ -415,17 +410,18 @@ impl<'repo> ComparisonService<'repo> {
 
 fn compare_snapshot_with_current(
     from: &LockSnapshot,
-    store: &StateStore,
-    current: &DesiredRefresh,
+    pinned: &PinnedDesired,
     selection: &Selection,
     unchanged: Unchanged,
 ) -> Result<Vec<ChangedRow>> {
+    let store = pinned.store();
+    let current = pinned.refresh();
     if unchanged == Unchanged::Drop
         && selection.is_unrestricted()
         && !from.is_empty()
         && from.shard_levels() == current.shard_levels()
     {
-        return diff_current_shards(from, store, current);
+        return diff_current_shards(from, pinned);
     }
 
     // Reading in path order avoids random lookups for status and lets a
@@ -441,11 +437,9 @@ fn compare_snapshot_with_current(
 
 /// Compare one Git blob at a time. Only changed and newly added shards
 /// need rows from the pinned index.
-fn diff_current_shards(
-    from: &LockSnapshot,
-    store: &StateStore,
-    current: &DesiredRefresh,
-) -> Result<Vec<ChangedRow>> {
+fn diff_current_shards(from: &LockSnapshot, pinned: &PinnedDesired) -> Result<Vec<ChangedRow>> {
+    let store = pinned.store();
+    let current = pinned.refresh();
     let mut out = Vec::new();
     let mut remaining = current.shard_identities().collect::<BTreeMap<_, _>>();
     for shard in from.shards() {
@@ -483,6 +477,7 @@ mod tests {
     use super::*;
     use gat_core::lexical_path::GatSubpath;
     use gat_core::lock::{Entry, Lock, LockShardId, LockShardLevels};
+    use gat_io::StateStore;
     use std::error::Error as _;
 
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
@@ -537,14 +532,6 @@ mod tests {
         let staged = LockSnapshot::staged(&layout).unwrap();
         assert_eq!(staged.shard_levels(), levels);
         staged
-    }
-
-    fn refreshed_desired_store(
-        repo: &crate::repository::Repository,
-    ) -> std::result::Result<(StateStore, DesiredRefresh), crate::workspace::sync::SyncError> {
-        let mut store = StateStore::open(repo.layout())?;
-        let refresh = store.refresh_and_pin_desired_state(repo.layout())?;
-        Ok((store, refresh))
     }
 
     const fn is_change(row: &ChangedRow) -> bool {
@@ -874,12 +861,10 @@ mod tests {
             let snapshot = stage_lock(tmp.path(), &lock, from);
             for to in depths {
                 gat_io::StateStore::publish_repository_for_test(&layout, &lock, to).unwrap();
-                let mut store = StateStore::open(&layout).unwrap();
-                let current = store.refresh_and_pin_desired_state(&layout).unwrap();
+                let current = PinnedDesired::open(&layout).unwrap();
                 let before = test_probes::owned_entries();
                 let diff = compare_snapshot_with_current(
                     &snapshot,
-                    &store,
                     &current,
                     &Selection::root(),
                     Unchanged::Drop,
@@ -991,7 +976,7 @@ mod tests {
 
         // Start with an indexed lock. Refresh just the edited shard and
         // pin that generation before another writer restores the original.
-        drop(refreshed_desired_store(&repo).unwrap());
+        drop(PinnedDesired::open(repo.layout()).unwrap());
         gat_io::lock_test_support::write_lock_externally(
             repo.layout(),
             &two_shard_lock("after"),
@@ -1041,15 +1026,10 @@ mod tests {
             LockShardId::for_path(&gp("a"), levels)
         );
         gat_io::lock_test_support::write_lock_externally(repo.layout(), &after, levels).unwrap();
-        let (store, current) = refreshed_desired_store(&repo).unwrap();
-        let diff = compare_snapshot_with_current(
-            &staged,
-            &store,
-            &current,
-            &Selection::root(),
-            Unchanged::Drop,
-        )
-        .unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let diff =
+            compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Drop)
+                .unwrap();
         assert_eq!(
             diff,
             [
@@ -1071,7 +1051,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let lock = comparison_lock();
         let staged = stage_lock(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
-        let (store, current) = refreshed_desired_store(&repo).unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
 
         let include = |pattern| {
             Selection::from_scope_patterns(
@@ -1083,8 +1063,7 @@ mod tests {
         let compare = |selection: &Selection, unchanged| {
             let (_, queries, shard_queries, rows, _) = gat_io::state_test_support::snapshot();
             let matches =
-                compare_snapshot_with_current(&staged, &store, &current, selection, unchanged)
-                    .unwrap();
+                compare_snapshot_with_current(&staged, &current, selection, unchanged).unwrap();
             let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
             (
                 matches,
@@ -1126,18 +1105,13 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let lock = comparison_lock();
         let staged = stage_lock(tmp.path(), &lock, LockShardLevels::FLAT);
-        let (store, current) = refreshed_desired_store(&repo).unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
 
         let blobs = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
         let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
-        let rows = compare_snapshot_with_current(
-            &staged,
-            &store,
-            &current,
-            &Selection::root(),
-            Unchanged::Keep,
-        )
-        .unwrap();
+        let rows =
+            compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Keep)
+                .unwrap();
 
         assert_eq!(rows.len(), lock.entries.len());
         assert_eq!(
@@ -1240,7 +1214,7 @@ mod tests {
         assert!(
             compare_snapshots(&committed, &changed, &Selection::root(), Unchanged::Drop).is_err()
         );
-        assert!(refreshed_desired_store(&repo).is_err());
+        assert!(PinnedDesired::open(repo.layout()).is_err());
 
         // A valid current shard cannot certify a different Git blob.
         gat_io::lock_test_support::write_lock_externally(
@@ -1249,10 +1223,9 @@ mod tests {
             LockShardLevels::FLAT,
         )
         .unwrap();
-        let (store, current) = refreshed_desired_store(&repo).unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
         let invalid = compare_snapshot_with_current(
             &committed,
-            &store,
             &current,
             &Selection::root(),
             Unchanged::Drop,
@@ -1271,6 +1244,7 @@ mod coherent_context_tests {
     use gat_core::config::Config;
     use gat_core::lock::Entry;
     use gat_core::progress::NoopProgress;
+    use gat_io::StateStore;
 
     #[test]
     fn current_context_keeps_configuration_and_rows_and_does_not_reload_for_cache() {

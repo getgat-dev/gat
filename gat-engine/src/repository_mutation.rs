@@ -115,7 +115,7 @@ impl RepositoryStateError {
         }
     }
 
-    fn from_open(error: DesiredStateOpenError) -> Self {
+    pub(crate) fn from_open(error: DesiredStateOpenError) -> Self {
         match error {
             DesiredStateOpenError::Open(source) => Self::open(source),
             DesiredStateOpenError::Refresh(source) => Self::refresh(source.into()),

@@ -150,7 +150,7 @@ pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    MaterializationPreparationError, MountMutationSession, MountReplayResult, PinnedDesired,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]
