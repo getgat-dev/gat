@@ -329,8 +329,12 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             .prepare_once(object, defer)
             .map_err(|error| Error::Ingest(error.into()))?;
         let mut entry = PreparedMaterialization::new(Entry { path, oid }, Some(staged.proof));
-        if expected == Some(oid) {
-            entry.preparation = Preparation::Recached;
+        if let Some(expected) = expected {
+            entry.preparation = if expected == oid {
+                Preparation::Recached
+            } else {
+                Preparation::Changed
+            };
         }
         Ok(Step::Prepared(entry, publication))
     }

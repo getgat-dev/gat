@@ -12,7 +12,7 @@ use gat_core::config::{Config, IngestStrategy};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, LockEntry};
+use gat_core::lock::{Entry, LockDomainError, LockEntry};
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
@@ -167,6 +167,11 @@ pub struct Publication(());
 pub enum RepositoryMutationError {
     #[error("desired state changed during preparation")]
     Stale,
+    #[error("the update would track a file as a directory")]
+    DirectoryConflict {
+        ancestor: String,
+        descendant: String,
+    },
     #[error("could not acquire repository mutation state")]
     Acquire {
         #[source]
@@ -225,18 +230,25 @@ impl RepositoryMutationError {
     }
 
     fn publish(source: DesiredPublicationError) -> Self {
-        let source = publication_failure(source);
+        let source = match source {
+            DesiredPublicationError::Lock(gat_io::LockError::Domain(
+                LockDomainError::DirectoryPrefixConflict {
+                    ancestor,
+                    descendant,
+                },
+            )) => {
+                return Self::DirectoryConflict {
+                    ancestor,
+                    descendant,
+                };
+            }
+            DesiredPublicationError::State(source) => source.into(),
+            DesiredPublicationError::Lock(source) => source.into(),
+            DesiredPublicationError::Atomic(source) => source.into(),
+        };
         Self::Publish {
             source: Box::new(source),
         }
-    }
-}
-
-fn publication_failure(source: DesiredPublicationError) -> SyncError {
-    match source {
-        DesiredPublicationError::State(source) => source.into(),
-        DesiredPublicationError::Lock(source) => source.into(),
-        DesiredPublicationError::Atomic(source) => source.into(),
     }
 }
 
@@ -432,7 +444,10 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         self.session
             .prepare_move(src, dst)
             .map(|plan| plan.map(|plan| PreparedMove { plan }))
-            .map_err(RepositoryMutationError::read)
+            .map_err(|error| match error {
+                DesiredPublicationError::State(source) => RepositoryMutationError::read(source),
+                error => RepositoryMutationError::publish(error),
+            })
     }
 
     pub fn resolve_removals<'a>(

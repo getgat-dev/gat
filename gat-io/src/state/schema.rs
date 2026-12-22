@@ -323,9 +323,7 @@ impl BulkImport {
         // narrow indexes and leave sparse checkouts with large retirement
         // backlogs alone, since a rebuild would revisit all those rows.
         let threshold = incoming.saturating_mul(2).max(4096);
-        if tx
-            .prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?
-            .exists([i64::try_from(threshold - 1).unwrap_or(i64::MAX)])?
+        if !super::query::at_most_desired(tx, threshold - 1)?
             && super::query::at_most_retired(tx, threshold / 2)?
         {
             Ok(Some(Self::Replace))

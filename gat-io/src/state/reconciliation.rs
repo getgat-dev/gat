@@ -1,8 +1,8 @@
 use super::desired::{RefreshRows, clear_shard_desired_tx};
 use super::{
-    CanonicalShardIdBuf, Connection, Oid, Result, StateResultExt, StateStore, StateStoreError,
-    decode_shard_id, descendant_range, for_sql_chunks, params_from_iter, sql_chunk_size,
-    sql_placeholders,
+    CanonicalShardIdBuf, Connection, DesiredPublicationError, Oid, Result, StateResultExt,
+    StateStore, StateStoreError, decode_shard_id, descendant_range, for_sql_chunks,
+    params_from_iter, sql_chunk_size, sql_placeholders,
 };
 use crate::atomic::{AtomicError, RepoLock};
 use crate::file_state::StatProof;
@@ -427,7 +427,52 @@ impl StateStore {
         let mut exclude: HashSet<LockShardId> =
             changed_or_new.iter().map(|shard| shard.shard_id).collect();
         exclude.extend(removed_ids.iter().map(|removed| removed.shard_id));
+        self.check_directory_conflicts(
+            paths,
+            &exclude,
+            prefer_indexed_checks(changed_or_new, catalog),
+        )
+    }
 
+    /// Validate the complete set of new names before splitting it into SQL
+    /// batches. A file in one batch can be a parent of a file in another.
+    pub(super) fn check_new_paths<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a GatPath>,
+    ) -> std::result::Result<(), DesiredPublicationError> {
+        let mut paths: Vec<_> = paths.collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        crate::lock::validate_sorted_paths(paths.iter().map(|path| path.as_str()))
+            .map_err(LockError::from)?;
+        if super::query::at_most_desired(&self.conn, 0)? {
+            return Ok(());
+        }
+        // A sparse edit should never count or walk the entire mirror. For
+        // large imports, bound both the probe and the merge by the input size.
+        let indexed = paths.len() <= CONFLICT_BATCH_PATHS
+            || !super::query::at_most_desired(&self.conn, paths.len())?;
+        self.check_directory_conflicts(
+            paths.into_iter().map(GatPath::as_borrowed),
+            &HashSet::new(),
+            indexed,
+        )
+    }
+
+    /// Both streams are individually valid and ordered. Check for conflicts
+    /// between the incoming files and the rows that publication will retain.
+    fn check_directory_conflicts<'a, E>(
+        &self,
+        paths: impl Iterator<Item = GatPathRef<'a>>,
+        exclude: &HashSet<LockShardId>,
+        indexed: bool,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<LockError> + From<StateStoreError>,
+    {
         let check = |conflict: Option<(GatPath, GatPath)>| {
             if let Some((ancestor, descendant)) = conflict {
                 return Err(LockError::from(LockDomainError::DirectoryPrefixConflict {
@@ -438,12 +483,12 @@ impl StateStore {
             }
             Ok(())
         };
-        if prefer_indexed_checks(changed_or_new, catalog) {
+        if indexed {
             for_sql_chunks(paths, CONFLICT_BATCH_PATHS, |batch| {
-                check(self.find_directory_conflict_sparse(batch, &exclude)?)
+                check(self.find_directory_conflict_sparse(batch, exclude)?)
             })
         } else {
-            check(self.find_directory_conflict_bulk(paths, &exclude)?)
+            check(self.find_directory_conflict_bulk(paths, exclude)?)
         }
     }
 
