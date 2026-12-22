@@ -38,13 +38,11 @@ pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsE
 pub mod validated {
     pub use super::codec::{
         OrderedEntries, exceeds_directory_upper_bound, is_directory_prefix, validate_sorted_paths,
-        visit_rows_validated,
     };
     pub use super::merge::merge_validated_files;
     pub use super::reader::ValidatedLockFile;
 
-    /// Compute the shard identity for row text whose canonical path form was
-    /// already proven by this facade's parser/visitor contract.
+    /// Compute the shard identity for a canonical path from a [`ValidatedLockFile`].
     ///
     /// This hashes the borrowed row directly, avoiding a temporary
     /// [`crate::lexical_path::GatPath`] allocation in storage readers.

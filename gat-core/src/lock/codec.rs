@@ -1,8 +1,5 @@
-//! `gat.lock`'s pure semantic model: the digest-first lock-v1 codec,
-//! canonical-path/OID row validation, strictly ordered row
-//! visitors, and the [`Entry`]/[`Lock`] value types themselves, together
-//! with every mutation ([`Lock::upsert`], [`Lock::remove_prefix`], ...)
-//! that only ever touches already-parsed in-memory state.
+//! The [`Entry`] and [`Lock`] types, in-memory mutations, and path validation
+//! shared by the lock-v1 reader and resident locks.
 //!
 //! Nothing here touches a filesystem, `SQLite`, or any other I/O boundary.
 //! Flat/sharded persistence, crash-safe reshape, and stat-proven identity
@@ -170,21 +167,6 @@ pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
             .get(ancestor.len())
             .is_some_and(|&next| next >= b'0'),
     }
-}
-
-/// Certify every row and whole-file invariant before invoking either callback.
-pub fn visit_rows_validated(
-    text: &str,
-    mut select: impl FnMut(&str, crate::oid::Oid) -> Result<bool>,
-    mut visit: impl FnMut(EntryRef<'_>) -> Result<()>,
-) -> Result<()> {
-    let view = super::reader::ValidatedLockFile::parse(text)?;
-    for entry in view.entries() {
-        if select(entry.path.as_str(), entry.oid)? {
-            visit(entry)?;
-        }
-    }
-    Ok(())
 }
 
 /// Fails on a duplicate or a `/`-delimited directory-prefix conflict among

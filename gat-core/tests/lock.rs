@@ -1,5 +1,5 @@
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::{Entry, Lock, validated::ValidatedLockFile};
 use gat_core::oid::Oid;
 
 fn path(value: &str) -> GatPath {
@@ -115,7 +115,6 @@ fn prefix_removal_keeps_sibling_prefixes_distinct() {
 
 #[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
-    use gat_core::lock::validated::ValidatedLockFile;
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",
     ];
@@ -150,24 +149,23 @@ fn escaped_paths_roundtrip_in_decoded_order() {
 }
 
 #[test]
-fn malformed_file_never_invokes_callbacks() {
-    use gat_core::lock::validated::visit_rows_validated;
+fn every_file_view_rejects_malformed_rows_after_a_valid_prefix() {
     let oid = oid('a');
     for suffix in [
         format!("{oid}\ta\n"),
         format!("{oid}\ta.b\n{oid}\ta/b\n"),
         format!("{oid}\tz\\x2f\n"),
         format!("{oid}\t0\n"),
+        format!("{oid}\tz"),
+        format!("{}g\tz\n", "a".repeat(63)),
     ] {
         let text = format!("{}\n{oid}\ta\n{suffix}", gat_core::lock::VERSION);
+        assert!(ValidatedLockFile::parse(&text).is_err(), "{suffix:?}");
         assert!(
-            visit_rows_validated(
-                &text,
-                |_, _| panic!("selection before certification"),
-                |_| panic!("emission before certification")
-            )
-            .is_err()
+            ValidatedLockFile::parse_compact(&text).is_err(),
+            "{suffix:?}"
         );
+        assert!(ValidatedLockFile::from_owned(text).is_err(), "{suffix:?}");
     }
 }
 
@@ -189,8 +187,6 @@ fn writer_sorts_paths_and_escapes_with_the_v1_grammar() {
 
 #[test]
 fn certified_oids_preserve_order_and_repeated_values() {
-    use gat_core::lock::validated::ValidatedLockFile;
-
     let lock = Lock {
         entries: vec![
             entry("a", 'c'),
@@ -214,7 +210,6 @@ fn certified_oids_preserve_order_and_repeated_values() {
 
 #[test]
 fn certified_lookup_uses_decoded_paths_and_handles_missing_keys() {
-    use gat_core::lock::validated::ValidatedLockFile;
     let lock = Lock {
         entries: [
             "a\tfile",
