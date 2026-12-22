@@ -3,7 +3,7 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::MountError;
-use gat_engine::MountSourceErrorKind;
+use gat_engine::{LockFailureKind, MountSourceErrorKind};
 
 fn mount_scope_diagnostic(
     code: ErrorCode,
@@ -165,13 +165,18 @@ impl From<MountError> for Failure {
                     ),
                     err,
                 ),
-                MountSourceErrorKind::LoadLock(kind) => Self::with_source(
-                    super::super::repository::repository_access_diagnostic(
+                MountSourceErrorKind::LoadLock(kind) => {
+                    let mut diagnostic = super::super::repository::repository_access_diagnostic(
                         gat_engine::RepositoryAccessFailureKind::Lock(kind),
                     )
-                    .with_detail("The affected lock belongs to the mount source repository."),
-                    err,
-                ),
+                    .with_detail("The affected lock belongs to the mount source repository.");
+                    if kind == LockFailureKind::Corrupt {
+                        diagnostic = diagnostic.without_hints().with_hint(
+                            "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
+                        );
+                    }
+                    Self::with_source(diagnostic, err)
+                }
                 MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
                     let url = crate::redaction::RedactedUrl::render(location.as_location_str());
                     Self::with_source(

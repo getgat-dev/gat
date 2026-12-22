@@ -183,6 +183,9 @@ fn mount_rejects_a_corrupt_source_before_publication() {
     let message = stderr(&out);
     assert!(message.contains("gat.lock is corrupted"), "{message}");
     assert!(message.contains("mount source"), "{message}");
+    assert!(message.contains("--rev"), "{message}");
+    assert!(message.contains("source commit"), "{message}");
+    assert!(!message.contains("Restore gat.lock"), "{message}");
     assert_no_low_level_error_leak(&out, &[sentinel, "available space"]);
     assert!(out.stdout.is_empty());
     assert_eq!(destination.read("gat.yaml"), config);
