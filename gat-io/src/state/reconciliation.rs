@@ -134,11 +134,9 @@ fn prefer_indexed_checks(changed: &[ChangedShard<'_>], catalog: &ShardCatalog) -
     incoming > 0 && incoming * 16 < indexed
 }
 
-// The bulk conflict check already walks the mirror in path order and
-// needs the shard key on every row. The path-only index would add a
-// primary-key lookup for each row. Sparse checks keep their ordered seeks.
-const CONFLICT_ROWS: &str = "SELECT path, desired_shard_id FROM state NOT INDEXED
-    WHERE desired_oid IS NOT NULL ORDER BY path";
+// The partial path index covers this scan, even after a large removal.
+// Fetch a shard ID only for a possible cross-source conflict.
+const CONFLICT_PATHS: &str = "SELECT path FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
 
 /// Shared row-decoding for `lock_shards` catalog reads, run either over
 /// the whole table (`shard_ids: None`, [`StateStore::all_shard_identities`])
@@ -588,13 +586,34 @@ impl StateStore {
     ) -> Result<Option<(GatPath, GatPath)>> {
         let mut stmt = self
             .conn
-            .prepare(CONFLICT_ROWS)
+            .prepare(CONFLICT_PATHS)
             .state_context("preparing directory-conflict merge-walk")?;
         #[cfg(any(test, feature = "test-support"))]
         super::query::test_support::record_sql_statement_prepared();
         let mut rows = stmt
             .query([])
             .state_context("querying directory-conflict merge-walk")?;
+
+        let mut lookup = self
+            .conn
+            .prepare_cached("SELECT desired_shard_id FROM state WHERE path = ?1")
+            .state_context("preparing conflict shard lookup")?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::query::test_support::record_sql_statement_prepared();
+        let mut retained = |path: &str| -> Result<bool> {
+            if exclude_shard_ids.is_empty() {
+                return Ok(true);
+            }
+            let id = lookup
+                .query_row([path], |row| {
+                    Ok(decode_shard_id(
+                        super::text_column(row, 0)?,
+                        "desired_shard_id",
+                    ))
+                })
+                .state_context("reading conflict shard ID")??;
+            Ok(!exclude_shard_ids.contains(&id))
+        };
 
         let mut paths = sorted_paths.peekable();
         let mut indexed_parents = Vec::new();
@@ -603,26 +622,30 @@ impl StateStore {
             .next()
             .state_context("reading directory-conflict merge-walk row")?
         {
-            let Some(name) = included_path(row, exclude_shard_ids)? else {
-                continue;
-            };
+            #[cfg(any(test, feature = "test-support"))]
+            super::query::test_support::record_existing_row_visited();
+            let name = super::text_column(row, 0)?;
             let current = super::decode_path_ref(name, "directory-conflict merge-walk row")?;
             while let Some(path) = paths.next_if(|&path| path < current) {
-                if let Some(parent) = take_ancestor(&mut indexed_parents, path, GatPath::as_str) {
-                    return Ok(Some((parent, path.to_owned())));
+                if let Some(parent) = open_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                    return Ok(Some((parent.clone(), path.to_owned())));
                 }
                 if !exceeds_directory_upper_bound(name, path.as_str()) {
                     changed_parents.push(path);
                 }
             }
 
-            if let Some(parent) = take_ancestor(&mut changed_parents, current, |p| p.as_str()) {
-                return Ok(Some((parent.to_owned(), current.to_owned())));
+            // A name present on both sides cannot conflict with a child
+            // on either side because each source is individually valid.
+            if paths.next_if(|path| path.as_str() == name).is_some() {
+                continue;
             }
-            // Only copy a SQLite path if a later change could be its child.
-            // Punctuation siblings can occur before the first descendant.
-            if let Some(next) = paths.peek() {
-                if !exceeds_directory_upper_bound(next.as_str(), name) {
+            if let Some(&parent) = open_ancestor(&mut changed_parents, current, |p| p.as_str()) {
+                if retained(name)? {
+                    return Ok(Some((parent.to_owned(), current.to_owned())));
+                }
+            } else if let Some(next) = paths.peek() {
+                if !exceeds_directory_upper_bound(next.as_str(), name) && retained(name)? {
                     indexed_parents.push(current.to_owned());
                 }
             } else if changed_parents.is_empty() {
@@ -632,8 +655,8 @@ impl StateStore {
 
         // A parent on the last indexed row can still have a new child.
         for path in paths {
-            if let Some(parent) = take_ancestor(&mut indexed_parents, path, GatPath::as_str) {
-                return Ok(Some((parent, path.to_owned())));
+            if let Some(parent) = open_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                return Ok(Some((parent.clone(), path.to_owned())));
             }
             if indexed_parents.is_empty() {
                 break;
@@ -818,8 +841,7 @@ impl StateStore {
     }
 }
 
-/// The sparse and bulk queries return the same two columns. Check the
-/// shard before copying any path out of SQLite's current row.
+/// Check the sparse query's shard before copying a path out of SQLite.
 fn included_path<'row>(
     row: &'row rusqlite::Row<'_>,
     excluded: &HashSet<LockShardId>,
@@ -837,23 +859,22 @@ fn included_path<'row>(
     Ok((!shard_id.is_some_and(|id| excluded.contains(&id))).then_some(path))
 }
 
-/// Open prefixes are nested, so expired ranges form a suffix. The first
-/// conflict ends the walk and can take the parent's existing storage.
-fn take_ancestor<T>(
-    open: &mut Vec<T>,
+/// Open prefixes are nested, so expired ranges form a suffix. Only the
+/// longest remaining prefix can be a parent in a valid source. Keep it
+/// available in case the current child belongs to an excluded shard.
+fn open_ancestor<'a, T>(
+    open: &'a mut Vec<T>,
     next: GatPathRef<'_>,
     path: impl Fn(&T) -> &str,
-) -> Option<T> {
+) -> Option<&'a T> {
     while open
         .last()
         .is_some_and(|parent| exceeds_directory_upper_bound(next.as_str(), path(parent)))
     {
         open.pop();
     }
-    let index = open
-        .iter()
-        .position(|parent| is_directory_prefix(path(parent), next.as_str()))?;
-    Some(open.remove(index))
+    open.last()
+        .filter(|parent| is_directory_prefix(path(parent), next.as_str()))
 }
 
 /// One row of a shard's content identity as stored in `lock_shards`:
@@ -1255,7 +1276,7 @@ mod tests {
                 .unwrap(),
             expected
         );
-        assert_eq!(crate::state::test_support::snapshot().0 - after_sparse, 1);
+        assert_eq!(crate::state::test_support::snapshot().0 - after_sparse, 2);
     }
 
     #[test]
@@ -1320,21 +1341,63 @@ mod tests {
     }
 
     #[test]
-    fn bulk_conflicts_read_shard_ids_in_primary_order_without_secondary_lookups() {
+    fn bulk_conflicts_scan_only_the_covering_live_path_index() {
         let tmp = state_directory();
         let repo = Repo::at(tmp.path().to_path_buf());
         let store = StateStore::open(&repo).unwrap();
         let plan: String = store
             .conn
-            .query_row(&format!("EXPLAIN QUERY PLAN {CONFLICT_ROWS}"), [], |row| {
+            .query_row(&format!("EXPLAIN QUERY PLAN {CONFLICT_PATHS}"), [], |row| {
                 row.get(3)
             })
             .unwrap();
-        assert_eq!(plan, "SCAN state");
+        assert!(plan.contains("COVERING INDEX state_desired_path"), "{plan}");
     }
 
     #[test]
-    fn large_changes_check_indexed_paths_with_one_statement() {
+    fn bulk_conflicts_ignore_retirements_and_keep_a_parent_across_excluded_children() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let excluded = sid("gat.lock/aa.tsv");
+        seed_shard(
+            &mut store,
+            excluded,
+            1,
+            vec![entry("common", 1), entry("old", 1), entry("root/first", 1)],
+        );
+        seed_shard(
+            &mut store,
+            sid("gat.lock/bb.tsv"),
+            2,
+            vec![
+                entry("old-", 2),
+                entry("root.bin", 2),
+                entry("root/last", 2),
+            ],
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO state(path,stored_oid) VALUES('gone/child',zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        let incoming = ["common", "gone", "old/child", "root"].map(|name| entry(name, 3));
+        let result = store
+            .find_directory_conflict_bulk(
+                incoming.iter().map(|row| row.path.as_borrowed()),
+                &HashSet::from([excluded]),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            Some((entry("root", 3).path, entry("root/last", 2).path))
+        );
+    }
+
+    #[test]
+    fn large_changes_use_one_path_scan_and_reuse_the_shard_lookup() {
         let tmp = state_directory();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -1355,6 +1418,6 @@ mod tests {
             .check_indexed_paths(&[changed], &[], &catalog)
             .unwrap_err();
         assert_conflict(error, "nested/deep/path", "nested/deep/path/leaf");
-        assert_eq!(crate::state::test_support::snapshot().0 - before, 1);
+        assert_eq!(crate::state::test_support::snapshot().0 - before, 2);
     }
 }
