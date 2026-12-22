@@ -6,8 +6,8 @@ use super::{
     ALL, Candidate, Counterparts, DESIRED_PATHS_FROM, RETIRED, common_prefix, folded, neighbours,
     seek_after_mismatch,
 };
-use crate::ValidatedLock;
 use crate::state::{GatPath, Result, StateResultExt, StateStore, decode_path, text_column};
+use gat_core::lock::EntryRef;
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use std::collections::HashSet;
@@ -164,12 +164,12 @@ impl Names {
         names.finish()
     }
 
-    pub(super) fn from_lock(
-        lock: &ValidatedLock,
+    pub(super) fn from_entries<'a>(
+        entries: impl Iterator<Item = EntryRef<'a>>,
         mut keep: impl FnMut(&str) -> Result<bool>,
     ) -> Result<Self> {
         let mut names = NameBuffer::default();
-        for entry in lock.entries() {
+        for entry in entries {
             if keep(entry.path.as_str())? {
                 names.push(entry.path.to_owned())?;
             }
@@ -216,7 +216,9 @@ impl Names {
             }
         };
         let sql = match source {
-            Counterparts::Desired(Some(lock)) => return Self::from_lock(lock, matches),
+            Counterparts::Desired(Some(lock)) => {
+                return Self::from_entries(lock.entries(), matches);
+            }
             Counterparts::Desired(None) => DESIRED_PATHS_FROM,
             Counterparts::Retired => RETIRED,
             Counterparts::Owner => ALL,
