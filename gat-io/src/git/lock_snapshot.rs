@@ -476,14 +476,13 @@ impl LockSnapshot {
             shared.insert(shard.id);
             left.push(self.read_shard(shard)?);
         }
-        if !shared.is_empty() {
-            left.sort_unstable_by_key(|(id, _)| *id);
-        }
-        let mut before = ValidatedLock::from_files(left).map_err(|error| self.invalid(error))?;
-        if !shared.is_empty() {
-            before.move_shared_files(&shared, &mut right);
-        }
-        let after = ValidatedLock::from_files(right).map_err(|error| other.invalid(error))?;
+        let (before, after) = ValidatedLock::from_file_pair(
+            left,
+            right,
+            &shared,
+            |error| self.invalid(error),
+            |error| other.invalid(error),
+        )?;
         Ok(ComparedSnapshots {
             before,
             after,

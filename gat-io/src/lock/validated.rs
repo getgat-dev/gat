@@ -7,7 +7,6 @@ use gat_core::lock::{Entry, EntryRef};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use rayon::prelude::*;
-use std::collections::HashSet;
 
 /// Row syntax and order are known. Placement and file/directory
 /// conflicts still need to be checked across the complete file set.
@@ -56,17 +55,6 @@ impl ValidatedLock {
             files: std::mem::take(after),
         };
         Ok(Some((left, right)))
-    }
-
-    /// Keep a single copy of each common file while checking both lock
-    /// generations. The remaining files retain their original ID order.
-    pub(crate) fn move_shared_files(
-        &mut self,
-        shared: &HashSet<LockShardId>,
-        into: &mut Vec<DecodedShard>,
-    ) {
-        into.extend(self.files.extract_if(.., |(id, _)| shared.contains(id)));
-        into.sort_unstable_by_key(|(id, _)| *id);
     }
 
     /// Number of tracked paths, computed from the certified row counts.
