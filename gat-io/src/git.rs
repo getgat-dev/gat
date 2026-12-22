@@ -37,9 +37,9 @@ pub use integration::{
     MergeAttributes,
 };
 pub use location::{
-    GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind,
-    PrepareBareGitRepositoryError, PrepareGitWorktreeError, PreparedBareGitRepository,
-    PreparedGitWorktree, parse_location, prepare_bare_repository, prepare_worktree,
+    GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind, GitProject,
+    GitProjectError, PrepareGitRepositoryError, PreparedGitRepository, parse_location,
+    prepare_bare_repository, prepare_git_repository,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
@@ -97,7 +97,7 @@ impl GitReader {
     /// Returns [`LockSnapshotError`] when the index cannot be read or its
     /// `gat.lock` entries do not form one valid lock shape.
     pub fn staged_lock_snapshot(&self) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::staged_with(Rc::clone(&self.repo), &self.root)
+        LockSnapshot::staged_with(self)
     }
 
     /// Reads `gat.lock` at one revision through this opened repository.
@@ -110,7 +110,7 @@ impl GitReader {
         &self,
         revision: &GitRevisionSpec,
     ) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::at_rev_with(Rc::clone(&self.repo), &self.root, revision)
+        LockSnapshot::at_rev_with(self, revision)
     }
 
     /// Visits each selected commit exactly once in deterministic ID order.
@@ -287,13 +287,7 @@ pub fn resolve_commit(
     layout: &RepositoryLayout,
     revision: &GitRevisionSpec,
 ) -> Result<GitCommitId, ResolveCommitError> {
-    resolve_commit_at_path(layout.root_path(), revision)
-}
-
-fn resolve_commit_at_path(
-    root: &Path,
-    revision: &GitRevisionSpec,
-) -> Result<GitCommitId, ResolveCommitError> {
+    let root = layout.root_path();
     let revision_text = revision.as_str();
     let repo = gix::open(root).map_err(|source| ResolveCommitError {
         kind: ResolveCommitErrorKind::OpenRepository,
@@ -301,19 +295,25 @@ fn resolve_commit_at_path(
         revision: revision_text.to_string(),
         source: Some(Box::new(source)),
     })?;
-    let commit =
-        resolve_commit_object(&repo, revision_text).map_err(|source| ResolveCommitError {
-            kind: ResolveCommitErrorKind::ResolveRevision,
-            root: root.to_path_buf(),
-            revision: revision_text.to_string(),
-            source: Some(source),
-        })?;
-    semantic_commit_id(commit.id).ok_or_else(|| ResolveCommitError {
-        kind: ResolveCommitErrorKind::UnsupportedHashKind,
+    resolve_commit_with(&repo, root, revision.as_str()).map(|(id, _)| id)
+}
+
+fn resolve_commit_with<'repo>(
+    repo: &'repo gix::Repository,
+    root: &Path,
+    revision: &str,
+) -> Result<(GitCommitId, gix::Commit<'repo>), ResolveCommitError> {
+    let error = |kind, source| ResolveCommitError {
+        kind,
         root: root.to_path_buf(),
-        revision: revision_text.to_string(),
-        source: None,
-    })
+        revision: revision.to_owned(),
+        source,
+    };
+    let commit = resolve_commit_object(repo, revision)
+        .map_err(|source| error(ResolveCommitErrorKind::ResolveRevision, Some(source)))?;
+    let id = semantic_commit_id(commit.id)
+        .ok_or_else(|| error(ResolveCommitErrorKind::UnsupportedHashKind, None))?;
+    Ok((id, commit))
 }
 
 #[cfg(any(test, feature = "test-support"))]

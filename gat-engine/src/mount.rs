@@ -6,7 +6,7 @@
 //! Journal codecs and staged files remain in `gat-io`; physical desired-state
 //! shape and `SQLite` coordination remain behind its opaque mount session.
 
-use crate::RepositoryAccessError;
+use crate::LockFailureKind;
 use crate::repository::{Repository, RepositoryError};
 use gat_core::config::{Config, ConfigScope};
 use gat_core::git::{GitCommitId, GitRevisionSpec};
@@ -29,8 +29,7 @@ const MOUNT_IMPORT_WINDOW: std::num::NonZeroUsize = std::num::NonZeroUsize::new(
 
 /// A parsed mount source location whose physical Git representation remains
 /// below the command boundary.
-pub struct MountSourceLocation {
-    spec: GitLocationSpec,
+pub(crate) struct MountSourceLocation {
     location: gat_io::GitLocation,
 }
 
@@ -52,11 +51,11 @@ pub enum MountSourceErrorKind {
     CreateTemporary,
     ClonePrepare,
     CloneFetch,
-    CloneCheckout,
     OpenRepository,
     ResolveRevision,
     UnsupportedHashKind,
     LoadConfig,
+    LoadLock(LockFailureKind),
     InferredTarget,
 }
 
@@ -86,37 +85,50 @@ impl MountSourceError {
         Self::new(kind, source)
     }
 
-    fn prepare(source: gat_io::PrepareGitWorktreeError) -> Self {
+    fn prepare(source: gat_io::PrepareGitRepositoryError) -> Self {
         let kind = match &source {
-            gat_io::PrepareGitWorktreeError::LocalSourceMissing { .. } => {
+            gat_io::PrepareGitRepositoryError::LocalSourceMissing { .. } => {
                 MountSourceErrorKind::LocalSourceMissing
             }
-            gat_io::PrepareGitWorktreeError::ResolveLocal { .. }
-            | gat_io::PrepareGitWorktreeError::ResolveClone { .. } => {
+            gat_io::PrepareGitRepositoryError::ResolveLocal { .. } => {
                 MountSourceErrorKind::ResolvePath
             }
-            gat_io::PrepareGitWorktreeError::CreateTemporary(_) => {
+            gat_io::PrepareGitRepositoryError::Open(_) => MountSourceErrorKind::OpenRepository,
+            gat_io::PrepareGitRepositoryError::CreateTemporary(_) => {
                 MountSourceErrorKind::CreateTemporary
             }
-            gat_io::PrepareGitWorktreeError::Clone(error) => match error.kind() {
+            gat_io::PrepareGitRepositoryError::Clone(error) => match error.kind() {
                 gat_io::GitCloneErrorKind::Cancelled => MountSourceErrorKind::Cancelled,
                 gat_io::GitCloneErrorKind::PrepareClone => MountSourceErrorKind::ClonePrepare,
                 gat_io::GitCloneErrorKind::Fetch => MountSourceErrorKind::CloneFetch,
-                gat_io::GitCloneErrorKind::Checkout => MountSourceErrorKind::CloneCheckout,
             },
         };
         Self::new(kind, source)
     }
 
-    fn resolve(source: gat_io::ResolveCommitError) -> Self {
-        let kind = match source.kind() {
-            gat_io::ResolveCommitErrorKind::OpenRepository => MountSourceErrorKind::OpenRepository,
-            gat_io::ResolveCommitErrorKind::ResolveRevision => {
-                MountSourceErrorKind::ResolveRevision
+    fn project(source: gat_io::GitProjectError) -> Self {
+        let kind = match &source {
+            gat_io::GitProjectError::Config(_) | gat_io::GitProjectError::InvalidConfigKind => {
+                MountSourceErrorKind::LoadConfig
             }
-            gat_io::ResolveCommitErrorKind::UnsupportedHashKind => {
-                MountSourceErrorKind::UnsupportedHashKind
+            gat_io::GitProjectError::Lock(error) => {
+                let kind = match error.kind() {
+                    gat_io::LockSnapshotErrorKind::InvalidSnapshot => LockFailureKind::Corrupt,
+                    _ => LockFailureKind::Unavailable,
+                };
+                MountSourceErrorKind::LoadLock(kind)
             }
+            gat_io::GitProjectError::Resolve(error) => match error.kind() {
+                gat_io::ResolveCommitErrorKind::OpenRepository => {
+                    MountSourceErrorKind::OpenRepository
+                }
+                gat_io::ResolveCommitErrorKind::ResolveRevision => {
+                    MountSourceErrorKind::ResolveRevision
+                }
+                gat_io::ResolveCommitErrorKind::UnsupportedHashKind => {
+                    MountSourceErrorKind::UnsupportedHashKind
+                }
+            },
         };
         Self::new(kind, source)
     }
@@ -132,9 +144,9 @@ impl MountSourceError {
 }
 
 impl MountSourceLocation {
-    pub fn parse(spec: GitLocationSpec) -> Result<Self, MountSourceError> {
-        let location = gat_io::parse_location(&spec).map_err(MountSourceError::location)?;
-        Ok(Self { spec, location })
+    pub fn parse(spec: &GitLocationSpec) -> Result<Self, MountSourceError> {
+        let location = gat_io::parse_location(spec).map_err(MountSourceError::location)?;
+        Ok(Self { location })
     }
 
     pub fn inferred_target(&self) -> Result<GatPath, MountSourceError> {
@@ -146,24 +158,18 @@ impl MountSourceLocation {
             .map_err(|source| MountSourceError::new(MountSourceErrorKind::InferredTarget, source))
     }
 
-    #[must_use]
-    pub const fn spec(&self) -> &GitLocationSpec {
-        &self.spec
-    }
-
     pub fn prepare(
         self,
         revision: Option<&GitRevisionSpec>,
         progress: &dyn ProgressReporter,
         cancellation: &crate::TransferCancellation,
     ) -> Result<PreparedMountSource, MountSourceError> {
-        let worktree = match self.location.kind() {
-            gat_io::GitLocationKind::LocalPath => gat_io::prepare_worktree(
-                &self.location,
-                cancellation.git_interrupt(),
-                &ProgressHandle::default(),
-            )
-            .map_err(MountSourceError::prepare)?,
+        let prepare = |handle: &ProgressHandle| {
+            gat_io::prepare_git_repository(&self.location, cancellation.git_interrupt(), handle)
+                .map_err(MountSourceError::prepare)
+        };
+        let repository = match self.location.kind() {
+            gat_io::GitLocationKind::LocalPath => prepare(&ProgressHandle::default())?,
             gat_io::GitLocationKind::Clone => with_progress(
                 progress,
                 ProgressSpec::items(
@@ -171,80 +177,40 @@ impl MountSourceLocation {
                     ProgressUnit::Objects,
                     None,
                 ),
-                |task| {
-                    gat_io::prepare_worktree(
-                        &self.location,
-                        cancellation.git_interrupt(),
-                        &task.handle(),
-                    )
-                },
-            )
-            .map_err(MountSourceError::prepare)?,
+                |task| prepare(&task.handle()),
+            )?,
         };
-        let default_revision;
-        let revision = if let Some(revision) = revision {
-            revision
-        } else {
-            default_revision = GitRevisionSpec::from("HEAD");
-            &default_revision
-        };
-        let (rev_lock, config) = with_progress(
+        // Finish source I/O before taking the destination mutation lock.
+        // The acquired rows cannot change if a branch moves while we wait.
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::LoadingState),
             |_| {
-                Ok::<_, MountSourceError>((
-                    worktree
-                        .resolve_commit(revision)
-                        .map_err(MountSourceError::resolve)?,
-                    worktree.load_project_config().map_err(|source| {
-                        MountSourceError::new(MountSourceErrorKind::LoadConfig, source)
-                    })?,
-                ))
+                repository
+                    .project_at(revision)
+                    .map(PreparedMountSource)
+                    .map_err(MountSourceError::project)
             },
-        )?;
-        Ok(PreparedMountSource {
-            rev_lock,
-            config,
-            worktree,
-        })
+        )
     }
 }
 
-/// A prepared upstream repository kept alive until its lock is read.
-pub struct PreparedMountSource {
-    rev_lock: GitCommitId,
-    config: Config,
-    worktree: gat_io::PreparedGitWorktree,
-}
+pub(crate) struct PreparedMountSource(gat_io::GitProject);
 
 impl PreparedMountSource {
-    #[must_use]
-    pub const fn rev_lock(&self) -> GitCommitId {
-        self.rev_lock
+    pub(crate) const fn rev_lock(&self) -> GitCommitId {
+        self.0.revision
     }
 
-    #[must_use]
-    pub const fn config(&self) -> &Config {
-        &self.config
+    pub(crate) const fn config(&self) -> &Config {
+        &self.0.config
     }
 
-    /// Acquire the source only after the destination checks succeed.
-    /// No transaction files are needed to validate a source lock.
-    pub(crate) fn read_rows(
-        &self,
-        selection: Selection,
-        progress: &dyn ProgressReporter,
-    ) -> Result<MountRowSource, RepositoryAccessError> {
-        let lock = with_progress(
-            progress,
-            ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-            |_| {
-                self.worktree
-                    .read_lock()
-                    .map_err(RepositoryAccessError::from_lock)
-            },
-        )?;
-        Ok(MountRowSource { lock, selection })
+    pub(crate) fn into_rows(self, selection: Selection) -> MountRowSource {
+        MountRowSource {
+            lock: self.0.lock,
+            selection,
+        }
     }
 }
 
@@ -1124,15 +1090,13 @@ mod tests {
             })
             .unwrap();
         crate::test_harness::commit_all(dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
+        let prepared = MountSourceLocation::parse(&GitLocationSpec::from_string(
             dir.path().display().to_string(),
         ))
         .unwrap()
         .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
         .unwrap();
-        prepared
-            .read_rows(Selection::root(), &NoopProgress)
-            .unwrap()
+        prepared.into_rows(Selection::root())
     }
 
     #[test]

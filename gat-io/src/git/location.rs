@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gat_core::config::Config;
+use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
 use gat_core::lock::validated::ValidatedLockFile;
-use gat_core::progress::{ProgressActivity, ProgressHandle};
+use gat_core::progress::ProgressHandle;
 
 use super::BoxedSource;
 use super::clone_progress::CloneProgress;
@@ -93,7 +95,6 @@ pub enum GitCloneErrorKind {
     Cancelled,
     PrepareClone,
     Fetch,
-    Checkout,
 }
 
 impl std::fmt::Display for GitCloneErrorKind {
@@ -102,7 +103,6 @@ impl std::fmt::Display for GitCloneErrorKind {
             Self::Cancelled => "cancelled",
             Self::PrepareClone => "preparing to clone",
             Self::Fetch => "fetching",
-            Self::Checkout => "checking out",
         })
     }
 }
@@ -197,140 +197,11 @@ fn stage_or_cancelled(interrupt: &AtomicBool, stage: GitCloneErrorKind) -> GitCl
     }
 }
 
-fn clone_with_worktree_impl(
-    location: &GitLocation,
-    destination: &Path,
-    interrupt: &AtomicBool,
-    progress: &ProgressHandle,
-) -> Result<(), GitCloneError> {
-    check_interrupt(interrupt, destination)?;
-    let mut prepare = gix::clone::PrepareFetch::new(
-        location.parsed.clone(),
-        destination,
-        gix::create::Kind::WithWorktree,
-        gix::create::Options::default(),
-        gix::open::Options::default(),
-    )
-    .map_err(|source| GitCloneError::new(GitCloneErrorKind::PrepareClone, destination, source))?;
-    let (mut checkout, _) = prepare
-        .fetch_then_checkout(CloneProgress::new(progress), interrupt)
-        .map_err(|source| {
-            GitCloneError::new(
-                stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
-                destination,
-                source,
-            )
-        })?;
-    progress.set_activity(ProgressActivity::CheckingOutFiles);
-    checkout
-        .main_worktree(gix::progress::Discard, interrupt)
-        .map_err(|source| {
-            GitCloneError::new(
-                stage_or_cancelled(interrupt, GitCloneErrorKind::Checkout),
-                destination,
-                source,
-            )
-        })?;
-    Ok(())
-}
-
-/// A local worktree prepared from either a local path or a temporary clone.
-pub struct PreparedGitWorktree {
-    root: PathBuf,
-    _temporary: Option<tempfile::TempDir>,
-}
-
-impl PreparedGitWorktree {
-    /// Read and validate this worktree's entire lock before projecting a selection.
-    pub fn read_lock(&self) -> Result<crate::ValidatedLock, crate::LockError> {
-        crate::LockStore::read_at(&self.root)
-    }
-
-    /// Strictly resolves a revision in this prepared repository.
-    pub fn resolve_commit(
-        &self,
-        revision: &gat_core::git::GitRevisionSpec,
-    ) -> Result<gat_core::git::GitCommitId, super::ResolveCommitError> {
-        super::resolve_commit_at_path(&self.root, revision)
-    }
-
-    /// Loads this prepared repository's project configuration.
-    pub fn load_project_config(&self) -> Result<gat_core::config::Config, crate::ConfigError> {
-        crate::ConfigStore::load_file(&self.root.join("gat.yaml"))
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum PrepareGitWorktreeError {
-    #[error("the local source `{}` does not exist", path.display())]
-    LocalSourceMissing { path: PathBuf },
-    #[error("could not resolve the local source path `{}`", path.display())]
-    ResolveLocal {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("could not create a temporary clone directory")]
-    CreateTemporary(#[source] std::io::Error),
-    #[error(transparent)]
-    Clone(#[from] GitCloneError),
-    #[error("could not resolve the cloned source path `{}`", path.display())]
-    ResolveClone {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-}
-
-/// Prepares a repository location for semantic engine access.
-/// The parsed location owns the source path; callers cannot substitute a
-/// different raw specification after validation. `progress` counts the Git
-/// objects a clone receives.
-pub fn prepare_worktree(
-    location: &GitLocation,
-    interrupt: &AtomicBool,
-    progress: &ProgressHandle,
-) -> Result<PreparedGitWorktree, PrepareGitWorktreeError> {
-    let local = location.path.as_path();
-    check_interrupt(interrupt, local)?;
-    if location.kind() == GitLocationKind::LocalPath {
-        let root = std::fs::canonicalize(local).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                PrepareGitWorktreeError::LocalSourceMissing {
-                    path: local.to_path_buf(),
-                }
-            } else {
-                PrepareGitWorktreeError::ResolveLocal {
-                    path: local.to_path_buf(),
-                    source,
-                }
-            }
-        })?;
-        return Ok(PreparedGitWorktree {
-            root,
-            _temporary: None,
-        });
-    }
-
-    let temporary = private_staging_dir("gat-clone-", None)
-        .map_err(PrepareGitWorktreeError::CreateTemporary)?;
-    clone_with_worktree_impl(location, temporary.path(), interrupt, progress)?;
-    let root = std::fs::canonicalize(temporary.path()).map_err(|source| {
-        PrepareGitWorktreeError::ResolveClone {
-            path: temporary.path().to_path_buf(),
-            source,
-        }
-    })?;
-    Ok(PreparedGitWorktree {
-        root,
-        _temporary: Some(temporary),
-    })
-}
-
 fn clone_bare_impl(
     location: &GitLocation,
     destination: &Path,
     interrupt: &AtomicBool,
+    progress: &ProgressHandle,
 ) -> Result<(), GitCloneError> {
     check_interrupt(interrupt, destination)?;
     let mut prepare = gix::clone::PrepareFetch::new(
@@ -342,7 +213,7 @@ fn clone_bare_impl(
     )
     .map_err(|source| GitCloneError::new(GitCloneErrorKind::PrepareClone, destination, source))?;
     prepare
-        .fetch_only(gix::progress::Discard, interrupt)
+        .fetch_only(CloneProgress::new(progress), interrupt)
         .map_err(|source| {
             GitCloneError::new(
                 stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
@@ -353,16 +224,70 @@ fn clone_bare_impl(
     Ok(())
 }
 
-/// A temporary bare repository prepared for semantic history inspection.
-///
-/// The reader is declared before the temporary directory so all Gix handles
-/// close before cleanup, including on Windows.
-pub struct PreparedBareGitRepository {
-    reader: super::GitReader,
-    _temporary: tempfile::TempDir,
+/// Repository metadata captured from one resolved commit.
+pub struct GitProject {
+    pub revision: GitCommitId,
+    pub config: Config,
+    pub lock: crate::ValidatedLock,
 }
 
-impl PreparedBareGitRepository {
+/// Failed to read a complete committed Gat project.
+#[derive(Debug, thiserror::Error)]
+pub enum GitProjectError {
+    #[error(transparent)]
+    Resolve(#[from] super::ResolveCommitError),
+    #[error("could not load the committed project configuration")]
+    Config(#[source] BoxedSource),
+    #[error("the committed gat.yaml is not a regular file")]
+    InvalidConfigKind,
+    #[error(transparent)]
+    Lock(#[from] super::LockSnapshotError),
+}
+
+impl GitProjectError {
+    fn config(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Config(Box::new(source))
+    }
+}
+
+/// An open local repository or a private bare clone. All Git handles
+/// must drop before the temporary directory, including on Windows.
+pub struct PreparedGitRepository {
+    reader: super::GitReader,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+impl PreparedGitRepository {
+    /// Resolve the requested revision (or `HEAD`) once so a moving branch
+    /// and uncommitted changes cannot alter the configuration or lock.
+    pub fn project_at(
+        &self,
+        revision: Option<&GitRevisionSpec>,
+    ) -> Result<GitProject, GitProjectError> {
+        let revision = revision.map_or("HEAD", GitRevisionSpec::as_str);
+        let super::GitReader { repo, root } = &self.reader;
+        let (id, commit) = super::resolve_commit_with(repo, root, revision)?;
+        let tree = commit.tree().map_err(GitProjectError::config)?;
+        let config = match tree.find_entry("gat.yaml") {
+            None => Config::default(),
+            Some(entry) if entry.mode().is_blob() => {
+                let blob = repo
+                    .find_blob(entry.object_id())
+                    .map_err(GitProjectError::config)?;
+                crate::ConfigStore::decode(&root.join("gat.yaml"), &blob.data)
+                    .map_err(GitProjectError::config)?
+            }
+            Some(_) => return Err(GitProjectError::InvalidConfigKind),
+        };
+        let snapshot = super::LockSnapshot::at_tree(&self.reader, &tree, revision)?;
+        let lock = snapshot.read_lock()?;
+        Ok(GitProject {
+            revision: id,
+            config,
+            lock,
+        })
+    }
+
     /// Lend each distinct validated lock file or shard in the selected history.
     pub fn visit_history_lock_files<E>(
         &self,
@@ -376,9 +301,17 @@ impl PreparedBareGitRepository {
     }
 }
 
-/// Failure to prepare a temporary bare repository.
+/// Failure to open a local source or prepare a private clone.
 #[derive(Debug, thiserror::Error)]
-pub enum PrepareBareGitRepositoryError {
+pub enum PrepareGitRepositoryError {
+    #[error("the local source `{}` does not exist", path.display())]
+    LocalSourceMissing { path: PathBuf },
+    #[error("could not resolve the local source path `{}`", path.display())]
+    ResolveLocal {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("could not create a temporary bare clone directory")]
     CreateTemporary(#[source] std::io::Error),
     #[error(transparent)]
@@ -387,18 +320,47 @@ pub enum PrepareBareGitRepositoryError {
     Open(#[from] super::GitOpenError),
 }
 
-/// Bare-clones a location into an independently owned temporary repository.
+/// Opens a local source directly. Other locations need only Git objects
+/// and refs, so clone without checking out a worktree.
+pub fn prepare_git_repository(
+    location: &GitLocation,
+    interrupt: &AtomicBool,
+    progress: &ProgressHandle,
+) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
+    let local = location.path.as_path();
+    check_interrupt(interrupt, local)?;
+    if location.kind() == GitLocationKind::Clone {
+        return prepare_bare_repository(location, interrupt, progress);
+    }
+    let root = std::fs::canonicalize(local).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            PrepareGitRepositoryError::LocalSourceMissing {
+                path: local.to_path_buf(),
+            }
+        } else {
+            PrepareGitRepositoryError::ResolveLocal {
+                path: local.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    Ok(PreparedGitRepository {
+        reader: super::GitReader::open_at_path(&root)?,
+        _temporary: None,
+    })
+}
+
+/// Bare-clones even local locations when an independent repository is needed.
 pub fn prepare_bare_repository(
     location: &GitLocation,
     interrupt: &AtomicBool,
-) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
+    progress: &ProgressHandle,
+) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
     let temporary = private_staging_dir("gat-bare-", None)
-        .map_err(PrepareBareGitRepositoryError::CreateTemporary)?;
-    prepare_bare_repository_in_owner(location, temporary, interrupt)
+        .map_err(PrepareGitRepositoryError::CreateTemporary)?;
+    prepare_bare_repository_in_owner(location, temporary, interrupt, progress)
 }
 
-/// Creates an owner-only clone staging directory: clones may contain private
-/// repository contents and usually live in a shared temporary directory.
 fn private_staging_dir(prefix: &str, parent: Option<&Path>) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
@@ -417,12 +379,13 @@ fn prepare_bare_repository_in_owner(
     location: &GitLocation,
     temporary: tempfile::TempDir,
     interrupt: &AtomicBool,
-) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
-    clone_bare_impl(location, temporary.path(), interrupt)?;
+    progress: &ProgressHandle,
+) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
+    clone_bare_impl(location, temporary.path(), interrupt, progress)?;
     let reader = super::GitReader::open_at_path(temporary.path())?;
-    Ok(PreparedBareGitRepository {
+    Ok(PreparedGitRepository {
         reader,
-        _temporary: temporary,
+        _temporary: Some(temporary),
     })
 }
 
@@ -441,6 +404,7 @@ fn repo_basename(path: &Path) -> Option<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_core::progress::ProgressActivity;
 
     fn parse(raw: &str) -> Result<GitLocation, GitLocationError> {
         parse_location(&GitLocationSpec::from(raw))
@@ -455,10 +419,15 @@ mod tests {
     fn prepare_bare_repository_in(
         location: &GitLocation,
         parent: &Path,
-    ) -> Result<PreparedBareGitRepository, PrepareBareGitRepositoryError> {
+    ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
         let temporary = private_staging_dir("gat-bare-", Some(parent))
-            .map_err(PrepareBareGitRepositoryError::CreateTemporary)?;
-        prepare_bare_repository_in_owner(location, temporary, &AtomicBool::new(false))
+            .map_err(PrepareGitRepositoryError::CreateTemporary)?;
+        prepare_bare_repository_in_owner(
+            location,
+            temporary,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
     }
 
     #[test]
@@ -518,30 +487,25 @@ mod tests {
         std::fs::write(&sentinel, b"preserve").unwrap();
         let interrupt = AtomicBool::new(true);
         let progress = ProgressHandle::default();
-        for cloned in [
-            clone_bare_impl(&location, &destination, &interrupt),
-            clone_with_worktree_impl(&location, &destination, &interrupt, &progress),
-        ] {
-            let error = cloned.unwrap_err();
-            assert_eq!(error.kind(), GitCloneErrorKind::Cancelled);
-            assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
-        }
+        let error = clone_bare_impl(&location, &destination, &interrupt, &progress).unwrap_err();
+        assert_eq!(error.kind(), GitCloneErrorKind::Cancelled);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
         let owner = tempfile::tempdir_in(parent.path()).unwrap();
         let staged = owner.path().to_path_buf();
         assert!(
-            matches!(prepare_bare_repository_in_owner(&location, owner, &interrupt),
-            Err(PrepareBareGitRepositoryError::Clone(error)) if error.kind() == GitCloneErrorKind::Cancelled)
+            matches!(prepare_bare_repository_in_owner(&location, owner, &interrupt, &progress),
+            Err(PrepareGitRepositoryError::Clone(error)) if error.kind() == GitCloneErrorKind::Cancelled)
         );
         assert!(!staged.exists());
     }
 
     #[test]
-    fn local_worktree_resolution_distinguishes_absence_from_io_failure() {
+    fn local_source_resolution_distinguishes_absence_from_io_failure() {
         let root = tempfile::tempdir().unwrap();
         let prepare = |path: &Path| {
             let spec = GitLocationSpec::from_string(path.to_str().unwrap().to_owned());
             let location = parse_location(&spec).unwrap();
-            prepare_worktree(
+            prepare_git_repository(
                 &location,
                 &AtomicBool::new(false),
                 &ProgressHandle::default(),
@@ -550,7 +514,7 @@ mod tests {
         let missing = root.path().join("missing");
         assert!(matches!(
             prepare(&missing),
-            Err(PrepareGitWorktreeError::LocalSourceMissing { path }) if path == missing
+            Err(PrepareGitRepositoryError::LocalSourceMissing { path }) if path == missing
         ));
         #[cfg(unix)]
         {
@@ -559,7 +523,7 @@ mod tests {
             let invalid = obstruction.join("child");
             assert!(matches!(
                 prepare(&invalid),
-                Err(PrepareGitWorktreeError::ResolveLocal { path, source })
+                Err(PrepareGitRepositoryError::ResolveLocal { path, source })
                     if path == invalid && source.kind() == std::io::ErrorKind::NotADirectory
             ));
             assert_eq!(std::fs::read(obstruction).unwrap(), b"preserve");
@@ -571,21 +535,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("space é %20");
         std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q"]);
         let location = {
             let spec = GitLocationSpec::from_string(source.to_str().unwrap().to_owned());
             parse_location(&spec).unwrap()
         };
-        let prepared = prepare_worktree(
+        let prepared = prepare_git_repository(
             &location,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )
         .unwrap();
-        assert_eq!(prepared.root, std::fs::canonicalize(source).unwrap());
+        assert_eq!(prepared.reader.root, std::fs::canonicalize(source).unwrap());
     }
 
     #[test]
-    fn prepared_local_worktree_exposes_semantic_revision_and_config() {
+    fn prepared_local_repository_exposes_committed_configuration() {
         let source = test_support_git::empty_git_repo();
         std::fs::write(source.path().join("tracked"), b"content").unwrap();
         std::fs::write(
@@ -598,25 +563,20 @@ mod tests {
 
         let spec = GitLocationSpec::from_string(source.path().display().to_string());
         let location = parse_location(&spec).unwrap();
-        let prepared = prepare_worktree(
+        let prepared = prepare_git_repository(
             &location,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )
         .unwrap();
 
-        assert!(
-            prepared
-                .resolve_commit(&gat_core::git::GitRevisionSpec::from("HEAD"))
-                .is_ok()
-        );
-        assert!(prepared.load_project_config().unwrap().sync.auto_fetch());
+        let project = prepared.project_at(None).unwrap();
+        assert!(project.config.sync.auto_fetch());
+        assert!(project.lock.is_empty());
     }
 
-    /// Counts match what Git says the source holds, and the steps after
-    /// receiving, which report no counts, are named in order.
     #[test]
-    fn cloning_counts_received_objects_then_names_the_remaining_steps() {
+    fn cloning_counts_received_objects_and_reports_delta_resolution() {
         use gat_core::progress::{ActivityBackend, ProgressTask};
         use std::sync::atomic::AtomicU64;
         use std::sync::{Arc, Mutex};
@@ -647,21 +607,18 @@ mod tests {
         let location = parse_location(&spec).unwrap();
         let recording = Arc::new(Recording::default());
         let task = ProgressTask::from_backend(recording.clone());
-        prepare_worktree(&location, &AtomicBool::new(false), &task.handle()).unwrap();
+        prepare_git_repository(&location, &AtomicBool::new(false), &task.handle()).unwrap();
 
         // Three blobs, one tree and one commit.
         assert_eq!(recording.objects.load(Ordering::Relaxed), 5);
         assert_eq!(
             *recording.activities.lock().unwrap(),
-            [
-                ProgressActivity::ResolvingDeltas,
-                ProgressActivity::CheckingOutFiles
-            ]
+            [ProgressActivity::ResolvingDeltas]
         );
     }
 
     #[test]
-    fn temporary_clone_lives_exactly_as_long_as_prepared_worktree() {
+    fn temporary_clone_reads_head_without_checking_out_files() {
         let source = test_support_git::empty_git_repo();
         std::fs::write(source.path().join("tracked"), b"content").unwrap();
         git(source.path(), &["add", "-A"]);
@@ -669,15 +626,16 @@ mod tests {
 
         let spec = GitLocationSpec::from_string(file_url(source.path()));
         let location = parse_location(&spec).unwrap();
-        let prepared = prepare_worktree(
+        let prepared = prepare_git_repository(
             &location,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )
         .unwrap();
-        let cloned_root = prepared.root.clone();
+        let cloned_root = prepared.reader.root.clone();
 
-        assert!(cloned_root.join("tracked").is_file());
+        assert!(!cloned_root.join("tracked").exists());
+        assert!(prepared.project_at(None).is_ok());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

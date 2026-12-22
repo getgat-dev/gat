@@ -550,7 +550,7 @@ impl ConfigStore {
             .map(Option::unwrap_or_default)
     }
 
-    fn decode(path: &Path, bytes: &[u8]) -> std::result::Result<Config, ConfigError> {
+    pub(crate) fn decode(path: &Path, bytes: &[u8]) -> std::result::Result<Config, ConfigError> {
         let invalid = |problem, location, source| ConfigError::Invalid {
             path: path.to_path_buf(),
             problem,

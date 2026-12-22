@@ -41,7 +41,7 @@ pub(crate) fn observe_shards(
             Change::Content(shard) => changed.push(shard),
         }
     }
-    certify_shards(&files, &mut changed)?;
+    certify_shards(&mut changed)?;
     Ok(ObservedShards {
         current_ids: files.into_iter().map(|file| file.shard_id).collect(),
         changed: changed

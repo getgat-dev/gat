@@ -25,11 +25,6 @@ impl From<MountError> for Failure {
         match err {
             MountError::Repository(source) => (*source).into(),
             MountError::Workflow(source) => (*source).into(),
-            MountError::SourceLock(ref source) => Self::with_source(
-                super::super::repository::repository_access_diagnostic(source.kind())
-                    .with_detail("The affected lock belongs to the mount source repository."),
-                err,
-            ),
             MountError::RootOwnedAssets { ref path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::MountOwnedPath,
@@ -170,9 +165,14 @@ impl From<MountError> for Failure {
                     ),
                     err,
                 ),
-                MountSourceErrorKind::ClonePrepare
-                | MountSourceErrorKind::CloneFetch
-                | MountSourceErrorKind::CloneCheckout => {
+                MountSourceErrorKind::LoadLock(kind) => Self::with_source(
+                    super::super::repository::repository_access_diagnostic(
+                        gat_engine::RepositoryAccessFailureKind::Lock(kind),
+                    )
+                    .with_detail("The affected lock belongs to the mount source repository."),
+                    err,
+                ),
+                MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
                     let url = crate::redaction::RedactedUrl::render(location.as_location_str());
                     Self::with_source(
                         Diagnostic::new(
@@ -411,6 +411,14 @@ mod tests {
             (
                 MountSourceErrorKind::OpenRepository,
                 ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Corrupt),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Unavailable),
+                ErrorCode::StateUnavailable,
             ),
             (
                 MountSourceErrorKind::LoadConfig,

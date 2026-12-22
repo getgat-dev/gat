@@ -651,7 +651,8 @@ impl PathBounds {
 }
 
 /// Own coherent input until validation and consumption have both completed.
-struct ResidentShard<E = ()> {
+pub(crate) struct ResidentShard<E = ()> {
+    id: LockShardId,
     view: ValidatedLockFile<'static>,
     evidence: E,
     placement_error: Option<gat_core::lock::LockError>,
@@ -677,32 +678,36 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
             decode_resident_shard(file, observation.value, ())
         })
         .collect();
-    let mut shards = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let shards = results.into_iter().collect::<Result<Vec<_>>>()?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
         super::test_support::record_full_shard_text_read();
     }
-    certify_shards(files, &mut shards)?;
-    Ok(ValidatedLock {
-        files: shards.into_iter().map(|shard| shard.view).collect(),
-    })
+    ValidatedLock::from_shards(shards)
 }
 
-/// Both a complete read and a refresh check every row they decode. A
-/// partial refresh must still compare changed paths with the indexed ones.
-fn certify_shards<E>(files: &[ShardFile], shards: &mut [ResidentShard<E>]) -> Result<()> {
-    if shards.len() > 1 && can_skip_merge(files, shards) {
+impl ValidatedLock {
+    /// Complete Git and filesystem snapshots share the same cross-shard checks.
+    pub(crate) fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
+        certify_shards(&mut shards)?;
+        Ok(Self {
+            files: shards.into_iter().map(|shard| shard.view).collect(),
+        })
+    }
+}
+
+/// A partial refresh also compares changed paths with the indexed ones.
+fn certify_shards<E>(shards: &mut [ResidentShard<E>]) -> Result<()> {
+    if shards.len() > 1 && can_skip_merge(shards) {
         return Ok(());
     }
     certify_resident_shards(shards)
 }
 
-fn can_skip_merge<E>(files: &[ShardFile], shards: &[ResidentShard<E>]) -> bool {
+fn can_skip_merge<E>(shards: &[ResidentShard<E>]) -> bool {
     // At a uniform depth a correctly placed path can occur in only one
     // shard, provided the sorted IDs are distinct.
-    if !files
-        .is_sorted_by(|a, b| a.shard_id.levels() == b.shard_id.levels() && a.shard_id < b.shard_id)
-    {
+    if !shards.is_sorted_by(|a, b| a.id.levels() == b.id.levels() && a.id < b.id) {
         return false;
     }
     let mut bounds = PathBounds::EMPTY;
@@ -723,29 +728,37 @@ fn decode_resident_shard<E>(
 ) -> Result<ResidentShard<E>> {
     let path = &file.full_path;
     let text = String::from_utf8(bytes).map_err(|err| corrupt_shard(path, err.utf8_error()))?;
-    // A flat view can retain its single input directly. For a shard, release
-    // the encoded text on the worker before combining the decoded files.
-    let view = if file.shard_id.is_flat() {
-        ValidatedLockFile::from_owned(text)
-    } else {
-        ValidatedLockFile::parse_compact(&text)
-    }
-    .map_err(|err| corrupt_shard(path, LockError::from(err)))?;
-    let mut bounds = PathBounds::EMPTY;
-    let placement_error = if file.shard_id.is_flat() {
-        None
-    } else {
-        view.rows().find_map(|(path, _)| {
-            bounds.observe(path.as_str());
-            file.shard_id.validate_path(path).err()
+    ResidentShard::parse(file.shard_id, text, evidence)
+        .map_err(|err| corrupt_shard(path, LockError::from(err)))
+}
+
+impl<E> ResidentShard<E> {
+    pub(crate) fn parse(
+        id: LockShardId,
+        text: String,
+        evidence: E,
+    ) -> gat_core::lock::Result<Self> {
+        // Keep a single flat input directly. Release each encoded shard
+        // before combining files so the full input never has to coexist.
+        let mut bounds = PathBounds::EMPTY;
+        let (view, placement_error) = if id.is_flat() {
+            (ValidatedLockFile::from_owned(text)?, None)
+        } else {
+            let view = ValidatedLockFile::parse_compact(&text)?;
+            let error = view.rows().find_map(|(path, _)| {
+                bounds.observe(path.as_str());
+                id.validate_path(path).err()
+            });
+            (view, error)
+        };
+        Ok(Self {
+            id,
+            view,
+            evidence,
+            placement_error,
+            bounds,
         })
-    };
-    Ok(ResidentShard {
-        view,
-        evidence,
-        placement_error,
-        bounds,
-    })
+    }
 }
 
 /// Merge sorted shard rows, keeping one pending head per nonempty shard.

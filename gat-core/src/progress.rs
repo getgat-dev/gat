@@ -152,8 +152,6 @@ pub enum ProgressActivity {
     ExpandingPattern { pattern: String },
     /// Resolving the deltas between received Git objects.
     ResolvingDeltas,
-    /// Writing a clone's files to its worktree.
-    CheckingOutFiles,
     /// Downloading objects still missing during reconciliation.
     FetchingObjects,
     /// Replacing corrupt objects during reconciliation.

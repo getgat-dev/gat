@@ -1069,9 +1069,12 @@ pub enum MountAction {
     /// `--exclude`. Without selectors, import the entire source lock.
     /// Repository selection defaults never apply to mounts.
     ///
-    /// The target cannot contain existing root-owned lock entries. Gat
-    /// reuses or imports the source default remote and creates a target
-    /// route if needed. Use `--no-setup` to skip storage setup.
+    /// Gat reads `gat.lock` and `gat.yaml` from the same commit, ignoring
+    /// uncommitted changes in local sources. The target must be free of
+    /// root-owned lock entries and cannot sit below a tracked file.
+    ///
+    /// Gat reuses or imports the source default remote and creates a
+    /// target route if needed. Use `--no-setup` to skip storage setup.
     #[command(long_about)]
     Add {
         /// Stable mount identity and `mounts:` config key.
@@ -1094,7 +1097,7 @@ pub enum MountAction {
 
         /// Git ref (branch, tag, or commit) to track
         ///
-        /// Defaults to the other repository's default branch.
+        /// Defaults to the source repository's `HEAD`.
         #[arg(long)]
         rev: Option<String>,
         /// Route the target to this remote
@@ -1135,8 +1138,9 @@ pub enum MountAction {
     },
     /// Update an existing mount in place, preserving its stable `NAME`.
     ///
-    /// Recomputes the upstream snapshot (re-resolving `rev_lock` and
-    /// re-importing rows), preserving omitted source and selection fields.
+    /// Resolves the upstream revision again and reads the lock and
+    /// project configuration from that commit. Omitted source and
+    /// selection fields keep their current values.
     /// Storage setup runs on each invocation unless `--no-setup` is supplied.
     /// Replaces the mount's entries in `gat.lock`. Changing `--target`
     /// moves the mount. Existing routes keep their configured paths.
@@ -1151,7 +1155,8 @@ pub enum MountAction {
         url: Option<String>,
         /// New destination target this mount owns (keeps the current one if omitted)
         ///
-        /// Cannot be `.`, and cannot overlap another mount's target.
+        /// Cannot be `.`, overlap another mount's target, contain
+        /// root-owned entries, or sit below a tracked file.
         #[arg(long)]
         target: Option<PathBuf>,
         /// New subtree to import from the source repository

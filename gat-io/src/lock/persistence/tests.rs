@@ -456,12 +456,7 @@ fn validated_visits_consume_the_certified_generation_once() {
 
 fn resident_shard(path: &str) -> ResidentShard {
     let text = format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32));
-    ResidentShard {
-        view: gat_core::lock::validated::ValidatedLockFile::from_owned(text).unwrap(),
-        evidence: (),
-        placement_error: None,
-        bounds: PathBounds::EMPTY,
-    }
+    ResidentShard::parse(LockShardId::flat(), text, ()).unwrap()
 }
 
 #[test]

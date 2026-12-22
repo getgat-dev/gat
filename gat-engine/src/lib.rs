@@ -199,10 +199,11 @@ pub use maintenance::{
     TransactionState,
 };
 pub use merge_driver::{MergeDriverError, MergeStage, merge_driver};
-pub(crate) use mount::{LockedMount, MountAdd, MountRemove, MountUpdate};
+pub(crate) use mount::{
+    LockedMount, MountAdd, MountRemove, MountSourceLocation, MountUpdate, PreparedMountSource,
+};
 pub use mount::{
-    MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind,
-    MountSourceLocation, MountWorkflowError, PreparedMountSource,
+    MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind, MountWorkflowError,
 };
 pub use operation::Operation;
 pub use path_policy::{

@@ -119,7 +119,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
             UserLine::identifier(pattern),
         ]),
         ProgressActivity::ResolvingDeltas => UserLine::authored("resolving deltas"),
-        ProgressActivity::CheckingOutFiles => UserLine::authored("checking out files"),
         ProgressActivity::FetchingObjects => UserLine::authored("fetching missing objects"),
         ProgressActivity::RepairingObjects => UserLine::authored("repairing corrupt objects"),
         ProgressActivity::Connecting => UserLine::authored("connecting"),
