@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gat_core::config::Config;
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
+use gat_core::lexical_path::GatSubpath;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::progress::ProgressHandle;
 
@@ -43,8 +44,7 @@ pub enum GitLocationError {
 #[derive(Clone)]
 pub struct GitLocation {
     parsed: gix::Url,
-    /// `parsed.path` decoded once at parse time, so a location whose path is
-    /// not a platform path is rejected up front rather than at each use.
+    /// The decoded path, anchored at the destination for a local mount.
     path: PathBuf,
 }
 
@@ -75,6 +75,57 @@ impl GitLocation {
             .map(PathBuf::from)
             .ok_or(GitLocationError::NoRepositoryName)
     }
+
+    /// Return the spelling to save and the location to open. Only relative
+    /// local paths need a directory inside the destination repository.
+    pub fn for_mount(
+        layout: &crate::RepositoryLayout,
+        spec: &GitLocationSpec,
+        directory: Option<&GatSubpath>,
+    ) -> Result<(GitLocationSpec, Self), GitLocationError> {
+        let mut location = parse_location(spec)?;
+        if location.kind() != GitLocationKind::LocalPath || location.path.is_absolute() {
+            return Ok((spec.clone(), location));
+        }
+        let saved = match directory.ok_or(GitLocationError::Invalid)? {
+            GatSubpath::Root => spec.clone(),
+            GatSubpath::Path(prefix) => {
+                let path = mount_path_from_root(Path::new(prefix.as_str()), &location.path)?;
+                GitLocationSpec::from_string(path)
+            }
+        };
+        location.path = layout.root_path().join(saved.as_location_str());
+        Ok((saved, location))
+    }
+}
+
+fn mount_path_from_root(mut directory: &Path, path: &Path) -> Result<String, GitLocationError> {
+    // Cancel only leading parent steps against the known working directory.
+    // A later `..` may follow a symlink, so let the filesystem resolve it.
+    let mut suffix = path.strip_prefix(".").unwrap_or(path);
+    while let (Some(parent), Ok(rest)) = (directory.parent(), suffix.strip_prefix("..")) {
+        directory = parent;
+        suffix = rest;
+    }
+    let mut text = directory
+        .join(suffix)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| GitLocationError::Invalid)?;
+    if cfg!(windows) {
+        text = text.replace('\\', "/");
+    }
+    if text.is_empty() {
+        text.push('.');
+    } else if text
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
+        // A local name containing a colon must stay local when parsed again.
+        text.insert_str(0, "./");
+    }
+    Ok(text)
 }
 
 /// Parses and classifies a semantic Git location.
@@ -444,6 +495,44 @@ mod tests {
             "file:///tmp/models.git",
         ] {
             assert_eq!(parse(url).unwrap().kind(), GitLocationKind::Clone);
+        }
+    }
+
+    #[test]
+    fn mount_paths_rebase_only_relative_local_arguments() {
+        let parent = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(parent.path().to_path_buf());
+        let cwd = GatSubpath::normalize("app/sub").unwrap();
+        for (input, expected) in [
+            ("./models", "app/sub/models"),
+            ("../models", "app/models"),
+            ("../../../models", "../models"),
+            ("../../model:one", "./model:one"),
+            ("link/../models", "app/sub/link/../models"),
+            ("../..", "."),
+        ] {
+            let (saved, location) =
+                GitLocation::for_mount(&layout, &input.into(), Some(&cwd)).unwrap();
+            assert_eq!(saved.as_location_str(), expected);
+            assert_eq!(location.path, parent.path().join(expected));
+            let (again, reopened) =
+                GitLocation::for_mount(&layout, &saved, Some(&GatSubpath::Root)).unwrap();
+            assert_eq!(again, saved);
+            assert_eq!(reopened.kind(), GitLocationKind::LocalPath);
+            assert_eq!(reopened.path, location.path);
+        }
+
+        for input in [
+            parent.path().to_str().unwrap(),
+            // hygiene-ok: these clone locations are parsed without fetching.
+            "https://example.test/team/models.git",
+            "git@example.test:models.git",
+            "file:///tmp/models.git",
+        ] {
+            let spec = GitLocationSpec::from(input);
+            let (saved, location) = GitLocation::for_mount(&layout, &spec, Some(&cwd)).unwrap();
+            assert_eq!(saved, spec);
+            assert_eq!(location.path, parse(input).unwrap().path);
         }
     }
 

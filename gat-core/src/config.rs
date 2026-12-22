@@ -1340,8 +1340,8 @@ pub struct RouteMatch<'a> {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MountConfig {
-    /// Upstream Git repository this mount pulls from (a local path or a
-    /// remote URL).
+    /// Upstream Git repository this mount pulls from. A saved relative
+    /// local path starts at the destination repository root.
     pub url: crate::git_location::GitLocationSpec,
     /// Destination target this mount owns in this repository. Every
     /// Gat-managed path beneath it belongs to this mount. Cannot be `.`,
@@ -1356,8 +1356,8 @@ pub struct MountConfig {
         skip_serializing_if = "crate::lexical_path::GatSubpath::is_root"
     )]
     pub path: crate::lexical_path::GatSubpath,
-    /// Git ref (branch, tag, or commit) to track. Unset means the other
-    /// repository's default branch.
+    /// Git ref (branch, tag, or commit) to track. Unset selects the
+    /// source repository's `HEAD`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rev: Option<crate::git::GitRevisionSpec>,
     /// Exact commit `rev` resolved to at `gat mount add` time (via the

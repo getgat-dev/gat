@@ -404,7 +404,7 @@ const RESOURCE_FIELDS: &[ConfigFieldSpec] = &[
         section: ConfigSection::Mounts,
         value: ConfigValueSpec::GitLocation,
         default: UNSET,
-        description: "Git repository from which this mount imports tracked rows.",
+        description: "Git repository from which this mount imports tracked rows. Relative local paths start at the destination repository root.",
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("../models")],
     },
@@ -438,7 +438,7 @@ const RESOURCE_FIELDS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::String,
         default: ConfigDefault {
             persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Derived("source repository default branch"),
+            effective: EffectiveDefault::Derived("source repository HEAD"),
         },
         description: "Git revision the mount tracks.",
         setter: ConfigSetter::Command { path: "mount add" },
