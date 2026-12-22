@@ -224,13 +224,13 @@ fn compare_snapshots(
     selection: &Selection,
     unchanged: Unchanged,
 ) -> Result<Vec<ChangedRow>> {
-    let pair = from.compare_to(to, unchanged.keeps())?;
+    let pair = from.compare_to(to, selection, unchanged.keeps())?;
     let mut out = Vec::new();
     if from.shard_levels() == to.shard_levels() {
         let mut pending = pair.before.selected_shards(Some(selection)).peekable();
         for (id, file) in pair.after.selected_shards(Some(selection)) {
-            let identical = pair.is_shared(id);
-            if identical && !unchanged.keeps() {
+            let shared = pair.is_shared(id);
+            if shared && !unchanged.keeps() {
                 continue;
             }
             while let Some((_, earlier)) = pending.next_if(|(previous, _)| *previous < id) {
@@ -240,17 +240,15 @@ fn compare_snapshots(
                 .next_if(|(k, _)| *k == id)
                 .into_iter()
                 .flat_map(|(_, rows)| rows);
-            merge_with_identical(
-                before,
-                entry_source(file),
-                |_| identical,
-                unchanged,
-                &mut out,
-            )?;
+            merge_with_identical(before, entry_source(file), |_| shared, unchanged, &mut out)?;
         }
         for (_, remaining) in pending {
             merge_ordered(remaining, |_| Ok(()), unchanged, &mut out)?;
         }
+        out.extend(pair.modified.into_iter().map(|entry| ChangedRow {
+            path: entry.path,
+            change: RowChange::Modified { oid: entry.oid },
+        }));
         if !from.shard_levels().is_flat() {
             out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         }
@@ -1232,6 +1230,80 @@ mod tests {
             &selection,
             Unchanged::Drop,
         ));
+    }
+
+    #[test]
+    fn a_later_rename_preserves_an_earlier_content_edit() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let edited = "file-0000344.bin";
+        let old = "file-0000043.bin";
+        let new = "file-0000633.bin";
+        // The content edit in 00.tsv precedes the rename in fe.tsv.
+        // In path order, the edit falls between the two rename rows.
+        let shard = |path: &str| LockShardId::for_path(&gp(path), levels);
+        assert!(shard(edited) < shard(old));
+        assert_eq!(shard(old), shard(new));
+        let stage = |path: &str, version: &str| {
+            let lock = Lock {
+                entries: vec![entry(edited, version), entry(path, "same")],
+            };
+            stage_lock(tmp.path(), &lock, levels)
+        };
+        let before = stage(old, "before");
+        let after = stage(new, "after");
+        let diff = |selection: &Selection| {
+            compare_snapshots(&before, &after, selection, Unchanged::Drop).unwrap()
+        };
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        let rows = diff(&Selection::root());
+        assert_eq!(reads() - start, 4, "read each differing blob once");
+        assert_eq!(
+            rows,
+            [
+                ChangedRow {
+                    path: gp(old),
+                    change: RowChange::Removed,
+                },
+                ChangedRow {
+                    path: gp(edited),
+                    change: RowChange::Modified { oid: oid("after") },
+                },
+                ChangedRow {
+                    path: gp(new),
+                    change: RowChange::Added { oid: oid("same") },
+                },
+            ]
+        );
+        let scope = scoped_selection(std::path::Path::new(edited));
+        assert_eq!(diff(&scope), rows[1..2]);
+    }
+
+    #[test]
+    fn an_edited_parent_conflicts_with_an_edited_or_new_child_before_selection() {
+        let tmp = crate::test_harness::test_repo();
+        let root = tmp.path();
+        let levels = LockShardLevels::new(1).unwrap();
+        let (invalid, [parent, child, other]) = conflicting_revision(root, levels);
+        let scope = scoped_selection(std::path::Path::new(other.path.as_str()));
+        let edited = entry(parent.path.as_str(), "edited");
+
+        // Both conflicting shards changed content. Neither can be skipped.
+        write_single_entry_shard(root, levels, edited.clone());
+        write_single_entry_shard(root, levels, entry(child.path.as_str(), "edited"));
+        crate::test_harness::git(root, &["add", "-A"]);
+        let both = LockSnapshot::staged(&layout(root)).unwrap();
+        assert_invalid_head(compare_snapshots(&invalid, &both, &scope, Unchanged::Drop));
+
+        // The parent still has identical names when a later shard adds
+        // or removes the child. Only the HEAD snapshot is invalid now.
+        let lock = Lock {
+            entries: vec![edited, other],
+        };
+        let valid = stage_lock(root, &lock, levels);
+        assert_invalid_head(compare_snapshots(&valid, &invalid, &scope, Unchanged::Drop));
+        assert_invalid_head(compare_snapshots(&invalid, &valid, &scope, Unchanged::Drop));
     }
 
     #[test]
