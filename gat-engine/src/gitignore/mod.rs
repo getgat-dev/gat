@@ -292,20 +292,20 @@ impl<'cfg> BlockConfig<'cfg> {
                 scratch.clear();
                 (GitIgnoreRule::append_exact_path(&mut scratch, path)? == line).then_some(())
             };
-            // Catch a changed tail before comparing a long common prefix.
-            let mut rows = lock.entries();
-            matches(rows.next_back()?.path, lines.next_back()?)?;
-            for entry in rows {
-                matches(entry.path, lines.next()?)?;
+            // Check the tail before merging a long common prefix. Both ends
+            // must use the same path order as generation, even across shards.
+            matches(lock.last_path()?, lines.next_back()?)?;
+            for path in lock.ordered_paths().take(lock.len() - 1) {
+                matches(path, lines.next()?)?;
             }
             return lines.next().is_none().then_some(Edit::Unchanged);
         }
 
         let mut out = String::from(HEADER);
         let mut previous = None;
-        for entry in lock.ordered_entries(None) {
+        for path in lock.ordered_paths() {
             let start = out.len();
-            GitIgnoreRule::append_exact_path(&mut out, entry.path)?;
+            GitIgnoreRule::append_exact_path(&mut out, path)?;
             // Git escaping can disturb path order.
             if let Some(range) = previous
                 && out[range] >= out[start..]
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_block_can_render_shards_directly_in_path_order() {
+    fn sharded_blocks_are_written_and_recognized_in_path_order() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         // The second name belongs to 00.tsv, ahead of the first on disk.
@@ -672,9 +672,11 @@ mod tests {
         .unwrap();
         let lock = LockStore::read_repository(repo.layout()).unwrap();
         assert_eq!(lock.entries().next().unwrap().path, "file-0000344.bin");
+        let block = merged_block("/a\n/file-0000344.bin\n");
+        assert_eq!(BlockConfig::exact_block("", None, &lock), Some(Edit::Replace(block.clone())));
         assert_eq!(
-            BlockConfig::exact_block("", None, &lock),
-            Some(Edit::Replace(merged_block("/a\n/file-0000344.bin\n")))
+            BlockConfig::exact_block(&block, managed_block::extract_body(&block), &lock),
+            Some(Edit::Unchanged)
         );
     }
 
