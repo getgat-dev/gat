@@ -59,22 +59,28 @@ impl ShardReader<'_> {
     fn changed_file(
         &self,
         id: LockShardId,
-        data: Vec<u8>,
+        blob: gix::Blob<'_>,
         catalog: &DesiredRefresh,
         known: bool,
     ) -> Result<(Option<DecodedShard>, Validation), LockSnapshotError> {
         let shared = catalog
             .shard_identity(id)
-            .is_some_and(|expected| ShardContentIdentity::hash(&data) == expected);
-        let mut validation = Validation::default();
-        if shared && (known || id.is_flat()) {
-            return Ok((None, validation));
+            .is_some_and(|expected| ShardContentIdentity::hash(&blob.data) == expected);
+        if shared {
+            let check = if known || id.is_flat() {
+                Validation::default()
+            } else {
+                Validation::for_file(id, &self.decode(&blob.data)?)
+            };
+            return Ok((None, check));
         }
-        let file = (id, self.decode(data)?);
-        if !known {
-            validation.observe(&file);
-        }
-        Ok(((!shared).then_some(file), validation))
+        let file = self.decode_owned(blob.detach().data)?;
+        let validation = if known {
+            Validation::default()
+        } else {
+            Validation::for_file(id, &file)
+        };
+        Ok((Some((id, file)), validation))
     }
 }
 
@@ -111,10 +117,13 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let reader = snapshot.reader();
+        let mut checkout = snapshot
+            .head_checkout()
+            .map(crate::lock::CheckoutPaths::new);
         for shard in &snapshot.shards {
-            let data = reader.read_blob(&snapshot.repo, shard)?;
+            let blob = reader.read_blob(&snapshot.repo, shard, checkout.as_mut())?;
             let (file, check) =
-                reader.changed_file(shard.id, data, self.current.refresh(), known)?;
+                reader.changed_file(shard.id, blob, self.current.refresh(), known)?;
             self.validation.include(check);
             let indexed = self.unmatched.remove(&shard.id);
             if let Some((id, file)) = file {
@@ -154,17 +163,21 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let catalog = self.current.refresh();
-        let inputs = snapshot.map_shards(&snapshot.shards, None, |reader, shard, data| {
-            let (file, check) = reader.changed_file(shard.id, data, catalog, known)?;
-            let selected = file.map(|(id, file)| {
-                if selection.is_unrestricted() {
-                    retain_shard(id, file)
-                } else {
-                    (id, file.into_compact(Some(selection)))
-                }
-            });
-            Ok((selected, check))
-        })?;
+        let inputs = snapshot.map_shards(
+            &snapshot.shards,
+            snapshot.head_checkout(),
+            |reader, id, blob| {
+                let (file, check) = reader.changed_file(id, blob, catalog, known)?;
+                let selected = file.map(|(id, file)| {
+                    if selection.is_unrestricted() {
+                        retain_shard(id, file)
+                    } else {
+                        (id, file.into_compact(Some(selection)))
+                    }
+                });
+                Ok((selected, check))
+            },
+        )?;
         let mut files = Vec::new();
         for (shard, (file, check)) in snapshot.shards.iter().zip(inputs) {
             self.validation.include(check);
