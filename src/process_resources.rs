@@ -12,6 +12,7 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessResourcePolicy {
     cpu: NonZeroUsize,
+    use_current_thread: bool,
     tokio_worker: NonZeroUsize,
     tokio_blocking: NonZeroUsize,
 }
@@ -19,16 +20,35 @@ struct ProcessResourcePolicy {
 impl ProcessResourcePolicy {
     fn for_command(command: &Command, parallelism: Option<NonZeroUsize>) -> Self {
         let cpu_threads = parallelism.unwrap_or(NonZeroUsize::MIN);
-        let cpu = match command {
-            // Lock readers spend most of their parallel work decoding and
-            // validating rows. Keep one worker per available CPU.
-            Command::Diff { .. } | Command::LsFiles { .. } | Command::Mount { .. } => cpu_threads,
+        // These commands run parallel iterators synchronously. The caller
+        // can participate, and one Tokio worker can handle signals.
+        let synchronous = matches!(
+            command,
+            Command::Diff { .. } | Command::LsFiles { .. } | Command::Mount { .. }
+        );
+        let trust_state = matches!(
+            command,
+            Command::Sync {
+                trust_state: true,
+                rematerialize: false,
+                ..
+            }
+        );
+        let cpu = if synchronous || trust_state {
+            cpu_threads
+        } else {
             // Allow worktree operations to overlap synchronous file I/O.
-            _ => NonZeroUsize::new(cpu_threads.get().saturating_mul(4)).unwrap(),
+            NonZeroUsize::new(cpu_threads.get().saturating_mul(4)).unwrap()
         };
         Self {
             cpu,
-            tokio_worker: NonZeroUsize::new(cpu_threads.get().min(2)).unwrap(),
+            // Leave a dedicated worker available even on a single CPU.
+            use_current_thread: synchronous && cpu.get() > 1,
+            tokio_worker: if synchronous {
+                NonZeroUsize::MIN
+            } else {
+                NonZeroUsize::new(cpu_threads.get().min(2)).unwrap()
+            },
             tokio_blocking: LOCAL_TRANSFER_CONCURRENCY,
         }
     }
@@ -51,10 +71,11 @@ pub enum ProcessResourcesError {
 pub fn initialize(command: &Command) -> Result<tokio::runtime::Runtime, ProcessResourcesError> {
     let policy =
         ProcessResourcePolicy::for_command(command, std::thread::available_parallelism().ok());
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(policy.cpu.get())
-        .build_global()
-        .map_err(ProcessResourcesError::Rayon)?;
+    let mut pool = rayon::ThreadPoolBuilder::new().num_threads(policy.cpu.get());
+    if policy.use_current_thread {
+        pool = pool.use_current_thread();
+    }
+    pool.build_global().map_err(ProcessResourcesError::Rayon)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(policy.tokio_worker.get())
@@ -83,9 +104,32 @@ mod tests {
             "gat ls-files",
             "gat mount update data",
         ] {
-            assert_eq!(policy(args, NonZeroUsize::new(7)).cpu.get(), 7, "{args}");
-            assert_eq!(policy(args, None).cpu.get(), 1, "{args}");
+            let multiple = policy(args, NonZeroUsize::new(7));
+            assert_eq!(multiple.cpu.get(), 7, "{args}");
+            assert!(multiple.use_current_thread, "{args}");
+            assert_eq!(multiple.tokio_worker.get(), 1, "{args}");
+
+            let single = policy(args, None);
+            assert_eq!(single.cpu.get(), 1, "{args}");
+            assert!(!single.use_current_thread, "{args}");
         }
+    }
+
+    #[test]
+    fn trusting_state_keeps_transfer_workers_available() {
+        let trusted = policy("gat sync --trust-state", NonZeroUsize::new(4));
+        assert_eq!(trusted.cpu.get(), 4);
+        assert!(!trusted.use_current_thread);
+        assert_eq!(trusted.tokio_worker.get(), 2);
+    }
+
+    #[test]
+    fn rematerializing_files_keeps_io_parallelism_even_with_trust_state() {
+        let cpus = NonZeroUsize::new(4);
+        assert_eq!(
+            policy("gat sync --trust-state --rematerialize", cpus),
+            policy("gat sync", cpus)
+        );
     }
 
     #[test]
