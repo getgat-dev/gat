@@ -56,7 +56,17 @@ impl ValidatedLock {
         merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
     }
 
-    pub(crate) fn ordered_paths(&self) -> impl Iterator<Item = GatPathRef<'_>> {
+    /// The greatest path is the maximum of the shard tails.
+    #[must_use]
+    pub fn last_path(&self) -> Option<GatPathRef<'_>> {
+        self.files
+            .iter()
+            .filter_map(|(_, file)| file.entries().next_back().map(|row| row.path))
+            .max()
+    }
+
+    /// Borrow just the paths in lexical order.
+    pub fn ordered_paths(&self) -> impl Iterator<Item = GatPathRef<'_>> {
         super::merged_paths(self.files.iter().map(|(_, file)| file.rows()))
     }
 
