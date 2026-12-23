@@ -638,6 +638,10 @@ impl NameSet {
         self.lengths |= other.lengths;
         self.endings |= other.endings;
     }
+
+    const fn disjoint(self, other: Self) -> bool {
+        self.lengths & other.lengths == 0 || self.endings & other.endings == 0
+    }
 }
 
 /// Combine only across distinct IDs at one depth. Correct placement
@@ -657,16 +661,28 @@ impl PathSummary {
         if !id.is_flat() {
             for (path, _) in file.rows() {
                 id.validate_path(path)?;
-                if summary.disjoint() {
-                    let path = path.as_str();
-                    summary.files.observe(path);
-                    for (end, _) in path.match_indices('/') {
-                        summary.directories.observe(&path[..end]);
-                    }
-                }
+                // Later additions need the complete masks even when this
+                // file already required an exact check.
+                summary.observe_path(path, |_| false);
             }
         }
         Ok(summary)
+    }
+
+    /// A known directory (including its trailing slash) is already
+    /// represented in the validated base.
+    pub(crate) fn observe_path(
+        &mut self,
+        path: GatPathRef<'_>,
+        known_directory: impl Fn(&str) -> bool,
+    ) {
+        let path = path.as_str();
+        self.files.observe(path);
+        for (end, _) in path.match_indices('/') {
+            if !known_directory(&path[..=end]) {
+                self.directories.observe(&path[..end]);
+            }
+        }
     }
 
     pub(crate) const fn include(&mut self, other: Self) {
@@ -675,8 +691,15 @@ impl PathSummary {
     }
 
     pub(crate) const fn disjoint(self) -> bool {
-        self.files.lengths & self.directories.lengths == 0
-            || self.files.endings & self.directories.endings == 0
+        self.files.disjoint(self.directories)
+    }
+
+    /// The base has already passed a whole-lock check, so only names
+    /// introduced by this change can create a new conflict.
+    pub(crate) const fn can_extend(self, added: Self) -> bool {
+        added.disjoint()
+            && self.files.disjoint(added.directories)
+            && self.directories.disjoint(added.files)
     }
 }
 

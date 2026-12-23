@@ -1097,6 +1097,40 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_collision_does_not_hide_later_paths_or_force_a_rescan() {
+        let tmp = crate::test_harness::test_repo();
+        let root = tmp.path();
+        let levels = LockShardLevels::new(1).unwrap();
+        // In ae.tsv the directory a0 and the file b0 collide in both
+        // masks. The file z0539 follows that collision. z0 is in fd.tsv.
+        let mut lock = Lock {
+            entries: ["a0/f169", "b0", "z0", "z0539"]
+                .map(|name| entry(name, "same"))
+                .into(),
+        };
+        let known = stage_lock(root, &lock, levels);
+        let scope = scoped_selection(std::path::Path::new("missing"));
+        compare_snapshots(&known, &known, &scope, Unchanged::Drop).unwrap();
+
+        lock.entries.insert(1, entry("a0/f510", "added"));
+        let sibling = stage_lock(root, &lock, levels);
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        compare_snapshots(&known, &sibling, &scope, Unchanged::Drop).unwrap();
+        assert_eq!(reads() - start, 2, "only the two versions of ae.tsv");
+
+        write_single_entry_shard(root, levels, entry("z0539/part", "conflict"));
+        crate::test_harness::commit_all(root, "a conflict after the collision");
+        let invalid = LockSnapshot::at_rev(&layout(root), &"HEAD".into()).unwrap();
+        assert_invalid_head(compare_snapshots(
+            &invalid,
+            &sibling,
+            &scope,
+            Unchanged::Drop,
+        ));
+    }
+
+    #[test]
     fn content_only_diff_skips_shared_files_and_status_reuses_verified_paths() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());

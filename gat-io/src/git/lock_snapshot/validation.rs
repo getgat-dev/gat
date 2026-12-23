@@ -28,6 +28,38 @@ impl Validation {
         }
     }
 
+    /// Equal paths in the same shard already passed placement and
+    /// cross-file checks. Since names below a directory are contiguous,
+    /// either neighbor can also establish that a prefix already exists.
+    pub(super) fn observe_changes(
+        &mut self,
+        candidate: &DecodedShard,
+        known: Option<&DecodedShard>,
+    ) {
+        let Some((_, prior)) = known else {
+            return self.observe(candidate);
+        };
+        let (id, file) = candidate;
+        let mut old = prior.entries().peekable();
+        let mut previous = "";
+        for row in file.entries() {
+            while let Some(entry) = old.next_if(|entry| entry.path < row.path) {
+                previous = entry.path.as_str();
+            }
+            let next = old.peek().map_or("", |entry| entry.path.as_str());
+            if row.path == next {
+                continue;
+            }
+            if id.validate_path(row.path).is_err() {
+                self.misplaced = true;
+                return;
+            }
+            self.summary.observe_path(row.path, |dir| {
+                previous.starts_with(dir) || next.starts_with(dir)
+            });
+        }
+    }
+
     pub(super) const fn include(&mut self, other: Self) {
         self.summary.include(other.summary);
         self.misplaced |= other.misplaced;
@@ -35,15 +67,16 @@ impl Validation {
 
     /// Reusing a superset is conservative. Removed names may cause an
     /// unnecessary merge later but can never mask a real conflict.
-    pub(super) fn with_base(self, mut base: PathSummary, subset: bool) -> Option<PathSummary> {
-        if self.misplaced {
-            return None;
-        }
-        if subset {
-            return Some(base);
+    pub(super) fn with_base(
+        self,
+        mut base: PathSummary,
+        snapshot: &LockSnapshot,
+    ) -> Result<PathSummary, LockSnapshotError> {
+        if self.misplaced || !base.can_extend(self.summary) {
+            snapshot.read_lock()?;
         }
         base.include(self.summary);
-        base.disjoint().then_some(base)
+        Ok(base)
     }
 
     pub(super) fn finish(self, snapshot: &LockSnapshot) -> Result<PathSummary, LockSnapshotError> {
@@ -77,7 +110,7 @@ impl LockSnapshot {
 
     fn validation_key(&self) -> Key {
         let mut key = blake3::Hasher::new();
-        key.update(b"gat:validated-lock:v1\0");
+        key.update(b"gat:validated-lock:v2\0");
         key.update(&[self.shard_levels.get(), self.repo.object_hash() as u8]);
         // The layout fixes the prefix width, and one repository uses
         // a single Git object hash algorithm.

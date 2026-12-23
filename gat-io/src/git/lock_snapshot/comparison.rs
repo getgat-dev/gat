@@ -65,7 +65,7 @@ impl LockSnapshot {
         diff: &mut LockDiff,
     ) -> Result<(), LockSnapshotError> {
         let cache = ValidationCache::open(self);
-        let mut left = cache.lookup(self);
+        let left = cache.lookup(self);
         if self.shards == other.shards {
             let check =
                 self.compare_shared(&self.shards, selection, unchanged, left.is_some(), diff)?;
@@ -74,7 +74,7 @@ impl LockSnapshot {
             }
             return Ok(());
         }
-        let mut right = cache.lookup(other);
+        let right = cache.lookup(other);
         let known = (left.is_some(), right.is_some());
         let mut shared = Vec::new();
         let mut changed = Vec::new();
@@ -105,30 +105,19 @@ impl LockSnapshot {
             diff.append(rows);
         }
 
-        // A certified input covers every shared name. A subset needs no
-        // new cross-file check. For new names, conservative summaries can
-        // sometimes exclude all conflicts without opening the shared files.
-        match (left, right) {
-            (Some(base), None) => right = check.after.with_base(base, !check.added_paths),
-            (None, Some(base)) => left = check.before.with_base(base, !check.added_paths),
-            _ => {}
-        }
-        let certified = left.is_some() && right.is_some();
+        // Either certified input covers all the shared names. Only
+        // additions to that input can introduce new conflicts.
+        let certified = left.is_some() || right.is_some();
         let shared_check = self.compare_shared(&shared, selection, unchanged, certified, diff)?;
-        if known == (true, true) {
-            return Ok(());
-        }
-        let before = if let Some(paths) = left {
-            paths
-        } else {
-            check.before.include(shared_check);
-            check.before.finish(self)?
-        };
-        let after = if let Some(paths) = right {
-            paths
-        } else {
-            check.after.include(shared_check);
-            check.after.finish(other)?
+        let (before, after) = match (left, right) {
+            (Some(_), Some(_)) => return Ok(()),
+            (Some(base), None) => (base, check.after.with_base(base, other)?),
+            (None, Some(base)) => (check.before.with_base(base, self)?, base),
+            (None, None) => {
+                check.before.include(shared_check);
+                check.after.include(shared_check);
+                (check.before.finish(self)?, check.after.finish(other)?)
+            }
         };
         cache.remember(&[(self, before), (other, after)]);
         Ok(())
@@ -194,7 +183,6 @@ impl LockSnapshot {
 struct PairValidation {
     before: Validation,
     after: Validation,
-    added_paths: bool,
 }
 
 impl PairValidation {
@@ -205,24 +193,18 @@ impl PairValidation {
         (before_known, after_known): (bool, bool),
     ) {
         if !before_known && let Some(file) = before {
-            self.before.observe(file);
+            self.before
+                .observe_changes(file, after.filter(|_| after_known));
         }
         if !after_known && let Some(file) = after {
-            self.after.observe(file);
-        }
-        if !self.added_paths {
-            self.added_paths = match (before_known, after_known) {
-                (true, false) => !covers_paths(before, after),
-                (false, true) => !covers_paths(after, before),
-                _ => false,
-            };
+            self.after
+                .observe_changes(file, before.filter(|_| before_known));
         }
     }
 
     const fn include(&mut self, other: Self) {
         self.before.include(other.before);
         self.after.include(other.after);
-        self.added_paths |= other.added_paths;
     }
 }
 
@@ -234,16 +216,6 @@ impl ShardReader<'_> {
     ) -> Result<DecodedShard, LockSnapshotError> {
         Ok((shard.id, self.decode(self.read_blob(repo, shard)?)?))
     }
-}
-
-/// Each file was decoded in strict path order. Match every candidate
-/// against a distinct row in the same certified shard.
-fn covers_paths(known: Option<&DecodedShard>, candidate: Option<&DecodedShard>) -> bool {
-    let mut rows = known.into_iter().flat_map(|(_, file)| file.entries());
-    candidate
-        .into_iter()
-        .flat_map(|(_, file)| file.entries())
-        .all(|row| rows.by_ref().any(|prior| prior.path == row.path))
 }
 
 /// Pair two sorted file catalogs, including one-sided additions and removals.
