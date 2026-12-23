@@ -5,6 +5,7 @@
 //! `RemoteExecutor` controls remote jobs and physical requests, while this
 //! module only owns process-wide worker capacity.
 
+use crate::cli::Command;
 use gat_engine::LOCAL_TRANSFER_CONCURRENCY;
 use std::num::NonZeroUsize;
 
@@ -16,18 +17,21 @@ struct ProcessResourcePolicy {
 }
 
 impl ProcessResourcePolicy {
-    fn from_parallelism(parallelism: Option<NonZeroUsize>) -> Self {
+    fn for_command(command: &Command, parallelism: Option<NonZeroUsize>) -> Self {
         let cpu_threads = parallelism.unwrap_or_else(|| NonZeroUsize::new(1).unwrap());
+        let cpu = match command {
+            // Committed comparisons work in batches of Git objects. Small
+            // changes often need only two blobs. Larger comparisons spend
+            // most of their time inflating, decoding and validating them.
+            Command::Diff { rev2: Some(_), .. } => cpu_threads,
+            // Allow worktree operations to overlap synchronous file I/O.
+            _ => NonZeroUsize::new(cpu_threads.get().saturating_mul(4)).unwrap(),
+        };
         Self {
-            // This pool also performs synchronous file I/O; overlap its waits.
-            cpu: NonZeroUsize::new(cpu_threads.get().saturating_mul(4)).unwrap(),
+            cpu,
             tokio_worker: NonZeroUsize::new(cpu_threads.get().min(2)).unwrap(),
             tokio_blocking: LOCAL_TRANSFER_CONCURRENCY,
         }
-    }
-
-    fn detect() -> Self {
-        Self::from_parallelism(std::thread::available_parallelism().ok())
     }
 }
 
@@ -45,8 +49,9 @@ pub enum ProcessResourcesError {
 /// The returned runtime must remain alive until all command work and output
 /// rendering complete. Rayon is initialized before the runtime because its
 /// global pool can only be configured once per process.
-pub fn initialize() -> Result<tokio::runtime::Runtime, ProcessResourcesError> {
-    let policy = ProcessResourcePolicy::detect();
+pub fn initialize(command: &Command) -> Result<tokio::runtime::Runtime, ProcessResourcesError> {
+    let policy =
+        ProcessResourcePolicy::for_command(command, std::thread::available_parallelism().ok());
     rayon::ThreadPoolBuilder::new()
         .num_threads(policy.cpu.get())
         .build_global()
@@ -64,9 +69,28 @@ pub fn initialize() -> Result<tokio::runtime::Runtime, ProcessResourcesError> {
 mod tests {
     use super::*;
 
+    fn diff(rev2: Option<&str>) -> Command {
+        Command::Diff {
+            rev1: Some("main".into()),
+            rev2: rev2.map(String::from),
+            selection: crate::cli::RepositorySelectionArgs::default(),
+        }
+    }
+
+    #[test]
+    fn committed_comparisons_use_one_worker_per_cpu() {
+        let command = diff(Some("HEAD"));
+        let policy = ProcessResourcePolicy::for_command(&command, NonZeroUsize::new(7));
+        assert_eq!(policy.cpu.get(), 7);
+        assert_eq!(
+            ProcessResourcePolicy::for_command(&command, None).cpu.get(),
+            1
+        );
+    }
+
     #[test]
     fn policy_uses_minimal_workers_when_parallelism_detection_fails() {
-        let policy = ProcessResourcePolicy::from_parallelism(None);
+        let policy = ProcessResourcePolicy::for_command(&diff(None), None);
         assert_eq!(policy.cpu.get(), 4);
         assert_eq!(policy.tokio_worker.get(), 1);
         assert_eq!(
@@ -77,7 +101,7 @@ mod tests {
 
     #[test]
     fn policy_bounds_async_workers_independently_of_cpu_workers() {
-        let policy = ProcessResourcePolicy::from_parallelism(Some(NonZeroUsize::new(7).unwrap()));
+        let policy = ProcessResourcePolicy::for_command(&diff(None), NonZeroUsize::new(7));
         assert_eq!(policy.cpu.get(), 28);
         assert_eq!(policy.tokio_worker.get(), 2);
         assert_eq!(

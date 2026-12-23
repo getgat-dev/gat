@@ -2,7 +2,6 @@ mod comparison;
 mod current;
 mod validation;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -408,7 +407,7 @@ impl LockSnapshot {
         + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
-        let batches = self.map_batches(shards, |repo, offset, batch| {
+        let batches = map_batches(&self.repo, shards, |repo, offset, batch| {
             batch
                 .iter()
                 .enumerate()
@@ -424,29 +423,6 @@ impl LockSnapshot {
                 .collect::<Result<Vec<_>, _>>()
         })?;
         Ok(batches.into_iter().flatten().collect())
-    }
-
-    /// Keep one open object store. Each worker gets its own Git handle,
-    /// and diagnostics follow shard order regardless of scheduling.
-    fn map_batches<I: Sync, T: Send>(
-        &self,
-        items: &[I],
-        read: impl Fn(&gix::Repository, usize, &[I]) -> Result<T, LockSnapshotError> + Sync,
-    ) -> Result<Vec<T>, LockSnapshotError> {
-        let size = items
-            .len()
-            .div_ceil(rayon::current_num_threads())
-            .max(FILES_PER_JOB);
-        if items.len() <= size {
-            return Ok(vec![read(&self.repo, 0, items)?]);
-        }
-        let repo = self.repo.as_ref().clone().into_sync();
-        let results: Vec<_> = items
-            .par_chunks(size)
-            .enumerate()
-            .map(|(i, batch)| read(&repo.to_thread_local(), i * size, batch))
-            .collect();
-        results.into_iter().collect()
     }
 
     fn new(
@@ -492,6 +468,29 @@ impl LockSnapshot {
     fn invalid(&self, source: impl std::error::Error + Send + Sync + 'static) -> LockSnapshotError {
         LockSnapshotError::invalid(&self.root, &self.label, source)
     }
+}
+
+/// Keep one open object store. Each worker gets its own Git handle,
+/// and diagnostics follow shard order regardless of scheduling.
+fn map_batches<I: Sync, T: Send>(
+    repo: &gix::Repository,
+    items: &[I],
+    read: impl Fn(&gix::Repository, usize, &[I]) -> Result<T, LockSnapshotError> + Sync,
+) -> Result<Vec<T>, LockSnapshotError> {
+    let size = items
+        .len()
+        .div_ceil(rayon::current_num_threads())
+        .max(FILES_PER_JOB);
+    if items.len() <= size {
+        return Ok(vec![read(repo, 0, items)?]);
+    }
+    let repo = repo.clone().into_sync();
+    let results: Vec<_> = items
+        .par_chunks(size)
+        .enumerate()
+        .map(|(i, batch)| read(&repo.to_thread_local(), i * size, batch))
+        .collect();
+    results.into_iter().collect()
 }
 
 /// Git hashes include the object kind and length. Use only the exact
@@ -601,40 +600,60 @@ fn collect_tree_shards(
     tree_id: gix::ObjectId,
     shards: &mut Vec<SnapshotShard>,
 ) -> Result<(), LockSnapshotError> {
-    // Keep one path buffer per pending directory. A wide lock can contain
-    // thousands of leaves, none of which need an owned path after parsing.
-    let mut pending = VecDeque::from([(tree_id, prefix.trim_end_matches('/').to_owned())]);
-    while let Some((id, mut path)) = pending.pop_front() {
-        let tree = repo.find_tree(id).map_err(|source| {
-            LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
-        })?;
-        path.push('/');
-        let base = path.len();
-        for entry in tree.iter() {
-            let entry = entry.map_err(|source| {
-                LockSnapshotError::object(root, label, format!("traversing {label} tree"), source)
-            })?;
-            let name = std::str::from_utf8(entry.filename()).map_err(|source| {
-                LockSnapshotError::invalid_with_detail(
-                    root,
-                    label,
-                    "gat.lock path is not valid UTF-8",
-                    source,
-                )
-            })?;
-            path.truncate(base);
-            path.push_str(name);
-            if entry.mode().is_tree() {
-                pending.push_back((entry.object_id(), path.clone()));
-            } else {
-                shards.push(SnapshotShard::from_entry(
-                    root,
-                    label,
-                    &path,
-                    entry.mode().into(),
-                    entry.object_id(),
-                )?);
+    // Read each tree level in order. Distribute wide levels across the
+    // same Git workers as the blobs. Only directories need owned paths.
+    let mut level = vec![(tree_id, prefix.trim_end_matches('/').to_owned())];
+    while !level.is_empty() {
+        let batches = map_batches(repo, &level, |repo, _, dirs| {
+            let mut children = Vec::new();
+            let mut files = Vec::new();
+            let mut path = String::new();
+            for (id, prefix) in dirs {
+                let tree = repo.find_tree(*id).map_err(|source| {
+                    LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
+                })?;
+                path.clear();
+                path.push_str(prefix);
+                path.push('/');
+                let base = path.len();
+                for entry in tree.iter() {
+                    let entry = entry.map_err(|source| {
+                        LockSnapshotError::object(
+                            root,
+                            label,
+                            format!("traversing {label} tree"),
+                            source,
+                        )
+                    })?;
+                    let name = std::str::from_utf8(entry.filename()).map_err(|source| {
+                        LockSnapshotError::invalid_with_detail(
+                            root,
+                            label,
+                            "gat.lock path is not valid UTF-8",
+                            source,
+                        )
+                    })?;
+                    path.truncate(base);
+                    path.push_str(name);
+                    if entry.mode().is_tree() {
+                        children.push((entry.object_id(), path.clone()));
+                    } else {
+                        files.push(SnapshotShard::from_entry(
+                            root,
+                            label,
+                            &path,
+                            entry.mode().into(),
+                            entry.object_id(),
+                        )?);
+                    }
+                }
             }
+            Ok((children, files))
+        })?;
+        level.clear();
+        for (children, files) in batches {
+            level.extend(children);
+            shards.extend(files);
         }
     }
     Ok(())
@@ -798,6 +817,41 @@ mod ownership_tests {
     }
 
     #[test]
+    fn replacing_a_validated_blob_disables_cached_and_checkout_reuse() {
+        let (_tmp, root) = snapshot_repo(LockShardLevels::FLAT, &["a"]);
+        let head = || LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        let compare = |lock: &LockSnapshot| {
+            lock.compare_to(lock, &Selection::root(), gat_core::lock::Unchanged::Drop)
+        };
+        let original = head();
+        assert!(compare(&original).unwrap().is_empty());
+
+        let path = root.join("gat.lock");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "invalid").unwrap();
+        git(&root, &["add", "gat.lock"]);
+        let replacement = LockSnapshot::staged(&layout(&root)).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        git(
+            &root,
+            &[
+                "replace",
+                &original.shards[0].blob.to_string(),
+                &replacement.shards[0].blob.to_string(),
+            ],
+        );
+        let replaced = head();
+        assert_eq!(
+            compare(&replaced).unwrap_err().kind(),
+            LockSnapshotErrorKind::InvalidSnapshot
+        );
+        assert_eq!(
+            replaced.read_project_lock().unwrap_err().kind(),
+            LockSnapshotErrorKind::InvalidSnapshot
+        );
+    }
+
+    #[test]
     fn invalid_or_unwritable_validation_cache_falls_back_to_full_reads() {
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &["a", "z"]);
         let lock = LockSnapshot::staged(&layout(&root)).unwrap();
@@ -904,7 +958,7 @@ mod ownership_tests {
 
     #[test]
     fn local_projects_fall_back_per_shard_and_never_adopt_untracked_rows() {
-        let names: Vec<_> = (0..64).map(|i| format!("p{i:03}")).collect();
+        let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(2).unwrap(), &paths);
         let lock = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();

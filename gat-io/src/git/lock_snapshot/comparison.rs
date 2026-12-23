@@ -5,7 +5,7 @@ use gat_core::lock::{ChangedRow, EntryBuffer, LockDiff, LockShardId, Unchanged};
 use gat_core::selection::Selection;
 
 use super::validation::{Validation, ValidationCache};
-use super::{LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
+use super::{LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard, map_batches};
 use crate::lock::DecodedShard;
 
 impl LockSnapshot {
@@ -88,7 +88,7 @@ impl LockSnapshot {
         // Each worker retains at most one pair of files and its output.
         let from = self.reader();
         let to = other.reader();
-        let batches = self.map_batches(&changed, |repo, _, batch| {
+        let batches = map_batches(&self.repo, &changed, |repo, _, batch| {
             let mut rows = LockDiff::new(unchanged);
             let mut check = PairValidation::default();
             for &(a, b) in batch {
@@ -163,7 +163,7 @@ impl LockSnapshot {
                 Ok(())
             };
             if self.shard_levels.get() > 1 {
-                self.map_batches(shared, verify)?;
+                map_batches(&self.repo, shared, verify)?;
             } else {
                 verify(&self.repo, 0, shared)?;
             }
