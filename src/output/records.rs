@@ -2,7 +2,7 @@
 //! validated domain values, never from presentation text.
 
 use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::{EntryRef, LockEntry};
+use gat_core::lock::{EntryBuffer, EntryRef, LockEntry};
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -23,13 +23,12 @@ pub enum FileListing {
     Records(FileRecords),
 }
 
-/// Encode validated rows while their paths are available. Hold the
-/// complete result until the command succeeds so a late error cannot
-/// expose a partial listing.
+/// Defer encoding until the command succeeds. A late read error cannot
+/// expose a partial listing. Only one batch of encoded rows lives at a time.
 #[derive(Debug)]
 pub struct FileRecords {
     format: RecordFormat,
-    bytes: Vec<u8>,
+    rows: EntryBuffer,
 }
 
 impl FileListing {
@@ -44,7 +43,7 @@ impl FileListing {
     pub const fn records(format: RecordFormat) -> Self {
         Self::Records(FileRecords {
             format,
-            bytes: Vec::new(),
+            rows: EntryBuffer::new(),
         })
     }
 
@@ -52,18 +51,18 @@ impl FileListing {
     pub fn push(&mut self, entry: LockEntry<'_>) {
         match self {
             Self::Report(paths) => paths.push(|| entry.into_owned().path),
-            Self::Records(records) => records.push(entry.as_borrowed()),
+            Self::Records(records) => records.rows.push(entry.as_borrowed()),
         }
     }
 }
 
 impl FileRecords {
-    fn push(&mut self, entry: EntryRef<'_>) {
-        write_record(&mut self.bytes, self.format, entry).expect("writing to a Vec cannot fail");
-    }
-
     pub(super) fn render(&self, output: &mut Output<'_>) -> Result<(), WriteFailure> {
-        output.stdout_records(&self.bytes)
+        output.stdout_records(|out| {
+            self.rows
+                .entries()
+                .try_for_each(|entry| write_record(out, self.format, entry))
+        })
     }
 }
 
