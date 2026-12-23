@@ -522,7 +522,14 @@ fn directory_length_collisions_require_an_exact_merge() {
     for len in [2, 63, 64, 65, 127, 128, 129] {
         let name = format!("é{}", "a".repeat(len - 2));
         let child = format!("{name}/sub/file");
-        let unrelated = format!("{}{}", "b".repeat(64), name);
+        // Keep the middle and final bytes equal while adding exactly
+        // one full turn to the length mask, including for two-byte é.
+        let pad = if len == 2 {
+            "é".repeat(16)
+        } else {
+            "a".repeat(32)
+        };
+        let unrelated = format!("{pad}{name}{pad}");
         for (file, conflict) in [(&name, true), (&unrelated, false)] {
             let mut shards = [shard(file), shard(&child)];
             shards.sort_unstable_by_key(|s| s.id);

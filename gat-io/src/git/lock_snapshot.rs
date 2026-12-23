@@ -743,6 +743,26 @@ mod ownership_tests {
     }
 
     #[test]
+    fn matching_lengths_and_endings_need_not_reopen_the_lock() {
+        for paths in [
+            ["build/file", "world"],
+            ["data/SUMMARY-100", "data/group-00000/sample-00000000.bin"],
+        ] {
+            let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &paths);
+            let lock = LockSnapshot::staged(&layout(&root)).unwrap();
+            let before = test_support::shard_blob_reads();
+            let changes = lock
+                .compare_to(&lock, &Selection::root(), gat_core::lock::Unchanged::Drop)
+                .unwrap();
+            assert!(changes.is_empty());
+            assert_eq!(
+                test_support::shard_blob_reads() - before,
+                lock.shards().len()
+            );
+        }
+    }
+
+    #[test]
     fn validation_evidence_binds_each_blob_to_its_shard() {
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &["a", "z"]);
         let reader = GitReader::open(&layout(&root)).unwrap();
