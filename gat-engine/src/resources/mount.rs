@@ -312,6 +312,7 @@ fn remove_mount(
                 &name,
                 scope,
                 &existing.target,
+                detach_only,
             )?;
             // Removing a mount leaves all route definitions untouched. The
             // matching route can belong to a different configuration scope.
@@ -372,7 +373,7 @@ fn add_mount(
     }
     let (location, parsed) = parse_source(
         repo,
-        location,
+        &location,
         revision.as_ref(),
         MountSourceOrigin::Argument,
     )?;
@@ -443,86 +444,58 @@ fn add_mount(
         })
 }
 
-fn update_mount(
-    repo: &Repository,
-    mut request: MountUpdateRequest,
-    progress: &dyn ProgressReporter,
-) -> Result<MountOutcome> {
-    // Reject invalid requests before potentially cloning a source. The locked
-    // checks below remain authoritative if configuration changes meanwhile.
-    let (provisional_location, provisional_revision) = {
-        let layers = repo.load_config_layers()?;
-        let provisional = layers
-            .scoped(request.scope)
+impl MountUpdateRequest {
+    fn existing<'a>(&self, layers: &'a ConfigLayers) -> Result<&'a MountConfig> {
+        let config = layers
+            .scoped(self.scope)
             .mounts
             .by_name
-            .get(&request.name)
-            .ok_or_else(|| wrong_scope_or_not_found(&layers, &request.name, request.scope))?;
-        ensure_not_shadowed(&layers, &request.name, request.scope)?;
+            .get(&self.name)
+            .ok_or_else(|| wrong_scope_or_not_found(layers, &self.name, self.scope))?;
+        ensure_not_shadowed(layers, &self.name, self.scope)?;
+        Ok(config)
+    }
+
+    fn source<'a>(
+        &'a self,
+        mount: &'a MountConfig,
+    ) -> (&'a GitLocationSpec, Option<&'a GitRevisionSpec>) {
         (
-            request
-                .location
-                .clone()
-                .unwrap_or_else(|| provisional.url.clone()),
-            request.revision.clone().or_else(|| provisional.rev.clone()),
+            self.location.as_ref().unwrap_or(&mount.url),
+            self.revision.as_ref().or(mount.rev.as_ref()),
         )
-    };
+    }
+}
+
+fn update_mount(
+    repo: &Repository,
+    request: MountUpdateRequest,
+    progress: &dyn ProgressReporter,
+) -> Result<MountOutcome> {
     let origin = if request.location.is_some() {
         MountSourceOrigin::Argument
     } else {
         MountSourceOrigin::Saved
     };
-    let (location, source) = prepare_source(
-        repo,
-        provisional_location,
-        provisional_revision.as_ref(),
-        origin,
-        progress,
-    )?;
-    // A retry under a changed configuration must reuse the root-relative URL.
-    if request.location.is_some() {
-        request.location = Some(location.clone());
-    }
-    let mut prepared = Some((location, provisional_revision, source));
-
-    enum Attempt {
-        Applied(Box<MountOutcome>),
-        Reprepare {
-            location: GitLocationSpec,
-            revision: Option<GitRevisionSpec>,
-        },
-    }
-
     loop {
-        let attempt = repo.mounts().with_locked_config(
+        // Resolve and fetch outside the mutation lock. Compare the original
+        // inputs on reentry, even if saving the URL changes its spelling.
+        let layers = repo.load_config_layers()?;
+        let (location, revision) = request.source(request.existing(&layers)?);
+        let (saved_location, prepared_source) =
+            prepare_source(repo, location, revision, origin, progress)?;
+        let outcome = repo.mounts().with_locked_config(
             progress,
-            |mount, layers, effective| -> Result<Attempt> {
+            |mount, layers, effective| -> Result<Option<MountOutcome>> {
                 let pre_config = layers.scoped(request.scope);
-                let existing = pre_config
-                    .mounts
-                    .by_name
-                    .get(&request.name)
-                    .ok_or_else(|| {
-                        wrong_scope_or_not_found(layers, &request.name, request.scope)
-                    })?;
-                ensure_not_shadowed(layers, &request.name, request.scope)?;
+                let existing = request.existing(layers)?;
                 effective
                     .mounts
                     .check_target(&existing.target, Some(&request.name))
                     .map_err(RepositoryError::InvalidEffectiveMounts)?;
-                let location = request
-                    .location
-                    .clone()
-                    .unwrap_or_else(|| existing.url.clone());
-                let revision = request.revision.clone().or_else(|| existing.rev.clone());
-                let prepared_source = match prepared.take() {
-                    Some((prepared_location, prepared_revision, source))
-                        if prepared_location == location && prepared_revision == revision =>
-                    {
-                        source
-                    }
-                    _ => return Ok(Attempt::Reprepare { location, revision }),
-                };
+                if request.source(existing) != (location, revision) {
+                    return Ok(None);
+                }
                 let target = request
                     .target
                     .clone()
@@ -544,10 +517,10 @@ fn update_mount(
                 scoped.mounts.by_name.insert(
                     request.name.clone(),
                     MountConfig {
-                        url: location,
+                        url: saved_location,
                         target: target.clone(),
                         path: path.clone(),
-                        rev: revision,
+                        rev: revision.cloned(),
                         rev_lock: Some(prepared_source.rev_lock()),
                         include: include.clone(),
                         exclude: exclude.clone(),
@@ -580,46 +553,36 @@ fn update_mount(
                     post_effective,
                     prepared_source.into_rows(selection),
                 ))?;
-                Ok(Attempt::Applied(Box::new(MountOutcome::Updated {
+                Ok(Some(MountOutcome::Updated {
                     scope: request.scope,
                     name: request.name.clone(),
                     target,
                     removed: applied.removed,
                     added: applied.imported,
                     route,
-                })))
+                }))
             },
         )?;
 
-        match attempt {
-            Attempt::Applied(outcome) => return Ok(*outcome),
-            Attempt::Reprepare { location, revision } => {
-                let (location, source) = prepare_source(
-                    repo,
-                    location,
-                    revision.as_ref(),
-                    MountSourceOrigin::Saved,
-                    progress,
-                )?;
-                prepared = Some((location, revision, source));
-            }
+        if let Some(outcome) = outcome {
+            return Ok(outcome);
         }
     }
 }
 
 fn parse_source(
     repo: &Repository,
-    location: GitLocationSpec,
+    location: &GitLocationSpec,
     revision: Option<&GitRevisionSpec>,
     origin: MountSourceOrigin,
 ) -> Result<(GitLocationSpec, MountSourceLocation)> {
-    MountSourceLocation::parse(repo, &location, origin)
-        .map_err(|error| source_error(error, location, revision.cloned()))
+    MountSourceLocation::parse(repo, location, origin)
+        .map_err(|error| source_error(error, location.clone(), revision.cloned()))
 }
 
 fn prepare_source(
     repo: &Repository,
-    location: GitLocationSpec,
+    location: &GitLocationSpec,
     revision: Option<&GitRevisionSpec>,
     origin: MountSourceOrigin,
     progress: &dyn ProgressReporter,
@@ -707,10 +670,11 @@ fn ensure_removal_does_not_reveal_ownership_change(
     name: &MountName,
     scope: ConfigScope,
     removed_target: &GatPath,
+    detach_only: bool,
 ) -> Result<()> {
     if let Some((revealed_scope, target)) =
         layers.revealed_mount_target(name, scope, removed_target)
-        && mount.desired_any(target)?
+        && mount.has_root_owned_assets(target, (!detach_only).then_some(removed_target))?
     {
         return Err(MountError::RemovalWouldRevealOwnershipChange {
             name: name.clone(),

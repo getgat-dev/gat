@@ -860,6 +860,144 @@ fn recovery_rechecks_lower_priority_mounts_on_add_and_remove() {
 }
 
 #[test]
+fn updates_retry_only_when_the_saved_source_changes_during_preparation() {
+    use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, ProgressTask};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Simulate a checkout while reading the source, before locking the destination.
+    // Bound a bad retry without hanging the test or depending on a timer.
+    struct DuringLoad<'a> {
+        root: &'a std::path::Path,
+        replace: Option<&'a Config>,
+        loads: AtomicUsize,
+    }
+
+    impl ProgressReporter for DuringLoad<'_> {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == ProgressOperation::LoadingState {
+                let prior = self.loads.fetch_add(1, Ordering::Relaxed);
+                assert!(
+                    prior < 2 + usize::from(self.replace.is_some()),
+                    "source retry loop"
+                );
+                if prior == 0
+                    && let Some(config) = self.replace
+                {
+                    gat_engine::test_support::repository(self.root)
+                        .write_config_fixture(config)
+                        .unwrap();
+                }
+            }
+            NoopProgress.begin(spec)
+        }
+    }
+
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    let source = destination.path().join("vendor-src");
+    run_git(
+        destination.path(),
+        &["init", "-q", "-b", "main", "vendor-src"],
+    );
+    let upstream = gat_engine::test_support::repository(&source);
+    publish_lock(&upstream, &[("a.bin", 'd')]);
+    commit_all(&source, "committed snapshot");
+    let other = source_repo(&[("other.bin", 'b')]);
+
+    let project = |url| {
+        let mut project = Config::default();
+        project.mounts.by_name.insert(
+            "vendor".into(),
+            MountConfig {
+                url: GitLocationSpec::from_string(url),
+                ..mount_config("data")
+            },
+        );
+        project
+    };
+    let changed = project(other.path().display().to_string());
+    for (replace, expected) in [(None, "data/a.bin"), (Some(&changed), "data/other.bin")] {
+        repo.write_config_fixture(&project("./vendor-src".into()))
+            .unwrap();
+        let progress = DuringLoad {
+            root: destination.path(),
+            replace,
+            loads: AtomicUsize::new(0),
+        };
+        mount(&repo, MountRequest::Update(update_fields(None)), &progress).unwrap();
+        assert_eq!(desired_paths(&repo), [gp(expected)]);
+        if replace.is_none() {
+            assert_eq!(
+                repo.load_project_config().unwrap().mounts.by_name["vendor"]
+                    .url
+                    .as_location_str(),
+                "vendor-src"
+            );
+        }
+    }
+}
+
+#[test]
+fn recovering_removal_preserves_a_mount_when_the_revealed_target_has_a_tracked_parent() {
+    let source = source_repo(&[("a.bin", 'a')]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    publish_lock(&repo, &[("assets", 'b')]);
+    let add = add_request(source.path(), Some("old"), ConfigScope::Local);
+    mount(&repo, add, &NoopProgress).unwrap();
+    {
+        let _fault = gat_core::fault::armed("remove.journaled");
+        let request = MountRequest::Remove {
+            name: "vendor".into(),
+            detach_only: false,
+            scope: ConfigScope::Local,
+        };
+        assert!(mount(&repo, request, &NoopProgress).is_err());
+    }
+
+    let mut project = Config::default();
+    project
+        .mounts
+        .by_name
+        .insert("vendor".into(), mount_config("assets/models"));
+    repo.write_config_fixture(&project).unwrap();
+    assert_recovery_preserves_checkout(&repo);
+
+    repo.write_config_fixture(&Config::default()).unwrap();
+    repo.mounts().recover_pending(&NoopProgress).unwrap();
+    assert_eq!(desired_paths(&repo), [gp("assets")]);
+}
+
+#[test]
+fn removing_a_local_mount_cannot_expose_a_target_below_a_tracked_file() {
+    let source = source_repo(&[("a.bin", 'a')]);
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    publish_lock(&repo, &[("assets", 'b')]);
+    let add = add_request(source.path(), Some("old"), ConfigScope::Local);
+    mount(&repo, add, &NoopProgress).unwrap();
+    let mut project = Config::default();
+    project
+        .mounts
+        .by_name
+        .insert("vendor".into(), mount_config("assets/models"));
+    repo.write_config_fixture(&project).unwrap();
+
+    for detach_only in [false, true] {
+        let request = MountRequest::Remove {
+            name: "vendor".into(),
+            detach_only,
+            scope: ConfigScope::Local,
+        };
+        assert!(matches!(
+            mount(&repo, request, &NoopProgress),
+            Err(MountError::RemovalWouldRevealOwnershipChange { .. })
+        ));
+        assert_eq!(desired_paths(&repo), [gp("assets"), gp("old/a.bin")]);
+    }
+}
+
+#[test]
 fn recovery_does_not_repeat_deletion_after_publishing_the_new_target() {
     let (_destination, repo) = interrupted_retarget("update.config_published");
     publish_lock(&repo, &[("old/user.bin", 'b')]);
