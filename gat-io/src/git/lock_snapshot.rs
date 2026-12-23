@@ -795,10 +795,15 @@ mod ownership_tests {
         assert_eq!(compare(), 2);
         assert_eq!(compare(), 0);
         let mut bytes = std::fs::read(&cache).unwrap();
+        // A payload that still parses is unsafe if a mask has changed.
+        let digit = bytes.iter().rposition(u8::is_ascii_digit).unwrap();
+        bytes[digit] = if bytes[digit] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&cache, &bytes).unwrap();
+        assert_eq!(compare(), 2);
         bytes.push(0);
         std::fs::write(&cache, &bytes).unwrap();
         assert_eq!(compare(), 2);
-        bytes.resize(4096, 0);
+        bytes.resize(16 * 1024, 0);
         std::fs::write(&cache, bytes).unwrap();
         assert_eq!(compare(), 2);
         std::fs::remove_file(&cache).unwrap();

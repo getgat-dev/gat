@@ -33,18 +33,37 @@ impl Validation {
         self.misplaced |= other.misplaced;
     }
 
-    pub(super) fn finish(self, snapshot: &LockSnapshot) -> Result<(), LockSnapshotError> {
+    /// Reusing a superset is conservative. Removed names may cause an
+    /// unnecessary merge later but can never mask a real conflict.
+    pub(super) fn with_base(self, mut base: PathSummary, subset: bool) -> Option<PathSummary> {
+        if self.misplaced {
+            return None;
+        }
+        if subset {
+            return Some(base);
+        }
+        base.include(self.summary);
+        base.disjoint().then_some(base)
+    }
+
+    pub(super) fn finish(self, snapshot: &LockSnapshot) -> Result<PathSummary, LockSnapshotError> {
         if self.misplaced || !self.summary.disjoint() {
             snapshot.read_lock()?;
         }
-        Ok(())
+        Ok(self.summary)
     }
 }
 
 pub(super) const CACHE_FILE: &str = "gat-validated-locks";
 type Key = [u8; blake3::OUT_LEN];
 const CAPACITY: usize = 16;
-const MAX_BYTES: usize = CAPACITY * blake3::OUT_LEN;
+const MAX_BYTES: usize = 8192;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    manifest: Key,
+    paths: PathSummary,
+}
 
 impl LockSnapshot {
     pub(super) fn has_replacements(&self) -> bool {
@@ -74,29 +93,34 @@ impl LockSnapshot {
 /// replacement can cost a validation pass, never a successful comparison.
 pub(super) struct ValidationCache<'a> {
     dir: &'a Path,
-    keys: Vec<Key>,
+    records: Vec<Record>,
 }
 
 impl<'a> ValidationCache<'a> {
     pub(super) fn open(snapshot: &'a LockSnapshot) -> Self {
         let dir = snapshot.repo.git_dir();
-        let keys = read_keys(&dir.join(CACHE_FILE)).unwrap_or_default();
-        Self { dir, keys }
+        let records = read_records(&dir.join(CACHE_FILE)).unwrap_or_default();
+        Self { dir, records }
     }
 
-    pub(super) fn contains(&self, snapshot: &LockSnapshot) -> bool {
-        self.keys.contains(&snapshot.validation_key())
+    pub(super) fn lookup(&self, snapshot: &LockSnapshot) -> Option<PathSummary> {
+        let key = snapshot.validation_key();
+        self.records
+            .iter()
+            .find(|r| r.manifest == key)
+            .map(|r| r.paths)
     }
 
     /// Publish only after every input passed whole-lock validation. A
     /// read-only checkout works without ever creating the file.
-    pub(super) fn remember(mut self, snapshots: &[&LockSnapshot]) {
-        for snapshot in snapshots {
-            let key = snapshot.validation_key();
-            self.keys.retain(|prior| *prior != key);
-            self.keys.push(key);
+    pub(super) fn remember(mut self, snapshots: &[(&LockSnapshot, PathSummary)]) {
+        for &(snapshot, paths) in snapshots {
+            let manifest = snapshot.validation_key();
+            self.records.retain(|prior| prior.manifest != manifest);
+            self.records.push(Record { manifest, paths });
         }
-        self.keys.drain(..self.keys.len().saturating_sub(CAPACITY));
+        self.records
+            .drain(..self.records.len().saturating_sub(CAPACITY));
         let _ = self.write();
     }
 
@@ -105,14 +129,16 @@ impl<'a> ValidationCache<'a> {
         if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
             return Ok(());
         }
+        let bytes = serde_json::to_vec(&self.records)?;
         let mut file = tempfile::NamedTempFile::new_in(self.dir)?;
-        file.write_all(self.keys.as_flattened())?;
+        file.write_all(blake3::hash(&bytes).as_bytes())?;
+        file.write_all(&bytes)?;
         file.persist(path)?;
         Ok(())
     }
 }
 
-fn read_keys(path: &Path) -> io::Result<Vec<Key>> {
+fn read_records(path: &Path) -> io::Result<Vec<Record>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Ok(Vec::new());
     }
@@ -120,9 +146,15 @@ fn read_keys(path: &Path) -> io::Result<Vec<Key>> {
     fs::File::open(path)?
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let (keys, remainder) = bytes.as_chunks::<{ blake3::OUT_LEN }>();
-    Ok(if remainder.is_empty() {
-        keys.to_vec()
+    let Some((checksum, records)) = bytes.split_first_chunk::<{ blake3::OUT_LEN }>() else {
+        return Ok(Vec::new());
+    };
+    if bytes.len() > MAX_BYTES || blake3::hash(records).as_bytes() != checksum {
+        return Ok(Vec::new());
+    }
+    let records: Vec<Record> = serde_json::from_slice(records)?;
+    Ok(if records.len() <= CAPACITY {
+        records
     } else {
         Vec::new()
     })
