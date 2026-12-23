@@ -13,12 +13,11 @@ Rows use `A` for added, `M` for modified, and `D` for removed paths. Use
 | One | That revision against the current lock. |
 | Two | The two committed snapshots. |
 
-When comparing two commits, Gat skips byte-identical shards if the changed
-shards have the same decoded paths. A content-only diff can therefore miss a
-pre-existing error in an untouched shard, including a file/directory conflict
-with a changed shard. Adding, removing, or renaming a path triggers validation
-of both locks before filtering. Run `gat system inspect lock` to check the
-entire lock in the current checkout.
+Gat validates both complete locks before reporting changes. A path filter
+cannot hide a malformed row or a file/directory conflict in another shard.
+Gat can reuse a previous validation when the entire Git lock has the same
+layout and blob IDs. It keeps a small, disposable record in the local Git
+directory. Comparisons also work in read-only repositories.
 
 To compare the working lock with Git’s staged lock, use {{command:status}}. For the commit and upload sequence,
 see [Branching and merging](/guides/branching-and-merging#typical-workflows).

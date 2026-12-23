@@ -62,22 +62,6 @@ impl DesiredRefresh {
     }
 }
 
-impl super::PinnedDesired {
-    /// Compare the changed Git files with just the current shards that
-    /// the snapshot reused. Both sets are already internally valid.
-    pub(crate) fn check_snapshot_changes<E: From<StateStoreError>>(
-        &self,
-        changed: &crate::ValidatedLock,
-        unmatched: &HashSet<LockShardId>,
-        incoming: u128,
-        invalid: impl Fn(LockError) -> E,
-    ) -> std::result::Result<(), E> {
-        let indexed = prefer_indexed_paths(changed.len(), incoming, &self.refresh().catalog);
-        self.store()
-            .check_directory_conflicts(changed.ordered_paths(), unmatched, indexed, invalid)
-    }
-}
-
 /// Only a refresh containing every live shard may replace the whole mirror.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefreshScope {
