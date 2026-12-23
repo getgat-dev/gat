@@ -71,16 +71,22 @@ impl EntryBuffer {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> {
-        let mut start = 0;
-        self.rows.iter().map(move |&(end, oid)| {
-            // Only complete canonical paths can enter through push.
-            let name = &self.paths[start..end];
-            start = end;
-            EntryRef {
-                path: crate::lexical_path::GatPathRef::from_validated(name),
-                oid,
-            }
-        })
+        self.rows
+            .iter()
+            .enumerate()
+            .map(move |(index, &(end, oid))| {
+                let start = if index == 0 {
+                    0
+                } else {
+                    self.rows[index - 1].0
+                };
+                // Only complete canonical paths can enter through push.
+                let name = &self.paths[start..end];
+                EntryRef {
+                    path: crate::lexical_path::GatPathRef::from_validated(name),
+                    oid,
+                }
+            })
     }
 }
 
@@ -503,6 +509,17 @@ impl std::fmt::Display for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_entries_preserve_names_and_order_across_reads() {
+        let entries = [entry("z", 1), entry("tab\t/é", 2), entry("a", 3)];
+        let mut rows = EntryBuffer::new();
+        for row in &entries {
+            rows.push(row.as_borrowed());
+        }
+        assert_eq!(rows.entries().nth(1), Some(entries[1].as_borrowed()));
+        assert!(rows.entries().eq(entries.iter().map(Entry::as_borrowed)));
+    }
 
     #[test]
     fn path_order_retains_only_reachable_directory_prefixes() {

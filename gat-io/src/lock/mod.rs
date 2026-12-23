@@ -53,8 +53,8 @@ pub use persistence::simulate_crash_after_first_rename;
 pub use persistence::test_support as flat_publish_test_support;
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub(crate) use persistence::{
-    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, decode_shard, merged_paths,
-    merged_rows,
+    EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, PathSummary, checkout_paths,
+    merged_paths, merged_rows, retain_shard,
 };
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparseShardPublish};

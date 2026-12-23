@@ -24,6 +24,7 @@ mod observation;
 pub(crate) use observation::{ObservedShards, observe_shards};
 mod reshape;
 mod shard;
+pub(crate) use shard::checkout_paths;
 
 use reshape::reshape_transactional;
 #[cfg(any(test, feature = "test-support"))]
@@ -617,36 +618,65 @@ pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvi
     })
 }
 
-/// A file can be a directory prefix only if it is no longer than some
-/// parent directory. Both lengths refer to decoded paths, in bytes.
-struct PathBounds {
-    shortest_file: usize,
-    longest_parent: usize,
+/// A file and an identical directory prefix must have both the same
+/// length and the same final byte. Collisions in either mask can only
+/// require an extra ordered merge.
+#[derive(Clone, Copy, Default)]
+struct NameSet {
+    lengths: u64,
+    endings: u64,
 }
 
-impl PathBounds {
-    const EMPTY: Self = Self {
-        shortest_file: usize::MAX,
-        longest_parent: 0,
-    };
-
-    fn include(&mut self, other: &Self) {
-        self.shortest_file = self.shortest_file.min(other.shortest_file);
-        self.longest_parent = self.longest_parent.max(other.longest_parent);
+impl NameSet {
+    fn observe(&mut self, name: &str) {
+        let bytes = name.as_bytes();
+        self.lengths |= 1 << (bytes.len() % u64::BITS as usize);
+        self.endings |= 1 << (bytes[bytes.len() - 1] % 64);
     }
 
-    const fn disjoint(&self) -> bool {
-        self.shortest_file > self.longest_parent
+    const fn include(&mut self, other: Self) {
+        self.lengths |= other.lengths;
+        self.endings |= other.endings;
     }
+}
 
-    fn observe(&mut self, path: &str) {
-        // Once the bounds overlap, additional paths cannot separate them.
-        if self.disjoint() {
-            self.include(&Self {
-                shortest_file: path.len(),
-                longest_parent: path.rfind('/').unwrap_or(0),
-            });
+/// Combine only across distinct IDs at one depth. Correct placement
+/// then excludes duplicates across files.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PathSummary {
+    files: NameSet,
+    directories: NameSet,
+}
+
+impl PathSummary {
+    pub(crate) fn for_file(
+        id: LockShardId,
+        file: &ValidatedLockFile<'_>,
+    ) -> gat_core::lock::Result<Self> {
+        let mut summary = Self::default();
+        if !id.is_flat() {
+            for (path, _) in file.rows() {
+                id.validate_path(path)?;
+                if summary.disjoint() {
+                    let path = path.as_str();
+                    summary.files.observe(path);
+                    for (end, _) in path.match_indices('/') {
+                        summary.directories.observe(&path[..end]);
+                    }
+                }
+            }
         }
+        Ok(summary)
+    }
+
+    pub(crate) const fn include(&mut self, other: Self) {
+        self.files.include(other.files);
+        self.directories.include(other.directories);
+    }
+
+    pub(crate) const fn disjoint(self) -> bool {
+        self.files.lengths & self.directories.lengths == 0
+            || self.files.endings & self.directories.endings == 0
     }
 }
 
@@ -658,7 +688,7 @@ struct ResidentShard<E = ()> {
     // A cross-shard duplicate takes precedence. Only malformed shards
     // need storage for the deferred path and placement diagnostic.
     placement_error: Option<Box<gat_core::lock::LockError>>,
-    bounds: PathBounds,
+    summary: PathSummary,
 }
 
 fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
@@ -667,19 +697,51 @@ fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|source| LockError::io("reading", path, source))
 }
 
+/// Read each batch into one reusable buffer. A flat file owns its
+/// source directly. Sharded inputs only retain decoded paths and IDs.
+fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
+    use std::io::Read;
+
+    let path = &file.full_path;
+    if file.shard_id.is_flat() {
+        let observation =
+            crate::file_state::coherent_observation(path, |_| read_shard_bytes(path))?;
+        return decode_resident_shard(file, observation.value, ());
+    }
+    crate::file_state::coherent_observation(path, |stat| {
+        #[cfg(any(test, feature = "test-support"))]
+        super::identity::race_test_hooks::fire_before_read(path);
+        buffer.clear();
+        if let Ok(len) = usize::try_from(stat.size) {
+            buffer
+                .try_reserve(len.saturating_add(1))
+                .map_err(|error| LockError::io("reading", path, std::io::Error::other(error)))?;
+        }
+        std::fs::File::open(path)
+            .and_then(|mut source| source.read_to_end(buffer))
+            .map_err(|source| LockError::io("reading", path, source))
+    })?;
+    let text = std::str::from_utf8(buffer).map_err(|error| corrupt_shard(path, error))?;
+    let view = ValidatedLockFile::parse_compact(text)
+        .map_err(|error| corrupt_shard(path, LockError::from(error)))?;
+    Ok(ResidentShard::from_decoded((file.shard_id, view), ()))
+}
+
 /// Read the files in parallel and certify the whole set before exposing any row.
 fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
-    // Collect results in shard order before reporting errors; parallel workers
+    // Collect results in shard order before reporting errors. Parallel workers
     // must not make the selected diagnostic depend on scheduling.
+    // Keep one input buffer per batch alive through the parallel read.
+    // Releasing large buffers mid-read can leave the much smaller decoded
+    // rows resident in worker arenas even after GC consumes them.
+    let batch = files.len().div_ceil(rayon::current_num_threads()).max(1);
+    let mut buffers = vec![Vec::new(); files.len().div_ceil(batch)];
     let results: Vec<_> = files
-        .par_iter()
-        .map(|file| {
-            let path = &file.full_path;
-            let observation =
-                crate::file_state::coherent_observation(path, |_| read_shard_bytes(path))?;
-            decode_resident_shard(file, observation.value, ())
-        })
+        .par_chunks(batch)
+        .zip(buffers.par_iter_mut())
+        .flat_map_iter(|(chunk, buffer)| chunk.iter().map(move |file| read_file(file, buffer)))
         .collect();
+    drop(buffers);
     let shards = results.into_iter().collect::<Result<Vec<_>>>()?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
@@ -699,48 +761,17 @@ impl ValidatedLock {
     /// Complete Git and filesystem snapshots share the same cross-shard checks.
     fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
         certify_shards(&mut shards)?;
-        Ok(Self::from_certified(shards))
-    }
-
-    fn from_certified(shards: Vec<ResidentShard>) -> Self {
         debug_assert!(shards.is_sorted_by_key(|s| s.id));
-        Self {
+        Ok(Self {
             files: shards
                 .into_iter()
                 .map(|shard| (shard.id, shard.view))
                 .collect(),
-        }
+        })
     }
 
     pub(crate) fn from_files(files: Vec<DecodedShard>) -> Result<Self> {
         Self::from_shards(resident_files(files))
-    }
-
-    /// The left input also owns the files shared by both snapshots.
-    /// Check each snapshot as a whole, moving shared files to the right
-    /// with their verified placement and path bounds intact.
-    pub(crate) fn from_file_pair<E>(
-        left: Vec<DecodedShard>,
-        right: Vec<DecodedShard>,
-        shared: &HashSet<LockShardId>,
-        left_error: impl FnOnce(LockError) -> E,
-        right_error: impl FnOnce(LockError) -> E,
-    ) -> std::result::Result<(Self, Self), E> {
-        let mut left = resident_files(left);
-        if !shared.is_empty() {
-            left.sort_unstable_by_key(|shard| shard.id);
-        }
-        certify_shards(&mut left).map_err(left_error)?;
-
-        let mut right = resident_files(right);
-        if !shared.is_empty() {
-            right.extend(left.extract_if(.., |shard| shared.contains(&shard.id)));
-            right.sort_unstable_by_key(|shard| shard.id);
-        }
-        Ok((
-            Self::from_certified(left),
-            Self::from_shards(right).map_err(right_error)?,
-        ))
     }
 }
 
@@ -758,15 +789,15 @@ fn can_skip_merge<E>(shards: &[ResidentShard<E>]) -> bool {
     if !shards.is_sorted_by(|a, b| a.id.levels() == b.id.levels() && a.id < b.id) {
         return false;
     }
-    let mut bounds = PathBounds::EMPTY;
+    let mut summary = PathSummary::default();
     for shard in shards {
         // A duplicate must still outrank a misplaced row.
         if shard.placement_error.is_some() {
             return false;
         }
-        bounds.include(&shard.bounds);
+        summary.include(shard.summary);
     }
-    bounds.disjoint()
+    summary.disjoint()
 }
 
 fn decode_resident_shard<E>(
@@ -782,38 +813,33 @@ fn decode_resident_shard<E>(
 
 impl<E> ResidentShard<E> {
     fn parse(id: LockShardId, text: String, evidence: E) -> gat_core::lock::Result<Self> {
-        Ok(Self::from_decoded(decode_shard(id, text)?, evidence))
+        let file = ValidatedLockFile::from_owned(text)?;
+        Ok(Self::from_decoded(retain_shard(id, file), evidence))
     }
 
     fn from_decoded((id, view): DecodedShard, evidence: E) -> Self {
-        let mut bounds = PathBounds::EMPTY;
-        let placement_error = if id.is_flat() {
-            None
-        } else {
-            view.rows().find_map(|(path, _)| {
-                bounds.observe(path.as_str());
-                id.validate_path(path).err()
-            })
+        let (summary, placement_error) = match PathSummary::for_file(id, &view) {
+            Ok(summary) => (summary, None),
+            Err(error) => (PathSummary::default(), Some(Box::new(error))),
         };
         Self {
             id,
             view,
             evidence,
-            placement_error: placement_error.map(Box::new),
-            bounds,
+            placement_error,
+            summary,
         }
     }
 }
 
 /// Keep a single flat input directly. Release each encoded shard before
 /// combining files so the full input never has to coexist.
-pub(crate) fn decode_shard(id: LockShardId, text: String) -> gat_core::lock::Result<DecodedShard> {
-    let view = if id.is_flat() {
-        ValidatedLockFile::from_owned(text)?
+pub(crate) fn retain_shard(id: LockShardId, file: ValidatedLockFile<'static>) -> DecodedShard {
+    if id.is_flat() {
+        (id, file)
     } else {
-        ValidatedLockFile::parse_compact(&text)?
-    };
-    Ok((id, view))
+        (id, file.into_compact(None))
+    }
 }
 
 /// Merge sorted shard rows, keeping one pending head per nonempty shard.

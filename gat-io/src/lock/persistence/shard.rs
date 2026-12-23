@@ -123,6 +123,24 @@ pub struct FanOut {
     confirmed: HashSet<PathBuf>,
 }
 
+/// Find candidate checkout paths under a known repository root.
+/// No missing directories are created and no symlinks are followed.
+pub(crate) fn checkout_paths(
+    root: &Path,
+    ids: impl Iterator<Item = gat_core::lock::LockShardId>,
+) -> Option<Vec<PathBuf>> {
+    let mut tree = FanOut {
+        base: root.to_owned(),
+        confirmed: HashSet::new(),
+    };
+    ids.map(|id| {
+        tree.existing_parents(Path::new(&id.to_canonical_string()))
+            .ok()
+            .flatten()
+    })
+    .collect()
+}
+
 impl FanOut {
     /// Confirm `base` is a real directory, creating it when missing.
     pub fn open(base: &Path) -> Result<Self> {

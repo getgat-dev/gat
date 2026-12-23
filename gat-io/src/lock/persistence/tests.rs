@@ -513,6 +513,27 @@ fn resident_shard(path: &str) -> ResidentShard {
 }
 
 #[test]
+fn directory_length_collisions_require_an_exact_merge() {
+    let levels = LockShardLevels::new(2).unwrap();
+    let shard = |path: &str| {
+        let id = LockShardId::for_path(&gp(path), levels);
+        ResidentShard::from_decoded((id, resident_shard(path).view), ())
+    };
+    for len in [2, 63, 64, 65, 127, 128, 129] {
+        let name = format!("é{}", "a".repeat(len - 2));
+        let child = format!("{name}/sub/file");
+        let unrelated = format!("{}{}", "b".repeat(64), name);
+        for (file, conflict) in [(&name, true), (&unrelated, false)] {
+            let mut shards = [shard(file), shard(&child)];
+            shards.sort_unstable_by_key(|s| s.id);
+            assert_ne!(shards[0].id, shards[1].id);
+            assert!(!can_skip_merge(&shards));
+            assert_eq!(certify_shards(&mut shards).is_err(), conflict);
+        }
+    }
+}
+
+#[test]
 fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
     let paths = [
         "foo",

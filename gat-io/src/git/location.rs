@@ -337,7 +337,7 @@ impl PreparedGitRepository {
             Some(_) => return Err(GitProjectError::InvalidConfigKind),
         };
         let snapshot = super::LockSnapshot::at_tree(&self.reader, &tree, revision)?;
-        let lock = snapshot.read_lock()?;
+        let lock = snapshot.read_project_lock()?;
         Ok(GitProject {
             revision: id,
             config,

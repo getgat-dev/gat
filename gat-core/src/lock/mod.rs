@@ -7,6 +7,7 @@
 //! narrow [`validated`] facade.
 
 mod codec;
+mod diff;
 /// Canonical byte serialization for resident and streaming destinations.
 pub mod encoding;
 mod error;
@@ -17,6 +18,7 @@ mod shard;
 
 pub(crate) use codec::EscapedPath;
 pub use codec::{Entry, EntryBuffer, EntryRef, Lock, LockEntry, VERSION};
+pub use diff::{ChangedRow, LockDiff, RowChange, Unchanged};
 pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
 pub use identity::{
     CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,
