@@ -48,6 +48,42 @@ pub struct EntryRef<'a> {
     pub oid: crate::oid::Oid,
 }
 
+/// Retain borrowed rows in insertion order without allocating a string
+/// per path. This buffer makes no ordering or whole-lock guarantees.
+#[derive(Debug, Default)]
+pub struct EntryBuffer {
+    paths: String,
+    rows: Vec<(usize, crate::oid::Oid)>,
+}
+
+impl EntryBuffer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            paths: String::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, entry: EntryRef<'_>) {
+        self.paths.push_str(entry.path.as_str());
+        self.rows.push((self.paths.len(), entry.oid));
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> {
+        let mut start = 0;
+        self.rows.iter().map(move |&(end, oid)| {
+            // Only complete canonical paths can enter through push.
+            let name = &self.paths[start..end];
+            start = end;
+            EntryRef {
+                path: crate::lexical_path::GatPathRef::from_validated(name),
+                oid,
+            }
+        })
+    }
+}
+
 impl Entry {
     #[must_use]
     pub fn as_borrowed(&self) -> EntryRef<'_> {

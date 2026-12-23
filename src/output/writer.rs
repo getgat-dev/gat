@@ -162,15 +162,22 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    /// Deliver the complete encoded listing without terminal layout.
-    pub(crate) fn stdout_records(&mut self, bytes: &[u8]) -> Result<(), WriteFailure> {
+    /// Deliver a complete listing in one buffered pass without terminal layout.
+    pub(crate) fn stdout_records(
+        &mut self,
+        encode: impl FnOnce(&mut io::BufWriter<&mut dyn Write>) -> io::Result<()>,
+    ) -> Result<(), WriteFailure> {
         self.check_stream(Stream::Stdout)?;
         self.flush_stdout()?;
-        let destination = self.records.as_deref_mut().unwrap_or(&mut *self.stdout);
-        destination
-            .write_all(bytes)
-            .and_then(|()| destination.flush())
-            .map_err(|source| self.failure(Stream::Stdout, source))
+        let destination: &mut dyn Write = match &mut self.records {
+            Some(records) => &mut **records,
+            None => self.stdout,
+        };
+        let mut writer = io::BufWriter::new(destination);
+        let result = encode(&mut writer).and_then(|()| writer.flush());
+        // Dropping a buffered writer would retry bytes after a write failure.
+        drop(writer.into_parts());
+        result.map_err(|source| self.failure(Stream::Stdout, source))
     }
 
     pub(crate) fn stderr(&mut self, args: fmt::Arguments<'_>) -> Result<(), WriteFailure> {
@@ -351,7 +358,9 @@ mod tests {
         let mut records = Vec::new();
         let mut unused = Vec::new();
         let mut output = Output::new(&mut stdout, &mut unused).with_record_stream(&mut records);
-        output.stdout_records(b"row\n").unwrap();
+        output
+            .stdout_records(|out| out.write_all(b"row\n"))
+            .unwrap();
         assert_eq!(
             (stdout.as_slice(), records.as_slice()),
             (&b""[..], &b"row\n"[..])
@@ -360,7 +369,7 @@ mod tests {
         // Without a dedicated stream, records share the stdout writer.
         let mut stdout = Vec::new();
         Output::new(&mut stdout, &mut unused)
-            .stdout_records(b"row\n")
+            .stdout_records(|out| out.write_all(b"row\n"))
             .unwrap();
         assert_eq!(stdout, b"row\n");
 
@@ -374,7 +383,7 @@ mod tests {
             };
             let failure = Output::new(&mut Vec::new(), &mut unused)
                 .with_record_stream(&mut writer)
-                .stdout_records(b"row\n")
+                .stdout_records(|out| out.write_all(b"row\n"))
                 .unwrap_err();
             assert_eq!(failure.stream, Stream::Stdout);
             assert_eq!(failure.source.kind(), io::ErrorKind::BrokenPipe);
