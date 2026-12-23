@@ -12,6 +12,7 @@ use super::{
 use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::{OrderedEntries, ValidatedLockFile};
 use gat_core::oid::Oid;
+use rayon::iter::Either;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -868,8 +869,12 @@ pub(crate) fn retain_shard(id: LockShardId, file: ValidatedLockFile<'static>) ->
 /// Merge sorted shard rows, keeping one pending head per nonempty shard.
 /// The returned shard index identifies the input cursor that supplied the row.
 pub(crate) fn merged_rows<'a, T>(
-    rows: impl Iterator<Item = impl Iterator<Item = (GatPathRef<'a>, T)>>,
+    rows: impl ExactSizeIterator<Item = impl Iterator<Item = (GatPathRef<'a>, T)>>,
 ) -> impl Iterator<Item = (GatPathRef<'a>, T, usize)> {
+    // A flat lock or a one-shard refresh is already ordered.
+    if rows.len() <= 1 {
+        return Either::Left(rows.flatten().map(|(path, value)| (path, value, 0)));
+    }
     let mut cursors: Vec<_> = rows
         .enumerate()
         .map(|(shard_idx, cursor)| {
@@ -883,7 +888,7 @@ pub(crate) fn merged_rows<'a, T>(
         })
         .collect();
     let mut heap: BinaryHeap<_> = cursors.iter_mut().filter_map(Iterator::next).collect();
-    std::iter::from_fn(move || {
+    Either::Right(std::iter::from_fn(move || {
         let mut head = heap.peek_mut()?;
         // Replacing the minimum in place needs only one heap repair.
         let Reverse(row) = match cursors[head.0.shard_idx].next() {
@@ -891,12 +896,12 @@ pub(crate) fn merged_rows<'a, T>(
             None => std::collections::binary_heap::PeekMut::pop(head),
         };
         Some((row.path, row.value, row.shard_idx))
-    })
+    }))
 }
 
 /// Path-only consumers can leave the digest out of every heap entry.
 pub(crate) fn merged_paths<'a>(
-    rows: impl Iterator<Item = impl Iterator<Item = (GatPathRef<'a>, Oid)>>,
+    rows: impl ExactSizeIterator<Item = impl Iterator<Item = (GatPathRef<'a>, Oid)>>,
 ) -> impl Iterator<Item = GatPathRef<'a>> {
     let paths = rows.map(|cursor| cursor.map(|(path, _)| (path, ())));
     merged_rows(paths).map(|(path, (), _)| path)

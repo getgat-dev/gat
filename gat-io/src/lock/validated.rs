@@ -75,7 +75,7 @@ impl ValidatedLock {
     pub fn selected_shards(
         &self,
         selection: Option<&Selection>,
-    ) -> impl Iterator<Item = (LockShardId, impl Iterator<Item = EntryRef<'_>>)> {
+    ) -> impl ExactSizeIterator<Item = (LockShardId, impl Iterator<Item = EntryRef<'_>>)> {
         self.files
             .iter()
             .map(move |(id, file)| (*id, file.selected_entries(selection)))
