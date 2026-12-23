@@ -998,6 +998,42 @@ fn removing_a_local_mount_cannot_expose_a_target_below_a_tracked_file() {
 }
 
 #[test]
+fn removal_can_reveal_overlapping_targets_only_when_it_deletes_the_conflicting_rows() {
+    let source = source_repo(&[("child/a.bin", 'a')]);
+    for (old, revealed) in [("assets", "assets/child"), ("assets/child", "assets")] {
+        let destination = git_repo();
+        let repo = gat_engine::test_support::repository(destination.path());
+        publish_lock(&repo, &[("other.bin", 'b')]);
+        let add = add_request(source.path(), Some(old), ConfigScope::Local);
+        mount(&repo, add, &NoopProgress).unwrap();
+        let mut project = Config::default();
+        project
+            .mounts
+            .by_name
+            .insert("vendor".into(), mount_config(revealed));
+        repo.write_config_fixture(&project).unwrap();
+        let remove = |detach_only| MountRequest::Remove {
+            name: "vendor".into(),
+            detach_only,
+            scope: ConfigScope::Local,
+        };
+        assert!(matches!(
+            mount(&repo, remove(true), &NoopProgress),
+            Err(MountError::RemovalWouldRevealOwnershipChange { .. })
+        ));
+        let before = desired_paths(&repo);
+        assert_eq!(before, [gp(&format!("{old}/child/a.bin")), gp("other.bin")]);
+        {
+            let _fault = gat_core::fault::armed("remove.journaled");
+            assert!(mount(&repo, remove(false), &NoopProgress).is_err());
+        }
+        assert_eq!(desired_paths(&repo), before);
+        repo.mounts().recover_pending(&NoopProgress).unwrap();
+        assert_eq!(desired_paths(&repo), [gp("other.bin")]);
+    }
+}
+
+#[test]
 fn recovery_does_not_repeat_deletion_after_publishing_the_new_target() {
     let (_destination, repo) = interrupted_retarget("update.config_published");
     publish_lock(&repo, &[("old/user.bin", 'b')]);
