@@ -143,20 +143,7 @@ impl LockSnapshot {
                 merge_shard(diff, Some(&file), Some(&file), selection);
             }
         } else if certified {
-            // A partial checkout can still be missing immutable objects.
-            let verify = |repo: &gix::Repository, batch: &[SnapshotShard]| {
-                for shard in batch {
-                    if !repo.has_object(shard.blob) {
-                        reader.read_blob(repo, shard)?;
-                    }
-                }
-                Ok(())
-            };
-            if self.shard_levels.get() > 1 {
-                self.map_batches(shared, None, verify)?;
-            } else {
-                verify(&self.repo, shared)?;
-            }
+            self.check_shared_objects(shared)?;
         } else {
             // For a large first read, try the same committed-byte check as
             // a local mount. Small diffs never need to open the checkout.
