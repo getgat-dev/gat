@@ -18,12 +18,11 @@ struct ProcessResourcePolicy {
 
 impl ProcessResourcePolicy {
     fn for_command(command: &Command, parallelism: Option<NonZeroUsize>) -> Self {
-        let cpu_threads = parallelism.unwrap_or_else(|| NonZeroUsize::new(1).unwrap());
+        let cpu_threads = parallelism.unwrap_or(NonZeroUsize::MIN);
         let cpu = match command {
-            // Committed comparisons work in batches of Git objects. Small
-            // changes often need only two blobs. Larger comparisons spend
-            // most of their time inflating, decoding and validating them.
-            Command::Diff { rev2: Some(_), .. } => cpu_threads,
+            // Lock readers spend most of their parallel work decoding and
+            // validating rows. Keep one worker per available CPU.
+            Command::Diff { .. } | Command::LsFiles { .. } | Command::Mount { .. } => cpu_threads,
             // Allow worktree operations to overlap synchronous file I/O.
             _ => NonZeroUsize::new(cpu_threads.get().saturating_mul(4)).unwrap(),
         };
@@ -68,29 +67,30 @@ pub fn initialize(command: &Command) -> Result<tokio::runtime::Runtime, ProcessR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Cli;
+    use clap::Parser;
 
-    fn diff(rev2: Option<&str>) -> Command {
-        Command::Diff {
-            rev1: Some("main".into()),
-            rev2: rev2.map(String::from),
-            selection: crate::cli::RepositorySelectionArgs::default(),
+    fn policy(args: &str, cpus: Option<NonZeroUsize>) -> ProcessResourcePolicy {
+        let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+        ProcessResourcePolicy::for_command(&cli.command, cpus)
+    }
+
+    #[test]
+    fn lock_readers_use_one_worker_per_cpu() {
+        for args in [
+            "gat diff",
+            "gat diff main HEAD",
+            "gat ls-files",
+            "gat mount update data",
+        ] {
+            assert_eq!(policy(args, NonZeroUsize::new(7)).cpu.get(), 7, "{args}");
+            assert_eq!(policy(args, None).cpu.get(), 1, "{args}");
         }
     }
 
     #[test]
-    fn committed_comparisons_use_one_worker_per_cpu() {
-        let command = diff(Some("HEAD"));
-        let policy = ProcessResourcePolicy::for_command(&command, NonZeroUsize::new(7));
-        assert_eq!(policy.cpu.get(), 7);
-        assert_eq!(
-            ProcessResourcePolicy::for_command(&command, None).cpu.get(),
-            1
-        );
-    }
-
-    #[test]
     fn policy_uses_minimal_workers_when_parallelism_detection_fails() {
-        let policy = ProcessResourcePolicy::for_command(&diff(None), None);
+        let policy = policy("gat sync", None);
         assert_eq!(policy.cpu.get(), 4);
         assert_eq!(policy.tokio_worker.get(), 1);
         assert_eq!(
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn policy_bounds_async_workers_independently_of_cpu_workers() {
-        let policy = ProcessResourcePolicy::for_command(&diff(None), NonZeroUsize::new(7));
+        let policy = policy("gat sync", NonZeroUsize::new(7));
         assert_eq!(policy.cpu.get(), 28);
         assert_eq!(policy.tokio_worker.get(), 2);
         assert_eq!(

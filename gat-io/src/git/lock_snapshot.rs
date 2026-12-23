@@ -20,6 +20,9 @@ use crate::{RepositoryLayout, ValidatedLock};
 /// of files and bound concurrent memory on a one-level lock.
 const FILES_PER_JOB: usize = 96;
 
+/// Mapping many small loose objects concurrently costs more than decoding them.
+const SMALL_LOOSE_BLOB_BYTES: u64 = 8 * 1024;
+
 /// Semantic stage at which a persisted Git lock snapshot could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockSnapshotErrorKind {
@@ -226,6 +229,13 @@ impl std::fmt::Debug for SnapshotShard {
 }
 
 impl SnapshotShard {
+    fn is_small_loose_blob(&self, repo: &gix::Repository) -> bool {
+        matches!(
+            repo.find_header(self.blob),
+            Ok(gix::odb::find::Header::Loose { size, .. }) if size <= SMALL_LOOSE_BLOB_BYTES
+        )
+    }
+
     fn from_entry(
         root: &Path,
         label: &str,
@@ -409,7 +419,8 @@ impl LockSnapshot {
         + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
-        let batches = self.map_batches(shards, |repo, batch| {
+        let sample = shards.first().filter(|_| checkout.is_none());
+        let batches = self.map_batches(shards, sample, |repo, batch| {
             let mut paths = checkout.map(crate::lock::CheckoutPaths::new);
             batch
                 .iter()
@@ -430,17 +441,22 @@ impl LockSnapshot {
     }
 
     /// Keep one open object store. Each worker gets its own Git handle,
-    /// and diagnostics follow shard order regardless of scheduling.
+    /// and diagnostics follow shard order regardless of scheduling. For
+    /// direct Git reads, sample one header to estimate the work per file.
+    /// A failed probe leaves error reporting to the ordered reads.
     fn map_batches<I: Sync, T: Send>(
         &self,
         items: &[I],
+        git_sample: Option<&SnapshotShard>,
         read: impl Fn(&gix::Repository, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let size = items
             .len()
             .div_ceil(rayon::current_num_threads())
             .max(FILES_PER_JOB);
-        if items.len() <= size {
+        if items.len() <= size
+            || git_sample.is_some_and(|shard| shard.is_small_loose_blob(&self.repo))
+        {
             return Ok(vec![read(&self.repo, items)?]);
         }
         let repo = self.repo.as_ref().clone().into_sync();
@@ -868,7 +884,7 @@ mod ownership_tests {
     }
 
     #[test]
-    fn parallel_blob_read_reports_the_first_invalid_shard_in_order() {
+    fn loose_and_packed_reads_report_the_first_invalid_shard_in_order() {
         let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &paths);
@@ -878,10 +894,15 @@ mod ownership_tests {
         let last = valid.shards.last().unwrap();
         std::fs::write(root.join(first.id.to_canonical_string()), [0xff]).unwrap();
         std::fs::write(root.join(last.id.to_canonical_string()), "invalid").unwrap();
-        git(&root, &["add", "-A"]);
-        let bad = LockSnapshot::staged(&layout(&root)).unwrap();
-        let error = bad.read_lock().unwrap_err();
-        assert!(error.detail().unwrap().contains("UTF-8"));
+        commit_all(&root, "invalid shards");
+        let check = || {
+            let bad = LockSnapshot::staged(&layout(&root)).unwrap();
+            let error = bad.read_lock().unwrap_err();
+            assert!(error.detail().unwrap().contains("UTF-8"));
+        };
+        check();
+        git(&root, &["repack", "-adq"]);
+        check();
     }
 
     #[test]
