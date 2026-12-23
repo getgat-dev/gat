@@ -1067,6 +1067,32 @@ mod tests {
     }
 
     #[test]
+    fn a_validated_neighbor_can_rule_out_conflicts_for_new_paths() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut original = two_shard_lock("same");
+        original.entries.remove(1);
+        let before = stage_lock(tmp.path(), &original, levels);
+        let after = stage_lock(tmp.path(), &two_shard_lock("same"), levels);
+        let root = Selection::root();
+        compare_snapshots(&before, &before, &root, Unchanged::Drop).unwrap();
+
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        let changes = compare_snapshots(&before, &after, &root, Unchanged::Drop).unwrap();
+        assert_eq!(reads() - start, 2, "the shared shard has no directories");
+        assert_eq!(
+            changes,
+            [ChangedRow {
+                path: gp("file-0000388.bin"),
+                change: RowChange::Added {
+                    oid: oid("unchanged")
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn content_only_diff_skips_shared_files_and_status_reuses_verified_paths() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());

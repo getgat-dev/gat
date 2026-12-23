@@ -621,14 +621,14 @@ pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvi
 /// A file and an identical directory prefix must have both the same
 /// length and the same final byte. Collisions in either mask can only
 /// require an extra ordered merge.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct NameSet {
     lengths: u64,
     endings: u64,
 }
 
 impl NameSet {
-    fn observe(&mut self, name: &str) {
+    const fn observe(&mut self, name: &str) {
         let bytes = name.as_bytes();
         self.lengths |= 1 << (bytes.len() % u64::BITS as usize);
         self.endings |= 1 << (bytes[bytes.len() - 1] % 64);
@@ -642,7 +642,7 @@ impl NameSet {
 
 /// Combine only across distinct IDs at one depth. Correct placement
 /// then excludes duplicates across files.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub(crate) struct PathSummary {
     files: NameSet,
     directories: NameSet,

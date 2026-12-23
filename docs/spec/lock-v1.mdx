@@ -184,10 +184,11 @@ bytes; [gat diff](/commands/diff) provides this comparison.
 Gat validates both complete inputs before reporting a comparison, including
 unchanged shards and paths outside the selection. A previous validation
 applies to the same immutable Git snapshot when the validation rules,
-layout, and complete mapping from shard IDs to blob IDs match. If only
-one snapshot has been validated, Gat can also prove that the other keeps
-a subset of its paths in the same shards. This requires decoding every
-changed file and checking all its paths before filtering.
+layout, and complete mapping from shard IDs to blob IDs match. With one
+validated snapshot, Gat checks every changed file before filtering.
+Removing paths cannot introduce conflicts. For new paths, Gat can reuse
+the earlier validation if the file names and directory prefixes cannot
+overlap. Inconclusive checks require an exact comparison of the paths.
 
 ## Three-way merge
 

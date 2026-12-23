@@ -1,4 +1,4 @@
-//! Compare only after certifying both complete inputs. The shape of a
+//! Report changes only after certifying both complete inputs. The shape of a
 //! partial read is private to this module.
 
 use std::collections::HashSet;
@@ -33,12 +33,7 @@ impl LockSnapshot {
         {
             self.compare_ordered(other, selection, &mut diff)?;
         } else {
-            let cache = ValidationCache::open(self);
-            let known = (cache.contains(self), cache.contains(other));
-            self.compare_shards(other, selection, unchanged, known, &mut diff)?;
-            if known != (true, true) {
-                cache.remember(&[self, other]);
-            }
+            self.compare_shards(other, selection, unchanged, &mut diff)?;
         }
         Ok(diff.into_rows())
     }
@@ -67,16 +62,19 @@ impl LockSnapshot {
         Ok(())
     }
 
-    /// One pair at a time, retaining only reported rows. The catalogs have
-    /// distinct IDs at one depth, so correct placement precludes duplicates.
+    /// Distinct IDs at a uniform depth preclude cross-shard duplicates
+    /// once every path has passed placement validation.
     fn compare_shards(
         &self,
         other: &Self,
         selection: &Selection,
         unchanged: Unchanged,
-        (left_known, right_known): (bool, bool),
         diff: &mut LockDiff,
     ) -> Result<(), LockSnapshotError> {
+        let cache = ValidationCache::open(self);
+        let mut left = cache.lookup(self);
+        let mut right = cache.lookup(other);
+        let known = (left.is_some(), right.is_some());
         let mut shared = Vec::new();
         let mut changed = Vec::new();
         for pair in pairs(&self.shards, &other.shards, |shard| shard.id) {
@@ -86,94 +84,138 @@ impl LockSnapshot {
             }
         }
 
+        // Each worker retains at most one pair of files and its output.
         let from = self.reader();
         let to = other.reader();
         let batches = self.map_batches(&changed, |repo, _, batch| {
             let mut rows = LockDiff::new(unchanged);
-            let mut left = Validation::default();
-            let mut right = Validation::default();
-            let mut subset = left_known != right_known;
-            for &(before, after) in batch {
-                let before = before
-                    .map(|shard| from.read_shard(repo, shard))
-                    .transpose()?;
-                let after = after.map(|shard| to.read_shard(repo, shard)).transpose()?;
-                if !left_known && let Some(file) = &before {
-                    left.observe(file);
-                }
-                if !right_known && let Some(file) = &after {
-                    right.observe(file);
-                }
-                // A subset of a certified lock cannot introduce a conflict.
-                // Match every name in its original shard before filtering.
-                let (before, after) = (before.as_ref(), after.as_ref());
-                if subset {
-                    subset = if left_known {
-                        covers_paths(before, after)
-                    } else {
-                        covers_paths(after, before)
-                    };
-                }
-                merge_shard(&mut rows, before, after, selection);
+            let mut check = PairValidation::default();
+            for &(a, b) in batch {
+                let before = a.map(|shard| from.read_shard(repo, shard)).transpose()?;
+                let after = b.map(|shard| to.read_shard(repo, shard)).transpose()?;
+                check.observe(before.as_ref(), after.as_ref(), known);
+                merge_shard(&mut rows, before.as_ref(), after.as_ref(), selection);
             }
-            Ok((rows, left, right, subset))
+            Ok((rows, check))
         })?;
-
-        let mut left = Validation::default();
-        let mut right = Validation::default();
-        let mut subset = true;
-        for (rows, before, after, covered) in batches {
-            left.include(before);
-            right.include(after);
-            subset &= covered;
+        let mut check = PairValidation::default();
+        for (rows, part) in batches {
+            check.include(part);
             diff.append(rows);
         }
 
-        let certified = (left_known && right_known) || subset;
+        // A certified input covers every shared name. A subset needs no
+        // new cross-file check. For new names, conservative summaries can
+        // sometimes exclude all conflicts without opening the shared files.
+        match (left, right) {
+            (Some(base), None) => right = check.after.with_base(base, !check.added_paths),
+            (None, Some(base)) => left = check.before.with_base(base, !check.added_paths),
+            _ => {}
+        }
+        let certified = left.is_some() && right.is_some();
+        let shared_check = self.compare_shared(&shared, selection, unchanged, certified, diff)?;
+        if known == (true, true) {
+            return Ok(());
+        }
+        let before = if let Some(paths) = left {
+            paths
+        } else {
+            check.before.include(shared_check);
+            check.before.finish(self)?
+        };
+        let after = match right {
+            Some(paths) => paths,
+            None if self.shards == other.shards => before,
+            None => {
+                check.after.include(shared_check);
+                check.after.finish(other)?
+            }
+        };
+        cache.remember(&[(self, before), (other, after)]);
+        Ok(())
+    }
+
+    fn compare_shared(
+        &self,
+        shared: &[SnapshotShard],
+        selection: &Selection,
+        unchanged: Unchanged,
+        certified: bool,
+        diff: &mut LockDiff,
+    ) -> Result<Validation, LockSnapshotError> {
+        let mut check = Validation::default();
+        let reader = self.reader();
         if unchanged == Unchanged::Keep {
-            // Status must emit every selected row, even in shared files.
-            for shard in &shared {
-                let file = from.read_shard(&self.repo, shard)?;
+            for shard in shared {
+                let file = reader.read_shard(&self.repo, shard)?;
                 if !certified {
-                    left.observe(&file);
-                    right.observe(&file);
+                    check.observe(&file);
                 }
                 merge_shard(diff, Some(&file), Some(&file), selection);
             }
         } else if certified {
             // A partial checkout can still be missing immutable objects.
-            for shard in &shared {
+            for shard in shared {
                 if !self.repo.has_object(shard.blob) {
-                    self.reader().read_blob(&self.repo, shard)?;
+                    reader.read_blob(&self.repo, shard)?;
                 }
             }
         } else {
             // For a large first read, try the same committed-byte check as
             // a local mount. Small diffs never need to open the checkout.
             let paths = if shared.len() >= super::FILES_PER_JOB {
-                self.checkout_paths(&shared)
+                self.checkout_paths(shared)
             } else {
                 None
             };
-            let checks = self.map_shards(&shared, paths.as_deref(), |reader, shard, data| {
-                let mut check = Validation::default();
-                check.observe(&(shard.id, reader.decode(data)?));
-                Ok(check)
+            let checks = self.map_shards(shared, paths.as_deref(), |reader, shard, data| {
+                let mut file = Validation::default();
+                file.observe(&(shard.id, reader.decode(data)?));
+                Ok(file)
             })?;
-            for check in checks {
-                left.include(check);
-                right.include(check);
+            for file in checks {
+                check.include(file);
             }
         }
-        if !certified {
-            if !left_known {
-                left.finish(self)?;
-            }
-            if !right_known && self.shards != other.shards {
-                right.finish(other)?;
-            }
+        Ok(check)
+    }
+}
+
+/// Evidence for the files that differ. A new path is relative to the
+/// already certified side, in either direction of comparison.
+#[derive(Default)]
+struct PairValidation {
+    before: Validation,
+    after: Validation,
+    added_paths: bool,
+}
+
+impl PairValidation {
+    fn observe(
+        &mut self,
+        before: Option<&DecodedShard>,
+        after: Option<&DecodedShard>,
+        (before_known, after_known): (bool, bool),
+    ) {
+        if !before_known && let Some(file) = before {
+            self.before.observe(file);
         }
-        Ok(())
+        if !after_known && let Some(file) = after {
+            self.after.observe(file);
+        }
+        if !self.added_paths {
+            self.added_paths = match (before_known, after_known) {
+                (true, false) => !covers_paths(before, after),
+                (false, true) => !covers_paths(after, before),
+                _ => false,
+            };
+        }
+    }
+
+    const fn include(&mut self, other: Self) {
+        self.before.include(other.before);
+        self.after.include(other.after);
+        self.added_paths |= other.added_paths;
     }
 }
 
@@ -246,7 +288,10 @@ impl LockSnapshot {
     {
         let cache = (!self.shard_levels.is_flat() && !self.has_replacements())
             .then(|| ValidationCache::open(self));
-        let known = cache.as_ref().is_some_and(|cache| cache.contains(self));
+        let known = cache
+            .as_ref()
+            .and_then(|cache| cache.lookup(self))
+            .is_some();
         let by_shard = unchanged == Unchanged::Drop
             && selection.is_unrestricted()
             && self.shard_levels == current.refresh().shard_levels();
@@ -325,9 +370,9 @@ impl LockSnapshot {
             }
         }
         if !known {
-            validation.finish(self)?;
+            let paths = validation.finish(self)?;
             if let Some(cache) = cache {
-                cache.remember(&[self]);
+                cache.remember(&[(self, paths)]);
             }
         }
         Ok(diff.into_rows())
