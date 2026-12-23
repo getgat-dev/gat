@@ -705,7 +705,7 @@ impl PathSummary {
 }
 
 /// Own coherent input until validation and consumption have both completed.
-struct ResidentShard<E = ()> {
+pub(crate) struct ResidentShard<E = ()> {
     id: LockShardId,
     view: ValidatedLockFile<'static>,
     evidence: E,
@@ -774,16 +774,9 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
     ValidatedLock::from_shards(shards)
 }
 
-fn resident_files(files: Vec<DecodedShard>) -> Vec<ResidentShard> {
-    files
-        .into_par_iter()
-        .map(|file| ResidentShard::from_decoded(file, ()))
-        .collect()
-}
-
 impl ValidatedLock {
     /// Complete Git and filesystem snapshots share the same cross-shard checks.
-    fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
+    pub(crate) fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
         certify_shards(&mut shards)?;
         debug_assert!(shards.is_sorted_by_key(|s| s.id));
         Ok(Self {
@@ -792,10 +785,6 @@ impl ValidatedLock {
                 .map(|shard| (shard.id, shard.view))
                 .collect(),
         })
-    }
-
-    pub(crate) fn from_files(files: Vec<DecodedShard>) -> Result<Self> {
-        Self::from_shards(resident_files(files))
     }
 }
 
@@ -841,7 +830,7 @@ impl<E> ResidentShard<E> {
         Ok(Self::from_decoded(retain_shard(id, file), evidence))
     }
 
-    fn from_decoded((id, view): DecodedShard, evidence: E) -> Self {
+    pub(crate) fn from_decoded((id, view): DecodedShard, evidence: E) -> Self {
         let (summary, placement_error) = match PathSummary::for_file(id, &view) {
             Ok(summary) => (summary, None),
             Err(error) => (PathSummary::default(), Some(Box::new(error))),

@@ -17,7 +17,7 @@ impl LockSnapshot {
         let verify = |repo: &gix::Repository, batch: &[SnapshotShard]| {
             for shard in batch {
                 if !repo.has_object(shard.blob) {
-                    reader.read_blob(repo, shard)?;
+                    reader.read_blob(repo, shard, None)?;
                 }
             }
             Ok(())

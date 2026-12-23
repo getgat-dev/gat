@@ -8,6 +8,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use gat_core::lock::LockShardId;
+use gat_core::lock::validated::ValidatedLockFile;
+
 use super::{LockSnapshot, LockSnapshotError};
 use crate::lock::{DecodedShard, PathSummary};
 
@@ -21,10 +24,11 @@ pub(super) struct Validation {
 }
 
 impl Validation {
-    pub(super) fn observe(&mut self, (id, file): &DecodedShard) {
-        match PathSummary::for_file(*id, file) {
-            Ok(summary) => self.summary.include(summary),
-            Err(_) => self.misplaced = true,
+    pub(super) fn for_file(id: LockShardId, file: &ValidatedLockFile<'_>) -> Self {
+        let summary = PathSummary::for_file(id, file);
+        Self {
+            misplaced: summary.is_err(),
+            summary: summary.unwrap_or_default(),
         }
     }
 
@@ -36,10 +40,10 @@ impl Validation {
         candidate: &DecodedShard,
         known: Option<&DecodedShard>,
     ) {
-        let Some((_, prior)) = known else {
-            return self.observe(candidate);
-        };
         let (id, file) = candidate;
+        let Some((_, prior)) = known else {
+            return self.include(Self::for_file(*id, file));
+        };
         let mut old = prior.entries().peekable();
         let mut previous = "";
         for row in file.entries() {
@@ -137,6 +141,9 @@ impl<'a> ValidationCache<'a> {
     }
 
     pub(super) fn lookup(&self, snapshot: &LockSnapshot) -> Option<PathSummary> {
+        if self.records.is_empty() {
+            return None;
+        }
         let key = snapshot.validation_key();
         self.records
             .iter()

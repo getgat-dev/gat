@@ -1,4 +1,5 @@
 mod availability;
+mod checkout;
 mod comparison;
 mod current;
 mod validation;
@@ -15,11 +16,12 @@ use gix::index::entry::Mode;
 use rayon::prelude::*;
 
 use super::{BoxedSource, GitReader};
+use crate::lock::CheckoutPaths;
 use crate::{RepositoryLayout, ValidatedLock};
 
 /// A Git handle owns decompression buffers. Amortize those over a run
 /// of files and bound concurrent memory on a one-level lock.
-const FILES_PER_JOB: usize = 96;
+const FILES_PER_JOB: usize = 64;
 
 /// Mapping many small loose objects concurrently costs more than decoding them.
 const SMALL_LOOSE_BLOB_BYTES: u64 = 8 * 1024;
@@ -272,6 +274,8 @@ pub struct LockSnapshot {
     repo: Rc<gix::Repository>,
     root: PathBuf,
     shard_levels: LockShardLevels,
+    // A staged snapshot has no commit tree to compare against HEAD.
+    tree: Option<gix::ObjectId>,
     shards: Vec<SnapshotShard>,
     label: String,
 }
@@ -326,7 +330,7 @@ impl LockSnapshot {
                 }
             }
         }
-        Self::new(reader, shards, label.to_owned())
+        Self::new(reader, None, shards, label.to_owned())
     }
 
     pub fn at_rev(
@@ -362,7 +366,7 @@ impl LockSnapshot {
     ) -> Result<Self, LockSnapshotError> {
         let label = format!("gat.lock at `{revision}`");
         let shards = committed_shards(&reader.root, tree, &label)?;
-        Self::new(reader, shards, label)
+        Self::new(reader, Some(tree.id), shards, label)
     }
 
     /// Local projects can supply committed bytes without decompressing
@@ -372,35 +376,24 @@ impl LockSnapshot {
         self.read_lock_with_checkout(self.checkout_root(&self.shards))
     }
 
-    fn checkout_root(&self, shards: &[SnapshotShard]) -> Option<&Path> {
-        let root = self.repo.workdir()?;
-        let first = shards.first()?;
-        // For many tiny files, a pack avoids thousands of checkout opens.
-        if self.has_replacements()
-            || (first.id.levels().get() > 1
-                && matches!(
-                    self.repo.find_header(first.blob).ok()?,
-                    gix::odb::find::Header::Packed(_)
-                ))
-        {
-            return None;
-        }
-        Some(root)
-    }
-
     /// Validate the complete logical lock before selecting any rows.
     pub fn read_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(None)
+        self.read_lock_with_checkout(self.head_checkout())
     }
 
     fn read_lock_with_checkout(
         &self,
         checkout: Option<&Path>,
     ) -> Result<ValidatedLock, LockSnapshotError> {
-        let files = self.map_shards(&self.shards, checkout, |reader, shard, data| {
-            Ok(crate::lock::retain_shard(shard.id, reader.decode(data)?))
+        let files = self.map_shards(&self.shards, checkout, |reader, id, blob| {
+            let file = if id.is_flat() {
+                reader.decode_owned(blob.detach().data)?
+            } else {
+                reader.decode(&blob.data)?.into_compact(None)
+            };
+            Ok(crate::lock::ResidentShard::from_decoded((id, file), ()))
         })?;
-        ValidatedLock::from_files(files).map_err(|error| self.invalid(error))
+        ValidatedLock::from_shards(files).map_err(|error| self.invalid(error))
     }
 
     fn reader(&self) -> ShardReader<'_> {
@@ -416,25 +409,18 @@ impl LockSnapshot {
         &self,
         shards: &[SnapshotShard],
         checkout: Option<&Path>,
-        decode: impl Fn(&ShardReader<'_>, &SnapshotShard, Vec<u8>) -> Result<T, LockSnapshotError>
+        decode: impl Fn(&ShardReader<'_>, LockShardId, gix::Blob<'_>) -> Result<T, LockSnapshotError>
         + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
         let sample = shards.first().filter(|_| checkout.is_none());
         let batches = self.map_batches(shards, sample, |repo, batch| {
-            let mut paths = checkout.map(crate::lock::CheckoutPaths::new);
+            let mut paths = checkout.map(CheckoutPaths::new);
             batch
                 .iter()
                 .map(|shard| {
-                    let bytes = match paths
-                        .as_mut()
-                        .and_then(|paths| paths.candidate(shard.id))
-                        .and_then(|path| verified_checkout(repo, shard, path))
-                    {
-                        Some(bytes) => bytes,
-                        None => reader.read_blob(repo, shard)?,
-                    };
-                    decode(&reader, shard, bytes)
+                    let blob = reader.read_blob(repo, shard, paths.as_mut())?;
+                    decode(&reader, shard.id, blob)
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -451,15 +437,16 @@ impl LockSnapshot {
         git_sample: Option<&SnapshotShard>,
         read: impl Fn(&gix::Repository, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
-        let size = items
+        // Divide the work evenly after bounding concurrency. A fixed
+        // minimum chunk length could leave a nearly empty last batch.
+        let workers = items
             .len()
-            .div_ceil(rayon::current_num_threads())
-            .max(FILES_PER_JOB);
-        if items.len() <= size
-            || git_sample.is_some_and(|shard| shard.is_small_loose_blob(&self.repo))
-        {
+            .div_ceil(FILES_PER_JOB)
+            .min(rayon::current_num_threads());
+        if workers <= 1 || git_sample.is_some_and(|shard| shard.is_small_loose_blob(&self.repo)) {
             return Ok(vec![read(&self.repo, items)?]);
         }
+        let size = items.len().div_ceil(workers);
         let repo = self.repo.as_ref().clone().into_sync();
         let results: Vec<_> = items
             .par_chunks(size)
@@ -470,6 +457,7 @@ impl LockSnapshot {
 
     fn new(
         reader: &GitReader,
+        tree: Option<gix::ObjectId>,
         mut shards: Vec<SnapshotShard>,
         label: String,
     ) -> Result<Self, LockSnapshotError> {
@@ -488,6 +476,7 @@ impl LockSnapshot {
             repo: Rc::clone(&reader.repo),
             root: reader.root.clone(),
             shard_levels,
+            tree,
             shards,
             label,
         })
@@ -513,29 +502,6 @@ impl LockSnapshot {
     }
 }
 
-/// Git hashes include the object kind and length. Use only the exact
-/// verified bytes, even if the checkout changes during the read.
-fn verified_checkout(
-    repo: &gix::Repository,
-    shard: &SnapshotShard,
-    path: &Path,
-) -> Option<Vec<u8>> {
-    let stat = crate::file_state::observe_regular_file_no_follow(path)?;
-    // Check the header before allocating for a large local edit. Opening
-    // thousands of tiny loose objects just for their size defeats reuse.
-    if stat.size > 1024 * 1024 {
-        let header = repo.find_header(shard.blob).ok()?;
-        if header.kind() != gix::objs::Kind::Blob || header.size() != stat.size {
-            return None;
-        }
-    } else if !repo.has_object(shard.blob) {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let actual = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes).ok()?;
-    (actual == shard.blob).then_some(bytes)
-}
-
 /// Error context shared by the independent shard readers.
 struct ShardReader<'a> {
     root: &'a Path,
@@ -545,35 +511,46 @@ struct ShardReader<'a> {
 }
 
 impl ShardReader<'_> {
-    fn read_blob(
+    fn read_blob<'repo>(
         &self,
-        repo: &gix::Repository,
+        repo: &'repo gix::Repository,
         shard: &SnapshotShard,
-    ) -> Result<Vec<u8>, LockSnapshotError> {
+        checkout: Option<&mut CheckoutPaths>,
+    ) -> Result<gix::Blob<'repo>, LockSnapshotError> {
+        if let Some(blob) = checkout.and_then(|paths| shard.checkout_blob(repo, paths)) {
+            return Ok(blob);
+        }
         #[cfg(any(test, feature = "test-support"))]
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let blob = repo.find_blob(shard.blob).map_err(|source| {
+        repo.find_blob(shard.blob).map_err(|source| {
             LockSnapshotError::object(
                 self.root,
                 self.label,
                 format!("reading {} blob", self.label),
                 source,
             )
-        })?;
-        Ok(blob.detach().data)
+        })
     }
 
-    fn decode(&self, data: Vec<u8>) -> Result<ValidatedLockFile<'static>, LockSnapshotError> {
-        let text = String::from_utf8(data).map_err(|error| {
-            let source = error.utf8_error();
-            LockSnapshotError::invalid_with_detail(
-                self.root,
-                self.label,
-                format!("shard blob is not valid UTF-8: {source}"),
-                source,
-            )
-        })?;
+    fn invalid_utf8(&self, source: std::str::Utf8Error) -> LockSnapshotError {
+        LockSnapshotError::invalid_with_detail(
+            self.root,
+            self.label,
+            format!("shard blob is not valid UTF-8: {source}"),
+            source,
+        )
+    }
+
+    fn decode<'a>(&self, data: &'a [u8]) -> Result<ValidatedLockFile<'a>, LockSnapshotError> {
+        let text = std::str::from_utf8(data).map_err(|error| self.invalid_utf8(error))?;
+        ValidatedLockFile::parse(text)
+            .map_err(|error| LockSnapshotError::invalid(self.root, self.label, error))
+    }
+
+    fn decode_owned(&self, data: Vec<u8>) -> Result<ValidatedLockFile<'static>, LockSnapshotError> {
+        let text =
+            String::from_utf8(data).map_err(|error| self.invalid_utf8(error.utf8_error()))?;
         ValidatedLockFile::from_owned(text)
             .map_err(|error| LockSnapshotError::invalid(self.root, self.label, error))
     }
@@ -758,7 +735,7 @@ mod ownership_tests {
         let mut shards = staged.shards;
         assert_eq!(shards.len(), 2);
         shards[1].id = shards[0].id;
-        let error = LockSnapshot::new(&reader, shards, "gat.lock".into())
+        let error = LockSnapshot::new(&reader, None, shards, "gat.lock".into())
             .err()
             .unwrap();
         assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
@@ -783,7 +760,7 @@ mod ownership_tests {
             panic!("expected two distinct shards")
         };
         std::mem::swap(&mut a.blob, &mut b.blob);
-        let invalid = LockSnapshot::new(&reader, shards, "misplaced".into()).unwrap();
+        let invalid = LockSnapshot::new(&reader, None, shards, "misplaced".into()).unwrap();
         for _ in 0..2 {
             assert_eq!(
                 compare(&invalid).unwrap_err().kind(),
@@ -884,11 +861,15 @@ mod ownership_tests {
         assert!(cache.is_dir());
     }
 
-    #[test]
-    fn loose_and_packed_reads_report_the_first_invalid_shard_in_order() {
+    fn numbered_snapshot(levels: LockShardLevels) -> (tempfile::TempDir, PathBuf) {
         let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
-        let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &paths);
+        snapshot_repo(levels, &paths)
+    }
+
+    #[test]
+    fn loose_and_packed_reads_report_the_first_invalid_shard_in_order() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
         let valid = LockSnapshot::staged(&layout(&root)).unwrap();
         assert!(valid.shards.len() >= 128);
         let first = &valid.shards[0];
@@ -904,6 +885,37 @@ mod ownership_tests {
         check();
         git(&root, &["repack", "-adq"]);
         check();
+    }
+
+    #[test]
+    fn a_matching_checkout_sample_cannot_hide_a_later_invalid_git_shard() {
+        use gat_core::lock::Unchanged;
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
+        let head = || LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        let valid = head();
+        assert!(valid.shards.len() >= FILES_PER_JOB);
+        let last = valid.shards.last().unwrap();
+        let path = root.join(last.id.to_canonical_string());
+        let bytes = std::fs::read(&path).unwrap();
+        let mut malformed = bytes.clone();
+        *malformed.last_mut().unwrap() = b'!';
+        std::fs::write(&path, malformed).unwrap();
+        commit_all(&root, "corrupt the final line terminator");
+        std::fs::write(&path, bytes).unwrap();
+
+        let invalid = head();
+        let absent = scoped_selection(Path::new("absent"));
+        for error in [
+            invalid.read_lock().unwrap_err(),
+            invalid
+                .compare_to(&invalid, &absent, Unchanged::Drop)
+                .unwrap_err(),
+            invalid
+                .compare_to(&valid, &absent, Unchanged::Drop)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+        }
     }
 
     #[test]
@@ -940,6 +952,48 @@ mod ownership_tests {
         lock.ordered_entries(None)
             .map(|row| row.path.as_str())
             .collect()
+    }
+
+    #[test]
+    fn flat_diffs_accept_only_checkout_bytes_matching_the_requested_revision() {
+        use gat_core::lock::{RowChange, Unchanged};
+
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::FLAT);
+        let path = root.join("gat.lock");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let old = format!("{:064x}", 1);
+        let new = "a".repeat(64);
+        let after = before.replacen(&old, &new, 1);
+        std::fs::write(&path, &after).unwrap();
+        commit_all(&root, "change one id");
+
+        let reader = GitReader::open(&layout(&root)).unwrap();
+        let (left, right) = reader
+            .lock_snapshots_at(&"HEAD^".into(), &"HEAD".into())
+            .unwrap();
+        let changes = |from: &LockSnapshot, to: &LockSnapshot, expected: &str| {
+            let start = test_support::shard_blob_reads();
+            let rows = from
+                .compare_to(to, &Selection::root(), Unchanged::Drop)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].path, gp("p000"));
+            assert_eq!(
+                rows[0].change,
+                RowChange::Modified {
+                    oid: oid(expected.to_owned())
+                }
+            );
+            test_support::shard_blob_reads() - start
+        };
+        assert_eq!(changes(&left, &right, &new), 1);
+        assert_eq!(changes(&right, &left, &old), 1);
+
+        // A same-size edit must not supply the current revision's rows.
+        std::fs::write(&path, &before).unwrap();
+        assert_eq!(changes(&left, &right, &new), 2);
+        std::fs::write(&path, "invalid").unwrap();
+        assert_eq!(changes(&right, &left, &old), 2);
     }
 
     #[test]
@@ -1001,6 +1055,11 @@ mod ownership_tests {
                 .map(gat_core::lexical_path::GatPathRef::as_str)
                 .eq(paths)
         );
+        assert_eq!(reads() - before, 2);
+
+        // A dirty first file must not disqualify the entire HEAD checkout.
+        let before = reads();
+        assert_eq!(lock.read_lock().unwrap().len(), loaded.len());
         assert_eq!(reads() - before, 2);
     }
 
