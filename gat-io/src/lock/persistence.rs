@@ -24,7 +24,7 @@ mod observation;
 pub(crate) use observation::{ObservedShards, observe_shards};
 mod reshape;
 mod shard;
-pub(crate) use shard::checkout_paths;
+pub(crate) use shard::CheckoutPaths;
 
 use reshape::reshape_transactional;
 #[cfg(any(test, feature = "test-support"))]

@@ -220,12 +220,12 @@ impl<'repo> ComparisonService<'repo> {
     ) -> Result<Vec<ChangedRow>> {
         let reader = GitReader::open(self.repo.layout())
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
-        let before = reader.lock_snapshot_at(from)?;
         if from == to {
             // Resolve a moving ref only once, even when it names both sides.
-            return compare_snapshots(&before, &before, selection, unchanged);
+            let snapshot = reader.lock_snapshot_at(from)?;
+            return compare_snapshots(&snapshot, &snapshot, selection, unchanged);
         }
-        let after = reader.lock_snapshot_at(to)?;
+        let (before, after) = reader.lock_snapshots_at(from, to)?;
         compare_snapshots(&before, &after, selection, unchanged)
     }
 }
