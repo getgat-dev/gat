@@ -673,7 +673,10 @@ mod tests {
         let lock = LockStore::read_repository(repo.layout()).unwrap();
         assert_eq!(lock.entries().next().unwrap().path, "file-0000344.bin");
         let block = merged_block("/a\n/file-0000344.bin\n");
-        assert_eq!(BlockConfig::exact_block("", None, &lock), Some(Edit::Replace(block.clone())));
+        assert_eq!(
+            BlockConfig::exact_block("", None, &lock),
+            Some(Edit::Replace(block.clone()))
+        );
         assert_eq!(
             BlockConfig::exact_block(&block, managed_block::extract_body(&block), &lock),
             Some(Edit::Unchanged)
