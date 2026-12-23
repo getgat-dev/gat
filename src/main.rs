@@ -130,7 +130,7 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
     // The process bootstrap owns one explicitly sized Rayon pool and Tokio
     // runtime for remote I/O, owned blocking work, and OS signal delivery.
     // Commands remain synchronous at the dispatch boundary.
-    let rt = gat::process_resources::initialize()
+    let rt = gat::process_resources::initialize(&cli.command)
         .map_err(gat::error::map::runtime_bootstrap::runtime_start_failed)?;
     let _guard = rt.enter();
 
