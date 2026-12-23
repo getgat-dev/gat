@@ -619,29 +619,37 @@ pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvi
     })
 }
 
-/// A file and an identical directory prefix must have both the same
-/// length and the same final byte. Collisions in either mask can only
-/// require an extra ordered merge.
+/// Equal names must set the same bit in every mask. An overlap only
+/// calls for an exact ordered check. It never proves a conflict.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct NameSet {
     lengths: u64,
     endings: u64,
+    middles_by_length: u64,
 }
 
 impl NameSet {
     const fn observe(&mut self, name: &str) {
         let bytes = name.as_bytes();
-        self.lengths |= 1 << (bytes.len() % u64::BITS as usize);
-        self.endings |= 1 << (bytes[bytes.len() - 1] % 64);
+        let len = bytes.len();
+        self.lengths |= 1 << (len % 64);
+        self.endings |= 1 << (bytes[len - 1] % 64);
+        // Numbered files and directories often agree in both length and
+        // ending. Fold the length and middle byte into a joint mask.
+        let middle = bytes[len / 2] as usize;
+        self.middles_by_length |= 1 << ((len ^ middle) % 64);
     }
 
     const fn include(&mut self, other: Self) {
         self.lengths |= other.lengths;
         self.endings |= other.endings;
+        self.middles_by_length |= other.middles_by_length;
     }
 
     const fn disjoint(self, other: Self) -> bool {
-        self.lengths & other.lengths == 0 || self.endings & other.endings == 0
+        self.lengths & other.lengths == 0
+            || self.endings & other.endings == 0
+            || self.middles_by_length & other.middles_by_length == 0
     }
 }
 
@@ -660,18 +668,20 @@ impl PathSummary {
     ) -> gat_core::lock::Result<Self> {
         let mut summary = Self::default();
         if !id.is_flat() {
+            let mut previous = "";
             for (path, _) in file.rows() {
                 id.validate_path(path)?;
                 // Later additions need the complete masks even when this
                 // file already required an exact check.
-                summary.observe_path(path, |_| false);
+                summary.observe_path(path, |dir| previous.starts_with(dir));
+                previous = path.as_str();
             }
         }
         Ok(summary)
     }
 
-    /// A known directory (including its trailing slash) is already
-    /// represented in the validated base.
+    /// Once a directory (including its trailing slash) is known, every
+    /// ancestor is already represented in this summary or the validated base.
     pub(crate) fn observe_path(
         &mut self,
         path: GatPathRef<'_>,
@@ -679,10 +689,11 @@ impl PathSummary {
     ) {
         let path = path.as_str();
         self.files.observe(path);
-        for (end, _) in path.match_indices('/') {
-            if !known_directory(&path[..=end]) {
-                self.directories.observe(&path[..end]);
+        for (end, _) in path.rmatch_indices('/') {
+            if known_directory(&path[..=end]) {
+                break;
             }
+            self.directories.observe(&path[..end]);
         }
     }
 
