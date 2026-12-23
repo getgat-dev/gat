@@ -1,19 +1,12 @@
 //! Report changes only after certifying both complete inputs. The shape of a
 //! partial read is private to this module.
 
-use std::collections::HashSet;
-
-use gat_core::lexical_path::GatPathRef;
-use gat_core::lock::validated::ValidatedLockFile;
-use gat_core::lock::{
-    ChangedRow, EntryBuffer, EntryRef, LockDiff, LockShardId, ShardContentIdentity, Unchanged,
-};
+use gat_core::lock::{ChangedRow, EntryBuffer, LockDiff, LockShardId, Unchanged};
 use gat_core::selection::Selection;
 
 use super::validation::{Validation, ValidationCache};
-use super::{LockSnapshot, LockSnapshotError, SnapshotShard};
-use crate::lock::{DecodedShard, merged_rows};
-use crate::{DesiredQuery, PinnedDesired, StateStoreError};
+use super::{LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
+use crate::lock::DecodedShard;
 
 impl LockSnapshot {
     /// Return selected changes in path order. Even identical Git objects
@@ -73,6 +66,14 @@ impl LockSnapshot {
     ) -> Result<(), LockSnapshotError> {
         let cache = ValidationCache::open(self);
         let mut left = cache.lookup(self);
+        if self.shards == other.shards {
+            let check =
+                self.compare_shared(&self.shards, selection, unchanged, left.is_some(), diff)?;
+            if left.is_none() {
+                cache.remember(&[(self, check.finish(self)?)]);
+            }
+            return Ok(());
+        }
         let mut right = cache.lookup(other);
         let known = (left.is_some(), right.is_some());
         let mut shared = Vec::new();
@@ -123,13 +124,11 @@ impl LockSnapshot {
             check.before.include(shared_check);
             check.before.finish(self)?
         };
-        let after = match right {
-            Some(paths) => paths,
-            None if self.shards == other.shards => before,
-            None => {
-                check.after.include(shared_check);
-                check.after.finish(other)?
-            }
+        let after = if let Some(paths) = right {
+            paths
+        } else {
+            check.after.include(shared_check);
+            check.after.finish(other)?
         };
         cache.remember(&[(self, before), (other, after)]);
         Ok(())
@@ -155,10 +154,18 @@ impl LockSnapshot {
             }
         } else if certified {
             // A partial checkout can still be missing immutable objects.
-            for shard in shared {
-                if !self.repo.has_object(shard.blob) {
-                    reader.read_blob(&self.repo, shard)?;
+            let verify = |repo: &gix::Repository, _, batch: &[SnapshotShard]| {
+                for shard in batch {
+                    if !repo.has_object(shard.blob) {
+                        reader.read_blob(repo, shard)?;
+                    }
                 }
+                Ok(())
+            };
+            if self.shard_levels.get() > 1 {
+                self.map_batches(shared, verify)?;
+            } else {
+                verify(&self.repo, 0, shared)?;
             }
         } else {
             // For a large first read, try the same committed-byte check as
@@ -219,7 +226,7 @@ impl PairValidation {
     }
 }
 
-impl super::ShardReader<'_> {
+impl ShardReader<'_> {
     fn read_shard(
         &self,
         repo: &gix::Repository,
@@ -272,172 +279,4 @@ fn merge_shard<'a>(
         left.into_iter().flat_map(entries),
         right.into_iter().flat_map(entries),
     );
-}
-
-impl LockSnapshot {
-    /// Compare a persisted snapshot with the exact generation supplying
-    /// both the reuse evidence and the desired rows.
-    pub fn compare_with_current<E>(
-        &self,
-        current: &PinnedDesired,
-        selection: &Selection,
-        unchanged: Unchanged,
-    ) -> Result<Vec<ChangedRow>, E>
-    where
-        E: From<LockSnapshotError> + From<StateStoreError>,
-    {
-        let cache = (!self.shard_levels.is_flat() && !self.has_replacements())
-            .then(|| ValidationCache::open(self));
-        let known = cache
-            .as_ref()
-            .and_then(|cache| cache.lookup(self))
-            .is_some();
-        let by_shard = unchanged == Unchanged::Drop
-            && selection.is_unrestricted()
-            && self.shard_levels == current.refresh().shard_levels();
-        let mut diff = LockDiff::new(unchanged);
-        let mut remaining = CurrentShards::new(current);
-        let mut validation = Validation::default();
-        let catalog = current.refresh();
-        let decode = |reader: &super::ShardReader<'_>, shard: &SnapshotShard, data: Vec<u8>| {
-            let shared = catalog
-                .shard_identity(shard.id)
-                .is_some_and(|id| ShardContentIdentity::hash(&data) == id);
-            let mut check = Validation::default();
-            if shared && (known || shard.id.is_flat()) {
-                return Ok((None, check));
-            }
-            let file = (shard.id, reader.decode(data)?);
-            if !known {
-                check.observe(&file);
-            }
-            Ok::<_, LockSnapshotError>(((!shared).then_some(file), check))
-        };
-
-        if by_shard {
-            // Compare against a single pinned shard cursor before opening
-            // the next file, even when every Git shard changed.
-            let reader = self.reader();
-            for shard in &self.shards {
-                let (file, check) = decode(&reader, shard, reader.read_blob(&self.repo, shard)?)?;
-                validation.include(check);
-                if let Some((id, file)) = file {
-                    remaining.merge_shard(id, file.entries(), &mut diff)?;
-                } else {
-                    remaining.unmatched.remove(&shard.id);
-                }
-            }
-            remaining.add_unmatched(&mut diff)?;
-        } else {
-            // Filter before retaining any Git rows. Validation still covers
-            // every path, and the index supplies a single ordered cursor.
-            let inputs = self.map_shards(&self.shards, None, |reader, shard, data| {
-                let (file, check) = decode(reader, shard, data)?;
-                let selected = file.map(|(id, file)| {
-                    if selection.is_unrestricted() {
-                        crate::lock::retain_shard(id, file)
-                    } else {
-                        (id, file.into_compact(Some(selection)))
-                    }
-                });
-                Ok((selected, check))
-            })?;
-            let mut files = Vec::new();
-            for (shard, (file, check)) in self.shards.iter().zip(inputs) {
-                validation.include(check);
-                if let Some((_, file)) = file {
-                    files.push(file);
-                } else {
-                    remaining.unmatched.remove(&shard.id);
-                }
-            }
-            let git = merged_rows(files.iter().map(ValidatedLockFile::rows))
-                .map(|(path, oid, _)| EntryRef { path, oid });
-            if unchanged == Unchanged::Drop && remaining.unmatched.is_empty() {
-                // Every current path matches. Only removals can remain.
-                diff.merge(git, std::iter::empty::<EntryRef<'_>>());
-            } else {
-                current.store().with_desired_rows(
-                    DesiredQuery::for_selection(selection),
-                    |rows| {
-                        diff.try_merge(
-                            git,
-                            |visit| rows.for_each(visit),
-                            |path| remaining.is_shared_path(path),
-                        )
-                    },
-                )?;
-            }
-        }
-        if !known {
-            let paths = validation.finish(self)?;
-            if let Some(cache) = cache {
-                cache.remember(&[(self, paths)]);
-            }
-        }
-        Ok(diff.into_rows())
-    }
-}
-
-/// Tracks exact shard matches against one pinned generation. Remaining
-/// IDs are candidates for additions or edits on the current side.
-struct CurrentShards<'a> {
-    current: &'a PinnedDesired,
-    unmatched: HashSet<LockShardId>,
-}
-
-impl<'a> CurrentShards<'a> {
-    fn new(current: &'a PinnedDesired) -> Self {
-        let unmatched = current
-            .refresh()
-            .shard_identities()
-            .map(|(id, _)| id)
-            .collect();
-        Self { current, unmatched }
-    }
-
-    fn has_shared_shards(&self) -> bool {
-        self.unmatched.len() < self.current.refresh().shard_identities().len()
-    }
-
-    fn is_shared_path(&self, path: GatPathRef<'_>) -> bool {
-        if self.unmatched.is_empty() {
-            return true;
-        }
-        if !self.has_shared_shards() {
-            return false;
-        }
-        let levels = self.current.refresh().shard_levels();
-        let id = gat_core::lock::validated::shard_id_for_path(path.as_str(), levels);
-        !self.unmatched.contains(&id)
-    }
-
-    fn merge_shard<'b>(
-        &mut self,
-        id: LockShardId,
-        entries: impl Iterator<Item = EntryRef<'b>>,
-        diff: &mut LockDiff,
-    ) -> Result<(), StateStoreError> {
-        diff.try_merge(
-            entries,
-            |visit| {
-                if self.unmatched.remove(&id) {
-                    self.current.store().visit_desired_shard(id, visit)?;
-                }
-                Ok(())
-            },
-            |_| false,
-        )
-    }
-
-    fn add_unmatched(self, diff: &mut LockDiff) -> Result<(), StateStoreError> {
-        for id in self.unmatched {
-            diff.try_merge(
-                [],
-                |visit| self.current.store().visit_desired_shard(id, visit),
-                |_| false,
-            )?;
-        }
-        Ok(())
-    }
 }
