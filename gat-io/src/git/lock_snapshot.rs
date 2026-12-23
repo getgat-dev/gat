@@ -1,6 +1,8 @@
 mod comparison;
+mod current;
 mod validation;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -361,9 +363,9 @@ impl LockSnapshot {
     fn checkout_paths(&self, shards: &[SnapshotShard]) -> Option<Vec<PathBuf>> {
         let root = self.repo.workdir()?;
         let first = shards.first()?;
-        // Packed shards are cheaper to read together from Git.
+        // For many tiny files, a pack avoids thousands of checkout opens.
         if self.has_replacements()
-            || (!first.id.is_flat()
+            || (first.id.levels().get() > 1
                 && matches!(
                     self.repo.find_header(first.blob).ok()?,
                     gix::odb::find::Header::Packed(_)
@@ -502,7 +504,7 @@ fn verified_checkout(
     let stat = crate::file_state::observe_regular_file_no_follow(path)?;
     // Check the header before allocating for a large local edit. Opening
     // thousands of tiny loose objects just for their size defeats reuse.
-    if stat.size > 64 * 1024 {
+    if stat.size > 1024 * 1024 {
         let header = repo.find_header(shard.blob).ok()?;
         if header.kind() != gix::objs::Kind::Blob || header.size() != stat.size {
             return None;
@@ -599,25 +601,41 @@ fn collect_tree_shards(
     tree_id: gix::ObjectId,
     shards: &mut Vec<SnapshotShard>,
 ) -> Result<(), LockSnapshotError> {
-    let tree = repo.find_tree(tree_id).map_err(|source| {
-        LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
-    })?;
-    let files = tree.traverse().breadthfirst.files().map_err(|source| {
-        LockSnapshotError::object(root, label, format!("traversing {label} tree"), source)
-    })?;
-    let prefix = prefix.trim_end_matches('/');
-    for file in files {
-        if file.mode.is_tree() {
-            continue;
+    // Keep one path buffer per pending directory. A wide lock can contain
+    // thousands of leaves, none of which need an owned path after parsing.
+    let mut pending = VecDeque::from([(tree_id, prefix.trim_end_matches('/').to_owned())]);
+    while let Some((id, mut path)) = pending.pop_front() {
+        let tree = repo.find_tree(id).map_err(|source| {
+            LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
+        })?;
+        path.push('/');
+        let base = path.len();
+        for entry in tree.iter() {
+            let entry = entry.map_err(|source| {
+                LockSnapshotError::object(root, label, format!("traversing {label} tree"), source)
+            })?;
+            let name = std::str::from_utf8(entry.filename()).map_err(|source| {
+                LockSnapshotError::invalid_with_detail(
+                    root,
+                    label,
+                    "gat.lock path is not valid UTF-8",
+                    source,
+                )
+            })?;
+            path.truncate(base);
+            path.push_str(name);
+            if entry.mode().is_tree() {
+                pending.push_back((entry.object_id(), path.clone()));
+            } else {
+                shards.push(SnapshotShard::from_entry(
+                    root,
+                    label,
+                    &path,
+                    entry.mode().into(),
+                    entry.object_id(),
+                )?);
+            }
         }
-        let path = format!("{prefix}/{}", file.filepath);
-        shards.push(SnapshotShard::from_entry(
-            root,
-            label,
-            &path,
-            file.mode.into(),
-            file.oid,
-        )?);
     }
     Ok(())
 }
