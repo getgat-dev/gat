@@ -658,20 +658,6 @@ impl<'repo> LockedMount<'repo, '_> {
         )
     }
 
-    pub(crate) fn desired_any(&mut self, target: &GatPath) -> Result<bool, MountWorkflowError> {
-        let progress = self.progress;
-        let state = self.state()?;
-        with_progress(
-            progress,
-            ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
-            |_| {
-                state
-                    .desired_any_subtree(target)
-                    .map_err(MountWorkflowError::read_state)
-            },
-        )
-    }
-
     pub(crate) fn has_root_owned_assets(
         &mut self,
         target: &GatPath,
@@ -1074,7 +1060,7 @@ fn check_recovery_ownership(
         if matches!(record.change, MountTxnChange::Remove { .. })
             && let Some((_, revealed)) = layers.revealed_mount_target(name, scope, target)
             && state
-                .desired_any_subtree(revealed)
+                .has_mount_conflict(revealed, removing, |_| Ok(false))
                 .map_err(MountWorkflowError::read_state)?
         {
             return Err(MountWorkflowError::RecoveryConflict);

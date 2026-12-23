@@ -690,10 +690,6 @@ impl<'repo> MountMutationSession<'repo> {
         self.store.desired_count(DesiredQuery::scope(path))
     }
 
-    pub fn desired_any_subtree(&self, path: &GatPath) -> Result<bool, StateStoreError> {
-        self.store.desired_any(DesiredQuery::scope(path))
-    }
-
     /// Look for files that survive removal of the old mount and would
     /// conflict with the new one. Recovery can recognize rows it already
     /// published by inspecting the target in path order.
