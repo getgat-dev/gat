@@ -110,7 +110,22 @@ impl GitReader {
         &self,
         revision: &GitRevisionSpec,
     ) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::at_rev_with(self, revision)
+        LockSnapshot::at_rev_with(self, &self.repo, revision)
+    }
+
+    /// Resolve two revision manifests through one bounded object cache.
+    /// Most directories of a wide lock are identical on both sides. Drop
+    /// the cache before reading any potentially large lock blobs.
+    pub fn lock_snapshots_at(
+        &self,
+        from: &GitRevisionSpec,
+        to: &GitRevisionSpec,
+    ) -> Result<(LockSnapshot, LockSnapshot), LockSnapshotError> {
+        let mut trees = self.repo.as_ref().clone();
+        trees.object_cache_size_if_unset(4 * 1024 * 1024);
+        let before = LockSnapshot::at_rev_with(self, &trees, from)?;
+        let after = LockSnapshot::at_rev_with(self, &trees, to)?;
+        Ok((before, after))
     }
 
     /// Visits each selected commit exactly once in deterministic ID order.

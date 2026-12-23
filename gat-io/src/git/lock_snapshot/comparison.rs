@@ -5,7 +5,7 @@ use gat_core::lock::{ChangedRow, EntryBuffer, LockDiff, LockShardId, Unchanged};
 use gat_core::selection::Selection;
 
 use super::validation::{Validation, ValidationCache};
-use super::{LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard, map_batches};
+use super::{LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
 use crate::lock::DecodedShard;
 
 impl LockSnapshot {
@@ -88,7 +88,7 @@ impl LockSnapshot {
         // Each worker retains at most one pair of files and its output.
         let from = self.reader();
         let to = other.reader();
-        let batches = map_batches(&self.repo, &changed, |repo, _, batch| {
+        let batches = self.map_batches(&changed, |repo, batch| {
             let mut rows = LockDiff::new(unchanged);
             let mut check = PairValidation::default();
             for &(a, b) in batch {
@@ -154,7 +154,7 @@ impl LockSnapshot {
             }
         } else if certified {
             // A partial checkout can still be missing immutable objects.
-            let verify = |repo: &gix::Repository, _, batch: &[SnapshotShard]| {
+            let verify = |repo: &gix::Repository, batch: &[SnapshotShard]| {
                 for shard in batch {
                     if !repo.has_object(shard.blob) {
                         reader.read_blob(repo, shard)?;
@@ -163,19 +163,19 @@ impl LockSnapshot {
                 Ok(())
             };
             if self.shard_levels.get() > 1 {
-                map_batches(&self.repo, shared, verify)?;
+                self.map_batches(shared, verify)?;
             } else {
-                verify(&self.repo, 0, shared)?;
+                verify(&self.repo, shared)?;
             }
         } else {
             // For a large first read, try the same committed-byte check as
             // a local mount. Small diffs never need to open the checkout.
-            let paths = if shared.len() >= super::FILES_PER_JOB {
-                self.checkout_paths(shared)
+            let checkout = if shared.len() >= super::FILES_PER_JOB {
+                self.checkout_root(shared)
             } else {
                 None
             };
-            let checks = self.map_shards(shared, paths.as_deref(), |reader, shard, data| {
+            let checks = self.map_shards(shared, checkout, |reader, shard, data| {
                 let mut file = Validation::default();
                 file.observe(&(shard.id, reader.decode(data)?));
                 Ok(file)

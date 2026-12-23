@@ -123,22 +123,38 @@ pub struct FanOut {
     confirmed: HashSet<PathBuf>,
 }
 
-/// Find candidate checkout paths under a known repository root.
-/// No missing directories are created and no symlinks are followed.
-pub(crate) fn checkout_paths(
-    root: &Path,
-    ids: impl Iterator<Item = gat_core::lock::LockShardId>,
-) -> Option<Vec<PathBuf>> {
-    let mut tree = FanOut {
-        base: root.to_owned(),
-        confirmed: HashSet::new(),
-    };
-    ids.map(|id| {
-        tree.existing_parents(Path::new(&id.to_canonical_string()))
-            .ok()
-            .flatten()
-    })
-    .collect()
+/// Candidate paths under a repository root. Each reader reuses its
+/// buffers and the directory checks for its own batch of shards.
+pub(crate) struct CheckoutPaths {
+    tree: FanOut,
+    relative: String,
+    path: PathBuf,
+}
+
+impl CheckoutPaths {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            tree: FanOut {
+                base: root.to_owned(),
+                confirmed: HashSet::new(),
+            },
+            relative: String::new(),
+            path: PathBuf::new(),
+        }
+    }
+
+    /// Missing or symlinked parents only disqualify the affected files.
+    pub(crate) fn candidate(&mut self, id: super::LockShardId) -> Option<&Path> {
+        self.relative.clear();
+        id.write_canonical(&mut self.relative).ok()?;
+        let relative = Path::new(&self.relative);
+        if !self.tree.confirm_parents(relative, false).ok()? {
+            return None;
+        }
+        self.path.clone_from(&self.tree.base);
+        self.path.push(relative);
+        Some(&self.path)
+    }
 }
 
 impl FanOut {
