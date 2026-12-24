@@ -100,7 +100,8 @@ impl LockSnapshot {
         } else {
             (None, None)
         };
-        let batches = self.map_batches(&changed, sample, |blobs, batch| {
+        let source = self.batch_source(changed.len(), sample, None);
+        let batches = self.map_batches(&changed, &source, |blobs, batch| {
             let mut left_files = left_checkout.as_ref().map(Checkout::batch);
             let mut right_files = right_checkout.as_ref().map(Checkout::batch);
             let mut rows = LockDiff::new(unchanged);

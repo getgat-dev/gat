@@ -17,7 +17,7 @@ use gix::index::entry::Mode;
 use rayon::prelude::*;
 
 use self::checkout::{Checkout, CheckoutBatch};
-use self::objects::ObjectBatch;
+use self::objects::{LooseStore, ObjectBatch};
 pub(super) use self::trees::TreeReader;
 use super::{BoxedSource, GitReader};
 use crate::{RepositoryLayout, ValidatedLock};
@@ -272,6 +272,14 @@ impl SnapshotShard {
     }
 }
 
+/// Preferred source for a batch. All local reads can fall back to Git.
+enum BatchSource<'a> {
+    Git,
+    SerialGit,
+    Loose(LooseStore),
+    Checkout(Checkout<'a>),
+}
+
 /// A staged or committed `gat.lock` snapshot with all Gix state owned privately.
 pub struct LockSnapshot {
     repo: Rc<gix::Repository>,
@@ -390,9 +398,12 @@ impl LockSnapshot {
         + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
-        let sample = shards.first().filter(|_| checkout.is_none());
-        let batches = self.map_batches(shards, sample, |blobs, batch| {
-            let mut files = checkout.as_ref().map(Checkout::batch);
+        let source = self.batch_source(shards.len(), shards.first(), checkout);
+        let batches = self.map_batches(shards, &source, |blobs, batch| {
+            let mut files = match &source {
+                BatchSource::Checkout(checkout) => Some(checkout.batch()),
+                _ => None,
+            };
             batch
                 .iter()
                 .map(|shard| {
@@ -404,28 +415,47 @@ impl LockSnapshot {
         Ok(batches.into_iter().flatten().collect())
     }
 
-    /// Keep one open object store. Each worker gets its own Git handle,
-    /// and diagnostics follow shard order regardless of scheduling. For
-    /// direct Git reads, sample one header to estimate the work per file.
+    /// For deeply sharded locks, one buffered object lookup can replace
+    /// both a checkout read and a separate check that the blob exists.
     /// A failed probe leaves error reporting to the ordered reads.
+    fn batch_source<'a>(
+        &self,
+        count: usize,
+        sample: Option<&SnapshotShard>,
+        checkout: Option<Checkout<'a>>,
+    ) -> BatchSource<'a> {
+        if count >= FILES_PER_WORKER
+            && (checkout.is_none() || self.shard_levels.get() > 1)
+            && let Some(shard) = sample
+            && shard.is_small_loose_blob(&self.repo)
+        {
+            if let Some(store) = LooseStore::for_sample(&self.repo, shard.blob) {
+                return BatchSource::Loose(store);
+            }
+            // Concurrent mappings of many tiny files serialize in the kernel.
+            return checkout.map_or(BatchSource::SerialGit, BatchSource::Checkout);
+        }
+        checkout.map_or(BatchSource::Git, BatchSource::Checkout)
+    }
+
+    /// Keep one open object store. Each worker gets its own Git handle,
+    /// and diagnostics follow shard order regardless of scheduling.
     fn map_batches<I: Sync, T: Send>(
         &self,
         items: &[I],
-        git_sample: Option<&SnapshotShard>,
+        source: &BatchSource<'_>,
         read: impl Fn(&mut ObjectBatch<'_>, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let threads = rayon::current_num_threads();
         let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
-        let small = git_sample.filter(|shard| {
-            items.len() >= FILES_PER_WORKER && shard.is_small_loose_blob(&self.repo)
-        });
-        let store = small.and_then(|sample| objects::loose_store(&self.repo, sample.blob));
-        let read_batch = |repo: &gix::Repository, batch: &[I]| {
-            read(&mut ObjectBatch::new(repo, store.clone()), batch)
+        let store = match source {
+            BatchSource::Loose(store) => Some(store),
+            _ => None,
         };
-        // Concurrent mappings of many tiny files serialize in the kernel.
-        // Keep ordinary Git reads serial when the loose store is unavailable.
-        if workers <= 1 || (small.is_some() && store.is_none()) {
+        let read_batch = |repo: &gix::Repository, batch: &[I]| {
+            read(&mut ObjectBatch::new(repo, store.cloned()), batch)
+        };
+        if workers <= 1 || matches!(source, BatchSource::SerialGit) {
             return Ok(vec![read_batch(&self.repo, items)?]);
         }
         // Divide large one-level reads more finely when compressed blobs
@@ -1037,11 +1067,26 @@ mod ownership_tests {
     }
 
     #[test]
+    fn small_deep_shards_are_read_directly_even_with_a_clean_checkout() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(2).unwrap());
+        let lock = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        let reads = test_support::shard_blob_reads;
+        let before = reads();
+        let loaded = lock.read_project_lock().unwrap();
+
+        assert_eq!(loaded.len(), 300);
+        assert_eq!(reads() - before, lock.shards.len());
+    }
+
+    #[test]
     fn local_projects_fall_back_per_shard_and_never_adopt_untracked_rows() {
         let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(2).unwrap(), &paths);
-        let lock = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        let mut lock = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        // An explicit Git object cache disables direct loose reads. The
+        // checkout can still supply individual verified files.
+        Rc::make_mut(&mut lock.repo).object_cache_size(8192);
         let reads = test_support::shard_blob_reads;
         let before = reads();
         assert_eq!(lock.read_project_lock().unwrap().len(), paths.len());
