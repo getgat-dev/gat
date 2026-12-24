@@ -26,11 +26,8 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Shared `--global`/`--project`/`--local` flags for every command that
-/// writes configuration, flattened into each so the flags and their semantics
-/// are defined once. Mutually exclusive;
-/// `--project` is the default when none is given. The selected location
-/// determines where writes go; reads combine all applicable locations.
+// Clap uses doc comments on flattened Args as the enclosing command's
+// description when building it on demand. Keep help on commands and fields.
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub struct ConfigScopeArgs {
     /// Write user-wide settings in `~/.gat/gat.yaml`
@@ -59,43 +56,11 @@ impl ConfigScopeArgs {
     }
 }
 
-/// Reusable Git *history selection* flags: which commits does the user
-/// mean by "history"? Independent of `gat.lock`/object reachability --
-/// flattened into `gat gc`/`push`/`fetch`/`pull`/`status --remote`.
-/// This struct only holds the raw, unvalidated flag values; `app` converts
-/// them into a `gat_core::history::HistorySelection`.
-///
-/// Two independent questions, deliberately kept separate:
-///
-/// - **Scope** -- *which commits* are the roots: `--rev`, `--branches`,
-///   `--tags` (freely combinable with each other and with `--rev`), or
-///   `--all-history` (every commit-bearing ref of any kind; mutually
-///   exclusive with the other three -- it is a broader, distinct root
-///   set, not shorthand for combining them).
-/// - **Traversal** -- *how far* to walk from those roots: nothing (just
-///   the roots themselves, "tips"), `--ancestors` (walk full, unbounded
-///   ancestry), or `--depth N` (walk ancestry bounded to `N` commits per
-///   root, closest ancestors first). `--ancestors` and `--depth` are
-///   mutually exclusive -- `--depth N` alone already means "walk
-///   ancestry, bounded to N"; combining both would be redundant/
-///   ambiguous about which one wins.
-///
-/// A scope selector alone selects exactly those commits ("tips") and
-/// nothing else -- selecting a revision does not itself mean walking that
-/// revision's ancestry. For example, `--rev v1.2.3` alone selects only
-/// the commit `v1.2.3` points at; `--rev v1.2.3 --depth 5` selects
-/// `v1.2.3` and its 4 closest ancestors.
-///
-/// `--since`/`--until`/`--first-parent`/`--exclude-rev` are only
-/// meaningful while walking ancestry, so each one implies `--ancestors`
-/// (unbounded, unless `--depth` is also given). Any traversal-implying
-/// flag given *without* an explicit scope selector defaults its root to
-/// `HEAD` alone, matching plain `git log`'s behavior -- e.g. `--depth 5`
-/// alone selects `HEAD` and its 4 closest ancestors, not every branch tip
-/// and tag. `--all-history` is the only scope option that implicitly
-/// enables ancestry on its own (unbounded unless `--depth` narrows it);
-/// every other scope option (`--rev`/`--branches`/`--tags`) stays `Tips`
-/// unless a traversal flag is also given.
+// The app turns these raw flags into a HistorySelection. Scope chooses
+// roots. Traversal chooses how far to follow their ancestors. For example,
+// --rev v1 selects a single tip, while --rev v1 --depth 5 selects that tip
+// and up to four ancestors. Traversal alone starts at HEAD. Date filters,
+// --first-parent and --exclude-rev imply a walk, as does --all-history.
 #[derive(Args, Clone, Debug, Default)]
 pub struct HistoryArgs {
     /// Select a commit, tag or branch tip (repeatable)
@@ -150,13 +115,8 @@ fn parse_depth(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
     value.parse().map_err(|_| "use a positive integer like 5")
 }
 
-/// The one shared path-selection CLI definition: `--path`, `--include`,
-/// and `--exclude`, flattened into every selection-aware command
-/// (`status`, `ls-files`, `diff`, `push`, `fetch`, `pull`, `sync`, and
-/// `mount add`) so the three flags -- and their semantics -- are defined
-/// once instead of once per command. `app` resolves them into the single
-/// `gat_core::selection::Selection` domain type. Help text stays generic;
-/// command-specific meaning belongs in the owning command's long help.
+// Commands share these inline selectors. Each command describes its own
+// default scope when no selector is given.
 #[derive(Args, Clone, Debug, Default)]
 pub struct SelectionArgs {
     /// Select a file or subtree
@@ -176,7 +136,7 @@ pub struct SelectionArgs {
     exclude: Vec<String>,
 }
 
-/// A repository operation uses either one named selection or inline selectors.
+// A repository operation uses either one named selection or inline selectors.
 #[derive(Args, Clone, Debug, Default)]
 pub struct RepositorySelectionArgs {
     /// Use this saved selection without changing the default
@@ -224,6 +184,7 @@ impl SelectionArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum Command {
     /// Set up this clone's cache, Git hooks and `gat.lock` merge driver.
     /// The hooks run `gat sync` after checkout, merge and history rewrites.
@@ -1606,7 +1567,8 @@ mod tests {
             }
         }
 
-        let root = Cli::command();
+        let mut root = Cli::command();
+        root.build();
         let mut visible_count = 0;
         let mut missing = Vec::new();
         collect_missing_help(&root, &[], &mut visible_count, &mut missing);
@@ -1666,8 +1628,10 @@ mod tests {
             }
         }
 
+        let mut root = Cli::command();
+        root.build();
         let mut problems = Vec::new();
-        collect(&Cli::command(), "gat", &mut problems);
+        collect(&root, "gat", &mut problems);
         assert!(
             problems.is_empty(),
             "short help must be one line of at most {MAX_SHORT_HELP} chars:\n{}",
