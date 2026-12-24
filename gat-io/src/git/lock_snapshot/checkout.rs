@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
-use super::{FILES_PER_JOB, LockSnapshot, SnapshotShard};
+use super::{FILES_PER_WORKER, LockSnapshot, SnapshotShard};
 use crate::lock::CheckoutPaths;
 
 /// A shared plan for trying local files before opening Git objects.
@@ -20,6 +20,26 @@ impl Checkout<'_> {
         self.candidates
             .as_ref()
             .is_none_or(|ids| ids.contains(&shard.blob))
+    }
+
+    /// Avoid reading a mostly dirty checkout twice. If the ends disagree,
+    /// use a middle candidate to break the tie. A sample only selects a
+    /// source to try. Every file still has to match its own blob ID.
+    fn matches_sample(&self, repo: &gix::Repository, shards: &[SnapshotShard]) -> bool {
+        let mut candidates = shards.iter().filter(|shard| self.includes(shard));
+        let Some(first) = candidates.next() else {
+            return false;
+        };
+        let mut batch = self.batch();
+        let mut matches = |shard| batch.verified_blob(repo, shard).is_some();
+        let clean = matches(first);
+        if let Some(last) = candidates.next_back()
+            && matches(last) != clean
+        {
+            let middle = candidates.clone().count() / 2;
+            return candidates.nth(middle).is_none_or(matches);
+        }
+        clean
     }
 
     pub(super) fn batch(&self) -> CheckoutBatch<'_> {
@@ -56,12 +76,12 @@ impl LockSnapshot {
         })
     }
 
-    /// Prefer the checkout for large reads. On a dirty tree, probe the
-    /// eligible files at both ends before attempting an entire lock.
+    /// Prefer verified checkout files for large reads when the local
+    /// lock appears close to the requested tree.
     pub(super) fn comparison_checkout(&self) -> Option<Checkout<'_>> {
         let tree = self.tree?;
         let first = self.shards.first()?;
-        if self.shards.len() < FILES_PER_JOB
+        if self.shards.len() < FILES_PER_WORKER
             && (!first.id.is_flat() || first.is_small_loose_blob(&self.repo))
         {
             return None;
@@ -71,13 +91,8 @@ impl LockSnapshot {
         if head != tree {
             checkout.candidates = Some(self.head_blobs(head)?);
         }
-        if !first.id.is_flat() {
-            let mut candidates = self.shards.iter().filter(|shard| checkout.includes(shard));
-            let mut batch = checkout.batch();
-            let first = candidates.next()?;
-            if batch.verified_blob(&self.repo, first).is_none() {
-                batch.verified_blob(&self.repo, candidates.next_back()?)?;
-            }
+        if !first.id.is_flat() && !checkout.matches_sample(&self.repo, &self.shards) {
+            return None;
         }
         Some(checkout)
     }
