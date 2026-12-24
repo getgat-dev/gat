@@ -23,6 +23,16 @@ pub(super) struct Validation {
     misplaced: bool,
 }
 
+impl FromIterator<Self> for Validation {
+    fn from_iter<I: IntoIterator<Item = Self>>(checks: I) -> Self {
+        let mut combined = Self::default();
+        for check in checks {
+            combined.include(check);
+        }
+        combined
+    }
+}
+
 impl Validation {
     pub(super) fn for_file(id: LockShardId, file: &ValidatedLockFile<'_>) -> Self {
         let summary = PathSummary::for_file(id, file);
@@ -104,14 +114,25 @@ struct Record {
 
 impl LockSnapshot {
     fn validation_key(&self) -> Key {
+        const SHARDS_PER_BATCH: usize = 1024;
+
+        let depth = self.shard_levels.get();
+        let hash = self.repo.object_hash();
         let mut key = blake3::Hasher::new();
         key.update(b"gat:validated-lock:v2\0");
-        key.update(&[self.shard_levels.get(), self.repo.object_hash() as u8]);
-        // The layout fixes the prefix width, and one repository uses
-        // a single Git object hash algorithm.
-        for shard in &self.shards {
-            key.update(shard.id.prefix_bytes());
-            key.update(shard.blob.as_slice());
+        key.update(&[depth, hash as u8]);
+
+        // Each record has a fixed-width prefix and Git object ID. Feed
+        // BLAKE3 several chunks at once without copying the whole manifest.
+        let width = usize::from(depth) + hash.len_in_bytes();
+        let mut bytes = Vec::with_capacity(self.shards.len().min(SHARDS_PER_BATCH) * width);
+        for batch in self.shards.chunks(SHARDS_PER_BATCH) {
+            bytes.clear();
+            for shard in batch {
+                bytes.extend_from_slice(shard.id.prefix_bytes());
+                bytes.extend_from_slice(shard.blob.as_slice());
+            }
+            key.update(&bytes);
         }
         *key.finalize().as_bytes()
     }

@@ -370,14 +370,17 @@ impl LockSnapshot {
         &self,
         checkout: Option<Checkout<'_>>,
     ) -> Result<ValidatedLock, LockSnapshotError> {
-        let files = self.map_shards(&self.shards, checkout, |reader, id, blob| {
-            let file = if id.is_flat() {
-                reader.decode_owned(blob.detach().data)?
-            } else {
-                reader.decode(&blob.data)?.into_compact(None)
-            };
-            Ok(crate::lock::ResidentShard::from_decoded((id, file), ()))
-        })?;
+        let batches: Vec<Vec<_>> =
+            self.read_shard_batches(&self.shards, checkout, |reader, id, blob| {
+                let file = if id.is_flat() {
+                    reader.decode_owned(blob.detach().data)?
+                } else {
+                    reader.decode(&blob.data)?.into_compact(None)
+                };
+                Ok(crate::lock::ResidentShard::from_decoded((id, file), ()))
+            })?;
+        let mut files = Vec::with_capacity(self.shards.len());
+        files.extend(batches.into_iter().flatten());
         ValidatedLock::from_shards(files).map_err(|error| self.invalid(error))
     }
 
@@ -390,16 +393,18 @@ impl LockSnapshot {
         }
     }
 
-    fn map_shards<T: Send>(
+    /// Collect each batch in shard order. Readers can retain the decoded
+    /// files or fold their validation summaries into one per batch.
+    fn read_shard_batches<T, B: FromIterator<T> + Send>(
         &self,
         shards: &[SnapshotShard],
         checkout: Option<Checkout<'_>>,
         decode: impl Fn(&ShardReader<'_>, LockShardId, gix::Blob<'_>) -> Result<T, LockSnapshotError>
         + Sync,
-    ) -> Result<Vec<T>, LockSnapshotError> {
+    ) -> Result<Vec<B>, LockSnapshotError> {
         let reader = self.reader();
         let source = self.batch_source(shards.len(), shards.first(), checkout);
-        let batches = self.map_batches(shards, &source, |blobs, batch| {
+        self.map_batches(shards, &source, |blobs, batch| {
             let mut files = match &source {
                 BatchSource::Checkout(checkout) => Some(checkout.batch()),
                 _ => None,
@@ -410,9 +415,8 @@ impl LockSnapshot {
                     let blob = reader.read_blob(blobs, shard, files.as_mut())?;
                     decode(&reader, shard.id, blob)
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        Ok(batches.into_iter().flatten().collect())
+                .collect()
+        })
     }
 
     /// For deeply sharded locks, one buffered object lookup can replace
@@ -602,7 +606,7 @@ mod ownership_tests {
     use super::*;
     use gat_core::git::GitRevisionSpec;
     use gat_core::lexical_path::{GatPath, GatSubpath};
-    use gat_core::lock::{Entry, Lock, LockShardLevels};
+    use gat_core::lock::{ChangedRow, Entry, Lock, LockShardLevels};
     use gat_core::oid::Oid;
     use gat_core::selection::Selection;
 
@@ -705,19 +709,20 @@ mod ownership_tests {
         }
     }
 
+    fn compare_absent_path(lock: &LockSnapshot) -> Result<Vec<ChangedRow>, LockSnapshotError> {
+        lock.compare_to(
+            lock,
+            &scoped_selection(Path::new("absent")),
+            gat_core::lock::Unchanged::Drop,
+        )
+    }
+
     #[test]
     fn validation_evidence_binds_each_blob_to_its_shard() {
         let (_tmp, root) = snapshot_repo(LockShardLevels::new(1).unwrap(), &["a", "z"]);
         let reader = GitReader::open(&layout(&root)).unwrap();
         let snapshot = reader.staged_lock_snapshot().unwrap();
-        let compare = |lock: &LockSnapshot| {
-            lock.compare_to(
-                lock,
-                &scoped_selection(Path::new("absent")),
-                gat_core::lock::Unchanged::Drop,
-            )
-        };
-        assert!(compare(&snapshot).unwrap().is_empty());
+        assert!(compare_absent_path(&snapshot).unwrap().is_empty());
         let mut shards = snapshot.shards;
         let [a, b] = shards.as_mut_slice() else {
             panic!("expected two distinct shards")
@@ -726,9 +731,48 @@ mod ownership_tests {
         let invalid = LockSnapshot::new(&reader, None, shards, "misplaced".into()).unwrap();
         for _ in 0..2 {
             assert_eq!(
-                compare(&invalid).unwrap_err().kind(),
+                compare_absent_path(&invalid).unwrap_err().kind(),
                 LockSnapshotErrorKind::InvalidSnapshot
             );
+        }
+    }
+
+    #[test]
+    fn cached_validation_includes_every_batch_of_a_wide_lock() {
+        let root = test_repo();
+        let reader = GitReader::open(&layout(root.path())).unwrap();
+        let empty = reader
+            .repo
+            .write_blob(format!("{}\n", gat_core::lock::VERSION))
+            .unwrap()
+            .detach();
+        let invalid = reader.repo.write_blob(b"invalid").unwrap().detach();
+
+        // One header-only blob can populate a wide manifest without
+        // writing thousands of files to the working tree.
+        let shards = (0..=2048_u16)
+            .map(|n| {
+                let [dir, file] = n.to_be_bytes();
+                let path = format!("gat.lock/{dir:02x}/{file:02x}.tsv");
+                SnapshotShard {
+                    id: LockShardId::parse_canonical(&path).unwrap(),
+                    blob: empty,
+                }
+            })
+            .collect();
+        let mut lock = LockSnapshot::new(&reader, None, shards, "gat.lock".into()).unwrap();
+        assert!(compare_absent_path(&lock).unwrap().is_empty());
+        let reads = test_support::shard_blob_reads();
+        assert!(compare_absent_path(&lock).unwrap().is_empty());
+        assert_eq!(test_support::shard_blob_reads(), reads);
+
+        for index in [0, 1024, 2048] {
+            lock.shards[index].blob = invalid;
+            assert_eq!(
+                compare_absent_path(&lock).unwrap_err().kind(),
+                LockSnapshotErrorKind::InvalidSnapshot
+            );
+            lock.shards[index].blob = empty;
         }
     }
 
