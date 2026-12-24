@@ -1,4 +1,5 @@
 mod availability;
+mod blobs;
 mod checkout;
 mod comparison;
 mod current;
@@ -15,6 +16,7 @@ use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 use rayon::prelude::*;
 
+use self::blobs::BlobBatch;
 use self::checkout::{Checkout, CheckoutBatch};
 use super::{BoxedSource, GitReader};
 use crate::{RepositoryLayout, ValidatedLock};
@@ -23,8 +25,8 @@ use crate::{RepositoryLayout, ValidatedLock};
 /// of files and bound concurrent memory on a one-level lock.
 const FILES_PER_WORKER: usize = 64;
 
-/// Mapping many small loose objects concurrently costs more than decoding them.
-const SMALL_LOOSE_BLOB_BYTES: u64 = 8 * 1024;
+/// Sample a loose blob to decide whether to use bounded reads for the batch.
+const SMALL_LOOSE_BLOB_BYTES: usize = 8 * 1024;
 
 /// Semantic stage at which a persisted Git lock snapshot could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +237,7 @@ impl SnapshotShard {
     fn is_small_loose_blob(&self, repo: &gix::Repository) -> bool {
         matches!(
             repo.find_header(self.blob),
-            Ok(gix::odb::find::Header::Loose { size, .. }) if size <= SMALL_LOOSE_BLOB_BYTES
+            Ok(gix::odb::find::Header::Loose { size, .. }) if size <= SMALL_LOOSE_BLOB_BYTES as u64
         )
     }
 
@@ -414,12 +416,12 @@ impl LockSnapshot {
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
         let sample = shards.first().filter(|_| checkout.is_none());
-        let batches = self.map_batches(shards, sample, |repo, batch| {
+        let batches = self.map_batches(shards, sample, |blobs, batch| {
             let mut files = checkout.as_ref().map(Checkout::batch);
             batch
                 .iter()
                 .map(|shard| {
-                    let blob = reader.read_blob(repo, shard, files.as_mut())?;
+                    let blob = reader.read_blob(blobs, shard, files.as_mut())?;
                     decode(&reader, shard.id, blob)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -435,17 +437,26 @@ impl LockSnapshot {
         &self,
         items: &[I],
         git_sample: Option<&SnapshotShard>,
-        read: impl Fn(&gix::Repository, &[I]) -> Result<T, LockSnapshotError> + Sync,
+        read: impl Fn(&mut BlobBatch<'_>, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let threads = rayon::current_num_threads();
         let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
-        if workers <= 1 || git_sample.is_some_and(|shard| shard.is_small_loose_blob(&self.repo)) {
-            return Ok(vec![read(&self.repo, items)?]);
+        let small = git_sample.filter(|shard| {
+            items.len() >= FILES_PER_WORKER && shard.is_small_loose_blob(&self.repo)
+        });
+        let store = small.and_then(|sample| self.loose_store(sample));
+        let read_batch = |repo: &gix::Repository, batch: &[I]| {
+            read(&mut BlobBatch::new(repo, store.as_ref()), batch)
+        };
+        // Concurrent mappings of many tiny files serialize in the kernel.
+        // Keep ordinary Git reads serial when the loose store is unavailable.
+        if workers <= 1 || (small.is_some() && store.is_none()) {
+            return Ok(vec![read_batch(&self.repo, items)?]);
         }
-        // One-level locks can mix large compressed blobs with cheaper
-        // checkout reads. Let idle workers steal smaller batches when
-        // edits cluster. Deeper locks amortize setup over many tiny files.
-        let batches = if workers == threads && self.shard_levels.get() == 1 {
+        // Divide large one-level reads more finely when compressed blobs
+        // and cheaper checkout reads may cluster. Small objects amortize
+        // decoder setup over a full batch per worker.
+        let batches = if workers == threads && self.shard_levels.get() == 1 && store.is_none() {
             workers * 4
         } else {
             workers
@@ -453,7 +464,10 @@ impl LockSnapshot {
         let repo = self.repo.as_ref().clone().into_sync();
         let results: Vec<_> = items
             .par_chunks(items.len().div_ceil(batches))
-            .map_init(|| repo.to_thread_local(), |repo, batch| read(repo, batch))
+            .map_init(
+                || repo.to_thread_local(),
+                |repo, batch| read_batch(repo, batch),
+            )
             .collect();
         results.into_iter().collect()
     }
@@ -516,17 +530,17 @@ struct ShardReader<'a> {
 impl ShardReader<'_> {
     fn read_blob<'repo>(
         &self,
-        repo: &'repo gix::Repository,
+        blobs: &mut BlobBatch<'repo>,
         shard: &SnapshotShard,
         checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<gix::Blob<'repo>, LockSnapshotError> {
-        if let Some(blob) = checkout.and_then(|batch| batch.verified_blob(repo, shard)) {
+        if let Some(blob) = checkout.and_then(|batch| batch.verified_blob(blobs.repo, shard)) {
             return Ok(blob);
         }
         #[cfg(any(test, feature = "test-support"))]
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        repo.find_blob(shard.blob).map_err(|source| {
+        blobs.find_blob(shard).map_err(|source| {
             LockSnapshotError::object(
                 self.root,
                 self.label,
@@ -816,38 +830,33 @@ mod ownership_tests {
     }
 
     #[test]
-    fn replacing_a_validated_blob_disables_cached_and_checkout_reuse() {
-        let (_tmp, root) = snapshot_repo(LockShardLevels::FLAT, &["a"]);
-        let head = || LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
-        let compare = |lock: &LockSnapshot| {
-            lock.compare_to(lock, &Selection::root(), gat_core::lock::Unchanged::Drop)
-        };
-        let original = head();
-        assert!(compare(&original).unwrap().is_empty());
+    fn replacing_a_validated_blob_disables_cached_and_local_reads() {
+        for (_tmp, root) in [
+            snapshot_repo(LockShardLevels::FLAT, &["a"]),
+            numbered_snapshot(LockShardLevels::new(1).unwrap()),
+        ] {
+            let head = || LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+            let compare = |lock: &LockSnapshot| {
+                lock.compare_to(lock, &Selection::root(), gat_core::lock::Unchanged::Drop)
+            };
+            let original = head();
+            assert!(compare(&original).unwrap().is_empty());
 
-        let path = root.join("gat.lock");
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::write(&path, "invalid").unwrap();
-        git(&root, &["add", "gat.lock"]);
-        let replacement = LockSnapshot::staged(&layout(&root)).unwrap();
-        std::fs::write(path, bytes).unwrap();
-        git(
-            &root,
-            &[
-                "replace",
-                &original.shards[0].blob.to_string(),
-                &replacement.shards[0].blob.to_string(),
-            ],
-        );
-        let replaced = head();
-        assert_eq!(
-            compare(&replaced).unwrap_err().kind(),
-            LockSnapshotErrorKind::InvalidSnapshot
-        );
-        assert_eq!(
-            replaced.read_project_lock().unwrap_err().kind(),
-            LockSnapshotErrorKind::InvalidSnapshot
-        );
+            // Leave all checkout files untouched. A later replacement
+            // must also apply when the first loose object still matches.
+            let last = original.shards.last().unwrap().blob;
+            let invalid = original.repo.write_blob(b"invalid").unwrap();
+            git(&root, &["replace", &last.to_string(), &invalid.to_string()]);
+            let replaced = head();
+            assert_eq!(
+                compare(&replaced).unwrap_err().kind(),
+                LockSnapshotErrorKind::InvalidSnapshot
+            );
+            assert_eq!(
+                replaced.read_project_lock().unwrap_err().kind(),
+                LockSnapshotErrorKind::InvalidSnapshot
+            );
+        }
     }
 
     #[test]

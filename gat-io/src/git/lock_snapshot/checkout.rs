@@ -2,9 +2,9 @@
 //! The tree or index always determines the manifest, modes, and object IDs.
 
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::Path;
 
+use super::blobs::read_bounded;
 use super::{FILES_PER_WORKER, LockSnapshot, SnapshotShard};
 use crate::lock::CheckoutPaths;
 
@@ -134,30 +134,10 @@ impl CheckoutBatch<'_> {
         } else if !repo.has_object(shard.blob) {
             return None;
         }
-        // Read one extra byte to detect growth without following an
-        // unbounded local edit. The observed size also avoids a second stat.
-        let limit = stat.size.checked_add(1)?;
         let mut buffer = repo.empty_reusable_buffer();
-        buffer.try_reserve(usize::try_from(limit).ok()?).ok()?;
-        std::fs::File::open(path)
-            .ok()?
-            .take(limit)
-            .read_to_end(&mut buffer)
-            .ok()?;
-        if buffer.len() as u64 != stat.size {
+        if read_bounded(path, stat.size, &mut buffer)? != stat.size {
             return None;
         }
-        let kind = gix::objs::Kind::Blob;
-        let id = gix::objs::compute_hash(repo.object_hash(), kind, &buffer).ok()?;
-        if id != shard.blob {
-            return None;
-        }
-        // Return the buffer to the same pool as a decompressed Git blob.
-        let verified = gix::ObjectDetached {
-            id,
-            kind,
-            data: buffer.into(),
-        };
-        Some(verified.attach(repo).into_blob())
+        shard.verified_blob(buffer).ok()
     }
 }
