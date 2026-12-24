@@ -15,8 +15,8 @@ use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 use rayon::prelude::*;
 
+use self::checkout::{Checkout, CheckoutBatch};
 use super::{BoxedSource, GitReader};
-use crate::lock::CheckoutPaths;
 use crate::{RepositoryLayout, ValidatedLock};
 
 /// A Git handle owns decompression buffers. Amortize those over a run
@@ -373,17 +373,17 @@ impl LockSnapshot {
     /// thousands of loose objects. The tree alone determines which files
     /// exist. Missing or edited checkout files fall back to Git individually.
     pub(super) fn read_project_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(self.checkout_root(&self.shards))
+        self.read_lock_with_checkout(self.checkout(&self.shards))
     }
 
     /// Validate the complete logical lock before selecting any rows.
     pub fn read_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(self.head_checkout())
+        self.read_lock_with_checkout(self.comparison_checkout())
     }
 
     fn read_lock_with_checkout(
         &self,
-        checkout: Option<&Path>,
+        checkout: Option<Checkout<'_>>,
     ) -> Result<ValidatedLock, LockSnapshotError> {
         let files = self.map_shards(&self.shards, checkout, |reader, id, blob| {
             let file = if id.is_flat() {
@@ -408,18 +408,18 @@ impl LockSnapshot {
     fn map_shards<T: Send>(
         &self,
         shards: &[SnapshotShard],
-        checkout: Option<&Path>,
+        checkout: Option<Checkout<'_>>,
         decode: impl Fn(&ShardReader<'_>, LockShardId, gix::Blob<'_>) -> Result<T, LockSnapshotError>
         + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let reader = self.reader();
         let sample = shards.first().filter(|_| checkout.is_none());
         let batches = self.map_batches(shards, sample, |repo, batch| {
-            let mut paths = checkout.map(CheckoutPaths::new);
+            let mut files = checkout.as_ref().map(Checkout::batch);
             batch
                 .iter()
                 .map(|shard| {
-                    let blob = reader.read_blob(repo, shard, paths.as_mut())?;
+                    let blob = reader.read_blob(repo, shard, files.as_mut())?;
                     decode(&reader, shard.id, blob)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -515,9 +515,9 @@ impl ShardReader<'_> {
         &self,
         repo: &'repo gix::Repository,
         shard: &SnapshotShard,
-        checkout: Option<&mut CheckoutPaths>,
+        checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<gix::Blob<'repo>, LockSnapshotError> {
-        if let Some(blob) = checkout.and_then(|paths| shard.checkout_blob(repo, paths)) {
+        if let Some(blob) = checkout.and_then(|batch| batch.verified_blob(repo, shard)) {
             return Ok(blob);
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -936,6 +936,42 @@ mod ownership_tests {
         ] {
             assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
         }
+
+        // A subsequent repair at HEAD must not change the older revision.
+        commit_all(&root, "restore a valid checkout");
+        let prior = LockSnapshot::at_rev(&layout(&root), &"HEAD^".into()).unwrap();
+        let error = prior.read_lock().unwrap_err();
+        assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+    }
+
+    #[test]
+    fn older_revisions_reuse_only_identical_checkout_blobs() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
+        let original = LockSnapshot::staged(&layout(&root)).unwrap();
+        let expected = original.read_lock().unwrap();
+        let edit = |shard: &SnapshotShard| {
+            let path = root.join(shard.id.to_canonical_string());
+            let mut bytes = std::fs::read(&path).unwrap();
+            let first_row = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+            bytes[first_row] = b'f';
+            std::fs::write(path, bytes).unwrap();
+        };
+        edit(&original.shards[0]);
+        commit_all(&root, "edit one committed ID");
+        edit(&original.shards[1]);
+
+        // One file differs from HEAD. A second has the same size and
+        // matches HEAD in the manifest, but the local bytes changed.
+        let check = || {
+            let prior = LockSnapshot::at_rev(&layout(&root), &"HEAD^".into()).unwrap();
+            let before = test_support::shard_blob_reads();
+            let lock = prior.read_lock().unwrap();
+            assert!(lock.entries().eq(expected.entries()));
+            assert_eq!(test_support::shard_blob_reads() - before, 2);
+        };
+        check();
+        git(&root, &["repack", "-adq"]);
+        check();
     }
 
     #[test]

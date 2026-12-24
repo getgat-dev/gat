@@ -1,14 +1,43 @@
 //! A checkout is only a possible source of bytes for a committed blob.
 //! The Git tree always determines the manifest, modes, and object IDs.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
 use super::{FILES_PER_JOB, LockSnapshot, SnapshotShard};
 use crate::lock::CheckoutPaths;
 
+/// A shared plan for trying local files before opening Git objects.
+/// A historical revision can use the subset of blobs also present at HEAD.
+pub(super) struct Checkout<'a> {
+    root: &'a Path,
+    candidates: Option<HashSet<gix::ObjectId>>,
+}
+
+impl Checkout<'_> {
+    fn includes(&self, shard: &SnapshotShard) -> bool {
+        self.candidates
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&shard.blob))
+    }
+
+    pub(super) fn batch(&self) -> CheckoutBatch<'_> {
+        CheckoutBatch {
+            paths: CheckoutPaths::new(self.root),
+            checkout: self,
+        }
+    }
+}
+
+/// Each reader reuses its own buffers for constructing candidate paths.
+pub(super) struct CheckoutBatch<'a> {
+    paths: CheckoutPaths,
+    checkout: &'a Checkout<'a>,
+}
+
 impl LockSnapshot {
-    pub(super) fn checkout_root(&self, shards: &[SnapshotShard]) -> Option<&Path> {
+    pub(super) fn checkout(&self, shards: &[SnapshotShard]) -> Option<Checkout<'_>> {
         let root = self.repo.workdir()?;
         let first = shards.first()?;
         // For many tiny files, a pack avoids thousands of checkout opens.
@@ -21,13 +50,15 @@ impl LockSnapshot {
         {
             return None;
         }
-        Some(root)
+        Some(Checkout {
+            root,
+            candidates: None,
+        })
     }
 
-    /// Prefer the checkout for large reads of HEAD. Probe the ends of
-    /// a sharded lock to avoid reading every file twice on a dirty tree.
-    /// Each candidate still has to match its own object ID.
-    pub(super) fn head_checkout(&self) -> Option<&Path> {
+    /// Prefer the checkout for large reads. On a dirty tree, probe the
+    /// eligible files at both ends before attempting an entire lock.
+    pub(super) fn comparison_checkout(&self) -> Option<Checkout<'_>> {
         let tree = self.tree?;
         let first = self.shards.first()?;
         if self.shards.len() < FILES_PER_JOB
@@ -35,38 +66,62 @@ impl LockSnapshot {
         {
             return None;
         }
-        let root = self.checkout_root(&self.shards)?;
-        if self.repo.head_tree_id().ok()? != tree {
+        let mut checkout = self.checkout(&self.shards)?;
+        let head = self.repo.head_tree_id().ok()?;
+        if head != tree {
+            checkout.candidates = Some(self.head_blobs(head)?);
+        }
+        if !first.id.is_flat() {
+            let mut candidates = self.shards.iter().filter(|shard| checkout.includes(shard));
+            let mut batch = checkout.batch();
+            let first = candidates.next()?;
+            if batch.verified_blob(&self.repo, first).is_none() {
+                batch.verified_blob(&self.repo, candidates.next_back()?)?;
+            }
+        }
+        Some(checkout)
+    }
+
+    /// A single level fits in one Git tree with at most 256 leaves.
+    /// Never traverse a second lock or open a flat blob to build a hint.
+    fn head_blobs(&self, head: gix::Id<'_>) -> Option<HashSet<gix::ObjectId>> {
+        if self.shard_levels.get() != 1 {
             return None;
         }
-        if let [first, .., last] = self.shards.as_slice() {
-            let mut paths = CheckoutPaths::new(root);
-            [first, last]
-                .into_iter()
-                .find_map(|shard| shard.checkout_blob(&self.repo, &mut paths))?;
+        let root = self.repo.find_tree(head).ok()?;
+        let entry = root.find_entry("gat.lock")?;
+        if !entry.mode().is_tree() {
+            return None;
         }
-        Some(root)
+        let lock = self.repo.find_tree(entry.object_id()).ok()?;
+        lock.iter()
+            .take(256)
+            .map(|entry| entry.ok().map(|file| file.object_id()))
+            .collect()
     }
 }
 
-impl SnapshotShard {
+impl CheckoutBatch<'_> {
     /// Git hashes include the object kind and length. Use only the exact
     /// verified bytes, even if the checkout changes during the read.
-    pub(super) fn checkout_blob<'a>(
-        &self,
-        repo: &'a gix::Repository,
-        paths: &mut CheckoutPaths,
-    ) -> Option<gix::Blob<'a>> {
-        let path = paths.candidate(self.id)?;
+    pub(super) fn verified_blob<'repo>(
+        &mut self,
+        repo: &'repo gix::Repository,
+        shard: &SnapshotShard,
+    ) -> Option<gix::Blob<'repo>> {
+        if !self.checkout.includes(shard) {
+            return None;
+        }
+        let path = self.paths.candidate(shard.id)?;
         let stat = crate::file_state::observe_regular_file_no_follow(path)?;
         // Check the header before allocating for a large local edit. Opening
         // thousands of tiny loose objects just for their size defeats reuse.
         if stat.size > 1024 * 1024 {
-            let header = repo.find_header(self.blob).ok()?;
+            let header = repo.find_header(shard.blob).ok()?;
             if header.kind() != gix::objs::Kind::Blob || header.size() != stat.size {
                 return None;
             }
-        } else if !repo.has_object(self.blob) {
+        } else if !repo.has_object(shard.blob) {
             return None;
         }
         // Read one extra byte to detect growth without following an
@@ -84,7 +139,7 @@ impl SnapshotShard {
         }
         let kind = gix::objs::Kind::Blob;
         let id = gix::objs::compute_hash(repo.object_hash(), kind, &buffer).ok()?;
-        if id != self.blob {
+        if id != shard.blob {
             return None;
         }
         // Return the buffer to the same pool as a decompressed Git blob.

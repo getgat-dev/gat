@@ -4,9 +4,10 @@
 use gat_core::lock::{ChangedRow, EntryBuffer, LockDiff, LockShardId, Unchanged};
 use gat_core::selection::Selection;
 
+use super::checkout::{Checkout, CheckoutBatch};
 use super::validation::{Validation, ValidationCache};
 use super::{FILES_PER_JOB, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
-use crate::lock::{CheckoutPaths, DecodedShard};
+use crate::lock::DecodedShard;
 
 impl LockSnapshot {
     /// Return selected changes in path order. Even identical Git objects
@@ -89,22 +90,22 @@ impl LockSnapshot {
         let from = self.reader();
         let to = other.reader();
         let sample = changed.first().and_then(|&(left, right)| left.or(right));
-        let (left_root, right_root) = if changed.len() >= FILES_PER_JOB {
-            (self.head_checkout(), other.head_checkout())
+        let (left_checkout, right_checkout) = if changed.len() >= FILES_PER_JOB {
+            (self.comparison_checkout(), other.comparison_checkout())
         } else {
             (None, None)
         };
         let batches = self.map_batches(&changed, sample, |repo, batch| {
-            let mut left_paths = left_root.map(CheckoutPaths::new);
-            let mut right_paths = right_root.map(CheckoutPaths::new);
+            let mut left_files = left_checkout.as_ref().map(Checkout::batch);
+            let mut right_files = right_checkout.as_ref().map(Checkout::batch);
             let mut rows = LockDiff::new(unchanged);
             let mut check = PairValidation::default();
             for &(a, b) in batch {
                 let before = a
-                    .map(|shard| from.read_shard(repo, shard, left_paths.as_mut()))
+                    .map(|shard| from.read_shard(repo, shard, left_files.as_mut()))
                     .transpose()?;
                 let after = b
-                    .map(|shard| to.read_shard(repo, shard, right_paths.as_mut()))
+                    .map(|shard| to.read_shard(repo, shard, right_files.as_mut()))
                     .transpose()?;
                 check.observe(before.as_ref(), after.as_ref(), known);
                 merge_shard(&mut rows, before.as_ref(), after.as_ref(), selection);
@@ -159,9 +160,9 @@ impl LockSnapshot {
             // For a large first read, try the same committed-byte check as
             // a local mount. A few shards are cheaper to read from Git.
             let checkout = if self.shard_levels.is_flat() {
-                self.head_checkout()
+                self.comparison_checkout()
             } else if shared.len() >= FILES_PER_JOB {
-                self.checkout_root(shared)
+                self.checkout(shared)
             } else {
                 None
             };
@@ -233,7 +234,7 @@ impl ShardReader<'_> {
         &self,
         repo: &gix::Repository,
         shard: &SnapshotShard,
-        checkout: Option<&mut CheckoutPaths>,
+        checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<DecodedShard, LockSnapshotError> {
         Ok((
             shard.id,
