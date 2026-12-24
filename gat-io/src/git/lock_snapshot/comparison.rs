@@ -6,7 +6,9 @@ use gat_core::selection::Selection;
 
 use super::checkout::{Checkout, CheckoutBatch};
 use super::validation::{Validation, ValidationCache};
-use super::{FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
+use super::{
+    BlobBatch, FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard,
+};
 use crate::lock::DecodedShard;
 
 impl LockSnapshot {
@@ -98,17 +100,17 @@ impl LockSnapshot {
         } else {
             (None, None)
         };
-        let batches = self.map_batches(&changed, sample, |repo, batch| {
+        let batches = self.map_batches(&changed, sample, |blobs, batch| {
             let mut left_files = left_checkout.as_ref().map(Checkout::batch);
             let mut right_files = right_checkout.as_ref().map(Checkout::batch);
             let mut rows = LockDiff::new(unchanged);
             let mut check = PairValidation::default();
             for &(a, b) in batch {
                 let before = a
-                    .map(|shard| from.read_shard(repo, shard, left_files.as_mut()))
+                    .map(|shard| from.read_shard(blobs, shard, left_files.as_mut()))
                     .transpose()?;
                 let after = b
-                    .map(|shard| to.read_shard(repo, shard, right_files.as_mut()))
+                    .map(|shard| to.read_shard(blobs, shard, right_files.as_mut()))
                     .transpose()?;
                 check.observe(before.as_ref(), after.as_ref(), known);
                 merge_shard(&mut rows, before.as_ref(), after.as_ref(), selection);
@@ -150,8 +152,9 @@ impl LockSnapshot {
         let mut check = Validation::default();
         let reader = self.reader();
         if unchanged == Unchanged::Keep {
+            let mut blobs = BlobBatch::new(&self.repo, None);
             for shard in shared {
-                let file = reader.read_shard(&self.repo, shard, None)?;
+                let file = reader.read_shard(&mut blobs, shard, None)?;
                 if !certified {
                     check.include(Validation::for_file(shard.id, &file.1));
                 }
@@ -227,13 +230,13 @@ fn same_paths((a, left): &DecodedShard, (b, right): &DecodedShard) -> bool {
 impl ShardReader<'_> {
     fn read_shard(
         &self,
-        repo: &gix::Repository,
+        blobs: &mut BlobBatch<'_>,
         shard: &SnapshotShard,
         checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<DecodedShard, LockSnapshotError> {
         Ok((
             shard.id,
-            self.decode_owned(self.read_blob(repo, shard, checkout)?.detach().data)?,
+            self.decode_owned(self.read_blob(blobs, shard, checkout)?.detach().data)?,
         ))
     }
 }
