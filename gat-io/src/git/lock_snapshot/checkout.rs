@@ -1,5 +1,5 @@
-//! A checkout is only a possible source of bytes for a committed blob.
-//! The Git tree always determines the manifest, modes, and object IDs.
+//! A checkout is only a possible source of bytes for a Git blob.
+//! The tree or index always determines the manifest, modes, and object IDs.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -22,24 +22,16 @@ impl Checkout<'_> {
             .is_none_or(|ids| ids.contains(&shard.blob))
     }
 
-    /// Avoid reading a mostly dirty checkout twice. If the ends disagree,
-    /// use a middle candidate to break the tie. A sample only selects a
-    /// source to try. Every file still has to match its own blob ID.
+    /// Probe within each half so that edits at the ends do not decide
+    /// where to read the entire lock. One match is enough to try the
+    /// checkout. Each file still has to match its own blob ID.
     fn matches_sample(&self, repo: &gix::Repository, shards: &[SnapshotShard]) -> bool {
         let mut candidates = shards.iter().filter(|shard| self.includes(shard));
-        let Some(first) = candidates.next() else {
-            return false;
-        };
+        let margin = candidates.clone().count() / 4;
         let mut batch = self.batch();
         let mut matches = |shard| batch.verified_blob(repo, shard).is_some();
-        let clean = matches(first);
-        if let Some(last) = candidates.next_back()
-            && matches(last) != clean
-        {
-            let middle = candidates.clone().count() / 2;
-            return candidates.nth(middle).is_none_or(matches);
-        }
-        clean
+        candidates.nth(margin).is_some_and(&mut matches)
+            || candidates.nth_back(margin).is_some_and(matches)
     }
 
     pub(super) fn batch(&self) -> CheckoutBatch<'_> {
@@ -76,33 +68,36 @@ impl LockSnapshot {
         })
     }
 
-    /// Prefer verified checkout files for large reads when the local
-    /// lock appears close to the requested tree.
-    pub(super) fn comparison_checkout(&self) -> Option<Checkout<'_>> {
-        let tree = self.tree?;
-        let first = self.shards.first()?;
-        if self.shards.len() < FILES_PER_WORKER
+    /// Choose a source for the files this comparison will actually read.
+    /// The requested manifest remains authoritative for every candidate.
+    pub(super) fn comparison_checkout(&self, shards: &[SnapshotShard]) -> Option<Checkout<'_>> {
+        let first = shards.first()?;
+        if shards.len() < FILES_PER_WORKER
             && (!first.id.is_flat() || first.is_small_loose_blob(&self.repo))
         {
             return None;
         }
-        let mut checkout = self.checkout(&self.shards)?;
-        let head = self.repo.head_tree_id().ok()?;
-        if head != tree {
-            checkout.candidates = Some(self.head_blobs(head)?);
+        let mut checkout = self.checkout(shards)?;
+        if first.id.is_flat() {
+            let tree = self.tree?;
+            return (self.repo.head_tree_id().ok()? == tree).then_some(checkout);
         }
-        if !first.id.is_flat() && !checkout.matches_sample(&self.repo, &self.shards) {
-            return None;
+        if self.shard_levels.get() == 1
+            && let Some(tree) = self.tree
+        {
+            let head = self.repo.head_tree_id().ok()?;
+            if head != tree {
+                checkout.candidates = Some(self.head_blobs(head)?);
+            }
         }
-        Some(checkout)
+        checkout
+            .matches_sample(&self.repo, shards)
+            .then_some(checkout)
     }
 
     /// A single level fits in one Git tree with at most 256 leaves.
     /// Never traverse a second lock or open a flat blob to build a hint.
     fn head_blobs(&self, head: gix::Id<'_>) -> Option<HashSet<gix::ObjectId>> {
-        if self.shard_levels.get() != 1 {
-            return None;
-        }
         let root = self.repo.find_tree(head).ok()?;
         let entry = root.find_entry("gat.lock")?;
         if !entry.mode().is_tree() {

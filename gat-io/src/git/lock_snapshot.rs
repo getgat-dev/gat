@@ -378,7 +378,7 @@ impl LockSnapshot {
 
     /// Validate the complete logical lock before selecting any rows.
     pub fn read_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(self.comparison_checkout())
+        self.read_lock_with_checkout(self.comparison_checkout(&self.shards))
     }
 
     fn read_lock_with_checkout(
@@ -982,12 +982,32 @@ mod ownership_tests {
         let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
         let snapshot = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
         let expected = snapshot.read_lock().unwrap();
-        for shard in snapshot.shards.iter().skip(1) {
+        // Both outer files still match. They are poor representatives
+        // of a checkout that has diverged from the requested tree.
+        for shard in &snapshot.shards[1..snapshot.shards.len() - 1] {
             std::fs::write(root.join(shard.id.to_canonical_string()), "dirty").unwrap();
         }
-        assert!(snapshot.comparison_checkout().is_none());
+        let before = test_support::shard_blob_reads();
         let lock = snapshot.read_lock().unwrap();
         assert!(lock.entries().eq(expected.entries()));
+        assert_eq!(
+            test_support::shard_blob_reads() - before,
+            snapshot.shards.len()
+        );
+
+        let before = test_support::shard_blob_reads();
+        let changes = snapshot
+            .compare_to(
+                &snapshot,
+                &Selection::root(),
+                gat_core::lock::Unchanged::Drop,
+            )
+            .unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(
+            test_support::shard_blob_reads() - before,
+            snapshot.shards.len()
+        );
     }
 
     #[test]
