@@ -13,7 +13,7 @@ use gat_core::selection::Selection;
 use super::checkout::Checkout;
 use super::validation::{Validation, ValidationCache};
 use super::{LockSnapshot, LockSnapshotError, ObjectBatch, ShardReader};
-use crate::lock::{DecodedShard, merged_rows, retain_shard};
+use crate::lock::{DecodedShard, merged_entries, retain_shard};
 use crate::{DesiredQuery, DesiredRefresh, PinnedDesired, StateStoreError};
 
 impl LockSnapshot {
@@ -189,8 +189,7 @@ impl<'a> CurrentShards<'a> {
                 self.unmatched.remove(&shard.id);
             }
         }
-        let git = merged_rows(files.iter().map(ValidatedLockFile::rows))
-            .map(|(path, oid, _)| EntryRef { path, oid });
+        let git = merged_entries(files.iter().map(ValidatedLockFile::entries));
         if unchanged == Unchanged::Drop && self.unmatched.is_empty() {
             // Every current path matches. Only removals can remain.
             diff.merge(git, std::iter::empty::<EntryRef<'_>>());

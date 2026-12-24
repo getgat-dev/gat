@@ -1,6 +1,8 @@
 //! Report changes only after certifying both complete inputs. The shape of a
 //! partial read is private to this module.
 
+use std::rc::Rc;
+
 use gat_core::lock::{ChangedRow, EntryBuffer, LockDiff, LockShardId, Unchanged};
 use gat_core::selection::Selection;
 
@@ -9,7 +11,7 @@ use super::validation::{Validation, ValidationCache};
 use super::{
     FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ObjectBatch, ShardReader, SnapshotShard,
 };
-use crate::lock::DecodedShard;
+use crate::lock::{DecodedShard, merged_entries};
 
 impl LockSnapshot {
     /// Return selected changes in path order. Even identical Git objects
@@ -40,22 +42,66 @@ impl LockSnapshot {
         selection: &Selection,
         diff: &mut LockDiff,
     ) -> Result<(), LockSnapshotError> {
-        let before = self.read_lock()?;
         if selection.is_unrestricted() {
+            let before = self.read_lock()?;
             let after = other.read_lock()?;
             diff.merge(before.ordered_entries(None), after.ordered_entries(None));
-        } else {
-            // Validate every row before projecting. Release the large
-            // source and its row index before opening the second input.
-            let mut selected = EntryBuffer::new();
-            for entry in before.ordered_entries(Some(selection)) {
-                selected.push(entry);
-            }
-            drop(before);
+            return Ok(());
+        }
+
+        let files = self.selected_files(selection, Some(other))?;
+        let before = merged_entries(files.iter().map(EntryBuffer::entries));
+        if other.shard_levels.is_flat() {
+            // Borrow the last flat input directly. Copying its selected
+            // rows would duplicate every path matched by a broad glob.
             let after = other.read_lock()?;
-            diff.merge(selected.entries(), after.ordered_entries(Some(selection)));
+            diff.merge(before, after.ordered_entries(Some(selection)));
+        } else {
+            let after = other.selected_files(selection, None)?;
+            diff.merge(
+                before,
+                merged_entries(after.iter().map(EntryBuffer::entries)),
+            );
         }
         Ok(())
+    }
+
+    /// Retain only the selected rows of each input. Placement and
+    /// conflict checks must still see every path in every shard.
+    fn selected_files(
+        &self,
+        selection: &Selection,
+        next: Option<&Self>,
+    ) -> Result<Vec<EntryBuffer>, LockSnapshotError> {
+        // Git can reuse a flat buffer when the next blob is read through
+        // the same handle. Otherwise release it before the second input.
+        let reuse = next.is_some_and(|next| {
+            !next.is_empty() && next.shard_levels.is_flat() && Rc::ptr_eq(&self.repo, &next.repo)
+        });
+        let batches: Vec<Vec<_>> = self.read_shard_batches(
+            &self.shards,
+            self.comparison_checkout(&self.shards),
+            |reader, id, blob| {
+                let file = if id.is_flat() && !reuse {
+                    reader.decode_owned(blob.detach().data)?
+                } else {
+                    reader.decode(&blob.data)?
+                };
+                let check = Validation::for_file(id, &file);
+                let rows: EntryBuffer = file.selected_entries(Some(selection)).collect();
+                Ok((rows, check))
+            },
+        )?;
+        let mut files = Vec::new();
+        let mut check = Validation::default();
+        for (file, part) in batches.into_iter().flatten() {
+            check.include(part);
+            if !file.is_empty() {
+                files.push(file);
+            }
+        }
+        check.finish(self)?;
+        Ok(files)
     }
 
     /// Distinct IDs at a uniform depth preclude cross-shard duplicates

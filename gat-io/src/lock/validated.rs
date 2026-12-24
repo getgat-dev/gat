@@ -27,6 +27,14 @@ impl From<ValidatedLockFile<'static>> for ValidatedLock {
     }
 }
 
+/// Merge independently sorted streams with one pending entry per file.
+pub(crate) fn merged_entries<'a>(
+    files: impl ExactSizeIterator<Item = impl Iterator<Item = EntryRef<'a>>>,
+) -> impl Iterator<Item = EntryRef<'a>> {
+    let rows = files.map(|entries| entries.map(|entry| (entry.path, entry.oid)));
+    merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
+}
+
 impl ValidatedLock {
     /// Number of tracked paths, computed from the certified row counts.
     #[must_use]
@@ -50,10 +58,7 @@ impl ValidatedLock {
         &self,
         selection: Option<&Selection>,
     ) -> impl Iterator<Item = EntryRef<'_>> {
-        let rows = self
-            .selected_shards(selection)
-            .map(|(_, entries)| entries.map(|entry| (entry.path, entry.oid)));
-        merged_rows(rows).map(|(path, oid, _)| EntryRef { path, oid })
+        merged_entries(self.selected_shards(selection).map(|(_, entries)| entries))
     }
 
     /// The greatest path is the maximum of the shard tails.
