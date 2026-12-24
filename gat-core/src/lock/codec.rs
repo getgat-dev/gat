@@ -56,6 +56,16 @@ pub struct EntryBuffer {
     rows: Vec<(usize, crate::oid::Oid)>,
 }
 
+impl<'a> FromIterator<EntryRef<'a>> for EntryBuffer {
+    fn from_iter<I: IntoIterator<Item = EntryRef<'a>>>(entries: I) -> Self {
+        let mut rows = Self::new();
+        for entry in entries {
+            rows.push(entry);
+        }
+        rows
+    }
+}
+
 impl EntryBuffer {
     #[must_use]
     pub const fn new() -> Self {
@@ -63,6 +73,11 @@ impl EntryBuffer {
             paths: String::new(),
             rows: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 
     pub fn push(&mut self, entry: EntryRef<'_>) {
@@ -513,10 +528,8 @@ mod tests {
     #[test]
     fn buffered_entries_preserve_names_and_order_across_reads() {
         let entries = [entry("z", 1), entry("tab\t/é", 2), entry("a", 3)];
-        let mut rows = EntryBuffer::new();
-        for row in &entries {
-            rows.push(row.as_borrowed());
-        }
+        let rows: EntryBuffer = entries.iter().map(Entry::as_borrowed).collect();
+        assert!(!rows.is_empty());
         assert_eq!(rows.entries().nth(1), Some(entries[1].as_borrowed()));
         assert!(rows.entries().eq(entries.iter().map(Entry::as_borrowed)));
     }

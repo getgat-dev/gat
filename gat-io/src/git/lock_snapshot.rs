@@ -1033,6 +1033,18 @@ mod ownership_tests {
         let snapshot = LockSnapshot::at_rev(&layout(repo.path()), &"HEAD".into()).unwrap();
         assert_eq!(snapshot.shards().len(), 2);
         let error = snapshot.read_lock().unwrap_err();
+        // Both conflicting paths lie outside the projection. A flat
+        // destination also forces a merge across different layouts.
+        let (_flat, root) = snapshot_repo(LockShardLevels::FLAT, &["other"]);
+        let flat = LockSnapshot::staged(&layout(&root)).unwrap();
+        let scoped = snapshot
+            .compare_to(
+                &flat,
+                &scoped_selection(Path::new("other")),
+                gat_core::lock::Unchanged::Drop,
+            )
+            .unwrap_err();
+        assert_eq!(scoped.detail(), error.detail());
         assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
         assert!(matches!(
             std::error::Error::source(&error)
@@ -1048,6 +1060,63 @@ mod ownership_tests {
         lock.ordered_entries(None)
             .map(|row| row.path.as_str())
             .collect()
+    }
+
+    #[test]
+    fn scoped_flat_diffs_validate_the_last_row_on_both_sides() {
+        use gat_core::lock::Unchanged;
+
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::FLAT);
+        let path = root.join("gat.lock");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, text.replace("p299", "p298")).unwrap();
+        commit_all(&root, "duplicate the last path");
+
+        let reader = GitReader::open(&layout(&root)).unwrap();
+        let (valid, invalid) = reader
+            .lock_snapshots_at(&"HEAD^".into(), &"HEAD".into())
+            .unwrap();
+        let expected = invalid.read_lock().unwrap_err();
+        assert_eq!(expected.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+        let selection = scoped_selection(Path::new("p000"));
+        for (from, to) in [(&valid, &invalid), (&invalid, &valid)] {
+            let error = from
+                .compare_to(to, &selection, Unchanged::Drop)
+                .unwrap_err();
+            assert_eq!(error.label(), invalid.label);
+            assert_eq!(error.detail(), expected.detail());
+        }
+    }
+
+    #[test]
+    fn scoped_diffs_merge_paths_across_lock_layouts_in_both_directions() {
+        use gat_core::lock::Unchanged;
+
+        let (_flat, root) = snapshot_repo(
+            LockShardLevels::FLAT,
+            &["a", "data/a", "data/c", "data/shared", "z"],
+        );
+        let flat = LockSnapshot::staged(&layout(&root)).unwrap();
+        let (_sharded, root) = snapshot_repo(
+            LockShardLevels::new(1).unwrap(),
+            &["a", "data/b", "data/c", "data/shared", "z"],
+        );
+        let sharded = LockSnapshot::staged(&layout(&root)).unwrap();
+        let scope = scoped_selection(Path::new("data"));
+        for (from, to) in [(&flat, &sharded), (&sharded, &flat)] {
+            let compare = |unchanged| {
+                from.compare_to(to, &scope, unchanged)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.path)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(compare(Unchanged::Drop), ["data/a", "data/b"].map(gp));
+            assert_eq!(
+                compare(Unchanged::Keep),
+                ["data/a", "data/b", "data/c", "data/shared"].map(gp)
+            );
+        }
     }
 
     #[test]
