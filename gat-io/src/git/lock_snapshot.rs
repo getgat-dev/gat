@@ -21,7 +21,7 @@ use crate::{RepositoryLayout, ValidatedLock};
 
 /// A Git handle owns decompression buffers. Amortize those over a run
 /// of files and bound concurrent memory on a one-level lock.
-const FILES_PER_JOB: usize = 64;
+const FILES_PER_WORKER: usize = 64;
 
 /// Mapping many small loose objects concurrently costs more than decoding them.
 const SMALL_LOOSE_BLOB_BYTES: u64 = 8 * 1024;
@@ -437,20 +437,23 @@ impl LockSnapshot {
         git_sample: Option<&SnapshotShard>,
         read: impl Fn(&gix::Repository, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
-        // Divide the work evenly after bounding concurrency. A fixed
-        // minimum chunk length could leave a nearly empty last batch.
-        let workers = items
-            .len()
-            .div_ceil(FILES_PER_JOB)
-            .min(rayon::current_num_threads());
+        let threads = rayon::current_num_threads();
+        let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
         if workers <= 1 || git_sample.is_some_and(|shard| shard.is_small_loose_blob(&self.repo)) {
             return Ok(vec![read(&self.repo, items)?]);
         }
-        let size = items.len().div_ceil(workers);
+        // One-level locks can mix large compressed blobs with cheaper
+        // checkout reads. Let idle workers steal smaller batches when
+        // edits cluster. Deeper locks amortize setup over many tiny files.
+        let batches = if workers == threads && self.shard_levels.get() == 1 {
+            workers * 4
+        } else {
+            workers
+        };
         let repo = self.repo.as_ref().clone().into_sync();
         let results: Vec<_> = items
-            .par_chunks(size)
-            .map(|batch| read(&repo.to_thread_local(), batch))
+            .par_chunks(items.len().div_ceil(batches))
+            .map_init(|| repo.to_thread_local(), |repo, batch| read(repo, batch))
             .collect();
         results.into_iter().collect()
     }
@@ -913,7 +916,7 @@ mod ownership_tests {
         let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
         let head = || LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
         let valid = head();
-        assert!(valid.shards.len() >= FILES_PER_JOB);
+        assert!(valid.shards.len() >= FILES_PER_WORKER);
         let last = valid.shards.last().unwrap();
         let path = root.join(last.id.to_canonical_string());
         let bytes = std::fs::read(&path).unwrap();
@@ -972,6 +975,19 @@ mod ownership_tests {
         check();
         git(&root, &["repack", "-adq"]);
         check();
+    }
+
+    #[test]
+    fn mostly_dirty_checkouts_read_directly_from_git() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(1).unwrap());
+        let snapshot = LockSnapshot::at_rev(&layout(&root), &"HEAD".into()).unwrap();
+        let expected = snapshot.read_lock().unwrap();
+        for shard in snapshot.shards.iter().skip(1) {
+            std::fs::write(root.join(shard.id.to_canonical_string()), "dirty").unwrap();
+        }
+        assert!(snapshot.comparison_checkout().is_none());
+        let lock = snapshot.read_lock().unwrap();
+        assert!(lock.entries().eq(expected.entries()));
     }
 
     #[test]

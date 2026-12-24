@@ -6,7 +6,7 @@ use gat_core::selection::Selection;
 
 use super::checkout::{Checkout, CheckoutBatch};
 use super::validation::{Validation, ValidationCache};
-use super::{FILES_PER_JOB, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
+use super::{FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard};
 use crate::lock::DecodedShard;
 
 impl LockSnapshot {
@@ -90,7 +90,7 @@ impl LockSnapshot {
         let from = self.reader();
         let to = other.reader();
         let sample = changed.first().and_then(|&(left, right)| left.or(right));
-        let (left_checkout, right_checkout) = if changed.len() >= FILES_PER_JOB {
+        let (left_checkout, right_checkout) = if changed.len() >= FILES_PER_WORKER {
             (self.comparison_checkout(), other.comparison_checkout())
         } else {
             (None, None)
@@ -161,7 +161,7 @@ impl LockSnapshot {
             // a local mount. A few shards are cheaper to read from Git.
             let checkout = if self.shard_levels.is_flat() {
                 self.comparison_checkout()
-            } else if shared.len() >= FILES_PER_JOB {
+            } else if shared.len() >= FILES_PER_WORKER {
                 self.checkout(shared)
             } else {
                 None
