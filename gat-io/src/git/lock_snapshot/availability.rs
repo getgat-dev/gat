@@ -4,7 +4,7 @@ use std::fs;
 
 use rayon::prelude::*;
 
-use super::{LockSnapshot, LockSnapshotError, ObjectBatch, SnapshotShard};
+use super::{BatchSource, LockSnapshot, LockSnapshotError, ObjectBatch, SnapshotShard};
 
 impl LockSnapshot {
     /// A valid manifest cannot guarantee that a partial clone still has
@@ -26,7 +26,7 @@ impl LockSnapshot {
             return verify(&mut ObjectBatch::new(&self.repo, None), shards);
         }
         if !all_loose(&self.repo, shards) {
-            self.map_batches(shards, None, verify)?;
+            self.map_batches(shards, &BatchSource::Git, verify)?;
         }
         Ok(())
     }

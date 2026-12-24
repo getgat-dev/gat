@@ -2,6 +2,7 @@
 //! The tree or index always determines the manifest, modes, and object IDs.
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::Path;
 
 use super::objects::{can_read_local, read_bounded};
@@ -134,8 +135,9 @@ impl CheckoutBatch<'_> {
         } else if !repo.has_object(shard.blob) {
             return None;
         }
+        let file = File::open(path).ok()?;
         let mut buffer = repo.empty_reusable_buffer();
-        if read_bounded(path, stat.size, &mut buffer)? != stat.size {
+        if read_bounded(file, stat.size, &mut buffer)? != stat.size {
             return None;
         }
         shard.verified_blob(buffer).ok()
