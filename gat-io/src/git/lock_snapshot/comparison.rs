@@ -91,7 +91,10 @@ impl LockSnapshot {
         let to = other.reader();
         let sample = changed.first().and_then(|&(left, right)| left.or(right));
         let (left_checkout, right_checkout) = if changed.len() >= FILES_PER_WORKER {
-            (self.comparison_checkout(), other.comparison_checkout())
+            (
+                self.comparison_checkout(&self.shards),
+                other.comparison_checkout(&other.shards),
+            )
         } else {
             (None, None)
         };
@@ -157,15 +160,7 @@ impl LockSnapshot {
         } else if certified {
             self.check_shared_objects(shared)?;
         } else {
-            // For a large first read, try the same committed-byte check as
-            // a local mount. A few shards are cheaper to read from Git.
-            let checkout = if self.shard_levels.is_flat() {
-                self.comparison_checkout()
-            } else if shared.len() >= FILES_PER_WORKER {
-                self.checkout(shared)
-            } else {
-                None
-            };
+            let checkout = self.comparison_checkout(shared);
             let checks = self.map_shards(shared, checkout, |reader, id, blob| {
                 Ok(Validation::for_file(id, &reader.decode(&blob.data)?))
             })?;

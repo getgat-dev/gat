@@ -118,7 +118,7 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let reader = snapshot.reader();
-        let checkout = snapshot.comparison_checkout();
+        let checkout = snapshot.comparison_checkout(&snapshot.shards);
         let mut batch = checkout.as_ref().map(Checkout::batch);
         for shard in &snapshot.shards {
             let blob = reader.read_blob(&snapshot.repo, shard, batch.as_mut())?;
@@ -165,7 +165,7 @@ impl<'a> CurrentShards<'a> {
         let catalog = self.current.refresh();
         let inputs = snapshot.map_shards(
             &snapshot.shards,
-            snapshot.comparison_checkout(),
+            snapshot.comparison_checkout(&snapshot.shards),
             |reader, id, blob| {
                 let (file, check) = reader.changed_file(id, blob, catalog, known)?;
                 let selected = file.map(|(id, file)| {
