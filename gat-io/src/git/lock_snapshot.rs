@@ -1,11 +1,11 @@
 mod availability;
-mod blobs;
 mod checkout;
 mod comparison;
 mod current;
+mod objects;
+mod trees;
 mod validation;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -16,8 +16,9 @@ use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 use rayon::prelude::*;
 
-use self::blobs::BlobBatch;
 use self::checkout::{Checkout, CheckoutBatch};
+use self::objects::ObjectBatch;
+pub(super) use self::trees::TreeReader;
 use super::{BoxedSource, GitReader};
 use crate::{RepositoryLayout, ValidatedLock};
 
@@ -25,8 +26,8 @@ use crate::{RepositoryLayout, ValidatedLock};
 /// of files and bound concurrent memory on a one-level lock.
 const FILES_PER_WORKER: usize = 64;
 
-/// Sample a loose blob to decide whether to use bounded reads for the batch.
-const SMALL_LOOSE_BLOB_BYTES: usize = 8 * 1024;
+/// Use bounded reads when the sampled object leaves room for its header.
+const SMALL_OBJECT_BYTES: usize = 8 * 1024;
 
 /// Semantic stage at which a persisted Git lock snapshot could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +238,7 @@ impl SnapshotShard {
     fn is_small_loose_blob(&self, repo: &gix::Repository) -> bool {
         matches!(
             repo.find_header(self.blob),
-            Ok(gix::odb::find::Header::Loose { size, .. }) if size <= SMALL_LOOSE_BLOB_BYTES as u64
+            Ok(gix::odb::find::Header::Loose { size, .. }) if size <= SMALL_OBJECT_BYTES as u64
         )
     }
 
@@ -324,7 +325,7 @@ impl LockSnapshot {
                 })?;
                 if entry.mode.is_sparse() {
                     // A sparse index can store a whole subtree in one entry.
-                    collect_tree_shards(repo, root, label, text, entry.id, &mut shards)?;
+                    TreeReader::new(reader).collect_shards(label, text, entry.id, &mut shards)?;
                 } else {
                     shards.push(SnapshotShard::from_entry(
                         root, label, text, entry.mode, entry.id,
@@ -343,32 +344,6 @@ impl LockSnapshot {
         let reader = super::GitReader::open(layout)
             .map_err(|source| LockSnapshotError::open(root, source))?;
         reader.lock_snapshot_at(revision)
-    }
-
-    pub(super) fn at_rev_with(
-        reader: &GitReader,
-        repo: &gix::Repository,
-        revision: &GitRevisionSpec,
-    ) -> Result<Self, LockSnapshotError> {
-        let root = &reader.root;
-        let revision = revision.as_str();
-        let commit = super::resolve_commit_object(repo, revision).map_err(|source| {
-            LockSnapshotError::revision_with_boxed_source(root, revision, source)
-        })?;
-        let tree = commit
-            .tree()
-            .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
-        Self::at_tree(reader, &tree, revision)
-    }
-
-    pub(super) fn at_tree(
-        reader: &GitReader,
-        tree: &gix::Tree<'_>,
-        revision: &str,
-    ) -> Result<Self, LockSnapshotError> {
-        let label = format!("gat.lock at `{revision}`");
-        let shards = committed_shards(&reader.root, tree, &label)?;
-        Self::new(reader, Some(tree.id), shards, label)
     }
 
     /// Local projects can supply committed bytes without decompressing
@@ -437,16 +412,16 @@ impl LockSnapshot {
         &self,
         items: &[I],
         git_sample: Option<&SnapshotShard>,
-        read: impl Fn(&mut BlobBatch<'_>, &[I]) -> Result<T, LockSnapshotError> + Sync,
+        read: impl Fn(&mut ObjectBatch<'_>, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
         let threads = rayon::current_num_threads();
         let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
         let small = git_sample.filter(|shard| {
             items.len() >= FILES_PER_WORKER && shard.is_small_loose_blob(&self.repo)
         });
-        let store = small.and_then(|sample| self.loose_store(sample));
+        let store = small.and_then(|sample| objects::loose_store(&self.repo, sample.blob));
         let read_batch = |repo: &gix::Repository, batch: &[I]| {
-            read(&mut BlobBatch::new(repo, store.as_ref()), batch)
+            read(&mut ObjectBatch::new(repo, store.clone()), batch)
         };
         // Concurrent mappings of many tiny files serialize in the kernel.
         // Keep ordinary Git reads serial when the loose store is unavailable.
@@ -530,7 +505,7 @@ struct ShardReader<'a> {
 impl ShardReader<'_> {
     fn read_blob<'repo>(
         &self,
-        blobs: &mut BlobBatch<'repo>,
+        blobs: &mut ObjectBatch<'repo>,
         shard: &SnapshotShard,
         checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<gix::Blob<'repo>, LockSnapshotError> {
@@ -571,85 +546,6 @@ impl ShardReader<'_> {
         ValidatedLockFile::from_owned(text)
             .map_err(|error| LockSnapshotError::invalid(self.root, self.label, error))
     }
-}
-
-/// Lists the lock shards of a committed `gat.lock` blob or tree.
-fn committed_shards(
-    root: &Path,
-    tree: &gix::Tree<'_>,
-    label: &str,
-) -> Result<Vec<SnapshotShard>, LockSnapshotError> {
-    let mut shards = Vec::new();
-    if let Some(entry) = tree.find_entry("gat.lock") {
-        if entry.mode().is_tree() {
-            collect_tree_shards(
-                tree.repo(),
-                root,
-                label,
-                "gat.lock",
-                entry.object_id(),
-                &mut shards,
-            )?;
-        } else {
-            shards.push(SnapshotShard::from_entry(
-                root,
-                label,
-                "gat.lock",
-                entry.mode().into(),
-                entry.object_id(),
-            )?);
-        }
-    }
-    Ok(shards)
-}
-
-/// Traverse a committed lock directory or the portion of a staged lock
-/// represented by a sparse index directory.
-fn collect_tree_shards(
-    repo: &gix::Repository,
-    root: &Path,
-    label: &str,
-    prefix: &str,
-    tree_id: gix::ObjectId,
-    shards: &mut Vec<SnapshotShard>,
-) -> Result<(), LockSnapshotError> {
-    // Keep one path buffer per pending directory. A wide lock can contain
-    // thousands of leaves, none of which need an owned path after parsing.
-    let mut pending = VecDeque::from([(tree_id, prefix.trim_end_matches('/').to_owned())]);
-    while let Some((id, mut path)) = pending.pop_front() {
-        let tree = repo.find_tree(id).map_err(|source| {
-            LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
-        })?;
-        path.push('/');
-        let base = path.len();
-        for entry in tree.iter() {
-            let entry = entry.map_err(|source| {
-                LockSnapshotError::object(root, label, format!("traversing {label} tree"), source)
-            })?;
-            let name = std::str::from_utf8(entry.filename()).map_err(|source| {
-                LockSnapshotError::invalid_with_detail(
-                    root,
-                    label,
-                    "gat.lock path is not valid UTF-8",
-                    source,
-                )
-            })?;
-            path.truncate(base);
-            path.push_str(name);
-            if entry.mode().is_tree() {
-                pending.push_back((entry.object_id(), path.clone()));
-            } else {
-                shards.push(SnapshotShard::from_entry(
-                    root,
-                    label,
-                    &path,
-                    entry.mode().into(),
-                    entry.object_id(),
-                )?);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -897,6 +793,31 @@ mod ownership_tests {
         let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
         let paths: Vec<_> = names.iter().map(String::as_str).collect();
         snapshot_repo(levels, &paths)
+    }
+
+    #[test]
+    fn reusing_a_git_tree_under_a_new_prefix_still_checks_placement() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(2).unwrap());
+        let dir = root.join("gat.lock");
+        let mut prefixes = std::fs::read_dir(&dir).unwrap();
+        let old = prefixes.next().unwrap().unwrap().path();
+        assert!(prefixes.count() >= FILES_PER_WORKER);
+        let new = (0..=255)
+            .map(|byte| dir.join(format!("{byte:02x}")))
+            .find(|path| !path.exists())
+            .unwrap();
+        std::fs::rename(old, new).unwrap();
+        commit_all(&root, "move a subtree without changing its contents");
+
+        let reader = GitReader::open(&layout(&root)).unwrap();
+        let (before, after) = reader
+            .lock_snapshots_at(&"HEAD^".into(), &"HEAD".into())
+            .unwrap();
+        assert_eq!(before.read_lock().unwrap().len(), 300);
+        let error = before
+            .compare_to(&after, &Selection::root(), gat_core::lock::Unchanged::Drop)
+            .unwrap_err();
+        assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
     }
 
     #[test]

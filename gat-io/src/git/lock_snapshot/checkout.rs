@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::blobs::read_bounded;
+use super::objects::{can_read_local, read_bounded};
 use super::{FILES_PER_WORKER, LockSnapshot, SnapshotShard};
 use crate::lock::CheckoutPaths;
 
@@ -53,7 +53,7 @@ impl LockSnapshot {
         let root = self.repo.workdir()?;
         let first = shards.first()?;
         // For many tiny files, a pack avoids thousands of checkout opens.
-        if self.has_replacements()
+        if !can_read_local(&self.repo)
             || (first.id.levels().get() > 1
                 && matches!(
                     self.repo.find_header(first.blob).ok()?,

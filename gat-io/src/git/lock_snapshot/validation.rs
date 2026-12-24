@@ -103,15 +103,6 @@ struct Record {
 }
 
 impl LockSnapshot {
-    pub(super) fn has_replacements(&self) -> bool {
-        self.repo
-            .objects
-            .store_ref()
-            .replacements()
-            .next()
-            .is_some()
-    }
-
     fn validation_key(&self) -> Key {
         let mut key = blake3::Hasher::new();
         key.update(b"gat:validated-lock:v2\0");

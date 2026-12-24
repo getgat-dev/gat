@@ -12,7 +12,7 @@ use gat_core::selection::Selection;
 
 use super::checkout::Checkout;
 use super::validation::{Validation, ValidationCache};
-use super::{BlobBatch, LockSnapshot, LockSnapshotError, ShardReader};
+use super::{LockSnapshot, LockSnapshotError, ObjectBatch, ShardReader};
 use crate::lock::{DecodedShard, merged_rows, retain_shard};
 use crate::{DesiredQuery, DesiredRefresh, PinnedDesired, StateStoreError};
 
@@ -118,7 +118,7 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let reader = snapshot.reader();
-        let mut blobs = BlobBatch::new(&snapshot.repo, None);
+        let mut blobs = ObjectBatch::new(&snapshot.repo, None);
         let checkout = snapshot.comparison_checkout(&snapshot.shards);
         let mut batch = checkout.as_ref().map(Checkout::batch);
         for shard in &snapshot.shards {

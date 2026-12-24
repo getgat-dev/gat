@@ -4,7 +4,7 @@ use std::fs;
 
 use rayon::prelude::*;
 
-use super::{BlobBatch, LockSnapshot, LockSnapshotError, SnapshotShard};
+use super::{LockSnapshot, LockSnapshotError, ObjectBatch, SnapshotShard};
 
 impl LockSnapshot {
     /// A valid manifest cannot guarantee that a partial clone still has
@@ -14,7 +14,7 @@ impl LockSnapshot {
         shards: &[SnapshotShard],
     ) -> Result<(), LockSnapshotError> {
         let reader = self.reader();
-        let verify = |blobs: &mut BlobBatch<'_>, batch: &[SnapshotShard]| {
+        let verify = |blobs: &mut ObjectBatch<'_>, batch: &[SnapshotShard]| {
             for shard in batch {
                 if !blobs.repo.has_object(shard.blob) {
                     reader.read_blob(blobs, shard, None)?;
@@ -23,7 +23,7 @@ impl LockSnapshot {
             Ok(())
         };
         if self.shard_levels.get() <= 1 {
-            return verify(&mut BlobBatch::new(&self.repo, None), shards);
+            return verify(&mut ObjectBatch::new(&self.repo, None), shards);
         }
         if !all_loose(&self.repo, shards) {
             self.map_batches(shards, None, verify)?;

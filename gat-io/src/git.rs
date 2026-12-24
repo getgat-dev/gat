@@ -110,7 +110,7 @@ impl GitReader {
         &self,
         revision: &GitRevisionSpec,
     ) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::at_rev_with(self, &self.repo, revision)
+        lock_snapshot::TreeReader::new(self).at_rev(revision)
     }
 
     /// Resolve two revision manifests through one bounded object cache.
@@ -121,10 +121,9 @@ impl GitReader {
         from: &GitRevisionSpec,
         to: &GitRevisionSpec,
     ) -> Result<(LockSnapshot, LockSnapshot), LockSnapshotError> {
-        let mut trees = self.repo.as_ref().clone();
-        trees.object_cache_size_if_unset(4 * 1024 * 1024);
-        let before = LockSnapshot::at_rev_with(self, &trees, from)?;
-        let after = LockSnapshot::at_rev_with(self, &trees, to)?;
+        let mut trees = lock_snapshot::TreeReader::for_comparison(self);
+        let before = trees.at_rev(from)?;
+        let after = trees.at_rev(to)?;
         Ok((before, after))
     }
 
