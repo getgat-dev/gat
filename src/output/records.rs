@@ -23,12 +23,12 @@ pub enum FileListing {
     Records(FileRecords),
 }
 
-/// Defer encoding until the command succeeds. A late read error cannot
-/// expose a partial listing. Only one batch of encoded rows lives at a time.
+/// A late read error must never expose a partial listing. Keep compact
+/// rows until the command succeeds, then encode directly into the output buffer.
 #[derive(Debug)]
 pub struct FileRecords {
     format: RecordFormat,
-    rows: EntryBuffer,
+    batches: Vec<EntryBuffer>,
 }
 
 impl FileListing {
@@ -43,7 +43,7 @@ impl FileListing {
     pub const fn records(format: RecordFormat) -> Self {
         Self::Records(FileRecords {
             format,
-            rows: EntryBuffer::new(),
+            batches: Vec::new(),
         })
     }
 
@@ -51,16 +51,28 @@ impl FileListing {
     pub fn push(&mut self, entry: LockEntry<'_>) {
         match self {
             Self::Report(paths) => paths.push(|| entry.into_owned().path),
-            Self::Records(records) => records.rows.push(entry.as_borrowed()),
+            Self::Records(records) => records.push(entry.as_borrowed()),
         }
     }
 }
 
 impl FileRecords {
+    // Limit how much buffered data must move as a listing grows.
+    const BATCH_SIZE: usize = 1024;
+
+    fn push(&mut self, entry: EntryRef<'_>) {
+        let batch = match self.batches.last_mut() {
+            Some(batch) if batch.entries().len() < Self::BATCH_SIZE => batch,
+            _ => self.batches.push_mut(EntryBuffer::new()),
+        };
+        batch.push(entry);
+    }
+
     pub(super) fn render(&self, output: &mut Output<'_>) -> Result<(), WriteFailure> {
         output.stdout_records(|out| {
-            self.rows
-                .entries()
+            self.batches
+                .iter()
+                .flat_map(EntryBuffer::entries)
                 .try_for_each(|entry| write_record(out, self.format, entry))
         })
     }
@@ -183,6 +195,20 @@ mod tests {
             lines[0],
             format!(r#"{{"path":"data/plain.bin","oid":"{}"}}"#, "0".repeat(64))
         );
+    }
+
+    #[test]
+    fn record_batches_preserve_order_in_both_formats() {
+        let entries: Vec<_> = (0..=FileRecords::BATCH_SIZE)
+            .map(|index| entry(&format!("dir/{index:05}"), 0xab))
+            .collect();
+        for format in [RecordFormat::Raw, RecordFormat::Jsonl] {
+            let mut expected = Vec::new();
+            for entry in &entries {
+                write_record(&mut expected, format, entry.as_borrowed()).unwrap();
+            }
+            assert_eq!(rendered(format, &entries).as_bytes(), expected);
+        }
     }
 
     #[test]
