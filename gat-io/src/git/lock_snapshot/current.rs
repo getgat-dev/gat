@@ -164,7 +164,7 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let catalog = self.current.refresh();
-        let inputs = snapshot.map_shards(
+        let batches: Vec<Vec<_>> = snapshot.read_shard_batches(
             &snapshot.shards,
             snapshot.comparison_checkout(&snapshot.shards),
             |reader, id, blob| {
@@ -179,6 +179,7 @@ impl<'a> CurrentShards<'a> {
                 Ok((selected, check))
             },
         )?;
+        let inputs = batches.into_iter().flatten();
         let mut files = Vec::new();
         for (shard, (file, check)) in snapshot.shards.iter().zip(inputs) {
             self.validation.include(check);

@@ -150,27 +150,28 @@ impl LockSnapshot {
         certified: bool,
         diff: &mut LockDiff,
     ) -> Result<Validation, LockSnapshotError> {
+        if unchanged == Unchanged::Drop {
+            if certified {
+                self.check_shared_objects(shared)?;
+                return Ok(Validation::default());
+            }
+            let checkout = self.comparison_checkout(shared);
+            let batches: Vec<Validation> =
+                self.read_shard_batches(shared, checkout, |reader, id, blob| {
+                    Ok(Validation::for_file(id, &reader.decode(&blob.data)?))
+                })?;
+            return Ok(batches.into_iter().collect());
+        }
+
         let mut check = Validation::default();
         let reader = self.reader();
-        if unchanged == Unchanged::Keep {
-            let mut blobs = ObjectBatch::new(&self.repo, None);
-            for shard in shared {
-                let file = reader.read_shard(&mut blobs, shard, None)?;
-                if !certified {
-                    check.include(Validation::for_file(shard.id, &file.1));
-                }
-                merge_shard(diff, Some(&file), Some(&file), selection);
+        let mut blobs = ObjectBatch::new(&self.repo, None);
+        for shard in shared {
+            let file = reader.read_shard(&mut blobs, shard, None)?;
+            if !certified {
+                check.include(Validation::for_file(shard.id, &file.1));
             }
-        } else if certified {
-            self.check_shared_objects(shared)?;
-        } else {
-            let checkout = self.comparison_checkout(shared);
-            let checks = self.map_shards(shared, checkout, |reader, id, blob| {
-                Ok(Validation::for_file(id, &reader.decode(&blob.data)?))
-            })?;
-            for file in checks {
-                check.include(file);
-            }
+            merge_shard(diff, Some(&file), Some(&file), selection);
         }
         Ok(check)
     }
