@@ -7,7 +7,7 @@ use gat_core::selection::Selection;
 use super::checkout::{Checkout, CheckoutBatch};
 use super::validation::{Validation, ValidationCache};
 use super::{
-    BlobBatch, FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard,
+    FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ObjectBatch, ShardReader, SnapshotShard,
 };
 use crate::lock::DecodedShard;
 
@@ -152,7 +152,7 @@ impl LockSnapshot {
         let mut check = Validation::default();
         let reader = self.reader();
         if unchanged == Unchanged::Keep {
-            let mut blobs = BlobBatch::new(&self.repo, None);
+            let mut blobs = ObjectBatch::new(&self.repo, None);
             for shard in shared {
                 let file = reader.read_shard(&mut blobs, shard, None)?;
                 if !certified {
@@ -230,7 +230,7 @@ fn same_paths((a, left): &DecodedShard, (b, right): &DecodedShard) -> bool {
 impl ShardReader<'_> {
     fn read_shard(
         &self,
-        blobs: &mut BlobBatch<'_>,
+        blobs: &mut ObjectBatch<'_>,
         shard: &SnapshotShard,
         checkout: Option<&mut CheckoutBatch<'_>>,
     ) -> Result<DecodedShard, LockSnapshotError> {
