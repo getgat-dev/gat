@@ -156,27 +156,30 @@ pub fn current_desired_identity_with_prior(
 
     let shard_files = super::persistence::list_shard_files(root)?;
 
-    shard_files
-        .par_iter()
-        .map(|shard| {
-            let resolution =
-                resolve_shard_identity(&shard.full_path, prior_for_shard(shard.shard_id), || {
-                    #[cfg(any(test, feature = "test-support"))]
-                    race_test_hooks::fire_before_read(&shard.full_path);
-                    #[cfg(any(test, feature = "test-support"))]
-                    test_support::record_current_identity_content_read_call();
-                    std::fs::read(&shard.full_path)
-                        .map_err(|source| LockError::io("reading", &shard.full_path, source))
-                })?;
-            let identity = match resolution {
-                ShardIdentityResolution::StatOnly { identity }
-                | ShardIdentityResolution::Coherent { identity, .. } => identity,
-            };
-            Ok::<_, LockError>(
-                CanonicalDesiredIdentity::empty().toggle_shard(shard.shard_id, &identity),
-            )
-        })
-        .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b)))
+    let contribution = |shard: &super::persistence::ShardFile| {
+        let resolution =
+            resolve_shard_identity(&shard.full_path, prior_for_shard(shard.shard_id), || {
+                #[cfg(any(test, feature = "test-support"))]
+                race_test_hooks::fire_before_read(&shard.full_path);
+                #[cfg(any(test, feature = "test-support"))]
+                test_support::record_current_identity_content_read_call();
+                std::fs::read(&shard.full_path)
+                    .map_err(|source| LockError::io("reading", &shard.full_path, source))
+            })?;
+        let identity = match resolution {
+            ShardIdentityResolution::StatOnly { identity }
+            | ShardIdentityResolution::Coherent { identity, .. } => identity,
+        };
+        Ok(CanonicalDesiredIdentity::empty().toggle_shard(shard.shard_id, &identity))
+    };
+    match shard_files.as_slice() {
+        [] => Ok(CanonicalDesiredIdentity::empty()),
+        [file] => contribution(file),
+        _ => shard_files
+            .par_iter()
+            .map(contribution)
+            .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b))),
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

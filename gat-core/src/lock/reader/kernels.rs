@@ -2,6 +2,8 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod simd;
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
@@ -110,40 +112,18 @@ fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     // framing CR, so the second search only inspects the line ending.
     let first = path.iter().position(|&b| b < 32 || b == b'\\')?;
     let end = first + path[first..].iter().position(|&b| b == b'\n')?;
-    Some(finish(oid, path, end, Some(first)))
+    Some(finish(oid, path, end, first))
 }
 
 /// With only the first special byte known, the field end bounds the search.
 /// A framing CR or LF alone gives an empty range.
 #[inline]
-fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: Option<usize>) -> RowScan {
+fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: usize) -> RowScan {
     let len = end - usize::from(path[..end].ends_with(b"\r"));
     RowScan {
         oid,
         terminator: len..end + 1,
-        specials: first_special.unwrap_or(len)..len,
+        specials: first_special..len,
         components_valid: false,
     }
-}
-
-/// Finish a vector scan bytewise from `pos`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline]
-fn tail(
-    oid: [u8; 32],
-    path: &[u8],
-    mut pos: usize,
-    mut first_special: Option<usize>,
-) -> Option<RowScan> {
-    while pos < path.len() {
-        let byte = path[pos];
-        if byte == b'\n' {
-            return Some(finish(oid, path, pos, first_special));
-        }
-        if first_special.is_none() && (byte < 32 || byte == b'\\') {
-            first_special = Some(pos);
-        }
-        pos += 1;
-    }
-    None
 }

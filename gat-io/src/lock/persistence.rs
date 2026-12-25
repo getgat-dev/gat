@@ -764,6 +764,20 @@ fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
 
 /// Read the files in parallel and certify the whole set before exposing any row.
 fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
+    // A flat or empty lock needs neither a Rayon pool nor a batch of buffers.
+    let shards = match files {
+        [] => return Ok(ValidatedLock::default()),
+        [file] => vec![read_file(file, &mut Vec::new())?],
+        _ => read_batches(files)?,
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    for _ in files {
+        super::test_support::record_full_shard_text_read();
+    }
+    ValidatedLock::from_shards(shards)
+}
+
+fn read_batches(files: &[ShardFile]) -> Result<Vec<ResidentShard>> {
     // Collect results in shard order before reporting errors. Parallel workers
     // must not make the selected diagnostic depend on scheduling.
     // Keep one input buffer per batch alive through the parallel read.
@@ -777,12 +791,7 @@ fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
         .flat_map_iter(|(chunk, buffer)| chunk.iter().map(move |file| read_file(file, buffer)))
         .collect();
     drop(buffers);
-    let shards = results.into_iter().collect::<Result<Vec<_>>>()?;
-    #[cfg(any(test, feature = "test-support"))]
-    for _ in files {
-        super::test_support::record_full_shard_text_read();
-    }
-    ValidatedLock::from_shards(shards)
+    results.into_iter().collect()
 }
 
 impl ValidatedLock {
@@ -1369,57 +1378,60 @@ fn stream_ordered_shard<'rows>(
     entries: impl Iterator<Item = &'rows Entry>,
     shard_id: Option<LockShardId>,
 ) -> Result<Option<ShardEvidence>> {
-    let (tmp, identified) = stream_lock_tmp(path, shard_id, |out| {
-        for entry in entries {
-            gat_core::lock::encoding::write_row(out, entry.as_borrowed())
-                .map_err(stream_write_failed(path))?;
-        }
-        Ok(())
-    })?;
+    let mut stream = LockStream::new(path, shard_id)?;
+    for entry in entries {
+        stream.write(entry.as_borrowed())?;
+    }
+    let (tmp, identified) = stream.finish()?;
     persist_streamed(tmp, path, identified)
 }
 
 /// Bytes buffered between a streamed lock document and its temp file.
 const STREAM_BUFFER_BYTES: usize = 256 * 1024;
 
-/// The buffered, optionally hashing writer [`stream_lock_tmp`] hands to the
-/// row encoder.
-type StreamOut<'sink, 'file> =
-    std::io::BufWriter<&'sink mut HashingWriter<&'file mut std::fs::File>>;
+/// An unpublished lock document. Dropping it discards the temporary file,
+/// including when a borrowed row source fails partway through publication.
+struct LockStream<'path> {
+    path: &'path Path,
+    out: std::io::BufWriter<HashingWriter<tempfile::NamedTempFile>>,
+}
 
-/// Stream a lock document destined for `path` into a synced sibling temp
-/// file: the header, then whatever rows `write_rows` encodes. With a
-/// `shard_id`, BLAKE3 hashes the exact bytes the file accepted in the same
-/// pass, so the published identity never needs a second read.
-fn stream_lock_tmp(
-    path: &Path,
-    shard_id: Option<LockShardId>,
-    write_rows: impl FnOnce(&mut StreamOut<'_, '_>) -> Result<()>,
-) -> Result<(
-    tempfile::NamedTempFile,
-    Option<(LockShardId, super::ShardContentIdentity)>,
-)> {
-    use std::io::Write as _;
-
-    let mut tmp = crate::atomic::create_atomic_tmp(path)?;
-    let mut sink = HashingWriter {
-        writer: tmp.as_file_mut(),
-        hasher: shard_id.map(|_| blake3::Hasher::new()),
-    };
-    {
-        let mut out = std::io::BufWriter::with_capacity(STREAM_BUFFER_BYTES, &mut sink);
+impl<'path> LockStream<'path> {
+    fn new(path: &'path Path, shard_id: Option<LockShardId>) -> Result<Self> {
+        let sink = HashingWriter {
+            writer: crate::atomic::create_atomic_tmp(path)?,
+            shard: shard_id.map(|id| (id, blake3::Hasher::new())),
+        };
+        let mut out = std::io::BufWriter::with_capacity(STREAM_BUFFER_BYTES, sink);
         gat_core::lock::encoding::write_header(&mut out).map_err(stream_write_failed(path))?;
-        write_rows(&mut out)?;
-        out.flush().map_err(stream_write_failed(path))?;
+        Ok(Self { path, out })
     }
-    let identified = shard_id.zip(sink.hasher).map(|(shard_id, hasher)| {
-        (
-            shard_id,
-            super::ShardContentIdentity::from_bytes(*hasher.finalize().as_bytes()),
-        )
-    });
-    crate::atomic::sync_atomic_tmp(&tmp, path)?;
-    Ok((tmp, identified))
+
+    fn write(&mut self, entry: EntryRef<'_>) -> Result<()> {
+        gat_core::lock::encoding::write_row(&mut self.out, entry)
+            .map_err(stream_write_failed(self.path))
+    }
+
+    fn finish(
+        self,
+    ) -> Result<(
+        tempfile::NamedTempFile,
+        Option<(LockShardId, super::ShardContentIdentity)>,
+    )> {
+        let Self { path, out } = self;
+        // Flush the buffer before hashing the last block and syncing its file.
+        let HashingWriter { writer: tmp, shard } = out
+            .into_inner()
+            .map_err(|error| stream_write_failed(path)(error.into_error()))?;
+        crate::atomic::sync_atomic_tmp(&tmp, path)?;
+        let identified = shard.map(|(shard_id, hasher)| {
+            (
+                shard_id,
+                super::ShardContentIdentity::from_bytes(*hasher.finalize().as_bytes()),
+            )
+        });
+        Ok((tmp, identified))
+    }
 }
 
 fn stream_write_failed(path: &Path) -> impl Fn(std::io::Error) -> LockError + '_ {
@@ -1432,8 +1444,8 @@ fn stream_write_failed(path: &Path) -> impl Fn(std::io::Error) -> LockError + '_
     }
 }
 
-/// Publish a temp file from [`stream_lock_tmp`], minting evidence only when
-/// its identity was computed.
+/// Publish a synced temp file, minting evidence only when its identity was
+/// computed.
 fn persist_streamed(
     tmp: tempfile::NamedTempFile,
     path: &Path,
@@ -1703,44 +1715,39 @@ pub fn publish_flat_shard(
     )?))
 }
 
-/// [`publish_flat_shard`] for rows pulled one at a time from `next_row` (in
-/// ascending path order, `Ok(None)` at the end), so memory is bounded by the
-/// largest row plus a fixed buffer rather than the row count. The identity
-/// is hashed while streaming. A failing source leaves the existing lock in
-/// place.
+/// Write rows borrowed from the ordered desired cursor while each one is
+/// live. The first row opens the stream so an empty result needs no scratch
+/// file. A failing source leaves the existing lock in place.
 ///
 /// Always writes: detecting unchanged content would require retaining the
 /// previous complete content, which is what streaming avoids.
 pub fn publish_flat_shard_streaming(
     layout: &crate::RepositoryLayout,
-    mut next_row: impl FnMut() -> Result<Option<Entry>>,
+    visit_rows: impl FnOnce(&mut dyn FnMut(EntryRef<'_>) -> Result<()>) -> Result<()>,
 ) -> Result<Option<ShardEvidence>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let Some(first) = next_row()? else {
-        remove_empty_lock(root)?;
-        return Ok(None);
-    };
     let path = root.join("gat.lock");
     #[cfg(any(test, feature = "test-support"))]
     let mut row_count = 0usize;
-    let (tmp, identified) = stream_lock_tmp(&path, Some(LockShardId::flat()), |out| {
-        let mut row = Some(first);
-        while let Some(entry) = row {
-            gat_core::lock::encoding::write_row(out, entry.as_borrowed())
-                .map_err(stream_write_failed(&path))?;
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                row_count += 1;
-                test_support::observe_max_retained_flat_publish_rows(1);
-            }
-            // Release the current owned path before the source materializes
-            // another potentially large row.
-            drop(entry);
-            row = next_row()?;
+    let mut stream = None;
+    visit_rows(&mut |entry| {
+        let out = match &mut stream {
+            Some(out) => out,
+            None => stream.insert(LockStream::new(&path, Some(LockShardId::flat()))?),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            row_count += 1;
+            test_support::observe_max_retained_flat_publish_rows(1);
         }
-        Ok(())
+        out.write(entry)
     })?;
+    let Some(stream) = stream else {
+        remove_empty_lock(root)?;
+        return Ok(None);
+    };
+    let (tmp, identified) = stream.finish()?;
     remove_other_representation(&path, LeafKind::File)?;
     let published = persist_streamed(tmp, &path, identified)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -1752,13 +1759,13 @@ pub fn publish_flat_shard_streaming(
 /// the file. Only bytes accepted by the destination contribute to its identity.
 struct HashingWriter<W> {
     writer: W,
-    hasher: Option<blake3::Hasher>,
+    shard: Option<(LockShardId, blake3::Hasher)>,
 }
 
 impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = self.writer.write(bytes)?;
-        if let Some(hasher) = &mut self.hasher {
+        if let Some((_, hasher)) = &mut self.shard {
             hasher.update(&bytes[..written]);
         }
         Ok(written)

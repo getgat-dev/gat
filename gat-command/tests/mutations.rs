@@ -747,6 +747,37 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
 }
 
 #[test]
+fn add_rechecks_mount_ownership_after_unlocked_preparation() {
+    let (tmp, repo) = repository();
+    let file = tmp.path().join("root");
+    std::fs::write(&file, b"local").unwrap();
+    let request = AddRequest {
+        paths: vec![spec("root")],
+        force: false,
+    };
+
+    // The ingest observation runs after preparation, before publication.
+    // An empty mount changes ownership without changing the lock or ledger.
+    let error = gat_command::add(&repo, request.clone(), &NoopProgress, &|_| {
+        configure_mount(&repo, "root/vendor");
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        AddError::RepositoryMutation(error) if matches!(*error, RepositoryMutationError::Stale)
+    ));
+    assert!(!tmp.path().join("gat.lock").exists());
+    assert!(
+        gat_engine::test_support::load_materialized_for_test(&repo)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"local");
+    assert!(matches!(add(&repo, request), Err(AddError::MountOwned(_))));
+}
+
+#[test]
 fn add_keeps_parent_directories_available_for_an_empty_mount() {
     let (tmp, repo) = repository();
     configure_mount(&repo, "root/vendor");

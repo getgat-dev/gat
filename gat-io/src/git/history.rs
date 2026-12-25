@@ -436,16 +436,18 @@ where
         let tree = commit
             .tree()
             .map_err(|source| E::from(traversal("reading commit tree", source)))?;
-        let Some(entry) = tree.find_entry("gat.lock") else {
+        let Some(entry) = super::find_unique_entry(&tree, "gat.lock")
+            .map_err(|source| E::from(traversal("reading commit tree", source)))?
+        else {
             return Ok(());
         };
         let entry_oid = entry.object_id();
-        if entry.mode().is_blob() && seen.blobs.insert(entry_oid) {
-            visit_lock_blob(repo, entry_oid, &mut visit)?;
-        } else if entry.mode().is_tree() {
+        if entry.mode().is_tree() {
             for oid in seen.unseen_shard_blobs(repo, entry_oid).map_err(E::from)? {
                 visit_lock_blob(repo, oid, &mut visit)?;
             }
+        } else if seen.record_blob(&entry).map_err(E::from)? {
+            visit_lock_blob(repo, entry_oid, &mut visit)?;
         }
         Ok(())
     })
@@ -460,6 +462,26 @@ struct SeenLockContent {
 }
 
 impl SeenLockContent {
+    /// Validate each occurrence before deduplicating. A symlink can point
+    /// to the same Git blob as a previously visited regular file.
+    fn record_blob(
+        &mut self,
+        entry: &gix::object::tree::EntryRef<'_, '_>,
+    ) -> Result<bool, GitHistoryError> {
+        #[derive(Debug, thiserror::Error)]
+        #[error("unsupported Git mode {0:o} in historical gat.lock")]
+        struct UnsupportedMode(gix::object::tree::EntryMode);
+
+        if !entry.mode().is_blob() {
+            return Err(invalid_snapshot(
+                format!("gat.lock object {}", entry.oid()),
+                "expected a regular file",
+                UnsupportedMode(entry.mode()),
+            ));
+        }
+        Ok(self.blobs.insert(entry.object_id()))
+    }
+
     /// Return the unseen lock blobs below a sharded `gat.lock` tree in
     /// breadth-first order. The whole tree is read before any blob, so a
     /// malformed tree fails before its rows are visited.
@@ -488,7 +510,7 @@ impl SeenLockContent {
                     if self.trees.insert(oid) {
                         pending.push_back(oid);
                     }
-                } else if entry.mode().is_blob() && self.blobs.insert(oid) {
+                } else if self.record_blob(&entry)? {
                     blobs.push(oid);
                 }
             }

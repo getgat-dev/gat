@@ -280,6 +280,23 @@ enum BatchSource<'a> {
     Checkout(Checkout<'a>),
 }
 
+impl BatchSource<'_> {
+    fn objects<'repo>(&self, repo: &'repo gix::Repository) -> ObjectBatch<'repo> {
+        let store = match self {
+            Self::Loose(store) => Some(store.clone()),
+            _ => None,
+        };
+        ObjectBatch::new(repo, store)
+    }
+
+    fn checkout(&self) -> Option<CheckoutBatch<'_>> {
+        match self {
+            Self::Checkout(checkout) => Some(checkout.batch()),
+            _ => None,
+        }
+    }
+}
+
 /// A staged or committed `gat.lock` snapshot with all Gix state owned privately.
 pub struct LockSnapshot {
     repo: Rc<gix::Repository>,
@@ -358,20 +375,19 @@ impl LockSnapshot {
     /// thousands of loose objects. The tree alone determines which files
     /// exist. Missing or edited checkout files fall back to Git individually.
     pub(super) fn read_project_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(self.checkout(&self.shards))
+        let shards = &self.shards;
+        let source = self.batch_source(shards.len(), shards.first(), self.checkout(shards));
+        self.read_lock_from(&source)
     }
 
     /// Validate the complete logical lock before selecting any rows.
     pub fn read_lock(&self) -> Result<ValidatedLock, LockSnapshotError> {
-        self.read_lock_with_checkout(self.comparison_checkout(&self.shards))
+        self.read_lock_from(&self.comparison_source(&self.shards))
     }
 
-    fn read_lock_with_checkout(
-        &self,
-        checkout: Option<Checkout<'_>>,
-    ) -> Result<ValidatedLock, LockSnapshotError> {
+    fn read_lock_from(&self, source: &BatchSource<'_>) -> Result<ValidatedLock, LockSnapshotError> {
         let batches: Vec<Vec<_>> =
-            self.read_shard_batches(&self.shards, checkout, |reader, id, blob| {
+            self.read_shard_batches(&self.shards, source, |reader, id, blob| {
                 let file = if id.is_flat() {
                     reader.decode_owned(blob.detach().data)?
                 } else {
@@ -398,17 +414,13 @@ impl LockSnapshot {
     fn read_shard_batches<T, B: FromIterator<T> + Send>(
         &self,
         shards: &[SnapshotShard],
-        checkout: Option<Checkout<'_>>,
+        source: &BatchSource<'_>,
         decode: impl Fn(&ShardReader<'_>, LockShardId, gix::Blob<'_>) -> Result<T, LockSnapshotError>
         + Sync,
     ) -> Result<Vec<B>, LockSnapshotError> {
         let reader = self.reader();
-        let source = self.batch_source(shards.len(), shards.first(), checkout);
-        self.map_batches(shards, &source, |blobs, batch| {
-            let mut files = match &source {
-                BatchSource::Checkout(checkout) => Some(checkout.batch()),
-                _ => None,
-            };
+        self.map_batches(shards, source, |blobs, batch| {
+            let mut files = source.checkout();
             batch
                 .iter()
                 .map(|shard| {
@@ -417,6 +429,14 @@ impl LockSnapshot {
                 })
                 .collect()
         })
+    }
+
+    fn comparison_source(&self, shards: &[SnapshotShard]) -> BatchSource<'_> {
+        self.batch_source(
+            shards.len(),
+            shards.first(),
+            self.comparison_checkout(shards),
+        )
     }
 
     /// For deeply sharded locks, one buffered object lookup can replace
@@ -452,20 +472,18 @@ impl LockSnapshot {
     ) -> Result<Vec<T>, LockSnapshotError> {
         let threads = rayon::current_num_threads();
         let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
-        let store = match source {
-            BatchSource::Loose(store) => Some(store),
-            _ => None,
-        };
-        let read_batch = |repo: &gix::Repository, batch: &[I]| {
-            read(&mut ObjectBatch::new(repo, store.cloned()), batch)
-        };
+        let read_batch =
+            |repo: &gix::Repository, batch: &[I]| read(&mut source.objects(repo), batch);
         if workers <= 1 || matches!(source, BatchSource::SerialGit) {
             return Ok(vec![read_batch(&self.repo, items)?]);
         }
         // Divide large one-level reads more finely when compressed blobs
         // and cheaper checkout reads may cluster. Small objects amortize
         // decoder setup over a full batch per worker.
-        let batches = if workers == threads && self.shard_levels.get() == 1 && store.is_none() {
+        let batches = if workers == threads
+            && self.shard_levels.get() == 1
+            && !matches!(source, BatchSource::Loose(_))
+        {
             workers * 4
         } else {
             workers
@@ -1214,6 +1232,18 @@ mod ownership_tests {
         let loaded = lock.read_project_lock().unwrap();
 
         assert_eq!(loaded.len(), 300);
+        assert_eq!(reads() - before, lock.shards.len());
+
+        let current = crate::PinnedDesired::open(&layout(&root)).unwrap();
+        let before = reads();
+        let changes = lock
+            .compare_with_current::<Box<dyn std::error::Error>>(
+                &current,
+                &Selection::root(),
+                gat_core::lock::Unchanged::Drop,
+            )
+            .unwrap();
+        assert!(changes.is_empty());
         assert_eq!(reads() - before, lock.shards.len());
     }
 

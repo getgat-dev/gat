@@ -48,7 +48,7 @@ impl From<RepositoryMutationError> for Failure {
         let diagnostic = match &err {
             RepositoryMutationError::Stale => Diagnostic::new(
                 ErrorCode::Conflict,
-                "Tracked state changed during preparation",
+                "Repository state changed during preparation",
             )
             .with_hint(super::desired_revision::RERUN_HINT),
             RepositoryMutationError::DirectoryConflict { ancestor, descendant } => Diagnostic::new(

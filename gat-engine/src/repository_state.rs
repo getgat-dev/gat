@@ -6,8 +6,8 @@
 //! ([`gat_core::lock`]), never a second, independently-derived identity
 //! and never a second retained copy of the lock contents themselves.
 //! It identifies only desired state and says nothing about effective config:
-//! config is snapshot-isolated for the lifetime of one operation and is never
-//! itself a reason to reject a mutation.
+//! composite operations use their captured config for reconciliation.
+//! Publishing newly tracked paths also requires a separate ownership check.
 //!
 //! A composite operation (`pull`, hook-triggered fetch+sync, repair+resync)
 //! may do real remote/cache I/O *outside* [`gat_io::RepoLock`], but
@@ -61,8 +61,7 @@ type Result<T> = std::result::Result<T, DesiredRevisionError>;
 
 /// The canonical desired-state (`gat.lock`) generation an operation depends
 /// on for reconciliation: the shared [`CanonicalDesiredIdentity`] captured at
-/// one point in time. It carries no config identity, because config is
-/// snapshot-isolated per operation and never makes a mutation stale.
+/// one point in time. It carries no config identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesiredRevision {
     identity: CanonicalDesiredIdentity,
@@ -119,16 +118,20 @@ pub(crate) fn observe_desired_revision(repo: &Repo) -> Result<DesiredRevision> {
 ///
 /// Returns the new shard levels and revision when a reshape happened, or
 /// `None` when the on-disk shape already matches. `on_reshape` runs only
-/// after the mismatch is confirmed under the repository lock.
+/// after the mismatch and original revision are confirmed under the repository lock.
 pub(crate) fn reshape_and_capture_revision(
     repo: &Repo,
     cfg: &gat_core::config::Config,
+    expected: &DesiredRevision,
     on_reshape: impl FnOnce(),
 ) -> Result<Option<(gat_core::lock::LockShardLevels, DesiredRevision)>> {
     let target = cfg.lock.shard_levels();
     let Some(reshape) = LockStore::begin_repository_reshape(repo.layout(), target)? else {
         return Ok(None);
     };
+    // The pending reshape holds the repository lock. Only adopt a new
+    // revision if we are converting the generation this operation captured.
+    repo.require_desired_revision(expected)?;
     on_reshape();
     let completed = reshape.apply()?;
     let revision = repo.current_desired_revision()?;

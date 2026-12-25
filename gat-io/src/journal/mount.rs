@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use crate::{RepositoryLayout, ValidatedLock};
+use crate::{RepositoryLayout, ValidatedLock, WorktreeClient, WorktreePathError};
 
 pub const MOUNT_TXN_VERSION: u32 = 2;
 
@@ -164,6 +164,8 @@ struct DecodedMountTxnRecord {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountJournalError {
+    #[error(transparent)]
+    Path(#[from] WorktreePathError),
     #[error("staged mount rows do not form a valid lock")]
     InvalidRows(#[from] gat_core::lock::LockError),
     #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
@@ -311,6 +313,9 @@ impl MountJournal {
             },
         };
         if record.phase == MountTxnPhase::Publish {
+            if let Some(target) = record.change.new_target() {
+                WorktreeClient::reject_infrastructure(target)?;
+            }
             self.validate_staged_files(record.change.row_windows())?;
             gat_core::lock::validated::validate_entry_windows(
                 self.validated_staged_windows(&record),
@@ -377,8 +382,8 @@ impl MountJournal {
             .map_err(|source| MountJournalError::serde("parsing", path, source))
     }
 
-    /// Read exactly the declared windows, rejecting empty windows and rows
-    /// outside the transaction's destination before exposing logical entries.
+    /// Read exactly the declared windows, rejecting empty windows, reserved
+    /// paths and rows outside the destination before exposing logical entries.
     /// Remove transactions have no destination and therefore yield no rows.
     ///
     /// ```compile_fail
@@ -403,24 +408,32 @@ impl MountJournal {
                             MountJournalValidationError::EmptyStagedWindow { window },
                         ));
                     }
-                    if rows.iter().any(|row| !row.path.is_or_under(target)) {
-                        return Err(MountJournalError::invalid(
-                            self.staged_window_path(window),
-                            MountJournalValidationError::StagedRowOutsideTarget { window },
-                        ));
-                    }
-                    Ok(rows
-                        .into_iter()
-                        .map(|row| gat_core::lock::Entry {
-                            path: row.path,
-                            oid: row.oid,
+                    rows.into_iter()
+                        .map(|row| {
+                            if !row.path.is_or_under(target) {
+                                return Err(MountJournalError::invalid(
+                                    self.staged_window_path(window),
+                                    MountJournalValidationError::StagedRowOutsideTarget { window },
+                                ));
+                            }
+                            WorktreeClient::reject_infrastructure(&row.path)?;
+                            Ok(gat_core::lock::Entry {
+                                path: row.path,
+                                oid: row.oid,
+                            })
                         })
-                        .collect())
+                        .collect()
                 })
             })
     }
 
     /// Project validated source rows into bounded, durable staging windows.
+    /// The caller must have recovered any pending transaction first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target or any projected row is reserved by
+    /// Gat or Git, or the staging directory and windows cannot be written.
     pub fn stage_selected(
         &self,
         source: &ValidatedLock,
@@ -428,18 +441,35 @@ impl MountJournal {
         target: &GatPath,
         window_size: NonZeroUsize,
     ) -> Result<usize> {
-        let window_size = window_size.get();
+        // Even a selection without files reserves its target. Check the
+        // projected names too, since Git metadata is reserved at any depth.
+        WorktreeClient::reject_infrastructure(target)?;
         self.reset_staged_rows()?;
-        let mut rows = Vec::with_capacity(window_size);
+        self.write_selected_windows(source, selection, target, window_size)
+            .inspect_err(|_| {
+                // A late validation error can leave many windows. No journal
+                // references them until staging has succeeded.
+                let _ = self.remove_staged_rows();
+            })
+    }
+
+    fn write_selected_windows(
+        &self,
+        source: &ValidatedLock,
+        selection: &Selection,
+        target: &GatPath,
+        window_size: NonZeroUsize,
+    ) -> Result<usize> {
+        let window_size = window_size.get();
+        let mut rows = Vec::with_capacity(window_size.min(source.len()));
         let mut windows = 0usize;
         for (relative, oid) in source.relative_entries(selection) {
-            rows.push(StagedRow {
-                path: match relative {
-                    gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
-                    gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
-                },
-                oid,
-            });
+            let path = match relative {
+                gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
+                gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
+            };
+            WorktreeClient::reject_infrastructure(&path)?;
+            rows.push(StagedRow { path, oid });
             if rows.len() == window_size {
                 self.write_staged_window(windows, &rows)?;
                 windows += 1;
@@ -911,6 +941,35 @@ mod tests {
             ["data/file-0", "data/file-1", "data/file-2"]
                 .map(|path| GatPath::from_canonical_string(path.to_string()).unwrap())
         );
+    }
+
+    #[test]
+    fn recovery_rejects_reserved_targets_and_projected_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        let mut transaction = record();
+        for (target, row) in [("gat.lock", None), ("data", Some("data/.git/config"))] {
+            journal.reset_staged_rows().unwrap();
+            transaction.change = MountTxnChange::Add {
+                target: GatPath::parse_canonical(target).unwrap(),
+                row_windows: usize::from(row.is_some()),
+            };
+            if let Some(path) = row {
+                journal
+                    .write_staged_window(
+                        0,
+                        &[StagedRow {
+                            path: GatPath::parse_canonical(path).unwrap(),
+                            oid: Oid::from_bytes([7; 32]),
+                        }],
+                    )
+                    .unwrap();
+            }
+            journal.write(&transaction).unwrap();
+            assert!(matches!(journal.read(), Err(MountJournalError::Path(
+                WorktreePathError::ForbiddenInfrastructurePath { path }
+            )) if path == row.unwrap_or(target)));
+        }
     }
 
     #[test]

@@ -626,6 +626,35 @@ mod tests {
     }
 
     #[test]
+    fn scoped_diff_keeps_additions_when_the_git_shard_has_no_selected_rows() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let old = entry("file-0000344.bin", "content");
+        let new = entry("file-0000388.bin", "content");
+        assert_eq!(
+            LockShardId::for_path(&old.path, levels),
+            LockShardId::for_path(&new.path, levels)
+        );
+        let from = stage_lock(tmp.path(), &Lock { entries: vec![old] }, levels);
+        let layout = layout(tmp.path());
+        let selection = scoped_selection(std::path::Path::new(new.path.as_str()));
+        let after = Lock { entries: vec![new] };
+        gat_io::lock_test_support::write_lock_externally(&layout, &after, levels).unwrap();
+        let current = PinnedDesired::open(&layout).unwrap();
+        let rows =
+            compare_snapshot_with_current(&from, &current, &selection, Unchanged::Drop).unwrap();
+        assert_eq!(
+            rows,
+            [ChangedRow {
+                path: gp("file-0000388.bin"),
+                change: RowChange::Added {
+                    oid: oid("content")
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn scoped_diff_reports_removals_when_every_current_shard_matches() {
         let tmp = crate::test_harness::test_repo();
         let levels = LockShardLevels::new(1).unwrap();
