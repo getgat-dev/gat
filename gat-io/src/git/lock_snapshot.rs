@@ -1120,6 +1120,32 @@ mod ownership_tests {
     }
 
     #[test]
+    fn scoped_layout_changes_report_the_left_error_when_both_locks_are_invalid() {
+        use gat_core::lock::Unchanged;
+
+        let repo = test_repo();
+        let lock = repo.path().join("gat.lock");
+        std::fs::create_dir(&lock).unwrap();
+        std::fs::write(lock.join("00.tsv"), b"\xff").unwrap();
+        commit_all(repo.path(), "invalid sharded lock");
+        std::fs::remove_dir_all(&lock).unwrap();
+        std::fs::write(&lock, "invalid\n").unwrap();
+        commit_all(repo.path(), "invalid flat lock");
+
+        let reader = GitReader::open(&layout(repo.path())).unwrap();
+        let (sharded, flat) = reader
+            .lock_snapshots_at(&"HEAD^".into(), &"HEAD".into())
+            .unwrap();
+        let scope = scoped_selection(Path::new("absent"));
+        for (left, right) in [(&sharded, &flat), (&flat, &sharded)] {
+            let expected = left.read_lock().unwrap_err();
+            let error = left.compare_to(right, &scope, Unchanged::Drop).unwrap_err();
+            assert_eq!(error.label(), left.label);
+            assert_eq!(error.detail(), expected.detail());
+        }
+    }
+
+    #[test]
     fn flat_diffs_accept_only_checkout_bytes_matching_the_requested_revision() {
         use gat_core::lock::{RowChange, Unchanged};
 

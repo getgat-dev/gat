@@ -49,20 +49,31 @@ impl LockSnapshot {
             return Ok(());
         }
 
-        let files = self.selected_files(selection, Some(other))?;
-        let before = merged_entries(files.iter().map(EntryBuffer::entries));
-        if other.shard_levels.is_flat() {
-            // Borrow the last flat input directly. Copying its selected
-            // rows would duplicate every path matched by a broad glob.
-            let after = other.read_lock()?;
-            diff.merge(before, after.ordered_entries(Some(selection)));
-        } else {
-            let after = other.selected_files(selection, None)?;
-            diff.merge(
-                before,
-                merged_entries(after.iter().map(EntryBuffer::entries)),
-            );
-        }
+        let project = |snapshot: &Self| snapshot.selected_files(selection, None);
+        let (before, after) = match (self.shard_levels.is_flat(), other.shard_levels.is_flat()) {
+            (true, true) => {
+                // Borrow the second flat input directly instead of duplicating
+                // every path matched by a broad glob.
+                let before = self.selected_files(selection, Some(other))?;
+                let after = other.read_lock()?;
+                diff.merge(
+                    merged_entries(before.iter().map(EntryBuffer::entries)),
+                    after.ordered_entries(Some(selection)),
+                );
+                return Ok(());
+            }
+            (false, true) => {
+                // Release the flat blob before starting the shard readers.
+                // Keep diagnostics in left-to-right order if both locks fail.
+                let after = project(other);
+                (project(self)?, after?)
+            }
+            (_, false) => (project(self)?, project(other)?),
+        };
+        diff.merge(
+            merged_entries(before.iter().map(EntryBuffer::entries)),
+            merged_entries(after.iter().map(EntryBuffer::entries)),
+        );
         Ok(())
     }
 
@@ -71,13 +82,12 @@ impl LockSnapshot {
     fn selected_files(
         &self,
         selection: &Selection,
-        next: Option<&Self>,
+        next_flat: Option<&Self>,
     ) -> Result<Vec<EntryBuffer>, LockSnapshotError> {
         // Git can reuse a flat buffer when the next blob is read through
         // the same handle. Otherwise release it before the second input.
-        let reuse = next.is_some_and(|next| {
-            !next.is_empty() && next.shard_levels.is_flat() && Rc::ptr_eq(&self.repo, &next.repo)
-        });
+        let reuse =
+            next_flat.is_some_and(|next| !next.is_empty() && Rc::ptr_eq(&self.repo, &next.repo));
         let batches: Vec<Vec<_>> = self.read_shard_batches(
             &self.shards,
             self.comparison_checkout(&self.shards),
