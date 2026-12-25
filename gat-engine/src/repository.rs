@@ -432,10 +432,39 @@ impl Repository {
     ) -> std::result::Result<RepositoryMutationAccess, crate::repository_state::DesiredRevisionError>
     {
         let lock = self.acquire_configuration_lock()?;
+        self.require_desired_revision(expected)?;
+        Ok(RepositoryMutationAccess { _lock: lock })
+    }
+
+    fn require_desired_revision(
+        &self,
+        expected: &crate::repository_state::DesiredRevision,
+    ) -> Result<(), crate::repository_state::DesiredRevisionError> {
         if self.current_desired_revision()? != *expected {
             return Err(crate::repository_state::StaleDesiredRevisionError.into());
         }
-        Ok(RepositoryMutationAccess { _lock: lock })
+        Ok(())
+    }
+
+    /// A coherent read disproves an exact (path, object, stat) tuple across
+    /// revisions. Retire only that tuple, even if a transfer's selection has
+    /// gone stale. Cache repair has no pinned selection to revalidate.
+    pub(crate) fn invalidate_recovery_proofs(
+        &self,
+        rows: &[gat_io::MaterializedRow],
+        selected: Option<&crate::repository_state::DesiredRevision>,
+    ) -> Result<(), crate::SyncError> {
+        if rows.is_empty() && selected.is_none() {
+            return Ok(());
+        }
+        let _lock = self.acquire_configuration_lock()?;
+        if !rows.is_empty() {
+            gat_io::StateStore::open(self.layout())?.invalidate_proofs(rows)?;
+        }
+        if let Some(expected) = selected {
+            self.require_desired_revision(expected)?;
+        }
+        Ok(())
     }
 
     /// This repo's physical layout, for delegating path/discovery logic to
@@ -448,6 +477,12 @@ impl Repository {
     #[must_use]
     pub const fn pathspec_base(&self) -> &gat_core::pathspec::PathspecBase {
         &self.pathspec_base
+    }
+
+    /// Every command looking for local object bytes shares the invocation's
+    /// cancellation token, including commands that never open a remote.
+    pub(crate) fn recovery_source(&self) -> gat_io::WorktreeSource {
+        self.cancellation.recovery_source(self.worktree_client())
     }
 
     pub(crate) fn worktree_client(&self) -> gat_io::WorktreeClient<'_> {

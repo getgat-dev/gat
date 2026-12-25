@@ -257,7 +257,9 @@ mod tests {
             assert!(crate::StateStore::open_if_exists(&clone).unwrap().is_some());
             assert!(matches!(
                 crate::inspect_database(&clone).unwrap(),
-                crate::StateDatabaseHealth::Healthy
+                crate::StateDatabaseHealth::Healthy {
+                    validation_required: false
+                }
             ));
             assert!(matches!(
                 cache.maintenance().inspect_database().unwrap(),

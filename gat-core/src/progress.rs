@@ -23,6 +23,8 @@
 //!   restricted, cloneable capability that can update counters/activity
 //!   but cannot begin another task, finish the task, change its total,
 //!   allocate rows, or touch renderer state.
+//! - **A command has one user-facing item counter.** Supporting phases
+//!   can report their activity without resetting the count or mixing units.
 //! - **Progress follows the user's logical operation, not the
 //!   implementation strategy.** Streaming windows, Rayon workers,
 //!   remote-executor jobs, chunks, pages, and batches must not create
@@ -54,14 +56,14 @@ pub enum ProgressOperation {
     /// Loading or refreshing tracked/materialized state (`gat.lock`,
     /// the materialized-state database, or both).
     LoadingState,
-    /// Discovering candidate files or preparing a large file batch.
-    DiscoveringFiles,
+    /// Preparing files for add. Each reused or ingested file counts once.
+    Adding,
     /// Resolving a user-selected set of objects/history.
     ResolvingSelection,
-    /// Hashing files (e.g. `gat add` on a directory).
-    Hashing,
     /// Downloading missing objects from a remote (e.g. `gat fetch`).
     Fetching,
+    /// Ensuring selected objects are available, then reconciling working files.
+    Pulling,
     /// Publishing objects to a remote (e.g. `gat push`): checking remote
     /// presence and uploading are both represented as activity on this
     /// one logical task, never as separate task lifecycles.
@@ -91,10 +93,6 @@ pub enum ProgressOperation {
     /// user-visible (it can be slow on a large history) and distinct
     /// from the sweep itself.
     ComputingReachability,
-    /// Enumerating a remote's existing objects before a remote `gat gc`
-    /// sweep -- the pass that naturally discovers the sweep's exact
-    /// object count.
-    ListingRemoteObjects,
     /// `gat system inspect`: resolved-domain-level inspection sweep.
     SystemInspect,
     /// `gat system repair`: resolved-domain-level repair sweep.
@@ -146,12 +144,8 @@ pub enum ProgressActivity {
     DeletingRemoteObjects,
     /// Publishing updated desired state.
     PublishingDesiredState,
-    /// Recording newly materialized state.
-    RecordingMaterializedState,
     /// Reconciling Gat's block in `.gitignore`.
     ReconcilingGitIgnore,
-    /// Checking whether a candidate can reuse an existing OID.
-    CheckingReuseStatus,
     /// Walking a directory to discover candidate files.
     WalkingDirectory,
     /// Expanding a glob pattern to discover candidate files.
@@ -160,6 +154,10 @@ pub enum ProgressActivity {
     ResolvingDeltas,
     /// Writing a clone's files to its worktree.
     CheckingOutFiles,
+    /// Downloading objects still missing during reconciliation.
+    FetchingObjects,
+    /// Replacing corrupt objects during reconciliation.
+    RepairingObjects,
     /// Connecting to a remote before checking/transferring anything.
     Connecting,
     /// Resolving a user-selected set of objects/history before
@@ -308,6 +306,14 @@ pub trait ActivityBackend: Send + Sync {
     fn finish(&self);
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Updates {
+    #[default]
+    All,
+    Activities,
+    Counts,
+}
+
 /// A cheap, cloneable capability for worker/window/chunk code: item
 /// increments and activity-message updates only. Cannot begin/finish a
 /// task, change its total, allocate rows, or otherwise touch renderer
@@ -316,9 +322,35 @@ pub trait ActivityBackend: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ProgressHandle {
     backend: Option<std::sync::Arc<dyn ActivityBackend>>,
+    updates: Updates,
 }
 
 impl ProgressHandle {
+    /// Forward activity changes for a supporting step without counting its
+    /// items again or mixing its units into the owning task's counter.
+    #[must_use]
+    pub fn activities_only(&self) -> Self {
+        self.restrict(Updates::Activities)
+    }
+
+    /// Accept item completions while the parent supplies the activity.
+    /// For example, a sync download contributes files to "fetching missing
+    /// objects" without the downloader replacing that label.
+    #[must_use]
+    pub fn counts_only(&self) -> Self {
+        self.restrict(Updates::Counts)
+    }
+
+    fn restrict(&self, updates: Updates) -> Self {
+        if self.updates != Updates::All && self.updates != updates {
+            return Self::default();
+        }
+        Self {
+            backend: self.backend.clone(),
+            updates,
+        }
+    }
+
     /// Whether reporting work is needed for this task.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
@@ -332,7 +364,10 @@ impl ProgressHandle {
     /// update only, never a direct terminal redraw, so workers report each
     /// item directly instead of batching.
     pub fn inc(&self, delta: u64) {
-        if let Some(backend) = &self.backend {
+        if delta != 0
+            && self.updates != Updates::Activities
+            && let Some(backend) = &self.backend
+        {
             backend.inc(delta);
         }
     }
@@ -342,7 +377,9 @@ impl ProgressHandle {
     /// accepted -- never an arbitrary string -- so wording stays owned
     /// entirely by the renderer.
     pub fn set_activity(&self, activity: ProgressActivity) {
-        if let Some(backend) = &self.backend {
+        if self.updates != Updates::Counts
+            && let Some(backend) = &self.backend
+        {
             backend.set_activity(&activity);
         }
     }
@@ -374,6 +411,7 @@ impl ProgressTask {
         Self {
             handle: ProgressHandle {
                 backend: Some(backend),
+                updates: Updates::All,
             },
             finished: AtomicBool::new(false),
         }
@@ -514,12 +552,46 @@ mod tests {
     }
 
     #[test]
+    fn supporting_work_only_updates_the_owning_tasks_activity() {
+        let backend = Arc::new(CountingBackend::default());
+        let task = ProgressTask::from_backend(backend.clone());
+        let files = task.handle();
+        let objects = files.activities_only();
+        files.inc(1);
+        objects.set_activity(ProgressActivity::FetchingObjects);
+        objects.inc(30);
+        files.inc(1);
+        assert_eq!(backend.increments.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *backend.activities.lock().unwrap(),
+            [ProgressActivity::FetchingObjects]
+        );
+    }
+
+    #[test]
+    fn item_completions_keep_the_parent_activity_and_cannot_restore_suppressed_counts() {
+        let backend = Arc::new(CountingBackend::default());
+        let task = ProgressTask::from_backend(backend.clone());
+        task.set_activity(ProgressActivity::FetchingObjects);
+        let counts = task.handle().counts_only();
+        counts.set_activity(ProgressActivity::Working);
+        counts.inc(3);
+        assert!(!counts.activities_only().is_enabled());
+        assert!(!task.handle().activities_only().counts_only().is_enabled());
+        assert_eq!(backend.increments.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *backend.activities.lock().unwrap(),
+            [ProgressActivity::FetchingObjects]
+        );
+    }
+
+    #[test]
     fn progress_task_finish_is_idempotent() {
         let backend = Arc::new(CountingBackend::default());
         let progress = CountingProgress {
             backend: Arc::clone(&backend),
         };
-        let task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Hashing));
+        let task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Adding));
         task.finish();
         task.finish(); // must not panic or double-fire finish semantics
         drop(task); // Drop after an explicit finish must also be a no-op
@@ -533,7 +605,7 @@ mod tests {
             backend: Arc::clone(&backend),
         };
         {
-            let _task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Hashing));
+            let _task = progress.begin(ProgressSpec::indeterminate(ProgressOperation::Adding));
             assert_eq!(backend.finishes.load(Ordering::SeqCst), 0);
         }
         assert_eq!(backend.finishes.load(Ordering::SeqCst), 1);
@@ -542,16 +614,16 @@ mod tests {
     #[test]
     fn noop_reporter_preserves_full_api_surface_without_panicking() {
         let task = NoopProgress.begin(ProgressSpec::items(
-            ProgressOperation::Hashing,
+            ProgressOperation::Adding,
             ProgressUnit::Files,
             Some(3),
         ));
         assert!(!task.handle().is_enabled());
         task.inc(1);
-        task.set_activity(ProgressActivity::CheckingReuseStatus);
+        task.set_activity(ProgressActivity::WalkingDirectory);
         let handle = task.handle();
         handle.inc(1);
-        handle.set_activity(ProgressActivity::CheckingReuseStatus);
+        handle.set_activity(ProgressActivity::WalkingDirectory);
         task.finish();
         NoopProgress.finish_all();
     }
@@ -563,7 +635,7 @@ mod tests {
             backend: Arc::clone(&backend),
         };
         let task = progress.begin(ProgressSpec::items(
-            ProgressOperation::Hashing,
+            ProgressOperation::Adding,
             ProgressUnit::Files,
             Some(3),
         ));

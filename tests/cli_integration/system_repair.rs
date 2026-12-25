@@ -236,6 +236,71 @@ fn system_repair_cache_rebuilds_a_corrupt_metadata_database() {
 }
 
 #[test]
+fn repair_cache_uses_the_lock_and_any_matching_copy_without_adopting_edits() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    for (name, bytes) in [("a.bin", "shared"), ("b.bin", "shared"), ("c.bin", "other")] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    assert_ok(&gat(dir, &["add", "*.bin"]), "gat add");
+    let layout = gat_io::RepositoryLayout::at(dir.to_owned());
+    let cache = layout.resolve_cache_root(None);
+    let before = gat_io::LockStore::load_repository(&layout).unwrap();
+    std::fs::remove_file(dir.join("a.bin")).unwrap();
+    std::fs::write(dir.join("c.bin"), b"local").unwrap();
+    std::fs::remove_dir_all(dir.join(".gat")).unwrap();
+
+    let repair = gat(dir, &["system", "repair", "cache", "-o"]);
+    assert_ok(&repair, "gat system repair cache");
+    let report = stdout(&repair);
+    assert!(
+        report.contains("recovered 1 object from working files"),
+        "{report}"
+    );
+    assert!(report.contains("1 missing"), "{report}");
+    assert!(report.contains("gat fetch"), "{report}");
+    assert_eq!(gat_io::LockStore::load_repository(&layout).unwrap(), before);
+    assert!(!dir.join("a.bin").exists());
+    assert_eq!(std::fs::read(dir.join("c.bin")).unwrap(), b"local");
+    for entry in &before.entries {
+        let object = cache.object_path_for_test(&entry.oid);
+        if entry.path.as_str() == "c.bin" {
+            assert!(!object.exists());
+        } else {
+            assert_eq!(std::fs::read(object).unwrap(), b"shared");
+        }
+    }
+}
+
+#[test]
+fn failed_cache_repair_reports_metadata_and_objects_already_restored() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    assert_ok(&gat(dir, &["add", "*.bin"]), "gat add");
+    let layout = gat_io::RepositoryLayout::at(dir.to_owned());
+    let cache = layout.resolve_cache_root(None);
+    let lock = gat_io::LockStore::load_repository(&layout).unwrap();
+    let object = |index: usize| cache.object_path_for_test(&lock.entries[index].oid);
+    std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+    std::fs::create_dir_all(object(1)).unwrap();
+
+    let result = gat(dir, &["system", "repair", "cache"]);
+    let text = stderr(&result);
+    assert_eq!(result.status.code(), Some(1), "{text}");
+    assert!(text.contains("Cache metadata was rebuilt."), "{text}");
+    assert!(
+        text.contains("Recovered 1 cache object from working files."),
+        "{text}"
+    );
+    assert!(dir.join(".gat/objects/cache.sqlite3").is_file());
+    assert_eq!(std::fs::read(object(0)).unwrap(), b"a.bin");
+    assert!(object(1).is_dir());
+}
+
+#[test]
 fn system_repair_cache_leaves_healthy_metadata_untouched() {
     let tmp = init_repo();
     let dir = tmp.path();

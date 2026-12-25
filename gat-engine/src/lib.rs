@@ -233,10 +233,10 @@ pub use repository_mutation::{
 pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
-    DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, PresenceCheck, PublishError,
-    PublishObject, PublishStatus, Publisher, ReceiveCacheFailureKind, ReceiveError, ReceiveObject,
-    ReceiveRemoteFailureKind, RemotePresenceError, RemotePresenceObligation, RepairObject,
-    RepairResult, Routing, SelectedObject, TransferCacheSource, TransferRoute,
+    CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
+    PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
+    ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
+    SelectedObject, TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
     visit_current_state_objects, visit_history_objects,
 };
@@ -244,15 +244,15 @@ pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
-    SyncOutcome, Validation, WorktreePathFailureKind as SyncWorktreePathFailureKind,
-    sync_from_snapshot, sync_unresolved,
+    SyncOutcome, SyncPass, SyncTransfers, Validation,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot,
 };
 pub use worktree::{
     DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,
     RemoveError as WorktreeRemoveError, RestoreMoveDestinationError,
     RollbackError as WorktreeRollbackError, WorktreePathError, inspect_move_destination,
-    inspect_read_path, move_path as move_worktree_path, reject_infrastructure_path,
-    remove_and_prune, validate_mutation_path, validate_mutation_paths,
+    move_path as move_worktree_path, reject_infrastructure_path, remove_and_prune,
+    validate_mutation_path, validate_mutation_paths,
 };
 
 /// Initializes the remote backends once during process bootstrap.

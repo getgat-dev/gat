@@ -106,7 +106,7 @@ fn state_maintenance_derives_database_and_sidecar_paths_from_the_layout() {
     rebuild_atomically(&layout).unwrap();
     assert!(matches!(
         inspect_database(&layout).unwrap(),
-        StateDatabaseHealth::Healthy
+        StateDatabaseHealth::Healthy { .. }
     ));
 }
 

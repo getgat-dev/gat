@@ -132,11 +132,13 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
                 " to change the fallback order. The `copy` mode works on most filesystems.",
             ),
         ])),
+        CacheFailureKind::StorageExhausted => diagnostic.with_hint(
+            super::problem::cache_write_hint(gat_engine::FilesystemFailureKind::StorageExhausted),
+        ),
         CacheFailureKind::PermissionDenied
         | CacheFailureKind::ObjectMissing
         | CacheFailureKind::StateUnavailable
         | CacheFailureKind::StateIncompatible
-        | CacheFailureKind::StorageExhausted
         | CacheFailureKind::Unavailable => diagnostic,
     }
 }

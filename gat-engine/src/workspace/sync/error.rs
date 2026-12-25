@@ -14,7 +14,7 @@ pub type Result<T> = std::result::Result<T, SyncError>;
 
 use crate::gitignore::{GitIgnoreError, GitIgnoreFailureKind};
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
-use crate::repository_access::{classify_atomic_filesystem, classify_io, classify_state};
+use crate::repository_access::{classify_cache_filesystem, classify_io, classify_state};
 
 /// Semantic local-cache failure classes needed by root diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,26 +203,10 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
     use gat_io::CacheProofErrorKind;
 
     match source {
-        CacheError::DirectoryUnavailable { source, .. }
-        | CacheError::TempFileUnavailable { source, .. }
-        | CacheError::EntryUnwritable { source, .. } => match classify_io(source) {
-            FilesystemFailureKind::PermissionDenied => CacheFailureKind::PermissionDenied,
-            FilesystemFailureKind::StorageExhausted => CacheFailureKind::StorageExhausted,
-            FilesystemFailureKind::Unavailable => CacheFailureKind::Unavailable,
-        },
-        CacheError::PathUnreadable { source, .. } | CacheError::SourceUnreadable { source } => {
-            if source.kind() == std::io::ErrorKind::PermissionDenied {
-                CacheFailureKind::PermissionDenied
-            } else {
-                CacheFailureKind::Unavailable
-            }
-        }
-        CacheError::EntryUnreadable { source, .. } => {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                CacheFailureKind::ObjectMissing
-            } else {
-                CacheFailureKind::Unavailable
-            }
+        CacheError::EntryUnreadable { source, .. }
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            CacheFailureKind::ObjectMissing
         }
         CacheError::MaterializationFailed { attempts, .. } => {
             CacheFailureKind::Materialization(attempts.iter().map(|(mode, _)| *mode).collect())
@@ -232,7 +216,7 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
             CacheProofErrorKind::Incompatible => CacheFailureKind::StateIncompatible,
             CacheProofErrorKind::Corrupt => CacheFailureKind::StateCorrupt,
         },
-        CacheError::Atomic(source) => match classify_atomic_filesystem(source) {
+        _ => match classify_cache_filesystem(source) {
             FilesystemFailureKind::PermissionDenied => CacheFailureKind::PermissionDenied,
             FilesystemFailureKind::StorageExhausted => CacheFailureKind::StorageExhausted,
             FilesystemFailureKind::Unavailable => CacheFailureKind::Unavailable,
@@ -273,10 +257,14 @@ const fn classify_file_state(source: &FileStateError) -> FileStateFailureKind {
 
 fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
     match source {
+        WorktreeMutationError::Cancelled => {
+            SyncErrorKind::MutationAuthority(MutationAuthorityFailureKind::Cancelled)
+        }
         WorktreeMutationError::Path(source) => {
             let (kind, path) = classify_worktree_path(source);
             SyncErrorKind::WorktreePath { kind, path }
         }
+        WorktreeMutationError::State(source) => SyncErrorKind::State(classify_state(source)),
         WorktreeMutationError::Cache(source) => SyncErrorKind::Cache(classify_cache(source)),
         WorktreeMutationError::FileState(source) => {
             SyncErrorKind::FileState(classify_file_state(source))

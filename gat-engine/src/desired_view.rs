@@ -30,6 +30,36 @@ impl<'a> DesiredView<'a> {
         Self { store }
     }
 
+    pub(crate) fn earlier_copies(self, selection: &'a Selection) -> gat_io::EarlierCopies<'a> {
+        gat_io::EarlierCopies::new(self.store, selection)
+    }
+
+    pub(crate) fn recovery_sources(
+        self,
+        worktree: gat_io::WorktreeSource,
+        selection: &'a Selection,
+        eligible: impl FnMut(&gat_core::lexical_path::GatPath) -> bool + 'a,
+    ) -> gat_io::RecoverySources<'a> {
+        gat_io::RecoverySources::from_store(worktree, self.store, selection, eligible)
+    }
+
+    /// A rebuilt ledger requires the same validation here and at checkout.
+    pub(crate) fn checkout_sources(
+        self,
+        worktree: gat_io::WorktreeSource,
+        selection: &'a Selection,
+        policy: crate::ReconciliationPolicy,
+    ) -> gat_io::RecoverySources<'a> {
+        let sources = self.recovery_sources(worktree, selection, |_| true);
+        match policy
+            .for_ledger(self.store.validation_required())
+            .validation()
+        {
+            crate::Validation::Validate => sources.for_validation(),
+            crate::Validation::TrustState => sources,
+        }
+    }
+
     /// Streams semantic desired entries matching `selection` into `visit`
     /// in path order without exposing the state store's query or cursor
     /// row types.

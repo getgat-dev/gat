@@ -1,9 +1,6 @@
-//! SQLite-backed persistence for materialized state and reconciliation
-//! (`.gat/state/state.sqlite3`). `StateStore` is the only thing in
-//! the crate that knows SQL; every other module still deals in
-//! [`Entry`]/[`Lock`], the same semantic model `gat.lock` uses -- this
-//! module only changes how that data is stored and mutated, never what it
-//! means.
+//! Repository state and candidate discovery in `.gat/state/state.sqlite3`.
+//! [`StateStore`] owns the schema and queries. Its readers pin a desired
+//! generation so a path walk and any object lookups see the same lock.
 //!
 //! ## Derived data, never authoritative
 //!
@@ -23,45 +20,37 @@
 //!
 //! ## Schema and versioning
 //!
-//! ```sql
-//! CREATE TABLE state (
-//!     path              TEXT PRIMARY KEY,
+//! Each row contains the desired and last materialized identities for
+//! one path. `target_oid` holds the desired OID. `stored_oid` holds the
+//! previous 32-byte OID, an empty blob when the two identities agree,
+//! or NULL for an unmaterialized path. The virtual `desired_oid` and
+//! `materialized_oid` columns expose full identities to readers.
+//! Changing or retiring a desired OID must preserve the previous identity.
+//! `dirty` is generated from the two logical identities using SQLite's
+//! null-safe `IS NOT`. Removing the last half prunes the row.
 //!
-//!     desired_oid       BLOB,
-//!     desired_shard_id  TEXT,
-//!
-//!     materialized_oid   BLOB,
-//!     materialized_proof BLOB,
-//!
-//!     dirty INTEGER GENERATED ALWAYS AS (
-//!         CASE
-//!           WHEN desired_oid IS NULL AND materialized_oid IS NULL THEN 0
-//!           WHEN desired_oid IS NULL OR materialized_oid IS NULL THEN 1
-//!           WHEN desired_oid != materialized_oid THEN 1
-//!           ELSE 0
-//!         END
-//!     ) STORED
-//! ) WITHOUT ROWID;
-//! ```
-//!
-//! One row per path, not three independently synchronized tables: a
-//! path's desired half (mirrored from `gat.lock` by
-//! [`StateStore::refresh_desired_state`]) and materialized half (the
-//! ownership ledger `gat add`/`mv`/`rm --cached`/sync all write through)
-//! live in the same row, and `dirty` is a `GENERATED ALWAYS ... STORED`
-//! column recomputed by `SQLite` itself whenever either half changes.
-//! There is no separate `dirty` table that anything could forget to
-//! update or have to rebuild from scratch -- `SELECT ... WHERE dirty = 1`
-//! (backed by the partial index below) is correct by construction, not by
-//! a periodic full re-derivation. A row whose desired and materialized
-//! halves are *both* `NULL` carries no information and is deleted rather
-//! than kept around as a permanent tombstone.
+//! The first writable open upgrades version 1 or 2 in a single transaction.
+//! Read-only opens keep using the original logical path columns. Only
+//! version 2 and later have reconciliation records for the root `.gitignore`.
 //!
 //! ```sql
 //! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
-//! CREATE INDEX state_by_desired_shard ON state(desired_shard_id);
+//! CREATE INDEX state_by_desired_shard ON state(desired_shard_id)
+//!     WHERE desired_shard_id <> 'gat.lock' OR desired_shard_id IS NULL;
 //! CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
+//! CREATE INDEX state_by_oid_prefix ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;
 //! ```
+//!
+//! The shard index keeps retired paths under the null key even for flat
+//! locks. A clean flat lock contributes no keys. The dirty index also
+//! covers additions and replacements, which can vastly outnumber removals.
+//! Dense walks use the primary table in path order. A bounded probe of
+//! retired paths selects the active-path index for sparse walks.
+//!
+//! The six-byte prefix narrows an object lookup. Every query compares
+//! the complete desired OID and filters paths by selection before offering
+//! recovery candidates. A candidate still needs a verified content read
+//! before it can populate the cache.
 //!
 //! `WITHOUT ROWID` avoids maintaining a second, redundant B-tree purely to
 //! alias `path`, which is already the natural, unique key every lookup
@@ -99,22 +88,24 @@ use crate::lock::LockShardId;
 #[cfg(test)]
 use crate::lock::LockShardLevels;
 use crate::repository_layout::RepositoryLayout;
-use crate::sql::{sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders};
+use crate::sql::{
+    for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
+};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
+use std::cell::RefCell;
 use std::path::Path;
 
-// A single OR predicate makes SQLite sort the entire scope before yielding
-// its first row. The exact key and descendant interval are disjoint, so
-// UNION ALL can merge two ordered index searches without a temporary tree.
-macro_rules! ordered_scope_sql {
-    ($select:literal $(, $tail:literal)?) => {
-        concat!(
-            $select, " AND path = ?1 UNION ALL ",
-            $select, " AND path >= ?2 AND path < ?3 ORDER BY path"
-            $(, $tail)?
+// Keep both constraints indexable when the range has an upper bound.
+macro_rules! ordered_range_sql {
+    ($columns:literal $(, $predicate:literal)?) => {
+        (
+            concat!("SELECT ",$columns," FROM state WHERE path >= ?1",
+                    $(" AND ", $predicate,)? " ORDER BY path"),
+            concat!("SELECT ",$columns," FROM state WHERE path >= ?1 AND path < ?2",
+                    $(" AND ", $predicate,)? " ORDER BY path"),
         )
     };
 }
@@ -126,8 +117,11 @@ mod materialized;
 mod movement;
 mod query;
 mod reconciliation;
+mod recovery;
 mod repository;
 mod schema;
+mod spelling;
+pub use self::spelling::CheckoutSpellings;
 
 pub use self::desired::DesiredRemoval;
 use self::error::{Result, StateResultExt};
@@ -141,16 +135,18 @@ pub use self::maintenance::{
     create_stale_sidecar_for_test, current_schema_version_for_test, repair_temp_count_for_test,
     reset_database_for_test, set_schema_version_for_test,
 };
-use self::schema::{SCHEMA_VERSION, check_schema_version, configure, schema_version};
+use self::schema::{Schema, configure};
 
-pub(crate) use self::query::CandidateBound;
 #[cfg(any(test, feature = "test-support"))]
 pub use self::query::test_support;
-pub use self::query::{DesiredQuery, DesiredWalk};
+pub(crate) use self::query::{CandidateBound, CopyQuery};
+pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]
-use self::reconciliation::{ChangedShard, ShardIdentity};
+use self::reconciliation::{ChangedShard, RefreshScope, ShardIdentity};
 pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
+use self::recovery::RecoveryCheckpoint;
+pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
@@ -278,11 +274,15 @@ const BUSY_TIMEOUT_MS: u32 = 10_000;
 #[derive(Debug)]
 pub struct StateStore {
     conn: Connection,
+    schema: Schema,
     /// `reconciliation_meta.validation_required`, loaded once when this
     /// store is opened and kept in sync by [`Self::set_validation_required`]
     /// so the normal sync path consults an in-memory value instead of
     /// querying on every sync.
     validation_required: bool,
+    // The ordered planner borrows the store for its entire walk. Only the
+    // owner of the mutation lock advances this checkpoint, between reads.
+    pending_recovery: RefCell<PendingRecovery>,
 }
 
 /// One already-succeeded filesystem mutation pending persistence via
@@ -297,11 +297,28 @@ pub struct StateMutation(StateMutationKind);
 #[derive(Clone)]
 enum StateMutationKind {
     Upsert(MaterializedRow),
-    RefreshStat { path: GatPath, proof: StatProof },
+    RefreshStat {
+        path: GatPath,
+        proof: StatProof,
+    },
     RemoveExact(GatPath),
+    Rename {
+        old: GatPath,
+        new: GatPath,
+        spelling_applied: bool,
+    },
 }
 
 impl StateMutation {
+    /// Only a new materialization claims the physical entry at a path.
+    #[must_use]
+    pub const fn claimed_path(&self) -> Option<&GatPath> {
+        match &self.0 {
+            StateMutationKind::Upsert(row) => Some(row.path()),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn upsert(row: MaterializedRow) -> Self {
         Self(StateMutationKind::Upsert(row))
     }
@@ -314,6 +331,25 @@ impl StateMutation {
     pub const fn remove_exact(path: GatPath) -> Self {
         Self(StateMutationKind::RemoveExact(path))
     }
+
+    /// Transfer the last managed identity to another spelling of the same
+    /// file. Only validation at the destination can certify its current stat.
+    #[must_use]
+    pub(crate) const fn transfer_ownership(old: GatPath, new: GatPath) -> Self {
+        Self(StateMutationKind::Rename {
+            old,
+            new,
+            spelling_applied: false,
+        })
+    }
+
+    pub(crate) const fn renamed(old: GatPath, new: GatPath) -> Self {
+        Self(StateMutationKind::Rename {
+            old,
+            new,
+            spelling_applied: true,
+        })
+    }
 }
 
 impl std::fmt::Debug for StateMutation {
@@ -322,6 +358,7 @@ impl std::fmt::Debug for StateMutation {
             StateMutationKind::Upsert(_) => "upsert",
             StateMutationKind::RefreshStat { .. } => "refresh-stat",
             StateMutationKind::RemoveExact(_) => "remove-exact",
+            StateMutationKind::Rename { .. } => "rename",
         };
         formatter
             .debug_struct("StateMutation")
@@ -495,10 +532,10 @@ fn optional_blob_column<'row>(
     row: &'row rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<Option<&'row [u8]>> {
-    match row.get_ref(index)? {
-        rusqlite::types::ValueRef::Null => Ok(None),
-        _ => blob_column(row, index).map(Some),
-    }
+    let value = row.get_ref(index)?;
+    value
+        .as_blob_or_null()
+        .map_err(|_| invalid_column_type(row, index, value.data_type()))
 }
 
 fn decode_materialized_row(row: &rusqlite::Row<'_>) -> Result<MaterializedRow> {
@@ -537,7 +574,7 @@ fn load_materialized_rows<P: rusqlite::Params>(
     params: P,
 ) -> Result<Vec<MaterializedRow>> {
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .state_context("preparing materialized-state load query")?;
     let mut rows = stmt
         .query(params)
@@ -550,24 +587,6 @@ fn load_materialized_rows<P: rusqlite::Params>(
         entries.push(decode_materialized_row(row)?);
     }
     Ok(entries)
-}
-
-/// A `path`-ordered cursor over materialized-state rows, produced by
-/// [`StateStore::with_rows_in_scope`]. Borrows the
-/// `rusqlite::Statement`/`Rows` that back it, so it (and any closure
-/// holding it) cannot outlive the call that created it -- the planner
-/// consumes rows one at a time through [`Self::next`] instead of requiring
-/// a fully materialized `Vec<MaterializedRow>` up front.
-pub struct MaterializedRows<'a> {
-    rows: rusqlite::Rows<'a>,
-}
-
-/// A `path`-ordered cursor over exactly the desired-state `path` column,
-/// behind [`StateStore::walk_desired_paths`]. Unlike
-/// [`StateStore::load_desired_as_lock`], it never decodes a `desired_oid`
-/// into an [`Entry`] only to throw the oid away.
-struct DesiredPaths<'a> {
-    rows: rusqlite::Rows<'a>,
 }
 
 /// One decoded desired-state row: a canonical path and a native [`Oid`].
@@ -592,25 +611,6 @@ impl DesiredRow {
     }
 }
 
-impl DesiredPaths<'_> {
-    /// The next desired path in lexical order, or `None` once exhausted.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<GatPath>> {
-        match self
-            .rows
-            .next()
-            .state_context("reading desired-state row")?
-        {
-            None => Ok(None),
-            Some(row) => {
-                let raw: String = row.get(0).state_context("reading desired-state row")?;
-                let path = decode_path(raw, "desired-state row")?;
-                Ok(Some(path))
-            }
-        }
-    }
-}
-
 /// One explicit desired-state write transaction, used by sharded `gat rm` and
 /// `gat mv` to keep `SQLite`'s desired mirror and the touched on-disk shard files
 /// in lockstep: mutate/query the desired rows, publish exactly the touched
@@ -618,25 +618,6 @@ impl DesiredPaths<'_> {
 /// only if the filesystem publish succeeded.
 pub(crate) struct DesiredStateWrite<'a> {
     tx: rusqlite::Transaction<'a>,
-}
-
-impl MaterializedRows<'_> {
-    /// Decode and return the next row in `path` order, or `None` once the
-    /// cursor is exhausted. A malformed stored row (bad OID length/size)
-    /// fails loudly with the same context [`decode_row_raw`] always gives,
-    /// exactly as it would if every row had first been collected into a
-    /// `Vec`.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<MaterializedRow>> {
-        match self
-            .rows
-            .next()
-            .state_context("reading materialized-state row")?
-        {
-            None => Ok(None),
-            Some(row) => decode_materialized_row(row).map(Some),
-        }
-    }
 }
 
 /// The half-open byte range `[path/, path0)` that contains exactly
@@ -708,17 +689,9 @@ impl StateStore {
                 }
             })?;
         }
-        let conn = Connection::open(db_path).map_err(|source| StateStoreError::OpenFailed {
-            path: db_path.to_path_buf(),
-            source: StateSqlError::from_sqlite(source),
-        })?;
-        configure(&conn)?;
-        check_schema_version(&conn, db_path)?;
-        let validation_required = read_validation_required(&conn)?;
-        Ok(Self {
-            conn,
-            validation_required,
-        })
+        let mut conn = Self::connect(db_path, OpenFlags::default())?;
+        schema::ensure_current(&mut conn, db_path)?;
+        Self::from_connection(conn, Schema::Current)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -769,8 +742,18 @@ impl StateStore {
         Ok(())
     }
 
+    /// Keep a paged read on one generation, sharing an existing transaction
+    /// when the caller already pinned the operation's desired snapshot.
+    fn read_snapshot(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
+        self.conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()
+            .state_context("beginning a checkout snapshot")
+    }
+
     /// Open the materialized-state database for `repo` if it already
-    /// exists on disk *and* has current, readable state, returning `None`
+    /// exists on disk *and* has readable state, returning `None`
     /// rather than creating it (see [`Self::open`]) when it doesn't. For
     /// strictly read-only callers such as `gat sync --dry-run`:
     /// a repo that has never been synced yet -- or whose `.gat/state`
@@ -787,8 +770,47 @@ impl StateStore {
     /// is first protected by its self-ignore file because even read-only
     /// connections can create WAL coordination files.
     pub fn open_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    /// Cache repair can work without a ledger, including a database that
+    /// SQLite identifies as corrupt. If the ledger is healthy, check that
+    /// we can retire disproved shortcuts before reading any working files.
+    /// Never hold a write transaction across hashing or cache publication.
+    pub fn open_for_cache_repair(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        let opened = Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_WRITE);
+        match opened {
+            Err(
+                StateStoreError::OpenFailed { source, .. }
+                | StateStoreError::QueryFailed { source, .. },
+            ) if source.kind() == StateSqlErrorKind::Corrupt => Ok(None),
+            Ok(Some(store)) => {
+                store.check_writable()?;
+                Ok(Some(store))
+            }
+            other => other,
+        }
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        // SQLite can silently fall back to a read-only connection and
+        // even allow BEGIN IMMEDIATE in WAL mode. A zero-row write checks
+        // the actual operation and releases the writer immediately.
+        self.conn
+            .execute("UPDATE state SET materialized_proof = NULL WHERE 0", [])
+            .map(|_| ())
+            .state_context("checking write access to materialized state")
+    }
+
+    fn open_existing(repo: &RepositoryLayout, flags: OpenFlags) -> Result<Option<Self>> {
         let db_path = repo.materialized_db_path();
-        if !db_path.is_file() {
+        if !db_path
+            .try_exists()
+            .map_err(|source| StateStoreError::DirectoryUnavailable {
+                path: db_path.clone(),
+                source,
+            })?
+        {
             return Ok(None);
         }
         // Read-only SQLite connections can create WAL coordination files.
@@ -799,28 +821,44 @@ impl StateStore {
                 path: error.path,
                 source: error.source,
             })?;
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|source| StateStoreError::OpenFailed {
-                path: db_path.clone(),
+        let mut conn = Self::connect(&db_path, flags)?;
+        let Some(schema) = schema::open_existing(&mut conn, &db_path, flags)? else {
+            return Ok(None);
+        };
+        Self::from_connection(conn, schema).map(Some)
+    }
+
+    fn connect(db_path: &Path, flags: OpenFlags) -> Result<Connection> {
+        let conn = Connection::open_with_flags(db_path, flags).map_err(|source| {
+            StateStoreError::OpenFailed {
+                path: db_path.to_path_buf(),
                 source: StateSqlError::from_sqlite(source),
-            })?;
-        configure(&conn)?;
-        match schema_version(&conn)? {
-            0 => return Ok(None),
-            SCHEMA_VERSION => {}
-            found => {
-                return Err(StateStoreError::UnsupportedSchemaVersion {
-                    path: db_path,
-                    found,
-                    expected: SCHEMA_VERSION,
-                });
             }
+        })?;
+        // Check before configuring WAL. A read-only fallback can otherwise
+        // create read-only sidecars that outlive the access problem.
+        if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
+            && conn
+                .is_readonly(rusqlite::MAIN_DB)
+                .state_context("checking state access mode")?
+        {
+            return Err(StateStoreError::DirectoryUnavailable {
+                path: db_path.to_path_buf(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            });
         }
-        let validation_required = read_validation_required(&conn)?;
-        Ok(Some(Self {
+        configure(&conn)?;
+        Ok(conn)
+    }
+
+    fn from_connection(conn: Connection, schema: Schema) -> Result<Self> {
+        let checkpoint = RecoveryCheckpoint::load(&conn, schema)?;
+        Ok(Self {
             conn,
-            validation_required,
-        }))
+            schema,
+            validation_required: checkpoint.validation_required,
+            pending_recovery: RefCell::new(checkpoint.pending),
+        })
     }
 
     /// Whether `gat system repair state` destructively rebuilt this
@@ -872,17 +910,12 @@ impl StateStore {
     }
 }
 
-/// Read `reconciliation_meta.validation_required` from the single metadata
-/// row schema initialization inserts.
-fn read_validation_required(conn: &Connection) -> Result<bool> {
-    let value: i64 = conn
-        .query_row(
-            "SELECT validation_required FROM reconciliation_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .state_context("reading materialized-state validation-required flag")?;
-    Ok(value != 0)
+#[cfg(test)]
+fn fixture_rows(entries: Vec<Entry>) -> crate::lock::EvidenceRows<'static> {
+    crate::lock::EvidenceRows::Validated(
+        gat_core::lock::validated::ValidatedLockFile::from_owned(Lock { entries }.to_string())
+            .unwrap(),
+    )
 }
 
 #[cfg(test)]
@@ -892,6 +925,65 @@ mod tests {
 
     fn git_repo() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn cache_repair_checks_for_a_busy_writer_without_holding_a_transaction() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        let mut writer = StateStore::open(&repo).unwrap();
+        let repair = StateStore::open_for_cache_repair(&repo).unwrap().unwrap();
+        repair.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let tx = writer
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(matches!(
+            repair.check_writable(),
+            Err(StateStoreError::QueryFailed { source, .. }) if source.kind() == StateSqlErrorKind::Busy
+        ));
+        tx.rollback().unwrap();
+        repair.check_writable().unwrap();
+        assert!(repair.conn.is_autocommit());
+    }
+
+    #[test]
+    fn cache_repair_rejects_sqlite_read_only_fallback() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        StateStore::open(&repo).unwrap();
+        let readonly = StateStore::open_if_exists(&repo).unwrap().unwrap();
+        assert!(matches!(
+            readonly.check_writable(),
+            Err(StateStoreError::QueryFailed { source, .. })
+                if source.kind() == StateSqlErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn cache_repair_never_publishes_files_with_unknown_priors_after_a_query_error() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_owned());
+        let store = StateStore::open(&repo).unwrap();
+        store.conn.execute_batch("DROP TABLE state").unwrap();
+        let entries = [Entry {
+            path: gp("copy"),
+            oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+        }];
+        std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
+        let root = repo.resolve_cache_root(None);
+        let batch = root.deferred_client().repair_files(
+            repo.worktree_client().source(),
+            &[&entries],
+            Some(&store),
+            |_| panic!("a failed query cannot complete a search"),
+        );
+        assert!(matches!(
+            batch.state_error,
+            Some(StateStoreError::QueryFailed { .. })
+        ));
+        assert!(batch.results.is_empty());
+        assert!(!root.presence().contains(&entries[0].oid));
     }
 
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
@@ -947,15 +1039,32 @@ mod tests {
         ));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id,
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([byte; 32]),
                     proof,
-                    entries,
+                    entries: fixture_rows(entries),
                 }],
                 &[],
                 &[],
+            )
+            .unwrap();
+    }
+
+    // Exercise exact and descendant ranges together, including a combination
+    // of paths that cannot occur in a valid lock.
+    fn seed_overlapping_desired_paths(store: &mut StateStore) {
+        store
+            .upsert_desired_for_test(
+                &[
+                    entry("data", 1, 1),
+                    entry("data/a.bin", 2, 2),
+                    entry("data/nested/b.bin", 3, 3),
+                    entry("data.bin", 4, 4),
+                ],
+                LockShardLevels::FLAT,
             )
             .unwrap();
     }
@@ -1308,12 +1417,12 @@ mod tests {
     }
 
     /// Characterization: streaming every row through
-    /// [`StateStore::with_rows_in_scope`] (`scope = None`) yields
+    /// [`StateStore::with_materialized_rows`] with the root selection yields
     /// the exact same rows, in the exact same order, as collecting the
     /// whole table via [`StateStore::load_all_raw`] -- the cursor
     /// path is not a second, divergent read implementation.
     #[test]
-    fn with_rows_in_scope_full_scan_matches_load_all_raw() {
+    fn with_materialized_rows_full_scan_matches_load_all_raw() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -1327,23 +1436,26 @@ mod tests {
 
         let expected = store.load_all_raw().unwrap();
         let streamed = store
-            .with_rows_in_scope(None, |mut rows| -> Result<Vec<MaterializedRow>> {
-                let mut collected = Vec::new();
-                while let Some(row) = rows.next()? {
-                    collected.push(row);
-                }
-                Ok(collected)
-            })
+            .with_materialized_rows(
+                &gat_core::selection::Selection::root(),
+                |mut rows| -> Result<Vec<MaterializedRow>> {
+                    let mut collected = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        collected.push(row);
+                    }
+                    Ok(collected)
+                },
+            )
             .unwrap();
         assert_eq!(streamed, expected);
     }
 
     /// Same equivalence as
-    /// [`with_rows_in_scope_full_scan_matches_load_all_raw`], but for a
+    /// [`with_materialized_rows_full_scan_matches_load_all_raw`], but for a
     /// scoped scan against [`StateStore::load_scope_raw`], across
     /// exact-file, subtree, and no-match scopes.
     #[test]
-    fn with_rows_in_scope_scoped_scan_matches_load_scope_raw() {
+    fn with_materialized_rows_scoped_scan_matches_load_scope_raw() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -1359,8 +1471,12 @@ mod tests {
         for scope in ["data", "data/", "data.bin", "missing"] {
             let expected = store.load_scope_raw(scope).unwrap();
             let streamed = store
-                .with_rows_in_scope(
-                    Some(&gp(scope)),
+                .with_materialized_rows(
+                    &gat_core::selection::Selection::from_scope_patterns(
+                        gat_core::lexical_path::GatSubpath::Path(gp(scope)),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
                     |mut rows| -> Result<Vec<MaterializedRow>> {
                         let mut collected = Vec::new();
                         while let Some(row) = rows.next()? {
@@ -1379,17 +1495,7 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ],
-        );
+        seed_overlapping_desired_paths(&mut store);
 
         assert_eq!(
             store
@@ -1443,19 +1549,22 @@ mod tests {
     /// `Vec` path -- the streaming path is not allowed to silently skip or
     /// truncate at the bad row.
     #[test]
-    fn with_rows_in_scope_propagates_a_malformed_row_error() {
+    fn with_materialized_rows_propagates_a_malformed_row_error() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let store = StateStore::open(&repo).unwrap();
         test_support::insert_raw_materialized_row(&repo.materialized_db_path(), "a.bin", &[0; 31]);
 
-        let result = store.with_rows_in_scope(None, |mut rows| -> Result<usize> {
-            let mut seen = 0usize;
-            while rows.next()?.is_some() {
-                seen += 1;
-            }
-            Ok(seen)
-        });
+        let result = store.with_materialized_rows(
+            &gat_core::selection::Selection::root(),
+            |mut rows| -> Result<usize> {
+                let mut seen = 0usize;
+                while rows.next()?.is_some() {
+                    seen += 1;
+                }
+                Ok(seen)
+            },
+        );
         assert!(
             result.is_err(),
             "a malformed row must fail the whole scan rather than being skipped"
@@ -1672,17 +1781,7 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ],
-        );
+        seed_overlapping_desired_paths(&mut store);
 
         let removed = store.remove_desired_prefix(&gp("data")).unwrap();
         assert_eq!(removed, vec!["data", "data/a.bin", "data/nested/b.bin"]);
@@ -2218,11 +2317,9 @@ mod tests {
         assert_eq!(loaded, vec![entry("a.bin", 1, 0)]);
     }
 
-    /// Any version other than `0` (uninitialized) and `SCHEMA_VERSION`
-    /// fails closed on both the writable and the read-only open, rather
-    /// than being migrated, discarded and rebuilt, or treated as empty.
     #[test]
     fn unsupported_schema_versions_fail_closed() {
+        use super::schema::SCHEMA_VERSION;
         for found in [SCHEMA_VERSION + 1, SCHEMA_VERSION + 2, -1] {
             let tmp = git_repo();
             let repo = Repo::at(tmp.path().to_path_buf());
@@ -2238,6 +2335,7 @@ mod tests {
             for result in [
                 StateStore::open(&repo).map(|_| ()),
                 StateStore::open_if_exists(&repo).map(|_| ()),
+                StateStore::open_for_cache_repair(&repo).map(|_| ()),
             ] {
                 assert!(
                     matches!(
@@ -2298,7 +2396,7 @@ mod tests {
         blocker
             .execute_batch(
                 "BEGIN IMMEDIATE; \
-                 INSERT INTO state (path, materialized_oid, materialized_proof) \
+                 INSERT INTO state (path, stored_oid, materialized_proof) \
                  VALUES ('x', zeroblob(32), NULL);",
             )
             .unwrap();
@@ -2398,12 +2496,13 @@ mod tests {
         let e = entry("a.bin", 1, 1);
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[],
@@ -2416,7 +2515,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_reflects_a_size_or_oid_mismatch_but_not_shard_id_alone() {
+    fn a_reshard_or_new_desired_oid_preserves_the_previous_checkout() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -2424,12 +2523,13 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(0, 0, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[],
@@ -2442,12 +2542,13 @@ mod tests {
         // flip dirty; resharding is semantic, not physical.
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
-                    entries: vec![e.clone()],
+                    entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[RemovedShard {
@@ -2462,18 +2563,30 @@ mod tests {
         let changed = entry("a.bin", 9, 9);
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/bb.tsv"),
                     prior_identity: Some(ShardIdentity::from_bytes([2u8; 32])),
                     identity: ShardIdentity::from_bytes([3u8; 32]),
                     proof: stat,
-                    entries: vec![changed],
+                    entries: fixture_rows(vec![changed]),
                 }],
                 &[],
                 &[],
             )
             .unwrap();
         assert!(store.has_dirty().unwrap());
+        assert_eq!(
+            store.load_all().unwrap().entries.as_slice(),
+            std::slice::from_ref(&e)
+        );
+
+        // A reverted lock can share storage again even without a proof.
+        store
+            .upsert_desired_for_test(std::slice::from_ref(&e), LockShardLevels::FLAT)
+            .unwrap();
+        assert!(!store.has_dirty().unwrap());
+        assert_eq!(store.load_all().unwrap().entries, [e]);
     }
 
     #[test]
@@ -2484,16 +2597,17 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(0, 0, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([0u8; 32]),
                     proof: stat,
-                    entries: vec![
+                    entries: fixture_rows(vec![
                         entry("data/a.bin", 1, 1),
                         entry("data/b.bin", 2, 2),
                         entry("other.bin", 3, 3),
-                    ],
+                    ]),
                 }],
                 &[],
                 &[],
@@ -2539,6 +2653,104 @@ mod tests {
     }
 
     #[test]
+    fn bulk_refresh_rolls_back_on_failure_and_preserves_materialized_evidence_on_retry() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let initial: Vec<_> = (0..4096)
+            .map(|n| entry(&format!("data/{n:04}"), 1, 0))
+            .collect();
+        seed_published_desired(&repo, &mut store, initial.clone(), LockShardLevels::FLAT);
+        let materialized: Vec<_> = initial[..3]
+            .iter()
+            .map(|e| MaterializedRow {
+                path: e.path.clone(),
+                oid: e.oid,
+                proof: Some(stat_proof(42, 1000)),
+            })
+            .collect();
+        store.upsert_rows(&materialized).unwrap();
+        let fingerprint = store.desired_fingerprint().unwrap();
+        let target = Lock {
+            entries: vec![
+                initial[0].clone(),
+                entry("data/0001", 2, 0),
+                entry("new", 3, 0),
+            ],
+        };
+        crate::lock::LockStore::publish_complete_with_evidence(
+            &repo,
+            &target,
+            LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_import BEFORE INSERT ON state WHEN new.path = 'new'
+             BEGIN SELECT RAISE(ABORT, 'stop import'); END;",
+            )
+            .unwrap();
+        let failure = store.refresh_desired_state(&repo).unwrap_err();
+        assert!(
+            matches!(failure,
+                DesiredRefreshError::State(StateStoreError::QueryFailed { ref source, .. })
+                if source.to_string().contains("stop import")
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(store.desired_fingerprint().unwrap(), fingerprint);
+        assert_eq!(store.load_desired_as_lock().unwrap().entries, initial);
+        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_import")
+            .unwrap();
+
+        store.refresh_desired_state(&repo).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), target);
+        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
+        let dirty = store.dirty_rows().unwrap();
+        assert_eq!(
+            dirty
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["data/0001", "data/0002", "new"]
+        );
+        assert_eq!(dirty[0].materialized, Some(initial[1].oid));
+        assert_eq!(dirty[0].desired, Some(target.entries[1].oid));
+        assert_eq!(dirty[1].desired, None);
+        assert_eq!(dirty[2].materialized, None);
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn a_small_shard_update_cannot_replace_the_other_live_shards() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut lock = Lock {
+            entries: (0..4096)
+                .map(|n| entry(&format!("data/{n:04}"), 1, 0))
+                .collect(),
+        };
+        seed_published_desired(&repo, &mut store, lock.entries.clone(), levels);
+        lock.entries[0].oid = Oid::from_bytes([2; 32]);
+        crate::lock::LockStore::publish_complete_with_evidence(&repo, &lock, levels).unwrap();
+        store.refresh_desired_state(&repo).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), lock);
+    }
+
+    #[test]
     fn apply_shard_refresh_is_a_no_op_when_nothing_changed() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
@@ -2550,7 +2762,9 @@ mod tests {
         blocker.pragma_update(None, "busy_timeout", 50).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
-        store.apply_shard_refresh(&[], &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, vec![], &[], &[])
+            .unwrap();
 
         blocker.execute_batch("ROLLBACK;").unwrap();
     }
@@ -2561,32 +2775,34 @@ mod tests {
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
         let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
-        let initial: Vec<ChangedShard> = (0..1_000usize)
+        let initial: Vec<ChangedShard<'_>> = (0..1_000usize)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
                 proof: stat,
-                entries: vec![entry(
+                entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     (i % 256).to_le_bytes()[0],
                     i as u64,
-                )],
+                )]),
             })
             .collect();
-        store.apply_shard_refresh(&initial, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, initial, &[], &[])
+            .unwrap();
 
-        let changed: Vec<ChangedShard> = (0..500usize)
+        let changed: Vec<ChangedShard<'_>> = (0..500usize)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
                 prior_identity: Some(ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32])),
                 identity: ShardIdentity::from_bytes([((i).to_le_bytes()[0]).wrapping_add(1); 32]),
                 proof: stat,
-                entries: vec![entry(
+                entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     ((i + 1) % 256).to_le_bytes()[0],
                     i as u64,
-                )],
+                )]),
             })
             .collect();
         let removed: Vec<RemovedShard> = (500..1_000usize)
@@ -2595,7 +2811,9 @@ mod tests {
                 prior_identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
             })
             .collect();
-        store.apply_shard_refresh(&changed, &[], &removed).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, changed, &[], &removed)
+            .unwrap();
 
         assert_eq!(store.all_shard_ids().unwrap().len(), 500);
         assert_eq!(store.load_desired_as_lock().unwrap().entries.len(), 500);
@@ -2619,12 +2837,13 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(10, 1, 0));
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: None,
                     identity: ShardIdentity::from_bytes([1u8; 32]),
                     proof: stat,
-                    entries: vec![entry("a.bin", 1, 1)],
+                    entries: fixture_rows(vec![entry("a.bin", 1, 1)]),
                 }],
                 &[],
                 &[],
@@ -2636,19 +2855,25 @@ mod tests {
         // A stat-only refresh (identity unchanged) must not perturb the
         // fingerprint at all.
         store
-            .apply_shard_refresh(&[], &[(sid("gat.lock/aa.tsv"), stat)], &[])
+            .apply_shard_refresh(
+                RefreshScope::Incremental,
+                vec![],
+                &[(sid("gat.lock/aa.tsv"), stat)],
+                &[],
+            )
             .unwrap();
         assert_eq!(store.desired_fingerprint().unwrap(), after_first);
 
         // Changing the shard's content identity changes the fingerprint.
         store
             .apply_shard_refresh(
-                &[ChangedShard {
+                RefreshScope::Incremental,
+                vec![ChangedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
                     prior_identity: Some(ShardIdentity::from_bytes([1u8; 32])),
                     identity: ShardIdentity::from_bytes([2u8; 32]),
                     proof: stat,
-                    entries: vec![entry("a.bin", 2, 1)],
+                    entries: fixture_rows(vec![entry("a.bin", 2, 1)]),
                 }],
                 &[],
                 &[],
@@ -2661,7 +2886,8 @@ mod tests {
         // deterministic empty identity element this test started with.
         store
             .apply_shard_refresh(
-                &[],
+                RefreshScope::Incremental,
+                vec![],
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
@@ -2688,34 +2914,36 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
 
         // Seed three shards.
-        let seed: Vec<ChangedShard> = (0..3u8)
+        let seed: Vec<ChangedShard<'_>> = (0..3u8)
             .map(|i| ChangedShard {
                 shard_id: nsid(u32::from(i)),
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([i; 32]),
                 proof: stat,
-                entries: vec![entry(&format!("path-{i}.bin"), i, u64::from(i))],
+                entries: fixture_rows(vec![entry(&format!("path-{i}.bin"), i, u64::from(i))]),
             })
             .collect();
-        store.apply_shard_refresh(&seed, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, seed, &[], &[])
+            .unwrap();
 
         // One mixed refresh: shard-0 changes content, shard-1 gets a
         // stat-only touch (identity unchanged), shard-2 is removed, and
         // shard-3 is brand new.
-        let changed_or_new: Vec<ChangedShard> = vec![
+        let changed_or_new: Vec<ChangedShard<'_>> = vec![
             ChangedShard {
                 shard_id: nsid(0),
                 prior_identity: Some(ShardIdentity::from_bytes([0u8; 32])),
                 identity: ShardIdentity::from_bytes([9u8; 32]),
                 proof: stat,
-                entries: vec![entry("path-0.bin", 9, 0)],
+                entries: fixture_rows(vec![entry("path-0.bin", 9, 0)]),
             },
             ChangedShard {
                 shard_id: nsid(3),
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([3u8; 32]),
                 proof: stat,
-                entries: vec![entry("path-3.bin", 3, 3)],
+                entries: fixture_rows(vec![entry("path-3.bin", 3, 3)]),
             },
         ];
         let stat_only_updates = vec![(nsid(1), stat)];
@@ -2724,7 +2952,12 @@ mod tests {
             prior_identity: ShardIdentity::from_bytes([2u8; 32]),
         }];
         store
-            .apply_shard_refresh(&changed_or_new, &stat_only_updates, &removed)
+            .apply_shard_refresh(
+                RefreshScope::Incremental,
+                changed_or_new,
+                &stat_only_updates,
+                &removed,
+            )
             .unwrap();
 
         let persisted = store.desired_fingerprint().unwrap();
@@ -2753,16 +2986,18 @@ mod tests {
 
         // A catalog much larger than the two shards this test actually
         // touches.
-        let seed: Vec<ChangedShard> = (0..50u32)
+        let seed: Vec<ChangedShard<'_>> = (0..50u32)
             .map(|i| ChangedShard {
                 shard_id: nsid(i),
                 prior_identity: None,
                 identity: ShardIdentity::from_bytes([(i % 256).to_le_bytes()[0]; 32]),
                 proof: Some(stat),
-                entries: vec![],
+                entries: fixture_rows(vec![]),
             })
             .collect();
-        store.apply_shard_refresh(&seed, &[], &[]).unwrap();
+        store
+            .apply_shard_refresh(RefreshScope::Incremental, seed, &[], &[])
+            .unwrap();
 
         let touched: std::collections::BTreeSet<LockShardId> =
             [nsid(0), nsid(1)].into_iter().collect();

@@ -40,6 +40,7 @@ pub struct CacheSession {
     /// needs it rather than each phase opening (and threading through
     /// `&mut Option<..>`) its own.
     cache: Option<CacheClient>,
+    evidence: gat_io::RecoveryEvidence,
 }
 
 impl CacheSession {
@@ -82,31 +83,22 @@ impl CacheSession {
     /// memoization -- an explicit, named unmemoized verification operation
     /// instead of every such caller reaching for the private cache escape
     /// hatch itself. Statuses align with `oids`.
+    /// Append the ordered, successfully verified prefix. On error the
+    /// first object without a status is the one that failed.
     pub(crate) fn verify_unmemoized(
         &mut self,
         cache_root: &CacheRoot,
         oids: &[Oid],
-    ) -> Result<Vec<ObjectVerification>, CacheError> {
-        let mut statuses = Vec::with_capacity(oids.len());
-        self.cache(cache_root).verify_windows_unmemoized(
-            oids,
-            |_, window: &[ObjectVerification]| {
+        on_hit: impl Fn(usize) + Sync,
+        statuses: &mut Vec<ObjectVerification>,
+    ) -> Result<(), CacheError> {
+        self.cache(cache_root)
+            .verify_windows_with_hits(oids, on_hit, |_, window| {
                 statuses.extend_from_slice(window);
-                Ok::<(), CacheError>(())
-            },
-        )?;
-        Ok(statuses)
+                Ok(())
+            })
     }
 
-    /// Records and empties a batch of coordinator-collected cache
-    /// publications through this session's shared object cache, best-effort
-    /// like [`gat_io::CacheClient::record_publications`]. Workers producing
-    /// bytes never open the proof DB themselves; they return deltas for the
-    /// coordinator to apply here, in one bounded transaction per batch.
-    ///
-    /// The batch is taken before recording, so if recording panics, a drop
-    /// guard persisting again while that panic unwinds finds nothing to
-    /// retry instead of panicking a second time and aborting the process.
     pub(crate) fn record_publications(
         &mut self,
         cache_root: &CacheRoot,
@@ -123,22 +115,34 @@ impl CacheSession {
         *publications = batch;
     }
 
+    /// Preserve contradictions even if the transfer stopped or will never
+    /// validate a checkout. An empty selection opens no proof database.
+    pub(crate) fn finish_recovery(&mut self, sources: Option<gat_io::RecoverySources<'_>>) {
+        if let (Some(cache), Some(sources)) = (&self.cache, sources) {
+            self.evidence.merge(cache.prepare_checkout(sources));
+        }
+    }
+
+    pub(crate) fn take_recovery_evidence(&mut self) -> gat_io::RecoveryEvidence {
+        std::mem::take(&mut self.evidence)
+    }
+
     /// Ingest one bounded add batch through this operation's shared proof
     /// client. Worker-side file ingestion remains database-free; the I/O
     /// session consumes opaque publication receipts on the coordinator.
-    pub(crate) fn ingest_materializations(
+    pub(crate) fn prepare_materializations(
         &mut self,
         state: &DesiredStateSession<'_>,
         cache_root: &CacheRoot,
-        files: &[GatPath],
-        strategy: IngestStrategy,
+        files: Vec<GatPath>,
+        strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
-        state.ingest_materializations(
-            self.cache(cache_root),
+        state.prepare_materializations(
+            self.cache
+                .get_or_insert_with(|| cache_root.deferred_client()),
             files,
             strategy,
-            crate::repository_mutation::LARGE_FILE_INGEST_THRESHOLD,
             progress,
         )
     }

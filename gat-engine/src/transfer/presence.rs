@@ -1,11 +1,10 @@
 //! Remote-presence obligations, probe failures and physical probe batching.
 
-use super::diagnostic_remote;
-use crate::path_policy::{EffectivePathPolicy, ResolvedRemote};
+use super::{RemoteCopy, diagnostic_remote};
+use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_session::{OpenError, RemoteSessionError};
 use gat_core::lexical_path::GatPath;
-use gat_core::oid::Oid;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -24,14 +23,6 @@ pub(crate) enum PresenceProbeError {
     File(#[from] std::io::Error),
     #[error("remote presence check failed")]
     Remote(#[source] gat_io::RemoteError),
-}
-
-/// One streamed obligation whose object presence should be checked against
-/// its already-resolved remote.
-pub trait RemotePresenceObligation {
-    fn oid(&self) -> Oid;
-    fn resolved_remote(&self) -> &ResolvedRemote;
-    fn representative_path(&self) -> &GatPath;
 }
 
 /// Everything a remote-presence probe can fail with.
@@ -60,38 +51,38 @@ pub enum RemotePresenceError {
 }
 
 impl RemotePresenceError {
-    pub(crate) fn remote_open<T: RemotePresenceObligation>(
+    pub(crate) fn remote_open(
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
-        obligation: &T,
+        obligation: &RemoteCopy,
         error: OpenError,
     ) -> Self {
         let OpenError::Failed(source) = error else {
             return Self::Cancelled;
         };
-        let (remote_name, route) = diagnostic_remote(catalog, policy, obligation.resolved_remote());
+        let (remote_name, route) = diagnostic_remote(catalog, policy, &obligation.remote);
         Self::RemoteOpen {
             remote_name,
             route,
-            path: obligation.representative_path().clone(),
+            path: obligation.representative_path.clone(),
             source: Box::new(source),
         }
     }
 
-    pub(crate) fn presence_check<T: RemotePresenceObligation>(
+    pub(crate) fn presence_check(
         catalog: &RemoteCatalog,
         policy: &EffectivePathPolicy,
-        obligation: &T,
+        obligation: &RemoteCopy,
         source: PresenceProbeError,
     ) -> Self {
         if matches!(source, PresenceProbeError::Cancelled) {
             return Self::Cancelled;
         }
-        let (remote_name, route) = diagnostic_remote(catalog, policy, obligation.resolved_remote());
+        let (remote_name, route) = diagnostic_remote(catalog, policy, &obligation.remote);
         Self::PresenceCheck {
             remote_name,
             route,
-            path: obligation.representative_path().clone(),
+            path: obligation.representative_path.clone(),
             source: Box::new(source),
         }
     }

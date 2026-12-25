@@ -1,4 +1,6 @@
-use super::{StateStore, StateStoreError};
+use super::{
+    Schema, StateResultExt, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
+};
 use crate::RepositoryLayout;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -6,7 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub enum StateDatabaseHealth {
     Absent,
-    Healthy,
+    Healthy { validation_required: bool },
     Outdated(i64),
     NewerVersion(i64),
     Unreadable(StateDatabaseUnreadable),
@@ -50,6 +52,22 @@ impl StateMaintenanceError {
     }
 }
 
+// Only confirmed damage authorizes a rebuild. A locked database can fail
+// even the version read, before we know whether this Gat can open it.
+fn confirmed_corruption(
+    error: rusqlite::Error,
+) -> Result<Box<StateSqlError>, StateMaintenanceError> {
+    let source = StateSqlError::from_sqlite(error);
+    if source.kind() == StateSqlErrorKind::Corrupt {
+        return Ok(Box::new(source));
+    }
+    Err(StateStoreError::QueryFailed {
+        operation: "inspecting repository state".to_owned(),
+        source,
+    }
+    .into())
+}
+
 pub fn inspect_database(
     repository: &RepositoryLayout,
 ) -> Result<StateDatabaseHealth, StateMaintenanceError> {
@@ -72,39 +90,60 @@ pub fn inspect_database(
         .local_directory()
         .ensure()
         .map_err(|error| StateMaintenanceError::io(error.path, error.source))?;
-    let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    let mut conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(conn) => conn,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::OpenFailed(Box::new(err)),
+                StateDatabaseUnreadable::OpenFailed(confirmed_corruption(err)?),
             ));
         }
     };
-    let version: i64 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
+    inspect_connection(&mut conn)
+}
+
+fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    // Keep the version, structural checks and checkpoint on one snapshot
+    // if another process upgrades this worktree during inspection.
+    let snapshot = conn
+        .transaction()
+        .state_context("beginning state inspection")?;
+    let version: i64 = match snapshot.query_row("PRAGMA user_version", [], |row| row.get(0)) {
         Ok(version) => version,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::SchemaVersionUnreadable(Box::new(err)),
+                StateDatabaseUnreadable::SchemaVersionUnreadable(confirmed_corruption(err)?),
             ));
         }
     };
     if version > super::schema::SCHEMA_VERSION {
         return Ok(StateDatabaseHealth::NewerVersion(version));
     }
-    if version < super::schema::SCHEMA_VERSION {
+    let Some(schema) = Schema::from_version(version) else {
         return Ok(StateDatabaseHealth::Outdated(version));
-    }
-    Ok(
-        match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
-            Ok(result) if result == "ok" => StateDatabaseHealth::Healthy,
-            Ok(result) => StateDatabaseHealth::Unreadable(
+    };
+    match snapshot.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
+        Ok(result) if result == "ok" => {}
+        Ok(result) => {
+            return Ok(StateDatabaseHealth::Unreadable(
                 StateDatabaseUnreadable::IntegrityCheckFailed(result),
-            ),
-            Err(err) => StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::IntegrityCheckUnrunnable(Box::new(err)),
-            ),
-        },
-    )
+            ));
+        }
+        Err(err) => {
+            return Ok(StateDatabaseHealth::Unreadable(
+                StateDatabaseUnreadable::IntegrityCheckUnrunnable(confirmed_corruption(err)?),
+            ));
+        }
+    }
+    match schema.validate(&snapshot) {
+        Ok(checkpoint) => Ok(StateDatabaseHealth::Healthy {
+            validation_required: checkpoint.validation_required,
+        }),
+        Err(StateStoreError::InvalidRow { detail }) => Ok(StateDatabaseHealth::Unreadable(
+            StateDatabaseUnreadable::IntegrityCheckFailed(detail),
+        )),
+        // An access failure is not evidence that the database needs rebuilding.
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn count_stale_sidecars(repository: &RepositoryLayout) -> Result<usize, StateMaintenanceError> {
@@ -279,4 +318,35 @@ pub fn repair_temp_count_for_test(
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_version_read_cannot_authorize_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA user_version = 1; BEGIN EXCLUSIVE")
+            .unwrap();
+        let mut reader =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        assert!(matches!(
+            inspect_connection(&mut reader),
+            Err(StateMaintenanceError::State(StateStoreError::QueryFailed { source, .. }))
+                if source.kind() == StateSqlErrorKind::Busy
+        ));
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            reader
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

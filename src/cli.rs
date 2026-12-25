@@ -432,7 +432,9 @@ pub enum Command {
     /// Upload objects from the current `gat.lock`, including uncommitted
     /// changes. For one destination, use `gat push --remote origin`.
     ///
-    /// History options select committed locks only. A shallow clone can
+    /// If both the remote and cache lack an object, Gat can recover it from
+    /// a working file that matches the current lock. History options select
+    /// committed locks only and use cached objects. A shallow clone can
     /// cover only local history. Gat checks each object once per destination.
     #[command(about = "Upload tracked objects to remote storage.", long_about)]
     Push {
@@ -450,7 +452,8 @@ pub enum Command {
     },
 
     /// Download objects from the current `gat.lock` into the local cache.
-    /// Working files stay untouched. Use `gat fetch --path data` for a subtree.
+    /// Gat leaves working files unread and unchanged. Use `gat fetch --path data`
+    /// for a subtree.
     ///
     /// History options select committed locks only. A shallow clone can
     /// cover only local history.
@@ -472,8 +475,9 @@ pub enum Command {
         history: HistoryArgs,
     },
 
-    /// Download objects, then reconcile working files with the current
-    /// `gat.lock`. Use `gat pull --path data` for a subtree.
+    /// Recover missing objects from matching working files, download the
+    /// rest, then reconcile working files with the current `gat.lock`.
+    /// Use `gat pull --path data` for a subtree.
     ///
     /// History options also download historical objects. A shallow clone can
     /// cover only local history. Working files always follow the current lock.
@@ -542,8 +546,12 @@ pub enum Command {
     /// Restore, replace or remove working files to match `gat.lock`. Preview
     /// changes with `gat sync --dry-run`. Local edits are preserved by default.
     ///
-    /// Gat uses the local cache unless `--fetch`, `--repair`, `sync.auto_fetch`
-    /// or `sync.auto_repair` enables downloads. Without selectors, Gat uses the
+    /// Gat keeps files that match the lock and can rebuild missing cache
+    /// objects from their verified bytes. Use `gat system repair cache` to
+    /// check for missing objects across the whole lock without changing files.
+    ///
+    /// Downloads require `--fetch`, `--repair`, `sync.auto_fetch` or
+    /// `sync.auto_repair`. Without selectors, Gat uses the
     /// default selection or the whole repository. Sync also applies changes to
     /// `lock.shard_levels`.
     #[command(
@@ -563,8 +571,8 @@ pub enum Command {
 
         /// Show what would change without changing anything
         ///
-        /// Reports what would be materialized, replaced, removed, or flagged
-        /// as a conflict/missing object.
+        /// Reports cache objects that could be recovered, working files that
+        /// would change, and unresolved paths. Skips downloads and repairs.
         #[arg(long)]
         dry_run: bool,
 
@@ -576,10 +584,9 @@ pub enum Command {
 
         /// Download missing objects this sync needs, then write their files
         ///
-        /// Only objects the local cache lacks are downloaded. Objects for
-        /// files that are already up to date are not downloaded; use `gat
-        /// fetch` or `gat pull` to download every selected object. Same as
-        /// `gat config sync.auto_fetch true`, for one run.
+        /// Downloads only content still needed to update working files.
+        /// Use `gat fetch` or `gat pull` to fill the whole selection's cache.
+        /// Equivalent to `gat config sync.auto_fetch true` for one run.
         #[arg(long)]
         fetch: bool,
 
@@ -785,8 +792,10 @@ pub enum SystemAction {
     Inspect(SystemInspectArgs),
     /// Repair local state and recover interrupted lock changes.
     ///
-    /// Rebuilds local databases, cache metadata and managed `.gitignore`
-    /// rules as needed. Run `gat system inspect lock` before choosing which
+    /// Rebuilds local databases and managed `.gitignore` rules as needed.
+    /// Cache repair also recovers missing objects from regular files that
+    /// match the current lock, even when local state is missing.
+    /// Run `gat system inspect lock` before choosing which
     /// copy of `gat.lock` to restore. Omit the scope to check all domains.
     #[command(long_about)]
     Repair(SystemRepairArgs),

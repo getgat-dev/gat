@@ -7,8 +7,10 @@ pub(crate) mod maintenance;
 pub(crate) mod object;
 pub(crate) mod proof;
 pub(crate) mod root;
+mod staging;
 
 pub use root::CacheRoot;
+pub(crate) use staging::StagingWindow;
 
 pub use client::{
     CacheClient, CacheObject, CacheObjectOpenError, CacheObjectOpenStage, CacheObjectReader,

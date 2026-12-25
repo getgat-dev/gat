@@ -29,20 +29,6 @@ pub enum RemoveError {
     },
 }
 
-/// Classifies the working-tree entry at `path` without following a leaf
-/// symlink.
-///
-/// # Errors
-///
-/// Fails when `path` is reserved, cannot be materialized on this host,
-/// crosses a symlink or nested repository, or cannot be inspected.
-pub fn inspect_read_path(
-    repo: &Repository,
-    path: &GatPath,
-) -> Result<EntryKind, WorktreePathError> {
-    repo.worktree_client().inspect(path)
-}
-
 /// Checks that `path` may be created, replaced, or removed inside the
 /// working tree.
 ///
@@ -145,12 +131,14 @@ mod tests {
         let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("file.bin"), b"payload").unwrap();
 
+        let config = gat_core::config::Config::default();
+        let desired = crate::DesiredState::open(&repo, &config, false).unwrap();
         assert_eq!(
-            inspect_read_path(&repo, &gp("file.bin")).unwrap(),
+            desired.inspect_add_path(&gp("file.bin")).unwrap(),
             EntryKind::File
         );
         assert_eq!(
-            inspect_read_path(&repo, &gp("missing.bin")).unwrap(),
+            desired.inspect_add_path(&gp("missing.bin")).unwrap(),
             EntryKind::Missing
         );
     }

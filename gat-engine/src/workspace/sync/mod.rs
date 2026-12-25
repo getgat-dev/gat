@@ -4,27 +4,29 @@
 //! working tree. A Git hook, `gat sync`, and `gat pull` all run the same
 //! algorithm, so hooks need no diffing logic of their own.
 //!
-//! The entry point, [`sync_from_snapshot`], consumes an already-acquired
-//! [`crate::operation::Operation`] and never acquires repository authority
-//! itself.
+//! [`SyncPass`] coordinates local reconciliation and optional transfers
+//! on an already-acquired [`crate::operation::Operation`]. Callers that
+//! only need local reconciliation use [`sync_from_snapshot`].
 //!
 //! - `plan` classifies every selected path by comparing `gat.lock`, the
-//!   materialized state, and the working tree, touching disk only for
-//!   read-only stats and hashes.
-//! - `execute` applies classified actions; it is the only place that mutates
-//!   the working tree and the materialized state.
+//!   materialized state, and the working tree. Execution can recover
+//!   missing cache objects during validation. Preview never publishes.
+//! - `pass` can prepare cache objects and invalidate disproved stat metadata
+//!   before a transfer. Only `execute` changes files and their recorded OIDs.
 //! - `desired_index` keeps the `SQLite` mirror of `gat.lock` current.
 
 pub(crate) mod desired_index;
 mod error;
 mod execute;
 mod follow_up;
+mod pass;
 pub(crate) mod plan;
 #[cfg(test)]
 mod test_fixtures;
 
 use crate::gitignore;
 use crate::repository::Repository as Repo;
+use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
@@ -38,7 +40,7 @@ pub use error::{
     CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncError, SyncErrorKind,
     WorktreePathFailureKind,
 };
-pub use follow_up::sync_unresolved;
+pub use pass::{SyncPass, SyncTransfers};
 
 use gat_io::StateStore;
 
@@ -128,7 +130,7 @@ impl ReconciliationPolicy {
 
     /// A rebuilt ledger is a runtime reason to validate even when trust was
     /// requested. This preserves rematerialization for already validated runs.
-    const fn for_ledger(self, validation_required: bool) -> Self {
+    pub(crate) const fn for_ledger(self, validation_required: bool) -> Self {
         match self {
             Self::TrustState if validation_required => Self::Validate {
                 rematerialize: false,
@@ -164,59 +166,6 @@ pub struct SyncOptions {
     pub policy: ReconciliationPolicy,
 }
 
-/// A finite resolution for a locally modified path. The payload is the sole
-/// source of path identity; corruption cannot be overridden by force.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConflictResolution {
-    Publish {
-        kind: ConflictPublish,
-        entry: Entry,
-    },
-    Remove(gat_core::lexical_path::GatPath),
-    /// Force exposes the missing object without modifying the working file.
-    MissingObject(Entry),
-}
-
-impl ConflictResolution {
-    #[must_use]
-    const fn path(&self) -> &gat_core::lexical_path::GatPath {
-        match self {
-            Self::Publish { entry, .. } | Self::MissingObject(entry) => &entry.path,
-            Self::Remove(path) => path,
-        }
-    }
-
-    fn into_action(self) -> SyncAction {
-        match self {
-            Self::Publish { kind, entry } => SyncAction::Publish(Publication {
-                kind: kind.publish_kind(),
-                entry,
-            }),
-            Self::Remove(path) => SyncAction::Remove(path),
-            Self::MissingObject(Entry { path, oid }) => {
-                SyncAction::Unresolved(Unresolved::MissingObject { path, oid })
-            }
-        }
-    }
-}
-
-/// How force overwrites a locally modified file. A conflict needs a file in
-/// the way, so it never resolves to [`PublishKind::Materialize`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConflictPublish {
-    Replace,
-    Rematerialize,
-}
-
-impl ConflictPublish {
-    const fn publish_kind(self) -> PublishKind {
-        match self {
-            Self::Replace => PublishKind::Replace,
-            Self::Rematerialize => PublishKind::Rematerialize,
-        }
-    }
-}
-
 /// Why a desired object is published at its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishKind {
@@ -238,11 +187,13 @@ enum PublishKind {
 struct Publication {
     kind: PublishKind,
     entry: Entry,
+    /// Absent only for trusted state or a force-resolved conflict.
+    guard: Option<gat_io::WorktreeGuard>,
 }
 
 impl Publication {
     #[must_use]
-    const fn path(&self) -> &gat_core::lexical_path::GatPath {
+    const fn path(&self) -> &GatPath {
         &self.entry.path
     }
 }
@@ -253,13 +204,16 @@ enum SyncAction {
     Publish(Publication),
     /// Path is materialized but absent from `gat.lock`; remove
     /// the working-tree file.
-    Remove(gat_core::lexical_path::GatPath),
+    Remove {
+        path: GatPath,
+        guard: Option<gat_io::WorktreeGuard>,
+    },
     /// Path is materialized but absent from `gat.lock`, and validation found
     /// its managed file already gone: absent, replaced by a directory, or
     /// beneath a non-directory. Only the materialized-state row is dropped;
     /// the working tree is never touched, so a file created after planning
     /// survives. Counted as removed.
-    Forget(gat_core::lexical_path::GatPath),
+    Forget(GatPath),
     /// A decision sync reports instead of changing the path.
     Unresolved(Unresolved),
 }
@@ -269,10 +223,7 @@ enum SyncAction {
 enum Unresolved {
     /// Desired object isn't in the local cache; the working-tree file (if
     /// any) is left exactly as-is.
-    MissingObject {
-        path: gat_core::lexical_path::GatPath,
-        oid: Oid,
-    },
+    MissingObject { path: GatPath, oid: Oid },
     /// The working file differs from what was last materialized *and* the
     /// cache object Gat would replace it with does not match its own
     /// oid -- the cache object itself is corrupted (common with hardlink/
@@ -280,32 +231,32 @@ enum Unresolved {
     /// lands on the shared cache object). Neither `--force` nor a plain
     /// conflict resolution can fix this: the correct bytes have to come
     /// from a remote (`gat sync --repair`).
-    Corrupted {
-        path: gat_core::lexical_path::GatPath,
-        oid: Oid,
-    },
-    /// The working-tree file differs from what Gat last materialized
-    /// there, so acting on it (`resolution`) would discard a local edit.
-    /// Left untouched unless `SyncOptions::force` is set.
-    Conflict(ConflictResolution),
+    Corrupted { path: GatPath, oid: Oid },
+    /// Reconciliation would discard a local edit without force.
+    Conflict(GatPath),
 }
 
 impl Unresolved {
     #[must_use]
-    const fn path(&self) -> &gat_core::lexical_path::GatPath {
+    const fn path(&self) -> &GatPath {
         match self {
             Self::MissingObject { path, .. } | Self::Corrupted { path, .. } => path,
-            Self::Conflict(resolution) => resolution.path(),
+            Self::Conflict(path) => path,
         }
     }
 }
 
 impl SyncAction {
+    /// Only trusted state and force-resolved conflicts bypass validation.
+    const fn remove(path: GatPath) -> Self {
+        Self::Remove { path, guard: None }
+    }
+
     #[must_use]
-    const fn path(&self) -> &gat_core::lexical_path::GatPath {
+    const fn path(&self) -> &GatPath {
         match self {
             Self::Publish(publication) => publication.path(),
-            Self::Remove(path) | Self::Forget(path) => path,
+            Self::Remove { path, .. } | Self::Forget(path) => path,
             Self::Unresolved(unresolved) => unresolved.path(),
         }
     }
@@ -317,6 +268,7 @@ impl SyncAction {
         Self::Publish(Publication {
             kind: PublishKind::Materialize,
             entry,
+            guard: None,
         })
     }
 
@@ -324,6 +276,7 @@ impl SyncAction {
         Self::Publish(Publication {
             kind: PublishKind::Replace,
             entry,
+            guard: None,
         })
     }
 
@@ -331,7 +284,139 @@ impl SyncAction {
         Self::Publish(Publication {
             kind: PublishKind::Rematerialize,
             entry,
+            guard: None,
         })
+    }
+}
+
+/// Whether a path at or after `prefix` in path order can still be `prefix`
+/// itself or lie beneath it. Paths beneath `prefix` sort contiguously after
+/// it, preceded only by siblings that extend it with a byte below `/`.
+fn may_contain_later(prefix: &GatPath, path: &GatPath) -> bool {
+    path.as_str()
+        .strip_prefix(prefix.as_str())
+        .is_some_and(|rest| rest.bytes().next().is_none_or(|byte| byte <= b'/'))
+}
+
+/// A path is credited by the phase that finishes it. Only an enabled
+/// transfer can take responsibility for an unresolved path.
+enum PathDisposition {
+    Complete,
+    Missing,
+    Corrupted,
+}
+
+/// Compact credits for a stable, ordered sequence of files. A run with
+/// no completions needs no backing storage.
+#[derive(Default)]
+struct FileCredits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl FileCredits {
+    fn record(&mut self, counted: bool) {
+        if counted {
+            let word = self.len / 64;
+            self.words.resize(word + 1, 0);
+            self.words[word] |= 1 << (self.len % 64);
+        }
+        self.len += 1;
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        debug_assert!(index < self.len);
+        self.words
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = bool> {
+        (0..self.len).map(|index| self.contains(index))
+    }
+}
+
+impl FromIterator<bool> for FileCredits {
+    fn from_iter<T: IntoIterator<Item = bool>>(iter: T) -> Self {
+        let mut credits = Self::default();
+        for counted in iter {
+            credits.record(counted);
+        }
+        credits
+    }
+}
+
+/// One counter for the selection, including transfers between passes.
+#[derive(Clone, Copy)]
+struct SyncProgress<'a> {
+    files: &'a ProgressHandle,
+    transfers: SyncTransfers,
+    transferred: [&'a [(GatPath, Oid)]; 2],
+    prepared: Option<&'a FileCredits>,
+    next_desired: usize,
+}
+
+impl<'a> SyncProgress<'a> {
+    const fn new(files: &'a ProgressHandle, transfers: SyncTransfers) -> Self {
+        Self {
+            files,
+            transfers,
+            transferred: [&[], &[]],
+            prepared: None,
+            next_desired: 0,
+        }
+    }
+
+    fn all(files: &'a ProgressHandle) -> Self {
+        Self::new(files, SyncTransfers::default())
+    }
+
+    /// Rematerialization visits the whole selection after transfer. Merge
+    /// its actions with ordered local and transfer credits in a single pass.
+    fn after_transfers(self, first: &'a SyncOutcome, prepared: &'a FileCredits) -> Self {
+        let mut next = Self::all(self.files);
+        if self.files.is_enabled() {
+            next.prepared = Some(prepared);
+            if self.transfers.fetch {
+                next.transferred[0] = &first.missing;
+            }
+            if self.transfers.repair {
+                next.transferred[1] = &first.corrupted;
+            }
+        }
+        next
+    }
+
+    fn already_counted(&mut self, path: &GatPath) -> bool {
+        let Some(prepared) = self.prepared else {
+            return false;
+        };
+        let index = self.next_desired;
+        self.next_desired += 1;
+        prepared.contains(index)
+            || self.transferred.iter_mut().any(|paths| {
+                while let Some(((candidate, _), rest)) = paths.split_first() {
+                    if candidate > path {
+                        break;
+                    }
+                    *paths = rest;
+                    if candidate == path {
+                        return true;
+                    }
+                }
+                false
+            })
+    }
+
+    fn finish(&self, disposition: PathDisposition) {
+        let deferred = match disposition {
+            PathDisposition::Complete => false,
+            PathDisposition::Missing => self.transfers.fetch,
+            PathDisposition::Corrupted => self.transfers.repair,
+        };
+        if !deferred {
+            self.files.inc(1);
+        }
     }
 }
 
@@ -346,38 +431,85 @@ impl SyncAction {
 /// - [`execute::DryRunPlanSink`] tallies a preview outcome.
 /// - `plan::CollectPlanSink` collects a plan for tests to inspect.
 trait PlanSink {
-    /// Consume one classified action, in merge order.
-    fn action(&mut self, action: SyncAction) -> Result<()>;
+    fn recovery_mode(&self) -> gat_io::RecoveryMode {
+        gat_io::RecoveryMode::Preview
+    }
+
+    fn recovered(&mut self, _count: usize) {}
+
+    /// The preparation pass counts cache publications as they complete.
+    fn recovery_progress(&self) -> Option<&ProgressHandle> {
+        None
+    }
+
+    /// One result per desired path, in the same order as the applying pass.
+    fn prepared(&mut self, _credited: bool, _status: gat_io::ObjectVerification) {}
+
+    /// The physical ancestor is being retired under a different name.
+    fn retiring_alias(&mut self, _parent: &GatPath) {}
+
+    /// Only the ordered cursor can close a subtree. A later alias can
+    /// be retired early without advancing past intervening removals.
+    fn advance(&mut self, _next: &GatPath) -> Result<()> {
+        Ok(())
+    }
+
+    fn apply(&mut self, action: SyncAction) -> Result<PathDisposition>;
+
+    fn action(&mut self, action: SyncAction) -> Result<PathDisposition> {
+        self.advance(action.path())?;
+        self.apply(action)
+    }
+
     /// Consume one path that needs no action, with the stat-proof refresh
     /// validation discovered for it, if any.
     fn unchanged(&mut self, refresh: Option<gat_io::StateMutation>) -> Result<()>;
 }
 
-/// Counts each path on `progress` once `sink` has consumed it, so the count
-/// follows finished work rather than planned work.
-struct CountingSink<'a> {
+/// Workers finish proven matches. The ordered merge finishes all other
+/// paths except those the caller may still need to fetch or repair.
+struct PlanTarget<'a> {
+    force: bool,
     sink: &'a mut dyn PlanSink,
-    progress: Option<&'a ProgressHandle>,
+    progress: Option<SyncProgress<'a>>,
 }
 
-impl CountingSink<'_> {
-    fn count(&self) {
-        if let Some(progress) = self.progress {
-            progress.inc(1);
+impl PlanTarget<'_> {
+    fn desired(&mut self, action: SyncAction) -> Result<()> {
+        if self
+            .progress
+            .as_mut()
+            .is_some_and(|progress| progress.already_counted(action.path()))
+        {
+            return self.sink.action(action).map(drop);
         }
+        self.action(action)
     }
-}
 
-impl PlanSink for CountingSink<'_> {
     fn action(&mut self, action: SyncAction) -> Result<()> {
-        self.sink.action(action)?;
-        self.count();
+        let disposition = self.sink.action(action)?;
+        self.credit(disposition);
         Ok(())
     }
 
-    fn unchanged(&mut self, refresh: Option<gat_io::StateMutation>) -> Result<()> {
-        self.sink.unchanged(refresh)?;
-        self.count();
+    fn retire_alias(&mut self, parent: &GatPath, early: Option<SyncAction>) -> Result<()> {
+        if let Some(action) = early {
+            let disposition = self.sink.apply(action)?;
+            self.credit(disposition);
+        }
+        self.sink.retiring_alias(parent);
+        Ok(())
+    }
+
+    fn credit(&self, disposition: PathDisposition) {
+        if let Some(progress) = &self.progress {
+            progress.finish(disposition);
+        }
+    }
+
+    fn unchanged(&mut self, change: Option<gat_io::StateMutation>) -> Result<()> {
+        self.sink.unchanged(change)?;
+        self.credit(PathDisposition::Complete);
         Ok(())
     }
 }
@@ -406,6 +538,8 @@ impl Obstruction {
 /// Summary of what a sync run did, or would do under `--dry-run`.
 #[derive(Debug, Clone, Default)]
 pub struct SyncOutcome {
+    /// Distinct cache objects reconstructed from verified working files.
+    pub recovered: usize,
     pub materialized: usize,
     pub replaced: usize,
     /// Managed paths removed by unlinking a file or committing the removal
@@ -416,17 +550,17 @@ pub struct SyncOutcome {
     /// from `replaced`: the desired content/OID never changed here, only
     /// the on-disk representation (copy/reflink/hardlink/symlink).
     pub rematerialized: usize,
-    pub conflicts: Vec<gat_core::lexical_path::GatPath>,
+    pub conflicts: Vec<GatPath>,
     /// Desired paths left unpublished, in path order, because something gat
     /// does not manage is in the way. Unlike `conflicts`, `--force` cannot
     /// resolve these.
-    pub obstructed: Vec<(gat_core::lexical_path::GatPath, Obstruction)>,
-    pub missing: Vec<(gat_core::lexical_path::GatPath, Oid)>,
+    pub obstructed: Vec<(GatPath, Obstruction)>,
+    pub missing: Vec<(GatPath, Oid)>,
     /// Paths where the working file diverged *and* the cache object gat
     /// would have replaced it with is itself corrupted -- not fixable by
     /// `--force` (which would just write back the same bad bytes); needs
     /// `gat sync --repair`.
-    pub corrupted: Vec<(gat_core::lexical_path::GatPath, Oid)>,
+    pub corrupted: Vec<(GatPath, Oid)>,
     pub dry_run: bool,
     /// How reconciling the managed `.gitignore` block with `gat.lock` went
     /// (or, under `--dry-run`, would go); `None` where
@@ -439,7 +573,8 @@ pub struct SyncOutcome {
 impl SyncOutcome {
     #[must_use]
     pub fn did_nothing(&self) -> bool {
-        self.materialized == 0
+        self.recovered == 0
+            && self.materialized == 0
             && self.replaced == 0
             && self.removed == 0
             && self.rematerialized == 0
@@ -505,15 +640,12 @@ fn set_phase(progress: Option<&ProgressHandle>, activity: ProgressActivity) {
     }
 }
 
-/// Reconcile the working tree with `gat.lock` on an already-acquired
-/// [`crate::operation::Operation`]: the sole mutating entry point, used by
-/// `gat sync`, `gat pull`, and every installed Git hook.
+/// Reconcile the working tree locally using an already-acquired operation.
+/// Progress covers every selected path. [`SyncPass`] additionally coordinates
+/// transfers and the retry of unresolved paths across a single operation.
 ///
-/// `--dry-run` plans read-only and never acquires mutation authority. A real
-/// reconciliation proceeds only through `Operation::mutate`, the single
-/// mutation gate, which revalidates the captured desired revision. Callers
-/// reuse one `Operation` across a repair-capable sync's two calls, so both
-/// observe one coherent generation and session.
+/// A preview never acquires mutation authority. Each applying pass uses
+/// `Operation::mutate` to revalidate the captured desired revision.
 ///
 /// # Errors
 ///
@@ -524,24 +656,44 @@ fn set_phase(progress: Option<&ProgressHandle>, activity: ProgressActivity) {
 pub fn sync_from_snapshot(
     operation: &mut crate::operation::Operation<'_>,
     opts: &SyncOptions,
-    progress: Option<&gat_core::progress::ProgressHandle>,
+    progress: Option<&ProgressHandle>,
 ) -> Result<SyncOutcome> {
+    sync_local(operation, opts, progress.map(SyncProgress::all)).map(|(outcome, _)| outcome)
+}
+
+fn sync_local(
+    operation: &mut crate::operation::Operation<'_>,
+    opts: &SyncOptions,
+    progress: Option<SyncProgress<'_>>,
+) -> Result<(SyncOutcome, Option<FileCredits>)> {
     if opts.dry_run {
-        return plan_dry_run(operation, opts, progress);
+        return plan_dry_run(operation, opts, progress.map(|p| p.files))
+            .map(|outcome| (outcome, None));
     }
+    apply_sync(operation, opts, progress, 0)
+}
+
+fn apply_sync(
+    operation: &mut crate::operation::Operation<'_>,
+    opts: &SyncOptions,
+    progress: Option<SyncProgress<'_>>,
+    recovered: usize,
+) -> Result<(SyncOutcome, Option<FileCredits>)> {
     let mut guard = operation.mutate()?;
-    let mut outcome = SyncOutcome::default();
+    let mut outcome = SyncOutcome {
+        recovered,
+        ..SyncOutcome::default()
+    };
     match execute_mutating_sync(&mut guard, opts, progress, &mut outcome) {
-        Ok(()) => Ok(outcome),
+        Ok(credits) => Ok((outcome, credits)),
         Err(error) => Err(error.after(outcome)),
     }
 }
 
 /// `--dry-run`'s read-only path: it never registers cache usage, creates or
 /// writes the materialized-state database, or persists a desired-mirror
-/// refresh. A missing or outdated state database counts as empty (see
-/// `StateStore::open_if_exists`), and the desired side comes from a freshly
-/// loaded `gat.lock`.
+/// refresh. Missing or uninitialized state counts as empty. Supported older
+/// schemas are read in place. The desired side comes from a fresh `gat.lock`.
 fn plan_dry_run(
     operation: &mut crate::operation::Operation<'_>,
     opts: &SyncOptions,
@@ -565,7 +717,15 @@ fn plan_dry_run(
     set_phase(progress, ProgressActivity::ValidatingWorkingTree);
     // Tally while streaming: collecting a plan would retain one action per
     // selected path (every path under `--rematerialize`) just to count it.
-    let mut sink = execute::DryRunPlanSink::new(repo, opts.force);
+    let checkout = store
+        .as_ref()
+        .map(|store| plan::Checkout::with_lock(store, &opts.selection, Some(&desired_lock)));
+    let mut sink = execute::DryRunPlanSink::new(repo);
+    if policy.validation() == Validation::Validate
+        && let Some(view) = &checkout
+    {
+        sink = sink.with_spellings(&view.spellings);
+    }
     session
         .cache_session_mut()
         .sync_scoped_cache(cache_root, |cache| {
@@ -573,15 +733,16 @@ fn plan_dry_run(
                 repo,
                 cache,
                 plan::DesiredSource::Lock {
-                    store: store.as_ref(),
+                    checkout: checkout.as_ref(),
                     lock: &desired_lock,
                 },
                 &opts.selection,
                 policy,
                 merge_window,
-                &mut CountingSink {
+                &mut PlanTarget {
+                    force: opts.force,
                     sink: &mut sink,
-                    progress,
+                    progress: progress.map(SyncProgress::all),
                 },
             )
         })?;
@@ -617,21 +778,23 @@ fn open_revalidated_store(
 fn execute_mutating_sync(
     guard: &mut crate::mutation::MutationGuard<'_, '_>,
     opts: &SyncOptions,
-    progress: Option<&gat_core::progress::ProgressHandle>,
+    counting: Option<SyncProgress<'_>>,
     outcome: &mut SyncOutcome,
-) -> Result<()> {
+) -> Result<Option<FileCredits>> {
     // Both planners below stream from the desired mirror.
+    let progress = counting.map(|p| p.files);
     let mut store = open_revalidated_store(guard, progress)?;
 
-    let (repo, snapshot, session) = guard.operation_mut().split_for_sync();
-    let sync_window = session.limits().sync.dirty_window.get();
-    let merge_window = session.limits().sync.merge_window;
-
+    let operation = guard.operation_mut();
+    let repo = operation.repo();
+    let sync_window = operation.limits().sync.dirty_window;
+    let merge_window = operation.limits().sync.merge_window;
     // Same rebuilt-ledger downgrade as the dry-run path; the flag was loaded
     // when the store opened.
     let policy = opts.policy.for_ledger(store.validation_required());
+    let checkout = plan::Checkout::new(&store, &opts.selection, policy.validation());
 
-    if policy.validation() == Validation::TrustState {
+    let credits = if policy.validation() == Validation::TrustState {
         // Plan only the dirty rows of the desired mirror. The path scope is a
         // lexical range over the dirty index; selection globs are matched in
         // Rust against just those candidates. Rows stream in
@@ -640,46 +803,37 @@ fn execute_mutating_sync(
         // bounded regardless of how many paths are dirty. All chunks share
         // one execution sink, so a publication obstructed by a directory can
         // wait for removals from a later chunk.
-        let scope = opts.selection.scope_path();
         execute_plan(
-            repo,
-            snapshot,
-            session,
+            operation,
+            &checkout,
             opts.force,
             outcome,
-            progress,
+            counting,
             |cache, sink| {
-                let mut after: Option<gat_core::lexical_path::GatPath> = None;
-                loop {
-                    let rows =
-                        store.dirty_rows_in_scope_after(scope, after.as_ref(), sync_window)?;
-                    if rows.is_empty() {
-                        return Ok(());
-                    }
+                store.visit_dirty_pages(&opts.selection, sync_window, |rows| {
                     #[cfg(any(test, feature = "test-support"))]
                     test_support::record_dirty_rows(rows.len());
-                    after = Some(rows[rows.len() - 1].path.clone());
                     set_phase(progress, ProgressActivity::ApplyingChanges);
-                    plan::plan_from_dirty_rows(cache, rows, &opts.selection, sink)?;
-                }
+                    plan::plan_from_dirty_rows(cache, rows, sink)
+                })
             },
         )?;
+        None
     } else {
         // Validation walks every selected path, streaming desired rows from
         // the refreshed mirror rather than reparsing `gat.lock`.
         set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-        execute_plan(
-            repo,
-            snapshot,
-            session,
+        let resolved = execute_plan(
+            operation,
+            &checkout,
             opts.force,
             outcome,
-            progress,
+            counting,
             |cache, sink| {
                 plan::plan_into_sink(
                     repo,
                     cache,
-                    plan::DesiredSource::Store(&store),
+                    plan::DesiredSource::Store(&checkout),
                     &opts.selection,
                     policy,
                     merge_window,
@@ -687,13 +841,26 @@ fn execute_mutating_sync(
                 )
             },
         )?;
-    }
+        follow_up::retry_local(
+            resolved,
+            guard.operation_mut(),
+            &mut store,
+            opts,
+            counting,
+            outcome,
+        )?
+    };
 
     // The managed `.gitignore` block depends on the whole desired set and
     // `git.ignore_patterns`, never on this run's selection.
-    outcome.gitignore =
-        gitignore::reconcile_proven(repo, &mut store.gitignore_state(), snapshot.config(), &[])?;
-    trust_proven_ledger(opts, outcome, &mut store)
+    outcome.gitignore = gitignore::reconcile_proven(
+        repo,
+        &mut store.gitignore_state(),
+        guard.operation().config(),
+        &[],
+    )?;
+    finish_validation(opts, outcome, &mut store)?;
+    Ok(credits)
 }
 
 /// Applies every action `produce` plans, in order, to the working tree and
@@ -701,35 +868,56 @@ fn execute_mutating_sync(
 /// finished path on `progress`. The sink writes through its own connection
 /// because the caller's store stays borrowed by the planner's streaming
 /// reads; WAL lets one writer and readers share the database.
-fn execute_plan(
-    repo: &Repo,
-    snapshot: &crate::snapshot::Snapshot,
-    session: &mut crate::session::Session,
+fn execute_plan<T>(
+    operation: &mut crate::Operation<'_>,
+    checkout: &plan::Checkout<'_>,
     force: bool,
     outcome: &mut SyncOutcome,
-    progress: Option<&ProgressHandle>,
-    produce: impl FnOnce(&gat_io::CacheClient, &mut dyn PlanSink) -> Result<()>,
-) -> Result<()> {
+    progress: Option<SyncProgress<'_>>,
+    produce: impl FnOnce(&gat_io::CacheClient, &mut PlanTarget<'_>) -> Result<T>,
+) -> Result<T> {
+    let (repo, snapshot, session) = operation.split_for_sync();
     let mut write_store = StateStore::open(repo.layout())?;
     let mode = snapshot.materialization_strategy();
     session
         .cache_session_mut()
         .sync_scoped_cache(snapshot.cache_root(), |cache| {
-            execute::ExecutePlanSink::new(repo, cache, mode, &mut write_store, force, outcome)
-                .run(|sink| produce(cache, &mut CountingSink { sink, progress }))
+            execute::ExecutePlanSink::new(
+                repo,
+                cache,
+                mode,
+                &checkout.spellings,
+                &mut write_store,
+                outcome,
+            )
+            .run(|sink| {
+                produce(
+                    cache,
+                    &mut PlanTarget {
+                        force,
+                        sink,
+                        progress,
+                    },
+                )
+            })
         })
 }
 
-/// Marks a rebuilt ledger trustworthy again: only a clean, unrestricted
-/// validated sync has proven every managed path. A rebuilt ledger always
-/// downgrades trust-state to validation, so this never changes an already
-/// trusted ledger.
-fn trust_proven_ledger(
+/// A dirty-row scan cannot prove paths it never visited. Local conflicts
+/// can outlive a cache rebuild without requiring a second full cache scan.
+fn finish_validation(
     opts: &SyncOptions,
     outcome: &SyncOutcome,
     store: &mut StateStore,
 ) -> Result<()> {
-    if opts.selection.is_unrestricted() && outcome.is_clean() && store.validation_required() {
+    let policy = opts.policy.for_ledger(store.validation_required());
+    if !opts.selection.is_unrestricted() || policy.validation() != Validation::Validate {
+        return Ok(());
+    }
+    if outcome.missing.is_empty() && outcome.corrupted.is_empty() {
+        store.finish_cache_rebuild()?;
+    }
+    if outcome.is_clean() && store.validation_required() {
         store.set_validation_required(false)?;
     }
     Ok(())
@@ -744,7 +932,7 @@ pub mod test_support {
         static DIRTY_ROWS_HIGH_WATER: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Records one `dirty_rows_in_scope_after` chunk's row count, for a
+    /// Records one `visit_dirty_pages` chunk's row count, for a
     /// structural test to assert it never exceeds the configured
     /// `sync_dirty_window`.
     pub(crate) fn record_dirty_rows(size: usize) {
@@ -769,8 +957,20 @@ mod tests {
     use crate::repository_mutation::load_materialized_for_test;
     use crate::test_harness::git_repo;
     use crate::test_harness::repository;
-    use gat_core::lexical_path::GatPath;
     use gat_core::oid::Oid;
+
+    #[test]
+    fn recovery_credits_use_one_bit_per_desired_file_and_skip_empty_tails() {
+        let mut credits = FileCredits::default();
+        let supplied = [0, 62, 63, 64, 65, 193];
+        for index in 0..1024 {
+            credits.record(supplied.contains(&index));
+        }
+        assert_eq!(credits.words.len(), 4);
+        for index in 0..1024 {
+            assert_eq!(credits.contains(index), supplied.contains(&index));
+        }
+    }
 
     fn trust_state_opts() -> SyncOptions {
         SyncOptions {
@@ -1231,7 +1431,7 @@ mod tests {
         assert!(outcome.is_clean());
         assert!(outcome.did_nothing());
         outcome.corrupted.push((
-            gat_core::lexical_path::GatPath::parse_canonical("a.bin").unwrap(),
+            GatPath::parse_canonical("a.bin").unwrap(),
             gat_core::oid::Oid::from_hex(&"0".repeat(64)).unwrap(),
         ));
         assert!(!outcome.is_clean());

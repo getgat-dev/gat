@@ -367,6 +367,20 @@ impl GlobFilter {
     pub(crate) fn include_globs(&self) -> &[GatGlobPattern] {
         &self.include.patterns
     }
+
+    pub(crate) fn excluded_subtrees(&self) -> impl Iterator<Item = &str> {
+        self.exclude
+            .patterns
+            .iter()
+            .filter_map(|pattern| match pattern.bound() {
+                GlobBound::Prefix(prefix)
+                    if pattern.as_str().strip_prefix(prefix) == Some("**") =>
+                {
+                    prefix.strip_suffix('/')
+                }
+                _ => None,
+            })
+    }
 }
 
 #[cfg(test)]

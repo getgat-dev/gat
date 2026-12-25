@@ -1,19 +1,179 @@
 //! Streaming object selection for current desired state and Git history.
 
+use super::RemoteCopy;
 use crate::desired_view::DesiredView;
 use crate::history::HistoryError;
+use crate::path_policy::ResolvedRemote;
+use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::LockError;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One required object with a deterministic representative tracked path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedObject {
     pub oid: Oid,
     pub representative_path: GatPath,
+}
+
+/// One demand per destination and OID. Current selections arrive in
+/// strictly increasing path order, so the pinned ledger can answer
+/// questions about paths that have already left the window. Historical
+/// snapshots have no such index and can revisit paths in any order.
+pub struct ObjectDemand<'a, K> {
+    earlier: Option<gat_io::EarlierCopies<'a>>,
+    first: HashMap<Oid, K>,
+    recent: HashSet<(Oid, K)>,
+    overflow_objects: usize,
+}
+
+impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
+    // Keep the first destinations stable. Clearing them all at once makes
+    // a second pass over the same IDs pay for an index seek per object.
+    // Reserve room for nearby repeats even after that table fills.
+    const WINDOW: usize = 96 * 1024;
+    const FIRST_LIMIT: usize = Self::WINDOW - 4096;
+
+    #[must_use]
+    pub fn new(current: Option<DesiredView<'a>>, selection: &'a Selection) -> Self {
+        Self {
+            earlier: current.map(|view| view.earlier_copies(selection)),
+            first: HashMap::new(),
+            recent: HashSet::new(),
+            overflow_objects: 0,
+        }
+    }
+
+    /// The number of distinct admitted objects, independent of routing.
+    #[must_use]
+    pub fn objects(&self) -> usize {
+        self.first.len() + self.overflow_objects
+    }
+
+    /// Offer an eligible path in selection order. Resolve a previous
+    /// path only on an indexed hit, using the same scope and routing as
+    /// for the current one. Excluded paths have no destination.
+    fn admit<E: From<crate::RepositoryStateError>>(
+        &mut self,
+        object: &SelectedObject,
+        destination: K,
+        mut resolve: impl FnMut(&GatPath) -> Result<Option<K>, E>,
+    ) -> Result<bool, E> {
+        if self.first.len() + self.recent.len() >= Self::WINDOW
+            && let Some(earlier) = &mut self.earlier
+        {
+            for (oid, _) in self.recent.drain() {
+                earlier.remember(&oid);
+            }
+        }
+        let oid = object.oid;
+        let retain = self.earlier.is_none() || self.first.len() < Self::FIRST_LIMIT;
+        let mut new_object = match self.first.entry(oid) {
+            Entry::Vacant(slot) if retain => {
+                slot.insert(destination);
+                return Ok(true);
+            }
+            Entry::Occupied(first) if *first.get() == destination => return Ok(false),
+            Entry::Occupied(_) => false,
+            Entry::Vacant(_) => true,
+        };
+        if !self.recent.insert((oid, destination)) {
+            return Ok(false);
+        }
+        if let Some(earlier) = &mut self.earlier {
+            let mut admit = Ok(true);
+            earlier
+                .visit(oid, &object.representative_path, |path| {
+                    admit = resolve(path).map(|key| {
+                        new_object &= key.is_none();
+                        key != Some(destination)
+                    });
+                    matches!(admit, Ok(true))
+                })
+                .map_err(crate::RepositoryStateError::read)?;
+            if !admit? {
+                return Ok(false);
+            }
+            // A different destination can request this object before the
+            // next eviction. Only the index can find its first route.
+            if new_object {
+                earlier.remember(&oid);
+                self.overflow_objects += 1;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A remote copy has one owner. Only current paths waiting for that
+/// copy contribute additional file credits. Historical walks count each
+/// distinct destination and object once across all revisions.
+#[derive(Debug)]
+pub enum CopyRequest {
+    First(RemoteCopy),
+    SharedPath { oid: Oid, destination: RemoteId },
+    RepeatedHistory,
+}
+
+impl ObjectDemand<'_, RemoteId> {
+    /// Resolve a current or historical entry to its destination's demand.
+    pub fn route<E: From<crate::RepositoryStateError>>(
+        &mut self,
+        object: SelectedObject,
+        remote: ResolvedRemote,
+        resolve: impl FnMut(&GatPath) -> Result<Option<RemoteId>, E>,
+    ) -> Result<CopyRequest, E> {
+        let oid = object.oid;
+        let destination = remote.id();
+        if self.admit(&object, destination, resolve)? {
+            Ok(CopyRequest::First(RemoteCopy::new(
+                oid,
+                object.representative_path,
+                remote,
+            )))
+        } else if self.earlier.is_some() {
+            Ok(CopyRequest::SharedPath { oid, destination })
+        } else {
+            Ok(CopyRequest::RepeatedHistory)
+        }
+    }
+}
+
+impl ObjectDemand<'_, ()> {
+    /// All selected paths share one local cache, regardless of route.
+    pub fn request(
+        &mut self,
+        object: &SelectedObject,
+    ) -> Result<bool, crate::RepositoryStateError> {
+        self.admit(object, (), |_| Ok(Some(())))
+    }
+
+    /// Walk history only after all current paths. An object evicted during
+    /// the current walk can still be found in the pinned selection. Retain
+    /// only additional historical objects, whose names have no such index.
+    pub fn request_historical(&mut self, oid: Oid) -> Result<bool, crate::RepositoryStateError> {
+        let Entry::Vacant(slot) = self.first.entry(oid) else {
+            return Ok(false);
+        };
+        if self.recent.contains(&(oid, ())) {
+            return Ok(false);
+        }
+        if let Some(earlier) = &self.earlier
+            && earlier
+                .contains(oid)
+                .map_err(crate::RepositoryStateError::read)?
+        {
+            return Ok(false);
+        }
+        slot.insert(());
+        Ok(true)
+    }
 }
 
 /// Streams selected desired-state rows through an engine-owned error surface.
@@ -54,4 +214,245 @@ where
         Ok(())
     })?;
     Ok(stats.shallow)
+}
+
+/// A sync fetch or repair can satisfy many paths with a single transfer.
+/// With progress enabled, the grouping table doubles as a record of the
+/// files already counted. Otherwise the first input can start immediately.
+pub struct TransferFiles<'a> {
+    files: &'a [(GatPath, Oid)],
+    groups: Option<HashMap<&'a Oid, FileGroup>>,
+}
+
+struct FileGroup {
+    first: usize,
+    /// Cache hits can finish on a verification worker. A group can finish
+    /// only after its first path was admitted, exactly once.
+    pending: AtomicUsize,
+}
+
+impl<'a> TransferFiles<'a> {
+    #[must_use]
+    pub fn new(files: &'a [(GatPath, Oid)], progress: &gat_core::progress::ProgressHandle) -> Self {
+        Self::with_credits(files, progress, |_| false)
+    }
+
+    pub(crate) fn with_credits(
+        files: &'a [(GatPath, Oid)],
+        progress: &gat_core::progress::ProgressHandle,
+        credited: impl Fn(usize) -> bool,
+    ) -> Self {
+        let groups = progress.is_enabled().then(|| {
+            let mut groups = HashMap::new();
+            for (first, (_, oid)) in files.iter().enumerate() {
+                let group = groups.entry(oid).or_insert_with(|| FileGroup {
+                    first,
+                    pending: AtomicUsize::new(0),
+                });
+                if !credited(first) {
+                    *group.pending.get_mut() += 1;
+                }
+            }
+            groups
+        });
+        Self { files, groups }
+    }
+
+    /// The first path for each object in input order, with the number of
+    /// entries to credit when that object completes.
+    pub fn distinct_objects(&self) -> impl Iterator<Item = (&'a GatPath, Oid, u64)> {
+        let mut seen = HashSet::new();
+        self.files
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, (path, oid))| {
+                let count = match &self.groups {
+                    Some(groups) => {
+                        let group = &groups[oid];
+                        (i == group.first).then(|| group.pending.load(Ordering::Relaxed) as u64)
+                    }
+                    None => seen.insert(oid).then_some(1),
+                }?;
+                Some((path, *oid, count))
+            })
+    }
+
+    pub(super) fn credit(&self, oid: &Oid) {
+        if let Some(groups) = &self.groups {
+            groups[oid].pending.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Only a stopped transfer needs the original per-path breakdown.
+    pub(crate) fn credits(&self) -> impl Iterator<Item = bool> {
+        self.groups.iter().flat_map(|groups| {
+            self.files
+                .iter()
+                .map(|(_, oid)| groups[oid].pending.load(Ordering::Relaxed) == 0)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_harness::{TestRepo, git_repo, repository};
+    use gat_core::lock::{Entry, LockShardLevels};
+    use gat_io::StateStore;
+
+    fn oid(n: usize) -> Oid {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+        Oid::from_bytes(bytes)
+    }
+
+    fn ledger<const N: usize>(tmp: &TestRepo, rows: [(&str, Oid); N]) -> StateStore {
+        let repo = repository(tmp.path());
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        let entries = rows.map(|(name, oid)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
+        store
+            .upsert_desired_for_test(&entries, LockShardLevels::FLAT)
+            .unwrap();
+        store
+    }
+
+    // Leave room for one real request before eviction. The filler IDs
+    // never recur, so only the paths under test need ledger rows.
+    fn prime_window<K: Copy + Eq + std::hash::Hash>(demand: &mut ObjectDemand<'_, K>, key: K) {
+        let window = ObjectDemand::<K>::WINDOW;
+        let first = ObjectDemand::<K>::FIRST_LIMIT;
+        demand.first.extend((1..=first).map(|id| (oid(id), key)));
+        demand
+            .recent
+            .extend((first + 1..window).map(|id| (oid(id), key)));
+        demand.overflow_objects = demand.recent.len();
+    }
+
+    #[test]
+    fn current_demand_is_bounded_and_rechecks_eligibility_and_routes_after_eviction() {
+        let tmp = git_repo();
+        let window = ObjectDemand::<u8>::WINDOW;
+        let store = ledger(
+            &tmp,
+            [
+                ("a/mounted", oid(0)),
+                ("b/first", oid(0)),
+                ("c/other", oid(window)),
+                ("d/second", oid(0)),
+                ("e/first", oid(0)),
+                ("f/second", oid(0)),
+            ],
+        );
+
+        let view = DesiredView::new(&store);
+        let scope = Selection::root();
+        let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, 1_u8);
+        let route = |path: &GatPath| match path.as_str() {
+            "a/mounted" => None,
+            "d/second" | "f/second" => Some(2_u8),
+            _ => Some(1_u8),
+        };
+        let mut admitted = Vec::new();
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            let Some(destination) = route(&object.representative_path) else {
+                return Ok(());
+            };
+            let first = demand
+                .admit::<crate::RepositoryStateError>(&object, destination, |p| Ok(route(p)))?;
+            if object.oid == oid(0) && first {
+                admitted.push(object.representative_path);
+            }
+            assert!(demand.first.len() + demand.recent.len() <= window);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(demand.objects(), window + 1);
+        assert_eq!(admitted, ["b/first", "d/second"]);
+    }
+
+    #[test]
+    fn first_routes_survive_eviction_and_overflow_routes_share_one_object() {
+        let tmp = git_repo();
+        let window = ObjectDemand::<u8>::WINDOW;
+        let store = ledger(
+            &tmp,
+            [
+                ("a", oid(0)),      // Last retained first route.
+                ("b", oid(0)),      // Second route fills the remaining space.
+                ("c", oid(window)), // First overflow route after eviction.
+                ("d", oid(0)),      // Still retained.
+                ("e", oid(0)),      // Second route needs the index.
+                ("f", oid(window)), // Same overflow object on another route.
+                ("g", oid(window)),
+            ],
+        );
+        let view = DesiredView::new(&store);
+        let scope = Selection::root();
+        let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, 1_u8);
+        demand.first.remove(&oid(1));
+
+        let route = |p: &GatPath| match p.as_str() {
+            "b" | "e" | "f" | "g" => 2,
+            _ => 1,
+        };
+        let mut admitted = Vec::new();
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            let path = &object.representative_path;
+            if demand.admit::<crate::RepositoryStateError>(&object, route(path), |previous| {
+                assert_ne!(path.as_str(), "d", "the first route should still be local");
+                Ok(Some(route(previous)))
+            })? {
+                admitted.push(object.representative_path);
+            }
+            assert!(demand.first.len() + demand.recent.len() <= window);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(admitted, ["a", "b", "c", "f"]);
+        assert_eq!(demand.objects(), window);
+    }
+
+    #[test]
+    fn historical_fetch_recognizes_evicted_current_objects_and_unselected_copies() {
+        let tmp = git_repo();
+        let scope = Selection::from_scope_patterns(
+            gat_core::lexical_path::GatSubpath::Path(GatPath::parse_canonical("data").unwrap()),
+            Vec::new(),
+            Vec::new(),
+        );
+        let window = ObjectDemand::<()>::WINDOW;
+        let historical = Oid::from_bytes({
+            let mut bytes = [0; 32];
+            bytes[31] = 1; // Shares the prefix and all filter positions with data/a.
+            bytes
+        });
+        let store = ledger(
+            &tmp,
+            [
+                ("data/a", oid(0)),
+                ("data/b", oid(window)),
+                ("outside", historical),
+            ],
+        );
+        let view = DesiredView::new(&store);
+        let mut demand = ObjectDemand::new(Some(view), &scope);
+        prime_window(&mut demand, ());
+        visit_current_state_objects::<crate::RepositoryStateError>(view, &scope, |object| {
+            assert!(demand.request(&object)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(demand.recent.len(), 1);
+        assert!(!demand.request_historical(oid(0)).unwrap());
+        assert!(!demand.request_historical(oid(window)).unwrap());
+        assert!(demand.request_historical(historical).unwrap());
+        assert!(!demand.request_historical(historical).unwrap());
+        assert_eq!(demand.objects(), window + 2);
+        assert_eq!(demand.first.len(), ObjectDemand::<()>::FIRST_LIMIT + 1);
+    }
 }

@@ -48,6 +48,19 @@ fn add_with_options(
     )
 }
 
+fn add_one_at_a_time(
+    repo: &Repo,
+    selector: &str,
+    progress: &dyn ProgressReporter,
+) -> Result<gat_command::AddOutcome> {
+    let request = gat_command::AddRequest {
+        paths: vec![repo.pathspec_base().pathspec(Path::new(selector))?],
+        force: false,
+    };
+    gat_command::test_support::add_with_window(repo, request, std::num::NonZeroUsize::MIN, progress)
+        .map(|(outcome, _)| outcome)
+}
+
 fn oid(hex: &str) -> gat_core::oid::Oid {
     gat_core::oid::Oid::from_hex(hex).unwrap()
 }
@@ -88,9 +101,18 @@ fn partition_with_threads(
         .unwrap()
         .install(|| {
             repo.with_add_state(false, &NoopProgress, |_, desired| {
-                desired
-                    .partition_reusable(candidates)
-                    .map_err(AddError::from)
+                let entries = desired
+                    .materialization_session()
+                    .prepare(candidates, &gat_core::progress::ProgressHandle::default())?;
+                let (reused, ingested): (Vec<_>, Vec<_>) =
+                    entries.into_iter().partition(MaterializedEntry::reused);
+                Ok((
+                    reused,
+                    ingested
+                        .into_iter()
+                        .map(|entry| entry.entry().path.clone())
+                        .collect(),
+                ))
             })
         })
 }
@@ -103,7 +125,7 @@ fn operation_index(
 }
 
 #[test]
-fn add_reports_discovery_when_opening_the_git_index_fails() {
+fn add_finishes_progress_when_opening_the_git_index_fails() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
@@ -112,16 +134,15 @@ fn add_reports_discovery_when_opening_the_git_index_fails() {
 
     assert!(add(&repo, &[PathBuf::from("a.bin")], &progress).is_err());
 
-    let task = progress.only(gat_core::progress::ProgressOperation::DiscoveringFiles);
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
     assert!(task.finished);
     assert_eq!(progress.active_tasks(), 0);
     assert_eq!(progress.max_active_tasks(), 1);
 }
 
-/// Discovery counts every file it finds, whether walked or named. Files
-/// `.gatignore` excludes are not found.
+/// One counter covers both walked and explicitly selected files.
 #[test]
-fn add_discovery_counts_the_files_it_finds() {
+fn add_counts_the_selected_files_once() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::create_dir_all(tmp.path().join("data/sub")).unwrap();
@@ -138,15 +159,21 @@ fn add_discovery_counts_the_files_it_finds() {
     )
     .unwrap();
 
-    let task = progress.only(gat_core::progress::ProgressOperation::DiscoveringFiles);
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
     assert_eq!(task.unit, Some(gat_core::progress::ProgressUnit::Files));
     assert_eq!((task.position, task.total), (3, None));
-    let hashing = progress.only(gat_core::progress::ProgressOperation::Hashing);
-    assert_eq!(hashing.position, 3);
+    assert_eq!(
+        progress
+            .tasks()
+            .iter()
+            .filter(|task| task.unit.is_some())
+            .count(),
+        1
+    );
 }
 
 #[test]
-fn add_reports_loading_and_preparation_before_hashing() {
+fn add_reports_loading_before_file_preparation() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
@@ -170,20 +197,9 @@ fn add_reports_loading_and_preparation_before_hashing() {
         loading_task.activities,
         vec![ProgressActivity::RefreshingDesiredState]
     );
-    assert!(ops.contains(&gat_core::progress::ProgressOperation::DiscoveringFiles));
-    assert!(ops.contains(&gat_core::progress::ProgressOperation::Hashing));
     assert!(
-        operation_index(
-            &ops,
-            gat_core::progress::ProgressOperation::DiscoveringFiles
-        ) < operation_index(&ops, gat_core::progress::ProgressOperation::Hashing)
-    );
-    // Publication (writing the touched shard/lock) is its own final
-    // sequential phase, reported after Hashing.
-    assert!(ops.contains(&gat_core::progress::ProgressOperation::ApplyingChanges));
-    assert!(
-        operation_index(&ops, gat_core::progress::ProgressOperation::Hashing)
-            < operation_index(&ops, gat_core::progress::ProgressOperation::ApplyingChanges)
+        operation_index(&ops, gat_core::progress::ProgressOperation::LoadingState)
+            < operation_index(&ops, gat_core::progress::ProgressOperation::Adding)
     );
     assert_eq!(progress.max_active_tasks(), 1);
 }
@@ -203,7 +219,7 @@ fn large_file_ingestion_counts_one_completed_file() {
 
     add(&repo, &[PathBuf::from("big.bin")], &progress).unwrap();
 
-    let task = progress.only(gat_core::progress::ProgressOperation::Hashing);
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
     assert_eq!(
         task.position, 1,
         "the position must advance exactly once for the one large file ingested, \
@@ -212,14 +228,8 @@ fn large_file_ingestion_counts_one_completed_file() {
     assert_eq!(task.total, None);
 }
 
-/// Desired-state publication,
-/// materialized-state recording, and the `.gitignore` update are all
-/// part of the same final "applying changes" phase, so the
-/// `ApplyingChanges` task's activities must cover all three
-/// sub-steps in order -- none of them may run silently after the task
-/// has already finished.
 #[test]
-fn add_applying_changes_task_covers_publish_materialize_and_gitignore() {
+fn add_keeps_the_file_count_visible_during_publication() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
@@ -227,21 +237,16 @@ fn add_applying_changes_task_covers_publish_materialize_and_gitignore() {
 
     add(&repo, &[PathBuf::from("a.bin")], &progress).unwrap();
 
-    let task = progress.only(gat_core::progress::ProgressOperation::ApplyingChanges);
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
     assert!(task.finished);
-    assert_eq!(
-        task.activities,
-        vec![
-            ProgressActivity::PublishingDesiredState,
-            ProgressActivity::RecordingMaterializedState,
-            ProgressActivity::ReconcilingGitIgnore,
-        ],
-        "all three publication sub-steps must be reported as activity on the one \
-         ApplyingChanges task, in order, before it finishes"
-    );
+    assert_eq!(task.position, 1);
+    assert!(task.activities.ends_with(&[
+        ProgressActivity::PublishingDesiredState,
+        ProgressActivity::ReconcilingGitIgnore,
+    ]));
 }
 
-/// All selectors contribute to one cumulative hashing task, with at most
+/// All selectors contribute to one cumulative file count, with at most
 /// one progress task active even when discovery resumes between selectors.
 #[test]
 fn add_mixing_a_directory_and_a_file_never_has_more_than_one_active_progress_task() {
@@ -260,13 +265,13 @@ fn add_mixing_a_directory_and_a_file_never_has_more_than_one_active_progress_tas
     .unwrap();
 
     assert_eq!(progress.max_active_tasks(), 1);
-    let task = progress.only(gat_core::progress::ProgressOperation::Hashing);
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
     assert_eq!(task.position, 2);
     assert_eq!(task.total, None);
 }
 
 #[test]
-fn add_hashing_progress_is_cumulative_across_windows_and_selectors() {
+fn add_progress_is_cumulative_across_windows_and_selectors() {
     for explicit in [false, true] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
@@ -302,23 +307,266 @@ fn add_hashing_progress_is_cumulative_across_windows_and_selectors() {
         .unwrap();
         assert_eq!(outcome.added_count, 7);
         assert_eq!(high_water, 2);
-        let hashing = progress.only(gat_core::progress::ProgressOperation::Hashing);
-        assert_eq!(hashing.position, 7);
-        assert_eq!(hashing.total, None);
-        assert!(hashing.finished);
+        let adding = progress.only(gat_core::progress::ProgressOperation::Adding);
+        assert_eq!(adding.position, 7);
+        assert_eq!(adding.total, None);
+        assert!(adding.finished);
         assert_eq!(progress.max_active_tasks(), 1);
         assert!(progress.tasks().iter().all(|task| task.finished));
     }
 }
 
-/// A bare glob argument
-/// (`gat add 'dir/*.bin'`) discovers via `add_glob`'s gix-native
-/// pipeline, no different in kind from `add_dir`'s directory
-/// walk -- it must be covered by its own `DiscoveringFiles` task
-/// rather than running silently, and must never overlap with the
-/// subsequent `Hashing` task.
+#[cfg(unix)]
 #[test]
-fn add_bare_glob_is_covered_by_a_discovering_files_task() {
+fn add_credits_prepared_files_before_a_later_subtree_fails_discovery() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir_all(tmp.path().join("data/z")).unwrap();
+    std::fs::write(tmp.path().join("data/a.bin"), b"a").unwrap();
+    std::fs::write(tmp.path().join("data/z/invalid\\name.bin"), b"b").unwrap();
+
+    for selector in ["data", "data/**/*.bin"] {
+        let progress = RecordingProgress::new();
+        let error = add_one_at_a_time(&repo, selector, &progress).unwrap_err();
+        assert!(matches!(error, AddError::RepositoryState(_)));
+        let task = progress.only(gat_core::progress::ProgressOperation::Adding);
+        assert_eq!(task.position, 1);
+        assert!(task.finished);
+        assert!(
+            gat_io::LockStore::load_repository(&layout(tmp.path()))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn streaming_add_never_discovers_its_own_new_cache_entries() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let mut cfg = repo.load_config().unwrap();
+    cfg.cache.location = Some(PathBuf::from("data/z").try_into().unwrap());
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::create_dir_all(tmp.path().join("data/z")).unwrap();
+    let expected = ["data/a", "data/cache.sqlite3", "data/z/user-file"];
+    for name in expected {
+        std::fs::write(tmp.path().join(name), name).unwrap();
+    }
+
+    for selector in ["data", "data/**"] {
+        let outcome = add_one_at_a_time(&repo, selector, &NoopProgress).unwrap();
+        assert_eq!(outcome.added_count, expected.len());
+        let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+        assert!(
+            lock.entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .eq(expected)
+        );
+        assert!(tmp.path().join("data/z/blake3").is_dir());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_add_excludes_the_physical_target_of_a_local_cache_link() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let storage = tmp.path().join("z-cache");
+    std::fs::create_dir(&storage).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".gat")).unwrap();
+    std::os::unix::fs::symlink(&storage, tmp.path().join(".gat/objects")).unwrap();
+    std::fs::write(tmp.path().join("a"), b"tracked").unwrap();
+    std::fs::write(storage.join("user"), b"mine").unwrap();
+
+    // The first window populates storage before discovery descends into it.
+    let outcome = add_one_at_a_time(&repo, ".", &NoopProgress).unwrap();
+    assert_eq!(outcome.added_count, 2);
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert!(
+        lock.entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .eq(["a", "z-cache/user"])
+    );
+    assert!(storage.join("cache.sqlite3").is_file());
+    assert!(matches!(
+        add_one_at_a_time(&repo, "z-cache/cache.sqlite3", &NoopProgress),
+        Err(AddError::Path(
+            gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+        ))
+    ));
+    assert!(matches!(
+        add_one_at_a_time(&repo, "z-cache/blake3/**", &NoopProgress),
+        Err(AddError::NoMatch { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_add_excludes_objects_linked_at_any_level_of_the_hash_namespace() {
+    for level in 1..=3 {
+        check_linked_cache_directory(level);
+    }
+}
+
+#[cfg(unix)]
+fn check_linked_cache_directory(level: usize) {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"tracked").as_bytes());
+    let object = cache_root(&repo).object_path_for_test(&oid);
+    let link = object.ancestors().nth(level).unwrap();
+    let storage = tmp.path().join("z-storage");
+    std::fs::create_dir(&storage).unwrap();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&storage, link).unwrap();
+    std::fs::write(tmp.path().join("a"), b"tracked").unwrap();
+
+    // The first window publishes the object before the walk reaches z-storage.
+    let result = add_one_at_a_time(&repo, ".", &NoopProgress).unwrap();
+    assert_eq!(result.added_count, 1);
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert_eq!(lock.entries.len(), 1);
+    assert_eq!(lock.entries[0].path.as_str(), "a");
+    let physical = object.canonicalize().unwrap();
+    let relative = physical
+        .strip_prefix(storage.canonicalize().unwrap())
+        .unwrap();
+    let explicit = Path::new("z-storage").join(relative);
+    assert!(matches!(
+        add(&repo, &[explicit], &NoopProgress),
+        Err(AddError::Path(
+            gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+        ))
+    ));
+    assert!(matches!(
+        add_one_at_a_time(&repo, "z-storage/**", &NoopProgress),
+        Err(AddError::NoMatch { .. })
+    ));
+
+    // A materialized hardlink can legitimately use the digest as its name.
+    // Exclusion belongs to the physical cache directory, not the inode.
+    let copy = PathBuf::from(oid.to_hex());
+    std::fs::hard_link(&physical, tmp.path().join(&copy)).unwrap();
+    assert_eq!(add(&repo, &[copy], &NoopProgress).unwrap().added_count, 1);
+}
+
+#[test]
+fn direct_add_selectors_cannot_bypass_custom_cache_exclusion() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let mut cfg = repo.load_config().unwrap();
+    cfg.cache.location = Some(PathBuf::from("cache").try_into().unwrap());
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::create_dir_all(tmp.path().join("cache/blake3")).unwrap();
+    std::fs::write(tmp.path().join("a"), b"tracked").unwrap();
+
+    // The first window populates the second selector's directory.
+    let paths = ["a", "cache/blake3"].map(|p| repo.pathspec_base().pathspec(Path::new(p)).unwrap());
+    let (outcome, _) = gat_command::test_support::add_with_window(
+        &repo,
+        gat_command::AddRequest {
+            paths: paths.into(),
+            force: false,
+        },
+        std::num::NonZeroUsize::MIN,
+        &NoopProgress,
+    )
+    .unwrap();
+    assert_eq!(outcome.added_count, 1);
+    let cache = cache_root(&repo);
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"tracked").as_bytes());
+    let object = cache.object_path_for_test(&oid);
+    let object = Path::new("cache").join(object.strip_prefix(cache.display_path()).unwrap());
+    for glob in [PathBuf::from("cache/blake3/**"), object.with_file_name("*")] {
+        assert!(matches!(
+            add_with_options(&repo, &[glob], true, &NoopProgress),
+            Err(AddError::NoMatch { .. })
+        ));
+    }
+    for path in [object, PathBuf::from("cache/cache.sqlite3")] {
+        assert!(tmp.path().join(&path).is_file());
+        assert!(matches!(
+            add_with_options(&repo, &[path], true, &NoopProgress),
+            Err(AddError::Path(
+                gat_engine::WorktreePathError::ForbiddenInfrastructurePath { .. }
+            ))
+        ));
+    }
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert_eq!(lock.entries.len(), 1);
+    assert_eq!(lock.entries[0].path.as_str(), "a");
+}
+
+#[test]
+fn add_excludes_alternate_cache_spellings_only_when_they_alias_storage() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let mut cfg = repo.load_config().unwrap();
+    cfg.cache.location = Some(PathBuf::from("data/z").try_into().unwrap());
+    repo.write_config_fixture(&cfg).unwrap();
+    std::fs::create_dir_all(tmp.path().join("data/z/BLAKE3")).unwrap();
+    std::fs::write(tmp.path().join("data/a"), b"tracked").unwrap();
+    let sensitive = !tmp.path().join("data/z/blake3").exists();
+    if sensitive {
+        std::fs::write(tmp.path().join("data/z/BLAKE3/other"), b"user").unwrap();
+    }
+    let outcome = add_one_at_a_time(&repo, "data", &NoopProgress).unwrap();
+    assert_eq!(outcome.added_count, 1 + usize::from(sensitive));
+    let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    assert_eq!(lock.entries[0].path.as_str(), "data/a");
+    if sensitive {
+        assert_eq!(lock.entries[1].path.as_str(), "data/z/BLAKE3/other");
+    }
+}
+
+#[test]
+fn reused_new_edited_and_evicted_files_share_one_count_even_with_overlapping_selectors() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir(tmp.path().join("files")).unwrap();
+    for name in ["unchanged", "edited", "evicted"] {
+        std::fs::write(tmp.path().join("files").join(name), name).unwrap();
+    }
+    add(&repo, &[PathBuf::from("files")], &NoopProgress).unwrap();
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"evicted").as_bytes());
+    let root = cache_root(&repo);
+    root.make_object_writable_for_test(&oid).unwrap();
+    let object = root.object_path_for_test(&oid);
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(tmp.path().join("files/edited"), b"new content").unwrap();
+    std::fs::write(tmp.path().join("files/new"), b"new file").unwrap();
+    let paths = ["files/unchanged", "files", "files/*"]
+        .map(|path| repo.pathspec_base().pathspec(Path::new(path)).unwrap());
+    let progress = RecordingProgress::new();
+    let (outcome, _) = gat_command::test_support::add_with_window(
+        &repo,
+        gat_command::AddRequest {
+            paths: paths.into(),
+            force: false,
+        },
+        std::num::NonZeroUsize::new(2).unwrap(),
+        &progress,
+    )
+    .unwrap();
+    assert_eq!(outcome.added_count, 4);
+    assert_eq!(std::fs::read(object).unwrap(), b"evicted");
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
+    assert_eq!(task.position, 4);
+    assert_eq!(
+        progress
+            .tasks()
+            .iter()
+            .filter(|task| task.unit.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn add_glob_expansion_and_preparation_share_a_counter() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::create_dir(tmp.path().join("dir")).unwrap();
@@ -328,33 +576,16 @@ fn add_bare_glob_is_covered_by_a_discovering_files_task() {
 
     add(&repo, &[PathBuf::from("dir/*.bin")], &progress).unwrap();
 
-    let ops = progress.operations();
+    let task = progress.only(gat_core::progress::ProgressOperation::Adding);
+    assert_eq!(task.position, 2);
     assert!(
-        ops.contains(&gat_core::progress::ProgressOperation::DiscoveringFiles),
-        "glob expansion must be reported as a DiscoveringFiles task"
+        task.activities
+            .iter()
+            .any(|activity| matches!(activity, ProgressActivity::ExpandingPattern { .. }))
     );
-    assert!(ops.contains(&gat_core::progress::ProgressOperation::Hashing));
-    assert!(
-        operation_index(
-            &ops,
-            gat_core::progress::ProgressOperation::DiscoveringFiles
-        ) < operation_index(&ops, gat_core::progress::ProgressOperation::Hashing),
-        "glob discovery must finish before hashing begins"
-    );
-    assert_eq!(
-        progress.max_active_tasks(),
-        1,
-        "glob discovery and hashing must never be simultaneously active"
-    );
+    assert_eq!(progress.max_active_tasks(), 1);
 }
 
-/// A pending ordinary file argument
-/// followed by a bare glob argument that fails to expand (malformed
-/// pattern syntax, an `Err` from `GatGlobPattern::parse` itself rather
-/// than merely zero matches) must not leave the glob's
-/// `DiscoveringFiles` task overlapping the pending-file flush's own
-/// `DiscoveringFiles`/`Hashing` task. Flushing earlier candidates on
-/// the error path must finish discovery before beginning hashing.
 #[test]
 fn add_pending_file_then_failing_glob_never_overlaps_progress_tasks() {
     for selector in ["data/a.bin", "data", "data/*.bin"] {
@@ -385,11 +616,10 @@ fn add_pending_file_then_failing_glob_never_overlaps_progress_tasks() {
         assert_eq!(
             progress.max_active_tasks(),
             1,
-            "the failing glob's DiscoveringFiles task and the pending file's \
-         own flush-triggered task must never be simultaneously active"
+            "a failing selector must leave the same task available for earlier candidates"
         );
-        let hashing = progress.only(gat_core::progress::ProgressOperation::Hashing);
-        assert_eq!(hashing.position, 1);
+        let adding = progress.only(gat_core::progress::ProgressOperation::Adding);
+        assert_eq!(adding.position, 1);
         assert!(progress.tasks().iter().all(|task| task.finished));
     }
 }
@@ -528,6 +758,373 @@ fn add_repeated_on_an_unchanged_file_never_rehashes_or_reingests_it() {
 }
 
 #[test]
+fn add_never_applies_a_previous_checkouts_proof_to_the_new_lock() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let path = tmp.path().join("tracked.bin");
+    let args = [PathBuf::from("tracked.bin")];
+    std::fs::write(&path, b"old").unwrap();
+    add(&repo, &args, &NoopProgress).unwrap();
+    let original = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let mut checkout = original.clone();
+    checkout.entries[0].oid = cache_root(&repo)
+        .writer()
+        .ingest(&b"new"[..])
+        .unwrap()
+        .0
+        .oid;
+    repo.publish_lock_fixture(&checkout).unwrap();
+
+    // The working file and its proof still describe the previous version.
+    // Add must record those actual bytes even though both versions are cached.
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        add(&repo, &args, &NoopProgress).unwrap();
+        assert_eq!(
+            gat_io::hash_file_call_count(),
+            0,
+            "the old proof rules out reuse"
+        );
+    });
+    assert_eq!(
+        gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap(),
+        original
+    );
+
+    repo.publish_lock_fixture(&checkout).unwrap();
+    std::fs::write(&path, b"new").unwrap();
+    let oid = checkout.entries[0].oid;
+    let cache = cache_root(&repo);
+    cache.open_client().remove_proofs(&[oid]).unwrap();
+    let (reused, ingested) = partition_with_threads(&repo, &["tracked.bin".to_owned()], 1).unwrap();
+    assert!(ingested.is_empty());
+    assert_eq!(reused[0].entry(), &checkout.entries[0]);
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        assert_eq!(
+            cache.open_client().verify(&oid).unwrap(),
+            gat_io::ObjectVerification::Valid
+        );
+        assert_eq!(
+            gat_io::hash_file_call_count(),
+            0,
+            "reuse persisted the new cache proof"
+        );
+    });
+}
+
+#[test]
+fn speculative_staging_reports_the_strategy_even_when_the_object_is_reused() {
+    use gat_core::config::IngestStrategy;
+    use gat_core::lifecycle::Surface;
+    use std::io::Read as _;
+
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let path = tmp.path().join("model");
+    let size = LARGE_FILE_INGEST_THRESHOLD + 1;
+    let cache = cache_root(&repo);
+    let (object, _) = cache
+        .writer()
+        .ingest(std::io::repeat(0).take(size))
+        .unwrap();
+    let checkout = Lock {
+        entries: vec![Entry {
+            path: gp("model"),
+            oid: object.oid,
+        }],
+    };
+    for strategy in [IngestStrategy::Hybrid, IngestStrategy::Mmap] {
+        let mut config = repo.load_config().unwrap();
+        config.cache.ingest_strategy = Some(strategy);
+        repo.write_config_fixture(&config).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        add(&repo, &[PathBuf::from("model")], &NoopProgress).unwrap();
+        repo.publish_lock_fixture(&checkout).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+
+        let notices = std::cell::Cell::new(0);
+        let observe = |surface: Surface<'_>| {
+            assert_eq!(
+                surface,
+                Surface::ConfigValue {
+                    key: "cache.ingest_strategy",
+                    value: strategy.as_str(),
+                }
+            );
+            notices.set(notices.get() + 1);
+        };
+        let request = gat_command::AddRequest {
+            paths: vec![repo.pathspec_base().pathspec(Path::new("model")).unwrap()],
+            force: false,
+        };
+        gat_command::add(&repo, request.clone(), &NoopProgress, &observe).unwrap();
+        assert_eq!(notices.get(), 1);
+        gat_command::add(&repo, request, &NoopProgress, &observe).unwrap();
+        assert_eq!(notices.get(), 1, "stat-only reuse does not stage bytes");
+    }
+}
+
+#[test]
+fn a_same_length_edit_after_a_checkout_switch_is_staged_in_one_read() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let path = tmp.path().join("tracked.bin");
+    let args = [PathBuf::from("tracked.bin")];
+    std::fs::write(&path, b"old").unwrap();
+    add(&repo, &args, &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let desired = cache.writer().ingest(&b"wanted"[..]).unwrap().0.oid;
+    lock.entries[0].oid = desired;
+    repo.publish_lock_fixture(&lock).unwrap();
+
+    std::fs::write(&path, b"edited").unwrap();
+    let mut opened = false;
+    let _guard = gat_io::cache_race_test_hooks::install(path, move |_| {
+        assert!(
+            !std::mem::replace(&mut opened, true),
+            "working file was reopened"
+        );
+    });
+    let _unrelated =
+        gat_io::cache_race_test_hooks::install(cache.object_path_for_test(&desired), |_| {
+            panic!("unrelated cache bytes were read");
+        });
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        add(&repo, &args, &NoopProgress).unwrap();
+        assert_eq!(
+            gat_io::hash_file_call_count(),
+            0,
+            "no separate verification hash"
+        );
+    });
+    let published = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let actual = published.entries[0].oid;
+    assert_ne!(actual, desired);
+    assert_eq!(
+        std::fs::read(cache.object_path_for_test(&actual)).unwrap(),
+        b"edited"
+    );
+    assert_eq!(
+        std::fs::read(cache.object_path_for_test(&desired)).unwrap(),
+        b"wanted"
+    );
+}
+
+#[test]
+fn adopting_another_checkout_repairs_its_corrupt_cached_object() {
+    check_checkout_cache_repair(|object| std::fs::write(object, b"corrupted").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn adopting_another_checkout_replaces_an_unreadable_regular_object() {
+    use std::os::unix::fs::PermissionsExt;
+
+    check_checkout_cache_repair(|object| {
+        // Keep the length so add has to verify the existing object before reuse.
+        std::fs::write(object, b"bad").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(object)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        std::fs::set_permissions(object, std::fs::Permissions::from_mode(0o000)).unwrap();
+    });
+}
+
+fn check_checkout_cache_repair(damage: impl FnOnce(&Path)) {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let path = tmp.path().join("tracked.bin");
+    let args = [PathBuf::from("tracked.bin")];
+    std::fs::write(&path, b"one").unwrap();
+    add(&repo, &args, &NoopProgress).unwrap();
+    let original = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    std::fs::write(&path, b"two versions").unwrap();
+    add(&repo, &args, &NoopProgress).unwrap();
+
+    let cache = cache_root(&repo);
+    let oid = original.entries[0].oid;
+    cache.make_object_writable_for_test(&oid).unwrap();
+    let object = cache.object_path_for_test(&oid);
+    damage(&object);
+    repo.publish_lock_fixture(&original).unwrap();
+    std::fs::write(&path, b"one").unwrap();
+    add(&repo, &args, &NoopProgress).unwrap();
+
+    assert_eq!(std::fs::read(object).unwrap(), b"one");
+    assert_eq!(
+        cache.open_client().verify(&oid).unwrap(),
+        gat_io::ObjectVerification::Valid
+    );
+    assert_eq!(
+        gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn an_unusable_previous_cache_entry_does_not_block_changed_content() {
+    for changed in [b"new".as_slice(), b"new contents"] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let path = tmp.path().join("tracked.bin");
+        let args = [PathBuf::from("tracked.bin")];
+        std::fs::write(&path, b"old").unwrap();
+        add(&repo, &args, &NoopProgress).unwrap();
+        let cache = cache_root(&repo);
+        let old = gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries[0]
+            .oid;
+        cache.make_object_writable_for_test(&old).unwrap();
+        let blocked = cache.object_path_for_test(&old);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"keep").unwrap();
+
+        std::fs::write(&path, changed).unwrap();
+        // Force a new timestamp even on coarse filesystems.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        add(&repo, &args, &NoopProgress).unwrap();
+
+        let new = gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries[0]
+            .oid;
+        assert_eq!(
+            std::fs::read(cache.object_path_for_test(&new)).unwrap(),
+            changed
+        );
+        assert_eq!(std::fs::read(blocked.join("keep")).unwrap(), b"keep");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_source_cannot_replace_a_cache_symlink_before_its_sibling_checks_it() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("tracked"), b"same").unwrap();
+    add(&repo, &[PathBuf::from("tracked")], &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let oid = crate::common::only_tracked_oid(tmp.path());
+    let object = cache.object_path_for_test(&oid);
+    std::fs::remove_file(&object).unwrap();
+    let target = tmp.path().join("unrelated");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, &object).unwrap();
+    std::fs::write(tmp.path().join("new"), b"same").unwrap();
+
+    // A single worker exercises both orders deterministically. Parallel
+    // preparation must also leave the link alone on a failed batch.
+    for threads in [1, 2] {
+        for order in [["new", "tracked"], ["tracked", "new"]] {
+            let files = order.map(String::from);
+            assert!(partition_with_threads(&repo, &files, threads).is_err());
+            assert_eq!(std::fs::read_link(&object).unwrap(), target);
+        }
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+}
+
+#[test]
+fn changed_files_do_not_hash_an_unrelated_cache_candidate() {
+    for previous_checkout in [false, true] {
+        for replacement in [b"new".as_slice(), b"same length"] {
+            let tmp = test_repo();
+            let repo = ::test_support::repository(tmp.path());
+            let file = tmp.path().join("tracked.bin");
+            let args = [PathBuf::from("tracked.bin")];
+            let cached = b"old content";
+            let initial = if previous_checkout {
+                b"previous".as_slice()
+            } else {
+                cached.as_slice()
+            };
+            std::fs::write(&file, initial).unwrap();
+            add(&repo, &args, &NoopProgress).unwrap();
+            let cache = cache_root(&repo);
+            let mut lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+            if previous_checkout {
+                lock.entries[0].oid = cache.writer().ingest(cached.as_slice()).unwrap().0.oid;
+                repo.publish_lock_fixture(&lock).unwrap();
+            } else {
+                std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+            }
+            let candidate = lock.entries[0].oid;
+            cache.open_client().remove_proofs(&[candidate]).unwrap();
+            let _guard = gat_io::cache_race_test_hooks::install(
+                cache.object_path_for_test(&candidate),
+                |_| panic!("add read an unrelated cached object"),
+            );
+            std::fs::write(&file, replacement).unwrap();
+            let _file = (replacement.len() != cached.len()).then(|| {
+                gat_io::cache_race_test_hooks::install(file, |_| {
+                    panic!("a different length should go directly to ingestion")
+                })
+            });
+            add(&repo, &args, &NoopProgress).unwrap();
+            let current = gat_io::LockStore::load_repository(&layout(tmp.path()))
+                .unwrap()
+                .entries[0]
+                .oid;
+            assert_eq!(
+                std::fs::read(cache.object_path_for_test(&current)).unwrap(),
+                replacement
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_cache_verification_allows_siblings_to_check_their_files_in_parallel() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let files = ["a.bin".to_owned(), "b.bin".to_owned()];
+    for path in &files {
+        std::fs::write(tmp.path().join(path), b"shared").unwrap();
+    }
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+    cache.open_client().remove_proofs(&[oid]).unwrap();
+    std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+
+    // Whichever worker starts verifying the cache, the other must be
+    // free to hash its own working file before verification completes.
+    let (started, sibling) = std::sync::mpsc::channel();
+    let _files = files.each_ref().map(|name| {
+        let started = started.clone();
+        gat_io::cache_race_test_hooks::install(tmp.path().join(name), move |_| {
+            started.send(()).unwrap();
+        })
+    });
+    let (verified, checks) = std::sync::mpsc::channel();
+    let _object =
+        gat_io::cache_race_test_hooks::install(cache.object_path_for_test(&oid), move |_| {
+            // The verifying worker has already hashed its own file.
+            for _ in 0..2 {
+                sibling
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("sibling blocked behind cache verification");
+            }
+            verified.send(()).unwrap();
+        });
+
+    let (reused, ingested) = partition_with_threads(&repo, &files, 2).unwrap();
+    assert!(ingested.is_empty());
+    assert_eq!(reused.len(), files.len());
+    assert_eq!(checks.try_iter().count(), 1);
+}
+
+#[test]
 fn readding_shared_content_restores_a_missing_cache_object() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -537,18 +1134,132 @@ fn readding_shared_content_restores_a_missing_cache_object() {
     let paths = [PathBuf::from("*.bin")];
     add(&repo, &paths, &NoopProgress).unwrap();
     let before = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
-    let object = cache_root(&repo).object_path_for_test(&before.entries[0].oid);
+    let root = cache_root(&repo);
+    root.make_object_writable_for_test(&before.entries[0].oid)
+        .unwrap();
+    let object = root.object_path_for_test(&before.entries[0].oid);
     std::fs::remove_file(&object).unwrap();
+    std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
 
-    let outcome = add(&repo, &paths, &NoopProgress).unwrap();
+    let outcome = gat_io::with_exclusive_hash_file_call_count(|| {
+        let outcome = add(&repo, &paths, &NoopProgress).unwrap();
+        assert_eq!(
+            gat_io::hash_file_call_count(),
+            1,
+            "one source staged, one sibling hashed"
+        );
+        outcome
+    });
     assert_eq!(outcome.added_count, 2);
     assert_eq!(std::fs::read(object).unwrap(), b"shared");
     let after = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     assert_eq!(after.entries, before.entries);
 }
 
+fn edited_evicted_copy(root: &Path, edited: &str) -> Repo {
+    let repo = ::test_support::repository(root);
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(root.join(name), b"shared").unwrap();
+    }
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+    cache.make_object_writable_for_test(&oid).unwrap();
+    std::fs::remove_file(cache.object_path_for_test(&oid)).unwrap();
+    crate::common::edit_preserving_stat(&root.join(edited), b"edited");
+    repo
+}
+
 #[test]
-fn partition_reusable_large_unchanged_set_matches_single_threaded_and_default_pools() {
+fn a_failed_add_keeps_the_lock_and_retires_a_disproved_sibling_stat() {
+    let tmp = test_repo();
+    let repo = edited_evicted_copy(tmp.path(), "b.bin");
+    let lock = || gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+    let original = lock();
+    let paths = ["a.bin", "b.bin", "missing"].map(PathBuf::from);
+    add(&repo, &paths, &NoopProgress).unwrap_err();
+    assert_eq!(lock().entries, original.entries);
+    let outcome = ::test_support::sync(&repo, &NoopProgress).unwrap();
+    assert_eq!(outcome.outcome.conflicts, [gp("b.bin")]);
+    assert_eq!(std::fs::read(tmp.path().join("b.bin")).unwrap(), b"edited");
+}
+
+#[test]
+fn readding_evicted_copies_checks_each_selected_file_in_either_order() {
+    let worker = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (edited, new_copy) in [("a.bin", false), ("b.bin", false), ("b.bin", true)] {
+        for split in [false, true] {
+            let tmp = test_repo();
+            let repo = edited_evicted_copy(tmp.path(), edited);
+            if new_copy {
+                std::fs::write(tmp.path().join("0.bin"), b"shared").unwrap();
+            }
+            let cache = cache_root(&repo);
+            let paths = [PathBuf::from("*.bin")];
+            worker
+                .install(|| {
+                    if split {
+                        add_one_at_a_time(&repo, "*.bin", &NoopProgress)
+                    } else {
+                        add(&repo, &paths, &NoopProgress)
+                    }
+                })
+                .unwrap();
+            let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
+            assert_eq!(lock.entries.len(), if new_copy { 3 } else { 2 });
+            for entry in lock.entries {
+                let expected = if entry.path == gp(edited) {
+                    b"edited"
+                } else {
+                    b"shared"
+                };
+                assert_eq!(
+                    entry.oid.as_bytes(),
+                    blake3::hash(expected).as_bytes(),
+                    "edited={edited} split={split} new_copy={new_copy}"
+                );
+                assert_eq!(
+                    std::fs::read(cache.object_path_for_test(&entry.oid)).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn readding_an_edited_source_still_restores_the_original_for_its_sibling() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(tmp.path().join(path), b"shared").unwrap();
+    }
+    add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
+    let cache = cache_root(&repo);
+    let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared").as_bytes());
+    cache.make_object_writable_for_test(&oid).unwrap();
+    std::fs::remove_file(cache.object_path_for_test(&oid)).unwrap();
+    std::fs::remove_dir_all(tmp.path().join(".gat/state")).unwrap();
+    std::fs::write(tmp.path().join("a.bin"), b"edited").unwrap();
+
+    // One worker elects a.bin before learning that its bytes have changed.
+    let files = ["a.bin".to_owned(), "b.bin".to_owned()];
+    let (_, prepared) = partition_with_threads(&repo, &files, 1).unwrap();
+    assert_eq!(prepared, [gp("a.bin"), gp("b.bin")]);
+    for content in [b"edited", b"shared"] {
+        let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(content).as_bytes());
+        assert_eq!(
+            std::fs::read(cache.object_path_for_test(&oid)).unwrap(),
+            content
+        );
+    }
+}
+
+#[test]
+fn prepare_materializations_large_unchanged_set_matches_single_threaded_and_default_pools() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let files: Vec<String> = (0..64).map(|i| format!("bulk/file-{i}.bin")).collect();
@@ -568,7 +1279,7 @@ fn partition_reusable_large_unchanged_set_matches_single_threaded_and_default_po
 }
 
 #[test]
-fn partition_reusable_mixed_classification_matches_single_threaded_and_default_pools() {
+fn prepare_materializations_mixed_classification_matches_single_threaded_and_default_pools() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let tracked = ["stat.bin", "verify.bin", "changed.bin"];
@@ -608,7 +1319,7 @@ fn partition_reusable_mixed_classification_matches_single_threaded_and_default_p
 
 #[cfg(unix)]
 #[test]
-fn partition_reusable_reports_the_first_error_in_input_order() {
+fn prepare_materializations_reports_the_first_error_in_input_order() {
     use std::os::unix::fs::symlink;
 
     let tmp = test_repo();
@@ -1164,7 +1875,7 @@ fn add_refuses_an_explicit_fifo_argument() {
 /// been finished by the `?`-triggered `ProgressTask` drop, not left
 /// dangling -- so once `add` has returned, `RecordingProgress` must
 /// report zero currently-active tasks, regardless of which phase
-/// (`LoadingState`, `DiscoveringFiles`, hashing, `ApplyingChanges`)
+/// (`LoadingState` or `Adding`)
 /// was open at the moment of failure.
 #[test]
 fn add_error_path_leaves_zero_active_progress_tasks() {
@@ -1249,7 +1960,18 @@ fn add_refuses_a_path_owned_by_a_source() {
     // A directory add that reaches into the mount's target must also
     // be refused, even though the argument itself ("data") doesn't
     // name the source's path directly.
-    assert!(add(&repo, &[PathBuf::from("data")], &NoopProgress).is_err());
+    std::fs::write(tmp.path().join("data/a.bin"), b"earlier").unwrap();
+    for selector in ["data", "data/**/*.bin"] {
+        let progress = RecordingProgress::new();
+        let error = add_one_at_a_time(&repo, selector, &progress).unwrap_err();
+        assert!(matches!(error, AddError::MountOwned(_)));
+        assert_eq!(
+            progress
+                .only(gat_core::progress::ProgressOperation::Adding)
+                .position,
+            0
+        );
+    }
     assert!(
         gat_io::LockStore::load_repository(&layout(tmp.path()))
             .unwrap()
@@ -2202,7 +2924,7 @@ fn add_dot_after_state_db_deletion_recovers_without_reingesting_unchanged_files(
 }
 
 /// Each batch needs one exact lookup for both desired IDs and materialized
-/// proofs. Only adding new files requires the two publication queries.
+/// proofs. Only changed lock entries require a read to publish the flat lock.
 #[test]
 fn add_dot_reads_reuse_state_once_per_batch() {
     let tmp = test_repo();
@@ -2225,8 +2947,21 @@ fn add_dot_reads_reuse_state_once_per_batch() {
     assert_eq!(desired_rows_calls(&overlapping), 1);
     assert_eq!(
         adding,
-        re_adding + 2,
-        "adding new files must not look up their desired entries again"
+        re_adding + 1,
+        "adding new files needs only the extra read to publish the flat lock"
+    );
+    let cache = cache_root(&repo);
+    for entry in gat_io::LockStore::load_repository(&layout(tmp.path()))
+        .unwrap()
+        .entries
+    {
+        cache.make_object_writable_for_test(&entry.oid).unwrap();
+    }
+    std::fs::remove_dir_all(cache.display_path()).unwrap();
+    assert_eq!(
+        desired_rows_calls(&root),
+        1,
+        "cache recovery keeps the lock"
     );
 }
 

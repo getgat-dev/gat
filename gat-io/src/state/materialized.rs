@@ -1,3 +1,4 @@
+use crate::worktree::FileIdentity;
 use gat_core::oid::Oid;
 use rusqlite::types::ValueRef;
 use std::collections::HashMap;
@@ -5,19 +6,70 @@ use std::collections::HashMap;
 #[cfg(any(test, feature = "test-support"))]
 use super::Entry;
 use super::{
-    GatPath, Lock, MaterializedRow, MaterializedRows, Result, StatProof, StateMutation,
+    Connection, GatPath, Lock, MaterializedRow, Result, StatProof, StateMutation,
     StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
-    encode_stat_proof, load_materialized_rows, params_from_iter, sql_chunk_size, sql_placeholders,
+    encode_stat_proof, for_sql_chunks, load_materialized_rows, params_from_iter, sql_chunk_size,
+    sql_placeholders,
 };
 
-const MATERIALIZED_SCOPE_SQL: &str = ordered_scope_sql!(
-    "SELECT path, materialized_oid, materialized_proof FROM state WHERE materialized_oid IS NOT NULL"
-);
+/// A bounded cursor over the selected ledger entries of a single snapshot.
+pub struct MaterializedRows<'a> {
+    conn: &'a Connection,
+    pages: super::query::CheckoutScan<'a>,
+    buffer: std::vec::IntoIter<MaterializedRow>,
+}
 
-/// A desired content ID and any proof that still applies to it.
+impl MaterializedRows<'_> {
+    /// Return the next selected materialization in path order.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<MaterializedRow>> {
+        const SQL: (&str, &str) = ordered_range_sql!(
+            "path, materialized_oid, materialized_proof",
+            "materialized_oid IS NOT NULL"
+        );
+        if self.buffer.len() == 0 {
+            self.buffer = self
+                .pages
+                .read(
+                    self.conn,
+                    SQL,
+                    super::query::RANGE_STREAM_PAGE_ROWS,
+                    super::decode_materialized_row,
+                )?
+                .into_iter();
+        }
+        Ok(self.buffer.next())
+    }
+}
+
+/// The desired ID can change independently of the working file. Keep the
+/// proof attached to the identity it actually preserves.
 pub(super) struct ReuseCandidate {
     pub oid: Oid,
-    pub proof: Option<StatProof>,
+    pub prior: Option<FileIdentity>,
+}
+
+pub(super) fn prior_identity(
+    row: &rusqlite::Row<'_>,
+    path: &GatPath,
+) -> Result<Option<FileIdentity>> {
+    let Some(bytes) =
+        super::optional_blob_column(row, 2).state_context("reading materialized content ID")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(FileIdentity {
+        oid: super::decode_oid(bytes, path, "materialized-state row")?,
+        proof: super::optional_blob_column(row, 3)
+            .state_context("reading materialized proof")?
+            .and_then(super::decode_stat_proof),
+    }))
+}
+
+impl MaterializedRow {
+    const fn values(&self) -> (&GatPath, &Oid, Option<&StatProof>) {
+        (&self.path, &self.oid, self.proof.as_ref())
+    }
 }
 
 /// Insert or update the *materialized* half of `rows` inside `tx`
@@ -25,36 +77,29 @@ pub(super) struct ReuseCandidate {
 /// instead of one prepared-statement `execute()` per row. Never touches
 /// `desired_oid`/`desired_shard_id` -- a fresh row gets them as `NULL`, an
 /// existing row keeps whatever it already had.
-fn bulk_upsert_materialized<T>(
+pub(super) fn bulk_upsert_materialized<'a>(
     tx: &rusqlite::Transaction<'_>,
-    rows: &[T],
-    row: impl Fn(&T) -> &MaterializedRow,
+    rows: impl Iterator<Item = (&'a GatPath, &'a Oid, Option<&'a StatProof>)>,
 ) -> Result<()> {
-    for chunk in rows.chunks(sql_chunk_size(3)) {
+    let rows = rows.map(|(path, oid, proof)| (path, oid, proof.map(encode_stat_proof)));
+    for_sql_chunks(rows, sql_chunk_size(3), |chunk| {
         let placeholders = sql_placeholders("(?, ?, ?)", chunk.len());
         let sql = format!(
             "INSERT INTO state (
                  path,
-                 materialized_oid,
+                 stored_oid,
                  materialized_proof
              ) VALUES {placeholders}
              ON CONFLICT(path) DO UPDATE SET
-                 materialized_oid = excluded.materialized_oid,
+                 stored_oid = iif(state.desired_oid = excluded.stored_oid, X'', excluded.stored_oid),
                  materialized_proof = excluded.materialized_proof
-             WHERE state.materialized_oid IS NOT excluded.materialized_oid
+             WHERE state.materialized_oid IS NOT excluded.stored_oid
                 OR state.materialized_proof IS NOT excluded.materialized_proof"
         );
-        // Borrow paths and OIDs; only encoded proofs need temporary storage.
-        // Keep those fixed-size values together instead of allocating per row.
-        let rows = chunk.iter().map(&row);
-        let proofs: Vec<_> = rows
-            .clone()
-            .map(|row| row.proof.as_ref().map(encode_stat_proof))
-            .collect();
-        let params = rows.zip(&proofs).flat_map(|(row, proof)| {
+        let params = chunk.iter().flat_map(|(path, oid, proof)| {
             [
-                ValueRef::Text(row.path.as_str().as_bytes()),
-                ValueRef::Blob(row.oid.as_bytes()),
+                ValueRef::from(path.as_str()),
+                ValueRef::Blob(oid.as_bytes()),
                 proof
                     .as_ref()
                     .map_or(ValueRef::Null, |proof| ValueRef::Blob(proof)),
@@ -63,11 +108,9 @@ fn bulk_upsert_materialized<T>(
         tx.prepare_cached(&sql)
             .state_context("preparing materialized-state upsert")?
             .execute(params_from_iter(params))
-            .with_state_context(|| {
-                format!("upserting materialized-state rows ({})", chunk.len())
-            })?;
-    }
-    Ok(())
+            .with_state_context(|| format!("upserting materialized-state rows ({})", chunk.len()))
+            .map(|_| ())
+    })
 }
 
 /// Refresh only `materialized_proof` for already-materialized rows, in
@@ -124,7 +167,7 @@ fn clear_materialized_exact_tx<'path>(
         tx,
         paths,
         "DELETE FROM state WHERE path = ?1 AND desired_oid IS NULL",
-        "UPDATE state SET materialized_oid = NULL, materialized_proof = NULL
+        "UPDATE state SET stored_oid = NULL, materialized_proof = NULL
          WHERE path = ?1 AND materialized_oid IS NOT NULL",
     )
 }
@@ -145,7 +188,7 @@ fn clear_materialized_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) 
     .state_context("pruning emptied state rows")?;
     tx.execute(
         "UPDATE state
-         SET materialized_oid = NULL,
+         SET stored_oid = NULL,
              materialized_proof = NULL
          WHERE materialized_oid IS NOT NULL
            AND (path = ?1 OR (path >= ?2 AND path < ?3))",
@@ -186,7 +229,7 @@ impl StateStore {
     /// Load every materialized row, sorted by path -- the same order a
     /// flat `gat.lock`-format file's rows were always written in. This is
     /// the full-scan path for whole-repo operations; scoped reads should
-    /// prefer [`Self::with_rows_in_scope`].
+    /// prefer [`Self::with_materialized_rows`].
     pub fn load_all(&self) -> Result<Lock> {
         Ok(Lock {
             entries: self
@@ -213,7 +256,7 @@ impl StateStore {
     /// with rows in scope rather than total rows in the state table.
     ///
     /// Test-only `Entry`-typed counterpart to [`Self::load_all`]; production
-    /// reads use [`Self::with_rows_in_scope`].
+    /// reads use [`Self::with_materialized_rows`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_scope(&self, scope: &str) -> Result<Vec<Entry>> {
         Ok(self
@@ -223,13 +266,19 @@ impl StateStore {
             .collect())
     }
 
-    /// Test-only collected form of a scoped [`Self::with_rows_in_scope`]
+    /// Test-only collected form of a scoped [`Self::with_materialized_rows`]
     /// scan.
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_scope_raw(&self, scope: &str) -> Result<Vec<MaterializedRow>> {
         let scope = scope.strip_suffix('/').unwrap_or(scope);
         let (lower, upper) = descendant_range(scope);
-        load_materialized_rows(&self.conn, MATERIALIZED_SCOPE_SQL, (scope, &lower, &upper))
+        load_materialized_rows(
+            &self.conn,
+            "SELECT path, materialized_oid, materialized_proof FROM state
+             WHERE materialized_oid IS NOT NULL AND (path = ?1 OR (path >= ?2 AND path < ?3))
+             ORDER BY path",
+            (scope, &lower, &upper),
+        )
     }
 
     /// Fetch only the named materialized paths in bounded batches.
@@ -252,8 +301,8 @@ impl StateStore {
 
     /// The desired ID and prior proof share one row. An exact lookup avoids
     /// scanning unrelated rows between sparse matches or revisiting a file
-    /// that multiple selectors chose. A missing materialization can still be
-    /// verified by hashing. A conflicting one always requires ingestion.
+    /// that multiple selectors chose. Keep the desired ID even if the last
+    /// checkout differs, but never trust a proof belonging to that other ID.
     pub(super) fn reuse_candidates(
         &self,
         paths: &[GatPath],
@@ -268,32 +317,59 @@ impl StateStore {
                 #[cfg(any(test, feature = "test-support"))]
                 super::test_support::record_candidate_row_visited();
                 let desired = super::decode_desired_row(row)?;
-                let materialized = super::optional_blob_column(row, 2)
-                    .state_context("reading materialized content ID")?;
-                let proof = if let Some(bytes) = materialized {
-                    if super::decode_oid(bytes, &desired.path, "materialized-state row")? != desired.oid {
-                        return Ok(());
-                    }
-                    super::optional_blob_column(row, 3)
-                        .state_context("reading materialized proof")?
-                        .and_then(super::decode_stat_proof)
-                } else {
-                    None
-                };
-                candidates.insert(desired.path, ReuseCandidate { oid: desired.oid, proof });
+                let prior = prior_identity(row, &desired.path)?;
+                candidates.insert(desired.path, ReuseCandidate { oid: desired.oid, prior });
                 Ok(())
             },
         )?;
         Ok(candidates)
     }
 
+    /// Merge a single page of lock candidates with the ordered ledger
+    /// results. The lock already owns validated paths. No second copy of
+    /// each path or lookup table is needed to attach its prior proof.
+    pub(crate) fn load_recovery_priors<'a>(
+        &self,
+        files: impl Iterator<Item = (&'a GatPath, &'a mut Option<FileIdentity>)>,
+    ) -> Result<()> {
+        let mut files: Vec<_> = files.collect();
+        files.sort_unstable_by_key(|&(path, _)| path);
+        let mut paths: Vec<_> = files.iter().map(|&(path, _)| path.as_str()).collect();
+        paths.dedup();
+        let mut files = files.into_iter().peekable();
+        self.visit_ordered_rows(
+            &paths,
+            "SELECT path, desired_oid, materialized_oid, materialized_proof FROM state
+             WHERE materialized_proof IS NOT NULL",
+            |row| {
+                let name = super::text_column(row, 0)?;
+                while let Some((path, prior)) = files.next_if(|(path, _)| path.as_str() <= name) {
+                    if path.as_str() == name {
+                        // One unreadable accelerator must not hide valid
+                        // proofs for the remaining repair sources.
+                        *prior = prior_identity(row, path).ok().flatten();
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
     fn visit_exact_rows<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a GatPath>,
         select: &'static str,
+        visit: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_ordered_rows(&super::sorted_unique_paths(paths), select, visit)
+    }
+
+    fn visit_ordered_rows(
+        &self,
+        paths: &[&str],
+        select: &'static str,
         mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
     ) -> Result<()> {
-        let paths = super::sorted_unique_paths(paths);
         for chunk in paths.chunks(sql_chunk_size(1)) {
             let placeholders = sql_placeholders("?", chunk.len());
             let sql = format!("{select} AND path IN ({placeholders}) ORDER BY path");
@@ -313,55 +389,22 @@ impl StateStore {
         Ok(())
     }
 
-    /// Run `f` against a `path`-ordered cursor over either every
-    /// materialized row (`scope = None`) or exactly `scope` plus
-    /// everything nested under it (`scope = Some(...)`, same lexical
-    /// byte-range semantics as `descendant_range`) -- without first
-    /// collecting the scan into a `Vec<MaterializedRow>`.
-    ///
-    /// This is the production read path for sync planning: the
-    /// `rusqlite::Statement`/`Rows` backing
-    /// the cursor stay borrowed for the duration of `f` and never escape
-    /// this call, so a full-repo plan avoids holding a second
-    /// complete materialized snapshot in memory alongside the desired
-    /// state. `load_all_raw`/`load_scope_raw` remain for tests/equivalence
-    /// assertions and any caller that genuinely wants a `Vec`.
-    pub fn with_rows_in_scope<T, E>(
+    /// Keep a preview's ledger view consistent across disjoint includes
+    /// and page boundaries, including inside an already pinned operation.
+    pub fn with_materialized_rows<T, E>(
         &self,
-        scope: Option<&gat_core::lexical_path::GatPath>,
+        selection: &gat_core::selection::Selection,
         f: impl FnOnce(MaterializedRows<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
     where
         E: From<StateStoreError>,
     {
-        if let Some(scope) = scope {
-            let (lower, upper) = descendant_range(scope.as_str());
-            let mut stmt = self
-                .conn
-                .prepare(MATERIALIZED_SCOPE_SQL)
-                .state_context("preparing materialized-state scope cursor")
-                .map_err(E::from)?;
-            let rows = stmt
-                .query((scope.as_str(), &lower, &upper))
-                .state_context("opening materialized-state scope cursor")
-                .map_err(E::from)?;
-            f(MaterializedRows { rows })
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT path, materialized_oid, materialized_proof
-                     FROM state
-                     WHERE materialized_oid IS NOT NULL ORDER BY path",
-                )
-                .state_context("preparing materialized-state cursor")
-                .map_err(E::from)?;
-            let rows = stmt
-                .query([])
-                .state_context("opening materialized-state cursor")
-                .map_err(E::from)?;
-            f(MaterializedRows { rows })
-        }
+        let _snapshot = self.read_snapshot()?;
+        f(MaterializedRows {
+            conn: &self.conn,
+            pages: super::query::CheckoutScan::new(super::DesiredQuery::for_selection(selection)),
+            buffer: std::vec::IntoIter::default(),
+        })
     }
 
     /// Insert or update the materialized half of rows for `entries` in
@@ -387,9 +430,44 @@ impl StateStore {
             .conn
             .transaction()
             .state_context("beginning materialized-state transaction")?;
-        bulk_upsert_materialized(&tx, rows, |row| row)?;
+        bulk_upsert_materialized(&tx, rows.iter().map(MaterializedRow::values))?;
         tx.commit()
             .state_context("committing materialized-state upsert")
+    }
+
+    /// Discard metadata disproved by a coherent read. Keep both identities
+    /// so the next checkout can still recognize the old and new content.
+    pub fn invalidate_proofs(&mut self, rows: &[MaterializedRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .state_context("beginning materialized-state transaction")?;
+        {
+            // The observing reader can still be pinned to an earlier
+            // snapshot. A concurrent checkout may have replaced its proof.
+            let mut invalidate = tx
+                .prepare_cached(
+                    "UPDATE state SET materialized_proof = NULL
+                 WHERE path = ?1 AND materialized_oid = ?2 AND materialized_proof = ?3",
+                )
+                .state_context("preparing materialized stat invalidation")?;
+            for row in rows {
+                if let Some(proof) = row.proof() {
+                    invalidate
+                        .execute((
+                            row.path().as_str(),
+                            row.oid().as_bytes(),
+                            encode_stat_proof(proof).as_slice(),
+                        ))
+                        .state_context("invalidating materialized stat proofs")?;
+                }
+            }
+        }
+        tx.commit()
+            .state_context("committing materialized stat invalidations")
     }
 
     /// Clear the materialized half of exactly the rows for `paths` (no
@@ -467,12 +545,15 @@ impl StateStore {
         });
         for run in runs {
             match &run[0].0 {
-                StateMutationKind::Upsert(_) => bulk_upsert_materialized(&tx, run, |op| {
-                    let StateMutationKind::Upsert(row) = &op.0 else {
-                        unreachable!("run contains only upserts");
-                    };
-                    row
-                })?,
+                StateMutationKind::Upsert(_) => bulk_upsert_materialized(
+                    &tx,
+                    run.iter().map(|op| {
+                        let StateMutationKind::Upsert(row) = &op.0 else {
+                            unreachable!("run contains only upserts");
+                        };
+                        row.values()
+                    }),
+                )?,
                 StateMutationKind::RefreshStat { .. } => {
                     bulk_refresh_materialized_proofs(&tx, run, |op| {
                         let StateMutationKind::RefreshStat { path, proof } = &op.0 else {
@@ -480,6 +561,25 @@ impl StateStore {
                         };
                         (path, proof)
                     })?;
+                }
+                StateMutationKind::Rename { .. } => {
+                    // The new name can sort before the old one and already
+                    // have been materialized in this very transaction.
+                    let mut transfer = tx.prepare_cached(
+                        "UPDATE state AS dest SET
+                            stored_oid = (SELECT iif(materialized_oid = dest.desired_oid, X'', materialized_oid)
+                                          FROM state WHERE path = ?1)
+                         WHERE dest.path = ?2 AND dest.materialized_oid IS NULL",
+                    )?;
+                    let mut retired = Vec::with_capacity(run.len());
+                    for mutation in run {
+                        let StateMutationKind::Rename { old, new, .. } = &mutation.0 else {
+                            unreachable!("run contains only renames");
+                        };
+                        transfer.execute((old.as_str(), new.as_str()))?;
+                        retired.push(old);
+                    }
+                    clear_materialized_exact_tx(&tx, retired)?;
                 }
                 StateMutationKind::RemoveExact(_) => {
                     let paths = run.iter().map(|op| {
@@ -500,6 +600,47 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_attaches_only_matching_proofs_across_gaps_and_repeated_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let mut store = StateStore::open(&layout).unwrap();
+        let path = |name| GatPath::parse_canonical(name).unwrap();
+        let entries = [("a", 1), ("b", 2), ("c", 3)].map(|(name, byte)| MaterializedRow {
+            path: path(name),
+            oid: Oid::from_bytes([byte; 32]),
+            proof: (byte != 2).then(|| StatProof::for_test(4, 1, 0)),
+        });
+        store.upsert_rows(&entries).unwrap();
+        let files = ["c", "a", "missing", "b", "c"].map(path);
+        let mut priors = [None; 5];
+        store
+            .load_recovery_priors(files.iter().zip(&mut priors))
+            .unwrap();
+        let actual = priors.map(|prior| prior.map(|identity| identity.oid));
+        let [a, _, c] = entries.map(|row| Some(row.oid()));
+        assert_eq!(actual, [c, a, None, None, c]);
+    }
+
+    #[test]
+    fn stat_invalidation_only_clears_the_observed_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let mut store = StateStore::open(&layout).unwrap();
+        let observed = ["a", "b", "c"].map(|name| MaterializedRow {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes([1; 32]),
+            proof: Some(StatProof::for_test(4, 1, 0)),
+        });
+        let mut current = observed.clone();
+        current[1].oid = Oid::from_bytes([2; 32]);
+        current[2].proof = Some(StatProof::for_test(4, 2, 0));
+        store.upsert_rows(&current).unwrap();
+        store.invalidate_proofs(&observed).unwrap();
+        current[0].proof = None;
+        assert_eq!(store.load_all_raw().unwrap(), current);
+    }
 
     #[test]
     fn materialized_bindings_preserve_paths_oids_and_optional_proofs() {
@@ -529,6 +670,36 @@ mod tests {
                 row.proof = row.proof.is_none().then_some(proof);
             }
         }
+    }
+
+    #[test]
+    fn a_spelling_change_transfers_only_the_previous_oid_until_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let mut store = StateStore::open(&layout).unwrap();
+        let path = |name| GatPath::parse_canonical(name).unwrap();
+        let row = |name, version| MaterializedRow {
+            path: path(name),
+            oid: Oid::from_bytes([version; 32]),
+            proof: Some(StatProof::for_test(u64::from(version), 0, 0)),
+        };
+        store.upsert_rows(&[row("A", 1), row("B", 2)]).unwrap();
+        store
+            .upsert_desired_for_test(
+                &[row("a", 3).into_entry(), row("b", 4).into_entry()],
+                crate::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+        store
+            .apply_batch(&[
+                StateMutation::upsert(row("b", 4)),
+                StateMutation::transfer_ownership(path("A"), path("a")),
+                StateMutation::transfer_ownership(path("B"), path("b")),
+            ])
+            .unwrap();
+        let mut edited = row("a", 1);
+        edited.proof = None;
+        assert_eq!(store.load_all_raw().unwrap(), [edited, row("b", 4)]);
     }
 
     #[test]

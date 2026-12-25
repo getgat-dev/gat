@@ -438,6 +438,7 @@ mod git;
 mod journal;
 mod local_directory;
 mod lock;
+mod oid_filter;
 mod remote;
 mod repository_layout;
 mod sql;
@@ -504,21 +505,23 @@ pub use git::{
     test_support as git_test_support,
 };
 pub use state::{
-    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError, DesiredQuery,
-    DesiredRefresh, DesiredRefreshError, DesiredRemoval, DesiredRow, DesiredStateOpenError,
-    DesiredStateSession, DesiredWalk, DirtyRow, GitIgnoreProof, GitIgnoreState,
-    MaterializationPreparationError, MaterializedRow, MountMutationSession, MountReplayResult,
-    PreparedMaterialization, PreparedRepositoryMove, StateDatabaseHealth, StateDatabaseUnreadable,
-    StateMaintenanceError, StateMutation, StateSqlError, StateSqlErrorKind, StateStore,
-    StateStoreError, count_stale_sidecars, inspect_database, rebuild_atomically,
-    remove_stale_sidecars,
+    CheckoutRow, CheckoutRows, CheckoutSpellings, DesiredMutationOpenError, DesiredMutationSession,
+    DesiredPublicationError, DesiredQuery, DesiredRefresh, DesiredRefreshError, DesiredRemoval,
+    DesiredRow, DesiredStateOpenError, DesiredStateSession, DesiredWalk, DirtyRow, EarlierCopies,
+    GitIgnoreProof, GitIgnoreState, MaterializationPreparationError, MaterializedRow,
+    MountMutationSession, MountReplayResult, PreparedMaterialization, PreparedRepositoryMove,
+    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, StateMutation,
+    StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, count_stale_sidecars,
+    inspect_database, rebuild_atomically, remove_stale_sidecars,
 };
 pub use worktree::{
-    DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,
+    CacheRepairBatch, DestinationKind as WorktreeDestinationKind, EntryKind as WorktreeEntryKind,
     Materialization as WorktreeMaterialization, MovePathError, Obstruction as WorktreeObstruction,
-    PendingMove, PruneError, RemovalReceipt, RemovePathError, RestoreMoveDestinationError,
-    RollbackMoveError, WorktreeClient, WorktreeFileStatus, WorktreeMutationError,
-    WorktreePathError, WorktreeStatusKind,
+    PendingMove, PruneError, RecoveryEvidence, RecoveryMode, RecoverySources, RemovalReceipt,
+    RemovePathError, RestoreMoveDestinationError, Retirement as WorktreeRetirement,
+    RollbackMoveError, WorktreeBatch, WorktreeCheck, WorktreeCheckout, WorktreeClient,
+    WorktreeFileStatus, WorktreeGuard, WorktreeMutationError, WorktreePathError, WorktreeSource,
+    WorktreeStatusKind, WorktreeValidation,
 };
 
 #[cfg(any(test, feature = "test-support"))]

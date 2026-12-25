@@ -150,6 +150,30 @@ pub(crate) fn classify_atomic_filesystem(source: &AtomicError) -> FilesystemFail
         .map_or(FilesystemFailureKind::Unavailable, classify_io_kind)
 }
 
+/// Filesystem failures can surface while checking an object, staging a
+/// working file, or publishing a download. Preserve the same classification
+/// across all three operations, including the final atomic write.
+pub(crate) fn classify_cache_filesystem(source: &gat_io::CacheError) -> FilesystemFailureKind {
+    use gat_io::CacheError;
+    match source {
+        CacheError::DirectoryUnavailable { source, .. }
+        | CacheError::TempFileUnavailable { source, .. }
+        | CacheError::PathUnreadable { source, .. }
+        | CacheError::SourceUnreadable { source }
+        | CacheError::EntryUnwritable { source, .. }
+        | CacheError::EntryUnreadable { source, .. } => classify_io(source),
+        CacheError::Atomic(source) => classify_atomic_filesystem(source),
+        CacheError::WorktreeState(source) => match classify_state(source) {
+            StateFailureKind::PermissionDenied => FilesystemFailureKind::PermissionDenied,
+            StateFailureKind::StorageExhausted => FilesystemFailureKind::StorageExhausted,
+            _ => FilesystemFailureKind::Unavailable,
+        },
+        CacheError::MaterializationFailed { .. } | CacheError::State(_) => {
+            FilesystemFailureKind::Unavailable
+        }
+    }
+}
+
 pub(crate) fn classify_lock(source: &LockError) -> RepositoryAccessFailureKind {
     RepositoryAccessFailureKind::Lock(classify_lock_kind(source))
 }

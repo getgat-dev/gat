@@ -15,12 +15,12 @@
 use super::failure::{BatchFailure, LowestFailure};
 use super::in_flight::InFlight;
 use super::presence::{PresenceGroups, PresenceProbeError, RemotePresenceError, presence_stream};
+use super::selection::CopyRequest;
 use super::spawned::Spawned;
 use super::upload::{
-    ExecutedUpload, PreparedUpload, UploadError, WorkerError, cache_error_kind, execute_upload,
-    worker_error,
+    ExecutedUpload, PreparedUpload, UploadError, WorkerError, execute_upload, worker_error,
 };
-use super::{RemotePresenceObligation, Routing, TransferServices};
+use super::{Routing, TransferCacheError, TransferCacheOperation, TransferServices};
 use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
@@ -30,10 +30,11 @@ use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{
-    CacheError, CompletedCacheVerification, RemoteClient, RemoteError, VerifiedCacheEntry,
-    VerifiedCacheObject,
+    CacheVerificationFailure, CompletedCacheVerification, RemoteClient, RemoteError,
+    VerifiedCacheEntry, VerifiedCacheObject,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 
 const VERIFICATION_BATCH_SIZE: usize = 128;
 /// A batch hashes its objects in parallel but completes only with its slowest
@@ -41,15 +42,23 @@ const VERIFICATION_BATCH_SIZE: usize = 128;
 /// large object while bounding queued hashing work and coordinator commits.
 const MAX_ACTIVE_VERIFICATIONS: usize = 4;
 
-/// One route-resolved object that should be published to a remote.
+/// One object at a resolved destination, identified by its first selected path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishObject {
+pub struct RemoteCopy {
     pub oid: Oid,
     pub representative_path: GatPath,
     pub remote: ResolvedRemote,
 }
 
-impl PublishObject {
+impl super::in_flight::Transfer for RemoteCopy {
+    type Key = (Oid, RemoteId);
+
+    fn key(&self) -> Self::Key {
+        (self.oid, self.remote.id())
+    }
+}
+
+impl RemoteCopy {
     #[must_use]
     pub const fn new(oid: Oid, representative_path: GatPath, remote: ResolvedRemote) -> Self {
         Self {
@@ -57,20 +66,6 @@ impl PublishObject {
             representative_path,
             remote,
         }
-    }
-}
-
-impl RemotePresenceObligation for PublishObject {
-    fn oid(&self) -> Oid {
-        self.oid
-    }
-
-    fn resolved_remote(&self) -> &ResolvedRemote {
-        &self.remote
-    }
-
-    fn representative_path(&self) -> &GatPath {
-        &self.representative_path
     }
 }
 
@@ -103,11 +98,25 @@ pub enum PublishError {
 /// finished afterward. Otherwise call
 /// [`Self::finish`] once the walk ends, even when the walk itself failed, so
 /// an earlier object's failure takes precedence and nothing is abandoned.
-pub struct Publisher<'op>(Pipeline<'op, PublishObject, Publish>);
+pub struct Publisher<'op>(Box<Pipeline<'op, Publish>>);
 
 impl<'op> Publisher<'op> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
-        Self(Pipeline::new(services, progress))
+        Self(Box::new(Pipeline::new(services, progress)))
+    }
+
+    /// Allow a current-state obligation missing on the remote and in the
+    /// cache to supply its bytes from the selected working file.
+    #[must_use]
+    pub fn with_worktree_recovery(
+        mut self,
+        view: crate::DesiredView<'op>,
+        selection: &'op gat_core::selection::Selection,
+        eligible: impl FnMut(&GatPath) -> bool + 'op,
+    ) -> Self {
+        self.0.worktree =
+            Some(view.recovery_sources(self.0.services.recovery_source(), selection, eligible));
+        self
     }
 
     /// How obligations resolve to remotes in this operation.
@@ -116,7 +125,7 @@ impl<'op> Publisher<'op> {
         self.0.services.routing()
     }
 
-    /// Admits `obligation`, returning the publisher once fewer than the
+    /// Admit a selected path and return the publisher once fewer than the
     /// in-flight limit remain admitted. `retired` receives every obligation
     /// whose status is final, in input order.
     ///
@@ -125,10 +134,10 @@ impl<'op> Publisher<'op> {
     /// request drained.
     pub fn publish(
         mut self,
-        obligation: PublishObject,
-        retired: &mut impl FnMut(PublishObject, PublishStatus),
+        request: CopyRequest,
+        retired: &mut impl FnMut(RemoteCopy, PublishStatus),
     ) -> Result<Self, PublishError> {
-        self.0.admit(obligation, retired)?;
+        self.0.admit(request, retired)?;
         Ok(self)
     }
 
@@ -138,7 +147,7 @@ impl<'op> Publisher<'op> {
     /// Returns the lowest-index failure, or cancellation.
     pub fn finish(
         mut self,
-        retired: &mut impl FnMut(PublishObject, PublishStatus),
+        retired: &mut impl FnMut(RemoteCopy, PublishStatus),
     ) -> Result<(), PublishError> {
         self.0.conclude(retired)
     }
@@ -147,11 +156,11 @@ impl<'op> Publisher<'op> {
 /// Streams obligations into one presence-only pipeline that reports, in
 /// input order, whether each object exists on its remote. Admission, errors
 /// and finishing follow [`Publisher`].
-pub struct PresenceCheck<'op, T: RemotePresenceObligation>(Pipeline<'op, T, Check>);
+pub struct PresenceCheck<'op>(Box<Pipeline<'op, Check>>);
 
-impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
+impl<'op> PresenceCheck<'op> {
     pub(crate) fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
-        Self(Pipeline::new(services, progress))
+        Self(Box::new(Pipeline::new(services, progress)))
     }
 
     /// How obligations resolve to remotes in this operation.
@@ -160,17 +169,17 @@ impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
         self.0.services.routing()
     }
 
-    /// Admits `obligation`; `retired` receives `(obligation, present)` in
+    /// Admit a selected path. The callback receives each distinct copy and its presence in
     /// input order.
     ///
     /// # Errors
     /// See [`Publisher::publish`].
     pub fn check(
         mut self,
-        obligation: T,
-        retired: &mut impl FnMut(T, bool),
+        request: CopyRequest,
+        retired: &mut impl FnMut(RemoteCopy, bool),
     ) -> Result<Self, RemotePresenceError> {
-        self.0.admit(obligation, retired)?;
+        self.0.admit(request, retired)?;
         Ok(self)
     }
 
@@ -178,7 +187,10 @@ impl<'op, T: RemotePresenceObligation> PresenceCheck<'op, T> {
     ///
     /// # Errors
     /// See [`Publisher::finish`].
-    pub fn finish(mut self, retired: &mut impl FnMut(T, bool)) -> Result<(), RemotePresenceError> {
+    pub fn finish(
+        mut self,
+        retired: &mut impl FnMut(RemoteCopy, bool),
+    ) -> Result<(), RemotePresenceError> {
         self.0.conclude(retired)
     }
 }
@@ -196,12 +208,12 @@ trait Mode: Sized {
     const PRESENT: Self::Status;
     fn cancelled() -> Self::Error;
     /// Resolves an obligation whose object its remote lacks.
-    fn absent<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>, index: usize);
+    fn absent(pipeline: &mut Pipeline<'_, Self>, index: usize);
     /// Starts mode-specific work that is ready to run.
-    fn start<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>);
-    fn process<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>, work: Self::Work);
-    fn spawn_upload<T: RemotePresenceObligation>(
-        pipeline: &mut Pipeline<'_, T, Self>,
+    fn start(pipeline: &mut Pipeline<'_, Self>);
+    fn process(pipeline: &mut Pipeline<'_, Self>, work: Self::Work);
+    fn spawn_upload(
+        pipeline: &mut Pipeline<'_, Self>,
         upload: Self::Upload,
         lease: crate::remote_executor::TransferLease,
     );
@@ -230,18 +242,18 @@ impl Mode for Check {
         RemotePresenceError::Cancelled
     }
 
-    fn absent<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>, index: usize) {
+    fn absent(pipeline: &mut Pipeline<'_, Self>, index: usize) {
         pipeline.complete(index, false);
     }
 
-    fn start<T: RemotePresenceObligation>(_: &mut Pipeline<'_, T, Self>) {}
+    fn start(_: &mut Pipeline<'_, Self>) {}
 
-    fn process<T: RemotePresenceObligation>(_: &mut Pipeline<'_, T, Self>, work: Self::Work) {
+    fn process(_: &mut Pipeline<'_, Self>, work: Self::Work) {
         match work {}
     }
 
-    fn spawn_upload<T: RemotePresenceObligation>(
-        _: &mut Pipeline<'_, T, Self>,
+    fn spawn_upload(
+        _: &mut Pipeline<'_, Self>,
         upload: Self::Upload,
         _: crate::remote_executor::TransferLease,
     ) {
@@ -272,33 +284,26 @@ impl Mode for Publish {
         PublishError::Upload(UploadError::Cancelled)
     }
 
-    fn absent<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>, index: usize) {
-        let oid = pipeline.state.in_flight.get(index).oid();
+    fn absent(pipeline: &mut Pipeline<'_, Self>, index: usize) {
+        let oid = pipeline.state.in_flight.get(index).oid;
         pipeline.state.register_verification(oid, index);
     }
 
     /// Starts every verification batch a free slot allows. Nothing in this
     /// pipeline invalidates the cache memo, so concurrent batches commit
     /// against the generation they were prepared from.
-    fn start<T: RemotePresenceObligation>(pipeline: &mut Pipeline<'_, T, Self>) {
+    fn start(pipeline: &mut Pipeline<'_, Self>) {
         while let Some(oids) = pipeline.state.start_verification_batch() {
             let prepared = pipeline
                 .services
                 .cache_session
                 .prepare_verification(pipeline.services.cache_root, &oids);
-            let executor = pipeline.services.remote_executor.clone();
-            pipeline.spawned.spawn(async move {
-                let result = match executor.local(move || prepared.verify()).await {
-                    Ok(result) => result.map_err(Into::into),
-                    Err(source) => Err(CacheVerificationError::Worker(source)),
-                };
-                RemoteCompletion::Work(PublishWork::Verification { oids, result })
-            });
+            pipeline.start_verification(oids, prepared);
         }
     }
 
-    fn spawn_upload<T: RemotePresenceObligation>(
-        pipeline: &mut Pipeline<'_, T, Self>,
+    fn spawn_upload(
+        pipeline: &mut Pipeline<'_, Self>,
         upload: PreparedUpload,
         lease: crate::remote_executor::TransferLease,
     ) {
@@ -312,10 +317,7 @@ impl Mode for Publish {
         });
     }
 
-    fn process<T: RemotePresenceObligation>(
-        pipeline: &mut Pipeline<'_, T, Self>,
-        work: PublishWork,
-    ) {
+    fn process(pipeline: &mut Pipeline<'_, Self>, work: PublishWork) {
         match work {
             PublishWork::Upload(ExecutedUpload {
                 result_index: index,
@@ -335,6 +337,21 @@ impl Mode for Publish {
                 }
             },
             PublishWork::Verification { oids, result } => {
+                // A recovery page keeps its verification slot. Slow working
+                // files cannot block progress on other batches or uploads.
+                let result = match (result, &mut pipeline.worktree) {
+                    (Ok(ticket), Some(sources)) => {
+                        match pipeline.state.prepare_recovery(ticket, sources) {
+                            Ok(ControlFlow::Continue(page)) => {
+                                pipeline.start_verification(oids, page);
+                                return;
+                            }
+                            Ok(ControlFlow::Break(complete)) => Ok(complete),
+                            Err(error) => Err(error.into()),
+                        }
+                    }
+                    (result, _) => result,
+                };
                 pipeline.state.finish_verification_batch();
                 let result = result.and_then(|completed| {
                     pipeline
@@ -384,6 +401,10 @@ impl WaitingObligations {
     }
     fn minimum(&self) -> usize {
         self.additional.iter().copied().fold(self.first, usize::min)
+    }
+
+    fn needed_before(&self, frontier: usize) -> bool {
+        self.iter().any(|&index| index < frontier)
     }
 }
 
@@ -446,8 +467,8 @@ impl<U> RemoteQueues<U> {
 /// Coordinator state, independent of the services it drives. Every
 /// collection is bounded by the admitted obligations, except the per-remote
 /// queues, of which there is one per remote seen.
-struct PipelineState<T, M: Mode> {
-    in_flight: InFlight<T, M::Status>,
+struct PipelineState<M: Mode> {
+    in_flight: InFlight<RemoteCopy, M::Status>,
     queues: Vec<(RemoteId, RemoteQueues<M::Upload>)>,
     positions: BTreeMap<RemoteId, usize>,
     scheduled: BTreeSet<usize>,
@@ -473,7 +494,7 @@ enum QueueKind {
     Upload,
 }
 
-impl<T, M: Mode> Default for PipelineState<T, M> {
+impl<M: Mode> Default for PipelineState<M> {
     fn default() -> Self {
         Self {
             in_flight: InFlight::default(),
@@ -492,7 +513,7 @@ impl<T, M: Mode> Default for PipelineState<T, M> {
     }
 }
 
-impl<T, M: Mode> PipelineState<T, M> {
+impl<M: Mode> PipelineState<M> {
     /// Drops buffered presence entries and uploads that will never start, so
     /// their remotes keep no admission place after the pipeline ends.
     fn abandon_queued_work(&mut self) {
@@ -504,13 +525,11 @@ impl<T, M: Mode> PipelineState<T, M> {
             }
         }
     }
-}
 
-impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     /// Queues the presence check of the admitted obligation at `index`.
     /// Remotes keep their first-seen position in the admission rotation.
     fn queue_presence(&mut self, index: usize) {
-        let id = self.in_flight.get(index).resolved_remote().id();
+        let id = self.in_flight.get(index).remote.id();
         let position = *self.positions.entry(id).or_insert_with(|| {
             self.queues.push((id, RemoteQueues::default()));
             self.queues.len() - 1
@@ -632,7 +651,7 @@ impl<T: RemotePresenceObligation, M: Mode> PipelineState<T, M> {
     ) -> bool {
         let eligible = verification
             .get(&oid)
-            .is_some_and(|waiting| waiting.iter().any(|index| *index < frontier));
+            .is_some_and(|waiting| waiting.needed_before(frontier));
         if !eligible {
             verification.remove(&oid);
         }
@@ -705,30 +724,46 @@ impl<W: Send + 'static> Spawned<RemoteCompletion<W>> {
 
 /// One operation's long-lived presence pipeline: the services it drives,
 /// the clients of remotes opened so far, and every spawned request.
-struct Pipeline<'op, T: RemotePresenceObligation, M: Mode> {
+struct Pipeline<'op, M: Mode> {
     services: TransferServices<'op>,
     clients: BTreeMap<RemoteId, RemoteClient>,
-    state: PipelineState<T, M>,
+    state: PipelineState<M>,
     spawned: Spawned<RemoteCompletion<M::Work>>,
+    worktree: Option<gat_io::RecoverySources<'op>>,
     progress: ProgressHandle,
 }
 
-impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
+impl<'op, M: Mode> Pipeline<'op, M> {
     fn new(services: TransferServices<'op>, progress: ProgressHandle) -> Self {
         Self {
             services,
             clients: BTreeMap::new(),
             state: PipelineState::default(),
             spawned: Spawned::default(),
+            worktree: None,
             progress,
         }
     }
 
     fn admit(
         &mut self,
-        obligation: T,
-        retired: &mut impl FnMut(T, M::Status),
+        request: CopyRequest,
+        retired: &mut impl FnMut(RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
+        let obligation = match request {
+            CopyRequest::First(object) => object,
+            CopyRequest::SharedPath { oid, destination } => {
+                if self.state.in_flight.share(
+                    self.services.limits.transfer.in_flight,
+                    &self.progress,
+                    (oid, destination),
+                ) {
+                    return self.make_room(retired);
+                }
+                return Ok(());
+            }
+            CopyRequest::RepeatedHistory => return Ok(()),
+        };
         let index = self.state.in_flight.admit(obligation);
         if index == 0 {
             self.progress.set_activity(M::ACTIVITY);
@@ -739,7 +774,15 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
             Ok(()) => self.state.queue_presence(index),
             Err(error) => self.state.record_error(index, error.into()),
         }
-        self.advance(retired, self.services.limits.transfer.in_flight.get() - 1);
+        self.make_room(retired)
+    }
+
+    fn make_room(
+        &mut self,
+        retired: &mut impl FnMut(RemoteCopy, M::Status),
+    ) -> Result<(), M::Error> {
+        let keep = self.services.limits.transfer.in_flight.get() - 1;
+        self.advance(retired, keep);
         if self.stopping() {
             self.drain(retired);
             return Err(self.stopped(retired));
@@ -752,7 +795,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     /// on the coordinator: a readiness check blocks on the runtime.
     fn open_remote(&mut self, index: usize) -> Result<(), RemotePresenceError> {
         let obligation = self.state.in_flight.get(index);
-        let remote = obligation.resolved_remote();
+        let remote = &obligation.remote;
         self.services.validate_remote(remote)?;
         let std::collections::btree_map::Entry::Vacant(entry) = self.clients.entry(remote.id())
         else {
@@ -779,19 +822,25 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
 
     /// Reports what a drained, stopping pipeline completed, including work
     /// behind the failed obligation, and returns why it stopped.
-    fn stopped(&mut self, retired: &mut impl FnMut(T, M::Status)) -> M::Error {
+    fn stopped(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status)) -> M::Error {
         self.state.in_flight.abandon(retired);
         self.state.error.take_or(M::cancelled)
     }
 
     /// Finishes every started request and releases queued places.
-    fn drain(&mut self, retired: &mut impl FnMut(T, M::Status)) {
+    fn drain(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status)) {
         self.advance(retired, 0);
         self.release_queued();
+        self.services
+            .cache_session
+            .finish_recovery(self.worktree.take());
     }
 
     /// Drains every admitted obligation and reports the outcome.
-    fn conclude(&mut self, retired: &mut impl FnMut(T, M::Status)) -> Result<(), M::Error> {
+    fn conclude(
+        &mut self,
+        retired: &mut impl FnMut(RemoteCopy, M::Status),
+    ) -> Result<(), M::Error> {
         self.drain(retired);
         if self.stopping() {
             return Err(self.stopped(retired));
@@ -808,7 +857,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     /// obligations remain admitted, or after a failure or cancellation until
     /// every spawned request finished. Blocks on the runtime only while it
     /// must wait, so admission below the limit costs no runtime entry.
-    fn advance(&mut self, retired: &mut impl FnMut(T, M::Status), keep: usize) {
+    fn advance(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status), keep: usize) {
         loop {
             // Coalesce ready completions, e.g. cache misses, before starting
             // the work they enable.
@@ -857,7 +906,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
                     index,
                     lease,
                 } => {
-                    let oid = self.state.in_flight.get(index).oid();
+                    let oid = self.state.in_flight.get(index).oid;
                     let limit = self.clients[&remote_id].presence_batch_limit();
                     if let Some(group) =
                         self.state
@@ -881,7 +930,7 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
     fn process(&mut self, completion: RemoteCompletion<M::Work>) {
         match completion {
             RemoteCompletion::Presence { index, result } => {
-                let remote = self.state.in_flight.get(index).resolved_remote().id();
+                let remote = self.state.in_flight.get(index).remote.id();
                 self.state.presence_groups.finished(remote);
                 match result {
                     Ok(true) => self.complete(index, M::PRESENT),
@@ -903,11 +952,9 @@ impl<'op, T: RemotePresenceObligation, M: Mode> Pipeline<'op, T, M> {
 
     fn complete(&mut self, index: usize, status: M::Status) {
         self.state.in_flight.complete(index, status);
-        self.progress.inc(1);
+        self.progress.inc(self.state.in_flight.entries(index));
     }
-}
 
-impl<T: RemotePresenceObligation, M: Mode> Pipeline<'_, T, M> {
     /// Releases admission places of uploads that will never start.
     fn release_queued(&mut self) {
         self.state.abandon_queued_work();
@@ -917,7 +964,7 @@ impl<T: RemotePresenceObligation, M: Mode> Pipeline<'_, T, M> {
     }
 }
 
-impl<T: RemotePresenceObligation, M: Mode> Drop for Pipeline<'_, T, M> {
+impl<M: Mode> Drop for Pipeline<'_, M> {
     /// Reached without draining only while a panic unwinds: spawned work is
     /// aborted (see [`Spawned`]), uncollected completions are lost, and queued
     /// admission places are released. A publisher collects nothing that
@@ -927,7 +974,39 @@ impl<T: RemotePresenceObligation, M: Mode> Drop for Pipeline<'_, T, M> {
     }
 }
 
-impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
+impl PipelineState<Publish> {
+    fn prepare_recovery(
+        &self,
+        mut ticket: CompletedCacheVerification,
+        sources: &mut gat_io::RecoverySources<'_>,
+    ) -> Result<
+        ControlFlow<CompletedCacheVerification, gat_io::PreparedCacheVerification>,
+        CacheVerificationFailure,
+    > {
+        // A failure can arrive while a verification or a previous page
+        // is running. Recheck only unresolved objects before each refill.
+        if let Some(frontier) = self.error.frontier() {
+            ticket.retain_recovery(|oid| self.verification[oid].needed_before(frontier));
+        }
+        ticket.prepare_recovery(sources, |oid| {
+            let first = self.verification.get(oid)?.minimum();
+            Some(self.in_flight.get(first).representative_path.clone())
+        })
+    }
+}
+
+impl Pipeline<'_, Publish> {
+    fn start_verification(&mut self, oids: Vec<Oid>, prepared: gat_io::PreparedCacheVerification) {
+        let executor = self.services.remote_executor.clone();
+        self.spawned.spawn(async move {
+            let result = match executor.local(move || prepared.verify()).await {
+                Ok(result) => result.map_err(Into::into),
+                Err(source) => Err(CacheVerificationError::Worker(source)),
+            };
+            RemoteCompletion::Work(PublishWork::Verification { oids, result })
+        });
+    }
+
     /// Attributes a failed verification of `failed` to its lowest waiting
     /// obligation and retries the batch's other OIDs that are still needed
     /// before it.
@@ -937,7 +1016,7 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
             .state
             .in_flight
             .get(error_index)
-            .representative_path()
+            .representative_path
             .clone();
         self.state.record_error(
             error_index,
@@ -954,7 +1033,20 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
         );
         for (oid, verification) in oids.into_iter().zip(verified) {
             let waiting = self.state.resolve_verification(oid);
+            let cancelled = self.services.remote_executor.is_cancelled();
             let status = match verification {
+                VerifiedCacheEntry::Deferred => {
+                    // A slower presence check may have added an earlier
+                    // obligation while the rest of the batch was running.
+                    for &index in waiting.iter() {
+                        self.state.register_verification(oid, index);
+                    }
+                    continue;
+                }
+                // Completed cache-only checks still retire on cancellation. A
+                // stopped worktree search has not established a cache miss.
+                VerifiedCacheEntry::Missing if cancelled && self.worktree.is_some() => continue,
+                VerifiedCacheEntry::Valid(_) if cancelled => continue,
                 VerifiedCacheEntry::Valid(source) => {
                     for &index in waiting.iter() {
                         if let Err(source) =
@@ -983,8 +1075,8 @@ impl<T: RemotePresenceObligation> Pipeline<'_, T, Publish> {
 
 /// Queues `index`'s upload on its remote unless an earlier failure excludes
 /// it. A remote that cannot prepare the write fails it without queueing.
-fn enqueue_upload<T: RemotePresenceObligation>(
-    state: &mut PipelineState<T, Publish>,
+fn enqueue_upload(
+    state: &mut PipelineState<Publish>,
     clients: &BTreeMap<RemoteId, RemoteClient>,
     index: usize,
     source: VerifiedCacheObject,
@@ -993,8 +1085,8 @@ fn enqueue_upload<T: RemotePresenceObligation>(
         return Ok(());
     }
     let object = state.in_flight.get(index);
-    let id = object.resolved_remote().id();
-    let upload = PreparedUpload::new(object.oid(), &clients[&id], source, index)?;
+    let id = object.remote.id();
+    let upload = PreparedUpload::new(object.oid, &clients[&id], source, index)?;
     let position = state.positions[&id];
     let queue = &mut state.queues[position].1;
     if queue.is_empty() {
@@ -1009,18 +1101,16 @@ fn enqueue_upload<T: RemotePresenceObligation>(
 }
 
 fn cache_verification_error(path: GatPath, source: CacheVerificationError) -> UploadError {
-    match source {
-        CacheVerificationError::Verification(source) => cache_error(path, source.into_source()),
-        CacheVerificationError::Worker(source) => UploadError::TaskFailed { path, source },
-    }
-}
-
-fn cache_error(path: GatPath, source: CacheError) -> UploadError {
-    UploadError::CacheVerification {
-        kind: cache_error_kind(&source),
-        path,
-        source: super::TransferCacheSource::new(source),
-    }
+    let (operation, source) = match source {
+        CacheVerificationError::Verification(CacheVerificationFailure::Inspect {
+            source, ..
+        }) => (TransferCacheOperation::Verify, source),
+        CacheVerificationError::Verification(CacheVerificationFailure::Recover {
+            source, ..
+        }) => (TransferCacheOperation::Recover, source),
+        CacheVerificationError::Worker(source) => return UploadError::TaskFailed { path, source },
+    };
+    UploadError::Cache(TransferCacheError::new(operation, path, source))
 }
 
 #[cfg(test)]
@@ -1046,19 +1136,20 @@ mod tests {
         )
         .unwrap();
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
-        let mut pipeline = Pipeline::<PublishObject, Check>::new(
-            operation.transfer_services(),
-            ProgressHandle::default(),
-        );
+        let mut pipeline =
+            Pipeline::<Check>::new(operation.transfer_services(), ProgressHandle::default());
         let count = 200;
         let mut retired = 0;
-        let mut record = |_: PublishObject, present: bool| {
+        let mut record = |_: RemoteCopy, present: bool| {
             assert!(!present);
             retired += 1;
         };
         for tag in 0..count {
             pipeline
-                .admit(publish_object(resolved.id(), tag), &mut record)
+                .admit(
+                    CopyRequest::First(publish_object(resolved.id(), tag)),
+                    &mut record,
+                )
                 .unwrap();
         }
         pipeline.conclude(&mut record).unwrap();
@@ -1075,7 +1166,7 @@ mod tests {
     fn assert_send_static<T: Send + 'static>() {}
 
     /// A pipeline state with every object admitted and queued for presence.
-    fn admitted_state(objects: &[PublishObject]) -> PipelineState<PublishObject, Publish> {
+    fn admitted_state(objects: &[RemoteCopy]) -> PipelineState<Publish> {
         let mut state = PipelineState::default();
         for object in objects {
             let index = state.in_flight.admit(object.clone());
@@ -1084,10 +1175,10 @@ mod tests {
         state
     }
 
-    fn publish_object(remote_id: RemoteId, tag: u8) -> PublishObject {
+    fn publish_object(remote_id: RemoteId, tag: u8) -> RemoteCopy {
         let mut bytes = [0; 32];
         bytes[0] = tag;
-        PublishObject::new(
+        RemoteCopy::new(
             Oid::from_bytes(bytes),
             GatPath::parse_canonical("f").unwrap(),
             ResolvedRemote::for_test(remote_id),
@@ -1096,7 +1187,7 @@ mod tests {
 
     #[test]
     fn publish_transport_types_are_worker_safe() {
-        assert_send_static::<PublishObject>();
+        assert_send_static::<RemoteCopy>();
         assert_send_static::<PublishStatus>();
         assert_send_static::<PublishError>();
     }
@@ -1171,7 +1262,7 @@ mod tests {
 
     #[test]
     fn verification_registration_shares_pending_work_until_resolved() {
-        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let mut state = PipelineState::<Publish>::default();
         let oid = Oid::from_bytes([7; 32]);
         state.register_verification(oid, 3);
         state.register_verification(oid, 1);
@@ -1196,8 +1287,25 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_obligation_joining_a_running_batch_takes_error_precedence() {
+        let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a", "b"]);
+        let mut first = publish_object(handles[0].id(), 1);
+        let mut second = publish_object(handles[1].id(), 1);
+        first.representative_path = GatPath::parse_canonical("earlier").unwrap();
+        second.representative_path = GatPath::parse_canonical("later").unwrap();
+        let oid = first.oid;
+        let mut state = admitted_state(&[first, second]);
+
+        state.register_verification(oid, 1);
+        assert_eq!(state.start_verification_batch(), Some(vec![oid]));
+        assert_eq!(state.verification_error_index(&[oid]), 1);
+        state.register_verification(oid, 0);
+        assert_eq!(state.verification_error_index(&[oid]), 0);
+    }
+
+    #[test]
     fn an_oid_pruned_past_the_frontier_is_verified_again_for_an_earlier_obligation() {
-        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let mut state = PipelineState::<Publish>::default();
         let error = || PublishError::Upload(UploadError::Cancelled);
         let oid = Oid::from_bytes([9; 32]);
         state.register_verification(oid, 10);
@@ -1216,7 +1324,7 @@ mod tests {
 
     #[test]
     fn earlier_failure_prunes_pending_work_and_late_completions() {
-        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let mut state = PipelineState::<Publish>::default();
         let oid = |tag| Oid::from_bytes([tag; 32]);
         let error = || PublishError::Upload(UploadError::Cancelled);
         state.register_verification(oid(1), 1);
@@ -1240,7 +1348,7 @@ mod tests {
 
     #[test]
     fn an_oid_dropped_from_a_failed_batch_is_verified_again_for_an_earlier_obligation() {
-        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let mut state = PipelineState::<Publish>::default();
         let error = || PublishError::Upload(UploadError::Cancelled);
         let [failing, later] = [Oid::from_bytes([1; 32]), Oid::from_bytes([2; 32])];
         state.register_verification(failing, 3);
@@ -1282,7 +1390,7 @@ mod tests {
 
     #[test]
     fn verification_overlaps_a_bounded_number_of_batches() {
-        let mut state = PipelineState::<PublishObject, Publish>::default();
+        let mut state = PipelineState::<Publish>::default();
         let batches = MAX_ACTIVE_VERIFICATIONS + 1;
         state.pending_verification.extend(
             (0..batches * VERIFICATION_BATCH_SIZE)
@@ -1373,7 +1481,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut state = admitted_state(&objects);
         state.record_error(4, PublishError::Upload(UploadError::Cancelled));
-        let queued = |state: &PipelineState<PublishObject, Publish>| {
+        let queued = |state: &PipelineState<Publish>| {
             let mut indices: Vec<_> = state
                 .queues
                 .iter()
@@ -1599,7 +1707,7 @@ mod tests {
     /// test delivers their remote completions in any order it chooses.
     fn with_pipeline<M: Mode>(
         count: u8,
-        test: impl FnOnce(&mut Pipeline<'_, PublishObject, M>, &mut Vec<(u8, M::Status)>),
+        test: impl FnOnce(&mut Pipeline<'_, M>, &mut Vec<(u8, M::Status)>),
     ) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
@@ -1614,10 +1722,8 @@ mod tests {
         )
         .unwrap();
         let resolved = crate::transfer::fixtures::resolved(&operation, "origin");
-        let mut pipeline = Pipeline::<PublishObject, M>::new(
-            operation.transfer_services(),
-            ProgressHandle::default(),
-        );
+        let mut pipeline =
+            Pipeline::<M>::new(operation.transfer_services(), ProgressHandle::default());
         for tag in 0..count {
             let object = publish_object(resolved.id(), tag);
             pipeline.state.in_flight.admit(object);
@@ -1628,16 +1734,16 @@ mod tests {
 
     /// Delivers a presence outcome as if its probe had been started.
     fn complete_presence<M: Mode>(
-        pipeline: &mut Pipeline<'_, PublishObject, M>,
+        pipeline: &mut Pipeline<'_, M>,
         index: usize,
         result: Result<bool, PresenceProbeError>,
     ) {
-        let remote = pipeline.state.in_flight.get(index).resolved_remote().id();
+        let remote = pipeline.state.in_flight.get(index).remote.id();
         pipeline.state.presence_groups.mark_started_for_test(remote);
         pipeline.process(RemoteCompletion::Presence { index, result });
     }
 
-    fn error_index<M: Mode>(pipeline: &Pipeline<'_, PublishObject, M>) -> Option<usize> {
+    fn error_index<M: Mode>(pipeline: &Pipeline<'_, M>) -> Option<usize> {
         pipeline.state.error.frontier()
     }
 
@@ -1674,7 +1780,7 @@ mod tests {
                 }
                 assert_eq!(error_index(pipeline), Some(1), "order {order:?}");
                 assert_eq!(*retired, [(0, true)], "order {order:?}");
-                let mut record = |object: PublishObject, present| {
+                let mut record = |object: RemoteCopy, present| {
                     retired.push((object.oid.as_bytes()[0], present));
                 };
                 assert!(matches!(
@@ -1686,9 +1792,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn withdrawn_recovery_restarts_only_for_an_earlier_obligation_that_joined_late() {
+        with_pipeline::<Publish>(3, |pipeline, _| {
+            let first = pipeline.state.in_flight.get(0).clone();
+            let oid = first.oid;
+            let late = pipeline.state.in_flight.admit(first);
+            pipeline.state.register_verification(oid, late);
+            assert_eq!(pipeline.state.start_verification_batch(), Some(vec![oid]));
+            let client = pipeline.services.cache_root.deferred_client();
+            let ticket = client.prepare_verification(&[oid]).verify().unwrap();
+            pipeline
+                .state
+                .record_error(2, PublishError::Upload(UploadError::Cancelled));
+            let lock = gat_core::lock::Lock::default();
+            let selection = gat_core::selection::Selection::root();
+            let mut sources = gat_io::RecoverySources::from_lock(
+                pipeline.services.recovery_source(),
+                &lock,
+                &selection,
+                None,
+            );
+            let ticket = pipeline
+                .state
+                .prepare_recovery(ticket, &mut sources)
+                .unwrap()
+                .break_value()
+                .expect("no new worker after the failure");
+            let verified = client.commit_verified_objects(ticket).unwrap();
+            pipeline.state.register_verification(oid, 0);
+            pipeline.state.finish_verification_batch();
+            pipeline.apply_verified_batch(vec![oid], verified);
+            assert_eq!(pipeline.state.start_verification_batch(), Some(vec![oid]));
+            assert_eq!(
+                pipeline
+                    .state
+                    .resolve_verification(oid)
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [0]
+            );
+        });
+    }
+
     /// An upload failure does not hide an earlier obligation that is still
-    /// waiting for cache verification: the pipeline finishes verifying it
-    /// and it retires before the failure is reported.
+    /// waiting for cache verification.
     #[test]
     fn an_upload_failure_waits_for_earlier_unverified_obligations() {
         with_pipeline::<Publish>(3, |pipeline, retired| {
@@ -1703,7 +1852,7 @@ mod tests {
             )));
             complete_presence(pipeline, 1, Ok(true));
             assert_eq!(error_index(pipeline), Some(2));
-            let mut record = |object: PublishObject, status| {
+            let mut record = |object: RemoteCopy, status| {
                 retired.push((object.oid.as_bytes()[0], status));
             };
             assert!(matches!(
@@ -1747,7 +1896,7 @@ mod tests {
     /// and reports cancellation, in either mode.
     #[test]
     fn cancellation_while_queued_starts_nothing_and_reports_cancellation() {
-        fn cancel_queued<M: Mode>(pipeline: &mut Pipeline<'_, PublishObject, M>) -> M::Error {
+        fn cancel_queued<M: Mode>(pipeline: &mut Pipeline<'_, M>) -> M::Error {
             for index in 0..2 {
                 pipeline.open_remote(index).unwrap();
                 pipeline.state.queue_presence(index);
@@ -1790,7 +1939,7 @@ mod tests {
                 .unwrap();
             pipeline.services.remote_executor.cancellation().cancel();
             pipeline.process(first);
-            let mut record = |object: PublishObject, present| {
+            let mut record = |object: RemoteCopy, present| {
                 retired.push((object.oid.as_bytes()[0], present));
             };
             assert!(matches!(
@@ -1812,7 +1961,7 @@ mod tests {
             Publish::start(pipeline);
             assert!(!pipeline.spawned.is_idle());
             pipeline.services.remote_executor.cancellation().cancel();
-            let mut record = |object: PublishObject, status| {
+            let mut record = |object: RemoteCopy, status| {
                 retired.push((object.oid.as_bytes()[0], status));
             };
             assert!(matches!(
@@ -1842,7 +1991,7 @@ mod tests {
     }
 
     /// Delivers the verification of `oids` as failed by [`worker_failure`].
-    fn fail_verification(pipeline: &mut Pipeline<'_, PublishObject, Publish>, oids: Vec<Oid>) {
+    fn fail_verification(pipeline: &mut Pipeline<'_, Publish>, oids: Vec<Oid>) {
         pipeline.process(RemoteCompletion::Work(PublishWork::Verification {
             oids,
             result: Err(worker_failure()),
@@ -1928,7 +2077,7 @@ mod tests {
             let unstarted = count - MAX_ACTIVE_VERIFICATIONS;
             assert_eq!(pipeline.state.single_verification.len(), unstarted);
             pipeline.services.remote_executor.cancellation().cancel();
-            let mut record = |object: PublishObject, status| {
+            let mut record = |object: RemoteCopy, status| {
                 retired.push((object.oid.as_bytes()[0], status));
             };
             assert!(matches!(

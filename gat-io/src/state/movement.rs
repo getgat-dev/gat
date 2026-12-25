@@ -131,13 +131,14 @@ impl RepositoryMoveRows {
         let mut insert = write
             .tx
             .prepare(
-                "INSERT INTO state (path, desired_oid, desired_shard_id, materialized_oid, materialized_proof)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO state (path, target_oid, desired_shard_id, stored_oid, materialized_proof)
+                 VALUES (?1, ?2, ?3, iif(?2 = ?4, X'', ?4), ?5)
                  ON CONFLICT(path) DO UPDATE SET
-                     desired_oid = excluded.desired_oid,
+                     target_oid = excluded.target_oid,
                      desired_shard_id = excluded.desired_shard_id,
-                     materialized_oid = COALESCE(excluded.materialized_oid, state.materialized_oid),
-                     materialized_proof = CASE WHEN excluded.materialized_oid IS NOT NULL
+                     stored_oid = coalesce(excluded.stored_oid,
+                         iif(state.materialized_oid = excluded.target_oid, X'', state.materialized_oid)),
+                     materialized_proof = CASE WHEN excluded.stored_oid IS NOT NULL
                          THEN excluded.materialized_proof ELSE state.materialized_proof END",
             )
             .state_context("preparing moved repository rows")?;
@@ -282,7 +283,7 @@ mod tests {
         store
             .conn
             .execute(
-                "INSERT INTO state(path, materialized_oid) VALUES ('source//invalid', ?1)",
+                "INSERT INTO state(path, stored_oid) VALUES ('source//invalid', ?1)",
                 [Oid::from_bytes([2; 32]).as_bytes()],
             )
             .unwrap();

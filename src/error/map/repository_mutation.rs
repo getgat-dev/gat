@@ -61,9 +61,6 @@ impl From<RepositoryMutationError> for Failure {
             RepositoryMutationError::Publish { source } => {
                 stage_diagnostic(source, "Gat couldn't publish the updated tracked state")
             }
-            RepositoryMutationError::RecordMaterialized { source } => {
-                stage_diagnostic(source, "Gat couldn't record the updated working files")
-            }
             RepositoryMutationError::ForgetMaterialized { source } => {
                 stage_diagnostic(source, "Gat couldn't relinquish the removed working files")
             }
@@ -205,15 +202,14 @@ mod tests {
                 ),
             ]
         }
-        for stage in 0..6 {
+        for stage in 0..5 {
             for (cause, expected) in causes() {
                 let source = Box::new(cause);
                 let error = match stage {
                     0 => RepositoryMutationError::Acquire { source },
                     1 => RepositoryMutationError::Read { source },
                     2 => RepositoryMutationError::Publish { source },
-                    3 => RepositoryMutationError::RecordMaterialized { source },
-                    4 => RepositoryMutationError::ForgetMaterialized { source },
+                    3 => RepositoryMutationError::ForgetMaterialized { source },
                     _ => RepositoryMutationError::ReconcileGitIgnore { source },
                 };
                 let failure: Failure = error.into();

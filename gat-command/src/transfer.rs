@@ -2,6 +2,7 @@
 
 use gat_core::history::HistorySelection;
 use gat_core::name::RemoteName;
+use gat_core::progress::ProgressUnit;
 use gat_core::selection::Selection;
 
 /// Which objects `push`, `fetch`, `pull`, and remote status select, and
@@ -15,4 +16,16 @@ pub struct TransferRequest {
     /// None selects the current desired state. Some selects only that
     /// committed history, except that `pull` adds it to the current state.
     pub history: Option<HistorySelection>,
+}
+
+impl TransferRequest {
+    /// Each current path is counted once. A history-only walk revisits
+    /// paths across revisions, so use its distinct transfer unit instead.
+    pub(crate) const fn progress_unit(&self, historical: ProgressUnit) -> ProgressUnit {
+        if self.history.is_some() {
+            historical
+        } else {
+            ProgressUnit::Files
+        }
+    }
 }

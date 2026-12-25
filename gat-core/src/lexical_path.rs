@@ -91,6 +91,15 @@ impl<'a> GatPathRef<'a> {
         self.0
     }
 
+    /// This path followed by its parents, up to but excluding the root.
+    pub fn ancestors(self) -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(self), |path| {
+            path.as_str()
+                .rsplit_once('/')
+                .map(|(parent, _)| GatPathRef(parent))
+        })
+    }
+
     /// Copies a certified path once, without validating it again.
     #[must_use]
     #[inline]
@@ -193,11 +202,7 @@ impl GatPath {
     /// The path itself followed by its parent directories, most specific first.
     /// The repository root has no `GatPath` and is omitted.
     pub fn ancestors(&self) -> impl Iterator<Item = GatPathRef<'_>> {
-        std::iter::successors(Some(self.as_borrowed()), |path| {
-            path.as_str()
-                .rsplit_once('/')
-                .map(|(parent, _)| GatPathRef(parent))
-        })
+        self.as_borrowed().ancestors()
     }
 
     /// Whether `self` is exactly `prefix` or a directory descendant of it

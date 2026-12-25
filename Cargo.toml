@@ -47,6 +47,7 @@ test-support-gat = { path = "test-support-gat" }
 test-support-git = { path = "test-support-git" }
 thiserror = "2.0"
 tokio = "1.53"
+unicode-normalization = "0.1"
 url = "2.5"
 yaml_serde = "0.10"
 
@@ -76,7 +77,7 @@ indicatif.workspace = true
 anstream = "1.0"
 anstyle = "1.0"
 terminal_size = "0.4"
-unicode-normalization = "0.1"
+unicode-normalization.workspace = true
 unicode-width = "0.2"
 unicode-segmentation = "1.12"
 # Parses scp-like Git locations for root-owned fail-closed presentation

@@ -68,8 +68,8 @@ or requires a download if A is no longer cached.
 | Command | What changes |
 | --- | --- |
 | [gat fetch](/commands/fetch) | Downloads missing selected content into the cache. Working files stay as they are. |
-| [gat sync](/commands/sync) | Updates working files to match the selected lock entries. Uses cached content by default. |
-| [gat pull](/commands/pull) | Fetches missing content, then syncs the current checkout. |
+| [gat sync](/commands/sync) | Keeps matching working files and uses local content to reconcile the rest. |
+| [gat pull](/commands/pull) | Recovers local content, downloads missing objects, then syncs the current checkout. |
 
 [Path selection](/concepts/path-selection) limits which files an operation uses.
 [History selection](/concepts/history-selection) can include content referenced by
@@ -131,6 +131,22 @@ local bookkeeping stay out of Git.
     Gat records what it last put in the working tree. Sync compares this record
     with the current lock and files on disk to plan changes.
 
+    The first command that opens the database for writing upgrades version 1
+    (Gat v0.0.15) or version 2 (Gat v0.1.0) directly to version 3.
+    `gat system inspect state` and `gat sync --dry-run` can read either older
+    format without upgrading it.
+    The upgrade preserves file records and leaves `gat.lock` and cached objects
+    unchanged. If it fails, the original database remains available for a retry.
+
+    Version 3 stores one content ID when the working file and lock entry
+    match. Large upgrades can take extra time and temporary disk space.
+    Gat reuses freed pages for later changes, so the file may keep its original
+    size. After the upgrade, use a version of Gat that supports state version 3
+    for this worktree.
+
+    If you used Gat v0.0.15, follow the [upgrade instructions](/installation)
+    to move the Git ignore rules separately.
+
     For maintenance and recovery, see the experimental
     [gat system](/commands/system) commands.
   </Accordion>
@@ -167,8 +183,15 @@ The local state is bookkeeping, not another version history.
 
 If the lock now selects B where Gat previously placed A, sync replaces a clean
 A with B from the cache. It can also restore a missing file or remove a previously
-managed path that is no longer desired. A file already at the desired version
-needs no replacement.
+managed path that is no longer desired. If the file already contains B, Gat
+records that match and leaves the file in place, even if local state is gone.
+
+When validation finds a missing cache object, Gat can rebuild it from a regular
+working file. If several selected paths share that content ID, one matching
+copy can restore the others. Gat hashes the bytes it stages and publishes them
+only if the content ID matches the lock. A symlink depends on the cache object
+and cannot supply those bytes. To record a new version of the file, use
+[gat add](/commands/add).
 
 If replacement or removal would discard local changes, sync reports a conflict.
 If data Gat does not manage, such as a directory with your files or a file where

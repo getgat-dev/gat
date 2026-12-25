@@ -156,7 +156,7 @@ fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
             rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
         connection
             .execute_batch(
-                "CREATE TRIGGER reject_forget BEFORE UPDATE OF materialized_oid ON state
+                "CREATE TRIGGER reject_forget BEFORE UPDATE ON state
              WHEN OLD.materialized_oid IS NOT NULL AND NEW.materialized_oid IS NULL
              BEGIN SELECT RAISE(FAIL, 'injected ownership failure'); END;
              CREATE TRIGGER reject_forget_delete BEFORE DELETE ON state

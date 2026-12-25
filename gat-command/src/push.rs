@@ -10,11 +10,11 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, PublishError, PublishObject, PublishStatus, RemoteCatalogError,
-    RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
+    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
+    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
     UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 
 /// A broad push excludes every lock entry owned by a mount, including
@@ -97,6 +97,8 @@ pub enum PushError {
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
     Upload(#[from] UploadError),
+    #[error(transparent)]
+    Recovery(#[from] gat_engine::SyncError),
     /// A failure stopped the push after these uploads completed. Each
     /// destination counts separately.
     #[error("{source}")]
@@ -139,12 +141,15 @@ pub fn push(
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
-    let mut desired = DesiredOperation::acquire(repo, progress)?;
-    push_with_desired_operation(&mut desired, request, progress)
+    push_with_desired_operation(
+        DesiredOperation::acquire(repo, progress)?,
+        request,
+        progress,
+    )
 }
 
 pub fn push_with_desired_operation(
-    desired: &mut DesiredOperation<'_>,
+    mut desired: DesiredOperation<'_>,
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<PushOutcome, PushError> {
@@ -158,11 +163,8 @@ pub fn push_with_desired_operation(
     // A cache skip can repeat only if the object needs multiple copies.
     let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
-    let pushing = progress.begin(ProgressSpec::items(
-        ProgressOperation::Pushing,
-        ProgressUnit::Entries,
-        None,
-    ));
+    let unit = request.progress_unit(ProgressUnit::Entries);
+    let pushing = progress.begin(ProgressSpec::items(ProgressOperation::Pushing, unit, None));
     let task = pushing.handle();
     task.set_activity(ProgressActivity::selection_or_state(
         request.history.is_some(),
@@ -171,16 +173,24 @@ pub fn push_with_desired_operation(
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, publisher, total, excluded_mounts, mut retired) = {
-        let publisher = transfers.publisher(task);
+        let mut publisher = transfers.publisher(task);
         let routing = publisher.routing();
+        if request.history.is_none() {
+            let mut scope = selection::PushScope::new(&selection, routing.policy);
+            publisher = publisher.with_worktree_recovery(desired_view, &selection, move |path| {
+                scope.excluded_by(path).is_none()
+            });
+        }
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),
             routing,
             publisher: Some(publisher),
             routes: TransferRoutes::new(remote),
             excluded_mounts: BTreeMap::new(),
-            first_destinations: HashMap::new(),
-            extra_copies: HashSet::new(),
+            demand: ObjectDemand::new(
+                request.history.is_none().then_some(desired_view),
+                &selection,
+            ),
             retired: Retired {
                 skipped: Vec::new(),
                 cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
@@ -199,7 +209,7 @@ pub fn push_with_desired_operation(
         (
             walked,
             walk.publisher,
-            walk.first_destinations.len(),
+            walk.demand.objects(),
             walk.excluded_mounts,
             walk.retired,
         )
@@ -214,22 +224,25 @@ pub fn push_with_desired_operation(
         })
         .transpose();
     pushing.finish();
+    let after_uploads = |error: PushError| {
+        let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
+        error.after_uploads(uploaded.sum())
+    };
+    let operation = desired
+        .finish_recovery()
+        .map_err(|error| after_uploads(error.into()))?;
     let shallow = finished
         .map_err(PushError::from)
         .and(walked)
-        .map_err(|error| {
-            let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
-            error.after_uploads(uploaded.sum())
-        })?;
+        .map_err(after_uploads)?;
     if total == 0
         && let Some(name) = remote
     {
-        let operation = transfers.operation();
         let id = operation.remotes_catalog().resolve(Some(name))?;
         operation.validate_remote(id)?;
     }
 
-    let catalog = transfers.operation().remotes_catalog();
+    let catalog = operation.remotes_catalog();
     let mut destinations = BTreeMap::new();
     for (id, counts) in retired.destinations {
         let name = catalog.remote_name(id).map_err(RemoteCatalogError::from)?;
@@ -254,18 +267,14 @@ struct PushWalk<'op, 'a> {
     routes: TransferRoutes<'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
-    // One entry per object also gives the unique total. Only objects that
-    // actually need another destination occupy a second table.
-    first_destinations: HashMap<Oid, RemoteId>,
-    extra_copies: HashSet<(RemoteId, Oid)>,
+    demand: ObjectDemand<'a, RemoteId>,
     retired: Retired,
 }
 
 impl PushWalk<'_, '_> {
     fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
-        let path = object.representative_path;
-        let oid = object.oid;
-        if let Some(owner) = self.scope.excluded_by(&path) {
+        let path = &object.representative_path;
+        if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {
                 exclusion.entries += 1;
@@ -284,26 +293,22 @@ impl PushWalk<'_, '_> {
         let remote = self.routes.resolve::<PushError>(
             self.routing.policy,
             self.routing.remotes_catalog,
-            &path,
+            path,
         )?;
-        match self.first_destinations.entry(oid) {
-            Entry::Vacant(first) => {
-                first.insert(remote.id());
+        let request = self.demand.route(object, remote, |prior| {
+            if self.scope.excluded_by(prior).is_some() {
+                return Ok(None);
             }
-            Entry::Occupied(first) => {
-                if *first.get() == remote.id() || !self.extra_copies.insert((remote.id(), oid)) {
-                    return Ok(());
-                }
-            }
-        }
-        let obligation = PublishObject::new(oid, path, remote);
-        let retired = &mut self.retired;
+            self.routes
+                .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
+                .map(|route| Some(route.id()))
+        })?;
         let publisher = self
             .publisher
             .take()
             .expect("a failed publication ends the walk");
-        self.publisher = Some(publisher.publish(obligation, &mut |obligation, status| {
-            retired.record(obligation, status);
+        self.publisher = Some(publisher.publish(request, &mut |obligation, status| {
+            self.retired.record(obligation, status);
         })?);
         Ok(())
     }
@@ -317,7 +322,7 @@ struct Retired {
 }
 
 impl Retired {
-    fn record(&mut self, object: PublishObject, status: PublishStatus) {
+    fn record(&mut self, object: RemoteCopy, status: PublishStatus) {
         let counts = self.destinations.entry(object.remote.id()).or_default();
         let reason = match status {
             PublishStatus::AlreadyPresent => {

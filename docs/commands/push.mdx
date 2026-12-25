@@ -9,19 +9,25 @@ before content is <Tooltip tip="Selected paths with identical content IDs need o
 
 A broad push skips [mount-owned paths](/guides/consuming-gat-assets) and lists
 each skipped mount. With routes to several remotes, each remote receives the
-objects its paths need. If a push fails partway, completed uploads stay in place
-and you can run it again.
+objects its paths need. The counter advances once per eligible file, including
+files that share an object or already have a remote copy. With a history
+selector, it counts each object once per destination. If a push fails partway,
+completed uploads stay in place and you can run it again.
 
 <Accordion title="Content is missing or corrupt in the local cache">
-  Push uploads from the local cache. If the working file still has the original
-  content, run `gat add <path>` to cache it again. Otherwise, use
-  `gat fetch --remote NAME` to get it from a remote that has it, with the same
-  path and history options. Then retry the push before sharing your Git commits.
+  Push checks the destination first. If both the remote and cache lack an
+  object from the current lock, Gat tries to recover it from a matching working
+  file. History-only pushes use the cache.
+
+  If an object is still missing or corrupt, use `gat fetch --remote NAME` with
+  the same path and history options to get it from a remote that has it. Then
+  retry the push before sharing your Git commits.
 </Accordion>
 
 <Accordion title="Upload imported content explicitly">
   A selection rooted at or inside a mount can upload its objects.
-  `--path .` still skips mounts; selecting a mount's path opts it in.
+  At the repository root, `--path .` still skips mounts. Selecting a mount's
+  path opts it in.
   See [mount ownership](/guides/consuming-gat-assets#local-modifications)
   before publishing imported content.
 </Accordion>

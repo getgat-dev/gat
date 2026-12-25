@@ -122,6 +122,7 @@ pub type Result<T> = std::result::Result<T, AtomicError>;
 const PUBLISH_RETRIES: u32 = 10;
 
 /// Every crate-internal `NamedTempFile::persist` goes through this rename.
+/// The payload is either the open file or a sealed file's proof.
 ///
 /// Windows can't atomically replace a file that another handle has open
 /// without `FILE_SHARE_DELETE` (e.g. a concurrent writer's own rename of a
@@ -131,18 +132,15 @@ const PUBLISH_RETRIES: u32 = 10;
 /// surfacing that error, so concurrent publishers don't spuriously fail on
 /// Windows. Unix renames never fail this way and are never retried.
 ///
-/// Callers that need a `crate::file_state::StatProof` describing the
-/// published bytes use [`persist_finalized_with_proof`], which mints the
-/// proof from the temp file before the rename, rather than from the
-/// destination handle returned here.
-pub(crate) fn persist_with_retry(
-    mut tmp: tempfile::NamedTempFile,
+/// [`FinalizedFile`] binds the proof to the temp file before the rename.
+pub(crate) fn persist_with_retry<T>(
+    mut tmp: tempfile::NamedTempFile<T>,
     path: &Path,
-) -> std::result::Result<std::fs::File, tempfile::PersistError> {
+) -> std::result::Result<T, tempfile::PersistError<T>> {
     let mut attempt = 0;
     loop {
         match tmp.persist(path) {
-            Ok(file) => return Ok(file),
+            Ok(value) => return Ok(value),
             Err(err) => {
                 let transient =
                     cfg!(windows) && err.error.kind() == std::io::ErrorKind::PermissionDenied;
@@ -213,11 +211,14 @@ pub(crate) fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Res
 
 /// Publish a fully written and synced temp file at `path` by atomic rename.
 pub(crate) fn persist_finalized(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    publish(tmp, path).map(drop)
+}
+
+fn publish<T>(tmp: tempfile::NamedTempFile<T>, path: &Path) -> Result<T> {
     persist_with_retry(tmp, path).map_err(|error| AtomicError::PublishFailed {
         path: path.to_path_buf(),
         source: error.error,
-    })?;
-    Ok(())
+    })
 }
 
 /// Create `path` with `contents` only if nothing exists there yet, with
@@ -265,48 +266,61 @@ pub(crate) fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<Pub
     persist_finalized_with_proof(tmp, path)
 }
 
-/// Own only the final steps of publication for a temp file a caller has
-/// already fully written *and durably synced* (`sync_all`'d): mint a
-/// [`PublishedFile`]'s `crate::file_state::StatProof` from `tmp`'s own
-/// metadata, then hand it to [`persist_with_retry`] for the Windows-safe
-/// atomic rename. `tmp` is taken by value specifically so no caller can
-/// go on writing to it (or otherwise changing its metadata) after this
-/// point -- the proof and the published bytes are guaranteed to describe
-/// the same generation.
-///
-/// Precondition: the caller has already completed every write/flush and
-/// any durability sync `tmp` needs -- this function performs no write,
-/// flush, hash, or `sync_all` of its own, and it never stats or reads the
-/// destination path either before or after the rename.
-///
-/// The proof is minted *before* the rename, not from a second, separate
-/// stat of `path` afterward: POSIX `rename(2)` never changes a file's
-/// size or mtime, so a pre-rename proof is exactly as valid as a
-/// post-rename one, and `tmp`'s content/metadata never change across
-/// [`persist_with_retry`]'s transient-failure retries (the same temp file
-/// is simply retried), so minting the proof once, before the rename loop
-/// even starts, remains accurate through a (possibly retried) success.
+/// Publish a synced file and return the proof taken from its own handle.
 pub(crate) fn persist_finalized_with_proof(
     tmp: tempfile::NamedTempFile,
     path: &Path,
 ) -> Result<PublishedFile> {
-    let metadata = tmp
-        .as_file()
-        .metadata()
-        .map_err(|source| AtomicError::SyncFailed {
-            path: path.to_path_buf(),
-            source,
+    FinalizedFile::new(tmp, path)?.publish(path)
+}
+
+/// A closed, fully written temporary file. The temporary path still owns
+/// cleanup. Keeping the proof as its payload lets a batch postpone rename
+/// without holding one descriptor per object or reopening any path.
+pub(crate) struct FinalizedFile(tempfile::NamedTempFile<crate::file_state::StatProof>);
+
+impl FinalizedFile {
+    /// All writes, permission changes and durability syncs must be complete.
+    /// Capture the proof on the writing handle. A rename (including retries)
+    /// preserves size and modification time, so no destination stat is needed.
+    pub(crate) fn new(tmp: tempfile::NamedTempFile, path: &Path) -> Result<Self> {
+        let metadata = tmp
+            .as_file()
+            .metadata()
+            .map_err(|source| AtomicError::SyncFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let proof = crate::file_state::stat_proof_from_metadata(&metadata).ok_or_else(|| {
+            AtomicError::SyncFailed {
+                path: path.to_path_buf(),
+                source: std::io::Error::other(
+                    "temp file metadata does not describe a regular file",
+                ),
+            }
         })?;
-    let proof = crate::file_state::stat_proof_from_metadata(&metadata).ok_or_else(|| {
-        AtomicError::SyncFailed {
-            path: path.to_path_buf(),
-            source: std::io::Error::other("temp file metadata does not describe a regular file"),
-        }
-    })?;
-    persist_finalized(tmp, path)?;
-    #[cfg(test)]
-    tests::after_publish(path);
-    Ok(PublishedFile { proof })
+        Ok(Self(tempfile::NamedTempFile::from_parts(
+            proof,
+            tmp.into_temp_path(),
+        )))
+    }
+
+    pub(crate) fn publish(self, path: &Path) -> Result<PublishedFile> {
+        let proof = publish(self.0, path)?;
+        #[cfg(test)]
+        tests::after_publish(path);
+        Ok(PublishedFile { proof })
+    }
+
+    /// Attempt to publish without replacing anything. On failure return the
+    /// sealed file so the caller can check the destination and fall back to
+    /// ordinary publication, including its Windows retries.
+    pub(crate) fn try_publish_new(self, path: &Path) -> std::result::Result<PublishedFile, Self> {
+        self.0
+            .persist_noclobber(path)
+            .map(|proof| PublishedFile { proof })
+            .map_err(|error| Self(error.file))
+    }
 }
 
 /// Best-effort `fsync` of a directory's own metadata (as opposed to a

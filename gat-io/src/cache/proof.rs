@@ -255,7 +255,7 @@ impl CachePublication {
         Self(ProofMutation::Remove(oid))
     }
 
-    pub(super) const fn oid(&self) -> Oid {
+    pub(crate) const fn oid(&self) -> Oid {
         match self.0 {
             ProofMutation::Upsert(oid, _) | ProofMutation::Remove(oid) => oid,
         }
@@ -272,11 +272,14 @@ pub(crate) struct CacheState {
     conn: Option<Connection>,
 }
 
-/// Per-connection pragmas, applied on every open.
+/// Each proof transaction touches at most [`TRANSACTION_CHUNK`] object IDs.
+/// Keep its statement journals in memory so scattered page updates do not
+/// create a temporary file for every batch. The database journal is separate.
 fn configure(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
          PRAGMA synchronous = FULL;
+         PRAGMA temp_store = MEMORY;
          PRAGMA foreign_keys = ON;
          PRAGMA trusted_schema = OFF;"
     ))
@@ -614,6 +617,8 @@ impl CacheState {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_proof_deltas(deltas.len());
         let mut coalesced = HashMap::with_capacity(deltas.len());
         for delta in deltas {
             coalesced.insert(delta.oid(), delta);
@@ -801,7 +806,7 @@ pub(super) fn verify_object_path_fs(
 
     let observed = crate::file_state::stat_proof_from_metadata(&meta);
     let check = check_known_oid(path, *oid, prior, observed, |path| {
-        hash_file_oid(path).map_err(CacheStateError::from)
+        hash_file_oid(path, meta.len()).map_err(CacheStateError::from)
     })?;
     Ok(match check {
         IdentityCheck::Proven => (CacheObservation::Valid { size: meta.len() }, None),
@@ -839,6 +844,7 @@ pub mod test_support {
         static PROOF_LOOKUP_REQUESTS: Cell<usize> = const { Cell::new(0) };
         static PROOF_LOOKUP_STATEMENTS: Cell<usize> = const { Cell::new(0) };
         static PROOF_LOOKUP_ROWS: Cell<usize> = const { Cell::new(0) };
+        static PROOF_DELTAS: Cell<usize> = const { Cell::new(0) };
         static PROOF_MUTATION_STATEMENTS: Cell<usize> = const { Cell::new(0) };
         static PROOF_MUTATION_TRANSACTIONS: Cell<usize> = const { Cell::new(0) };
         static PROOF_MUTATION_ROWS: Cell<usize> = const { Cell::new(0) };
@@ -860,6 +866,10 @@ pub mod test_support {
 
     pub(crate) fn record_proof_lookup_row() {
         PROOF_LOOKUP_ROWS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn record_proof_deltas(deltas: usize) {
+        PROOF_DELTAS.with(|c| c.set(c.get() + deltas));
     }
 
     pub(crate) fn record_proof_mutation_statement() {
@@ -899,6 +909,8 @@ pub mod test_support {
         pub proof_lookup_requests: usize,
         pub proof_lookup_statements: usize,
         pub proof_lookup_rows: usize,
+        /// Received before coalescing repeated IDs for persistence.
+        pub proof_deltas: usize,
         pub proof_mutation_statements: usize,
         pub proof_mutation_transactions: usize,
         pub proof_mutation_rows: usize,
@@ -912,6 +924,7 @@ pub mod test_support {
             proof_lookup_requests: PROOF_LOOKUP_REQUESTS.with(Cell::get),
             proof_lookup_statements: PROOF_LOOKUP_STATEMENTS.with(Cell::get),
             proof_lookup_rows: PROOF_LOOKUP_ROWS.with(Cell::get),
+            proof_deltas: PROOF_DELTAS.with(Cell::get),
             proof_mutation_statements: PROOF_MUTATION_STATEMENTS.with(Cell::get),
             proof_mutation_transactions: PROOF_MUTATION_TRANSACTIONS.with(Cell::get),
             proof_mutation_rows: PROOF_MUTATION_ROWS.with(Cell::get),
@@ -970,17 +983,6 @@ mod tests {
         cache_path_oid, hash_file_call_count, race_test_hooks, with_exclusive_hash_file_call_count,
     };
     use std::fs;
-
-    /// RAII guard clearing [`race_test_hooks`] on drop (including on
-    /// panic/early return), so a test that injects a mid-hash race can
-    /// never leak its hook into a later test sharing the same OS thread.
-    struct RaceHookGuard;
-
-    impl Drop for RaceHookGuard {
-        fn drop(&mut self) {
-            race_test_hooks::clear();
-        }
-    }
 
     /// Writes `bytes` straight to their content-addressed cache path,
     /// deliberately *not* going through [`crate::cache::object::ingest`]
@@ -1205,7 +1207,6 @@ mod tests {
     /// closed with an error instead of silently reporting `Valid`.
     #[test]
     fn verify_object_fs_fails_closed_on_a_mid_hash_rewrite_instead_of_reporting_valid() {
-        let _guard = RaceHookGuard;
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         let oid = write_object(&objects_dir, b"original!!!!");
@@ -1216,24 +1217,20 @@ mod tests {
         // before the hash attempt -- landing squarely inside
         // `verify_object_fs`'s own `coherent_observation` window (after
         // its "before" stat, before its "after" stat).
-        let target_path = path;
-        race_test_hooks::set(move |p: &std::path::Path| {
-            if p == target_path {
-                let modified = fs::metadata(p).unwrap().modified().unwrap();
-                fs::write(p, b"CORRUPTED!!!").unwrap();
-                // NTFS may defer last-write updates while the reader is open.
-                // Force a distinct timestamp instead of relying on clock resolution.
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(p)
-                    .unwrap()
-                    .set_modified(modified + std::time::Duration::from_secs(1))
-                    .unwrap();
-            }
+        let _hook = race_test_hooks::install(path, |p| {
+            let modified = fs::metadata(p).unwrap().modified().unwrap();
+            fs::write(p, b"CORRUPTED!!!").unwrap();
+            // NTFS may defer last-write updates while the reader is open.
+            // Force a distinct timestamp instead of relying on clock resolution.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(1))
+                .unwrap();
         });
 
         let err = verify_object_fs(&objects_dir, &oid, None);
-        race_test_hooks::clear();
         assert!(
             err.is_err(),
             "a cache object rewritten mid-hash must fail closed, never report Valid or Corrupt \
@@ -1448,12 +1445,19 @@ mod tests {
     }
 
     #[test]
-    fn wal_connections_relax_fsync_and_map_the_file_while_other_journals_do_neither() {
+    fn proof_connection_settings_in_wal_and_rollback_modes() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         fs::create_dir_all(&objects_dir).unwrap();
         let tuning = |state: &CacheState| -> (String, i64, i64) {
             let conn = state.conn.as_ref().unwrap();
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                temp_store, 2,
+                "bounded proof updates use memory for scratch space"
+            );
             (
                 conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
                     .unwrap(),
@@ -1491,6 +1495,41 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
         Oid::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_rejected_upsert_rolls_back_removals_in_the_same_proof_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = CacheState::open_for_test(dir.path());
+        let previous = oid_from_index(0);
+        let next = oid_from_index(1);
+        let proof = StatProof::for_test(7, 7, 0);
+        state
+            .apply_many(&[CachePublication::upsert(previous, proof)])
+            .unwrap();
+        let conn = state.conn.as_ref().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON objects
+             BEGIN SELECT RAISE(ABORT, 'rejected proof'); END;",
+        )
+        .unwrap();
+
+        let result = state.apply_many(&[
+            CachePublication::remove(previous),
+            CachePublication::upsert(next, proof),
+        ]);
+        assert!(matches!(
+            result,
+            Err(CacheStateError::QueryFailed {
+                operation: "upserting cache proofs",
+                ..
+            })
+        ));
+        drop(state);
+
+        let reopened = CacheState::open_for_test(dir.path());
+        assert_eq!(reopened.lookup(&previous).unwrap(), Some(proof));
+        assert_eq!(reopened.lookup(&next).unwrap(), None);
     }
 
     #[test]

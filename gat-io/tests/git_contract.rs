@@ -269,7 +269,7 @@ fn existing_database_readers_protect_sqlite_sidecars_before_opening() {
             }
             "state-health" => assert!(matches!(
                 gat_io::inspect_database(&layout).unwrap(),
-                gat_io::StateDatabaseHealth::Healthy
+                gat_io::StateDatabaseHealth::Healthy { .. }
             )),
             "cache-health" => assert!(matches!(
                 layout

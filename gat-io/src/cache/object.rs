@@ -12,7 +12,7 @@
 use crate::cache::proof::CachePublication;
 #[cfg(any(test, feature = "test-support"))]
 use crate::cache::proof::CacheState;
-use crate::file_state::observe_regular_file_no_follow;
+use crate::file_state::{StatProof, observe_regular_file_no_follow, stat_proof_from_metadata};
 #[cfg(test)]
 use crate::remote::STREAM_BUFFER_SIZE;
 use gat_core::config::{MaterializationMode, MaterializationStrategy};
@@ -105,10 +105,22 @@ pub enum CacheError {
     /// call.
     #[error(transparent)]
     State(crate::cache::proof::CacheProofError),
+    #[error("could not retire a disproved worktree stat before cache recovery")]
+    WorktreeState(#[source] Box<crate::StateStoreError>),
     /// A `gat.lock`-adjacent atomic filesystem write (via
     /// `crate::atomic`) failed while this module updated on-disk state.
     #[error(transparent)]
     Atomic(#[from] crate::atomic::AtomicError),
+}
+
+impl CacheError {
+    /// Only input failures can be resolved by choosing another source.
+    pub(crate) const fn is_unreadable_source(&self) -> bool {
+        matches!(
+            self,
+            Self::PathUnreadable { .. } | Self::SourceUnreadable { .. }
+        )
+    }
 }
 
 impl From<crate::cache::proof::CacheStateError> for CacheError {
@@ -209,6 +221,14 @@ pub struct CachePresence {
     root: Arc<crate::cache::root::CacheRootInner>,
 }
 
+/// A no-follow observation of the cache leaf. A regular file still needs
+/// a matching persisted proof or a content check before it can be used.
+pub(crate) enum CacheProbe {
+    Missing,
+    Regular(StatProof),
+    Unknown,
+}
+
 impl CachePresence {
     pub(crate) const fn new(root: Arc<crate::cache::root::CacheRootInner>) -> Self {
         Self { root }
@@ -224,18 +244,39 @@ impl CachePresence {
         object_checker(&self.root.objects_dir)
     }
 
+    /// Recovery can create a missing object. Anything already at the
+    /// destination, including a symlink, goes through normal verification
+    /// so corruption and read errors retain their usual classification.
+    pub(crate) fn probe(&self, oid: &Oid) -> CacheProbe {
+        match regular_object(&cache_path_oid(&self.root.objects_dir, oid)) {
+            Ok(Some(meta)) => {
+                stat_proof_from_metadata(&meta).map_or(CacheProbe::Unknown, CacheProbe::Regular)
+            }
+            Ok(None) => CacheProbe::Missing,
+            Err(_) => CacheProbe::Unknown,
+        }
+    }
+
     /// Fallible, proof-free inspection for add. Only regular objects qualify.
     pub fn inspect_regular(&self, oid: &Oid) -> Result<bool> {
-        let path = cache_path_oid(&self.root.objects_dir, oid);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => Ok(true),
-            Ok(_) => Err(CacheError::EntryUnreadable {
-                path,
-                source: std::io::Error::from(std::io::ErrorKind::InvalidData),
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(CacheError::EntryUnreadable { path, source }),
-        }
+        Ok(self.regular_size(oid)?.is_some())
+    }
+
+    pub(super) fn regular_size(&self, oid: &Oid) -> Result<Option<u64>> {
+        Ok(regular_object(&cache_path_oid(&self.root.objects_dir, oid))?.map(|meta| meta.len()))
+    }
+}
+
+fn regular_object(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    let unreadable = |source| CacheError::EntryUnreadable {
+        path: path.to_owned(),
+        source,
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => Err(unreadable(std::io::ErrorKind::InvalidData.into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(error)),
     }
 }
 
@@ -246,15 +287,101 @@ pub struct CacheWriter {
 }
 
 impl CacheWriter {
+    pub(crate) fn prepare_write(&self) -> Result<&Path> {
+        self.root.prepare_write()?;
+        Ok(&self.root.objects_dir)
+    }
+
     /// Starts an unpublished object. Dropping the handle discards its temporary file.
     pub fn begin_ingest(&self) -> Result<CacheIngest> {
-        self.root.prepare_write()?;
         Ok(CacheIngest {
             root: Arc::clone(&self.root),
-            tmp: create_tmp_file(&self.root.objects_dir)?,
-            hasher: blake3::Hasher::new(),
-            size: 0,
+            staged: StagedObject::new(self.prepare_write()?)?,
         })
+    }
+
+    /// A working file may be an unrelated local edit. Keep hashing if the
+    /// speculative write fails, so a mismatch can still be classified in
+    /// one coherent read. A source error or cancellation stops the read.
+    pub(crate) fn stage_candidate(
+        &self,
+        path: &Path,
+        size: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<CacheIngest>> {
+        let stream = self.stage_stream(path, size, Staging::Speculative, cancelled)?;
+        Ok(stream.map(|staged| CacheIngest {
+            root: Arc::clone(&self.root),
+            staged,
+        }))
+    }
+
+    fn stage_stream(
+        &self,
+        path: &Path,
+        size: u64,
+        staging: Staging,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<StagedObject>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(staging, Staging::Speculative) {
+            race_test_hooks::fire_before_read(path);
+        }
+        let _permit = self.root.staging.acquire(size);
+        if cancelled() {
+            return Ok(None);
+        }
+        let file = File::open(path).map_err(|source| source_unreadable(path, source))?;
+        let staged = match staging {
+            Staging::Required => StagedObject::new(self.prepare_write()?)?,
+            Staging::Speculative => {
+                StagedObject::with_target(self.prepare_write().and_then(create_tmp_file))
+            }
+        };
+        staged.read_from(file, Some(size), staging, cancelled)
+    }
+
+    /// Add may reuse a verified object after learning the actual digest.
+    /// Keep the staged bytes private until that choice and the final source
+    /// stat are both known. Large files retain the configured copy strategy.
+    pub(crate) fn stage_file(
+        &self,
+        path: &Path,
+        size: u64,
+        strategy: Option<IngestStrategy>,
+        staging: Staging,
+    ) -> Result<HashedObject> {
+        if let Some(strategy) = strategy {
+            let file = LocalFile {
+                path,
+                size,
+                budget: &self.root.staging,
+            };
+            let staged = self
+                .prepare_write()
+                .and_then(|root| file.stage(root, strategy));
+            return match staged {
+                Ok((tmp, oid, size)) => Ok(HashedObject {
+                    tmp: Ok(tmp),
+                    oid,
+                    size,
+                }),
+                // Only an actual change requires writable staging.
+                Err(error) if matches!(staging, Staging::Speculative) => {
+                    let oid = hash_file_oid(path, size)?;
+                    Ok(HashedObject {
+                        tmp: Err(error),
+                        oid,
+                        size,
+                    })
+                }
+                Err(error) => Err(error),
+            };
+        }
+        Ok(self
+            .stage_stream(path, size, staging, || false)?
+            .expect("unconditional ingestion cannot be cancelled")
+            .finish())
     }
 
     pub(crate) const fn new(root: Arc<crate::cache::root::CacheRootInner>) -> Self {
@@ -283,22 +410,113 @@ impl CacheWriter {
     }
 }
 
-/// Incremental, proof-database-free ingest. All methods perform local work only.
-pub struct CacheIngest {
-    root: Arc<crate::cache::root::CacheRootInner>,
-    tmp: NamedTempFile,
+#[derive(Clone, Copy)]
+pub(crate) enum Staging {
+    Required,
+    /// Remember the first write error until we know if the bytes are useful.
+    Speculative,
+}
+
+/// A stream and its BLAKE3 identity stay together until the caller decides
+/// whether to publish a new object (add) or require a specific digest.
+struct StagedObject {
+    tmp: Result<NamedTempFile>,
     hasher: blake3::Hasher,
     size: u64,
 }
 
-impl CacheIngest {
-    pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
-        self.tmp
-            .write_all(bytes)
-            .map_err(|source| staging_unwritable(&self.tmp, source))?;
+impl StagedObject {
+    fn new(objects_dir: &Path) -> Result<Self> {
+        let tmp = create_tmp_file(objects_dir)?;
+        Ok(Self::with_target(Ok(tmp)))
+    }
+
+    fn with_target(tmp: Result<NamedTempFile>) -> Self {
+        Self {
+            tmp,
+            hasher: blake3::Hasher::new(),
+            size: 0,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8], staging: Staging) -> Result<()> {
+        if let Ok(tmp) = &mut self.tmp
+            && let Err(source) = tmp.write_all(bytes)
+        {
+            let error = staging_unwritable(tmp, source);
+            match staging {
+                Staging::Required => return Err(error),
+                Staging::Speculative => self.tmp = Err(error),
+            }
+        }
         self.hasher.update(bytes);
         self.size += bytes.len() as u64;
         Ok(())
+    }
+
+    /// Only a complete stream can reach publication. Cancellation drops
+    /// the partially staged file, including its partial digest.
+    fn read_from(
+        mut self,
+        reader: impl Read,
+        size_hint: Option<u64>,
+        staging: Staging,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Self>> {
+        let complete = read_stream(reader, size_hint, cancelled, |bytes| {
+            self.append(bytes, staging)
+        })?;
+        Ok(complete.then_some(self))
+    }
+
+    fn finish(self) -> HashedObject {
+        HashedObject {
+            tmp: self.tmp,
+            oid: Oid::from_bytes(*self.hasher.finalize().as_bytes()),
+            size: self.size,
+        }
+    }
+}
+
+/// A complete digest and the private copy it describes. A speculative
+/// staging error matters only if that copy actually needs publication.
+pub(crate) struct HashedObject {
+    tmp: Result<NamedTempFile>,
+    oid: Oid,
+    size: u64,
+}
+
+impl HashedObject {
+    pub(crate) const fn oid(&self) -> Oid {
+        self.oid
+    }
+
+    pub(super) fn finalize(self, objects_dir: &Path) -> Result<FinalizedObject> {
+        let (tmp, oid, _) = self.durable()?;
+        FinalizedObject::new(objects_dir, tmp, oid)
+    }
+
+    fn durable(self) -> Result<(NamedTempFile, Oid, u64)> {
+        let tmp = self.tmp?;
+        sync_staged(&tmp)?;
+        Ok((tmp, self.oid, self.size))
+    }
+}
+
+/// Incremental, proof-database-free ingest. All methods perform local work only.
+pub struct CacheIngest {
+    root: Arc<crate::cache::root::CacheRootInner>,
+    staged: StagedObject,
+}
+
+pub(crate) enum CheckedIngest {
+    Mismatch(Oid),
+    Verified(FinalizedObject),
+}
+
+impl CacheIngest {
+    pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.staged.append(bytes, Staging::Required)
     }
 
     /// Verifies identity before any publication or durability work.
@@ -318,20 +536,72 @@ impl CacheIngest {
         expected: Oid,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<ExpectedIngest>> {
-        if cancelled() {
+        let Some(checked) = self.check_unless_cancelled(expected, cancelled)? else {
             return Ok(None);
-        }
-        let actual = Oid::from_bytes(*self.hasher.finalize().as_bytes());
-        if actual != expected {
-            return Ok(Some(ExpectedIngest::HashMismatch { actual }));
-        }
-        sync_staged(&self.tmp)?;
-        if cancelled() {
-            return Ok(None);
-        }
-        let (_, publication) = publish_tmp(&self.root.objects_dir, self.tmp, expected, self.size)?;
-        Ok(Some(ExpectedIngest::Published { publication }))
+        };
+        Ok(Some(match checked {
+            CheckedIngest::Mismatch(actual) => ExpectedIngest::HashMismatch { actual },
+            CheckedIngest::Verified(object) => ExpectedIngest::Published {
+                publication: object.publish()?,
+            },
+        }))
     }
+
+    pub(crate) fn check_unless_cancelled(
+        self,
+        expected: Oid,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<CheckedIngest>> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let object = self.staged.finish();
+        if object.oid != expected {
+            return Ok(Some(CheckedIngest::Mismatch(object.oid)));
+        }
+        let object = object.finalize(&self.root.objects_dir)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(CheckedIngest::Verified(object)))
+    }
+}
+
+/// A preview must be interruptible just like staging. Keep the stream on
+/// the current worker so an object claim never spans a nested Rayon job.
+pub(crate) fn hash_candidate(
+    path: &Path,
+    size: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<Oid>> {
+    #[cfg(any(test, feature = "test-support"))]
+    before_file_hash(path);
+    let file = File::open(path).map_err(|source| source_unreadable(path, source))?;
+    let mut hasher = blake3::Hasher::new();
+    let complete = read_stream(file, Some(size), cancelled, |bytes| {
+        hasher.update(bytes);
+        Ok(())
+    })?;
+    Ok(complete.then(|| Oid::from_bytes(*hasher.finalize().as_bytes())))
+}
+
+fn read_stream(
+    mut reader: impl Read,
+    size_hint: Option<u64>,
+    cancelled: impl Fn() -> bool,
+    mut append: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
+    crate::remote::with_stream_buffer(size_hint, |buf| {
+        while !cancelled() {
+            let n = read_uninterrupted(&mut reader, buf)
+                .map_err(|source| CacheError::SourceUnreadable { source })?;
+            if n == 0 {
+                return Ok(true);
+            }
+            append(&buf[..n])?;
+        }
+        Ok(false)
+    })
 }
 
 pub(super) fn read_uninterrupted(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -400,28 +670,13 @@ pub fn ingest_sized_delta<R: Read>(
 /// buffer.
 fn ingest_to_tmp<R: Read>(
     objects_dir: &Path,
-    mut reader: R,
+    reader: R,
     size_hint: Option<u64>,
 ) -> Result<(NamedTempFile, Oid, u64)> {
-    let mut tmp = create_tmp_file(objects_dir)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut size = 0u64;
-    crate::remote::with_stream_buffer(size_hint, |buf| -> Result<()> {
-        loop {
-            let n = read_uninterrupted(&mut reader, buf)
-                .map_err(|source| CacheError::SourceUnreadable { source })?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            tmp.write_all(&buf[..n])
-                .map_err(|source| staging_unwritable(&tmp, source))?;
-            size += n as u64;
-        }
-        Ok(())
-    })?;
-    sync_staged(&tmp)?;
-    Ok((tmp, Oid::from_bytes(*hasher.finalize().as_bytes()), size))
+    let staged = StagedObject::new(objects_dir)?
+        .read_from(reader, size_hint, Staging::Required, || false)?
+        .expect("unconditional ingestion cannot be cancelled");
+    staged.finish().durable()
 }
 
 fn staging_unwritable(tmp: &NamedTempFile, source: std::io::Error) -> CacheError {
@@ -451,32 +706,19 @@ pub use gat_core::config::{DEFAULT_INGEST_STRATEGY, IngestStrategy};
 /// publication's proof through a standalone proof-store connection.
 #[cfg(any(test, feature = "test-support"))]
 pub fn ingest_file(objects_dir: &Path, path: &Path, strategy: IngestStrategy) -> Result<Ingested> {
-    let (tmp, oid, size) = ingest_file_to_tmp(objects_dir, path, strategy)?;
-    finalize_tmp(objects_dir, tmp, oid, size)
-}
-
-/// Copy and hash `path` into a published cache object without touching the
-/// proof store, returning the [`CachePublication`] for the operation thread
-/// to persist later in one bounded batch.
-pub fn ingest_file_delta(
-    objects_dir: &Path,
-    path: &Path,
-    strategy: IngestStrategy,
-) -> Result<(Ingested, CachePublication)> {
-    let (tmp, oid, size) = ingest_file_to_tmp(objects_dir, path, strategy)?;
-    publish_tmp(objects_dir, tmp, oid, size)
-}
-
-fn ingest_file_to_tmp(
-    objects_dir: &Path,
-    path: &Path,
-    strategy: IngestStrategy,
-) -> Result<(NamedTempFile, Oid, u64)> {
-    match strategy {
-        IngestStrategy::Safe => ingest_file_safe_to_tmp(objects_dir, path),
-        IngestStrategy::Hybrid => ingest_file_hybrid_to_tmp(objects_dir, path),
-        IngestStrategy::Mmap => ingest_file_mmap_to_tmp(objects_dir, path),
+    let budget = super::staging::StagingBudget::default();
+    let size = path
+        .metadata()
+        .map_err(|source| source_unreadable(path, source))?
+        .len();
+    let (tmp, oid, size) = LocalFile {
+        path,
+        size,
+        budget: &budget,
     }
+    .stage(objects_dir, strategy)?;
+    sync_staged(&tmp)?;
+    finalize_tmp(objects_dir, tmp, oid, size)
 }
 
 fn source_unreadable(path: &Path, source: std::io::Error) -> CacheError {
@@ -486,98 +728,117 @@ fn source_unreadable(path: &Path, source: std::io::Error) -> CacheError {
     }
 }
 
-/// [`IngestStrategy::Safe`] (the default): copy `path` into the cache, then
-/// hash the *copy* rather than the source.
-///
-/// Hashing the durable copy guarantees the invariant a content-addressed
-/// cache depends on: a published object's bytes always match its own oid,
-/// even if the source is modified while `gat add` runs. `Hybrid` and `Mmap`
-/// trade that guarantee for speed; see their own documentation.
-fn ingest_file_safe_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let tmp = create_tmp_file(objects_dir)?;
-    let size = std::fs::copy(path, tmp.path()).map_err(|source| source_unreadable(path, source))?;
-    sync_staged(&tmp)?;
-    let oid = hash_file_oid(tmp.path())?;
-    Ok((tmp, oid, size))
+/// The large-file strategies share the same private destination and
+/// scheduling budget. Only the copy competes for local write capacity.
+struct LocalFile<'a> {
+    path: &'a Path,
+    size: u64,
+    budget: &'a super::staging::StagingBudget,
 }
 
-/// Copies and hashes the source concurrently, then checks whether the
-/// source's size/mtime changed during the operation. Unchanged means the
-/// concurrent hash-of-source is trusted; changed (or unreadable) means the
-/// copy is re-hashed instead, as `Safe` does.
-///
-/// The mtime/size check is a heuristic, not a proof: a source rewritten
-/// with identical size within one mtime tick can slip past it, in which
-/// case the trusted hash and the published copy can disagree. Choosing
-/// `Hybrid` over `Safe` is an explicit trade of that narrow correctness
-/// gap for speed.
-fn ingest_file_hybrid_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let tmp = create_tmp_file(objects_dir)?;
-    // A no-follow size + mtime observation before and after the concurrent
-    // copy+hash; a missing or non-regular observation counts as changed.
-    let before = observe_regular_file_no_follow(path);
-    let (copy_result, hash_result) = rayon::join(
-        || std::fs::copy(path, tmp.path()),
-        || -> std::io::Result<blake3::Hash> {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_mmap_rayon(path)?;
-            Ok(hasher.finalize())
-        },
-    );
-    let size = copy_result.map_err(|source| source_unreadable(path, source))?;
-    sync_staged(&tmp)?;
-    let unchanged = before
-        .zip(observe_regular_file_no_follow(path))
-        .is_some_and(|(before, after)| after.matches(&before));
-    let oid = if unchanged {
-        let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
-        Oid::from_bytes(*hash.as_bytes())
-    } else {
-        hash_file_oid(tmp.path())?
-    };
-    Ok((tmp, oid, size))
-}
-
-/// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
-/// the copy and the hash both read from that single mapping, instead of two
-/// independent reads of `path`.
-///
-/// The source file must remain stable for the lifetime of the mapping. A
-/// file-backed mmap is not an immutable snapshot, so concurrent writers,
-/// truncation, or replacing `path` while the mapping is alive are outside
-/// this strategy's safety assumptions. Choose `Safe` instead when
-/// source-file stability cannot be guaranteed.
-fn ingest_file_mmap_to_tmp(objects_dir: &Path, path: &Path) -> Result<(NamedTempFile, Oid, u64)> {
-    let mut tmp = create_tmp_file(objects_dir)?;
-    let src = File::open(path).map_err(|source| source_unreadable(path, source))?;
-    let size = src
-        .metadata()
-        .map_err(|source| source_unreadable(path, source))?
-        .len();
-    if size == 0 {
-        // Mapping a zero-length file is invalid; there is nothing to copy.
-        sync_staged(&tmp)?;
-        return Ok((tmp, Oid::from_bytes(*blake3::hash(&[]).as_bytes()), 0));
+impl LocalFile<'_> {
+    fn stage(
+        &self,
+        objects_dir: &Path,
+        strategy: IngestStrategy,
+    ) -> Result<(NamedTempFile, Oid, u64)> {
+        let mut tmp = create_tmp_file(objects_dir)?;
+        let (oid, size) = match strategy {
+            IngestStrategy::Safe => {
+                // Hash exactly the bytes to be published, even if the
+                // source changed during the copy.
+                let size = self.copy(&tmp)?;
+                (hash_file_oid(tmp.path(), size)?, size)
+            }
+            IngestStrategy::Hybrid => self.hybrid(&tmp)?,
+            IngestStrategy::Mmap => self.mmap(&mut tmp)?,
+        };
+        Ok((tmp, oid, size))
     }
-    // SAFETY: file-backed mmap requires the mapped file to remain stable for
-    // the lifetime of the mapping. Callers only reach this path by
-    // explicitly choosing `IngestStrategy::Mmap`, and doing so means taking
-    // responsibility for ensuring `path` is not concurrently modified,
-    // truncated, or replaced while `mmap` is alive.
-    #[allow(unsafe_code)]
-    let mmap =
-        unsafe { memmap2::Mmap::map(&src) }.map_err(|source| source_unreadable(path, source))?;
-    let (write_result, hash) = rayon::join(
-        || tmp.as_file_mut().write_all(&mmap),
-        || {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_rayon(&mmap);
-            hasher.finalize()
-        },
-    );
-    write_result.map_err(|source| staging_unwritable(&tmp, source))?;
-    sync_staged(&tmp)?;
-    Ok((tmp, Oid::from_bytes(*hash.as_bytes()), size))
+
+    fn copy(&self, tmp: &NamedTempFile) -> Result<u64> {
+        let _permit = self.budget.acquire(self.size);
+        std::fs::copy(self.path, tmp.path()).map_err(|source| source_unreadable(self.path, source))
+    }
+
+    /// Copies and hashes the source concurrently, then checks whether the
+    /// source's size/mtime changed during the operation. Unchanged means the
+    /// concurrent hash-of-source is trusted; changed (or unreadable) means the
+    /// copy is re-hashed instead, as `Safe` does.
+    ///
+    /// The mtime/size check is a heuristic, not a proof: a source rewritten
+    /// with identical size within one mtime tick can slip past it, in which
+    /// case the trusted hash and the published copy can disagree. Choosing
+    /// `Hybrid` over `Safe` is an explicit trade of that narrow correctness
+    /// gap for speed.
+    fn hybrid(&self, tmp: &NamedTempFile) -> Result<(Oid, u64)> {
+        let path = self.path;
+        // A no-follow size + mtime observation before and after the concurrent
+        // copy+hash; a missing or non-regular observation counts as changed.
+        let before = observe_regular_file_no_follow(path);
+        let (copy_result, hash_result) = rayon::join(
+            || self.copy(tmp),
+            || -> std::io::Result<blake3::Hash> {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_mmap_rayon(path)?;
+                Ok(hasher.finalize())
+            },
+        );
+        let size = copy_result?;
+        let unchanged = before
+            .zip(observe_regular_file_no_follow(path))
+            .is_some_and(|(before, after)| after.matches(&before));
+        let oid = if unchanged {
+            let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
+            Oid::from_bytes(*hash.as_bytes())
+        } else {
+            hash_file_oid(tmp.path(), size)?
+        };
+        Ok((oid, size))
+    }
+
+    /// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
+    /// the copy and the hash both read from that single mapping, instead of two
+    /// independent reads of `path`.
+    ///
+    /// The source file must remain stable for the lifetime of the mapping. A
+    /// file-backed mmap is not an immutable snapshot, so concurrent writers,
+    /// truncation, or replacing `path` while the mapping is alive are outside
+    /// this strategy's safety assumptions. Choose `Safe` instead when
+    /// source-file stability cannot be guaranteed.
+    fn mmap(&self, tmp: &mut NamedTempFile) -> Result<(Oid, u64)> {
+        let path = self.path;
+        let src = File::open(path).map_err(|source| source_unreadable(path, source))?;
+        let size = src
+            .metadata()
+            .map_err(|source| source_unreadable(path, source))?
+            .len();
+        if size == 0 {
+            // Mapping a zero-length file is invalid; there is nothing to copy.
+            return Ok((Oid::from_bytes(*blake3::hash(&[]).as_bytes()), 0));
+        }
+        // SAFETY: file-backed mmap requires the mapped file to remain stable for
+        // the lifetime of the mapping. Callers only reach this path by
+        // explicitly choosing `IngestStrategy::Mmap`, and doing so means taking
+        // responsibility for ensuring `path` is not concurrently modified,
+        // truncated, or replaced while `mmap` is alive.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { memmap2::Mmap::map(&src) }
+            .map_err(|source| source_unreadable(path, source))?;
+        let (write_result, hash) = rayon::join(
+            || {
+                let _permit = self.budget.acquire(size);
+                tmp.as_file_mut().write_all(&mmap)
+            },
+            || {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_rayon(&mmap);
+                hasher.finalize()
+            },
+        );
+        write_result.map_err(|source| staging_unwritable(tmp, source))?;
+        Ok((Oid::from_bytes(*hash.as_bytes()), size))
+    }
 }
 
 /// Publish `tmp` with a standalone proof-store connection, trusting an
@@ -625,25 +886,114 @@ fn publish_tmp(
     oid: Oid,
     size: u64,
 ) -> Result<(Ingested, CachePublication)> {
-    let dest = cache_path_oid(objects_dir, &oid);
-    let parent = dest.parent().expect("object paths have fan-out parents");
-    ensure_cache_directory(parent)?;
-    // Windows read-only protection is not modeled.
-    #[cfg(unix)]
-    protect_staged(&tmp)?;
-    // Unix rename replaces read-only files without changing their permissions.
-    // Leave the old inode protected, including any materialized hardlinks to it.
-    let published = crate::atomic::persist_finalized_with_proof(tmp, &dest)?;
-    Ok((
-        Ingested { oid, size },
-        CachePublication::upsert(oid, published.proof),
-    ))
+    let receipt = FinalizedObject::new(objects_dir, tmp, oid)?.publish()?;
+    Ok((Ingested { oid, size }, receipt))
 }
 
-/// Test-only measurement of `hash_file_oid` calls, so tests can assert a
-/// stat-first code path (`gat add` reuse, validated `sync`'s hash
-/// fallback) actually avoided hashing rather than merely happening to
-/// produce the right answer.
+/// Independent files publish on the worker. An object that can make a
+/// sibling's stale proof usable must wait for the ledger update.
+pub(crate) enum LocalPublication {
+    Published(CachePublication),
+    AfterValidation(FinalizedObject),
+}
+
+impl LocalPublication {
+    pub(crate) fn finish(self) -> Result<CachePublication> {
+        match self {
+            Self::Published(receipt) => Ok(receipt),
+            Self::AfterValidation(object) => object.publish_local(),
+        }
+    }
+}
+
+/// Keep receipts for every successful worker and delay only objects
+/// that could make a sibling's stale proof usable. A coordinator can
+/// drain several groups before recording their proofs in a single write.
+#[derive(Default)]
+pub(crate) struct LocalPublications {
+    published: Vec<CachePublication>,
+    pending: Vec<(usize, FinalizedObject)>,
+}
+
+impl LocalPublications {
+    pub(crate) fn push(&mut self, index: usize, publication: Option<LocalPublication>) {
+        match publication {
+            Some(LocalPublication::Published(receipt)) => self.published.push(receipt),
+            Some(LocalPublication::AfterValidation(object)) => self.pending.push((index, object)),
+            None => {}
+        }
+    }
+
+    pub(crate) fn pending(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.pending.iter().map(|(_, object)| object.oid)
+    }
+
+    /// The caller has made invalidations and any required checkpoint
+    /// durable. A failure at one input must not lose other receipts.
+    pub(crate) fn publish_pending(&mut self, mut failed: impl FnMut(usize, CacheError)) {
+        for (index, object) in self.pending.drain(..) {
+            match object.publish_local() {
+                Ok(receipt) => self.published.push(receipt),
+                Err(error) => failed(index, error),
+            }
+        }
+    }
+
+    pub(crate) fn into_receipts(self) -> Vec<CachePublication> {
+        self.published
+    }
+}
+
+/// All filesystem work except the atomic rename is complete. A batch can
+/// safely discard this object if it cannot retire a conflicting proof.
+pub(crate) struct FinalizedObject {
+    oid: Oid,
+    dest: PathBuf,
+    file: crate::atomic::FinalizedFile,
+}
+
+impl FinalizedObject {
+    fn new(objects_dir: &Path, tmp: NamedTempFile, oid: Oid) -> Result<Self> {
+        let dest = cache_path_oid(objects_dir, &oid);
+        ensure_cache_directory(dest.parent().expect("object paths have fan-out parents"))?;
+        // Protect the staged inode, leaving any existing hardlinks read-only.
+        #[cfg(unix)]
+        protect_staged(&tmp)?;
+        let file = crate::atomic::FinalizedFile::new(tmp, &dest)?;
+        Ok(Self { oid, dest, file })
+    }
+
+    pub(crate) fn prepare(self, defer: bool) -> Result<LocalPublication> {
+        if defer {
+            Ok(LocalPublication::AfterValidation(self))
+        } else {
+            self.publish_local().map(LocalPublication::Published)
+        }
+    }
+
+    /// A newly ingested file can win the publication claim before any
+    /// sibling probes the cache. Publish a new name in one step. Only
+    /// replace an existing object after checking the leaf without following it.
+    pub(crate) fn publish_local(self) -> Result<CachePublication> {
+        let published = match self.file.try_publish_new(&self.dest) {
+            Ok(published) => published,
+            Err(file) => {
+                regular_object(&self.dest)?;
+                file.publish(&self.dest)?
+            }
+        };
+        Ok(CachePublication::upsert(self.oid, published.proof))
+    }
+
+    fn publish(self) -> Result<CachePublication> {
+        let published = self.file.publish(&self.dest)?;
+        Ok(CachePublication::upsert(self.oid, published.proof))
+    }
+}
+
+/// Test-only measurement of standalone file hashes, including cancellable
+/// recovery reads. A digest computed while staging bytes is not a second
+/// read and does not count here.
 ///
 /// A plain process-wide counter would be racy under cargo test's default
 /// multi-threaded runner: unrelated, concurrently-running tests also call
@@ -657,7 +1007,7 @@ fn publish_tmp(
 /// closure inside a *dedicated* `rayon` thread pool (never the shared
 /// global one) and records exactly which threads belong to it (the
 /// calling thread plus that pool's workers, discovered via
-/// [`rayon::ThreadPool::broadcast`]). `hash_file_oid` only counts a call
+/// [`rayon::ThreadPool::broadcast`]). `before_file_hash` only counts a call
 /// when it runs on one of those registered threads, so calls made by
 /// unrelated tests on other threads are provably excluded, without ever
 /// blocking the measured operation's own hashing.
@@ -665,6 +1015,17 @@ fn publish_tmp(
 static HASH_FILE_MEASUREMENT: std::sync::Mutex<
     Option<(std::collections::HashSet<std::thread::ThreadId>, u64)>,
 > = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+fn before_file_hash(path: &Path) {
+    race_test_hooks::fire_before_read(path);
+    let mut guard = HASH_FILE_MEASUREMENT.lock().unwrap();
+    if let Some((threads, count)) = guard.as_mut()
+        && threads.contains(&std::thread::current().id())
+    {
+        *count += 1;
+    }
+}
 
 /// Serializes concurrent uses of [`with_exclusive_hash_file_call_count`]
 /// against each other (the single `HASH_FILE_MEASUREMENT` slot only
@@ -713,7 +1074,7 @@ pub fn hash_file_call_count() -> u64 {
 }
 
 /// Runs `f` inside a freshly built, private `rayon` thread pool, counting
-/// `hash_file_oid` calls made by `f`'s own thread(s) only. See
+/// standalone file hashes made by `f`'s own thread(s) only. See
 /// `HASH_FILE_MEASUREMENT` for why this is immune both to unrelated
 /// concurrently-running tests' hashing and to deadlocking against `f`'s
 /// own internal parallel hashing. `f`'s `rayon` calls (`par_iter`, `join`,
@@ -738,66 +1099,27 @@ pub fn with_exclusive_hash_file_call_count<T: Send>(f: impl FnOnce() -> T + Send
     result
 }
 
-/// Computes a BLAKE3 object ID from file content. Used to verify cache
-/// objects and detect working-tree changes before replacing or removing a file.
-pub fn hash_file_oid(path: &Path) -> Result<Oid> {
+// Verification already parallelizes across files. For small inputs, mapping
+// each file and scheduling a second level of Rayon work costs more than a
+// sequential read. Large individual files can still use the whole pool.
+const PARALLEL_HASH_THRESHOLD: u64 = 4 * 1024 * 1024;
+
+/// Hash the entire file. The size hint only selects a read strategy.
+pub(crate) fn hash_file_oid(path: &Path, size_hint: u64) -> Result<Oid> {
     #[cfg(any(test, feature = "test-support"))]
-    {
-        race_test_hooks::fire_before_hash(path);
-        let mut guard = HASH_FILE_MEASUREMENT.lock().unwrap();
-        if let Some((threads, count)) = guard.as_mut()
-            && threads.contains(&std::thread::current().id())
-        {
-            *count += 1;
-        }
-    }
+    before_file_hash(path);
     let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_mmap_rayon(path)
-        .map_err(|source| source_unreadable(path, source))?;
+    if size_hint <= PARALLEL_HASH_THRESHOLD {
+        File::open(path).and_then(|file| hasher.update_reader(file))
+    } else {
+        hasher.update_mmap_rayon(path)
+    }
+    .map_err(|source| source_unreadable(path, source))?;
     Ok(Oid::from_bytes(*hasher.finalize().as_bytes()))
 }
 
-/// Rewrite a path immediately before hashing to test coherent-observation
-/// failures when an external writer races the read.
 #[cfg(any(test, feature = "test-support"))]
-pub mod race_test_hooks {
-    use std::path::Path;
-    use std::sync::Mutex;
-
-    type Hook = Box<dyn FnMut(&Path) + Send>;
-
-    // Process-wide (not thread-local): `hash_file_oid` may run on any Rayon
-    // worker thread, not necessarily the test's own thread.
-    static BEFORE_HASH: Mutex<Option<Hook>> = Mutex::new(None);
-
-    /// Install a hook that runs immediately before `hash_file_oid` reads
-    /// `path`. Tests must pair this with [`clear`] (a guard is
-    /// recommended) so the hook never leaks into an unrelated test
-    /// running later in the same process. Because this hook is
-    /// process-wide, callers must filter on the exact path they expect
-    /// inside their closure.
-    ///
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
-    pub fn set(hook: impl FnMut(&Path) + Send + 'static) {
-        *BEFORE_HASH.lock().unwrap() = Some(Box::new(hook));
-    }
-
-    /// Remove any installed hook.
-    ///
-    /// # Panics
-    /// Panics if the test hook mutex is poisoned.
-    pub fn clear() {
-        *BEFORE_HASH.lock().unwrap() = None;
-    }
-
-    pub(crate) fn fire_before_hash(path: &Path) {
-        if let Some(hook) = BEFORE_HASH.lock().unwrap().as_mut() {
-            hook(path);
-        }
-    }
-}
+pub use crate::file_state::read_test_hooks as race_test_hooks;
 
 /// Cache entries are shared by content and may be materialized through
 /// hardlinks, so nothing may ever write through them in place.
@@ -1064,6 +1386,18 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn both_hash_strategies_read_to_eof_even_with_a_stale_size_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("payload");
+        let bytes = vec![37; 256 * 1024 + 3];
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
+        for size in [0, PARALLEL_HASH_THRESHOLD, PARALLEL_HASH_THRESHOLD + 1] {
+            assert_eq!(hash_file_oid(&path, size).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn ingest_retries_interruptions_between_short_reads_and_before_eof() {
         struct InterruptedReader {
             bytes: Cursor<&'static [u8]>,
@@ -1309,7 +1643,7 @@ mod tests {
         initial.append(b"expected").unwrap();
         initial.finish(expected).unwrap();
         let mut ingest = writer.begin_ingest().unwrap();
-        let scratch = ingest.tmp.path().to_path_buf();
+        let scratch = ingest.staged.tmp.as_ref().unwrap().path().to_path_buf();
         ingest.append(b"wrong").unwrap();
         assert!(
             matches!(ingest.finish(expected).unwrap(), ExpectedIngest::HashMismatch { actual } if actual == wrong)
@@ -1321,8 +1655,26 @@ mod tests {
             b"expected"
         );
         let ingest = writer.begin_ingest().unwrap();
-        let scratch = ingest.tmp.path().to_path_buf();
+        let scratch = ingest.staged.tmp.as_ref().unwrap().path().to_path_buf();
         drop(ingest);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn interrupted_candidate_drops_staging_before_reading_the_next_chunk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let staged = root.writer().begin_ingest().unwrap().staged;
+        let scratch = staged.tmp.as_ref().unwrap().path().to_owned();
+        let mut bytes = &b"firstsecond"[..];
+        let cancelled = std::cell::Cell::new(false);
+        let result = staged
+            .read_from(&mut bytes, Some(5), Staging::Speculative, || {
+                cancelled.replace(true)
+            })
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(bytes, b"second");
         assert!(!scratch.exists());
     }
 
@@ -1338,7 +1690,7 @@ mod tests {
         initial.finish(oid).unwrap();
         let mut ingest = writer.begin_ingest().unwrap();
         ingest.append(b"valid").unwrap();
-        let staging = ingest.tmp.path().to_owned();
+        let staging = ingest.staged.tmp.as_ref().unwrap().path().to_owned();
         let calls = AtomicUsize::new(0);
         assert!(
             ingest
@@ -1881,6 +2233,98 @@ mod tests {
                 "strategy {strategy:?}"
             );
         }
+    }
+
+    #[test]
+    fn speculative_staging_requires_writable_storage_only_for_matching_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let writer = root.writer();
+        let file = tmp.path().join("candidate");
+        let bytes = b"unrelated local edit";
+        std::fs::write(&file, bytes).unwrap();
+        let actual = Oid::from_bytes(*blake3::hash(bytes).as_bytes());
+        let expected = Oid::from_bytes([42; 32]);
+        std::fs::create_dir_all(writer.root.objects_dir.parent().unwrap()).unwrap();
+        std::fs::write(&writer.root.objects_dir, b"obstruction").unwrap();
+
+        let stage = || {
+            writer
+                .stage_candidate(&file, bytes.len() as u64, || false)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            stage().finish(expected).unwrap(),
+            ExpectedIngest::HashMismatch { actual }
+        );
+        assert!(matches!(
+            stage().finish(actual),
+            Err(CacheError::DirectoryUnavailable { .. } | CacheError::TempFileUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn a_speculative_write_failure_does_not_truncate_the_observed_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(temp.path().to_owned()).resolve_cache_root(None);
+        let writer = root.writer();
+        let actual = Oid::from_bytes(*blake3::hash(b"prefix and suffix").as_bytes());
+        let stage = || {
+            let mut ingest = writer.begin_ingest().unwrap();
+            ingest.append(b"prefix").unwrap();
+            let (writable, path) = ingest.staged.tmp.unwrap().into_parts();
+            drop(writable);
+            let read_only = File::open(&path).unwrap();
+            ingest.staged.tmp = Ok(NamedTempFile::from_parts(read_only, path));
+            for part in [&b" and "[..], b"suffix"] {
+                ingest.staged.append(part, Staging::Speculative).unwrap();
+            }
+            ingest
+        };
+        assert_eq!(
+            stage().finish(Oid::from_bytes([0; 32])).unwrap(),
+            ExpectedIngest::HashMismatch { actual }
+        );
+        assert!(matches!(
+            stage().finish(actual),
+            Err(CacheError::EntryUnwritable { .. })
+        ));
+    }
+
+    #[test]
+    fn deferred_recovery_checks_the_leaf_at_publication_and_repairs_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::RepositoryLayout::at(tmp.path().to_owned()).resolve_cache_root(None);
+        let writer = root.writer();
+        let content = b"recovered";
+        let oid = Oid::from_bytes(*blake3::hash(content).as_bytes());
+        let dest = cache_path_oid(&writer.root.objects_dir, &oid);
+        let prepare = || {
+            let mut ingest = writer.begin_ingest().unwrap();
+            ingest.append(content).unwrap();
+            let checked = ingest.check_unless_cancelled(oid, || false).unwrap();
+            let Some(CheckedIngest::Verified(object)) = checked else {
+                panic!("expected matching content");
+            };
+            object.prepare(true).unwrap()
+        };
+
+        // A different writer can occupy the path while the coordinator
+        // is retiring an invalid worktree proof.
+        let pending = prepare();
+        std::fs::create_dir(&dest).unwrap();
+        assert!(matches!(
+            pending.finish(),
+            Err(CacheError::EntryUnreadable { path, .. }) if path == dest
+        ));
+        std::fs::remove_dir(&dest).unwrap();
+
+        let pending = prepare();
+        std::fs::write(&dest, b"corrupt").unwrap();
+        let receipt = pending.finish().unwrap();
+        assert_eq!(receipt.oid(), oid);
+        assert_eq!(std::fs::read(dest).unwrap(), content);
     }
 
     #[test]

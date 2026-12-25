@@ -31,6 +31,7 @@ pub struct Operation<'repo> {
 /// A disjoint borrow of every service a transfer coordinator needs,
 /// produced by [`Operation::transfer_services`].
 pub(crate) struct TransferServices<'op> {
+    pub(crate) worktree: gat_io::WorktreeClient<'op>,
     pub(crate) cache_root: &'op gat_io::CacheRoot,
     pub(crate) policy: &'op super::path_policy::EffectivePathPolicy,
     pub(crate) remotes_catalog: &'op super::remote_catalog::RemoteCatalog,
@@ -41,6 +42,12 @@ pub(crate) struct TransferServices<'op> {
 }
 
 impl<'op> TransferServices<'op> {
+    pub(crate) fn recovery_source(&self) -> gat_io::WorktreeSource {
+        self.remote_executor
+            .cancellation()
+            .recovery_source(self.worktree)
+    }
+
     pub(crate) const fn routing(&self) -> crate::transfer::Routing<'op> {
         crate::transfer::Routing {
             policy: self.policy,
@@ -117,9 +124,10 @@ impl<'repo> Operation<'repo> {
     /// Splits this operation into disjoint borrows of every service a
     /// transfer coordinator needs, so it can open remotes and dispatch
     /// through the executor while holding the cache session.
-    pub(crate) const fn transfer_services(&mut self) -> TransferServices<'_> {
+    pub(crate) fn transfer_services(&mut self) -> TransferServices<'_> {
         let (remotes, remote_executor, limits, cache_session) = self.session.split_mut();
         TransferServices {
+            worktree: self.repo.worktree_client(),
             cache_root: self.snapshot.cache_root(),
             policy: self.snapshot.policy(),
             remotes_catalog: self.snapshot.remotes_catalog(),
@@ -139,10 +147,10 @@ impl<'repo> Operation<'repo> {
     }
 
     /// Starts this operation's streaming remote-presence check.
-    pub fn presence_check<T: crate::RemotePresenceObligation>(
+    pub fn presence_check(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
-    ) -> crate::PresenceCheck<'_, T> {
+    ) -> crate::PresenceCheck<'_> {
         crate::PresenceCheck::new(self.transfer_services(), progress)
     }
 

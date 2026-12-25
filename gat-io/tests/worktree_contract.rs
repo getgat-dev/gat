@@ -1,11 +1,440 @@
 use gat_core::lexical_path::GatPath;
-use gat_io::{RepositoryLayout, WorktreeDestinationKind, WorktreeEntryKind, WorktreePathError};
+use gat_core::lock::Entry;
+use gat_core::oid::Oid;
+use gat_io::{
+    RecoveryMode, RepositoryLayout, WorktreeCheck, WorktreeDestinationKind, WorktreeEntryKind,
+    WorktreePathError, WorktreeStatusKind, WorktreeValidation,
+};
 
 fn path(value: &str) -> GatPath {
     GatPath::parse_canonical(value).expect("canonical fixture path")
 }
 
 const fn assert_copy<T: Copy>() {}
+
+fn validation(cache: &gat_io::CacheClient, mode: RecoveryMode) -> WorktreeValidation<'_> {
+    WorktreeValidation::begin(cache, None, mode, false).unwrap()
+}
+
+fn desired(name: &str, content: &[u8]) -> Entry {
+    Entry {
+        path: path(name),
+        oid: Oid::from_bytes(*blake3::hash(content).as_bytes()),
+    }
+}
+
+#[test]
+fn guarded_publication_preserves_edits_after_the_last_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let worktree = layout.worktree_client();
+    let cache = layout.resolve_cache_root(None);
+    let client = cache.open_client();
+    let content = b"managed";
+    cache.writer().ingest(&content[..]).unwrap();
+    let strategy = gat_core::config::MaterializationMode::Copy.into();
+
+    for existing in [false, true] {
+        let name = if existing { "existing" } else { "absent" };
+        let entry = desired(name, content);
+        let dest = temp.path().join(name);
+        if existing {
+            std::fs::write(&dest, content).unwrap();
+        }
+        let mut batch = validation(&client, RecoveryMode::Publish).verify_files(
+            &worktree.source(),
+            &[WorktreeCheck::Desired {
+                entry: &entry,
+                prior: None,
+            }],
+            || {},
+        );
+        let guard = batch.files.pop().unwrap().unwrap().guard();
+        std::fs::write(&dest, b"concurrent edit").unwrap();
+        assert!(matches!(
+            worktree
+                .checkout()
+                .materialize(&client, &entry, &strategy, Some(guard))
+                .unwrap(),
+            gat_io::WorktreeMaterialization::Changed
+        ));
+        assert_eq!(std::fs::read(dest).unwrap(), b"concurrent edit");
+    }
+}
+
+#[test]
+fn guarded_retirement_leaves_an_already_vacated_leaf_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let client = layout.resolve_cache_root(None).open_client();
+    let worktree = layout.worktree_client();
+    let entry = desired("file", b"managed");
+    let dest = temp.path().join("file");
+    std::fs::write(&dest, b"managed").unwrap();
+    let mut batch = validation(&client, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Desired {
+            entry: &entry,
+            prior: None,
+        }],
+        || {},
+    );
+    let guard = batch.files.pop().unwrap().unwrap().guard();
+    std::fs::remove_file(&dest).unwrap();
+    for directory in [false, true] {
+        if directory {
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(dest.join("user"), b"mine").unwrap();
+        }
+        assert!(matches!(
+            worktree
+                .checkout()
+                .retire(&client, &entry.path, Some(guard))
+                .unwrap(),
+            gat_io::WorktreeRetirement::Retired(None)
+        ));
+    }
+    assert_eq!(std::fs::read(dest.join("user")).unwrap(), b"mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn equivalent_cache_locations_preserve_managed_links_and_their_guards() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let worktree = layout.worktree_client();
+    let cache = layout.resolve_cache_root(None);
+    let entry = desired("link", b"managed");
+    cache.writer().ingest(&b"managed"[..]).unwrap();
+    let strategy = gat_core::config::MaterializationMode::Symlink.into();
+    assert!(matches!(
+        worktree
+            .checkout()
+            .materialize(&cache.open_client(), &entry, &strategy, None)
+            .unwrap(),
+        gat_io::WorktreeMaterialization::Published(_)
+    ));
+    let location = std::path::PathBuf::from("./.gat/objects")
+        .try_into()
+        .unwrap();
+    let client = layout.resolve_cache_root(Some(&location)).open_client();
+    let mut batch = validation(&client, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Desired {
+            entry: &entry,
+            prior: None,
+        }],
+        || {},
+    );
+    let status = batch.files.pop().unwrap().unwrap();
+    assert_eq!(status.kind(), WorktreeStatusKind::MatchesPendingCache);
+    assert!(matches!(
+        worktree
+            .checkout()
+            .materialize(&client, &entry, &strategy, Some(status.guard()))
+            .unwrap(),
+        gat_io::WorktreeMaterialization::Published(_)
+    ));
+    assert_eq!(std::fs::read(temp.path().join("link")).unwrap(), b"managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn retirement_checks_the_exact_link_target_again_before_unlinking() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let worktree = layout.worktree_client();
+    let cache = layout.resolve_cache_root(None);
+    let client = cache.open_client();
+    let entry = desired("link", b"managed");
+    cache.writer().ingest(&b"managed"[..]).unwrap();
+    let strategy = gat_core::config::MaterializationMode::Symlink.into();
+    let gat_io::WorktreeMaterialization::Published(change) = worktree
+        .checkout()
+        .materialize(&client, &entry, &strategy, None)
+        .unwrap()
+    else {
+        panic!("managed link was not created");
+    };
+    let mut store = gat_io::StateStore::open(&layout).unwrap();
+    store.apply_batch(&[change]).unwrap();
+    let row = store
+        .materialized_rows_for([&entry.path])
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut batch = validation(&client, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Removed(&row)],
+        || {},
+    );
+    let status = batch.files.pop().unwrap().unwrap();
+    assert_eq!(status.kind(), WorktreeStatusKind::Matches);
+    let link = temp.path().join("link");
+    let target = std::fs::read_link(&link).unwrap();
+    for invalid in [target.join(""), target.join(".")] {
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&invalid, &link).unwrap();
+        assert!(matches!(
+            worktree
+                .checkout()
+                .retire(&client, &entry.path, Some(status.guard()))
+                .unwrap(),
+            gat_io::WorktreeRetirement::Changed
+        ));
+        assert_eq!(
+            std::fs::read_link(&link).unwrap().as_os_str(),
+            invalid.as_os_str()
+        );
+    }
+}
+
+#[test]
+fn recovery_observations_do_not_adopt_a_subsequently_edited_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let worktree = layout.worktree_client();
+    let client = layout.resolve_cache_root(None).open_client();
+    let entry = desired("a", b"desired");
+    let lock = gat_core::lock::Lock {
+        entries: vec![entry.clone()],
+    };
+    let selection = gat_core::selection::Selection::root();
+    let checks = [WorktreeCheck::Desired {
+        entry: &entry,
+        prior: None,
+    }];
+    for mode in [RecoveryMode::Preview, RecoveryMode::Publish] {
+        let mut sources =
+            gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
+                .for_validation();
+        let dest = temp.path().join("a");
+        std::fs::write(&dest, b"desired").unwrap();
+        let recovered = client.recover_files(&mut sources, &[entry.oid], mode, |_, _| true);
+        assert!(matches!(recovered.as_slice(), [Ok(true)]));
+        std::fs::write(&dest, b"edited").unwrap();
+        let mut batch = match mode {
+            RecoveryMode::Preview => {
+                sources.preview_files(&checks, &mut validation(&client, mode), || {})
+            }
+            RecoveryMode::Publish | RecoveryMode::PrepareCheckout => {
+                assert!(client.prepare_checkout(sources).is_empty());
+                validation(&client, mode).verify_files(&worktree.source(), &checks, || {})
+            }
+        };
+        let status = batch.files.pop().unwrap().unwrap();
+        assert_eq!(status.kind(), WorktreeStatusKind::Differs, "{mode:?}");
+        assert!(status.into_state_change().is_none());
+    }
+}
+
+#[test]
+fn a_recovery_mismatch_expires_when_the_working_file_changes() {
+    for mode in [RecoveryMode::Preview, RecoveryMode::Publish] {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_owned());
+        let worktree = layout.worktree_client();
+        let cache = layout.resolve_cache_root(None);
+        let client = cache.open_client();
+        let entry = desired("a", b"desired");
+        let lock = gat_core::lock::Lock {
+            entries: vec![entry.clone()],
+        };
+        let selection = gat_core::selection::Selection::root();
+        let mut sources =
+            gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
+                .for_validation();
+        let file = temp.path().join("a");
+        std::fs::write(&file, b"local modification").unwrap();
+        let recovered = client.recover_files(&mut sources, &[entry.oid], mode, |_, _| true);
+        assert!(matches!(recovered.as_slice(), [Ok(false)]));
+        assert!(!cache.presence().contains(&entry.oid));
+        std::fs::write(&file, b"desired").unwrap();
+        let checks = [WorktreeCheck::Desired {
+            entry: &entry,
+            prior: None,
+        }];
+        let batch = match mode {
+            RecoveryMode::Preview => {
+                sources.preview_files(&checks, &mut validation(&client, mode), || {})
+            }
+            RecoveryMode::Publish | RecoveryMode::PrepareCheckout => {
+                assert!(client.prepare_checkout(sources).is_empty());
+                validation(&client, mode).verify_files(&worktree.source(), &checks, || {})
+            }
+        };
+        assert!(batch.recovered.contains(&entry.oid));
+        assert_eq!(
+            cache.presence().contains(&entry.oid),
+            mode == RecoveryMode::Publish
+        );
+    }
+}
+
+#[test]
+fn preview_proofs_cannot_substitute_for_publication_in_a_later_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let worktree = layout.worktree_client();
+    let cache = layout.resolve_cache_root(None);
+    let client = cache.open_client();
+    let entry = desired("a", b"desired");
+    let lock = gat_core::lock::Lock {
+        entries: vec![entry.clone()],
+    };
+    let selection = gat_core::selection::Selection::root();
+    let mut sources =
+        gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
+            .for_validation();
+    std::fs::write(temp.path().join("a"), b"desired").unwrap();
+    let recovered =
+        client.recover_files(&mut sources, &[entry.oid], RecoveryMode::Preview, |_, _| {
+            true
+        });
+    assert!(matches!(recovered.as_slice(), [Ok(true)]));
+    assert!(!cache.presence().contains(&entry.oid));
+
+    let applied = validation(&client, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Desired {
+            entry: &entry,
+            prior: None,
+        }],
+        || {},
+    );
+    assert!(applied.recovered.contains(&entry.oid));
+    assert!(cache.presence().contains(&entry.oid));
+}
+
+#[test]
+fn a_prior_proof_cannot_authorize_another_path_with_the_same_size_and_mtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let cache = layout.resolve_cache_root(None).open_client();
+    let worktree = layout.worktree_client();
+    let mut store = gat_io::StateStore::open(&layout).unwrap();
+    let a = desired("a", b"good");
+    let b = desired("b", b"good");
+    let file = temp.path().join("a");
+    std::fs::write(&file, b"good").unwrap();
+    let mut batch = validation(&cache, RecoveryMode::Publish).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Desired {
+            entry: &a,
+            prior: None,
+        }],
+        || {},
+    );
+    let change = batch
+        .files
+        .pop()
+        .unwrap()
+        .unwrap()
+        .into_state_change()
+        .unwrap();
+    store.apply_batch(&[change]).unwrap();
+    let row = store
+        .materialized_rows_for([&a.path])
+        .unwrap()
+        .pop()
+        .unwrap();
+    let edit = temp.path().join("b");
+    std::fs::write(&edit, b"edit").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(edit)
+        .unwrap()
+        .set_modified(std::fs::metadata(file).unwrap().modified().unwrap())
+        .unwrap();
+
+    let batch = validation(&cache, RecoveryMode::Preview).verify_files(
+        &worktree.source(),
+        &[WorktreeCheck::Desired {
+            entry: &b,
+            prior: Some(&row),
+        }],
+        || panic!("a different path cannot prove a match"),
+    );
+    let status = batch.files.into_iter().next().unwrap().unwrap();
+    assert_eq!(status.kind(), WorktreeStatusKind::Differs);
+    assert!(status.into_state_change().is_none());
+}
+
+#[test]
+fn a_mismatching_first_source_does_not_prevent_recovery_from_a_sibling() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let root = layout.resolve_cache_root(None);
+    let edited = desired("a", b"wanted");
+    let matching = desired("b", b"wanted");
+    std::fs::write(temp.path().join("a"), b"edited").unwrap();
+    std::fs::write(temp.path().join("b"), b"wanted").unwrap();
+    // A single worker deterministically gives the first attempt to a.
+    let worker = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let batch = worker.install(|| {
+        validation(&root.open_client(), RecoveryMode::Publish).verify_files(
+            &layout.worktree_client().source(),
+            &[
+                WorktreeCheck::Desired {
+                    entry: &edited,
+                    prior: None,
+                },
+                WorktreeCheck::Desired {
+                    entry: &matching,
+                    prior: None,
+                },
+            ],
+            || {},
+        )
+    });
+    assert_eq!(
+        batch.files[0].as_ref().unwrap().kind(),
+        WorktreeStatusKind::Differs
+    );
+    assert_eq!(
+        batch.files[1].as_ref().unwrap().kind(),
+        WorktreeStatusKind::Matches
+    );
+    assert_eq!(batch.recovered, [matching.oid].into());
+    assert_eq!(
+        root.open_client().verify(&matching.oid).unwrap(),
+        gat_io::ObjectVerification::Valid
+    );
+    assert!(!root.presence().contains(&desired("a", b"edited").oid));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn only_one_shared_copy_needs_staging_while_the_others_are_hashed() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = RepositoryLayout::at(temp.path().to_owned());
+    let entries: Vec<_> = (0..12)
+        .map(|i| {
+            let name = format!("file-{i}");
+            std::fs::write(temp.path().join(&name), b"shared").unwrap();
+            desired(&name, b"shared")
+        })
+        .collect();
+    let checks: Vec<_> = entries
+        .iter()
+        .map(|entry| WorktreeCheck::Desired { entry, prior: None })
+        .collect();
+    let (batch, hashes) = gat_io::with_exclusive_hash_file_call_count(|| {
+        let client = layout.resolve_cache_root(None).open_client();
+        let batch = validation(&client, RecoveryMode::Publish).verify_files(
+            &layout.worktree_client().source(),
+            &checks,
+            || {},
+        );
+        (batch, gat_io::hash_file_call_count())
+    });
+    assert!(batch.files.iter().all(Result::is_ok));
+    assert_eq!(batch.recovered, [entries[0].oid].into());
+    assert_eq!(hashes, entries.len() as u64 - 1);
+}
 
 #[test]
 fn removal_finishes_file_work_and_reports_the_first_input_order_error() {

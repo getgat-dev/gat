@@ -786,16 +786,20 @@ fn repair_state_guidance() -> UserLine {
     UserLine::run_hint("gat system repair state", " to rebuild state metadata.")
 }
 
-fn state_db_row(db: StateDbState, validation_required: bool) -> (Vec<SystemRow>, Vec<UserLine>) {
+fn state_db_row(db: StateDbState) -> (Vec<SystemRow>, Vec<UserLine>) {
     match db {
-        StateDbState::Healthy if validation_required => (
+        StateDbState::Healthy {
+            validation_required: true,
+        } => (
             vec![
                 SystemRow::routine("desired", "current", "current"),
                 unvalidated_materialized_row(),
             ],
             vec![validation_required_footer()],
         ),
-        StateDbState::Healthy => (routine_state_rows("current", "current"), Vec::new()),
+        StateDbState::Healthy {
+            validation_required: false,
+        } => (routine_state_rows("current", "current"), Vec::new()),
         StateDbState::Absent => (routine_state_rows("absent", "absent"), Vec::new()),
         StateDbState::Outdated(version) => (
             state_db_rows(
@@ -837,12 +841,8 @@ fn validation_required_footer() -> UserLine {
 }
 
 fn render_state_inspect(inspect: StateInspect) -> SystemGroup {
-    let StateInspect {
-        db,
-        stale_sidecars,
-        validation_required,
-    } = inspect;
-    let (mut rows, mut footer) = state_db_row(db, validation_required);
+    let StateInspect { db, stale_sidecars } = inspect;
+    let (mut rows, mut footer) = state_db_row(db);
     if stale_sidecars > 0 {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
@@ -864,9 +864,7 @@ fn render_state_inspect(inspect: StateInspect) -> SystemGroup {
 
 fn render_state_repair(repair: &StateRepair) -> SystemGroup {
     let (rows, footer) = match repair {
-        StateRepair::NewerVersion { version } => {
-            state_db_row(StateDbState::NewerVersion(*version), false)
-        }
+        StateRepair::NewerVersion { version } => state_db_row(StateDbState::NewerVersion(*version)),
         StateRepair::AlreadyValid {
             validation_required: true,
         } => (
@@ -1026,25 +1024,54 @@ fn render_cache_inspect(inspect: CacheInspect) -> SystemGroup {
 }
 
 fn render_cache_repair(repair: &CacheRepair) -> SystemGroup {
-    let (row, footer) = match repair {
+    let (rebuilt, recovered, missing) = match repair {
         CacheRepair::UnsupportedVersion { version } => {
-            cache_db_row(CacheDbState::UnsupportedVersion(*version))
+            let (row, footer) = cache_db_row(CacheDbState::UnsupportedVersion(*version));
+            return SystemGroup::new("Cache", vec![row]).with_footer(footer);
         }
-        CacheRepair::AlreadyValid => (
-            SystemRow::routine("cache metadata", "valid", "already valid"),
-            Vec::new(),
-        ),
-        CacheRepair::Rebuilt => (
-            SystemRow::new(
-                SystemStatus::Success,
-                UserLine::authored("cache metadata"),
-                "rebuilt",
-                RowDetail::authored("rebuilt and verified"),
-            ),
-            Vec::new(),
-        ),
+        CacheRepair::Ready {
+            metadata_rebuilt,
+            recovered,
+            missing,
+        } => (*metadata_rebuilt, *recovered, *missing),
     };
-    SystemGroup::new("Cache", vec![row]).with_footer(footer)
+    let metadata = if rebuilt {
+        SystemRow::new(
+            SystemStatus::Success,
+            UserLine::authored("cache metadata"),
+            "rebuilt",
+            RowDetail::authored("rebuilt and verified"),
+        )
+    } else {
+        SystemRow::routine("cache metadata", "valid", "already valid")
+    };
+    let mut rows = vec![metadata];
+    if recovered > 0 {
+        rows.push(SystemRow::new(
+            SystemStatus::Success,
+            UserLine::authored("cached objects"),
+            count_annotation(recovered, "recovered"),
+            RowDetail::message(UserLine::compose([
+                UserLine::authored("recovered "),
+                UserLine::counted(recovered, "object", "objects"),
+                UserLine::authored(" from working files"),
+            ])),
+        ));
+    }
+    let mut footer = Vec::new();
+    if missing > 0 {
+        rows.push(SystemRow::new(
+            SystemStatus::Warning,
+            UserLine::authored("uncached objects"),
+            count_annotation(missing, "missing"),
+            RowDetail::authored("No matching working file was available for this content."),
+        ));
+        footer.push(UserLine::use_hint(
+            "gat fetch",
+            " to download any missing content you need.",
+        ));
+    }
+    SystemGroup::new("Cache", rows).with_footer(footer)
 }
 
 fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
@@ -1311,7 +1338,6 @@ mod tests {
                 facts: vec![DomainFact::State(StateFact::Inspect(StateInspect {
                     db: StateDbState::Unreadable(gat_command::DbUnreadableReason::NotARegularFile),
                     stale_sidecars: 0,
-                    validation_required: false,
                 }))],
             },
             false,
@@ -1771,7 +1797,6 @@ mod tests {
         let inspect = render_state_inspect(StateInspect {
             db: StateDbState::NewerVersion(99),
             stale_sidecars: 0,
-            validation_required: false,
         });
         let repair = render_state_repair(&StateRepair::NewerVersion { version: 99 });
         for group in [&inspect, &repair] {

@@ -21,6 +21,8 @@ Use `gat status -o` to see every row and full object IDs.
 
 With `--remote`, check whether required objects exist. A bare
 `--remote` follows path routing. A named value forces one remote.
+Progress counts selected files, including files that share a single remote
+check. With history flags, it counts distinct object and destination pairs.
 Missing objects are listed with their destination and one path that needs them.
 See [remote routing](/guides/using-multiple-remotes#remote-selection-at-a-glance)
 for storage precedence. [History flags](/concepts/history-selection) apply only to remote checks. Mount-owned entries show their mount name.

@@ -34,6 +34,9 @@ impl From<SystemError> for Failure {
             )),
             SystemError::Maintenance { source, completed } => {
                 let diagnostic = match source.kind() {
+                    MaintenanceErrorKind::Cancelled => {
+                        super::super::cancelled("Operation cancelled")
+                    }
                     MaintenanceErrorKind::UnsupportedCacheSchema { version } => Diagnostic::new(
                         ErrorCode::StateIncompatible,
                         "Gat's local cache uses an unsupported format version",
@@ -121,8 +124,22 @@ fn completed_changes(mut diagnostic: Diagnostic, fact: &gat_command::DomainFact)
                 "gat system inspect state",
                 " to review validation steps.",
             )),
-        DomainFact::Cache(CacheFact::Repair(CacheRepair::Rebuilt)) => {
-            diagnostic.with_detail("Cache metadata was rebuilt.")
+        DomainFact::Cache(CacheFact::Repair(CacheRepair::Ready {
+            metadata_rebuilt,
+            recovered,
+            ..
+        })) => {
+            if *metadata_rebuilt {
+                diagnostic = diagnostic.with_detail("Cache metadata was rebuilt.");
+            }
+            if *recovered > 0 {
+                diagnostic = diagnostic.with_detail(UserLine::compose([
+                    UserLine::authored("Recovered "),
+                    UserLine::counted(*recovered, "cache object", "cache objects"),
+                    UserLine::authored(" from working files."),
+                ]));
+            }
+            diagnostic
         }
         _ => diagnostic,
     }
@@ -132,6 +149,24 @@ fn completed_changes(mut diagnostic: Diagnostic, fact: &gat_command::DomainFact)
 mod tests {
     use super::*;
     use crate::error::map::assert_sentinel_hidden_but_retained;
+
+    #[test]
+    fn interrupted_cache_repair_retains_its_technical_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
+        let repo = invocation.repository_at(tmp.path().to_owned());
+        invocation.cancellation().cancel();
+        let source = repo
+            .maintenance()
+            .repair_cache(&gat_core::progress::ProgressHandle::default())
+            .unwrap_err();
+        let failure = Failure::from(SystemError::Maintenance {
+            source,
+            completed: Vec::new(),
+        });
+        assert_eq!(failure.diagnostic().code(), ErrorCode::Interrupted);
+        assert_sentinel_hidden_but_retained(&failure, "maintenance cancelled");
+    }
 
     /// A maintenance failure's physical source (here the unusable
     /// `.gitignore`, whose error names the repository path) stays technical.

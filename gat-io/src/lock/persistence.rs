@@ -273,13 +273,13 @@ pub(crate) struct FullShardEvidence<'lock> {
     entries: EvidenceRows<'lock>,
 }
 
-enum EvidenceRows<'lock> {
+pub(crate) enum EvidenceRows<'lock> {
     Flat(OrderedEntries<'lock>),
     Shard(Vec<&'lock Entry>),
     Validated(gat_core::lock::validated::ValidatedLockFile<'static>),
 }
 
-impl FullShardEvidence<'_> {
+impl<'lock> FullShardEvidence<'lock> {
     /// The logical shard this evidence describes.
     pub(crate) const fn shard_id(&self) -> LockShardId {
         self.evidence.shard_id()
@@ -296,9 +296,25 @@ impl FullShardEvidence<'_> {
         self.evidence.proof()
     }
 
+    pub(crate) fn into_rows(self) -> EvidenceRows<'lock> {
+        self.entries
+    }
+}
+
+impl EvidenceRows<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Flat(entries) => entries.rows().count(),
+            Self::Shard(entries) => entries.len(),
+            Self::Validated(view) => view.rows().len(),
+        }
+    }
+
     /// Borrow the certified rows represented by the publication or observation.
-    pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, gat_core::oid::Oid)> {
-        let (flat, sorted, validated) = match &self.entries {
+    pub(crate) fn rows(
+        &self,
+    ) -> impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid)> {
+        let (flat, sorted, validated) = match self {
             EvidenceRows::Flat(entries) => (Some(entries), &[][..], None),
             EvidenceRows::Shard(entries) => (None, entries.as_slice(), None),
             EvidenceRows::Validated(view) => (None, &[][..], Some(view)),
@@ -306,12 +322,11 @@ impl FullShardEvidence<'_> {
         flat.into_iter()
             .flat_map(OrderedEntries::rows)
             .chain(sorted.iter().copied())
-            .map(|entry| (entry.path.as_str(), entry.oid))
+            .map(|entry| (entry.path.as_borrowed(), entry.oid))
             .chain(
                 validated
                     .into_iter()
-                    .flat_map(gat_core::lock::validated::ValidatedLockFile::rows)
-                    .map(|(path, oid)| (path.as_str(), oid)),
+                    .flat_map(gat_core::lock::validated::ValidatedLockFile::rows),
             )
     }
 }
@@ -655,9 +670,8 @@ fn decode_resident_shard(
     let placement_error = if file.shard_id.is_flat() {
         None
     } else {
-        view.rows().find_map(|(path, _)| {
-            check_shard_placement(file, file.shard_id.levels(), path.as_str()).err()
-        })
+        view.rows()
+            .find_map(|(path, _)| check_shard_placement(file.shard_id, path.as_str()).err())
     };
     Ok(ResidentShard {
         view,
@@ -668,16 +682,18 @@ fn decode_resident_shard(
 
 /// Merge borrowed rows, retaining only one pending head per shard. This merge
 /// can be repeated for emission without reading or decoding source bytes again.
-fn resident_rows(
-    shards: &[ResidentShard],
+pub(crate) fn merged_rows<'a>(
+    rows: impl Iterator<
+        Item = impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'a>, gat_core::oid::Oid)>,
+    >,
 ) -> impl Iterator<
     Item = (
-        gat_core::lexical_path::GatPathRef<'_>,
+        gat_core::lexical_path::GatPathRef<'a>,
         gat_core::oid::Oid,
         usize,
     ),
 > {
-    let mut cursors: Vec<_> = shards.iter().map(|shard| shard.view.rows()).collect();
+    let mut cursors: Vec<_> = rows.collect();
     let mut heap = BinaryHeap::new();
     for (owner, cursor) in cursors.iter_mut().enumerate() {
         if let Some((path, oid)) = cursor.next() {
@@ -718,7 +734,7 @@ fn certify_resident_shards(shards: &mut [ResidentShard]) -> Result<()> {
     let mut previous: Option<&str> = None;
     let mut stack: Vec<&str> = Vec::new();
     let mut prefix_error = None;
-    for (path, _, _) in resident_rows(shards) {
+    for (path, _, _) in merged_rows(shards.iter().map(|shard| shard.view.rows())) {
         let path = path.as_str();
         if let Some(previous) = previous {
             if previous == path {
@@ -794,18 +810,14 @@ impl<P: AsRef<str>> Ord for MergeHead<P> {
     }
 }
 
-fn check_shard_placement(
-    shard: &ShardFile,
-    levels: LockShardLevels,
-    path: &str,
-) -> gat_core::lock::Result<()> {
+pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Result<()> {
     // `path` comes straight from a validated row cursor/visitor, so hash the
     // borrowed canonical text without allocating a temporary `GatPath`.
-    let expected_shard_id = gat_core::lock::validated::shard_id_for_path(path, levels);
-    if expected_shard_id != shard.shard_id {
+    let expected_shard_id = gat_core::lock::validated::shard_id_for_path(path, shard.levels());
+    if expected_shard_id != shard {
         return Err(LockDomainError::MisplacedShardRow {
             path: path.to_string(),
-            actual: shard.shard_id.to_canonical_string(),
+            actual: shard.to_canonical_string(),
             expected: expected_shard_id.to_canonical_string(),
         }
         .into());
@@ -857,7 +869,7 @@ pub(super) fn visit_borrowed_rows<E: From<LockError>>(
         return visit(path, oid);
     }
     // An absent exact path may be a directory selection.
-    for (path, oid, _) in resident_rows(&resident) {
+    for (path, oid, _) in merged_rows(resident.iter().map(|shard| shard.view.rows())) {
         visit(path, oid)?;
     }
     Ok(())

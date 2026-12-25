@@ -63,26 +63,21 @@ pub(super) fn render_pushed(
         }
     }
     if !outcome.skipped.is_empty() {
-        ui::hints(
-            output,
-            Stream::Stderr,
-            &[
-                UserLine::compose([
-                    UserLine::authored(
-                        "If a current file outside a mount still has its original content, run ",
-                    ),
-                    UserLine::command("gat add <path>"),
-                    UserLine::authored(" from the repository root."),
-                ]),
-                UserLine::compose([
-                    UserLine::authored("If another remote has the original content, run "),
-                    UserLine::command("gat fetch --remote <name>"),
-                    UserLine::authored(
-                        " from the original directory with the same selection and history options.",
-                    ),
-                ]),
-            ],
-        )?;
+        let mut hints = Vec::new();
+        if report.missing > 0 {
+            hints.push(UserLine::run_hint(
+                "gat system repair cache",
+                " to look for matching working files across the current lock.",
+            ));
+        }
+        hints.push(UserLine::compose([
+            UserLine::authored("If another remote has the original content, run "),
+            UserLine::command("gat fetch --remote <name>"),
+            UserLine::authored(
+                " from the original directory with the same selection and history options.",
+            ),
+        ]));
+        ui::hints(output, Stream::Stderr, &hints)?;
     }
     Ok(())
 }
@@ -496,8 +491,9 @@ mod tests {
             assert!(!plain.contains("vendor/"));
             assert!(plain.contains("2 entries excluded by mount `assets`"));
             assert_eq!(plain.contains("data.bin"), failed);
-            assert_eq!(plain.contains("`gat add <path>`"), failed);
-            assert_eq!(plain.matches("hint: ").count(), if failed { 2 } else { 0 });
+            assert_eq!(plain.contains("`gat fetch --remote <name>`"), failed);
+            assert!(!plain.contains("`gat system repair cache`"));
+            assert_eq!(plain.matches("hint: ").count(), usize::from(failed));
         }
     }
 

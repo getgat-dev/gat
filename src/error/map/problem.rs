@@ -91,12 +91,15 @@ pub fn candidate_invalid_problem(reason: CandidateInvalidReason) -> UserProblem 
     }
 }
 
-pub(crate) fn cache_write_hint(kind: gat_engine::ReceiveCacheFailureKind) -> UserLine {
+pub(crate) fn cache_write_hint(kind: gat_engine::FilesystemFailureKind) -> UserLine {
     UserLine::authored(match kind {
-        gat_engine::ReceiveCacheFailureKind::PermissionDenied => {
+        gat_engine::FilesystemFailureKind::PermissionDenied => {
             "Check write permissions on the cache directory before retrying."
         }
-        gat_engine::ReceiveCacheFailureKind::Unavailable => {
+        gat_engine::FilesystemFailureKind::StorageExhausted => {
+            "Free up space on the volume holding the cache before retrying."
+        }
+        gat_engine::FilesystemFailureKind::Unavailable => {
             "Check the cache directory, write permissions and free space before retrying."
         }
     })
@@ -107,9 +110,9 @@ pub(crate) fn repair_cache_hint(failures: &[gat_command::RepairFailure]) -> Opti
     failures
         .iter()
         .find_map(|failure| match failure.error.as_ref() {
-            gat_command::RepairError::DataPlane(gat_engine::ReceiveError::Cache {
-                kind, ..
-            }) => Some(cache_write_hint(*kind)),
+            gat_command::RepairError::DataPlane(gat_engine::ReceiveError::Cache(error)) => {
+                Some(cache_write_hint(error.kind))
+            }
             _ => None,
         })
 }
@@ -170,7 +173,7 @@ pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
                     UserLine::identifier(remote_name).inline(),
                 ])
             }
-            ReceiveError::Cache { .. } => "the re-fetched object could not be cached".into(),
+            ReceiveError::Cache(_) => "the re-fetched object could not be cached".into(),
             ReceiveError::HashMismatch { .. } => {
                 "the re-fetched object's content did not match its expected hash".into()
             }

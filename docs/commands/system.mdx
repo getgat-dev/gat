@@ -30,6 +30,22 @@ Wait for other operations using this cache to finish before purging
 temporary files.
 </Warning>
 
+Use `gat system repair cache` to rebuild cache metadata when needed and look
+for missing objects across the current lock. Gat can recover each missing
+object from any matching regular working file, even without local state.
+This operation leaves working files and the lock alone and uses no remote.
+Progress counts each tracked file once. The summary counts distinct objects.
+Missing objects can be normal in a partial checkout.
+
+If the local state database is busy or access is denied, Gat stops before
+recovering more objects. Retry once Gat can read and update local state.
+
+If repair finds different content in a file whose size and modification time
+still match its records, Gat discards the stale metadata. The next validating
+sync rechecks that file. Repair stops looking once it finds a matching copy. See
+[working-tree validation](/concepts/automatic-sync#working-tree-validation)
+for how to detect edits to files Gat skipped.
+
 For missing working files or damaged cached content, start with
 [missing and corrupted objects](/concepts/automatic-sync#missing-and-corrupted-objects).
 To remove unneeded stored content using history-based protection, see [gat gc](/commands/gc).
@@ -283,6 +299,15 @@ Rebuild derived repository state.
 
 ```sh
 gat system repair state
+```
+
+</Tab>
+<Tab title="Cache">
+
+Repair cache metadata and recover missing objects from files that match the current lock. Working files and lock entries stay unchanged.
+
+```sh
+gat system repair cache
 ```
 
 </Tab>

@@ -147,7 +147,8 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
     commit_all(dir, "add big.bin");
 
-    // Simulate the object never having been cached locally.
+    // Neither the cache nor the worktree can supply the requested object.
+    std::fs::remove_file(dir.join("big.bin")).unwrap();
     std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
     std::fs::create_dir_all(dir.join(".gat/objects")).unwrap();
 
@@ -159,12 +160,36 @@ fn push_of_missing_local_object_is_reported_cleanly_not_as_a_backend_failure() {
         "{err}"
     );
     assert!(!err.contains("error:"));
-    assert!(err.contains("`gat add <path>`"));
+    assert!(err.contains("`gat system repair cache`"));
+    assert!(!err.contains("`gat add <path>`"));
     assert!(err.contains("`gat fetch --remote <name>`"));
     assert!(
         err.contains("big.bin") && err.contains("uncached"),
         "expected the skipped item's path named on stderr: {err}"
     );
+    assert_no_low_level_error_leak(&out, &[]);
+}
+
+#[test]
+fn pull_reports_completed_local_recovery_when_another_object_is_unavailable() {
+    let tmp = init_repo();
+    let dir = tmp.path();
+    let remote = tempfile::tempdir().unwrap();
+    add_default_file_remote(dir, remote.path());
+    std::fs::write(dir.join("a.bin"), b"local").unwrap();
+    std::fs::write(dir.join("b.bin"), b"absent").unwrap();
+    assert_ok(&gat(dir, &["add", "*.bin"]), "gat add");
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+    std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+
+    let out = gat(dir, &["pull"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("Recovered 1 object locally before the operation stopped."),
+        "{err}"
+    );
+    assert!(!err.contains("Fetched "), "{err}");
     assert_no_low_level_error_leak(&out, &[]);
 }
 

@@ -634,7 +634,7 @@ fn compare_snapshot_with_current(
             } else {
                 Some(selection)
             };
-            store.with_current_shard_groups(residual, |mut groups| {
+            store.with_nonflat_shard_groups(residual, |mut groups| {
                 merge_persisted_shards_with_current_groups(
                     from,
                     selection,
@@ -1208,7 +1208,7 @@ mod tests {
 
     /// A full (unscoped) comparison against a **flat** persisted snapshot
     /// must not take the sharded full-scan plan
-    /// (`with_current_shard_groups`/`merge_persisted_shards_with_current_groups`)
+    /// (`with_nonflat_shard_groups`/`merge_persisted_shards_with_current_groups`)
     /// at all: the one persisted shard is the whole repository, so
     /// grouping by shard id buys nothing there, and treating it as a
     /// generic "shard" would still mean parsing/buffering the entire
@@ -1216,7 +1216,7 @@ mod tests {
     /// invariants for this case: exactly one shard
     /// blob is ever parsed, and the current side goes through the same
     /// `with_desired_rows` cursor a scoped read uses, never through
-    /// `with_current_shard_groups`.
+    /// `with_nonflat_shard_groups`.
     #[test]
     fn full_flat_comparison_streams_instead_of_buffering_the_whole_shard() {
         use crate::test_harness::{commit_all, git, test_repo};

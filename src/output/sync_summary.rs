@@ -112,6 +112,17 @@ fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, mode: Change
             ])),
         ]));
     }
+    if effects.recovered > 0 {
+        parts.push(UserLine::compose([
+            UserLine::authored(if dry_run {
+                "would recover "
+            } else {
+                "recovered "
+            }),
+            UserLine::counted(effects.recovered, "cache object", "cache objects"),
+            UserLine::authored(" from working files"),
+        ]));
+    }
     if effects.fetched > 0 {
         parts.push(mode.statistic(UserLine::compose([
             UserLine::authored("fetched "),

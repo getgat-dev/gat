@@ -123,8 +123,9 @@ Routine sparse updates can then rewrite only affected shards.
   `/models`, also lets Gat skip everything below it while reconciling
   `.gitignore`. Other patterns may still require checking individual paths.
 
-  Existing state databases pay a one-time indexing cost. Memory and output size
-  still grow with uncovered paths. Measure the full command, not just lock writes.
+  Changing the shard depth requires repartitioning the lock. Memory and output
+  size still grow with uncovered paths. Measure the full command to include
+  the cost of updating `.gitignore`.
 </Accordion>
 
 ## Avoid unnecessary copying during materialization
@@ -245,8 +246,20 @@ cached object, avoiding repeated storage and downloads.
 
 ## Use the trust-state fast path for sync
 
-Normal sync checks file metadata and hashes content only when needed. If even
-those checks are expensive, you can trust recorded state for one run:
+Normal sync checks file metadata and hashes content only when needed. If local
+state is missing, Gat verifies files in parallel and keeps matching files in
+place. If the object cache is gone, it can also recover the locked bytes in the
+same pass. An ordinary warm sync skips cache checks for unchanged regular files.
+Gat checks the targets of managed symlinks because they depend on the cache.
+Use `gat system repair cache` to check for individual missing objects.
+
+When `gat pull` or `gat push` needs a missing object from the current lock, it
+tries a selected working file first. If that file cannot supply the locked
+bytes, Gat may scan the selection for other copies. That lookup lasts for one
+command. A narrower `--path` limits the search, so include any working copy you
+want Gat to reuse.
+
+If even the metadata checks are expensive, you can trust recorded state for one run:
 
 ```sh
 gat sync --trust-state
